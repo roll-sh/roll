@@ -2317,6 +2317,23 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     let kinds: Vec<&str> = trail.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["audit.variables.revealed", "audit.variables"], "newest first: {trail}");
     assert!(!trail.to_string().contains("sk-very-secret"), "a value never reaches the trail");
+    // Step-up (roll secrets' rule): an admin's session reveals production only after a recent
+    // sign-in, refused as secrets refuses it; the operator above never is.
+    let reveal_as = |fresh_until: i64| {
+        let mut r = Request::builder().uri(format!("{base}/values")).body(Body::empty()).unwrap();
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until, session: "ses_1".into() });
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
+        }
+    };
+    let (st, stale) = reveal_as(code_sql::now_ms() - 1).await;
+    assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
+    assert!(!stale.to_string().contains("sk-very-secret"));
+    let (st, fresh) = reveal_as(code_sql::now_ms() + 60_000).await;
+    assert_eq!((st, fresh["API_KEY"].as_str()), (StatusCode::OK, Some("sk-very-secret")), "{fresh}");
     assert_eq!(call(&w.api, "PATCH", &base, Some(json!({"set": {"1BAD": "x"}}))).await.0, StatusCode::BAD_REQUEST);
     // Never in the database in the clear.
     let raw = std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap();

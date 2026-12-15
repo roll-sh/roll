@@ -476,7 +476,7 @@ impl Code {
             let mut out = Vec::new();
             let mut cursor = None;
             while out.len() < n {
-                let q = code_store::LogQuery { path: None, limit: (n - out.len()).min(1000), cursor };
+                let q = code_store::LogQuery { limit: (n - out.len()).min(1000), cursor, ..Default::default() };
                 let page = store.log(&repo, &from, &q)?;
                 let Some(last) = page.last() else { break };
                 cursor = Some(last.id);

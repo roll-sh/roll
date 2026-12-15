@@ -34,8 +34,8 @@ feature/roll-mcp. Change them together.
 A refusal a client can do something about carries a `code` beside `error`. Branch on the code,
 never on the words of `error`, which change. A refusal without one says all it has in its status
 (a 400 is a request to fix, a 404 isn't there or isn't yours, a 503 is worth trying again in a
-moment), so there are no `not_found` or `conflict` codes. Every code is a 409 today; new ones may
-come, so treat one you don't know as its status.
+moment), so there are no `not_found` or `conflict` codes. Every code in the table is a 409; new
+ones may come, so treat one you don't know as its status.
 
 | Code | Status | Meaning | What to do |
 |---|---|---|---|
@@ -56,6 +56,12 @@ come, so treat one you don't know as its status.
 | `limit_reached` | 409 | A fixed cap is reached (log drains, notification targets, custom domains, open silences, shells, tunnels, sandboxes, jobs at once, a project's template previews): `error` says which | Remove or end one, then ask again |
 | `idempotency_key_reused` | 409 | The `Idempotency-Key` was used for another deploy | Send a new key |
 | `no_registry` | 409 | No image goes through roll's registry for this service: no roll packages on the node, a runtime that can't pull from it (Fargate), or a project that stands for no roll code owner (the operator's) | Upload the archive instead (`application/x-docker-image`); `roll deploy --local-image` does on its own |
+
+One more is roll secrets' own, answered the same way: 403 `step_up_required` to a signed-in
+person's session that hasn't signed in or confirmed it's them in the last two hours, on
+production's `…/variables/values` and `…/registry-login`, `POST …/template/queries/{q}/links`,
+`DELETE /v1/apps/services/{id}` and `POST …/transfer` (README, "Permissions and MCP"). Confirm
+(`GET /v1/accounts/me/reauth` says how), then ask again; tokens and the operator never get it.
 
 ## Routes and actions
 

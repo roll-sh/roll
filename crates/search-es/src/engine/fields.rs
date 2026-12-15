@@ -444,34 +444,6 @@ fn internal(e: search_index::Error) -> EsError {
     EsError::internal(e.to_string())
 }
 
-/// `(priority, leaf name, full path)` of every leaf that resolves at the root through a
-/// pass-through container: `passthrough` objects and `flattened` fields with `passthrough`.
-fn passthrough_leaves(o: &ObjectMapper, prefix: &str, out: &mut Vec<(i64, String, String)>) {
-    for (k, c) in &o.children {
-        let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-        match c {
-            Mapper::Object(child) => {
-                if let ObjectKind::PassThrough { priority, .. } = child.kind {
-                    for (lk, lc) in &child.children {
-                        if let Mapper::Field(_) = lc {
-                            out.push((priority, lk.clone(), format!("{path}.{lk}")));
-                        }
-                    }
-                }
-                crate::stack::maybe_grow(|| passthrough_leaves(child, &path, out));
-            }
-            Mapper::Field(f) if f.ty == "flattened" => {
-                if let Some(priority) = f.raw("passthrough").and_then(|p| p.get("priority")).and_then(Value::as_i64) {
-                    for pk in f.props.keys() {
-                        out.push((priority, pk.clone(), format!("{path}.{pk}")));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 impl FieldTable {
     /// The field at `path` (aliases resolved).
     pub fn get(&self, path: &str) -> Option<&Arc<FieldInfo>> {
@@ -608,9 +580,13 @@ impl FieldTable {
         t.walk(&root, "", None, ctx, numbers, sims)?;
         // Pass-through leaves also resolve by their name without the prefix; when several
         // pass-through containers have one, the highest `priority` wins (the mapping rejects
-        // equal priorities).
+        // equal priorities). A field or a field alias of that path comes first, and so does
+        // a runtime field of the mapping with that name (Elasticsearch's `FieldTypeLookup`
+        // puts runtime fields over every name): the bare name is then no alias at all, and
+        // every reader of the name, a document restriction too, reads the runtime field,
+        // whether the leaf or the runtime field was mapped first.
         let mut pass = Vec::new();
-        passthrough_leaves(&root, "", &mut pass);
+        crate::mapping::passthrough_leaves(&root, "", &mut pass);
         // Strict columnar mappings keep a flattened pass-through object's priority in
         // `prefix_properties`: every field under the prefix passes through.
         let start = pass.len();
@@ -625,6 +601,9 @@ impl FieldTable {
         pass[start..].sort_by(|a, b| a.2.cmp(&b.2));
         pass.sort_by_key(|p| std::cmp::Reverse(p.0));
         for (_, name, target) in pass {
+            if mapping.runtime_answers(&name) {
+                continue;
+            }
             t.aliases.entry(name).or_insert(target);
         }
         t.has_vectors = t.fields.values().any(|f| f.is_source_vector());

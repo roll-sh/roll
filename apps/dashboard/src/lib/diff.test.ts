@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffLines, expandAll, expandSome, hideWhitespace, parsePatch, splitRows } from "./diff";
+import { diffLines, expandAll, expandSome, hideWhitespace, parsePatch, splitRows, toPatch } from "./diff";
 
 const patch = [
   "diff --git a/x b/x",
@@ -101,6 +101,9 @@ describe("expandSome", () => {
 
   it("marks each hunk's gap from the patch alone; the one after the last hunk needs the file", () => {
     expect(show(expandSome(lines, null)).slice(0, 2)).toEqual(["gap 0 start 26", "27:27"]);
+    // After the last hunk, before the file's read: a row, how many unknown (none for an added file).
+    expect(show(expandSome(lines, null)).at(-1)).toBe("gap 1 end null");
+    expect(expandSome(parsePatch("@@ -0,0 +1,2 @@\n+a\n+b\n"), null).some((l) => l.gap?.at === "end")).toBe(false);
     expect(show(expandSome(lines, text)).at(-1)).toBe("gap 1 end 27");
   });
 
@@ -111,6 +114,31 @@ describe("expandSome", () => {
     const whole = show(expandSome(lines, text, { 0: { top: 26, bottom: 0 }, 1: { top: 0, bottom: 99 } }));
     expect(whole.filter((l) => l.startsWith("gap"))).toEqual([]);
     expect(whole).toHaveLength(61);
+  });
+});
+
+describe("diffLines on a long file", () => {
+  it("compares only what's between the lines both share (a one-line edit of 3,000 lines)", () => {
+    const a = Array.from({ length: 3000 }, (_, i) => `l${i + 1}`).join("\n");
+    const rows = diffLines(a, a.replace("l1500\n", "L1500\n"));
+    expect(rows.filter((r) => r.kind !== "ctx").map((r) => [r.kind, r.old, r.new, r.text])).toEqual([
+      ["del", 1500, null, "l1500"],
+      ["add", null, 1500, "L1500"],
+    ]);
+    expect(rows.at(-1)).toMatchObject({ kind: "ctx", old: 3000, new: 3000 });
+  });
+});
+
+describe("toPatch", () => {
+  it("makes an edit's rows a patch a diff view reads back the same", () => {
+    const a = Array.from({ length: 20 }, (_, i) => `l${i + 1}`).join("\n");
+    const b = a.replace("l2\n", "L2\n").replace("l18", "l18\nnew");
+    const { patch, additions, deletions } = toPatch(diffLines(a, b));
+    expect([additions, deletions]).toEqual([2, 1]);
+    // Two hunks: the changes are more than twice the context apart.
+    expect(patch.split("\n").filter((l) => l.startsWith("@@"))).toEqual(["@@ -1,5 +1,5 @@", "@@ -16,5 +16,6 @@"]);
+    const back = parsePatch(patch).filter((l) => l.kind !== "hunk");
+    expect(back.find((l) => l.kind === "add" && l.text === "new")).toMatchObject({ new: 19 });
   });
 });
 

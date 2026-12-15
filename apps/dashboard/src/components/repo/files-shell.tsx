@@ -5,6 +5,7 @@ import type { Repo } from "@/lib/code-api";
 import { Breadcrumbs } from "./breadcrumbs";
 import { showTree, TreePanel, useTreeShown } from "./file-tree";
 import { RefPicker } from "./ref-picker";
+import { EditLink } from "./edit-links";
 
 const ICON = "grid size-8 shrink-0 place-items-center rounded-lg text-subtle outline-none transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg";
 const CORNER = "grid size-7 shrink-0 place-items-center rounded-md text-subtle outline-none transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg";
@@ -88,6 +89,12 @@ export function FilesWorkspace({ repo, rev, at, path, dir, children }: { repo: R
           )}
           <RefPicker repo={full} rev={rev} kind={dir ? "tree" : "blob"} path={path} defaultBranch={repo.default_branch} />
           <Breadcrumbs repo={full} rev={rev} path={path} />
+          {dir && (
+            <span className="ml-auto flex items-center gap-1">
+              <EditLink repo={full} rev={rev} path={path} mode="new" className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted outline-none transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg" />
+              <EditLink repo={full} rev={rev} path={path} mode="upload" className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted outline-none transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg" />
+            </span>
+          )}
         </div>
         <div className="flex min-w-0 flex-1 flex-col">{children}</div>
       </main>

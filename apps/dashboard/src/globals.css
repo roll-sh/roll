@@ -895,6 +895,59 @@ body {
 .markdown pre code {
   font: inherit;
 }
+/* A README's code block and its copy button (lib/readme-code.ts): shown on hover or focus, always
+   on touch. */
+.markdown .md-code {
+  position: relative;
+}
+.markdown .md-copy {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--subtle);
+  opacity: 0;
+  transition: opacity 150ms ease-out, color 150ms ease-out;
+}
+.markdown .md-code:hover .md-copy,
+.markdown .md-copy:focus-visible {
+  opacity: 1;
+}
+.markdown .md-copy:hover {
+  color: var(--fg);
+}
+.markdown .md-copy[data-copied] {
+  color: var(--ok);
+}
+@media (hover: none) {
+  .markdown .md-copy {
+    opacity: 1;
+  }
+}
+/* GitHub's alerts (`> [!NOTE]`): a titled block. Colour that says something: a warning and a
+   caution in danger, the rest in the accent. */
+.markdown .markdown-alert {
+  padding: 0.25em 1em;
+  border-left: 2px solid var(--accent);
+}
+.markdown .markdown-alert-title {
+  font-weight: 500;
+  color: var(--accent);
+}
+.markdown .markdown-alert-warning,
+.markdown .markdown-alert-caution {
+  border-left-color: var(--danger);
+}
+.markdown .markdown-alert-warning > .markdown-alert-title,
+.markdown .markdown-alert-caution > .markdown-alert-title {
+  color: var(--danger);
+}
 .markdown blockquote {
   padding-left: 1em;
   border-left: 2px solid var(--line-2);

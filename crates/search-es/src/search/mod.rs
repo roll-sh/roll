@@ -2679,6 +2679,43 @@ thread_local! {
     static CAN_MATCH_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The shards a search had when it failed: what Elasticsearch keeps of a failed search once its
+/// shards are known (the `_shards` of the response it had by then, none of them successful),
+/// which an async search's status reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FailedShards {
+    pub total: usize,
+    pub skipped: usize,
+    /// Every shard that failed (`failed_shards` in the error groups them).
+    pub failed: usize,
+}
+
+tokio::task_local! {
+    /// Set inside [`noting_failed_shards`]: where the task's search notes its shards when it fails.
+    static FAILED_SHARDS: std::cell::Cell<Option<FailedShards>>;
+}
+
+/// Unrendered context of a phase failure ([`EsError::hidden`]): how many shards failed.
+const FAILED_COUNT: &str = "failed_shard_count";
+
+/// Runs `f` and, when the search it makes fails once its shards are known, also answers them
+/// ([`run`] notes them). For a search made through an internal call, which runs in the caller's
+/// task and answers its error as rendered, so nothing but the body travels on it.
+pub async fn noting_failed_shards<F: Future>(f: F) -> (F::Output, Option<FailedShards>) {
+    FAILED_SHARDS
+        .scope(std::cell::Cell::new(None), async {
+            let out = f.await;
+            (out, FAILED_SHARDS.with(std::cell::Cell::take))
+        })
+        .await
+}
+
+/// Notes the shards of a search that failed with `e` ([`noting_failed_shards`]; nothing outside).
+fn note_failed_shards(total: usize, skipped: usize, e: &EsError) {
+    let failed = e.hidden(FAILED_COUNT).and_then(Value::as_i64).unwrap_or(0) as usize;
+    let _ = FAILED_SHARDS.try_with(|c| c.set(Some(FailedShards { total, skipped, failed })));
+}
+
 /// [`execute_on`] after the can-match phase skipped `skipped` of the search's shards.
 fn execute_after_can_match(cluster: &Cluster, req: &SearchRequest, targets: &[Target], skipped: usize) -> EsResult<SearchOutcome> {
     let prev = CAN_MATCH_SKIPPED.with(|c| c.replace(skipped));
@@ -4029,7 +4066,7 @@ fn with_query_failures(e: EsError, node: &str, targets: &[Target], failures: &[(
         items.push(shard_failure(node, t, f));
         roots.extend(f.guess_root_causes().into_iter().cloned());
     }
-    e.with_meta("failed_shards", Value::Arr(items)).with_root_causes(roots)
+    e.with_meta("failed_shards", Value::Arr(items)).with_root_causes(roots).with_hidden(FAILED_COUNT, Value::from(failures.len() as i64))
 }
 
 pub fn all_shards_failed(node: &str, targets: &[Target], failures: &[(usize, EsError)], reason: &str) -> EsError {
@@ -4069,7 +4106,7 @@ pub fn all_shards_failed(node: &str, targets: &[Target], failures: &[(usize, EsE
             err = err.caused_by((*root).clone());
         }
     }
-    err.with_root_causes(roots)
+    err.with_root_causes(roots).with_hidden(FAILED_COUNT, Value::from(failures.len() as i64))
 }
 
 /// With `seq_no_primary_term` on the request, Elasticsearch's fetch sub-contexts (`top_hits`,
@@ -4427,14 +4464,14 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
         // Elasticsearch's can-match phase runs on point-in-time searches too.
         let total = targets.len();
         let (targets, skipped) = if ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch {
-            crate::opensearch::can_match::filter(ctx, &req, targets)?
+            crate::opensearch::can_match::filter(ctx, &req, targets).inspect_err(|e| note_failed_shards(total, 0, e))?
         } else {
             (targets, 0)
         };
         let mut out = if targets.is_empty() && skipped > 0 {
             crate::opensearch::can_match::all_skipped(total)
         } else {
-            let mut out = execute_after_can_match(ctx.cluster, &req, &targets, skipped)?;
+            let mut out = execute_after_can_match(ctx.cluster, &req, &targets, skipped).inspect_err(|e| note_failed_shards(total, skipped, e))?;
             out.shards_total = total;
             out.shards_skipped += skipped;
             out
@@ -4513,12 +4550,12 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
         }
         None => Vec::new(),
     };
-    let (targets, skipped) = crate::opensearch::can_match::filter(ctx, &req, targets)?;
+    let (targets, skipped) = crate::opensearch::can_match::filter(ctx, &req, targets).inspect_err(|e| note_failed_shards(total, 0, e))?;
     let mut out = if targets.is_empty() && skipped > 0 {
         crate::opensearch::can_match::all_skipped(total)
     } else {
         note_fielddata(&req.source, &targets, id_fielddata::enabled(&ctx.state()));
-        let mut out = execute_after_can_match(ctx.cluster, &req, &targets, skipped)?;
+        let mut out = execute_after_can_match(ctx.cluster, &req, &targets, skipped).inspect_err(|e| note_failed_shards(total, skipped, e))?;
         out.shards_total = total;
         out.shards_skipped += skipped;
         out

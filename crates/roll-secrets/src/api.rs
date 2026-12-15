@@ -174,7 +174,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/cas/{{id}}/acme/eab/{{eab}}"), axum::routing::delete(revoke_acme_binding))
         .route(&format!("{P}/cas/{{id}}/est"), get(est_settings))
         .route(&format!("{P}/cas/{{id}}/est/bindings"), post(add_est_binding))
-        .route(&format!("{P}/cas/{{id}}/est/bindings/{{binding}}"), axum::routing::delete(revoke_est_binding))
+        .route(&format!("{P}/cas/{{id}}/est/bindings/{{binding}}"), axum::routing::delete(revoke_est_binding).patch(edit_est_binding))
         .route("/v1/secrets/crl/{id}", get(crl))
         .route("/v1/secrets/ocsp/{id}", post(ocsp_post).layer(axum::extract::DefaultBodyLimit::max(crate::ocsp::REQUEST_MAX)))
         .route("/v1/secrets/ocsp/{id}/{*request}", get(ocsp_get))
@@ -2161,6 +2161,12 @@ async fn est_settings(State(s): S, Who(c): Who, Path((project, id)): Path<(Strin
 async fn add_est_binding(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let n: crate::est::NewBinding = body(&b)?;
     Ok(secret_response(created(blocking(s, move |s| s.add_est_binding(&project, &id, n, &c)).await?)))
+}
+
+/// Whether an EST binding's reenrolls renew onto the same key only.
+async fn edit_est_binding(State(s): S, Who(c): Who, Path((project, id, binding)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
+    let e: crate::est::EditBinding = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.edit_est_binding(&project, &id, &binding, e, &c)).await?))
 }
 
 async fn revoke_est_binding(State(s): S, Who(c): Who, Path((project, id, binding)): Path<(String, String, String)>) -> crate::Result<Response> {
