@@ -3204,6 +3204,10 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
 - The operator's policy can take agents only as grants (`mcp_require_grant`): the admin token, an
   admin's session and an open daemon get a 401 with OAuth's challenge here, so a client connects as a
   token or an OAuth connection that lockdown, read-only, `agents_ask` and approvals apply to.
+  roll code's own `/v1/code/mcp` takes no grants, so there every caller gets a 401 saying to
+  connect here; without it, that server holds its owner tokens to the policy's lockdown, read-only
+  and `agents_ask` (refused there, with no approvals to wait on) as this server holds tokens
+  (docs/code/mcp.md, "The deployment's policy").
 
 **A person's own connection.** A token or OAuth client of a person who isn't an admin reaches
 what their account does (`roll_access::USER_REACH`, held to rolld's gate by its `auth::tests`):
