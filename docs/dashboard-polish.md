@@ -2601,7 +2601,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   every line link's address for the rare link read after a push. A view of a revision has its own
   address (`?revisions=`), and a line link copied there opens on it.
 
-## Blame says what each change was (#BLAME)
+## Blame says what each change was (#2828)
 
 - A blame run's second line has its changeset's message (its first line), as GitHub's blame does,
   each `#N` in it a link to that pull request or issue and the rest to the changeset
