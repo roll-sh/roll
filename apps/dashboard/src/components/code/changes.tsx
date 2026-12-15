@@ -233,29 +233,45 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   }, [review.reviews, me, head]);
   const [since, setSince] = useState(false);
   const [sinceDiff, setSinceDiff] = useState<Compare | null>(null);
+  const [sinceError, setSinceError] = useState<string | null>(null);
+  // By name and ids, never the objects: the repo is read again every few seconds and the reviews on
+  // every event, and a diff fetched again redraws (its scroll, folds and find gone).
+  const repoName = repo?.full_name;
+  const reviewedHead = reviewed?.head;
+  // Nothing newer to compare with (reviewed again, at this head): the whole diff, and so after the next push too.
+  useEffect(() => {
+    if (!reviewedHead) setSince(false);
+  }, [reviewedHead]);
   useEffect(() => {
     setSinceDiff(null);
-    if (!since || !repo || !reviewed || !head) return;
+    setSinceError(null);
+    if (!since || !repoName || !reviewedHead || !head) return;
     let alive = true;
-    codeApi.compareTrees(repo.full_name, reviewed.head, head).then(
+    codeApi.compareTrees(repoName, reviewedHead, head).then(
       (d) => alive && setSinceDiff(d),
-      (e) => alive && setDiffError(e instanceof Error ? e.message : String(e)),
+      (e) => alive && setSinceError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       alive = false;
     };
-  }, [since, repo, reviewed, head]);
+  }, [since, repoName, reviewedHead, head]);
+  // The since view's threads: its files' new side only (their lines are the head's), kept the
+  // same array while nothing changes (the diff re-reads what it's handed).
+  const sinceThreads = useMemo(() => {
+    const paths = new Set((sinceDiff?.files ?? []).map((f) => f.path));
+    return (review.threads ?? []).filter((t) => t.side === "new" && paths.has(t.path));
+  }, [review.threads, sinceDiff]);
   useEffect(() => {
-    if (!repo || !base || !head) return;
+    if (!repoName || !base || !head) return;
     let alive = true;
-    codeApi.compare(repo.full_name, base, head).then(
+    codeApi.compare(repoName, base, head).then(
       (d) => alive && (setDiff(d), setDiffError(null)),
       (e) => alive && setDiffError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       alive = false;
     };
-  }, [repo, base, head]);
+  }, [repoName, base, head]);
 
   const crumb = repoCrumb(fullName, <span className="font-mono">{change ? `#${change.number}` : id}</span>);
 
@@ -557,8 +573,17 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         </div>
                       )}
                       {since && reviewed ? (
-                        sinceDiff ? (
-                          <DiffViewer files={sinceDiff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: sinceDiff.head } : undefined} />
+                        sinceError ? (
+                          <p className="text-[13px] text-danger">{sinceError}</p>
+                        ) : sinceDiff ? (
+                          // Its own Viewed marks (a file's patch here isn't the whole diff's), and only
+                          // the threads on its files' new side (their lines are the head's).
+                          <DiffViewer
+                            files={sinceDiff.files}
+                            review={{ ...diffReview, threads: sinceThreads }}
+                            viewedScope={`${c.id}:since`}
+                            at={repo ? { repo: repo.full_name, rev: sinceDiff.head } : undefined}
+                          />
                         ) : (
                           <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading what changed since your review…" /></div>
                         )
@@ -618,7 +643,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 </Sheet>
               </div>
 
-              <aside className={`${sheet} divide-y divide-line`}>
+              {/* In view all the way down a long diff (under the page's header), scrolling on its own when taller than the window. */}
+              <aside className={`${sheet} divide-y divide-line lg:sticky lg:top-14 lg:max-h-[calc(100svh-4.5rem)] lg:overflow-y-auto lg:overscroll-contain`}>
                 {blockers.length > 0 && c.state !== "landed" && c.state !== "closed" && (
                   <Part title={queuePolicy ? "Before it can queue" : "Before it can land"}>
                     <BlockerList
@@ -809,12 +835,11 @@ function ConflictNote({ paths, head, branch }: { paths: string[]; head: string; 
  */
 function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; branch: string; diff: Compare }) {
   const [moved, setMoved] = useState<Compare | null>(null);
-  const behind = diff.behind;
   useEffect(() => {
     setMoved(null);
-    if (behind === 0) return;
     let alive = true;
-    // What the default branch changed since the two parted: its side, from the pull request's head.
+    // What the default branch changed since the two parted: its side, from the pull request's head
+    // (the pull request's own base is where it left the branch, never behind it: its count is there).
     codeApi.compare(repo, head, branch).then(
       (m) => alive && setMoved(m),
       () => {},
@@ -822,11 +847,12 @@ function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; 
     return () => {
       alive = false;
     };
-  }, [repo, head, branch, behind]);
-  if (behind === 0 || !moved) return null;
+  }, [repo, head, branch]);
+  if (!moved || moved.changesets.length === 0) return null;
   const mine = new Set(diff.files.map((f) => f.path));
   const both = moved.files.filter((f) => mine.has(f.path)).map((f) => f.path);
-  const count = behind ?? moved.changesets.length;
+  const count = moved.changesets.length;
+  const behind: number | null = moved.changesets_truncated ? null : count;
   return (
     <div className="rise mt-4 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
       <p className="flex items-center gap-2 text-muted">

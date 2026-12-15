@@ -171,8 +171,6 @@ POST /v1/code/repos/{owner}/{repo}/releases
 GET /v1/code/repos/{owner}/{repo}/releases/latest
 POST /v1/code/repos/{owner}/{repo}/releases/notes
 GET /v1/code/repos/{owner}/{repo}/releases/watch
-PUT /v1/code/repos/{owner}/{repo}/releases/watch
-DELETE /v1/code/repos/{owner}/{repo}/releases/watch
 GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}
 GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}
@@ -191,8 +189,6 @@ GET /v1/code/repos/{owner}/{repo}/reviewer
 GET /v1/code/repos/{owner}/{repo}/search
 GET /v1/code/repos/{owner}/{repo}/symbols/{name}
 GET /v1/code/repos/{owner}/{repo}/codeowners/{*path}
-DELETE /v1/code/repos/{owner}/{repo}/star
-PUT /v1/code/repos/{owner}/{repo}/star
 GET /v1/code/repos/{owner}/{repo}/stargazers
 GET /v1/code/repos/{owner}/{repo}/statuses/{rev}
 POST /v1/code/repos/{owner}/{repo}/statuses/{rev}
@@ -343,7 +339,6 @@ POST /v2/{*rest}
 PUT /v2/{*rest}
 GET /v1/code/changes/{id}/bot-sessions
 GET /v1/code/changes/{id}/comments
-POST /v1/code/changes/{id}/comments
 DELETE /v1/code/changes/{id}/comments/{cid}
 PATCH /v1/code/changes/{id}/comments/{cid}
 GET /v1/code/work/{id}/blockers
@@ -353,7 +348,6 @@ PUT /v1/code/work/{id}/plan
 GET /v1/code/work/{id}/goal
 GET /v1/code/work/{id}/bot-sessions
 GET /v1/code/work/{id}/comments
-POST /v1/code/work/{id}/comments
 DELETE /v1/code/work/{id}/comments/{cid}
 PATCH /v1/code/work/{id}/comments/{cid}
 GET /v1/code/changes/{id}/mute
@@ -367,12 +361,4 @@ DELETE /v1/code/changes/{id}/subscription
 PUT /v1/code/work/{id}/subscription
 DELETE /v1/code/work/{id}/subscription
 GET /v1/code/changes/{id}/reactions
-PUT /v1/code/changes/{id}/reactions/{emoji}
-DELETE /v1/code/changes/{id}/reactions/{emoji}
-PUT /v1/code/changes/{id}/comments/{cid}/reactions/{emoji}
-DELETE /v1/code/changes/{id}/comments/{cid}/reactions/{emoji}
 GET /v1/code/work/{id}/reactions
-PUT /v1/code/work/{id}/reactions/{emoji}
-DELETE /v1/code/work/{id}/reactions/{emoji}
-PUT /v1/code/work/{id}/comments/{cid}/reactions/{emoji}
-DELETE /v1/code/work/{id}/comments/{cid}/reactions/{emoji}

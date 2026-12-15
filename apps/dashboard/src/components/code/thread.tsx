@@ -191,7 +191,8 @@ export function ThreadCard({
   const [expanded, setExpanded] = useState(!thread.resolved);
   // A reply being written outlives its row: expanding context, hiding whitespace or switching the
   // layout draws the row again (the tab keeps it, by thread; sending empties it).
-  const [replyOpen, setReplyOpen] = useDraft(`thread-reply-open:${thread.id}`, () => false);
+  // The box itself closes with its row (Resolve shows again); what's in it is kept for the next open.
+  const [replyOpen, setReplyOpen] = useState(false);
   const [reply, setReply] = useDraft(`thread-reply:${thread.id}`, () => "");
   const replyRef = useRef<HTMLTextAreaElement>(null);
   const ref = useRef<HTMLDivElement>(null);

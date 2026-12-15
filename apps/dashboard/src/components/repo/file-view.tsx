@@ -131,7 +131,10 @@ export function FileView({
   const navigate = useNavigate();
   const preview = view.kind === "table" || view.kind === "markdown" || (view.kind === "image" && /\.svg$/i.test(path));
   useEffect(() => {
-    if (preview && /^#L\d/.test(window.location.hash)) void navigate({ href: `${window.location.pathname}?plain=1${window.location.hash}`, replace: true });
+    if (!preview || !/^#L\d/.test(window.location.hash)) return;
+    const q = new URLSearchParams(window.location.search);
+    q.set("plain", "1");
+    void navigate({ href: `${window.location.pathname}?${q}${window.location.hash}`, replace: true });
   }, [preview, navigate]);
   const permalink = changeset ? blobHref(repo, changeset, path) : null;
   const raw = codeApi.blobUrl(repo, changeset ?? rev, path);
