@@ -1328,9 +1328,12 @@ fn negotiated_format(ctx: &Ctx) -> EsResult<&'static str> {
 
 pub fn get_async(ctx: &Ctx) -> EsResult<Reply> {
     let format = negotiated_format(ctx)?;
+    // Parsed before the lookup: 400 for one that doesn't parse, whatever the id.
+    let keep_alive = ctx.time_param("keep_alive", crate::units::TimeValue::MINUS_ONE)?.as_millis();
     let id = ctx.path_param("id").unwrap_or_default();
     async_results::check_id(id)?;
-    let Some(e) = crate::xpack::async_results::get_own(ctx, id, Kind::Sql)? else { return Err(EsError::resource_not_found(id.to_string())) };
+    let Some(mut e) = crate::xpack::async_results::get_own(ctx, id, Kind::Sql)? else { return Err(EsError::resource_not_found(id.to_string())) };
+    async_results::move_expiry(ctx, id, &mut e, keep_alive);
     if matches!(format, "txt" | "csv" | "tsv") {
         let names: Vec<String> = e.response.get("columns").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("name").map(Value::to_es_string)).collect();
         let rows: Vec<Vec<String>> = e
