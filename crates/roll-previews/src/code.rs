@@ -432,11 +432,14 @@ impl CodeSource {
     }
 }
 
-/// `watch` pattern `p` of a service in `dir`, made relative to the repo's root: `/x` and `a/b`
+/// `watch` pattern `p` of a service in `dir`, made relative to the repo's root: `/x` is the repo's
+/// root (its lockfile, a shared package: what a folder's build reads outside it), `./x` and `a/b`
 /// are anchored at `dir`, a bare name (`*.ts`, gitignore's "at any depth") at any depth under it.
 fn watch_in(dir: &str, p: &str) -> String {
     if p.starts_with('/') {
-        format!("/{dir}{p}")
+        p.to_string()
+    } else if let Some(own) = p.strip_prefix("./") {
+        format!("/{dir}/{own}")
     } else if p.trim_end_matches('/').contains('/') {
         format!("/{dir}/{p}")
     } else {
