@@ -2663,7 +2663,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Blame's message row links only its `#N` and addresses (the run's first line has the changeset).
 - A link to a folded line reads the file only when it's 1 MB or less; else the page opens at it.
 
-## A link to another revision shows it; the timeline's times (#FOLLOW)
+## A link to another revision shows it; the timeline's times (#2841)
 
 - The revisions picked follow the address as it moves (`usePick` reads it again when the router's
   query changes): a link to `?revisions=2-3` of the pull request you're on, or Back, shows that view.
