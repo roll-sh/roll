@@ -418,6 +418,14 @@ pub fn scope_union(had: Option<&str>, asked: &str) -> Option<String> {
     (!joined.is_empty() && words.len() <= 64 && joined.len() <= 1024).then_some(joined)
 }
 
+/// Scopes an upstream asked for, as roll's sentences say them: only how many (`"3 more scopes"`
+/// with `more` = `" more"`). The words are the upstream's text, which roll never says in its own
+/// voice (docs/mcp.md, "When an upstream needs more scope"): a scope word can be any sentence.
+pub fn scopes_said(scopes: &str, more: &str) -> String {
+    let n = scopes.split_whitespace().count();
+    format!("{n}{more} scope{}", if n == 1 { "" } else { "s" })
+}
+
 /// A `state` or a PKCE verifier: 260 bits, in characters both may be written with.
 pub fn new_state() -> String {
     crate::random(52)
@@ -1760,7 +1768,7 @@ impl Access {
             }
             c.execute(
                 "UPDATE mcp_upstream_connections SET state = 'step_up', wanted_scopes = ?, why = ? WHERE upstream_id = ? AND user_id = ? AND state IN ('connected', 'step_up')",
-                params![union, format!("it asked for {asked}"), upstream, user],
+                params![union, format!("it asked for {}", scopes_said(asked, " more")), upstream, user],
             )?;
             Ok::<_, Error>(Some((union, true)))
         })
