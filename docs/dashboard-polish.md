@@ -2492,7 +2492,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A file's header copies a link to it in the diff (`#diff-<path>`), and the page opens at the file
   a link names once the diff is drawn (it comes after the page, so the browser's own jump missed).
 
-## The twenty-eighth review's fixes (#R28)
+## The twenty-eighth review's fixes (#2802)
 
 - The behind note (#2797) never showed: it asked the pull request's own compare how far behind it
   was, and its base is where it left the default branch, so never behind (its test mocked an
