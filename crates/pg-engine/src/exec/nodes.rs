@@ -5160,8 +5160,14 @@ impl SortNode {
     }
 }
 
-impl Node for SortNode {
-    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+impl SortNode {
+    /// `next` of a Sort that hasn't read its input: the input read and sorted, then the
+    /// first row.
+    /// (Out of `next`, which every row handed up goes through: with the whole sort in it
+    /// a call was 25 instructions before it reached `next_out`, and 28 once the sort had
+    /// one more way to read its input; it is 9 now. An exact count, Intel PT.)
+    #[inline(never)]
+    fn first(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if let Some(mut input) = self.input.take() {
             // tuplesort_begin_heap sets up each key's comparison before any row is read: a
             // key with no collation fails right away.
@@ -5274,6 +5280,15 @@ impl Node for SortNode {
                 }
             }
             .into_iter());
+        }
+        self.next_out(ctx)
+    }
+}
+
+impl Node for SortNode {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if self.input.is_some() {
+            return self.first(ctx);
         }
         self.next_out(ctx)
     }
