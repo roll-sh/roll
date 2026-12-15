@@ -98,6 +98,9 @@ pub struct ExtSort {
     rows: Vec<Row>,
     /// Once the first run is written, the rows of the next ones packed as they come.
     packed: Option<Packed>,
+    /// The rows held as they are stored, a scan's (`begin_stored`): no row is in `rows` or
+    /// `packed` while this is set.
+    stored: Option<Box<Stored>>,
     /// PostgreSQL's bytes on tape of `rows` (writetup_heap / writetup_datum).
     run_pg: i64,
     tapes: Option<Tapes>,
@@ -120,14 +123,43 @@ pub enum Sorted {
     Merge(Box<Merge>),
     /// A merge whose heap compares packed keys (`Merge::packer`): `Merge::next_packed`.
     MergePacked(Box<Merge>),
+    /// Rows held as stored (`ExtSort::put_stored`), sorted in memory: each made as it is
+    /// asked for.
+    Stored(Box<StoredOut>),
+}
+
+/// A sort's rows held as stored, and their order.
+pub struct StoredOut {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    order: std::vec::IntoIter<usize>,
 }
 
 impl Sorted {
+    #[inline]
     pub fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         match self {
             Sorted::Mem(it) => Ok(it.next()),
             Sorted::Merge(m) => m.next(ctx),
             Sorted::MergePacked(m) => m.next_packed(ctx),
+            Sorted::Stored(s) => s.next(),
+        }
+    }
+}
+
+impl StoredOut {
+    /// The next row in order, made of its bytes. (Out of `Sorted::next`: with this in it
+    /// that function was a call a row for every sort, 48 instructions a row of a sort that
+    /// holds values.)
+    #[inline(never)]
+    fn next(&mut self) -> Result<Option<Row>> {
+        match self.order.next() {
+            Some(i) => {
+                // (Past its tape bytes and its length.)
+                let from = if i == 0 { 0 } else { self.ends[i - 1] };
+                crate::storage::row::decode_row(&self.bytes[from + 8..self.ends[i]]).map(Some)
+            }
+            None => Ok(None),
         }
     }
 }
@@ -197,6 +229,7 @@ impl ExtSort {
             mem: SortMem::new(workmem::work_mem(ctx)),
             rows: Vec::new(),
             packed: None,
+            stored: None,
             run_pg: 4,
             tapes: None,
             random,
@@ -351,6 +384,112 @@ impl ExtSort {
         Ok(())
     }
 
+    /// Before the first row: whether this sort holds its rows as they are stored, a scan's
+    /// (`put_stored`): a sort of whole rows by columns whose keys pack into one number
+    /// (`fastsort::Packer`), its tuple the rows' columns as they are. Not a bounded sort, a
+    /// datum sort, one whose tuple is laid out by a target list, or one with a computed key.
+    pub(super) fn begin_stored(&mut self) -> bool {
+        let fits = self.appended == 0
+            && self.width == self.full
+            && self.datum.is_none()
+            && self.order.is_none()
+            && !self.random
+            && !self.bounded
+            && self.rows.is_empty()
+            && self.tapes.is_none();
+        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten() else {
+            return false;
+        };
+        self.stored = Some(Box::new(Stored {
+            bytes: Vec::new(),
+            ends: Vec::new(),
+            keys: Vec::new(),
+            packer,
+            cols: Vec::new(),
+            text: super::storedrow::text_cols(&self.types),
+        }));
+        true
+    }
+
+    /// `put` of a row as it is stored (`StoredBatch`'s: its encoded values), after
+    /// `begin_stored`: its key packed and its tuple counted from its bytes (`storedrow::measure`),
+    /// the bytes held as a run has them. No value is made but one of a kind that isn't
+    /// counted in place (a numeric, a bpchar: that value alone, for its length). False,
+    /// nothing held: a row that isn't of the sort's columns, or whose key doesn't pack (a
+    /// value of another class than its column's); the caller makes it and gives it to
+    /// `put_made`.
+    #[inline]
+    pub(super) fn put_stored(&mut self, data: &[u8], ctx: &ExecCtx) -> Result<bool> {
+        let Some(st) = &mut self.stored else { return Ok(false) };
+        let Some(len) = super::storedrow::measure(data, &self.types, &st.text, self.mask.as_deref(), ctx, &mut st.cols) else {
+            return Ok(false);
+        };
+        let Some(key) = st.packer.key_stored(data, &st.cols) else {
+            return Ok(false);
+        };
+        // (`sizes`' numbers of an unbounded sort's heap tuple.)
+        let tape = len - workmem::MINIMAL_TUPLE_DATA_OFFSET + 4;
+        st.push(tape as u32, key, |b| b.extend_from_slice(data));
+        self.run_pg += tape;
+        if self.mem.put(workmem::maxalign(len)) {
+            self.dump_held(ctx)?;
+        }
+        Ok(true)
+    }
+
+    /// `put` of a row `put_stored` didn't take, made by the caller: encoded and held with the
+    /// stored rows when its key packs from those bytes; else the rows held so far are made
+    /// values and the sort goes on as it does without them (`unstore`).
+    /// (Its key from its bytes, `key_stored`, not from its values: a second caller of
+    /// `Packer::key` changed how a merge's heap had it inlined.)
+    pub(super) fn put_made(&mut self, row: Row, ctx: &ExecCtx) -> Result<()> {
+        if self.stored.is_some() {
+            let (tuplen, tape) = self.sizes(&row, ctx);
+            let st = self.stored.as_mut().expect("checked above");
+            let at = st.bytes.len();
+            st.push(tape as u32, 0, |b| crate::storage::row::encode_row_into(b, &row));
+            let data = &st.bytes[at + 8..];
+            let key = match super::storedrow::measure(data, &self.types, &st.text, self.mask.as_deref(), ctx, &mut st.cols) {
+                Some(_) => st.packer.key_stored(data, &st.cols),
+                None => None,
+            };
+            match key {
+                Some(key) => {
+                    *st.keys.last_mut().expect("pushed above") = key;
+                    self.run_pg += tape;
+                    if self.mem.put(tuplen) {
+                        self.dump_held(ctx)?;
+                    }
+                    return Ok(());
+                }
+                None => {
+                    st.bytes.truncate(at);
+                    st.ends.pop();
+                    st.keys.pop();
+                }
+            }
+        }
+        self.unstore()?;
+        self.put(row, None, ctx)
+    }
+
+    /// The rows held as stored made values, in their order: nothing of the sort's counts
+    /// changes, they were counted as they came.
+    #[inline(never)]
+    fn unstore(&mut self) -> Result<()> {
+        let Some(st) = self.stored.take() else { return Ok(()) };
+        for i in 0..st.ends.len() {
+            let b = st.row(i);
+            let w = u32::from_le_bytes(b[..4].try_into().unwrap());
+            let row = crate::storage::row::decode_row(&b[8..])?;
+            match &mut self.packed {
+                Some(p) => p.push(row, &self.cols, w),
+                None => self.rows.push(row),
+            }
+        }
+        Ok(())
+    }
+
     /// What tuplesort counts of a tuple (`row`: the input's columns and the appended keys) in
     /// memory and on tape (writetup_heap / writetup_datum).
     /// (Inlined: `put`'s per row, `dump`'s per row of the first run.)
@@ -434,6 +573,47 @@ impl ExtSort {
         t.file.pg_size((full * BLCKSZ) as u64)
     }
 
+    /// `dump` of a sort that holds its rows as stored: `dump_stored` of them.
+    /// (Its own way to the run, not through `dump`: with the stored rows' case in `dump`,
+    /// or with these callers of it, `dump` was compiled with a call to `memchr` where it
+    /// sorts a run of strings, inlined before: a sort of one text column through runs read
+    /// 24 instructions a row more, `count(DISTINCT b)` 18.)
+    #[inline(never)]
+    fn dump_held(&mut self, ctx: &ExecCtx) -> Result<()> {
+        let mut st = self.stored.take().expect("rows held as stored");
+        let r = self.dump_stored(&mut st, ctx);
+        self.stored = Some(st);
+        r
+    }
+
+    /// A run of rows held as stored, sorted by their packed keys (`Stored::order`) and
+    /// written: the bytes as they are held, each row's tape bytes before it.
+    #[inline(never)]
+    fn dump_stored(&mut self, st: &mut Stored, ctx: &ExecCtx) -> Result<()> {
+        if st.ends.is_empty() && self.tapes.is_some() {
+            return Ok(());
+        }
+        let order = st.order();
+        if self.tapes.is_none() {
+            // (As `dump`'s first run: rows made values from here on are packed as they come.)
+            self.packed = Some(Packed::default());
+            let max = self.mem.tapes.unwrap_or(6);
+            self.tapes = Some(Tapes { file: TempFile::create(ctx)?, tapes: Vec::new(), runs: 0, max, pg: Vec::new() });
+        }
+        let pg = std::mem::replace(&mut self.run_pg, 4);
+        let t = self.tapes.as_mut().unwrap();
+        let tape = t.select();
+        let start = t.file.pos();
+        for i in order {
+            t.file.append(st.row(i))?;
+        }
+        st.clear();
+        t.tapes[tape].push_back((start, t.file.pos()));
+        t.pg[tape] += pg;
+        let full: i64 = t.pg.iter().map(|b| b / workmem::TAPE_BLOCK_DATA).sum();
+        t.file.pg_size((full * BLCKSZ) as u64)
+    }
+
     /// One run's rows in tuplesort's order.
     fn sort_run(&self, rows: Vec<Row>, ctx: &ExecCtx) -> Result<Vec<Row>> {
         super::nodes::sort_rows(rows, &self.keys, ctx)
@@ -443,6 +623,9 @@ impl ExtSort {
     pub fn finish(mut self, ctx: &ExecCtx) -> Result<(Sorted, SortMethod, u64)> {
         let Some(_) = &self.tapes else {
             let kb = (self.mem.used() as u64).div_ceil(1024);
+            if let Some(st) = self.stored.take() {
+                return Ok((st.sorted(), SortMethod::Quicksort, kb));
+            }
             let mut rows = super::nodes::sort_rows(std::mem::take(&mut self.rows), &self.keys, ctx)?;
             if self.cols.iter().any(|&c| c >= self.width) {
                 for r in &mut rows {
@@ -451,7 +634,10 @@ impl ExtSort {
             }
             return Ok((Sorted::Mem(rows.into_iter()), SortMethod::Quicksort, kb));
         };
-        self.dump(ctx)?;
+        match self.stored.is_some() {
+            true => self.dump_held(ctx)?,
+            false => self.dump(ctx)?,
+        }
         let t = self.tapes.take().unwrap();
         let method = if self.random { SortMethod::ExternalSort } else { SortMethod::ExternalMerge };
         // (The tape buffers merge passes read with, unless the rows' tape bytes are unknown;
@@ -919,6 +1105,60 @@ impl Merge {
 /// beside them: the run is sorted by the keys and written in its order without reaching rows
 /// spread over the heap (each a vector of values) again, which was most of a spilling sort's
 /// time, and holds a fraction of their memory.
+/// Rows held as they are stored (`ExtSort::put_stored`): each as a run has it (its tape
+/// bytes, its length, its encoded values: `spill::put_sized_row`'s bytes), where each ends,
+/// and each one's packed key.
+struct Stored {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    keys: Vec<u128>,
+    packer: super::fastsort::Packer,
+    /// `storedrow::measure`'s columns of the row being put, and the columns counted as text.
+    cols: Vec<super::storedrow::Col>,
+    text: Vec<bool>,
+}
+
+impl Stored {
+    /// A row of tape bytes `w` and key `key`, its encoded values appended by `data`.
+    #[inline]
+    fn push(&mut self, w: u32, key: u128, data: impl FnOnce(&mut Vec<u8>)) {
+        self.bytes.extend_from_slice(&w.to_le_bytes());
+        let at = self.bytes.len();
+        self.bytes.extend_from_slice(&[0; 4]);
+        data(&mut self.bytes);
+        let n = (self.bytes.len() - at - 4) as u32;
+        self.bytes[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        self.ends.push(self.bytes.len());
+        self.keys.push(key);
+    }
+
+    fn row(&self, i: usize) -> &[u8] {
+        &self.bytes[if i == 0 { 0 } else { self.ends[i - 1] }..self.ends[i]]
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+        self.keys.clear();
+    }
+
+    /// The rows sorted in memory, to be made as they are asked for. (Out of line, as
+    /// `ExtSort::dump_stored`: `finish` is as it was but for a test and a call.)
+    #[inline(never)]
+    fn sorted(mut self) -> Sorted {
+        let order = self.order().into_iter();
+        let Stored { bytes, ends, .. } = self;
+        Sorted::Stored(Box::new(StoredOut { bytes, ends, order }))
+    }
+
+    /// The rows' order as `nodes::sort_rows` would sort them: by their packed keys, rows
+    /// of one key that differ in PostgreSQL's sort's order (`fastsort::order_keys`).
+    fn order(&mut self) -> Vec<usize> {
+        let keys = std::mem::take(&mut self.keys);
+        super::fastsort::order_keys(keys, |a, b| self.row(a) == self.row(b))
+    }
+}
+
 #[derive(Default)]
 struct Packed {
     bytes: Vec<u8>,

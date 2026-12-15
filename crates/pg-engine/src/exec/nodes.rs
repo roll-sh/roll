@@ -5119,6 +5119,47 @@ impl SortNode {
     }
 }
 
+/// Sorts that held their input's rows as they are stored (`SortNode::sort_stored`; tests).
+pub static STORED_SORTS: crate::counter::Counter = crate::counter::Counter::new();
+
+impl SortNode {
+    /// A full sort of `input`'s rows held as they are stored (`ExtSort::put_stored`): a
+    /// sequential scan's, each row's key packed and its tuple counted from its bytes, no
+    /// value made of it until it is handed up; a row scanned row by row cost 1,100
+    /// instructions before the sort saw it. Some: every row put, the sort to be finished.
+    /// None, nothing read: the sort doesn't hold rows so (`ExtSort::begin_stored`; rows it
+    /// would hold narrowed; a tuple laid out by the node above) or the input doesn't give
+    /// them so (`Node::stored_rows`).
+    /// (Out of line: inlined, `SortNode::next`, which every row handed up goes through,
+    /// ran 75 instructions a call for 64, by an exact count: its frame held a sort more.)
+    #[inline(never)]
+    fn sort_stored(&mut self, input: &mut BoxNode, ctx: &ExecCtx) -> Result<Option<super::extsort::ExtSort>> {
+        // (Asked before a sort is made: a tuple laid out by a target list, a sort of one
+        // column, keys that don't pack and rows held narrowed keep the sort of values.)
+        let held = (0..self.types.len()).filter(|&i| self.mask.as_ref().is_none_or(|m| m.get(i).copied().unwrap_or(false))).count();
+        if self.target.is_some()
+            || held < 2
+            || super::fastsort::Packer::of(&self.keys).is_none()
+            || narrow_sort(self.need.as_deref(), self.types.len(), &self.keys).is_some()
+        {
+            return Ok(None);
+        }
+        let mut s = super::extsort::ExtSort::new(&self.keys, self.types.clone(), self.mask.clone(), None, false, ctx);
+        if !s.begin_stored() || !input.stored_rows(ctx)? {
+            return Ok(None);
+        }
+        STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        while let Some(b) = input.next_stored_batch(ctx)? {
+            for data in b.rows() {
+                if !s.put_stored(data, ctx)? {
+                    s.put_made(crate::storage::row::decode_row(data)?, ctx)?;
+                }
+            }
+        }
+        Ok(Some(s))
+    }
+}
+
 impl Node for SortNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if let Some(mut input) = self.input.take() {
@@ -5186,28 +5227,39 @@ impl Node for SortNode {
                         // disk merged as they're read; the rows held narrowed to the columns
                         // read (`Narrow`), decided at the first.
                         let mut sort: Option<super::extsort::ExtSort> = None;
-                        read_in_chunks(&mut input, ctx)?;
-                        while let Some(r) = input.next(ctx)? {
-                            ctx.check()?;
-                            let s = match &mut sort {
-                                Some(s) => s,
-                                None => {
-                                    self.narrow = narrow_sort(self.need.as_deref(), r.len(), &self.keys);
-                                    let s = sort.insert(super::extsort::ExtSort::new(
-                                        &self.keys,
-                                        self.types.clone(),
-                                        self.mask.clone(),
-                                        self.narrow.as_ref(),
-                                        false,
-                                        ctx,
-                                    ));
-                                    if let Some(t) = &self.target {
-                                        s.layout(t);
+                        // (A sequential scan's rows held as they are stored, where the sort
+                        // can: `sort_stored`. Else its rows, the scan's chunks read on this
+                        // thread: `read_in_chunks`' two steps.)
+                        input.whole_in_order(ctx);
+                        match self.sort_stored(&mut input, ctx)? {
+                            Some(s) => sort = Some(s),
+                            None => {
+                                input.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?;
+                            }
+                        }
+                        if sort.is_none() {
+                            while let Some(r) = input.next(ctx)? {
+                                ctx.check()?;
+                                let s = match &mut sort {
+                                    Some(s) => s,
+                                    None => {
+                                        self.narrow = narrow_sort(self.need.as_deref(), r.len(), &self.keys);
+                                        let s = sort.insert(super::extsort::ExtSort::new(
+                                            &self.keys,
+                                            self.types.clone(),
+                                            self.mask.clone(),
+                                            self.narrow.as_ref(),
+                                            false,
+                                            ctx,
+                                        ));
+                                        if let Some(t) = &self.target {
+                                            s.layout(t);
+                                        }
+                                        s
                                     }
-                                    s
-                                }
-                            };
-                            s.put(r, self.narrow.as_ref().map(|(n, _)| n), ctx)?;
+                                };
+                                s.put(r, self.narrow.as_ref().map(|(n, _)| n), ctx)?;
+                            }
                         }
                         let sort = sort.unwrap_or_else(|| {
                             super::extsort::ExtSort::new(&self.keys, self.types.clone(), None, None, false, ctx)

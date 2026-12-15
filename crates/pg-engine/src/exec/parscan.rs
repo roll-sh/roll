@@ -3444,6 +3444,8 @@ enum Msg {
     /// Rows of one width, their values one after another (`run_rows_proj`): the values, the
     /// width, and the rows read besides them.
     Flat(Vec<Value>, u32, u32),
+    /// Rows as they are stored (`run_rows_stored`), and the rows read besides them.
+    Stored(super::StoredBatch, u32),
     Seg(super::partial::Seg),
     Err(Error),
     /// The chunk's end, after this many dropped rows.
@@ -3483,6 +3485,8 @@ pub struct ParScan {
     /// Its rows are made of some columns alone, a batch in one vector (`Decode::proj`,
     /// `run_rows_proj`): `next_flat` can hand the batches out whole.
     flat: bool,
+    /// Its rows are read as they are stored (`take_stored`): `next_stored` alone reads it.
+    stored: bool,
 }
 
 /// What an inline scan's chunks run with (a worker's own state, `work`).
@@ -3753,6 +3757,110 @@ fn run_rows_proj(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, cols: &[u3
         }
     }
     if rows > 0 && out.send(Msg::Flat(flat, width as u32, std::mem::take(&mut over))).is_err() {
+        return false;
+    }
+    scan.credit_all();
+    over += fill_passed.take() as u32;
+    let _ = out.send(match err {
+        Some(e) => Msg::Err(e),
+        None => Msg::Done(over, 0),
+    });
+    true
+}
+
+/// Rows `run_rows_stored` handed on as they lay, and rows it made and encoded (tests).
+pub static STORED_ROWS: crate::counter::Counter = crate::counter::Counter::new();
+pub static STORED_MADE: crate::counter::Counter = crate::counter::Counter::new();
+
+/// Whether a scan decoding by `d` can hand its rows on as they are stored
+/// (`run_rows_stored`): whole rows of the table and nothing done to them here.
+fn stores(d: &Decode) -> bool {
+    d.spec.is_none()
+        && d.stages.is_empty()
+        && d.proj.is_none()
+        && d.ios.is_none()
+        && d.extra.is_empty()
+        && d.filter.is_none()
+        && !d.filtered
+        && !d.with_key
+        && d.topk.is_none()
+        && d.keyed.is_none()
+        // (Every column read: a row made for its reader has the others NULL, a column
+        // block's made row too, a stored one has them all. A mask shorter than the table's
+        // columns leaves the rest out.)
+        && d.need.as_ref().is_none_or(|n| n.len() >= d.missing.len() && n.iter().all(|&x| x))
+}
+
+/// One row of `run_rows_stored`: the stored row `bytes` under `key`, its out-of-line values
+/// read by `fetch` and put back in place of their pointers, appended to `b` without its
+/// header when it is of `width` columns (None). Some: it isn't (written before a column
+/// was added; or of 128 columns and more, its count two bytes): the row with its values
+/// put back, for the caller to make.
+#[inline]
+fn stored_row<'a>(
+    width: usize,
+    key: &[u8],
+    bytes: &'a [u8],
+    fetch: &mut dyn FnMut(&[u8]) -> Result<bytes::Bytes>,
+    b: &mut super::StoredBatch,
+) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+    let row = if crate::storage::toast::has_external(bytes) {
+        std::borrow::Cow::Owned(crate::storage::toast::splice(key, bytes, None, fetch)?)
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
+    let data = match super::scan::row_data_fast(&row) {
+        Some(data) => data,
+        None => super::scan::row_data(&row)?,
+    };
+    if data.first().is_some_and(|&c| c as usize == width) {
+        b.bytes.extend_from_slice(data);
+        b.ends.push(b.bytes.len() as u32);
+        return Ok(None);
+    }
+    Ok(Some(row))
+}
+
+/// `run_rows` of a scan whose reader holds the rows as they are stored (a Sort over an
+/// unfiltered sequential scan, `ExtSort::put_stored`): each row's encoded values, its
+/// header gone and its out-of-line values put back, one after another in a batch's bytes
+/// (`Msg::Stored`); no value is made. A row that isn't of the table's columns (written
+/// before one was added; or of 128 columns and more, its count two bytes) is made with
+/// the missing columns' values and encoded as the others are.
+#[inline(never)]
+fn run_rows_stored(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, stopped: &dyn Fn() -> bool, lazy: &mut LazyBuf) -> bool {
+    let width = d.missing.len();
+    let mut b = super::StoredBatch::default();
+    let (mut over, mut n, mut made, mut err) = (0u32, 0u32, 0u64, None);
+    let fill_passed = scan.passed();
+    while let Some(r) = scan.next_row() {
+        n = n.wrapping_add(1);
+        if n % 1024 == 1023 && stopped() {
+            return false;
+        }
+        over += fill_passed.take() as u32;
+        let put = r.and_then(|(key, bytes)| {
+            if let Some(row) = stored_row(width, key, bytes, &mut |k| lazy.fetch(k), &mut b)? {
+                made += 1;
+                crate::storage::row::encode_row_into(&mut b.bytes, &d.row_with(key, &row, None)?);
+                b.ends.push(b.bytes.len() as u32);
+            }
+            Ok(())
+        });
+        if let Err(e) = put {
+            err = Some(e);
+            break;
+        }
+        if b.ends.len() >= BATCH {
+            STORED_ROWS.fetch_add(b.ends.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if out.send(Msg::Stored(std::mem::take(&mut b), std::mem::take(&mut over))).is_err() {
+                return false;
+            }
+        }
+    }
+    STORED_ROWS.fetch_add(b.ends.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    STORED_MADE.fetch_add(made, std::sync::atomic::Ordering::Relaxed);
+    if !b.ends.is_empty() && out.send(Msg::Stored(b, std::mem::take(&mut over))).is_err() {
         return false;
     }
     scan.credit_all();
@@ -4803,6 +4911,7 @@ impl ParScan {
             tail,
             keyed,
             flat,
+            stored: false,
         };
         let ahead = workers.len() * AHEAD + 1;
         p.workers = workers;
@@ -4834,6 +4943,7 @@ impl ParScan {
             tail: None,
             keyed,
             flat,
+            stored: false,
         }
     }
 
@@ -4904,6 +5014,7 @@ impl ParScan {
             match rx.recv() {
                 Ok(Msg::Rows(rows)) => self.batch = rows.into_iter(),
                 Ok(Msg::Flat(vals, width, over)) => self.batch = rows_of(vals, width as usize, over).into_iter(),
+                Ok(Msg::Stored(..)) => return Err(internal("a scan read by rows sent stored ones")),
                 Ok(Msg::Seg(Seg::Part(p))) => return Ok(Some(Piece::Part(p))),
                 Ok(Msg::Seg(Seg::Rows(rows))) => self.seg = rows.into_iter(),
                 Ok(Msg::Err(e)) => {
@@ -4931,6 +5042,73 @@ impl ParScan {
     /// Whether the scan's rows come as batches `next_flat` hands out whole.
     pub fn flat(&self) -> bool {
         self.flat
+    }
+
+    /// Before the scan's first row: its rows are to be read as they are stored
+    /// (`next_stored`), when it runs on this thread and does nothing to a row but make it
+    /// (`stores`). False: nothing changed.
+    pub fn take_stored(&mut self) -> bool {
+        let fits = self.results.is_empty() && self.jobs.is_none() && self.inline.as_ref().is_some_and(|i| i.cur.is_none() && stores(&i.d));
+        self.stored = fits;
+        fits
+    }
+
+    /// The next batch of the scan's rows as they are stored and the rows read for it (its
+    /// own and those read besides); None: the scan's end. For a scan that said yes to
+    /// `take_stored`, read so from its first row to its last.
+    pub fn next_stored(&mut self) -> Result<Option<(super::StoredBatch, u32)>> {
+        if !self.stored {
+            return Err(internal("a scan that doesn't hand on stored rows was asked for them"));
+        }
+        loop {
+            if self.results.is_empty()
+                && let Some(i) = &mut self.inline
+            {
+                // (As `next_piece`: a slice of the chunk at a time.)
+                let Inline { cur, d, lazy, batch, .. } = &mut **i;
+                if cur.is_none() {
+                    *cur = self.pending.pop_front();
+                    batch.clear();
+                }
+                if let Some(c) = cur {
+                    let (out, rx) = channel();
+                    self.results.push_back(rx);
+                    let mut rd = Reader::new(c, batch, INLINE_SLICE).for_decode(d);
+                    run_rows_stored(&mut rd, out, d, &|| false, lazy);
+                    let done = rd.done;
+                    drop(rd);
+                    if done {
+                        *cur = None;
+                    }
+                }
+            }
+            let Some(rx) = self.results.front() else {
+                return Ok(None);
+            };
+            match rx.recv() {
+                Ok(Msg::Stored(b, over)) => {
+                    let read = b.ends.len() as u32 + over + std::mem::take(&mut self.carry);
+                    return Ok(Some((b, read)));
+                }
+                Ok(Msg::Rows(_) | Msg::Flat(..) | Msg::Seg(_)) => return Err(internal("a scan read as stored sent rows")),
+                Ok(Msg::Err(e)) => {
+                    self.results.clear();
+                    self.pending.clear();
+                    if let Some(i) = &mut self.inline {
+                        i.cur = None;
+                    }
+                    return Err(e);
+                }
+                Ok(Msg::Done(read, skipped)) => {
+                    self.skipped += skipped as usize;
+                    SKIPPED.fetch_add(skipped as u64, std::sync::atomic::Ordering::Relaxed);
+                    self.carry += read;
+                    self.results.pop_front();
+                    self.hand_out();
+                }
+                Err(_) => return Err(internal("a parallel scan worker stopped")),
+            }
+        }
     }
 
     /// The next batch of the scan's rows as its chunk's reader made it: their values side by
@@ -4989,6 +5167,7 @@ impl ParScan {
                     return Ok(Some((vals, width, read)));
                 }
                 Ok(Msg::Seg(_)) => return Err(internal("a scan read by batches sent an aggregation's parts")),
+                Ok(Msg::Stored(..)) => return Err(internal("a scan read by batches sent stored rows")),
                 Ok(Msg::Err(e)) => {
                     self.results.clear();
                     self.pending.clear();
@@ -5097,6 +5276,64 @@ impl crate::storage::batch::WantKeys for KeyWant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `stored_row` hands a row on with its out-of-line values put back: the bytes a reader
+    /// of stored rows holds decode to the row's values, the value asked for by its key
+    /// once. A row with nothing out of line goes as it lies, nothing fetched; one of
+    /// another width is given back for its caller to make. (No statement reaches this with
+    /// a value out of line today: a table that may hold one is read a row at a time,
+    /// `sizing::reads_tracked`.)
+    #[test]
+    fn storedrow_out_of_line_values_are_put_back() {
+        use crate::storage::row::{ROW_HEADER, ROW_HEADER_EXT, decode_row, encode_row, encode_value};
+        use crate::storage::sst::put_varint;
+        use crate::storage::toast::{ValueId, put_pointer, value_key};
+        let big = Value::Text(Arc::from("0123456789".repeat(700).as_str()));
+        let vals = vec![Value::Int4(7), big.clone(), Value::Text(Arc::from("tail")), Value::Null];
+        let mut big_bytes = Vec::new();
+        encode_value(&mut big_bytes, &big);
+        let id = ValueId { xid: 9, seq: 2 };
+        // (The row as it is stored: its header says a value is out of line, a pointer
+        // where the value was.)
+        let mut stored = vec![ROW_HEADER_EXT];
+        put_varint(&mut stored, 9);
+        put_varint(&mut stored, 4);
+        encode_value(&mut stored, &vals[0]);
+        put_pointer(&mut stored, id, big_bytes.len());
+        encode_value(&mut stored, &vals[2]);
+        encode_value(&mut stored, &vals[3]);
+        let mut key = crate::storage::keys::index_prefix(77, 0);
+        crate::storage::keys::put_int_key(&mut key, 5);
+        let mut asked: Vec<Vec<u8>> = Vec::new();
+        let mut b = crate::exec::StoredBatch::default();
+        let given = stored_row(
+            4,
+            &key,
+            &stored,
+            &mut |k: &[u8]| {
+                asked.push(k.to_vec());
+                Ok(bytes::Bytes::from(big_bytes.clone()))
+            },
+            &mut b,
+        )
+        .unwrap();
+        assert!(given.is_none(), "a row of the table's width is handed on");
+        assert_eq!(asked, vec![value_key(&key, id)]);
+        let mut nothing = |_: &[u8]| -> Result<bytes::Bytes> { panic!("nothing is out of line") };
+        let small = vec![Value::Int4(8), Value::Text(Arc::from("small")), Value::Null, Value::Int8(-3)];
+        let mut plain = vec![ROW_HEADER];
+        put_varint(&mut plain, 9);
+        plain.extend_from_slice(&encode_row(&small));
+        assert!(stored_row(4, &key, &plain, &mut nothing, &mut b).unwrap().is_none());
+        let rows: Vec<&[u8]> = b.rows().collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(format!("{:?}", decode_row(rows[0]).unwrap()), format!("{vals:?}"));
+        assert_eq!(format!("{:?}", decode_row(rows[1]).unwrap()), format!("{small:?}"));
+        // (Of another width: given back whole, nothing appended.)
+        let back = stored_row(5, &key, &plain, &mut nothing, &mut b).unwrap();
+        assert_eq!(back.as_deref(), Some(&plain[..]));
+        assert_eq!(b.ends.len(), 2);
+    }
 
     #[test]
     fn first_key_pruning_preserves_two_key_tuplesort() {
