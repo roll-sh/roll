@@ -311,8 +311,8 @@ pub struct Reply {
 
 pub const MAX_REPLIES: usize = 20;
 
-/// Why a person is mailed about a note or a reply (`note_tells.why`): what their own previews
-/// mail setting ([`NoteMail`]) weighs when it goes.
+/// Why a person is mailed (`note_tells.why`): what their own previews mail settings weigh when it
+/// goes ([`NoteMail`] for a note or a reply, `preview_mail` for a failed preview).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     /// A new note on their change, or on the branch they last pushed.
@@ -321,6 +321,9 @@ pub enum Why {
     Thread,
     /// The note or the reply mentions them.
     Mention,
+    /// Their push's preview failed (docs/previews.md, "Told when your push broke its preview"):
+    /// their `preview_mail` decides it, never [`NoteMail`].
+    Failed,
 }
 
 impl Why {
@@ -329,6 +332,7 @@ impl Why {
             Why::Author => "author",
             Why::Thread => "thread",
             Why::Mention => "mention",
+            Why::Failed => "failed",
         }
     }
 
@@ -337,6 +341,7 @@ impl Why {
         match s {
             "author" => Why::Author,
             "mention" => Why::Mention,
+            "failed" => Why::Failed,
             _ => Why::Thread,
         }
     }
@@ -378,11 +383,21 @@ impl NoteMail {
     /// Whether mail told for `why` reaches them.
     pub fn wants(self, why: Why) -> bool {
         match self {
+            // Not mail about notes: `preview_mail` decides it.
+            _ if why == Why::Failed => false,
             NoteMail::All => true,
             NoteMail::Threads => why != Why::Author,
             NoteMail::Off => false,
         }
     }
+}
+
+/// What a one-click unsubscribe link stops (each signs its own scope): one person's mail about
+/// notes, or about their pushes' failed previews, in every project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsubscribe {
+    Notes,
+    Failed,
 }
 
 /// The reply a resolve leaves on the note (roll's Resolve, [`crate::Engine::resolve_note`]).
