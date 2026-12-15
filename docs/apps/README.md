@@ -7119,6 +7119,8 @@ environment of its own, `mcp` (docs/mcp.md, "stdio servers"). roll apps enforces
 
   The operator is refused too. The answer is a 403 that names `PATCH /v1/mcp/upstreams/{id}`.
   That route is how anyone changes what a server runs, and the gateway reviews the change.
+  Making an `mcp-` service, or renaming one to `mcp-`, gets a 403 that names
+  `POST /v1/mcp/upstreams {stdio}` instead, since no server is registered for the name yet.
   rolld's `apps::ForMcp` sets the mark in process on the gateway's own calls, after
   `stdio::narrow`. It's a request extension, never a header, so no client can send it. On a
   fleet, the node that took the request decides, and a verified hop to the service's owner isn't

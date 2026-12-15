@@ -2158,6 +2158,17 @@ Resources:
                 Effect: Allow
                 Action: [application-autoscaling:RegisterScalableTarget, application-autoscaling:DescribeScalableTargets]
                 Resource: "*"
+              # The machines key, to start the fleet builder again when it stopped (deploy.sh
+              # wake_builder). This role already ships any image to production.
+              - Sid: FleetBuilder
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref MachinesKey
+              - Sid: FleetBuilderKey
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt Key.Arn
+                Condition: { StringEquals: { kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com" } }
               - Sid: TaskDefinitions
                 Effect: Allow
                 Action: [ecs:RegisterTaskDefinition, ecs:DescribeTaskDefinition]

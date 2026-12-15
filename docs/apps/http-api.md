@@ -23,8 +23,9 @@ feature/roll-mcp. Change them together.
   services run there, and they run nowhere else. Only the gateway, in process, writes to an
   `mcp-` service or to the `mcp` environment, opens a shell, exec or tunnel into it, or reads
   its files or its variables' values. Anyone else, the operator included, gets a 403 naming
-  `PATCH /v1/mcp/upstreams/{id}`. The same goes for making an `mcp-` service or renaming one to
-  `mcp-`.
+  `PATCH /v1/mcp/upstreams/{id}`. Making an `mcp-` service or renaming one to `mcp-` is refused
+  too, with a 403 that says to register a server with `POST /v1/mcp/upstreams {stdio}` or choose
+  another name.
 - Live streams are server-sent events (`text/event-stream`): each event is `data: <json>`; the
   stream starts with what is already there (`?tail=N` lines) and follows until the client goes.
 

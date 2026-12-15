@@ -92,7 +92,7 @@ fn set(code: &Code, caller: &Caller, t: Target, emoji: &str, on: bool) -> Result
     if !EMOJI.contains(&emoji) {
         return Err(Error::Invalid(format!("a reaction is one of {}", EMOJI.join(", "))));
     }
-    let Some(me) = crate::inbox::person(code, caller)? else { return Err(Error::Forbidden("reactions are a signed-in person's".into())) };
+    let Some(me) = crate::inbox::person(code, caller)? else { return Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::REACTIONS.into())) };
     code.db.sql().write(|c| {
         if on {
             c.execute(
