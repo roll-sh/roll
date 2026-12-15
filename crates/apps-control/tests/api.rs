@@ -2319,8 +2319,8 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     assert!(!trail.to_string().contains("sk-very-secret"), "a value never reaches the trail");
     // Step-up (roll secrets' rule): an admin's session reveals production only after a recent
     // sign-in, refused as secrets refuses it; the operator above never is.
-    let as_ada = |method: &str, uri: String, fresh_until: i64| {
-        let mut r = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+    let as_ada_with = |method: &str, uri: String, fresh_until: i64, body: Option<Value>| {
+        let mut r = Request::builder().method(method).uri(uri).header("content-type", "application/json").body(body.map_or_else(Body::empty, |b| Body::from(b.to_string()))).unwrap();
         r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until, session: "ses_1".into() });
         r.extensions_mut().insert(roll_auth::Operator);
         let api = w.api.clone();
@@ -2329,6 +2329,7 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
             (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
         }
     };
+    let as_ada = |method: &str, uri: String, fresh_until: i64| as_ada_with(method, uri, fresh_until, None);
     let (st, stale) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() - 1).await;
     assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
     assert!(!stale.to_string().contains("sk-very-secret"));
@@ -2337,6 +2338,17 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     for (method, uri) in [("POST", format!("{prod}/shell/sessions")), ("DELETE", prod.clone())] {
         let (st, stale) = as_ada(method, uri, code_sql::now_ms() - 1).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method}: {stale}");
+    }
+    // Nor copied out into another environment, run with in a job, or opened by its firewall.
+    let envs = format!("/v1/apps/services/{id}/environments");
+    for (method, uri, body) in [
+        ("PATCH", format!("{envs}/staging/variables"), json!({ "copy_from": "production", "copy": ["API_KEY"] })),
+        ("PUT", format!("{envs}/tmp"), json!({ "variables_from": "production" })),
+        ("POST", format!("{prod}/jobs"), json!({ "command": "env" })),
+        ("PUT", prod.clone(), json!({ "firewall": [{ "action": "allow", "ips": ["203.0.113.0/24"] }] })),
+    ] {
+        let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body)).await;
+        assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
     }
     let (st, fresh) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() + 60_000).await;
     assert_eq!((st, fresh["API_KEY"].as_str()), (StatusCode::OK, Some("sk-very-secret")), "{fresh}");
@@ -3771,8 +3783,8 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
             let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { folder: false, binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
             Ok(vec![var("PG_URL", "postgres://app:pw@db.roll.test:5432/main", "postgres", "main"), var("BUCKET_URL", "s3://assets", "bucket", "assets")])
         }
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
-            true
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            Ok(true)
         }
     }
     let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Linked)).await;
@@ -8411,8 +8423,8 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
             let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { folder: false, binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
             Ok(vec![var("DATABASE_URL", "postgres://app:pw@127.0.0.1:55432/main", "postgres", "main"), var("REDIS_URL", "redis://default:pw@127.0.0.1:6380", "redis", "cache")])
         }
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
-            true
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            Ok(true)
         }
     }
     let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Linked)).await;
@@ -10460,6 +10472,13 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
         async fn digest_as(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
             Ok(format!("v{}", STAGING.load(Ordering::SeqCst)))
         }
+        // Revealing staging's (a step-up environment) asks the session to confirm it's them.
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, ask: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            match ask.refs.iter().any(|r| r.starts_with("roll://staging/")) {
+                true => Err(apps_control::integrations::StepUp("confirm it's you first: revealing staging's".into()).into()),
+                false => Ok(true),
+            }
+        }
     }
     // The version of staging's folder the bound reference reads.
     static STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -10489,6 +10508,9 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     assert_eq!(call(&w.api, "GET", &base, None).await.1["needs_deploy"], true, "staging's folder moved");
     let (_, vars) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
     assert!(!vars.to_string().contains("postgres://from-secrets"), "never shown: {vars}");
+    // Reading what reveals them (files, a shell) is asked the same step-up, never "you may not".
+    let (st, stale) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
+    assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
     // A rollback across a changed reference puts its maker back with it (roll's own, asking as
     // nobody): read as them again, never as the service, and nothing to re-save.
     let d1 = d["id"].as_str().unwrap().to_string();
@@ -10873,8 +10895,8 @@ async fn secret_values_are_revealed_only_as_roll_secrets_allows() {
                 apps_control::integrations::SecretVar { folder: false, binding: None, name: "SIGNING_KEY".into(), value: "only-for-runtimes".into(), link: None, sensitive: true, plain: false },
             ])
         }
-        async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
-            who.operator
+        async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            Ok(who.operator)
         }
         async fn ensure(&self, _: &str, env: &str) -> anyhow::Result<()> {
             ENSURED.lock().push(env.to_string());
