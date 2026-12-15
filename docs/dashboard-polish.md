@@ -2522,7 +2522,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   lines scroll, as GitHub's does, on every diff: the file's box clips its corners with
   `overflow-clip`, not `hidden` (which made it a scroller the header stuck inside, so never).
 
-## A link to a line of a diff (#LINES)
+## A link to a line of a diff (#2805)
 
 - A line number in a diff is a link to its line (`#diff-<path>:R12`, `L` for the old side), and
   shift-click makes a range (`:R12-R18`), as on GitHub: the address names it without moving the
