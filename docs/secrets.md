@@ -9684,6 +9684,25 @@ rolld's gate resolves the session on every request and carries until when it's f
   change request or a rollback without approval; purging a key's history; deleting the
   environment; a workload identity's rules that would reveal there; and turning step-up off or
   unprotecting the environment, so a stale cookie can't loosen it first.
+- **Writes there:** an overwrite can point an app somewhere else (`DATABASE_URL` at someone else's
+  database), which can be worse than a reveal, so every change of what a key resolves to asks it,
+  in the same window as a reveal: setting a value (one or a batch, a link, a TOTP seed, a decoy),
+  deleting a key or a folder's keys, moving a key, an import of a `.env` file, a promote into the
+  environment (its source is a reveal already), a rollback or a point-in-time restore of it, a
+  backup restored into it, and applying a change request, of whoever applies it, at the apply
+  (with or without its approvals). It's asked in the change's own transaction
+  (`Caller::need_fresh_write` from `write::apply_approved`, which every value write goes through),
+  after the protection's `approval_required` and a request's approvals: only a change that's
+  about to land asks. Changing what a folder imports asks too, and so does opening a secret
+  request there, whose answer is written later as its asker (a registration, above), and renaming
+  the environment, which re-points everything that reads it by its slug at whatever takes the name
+  next, as unprotecting it would. A write that
+  only edits a key's comment, tags or expiry is the same route and the same change as a value's,
+  so it asks as well. Not asked: opening, approving or commenting on a change request (no value
+  moves; the personal values a request carries for its author are written when it's opened, and
+  those ask), roll's own changes whose values no caller chose (a rotation, references rewritten
+  after an environment's rename), and writes in an environment that doesn't ask (unprotected, or
+  protected without step-up under no `step_up_protected`).
 - **Registrations that reveal later, as their maker:** what runs later at the maker's rights with
   no session to ask (the sweep, a product's read), so the session that registers it is asked
   instead, through one check (`Caller::need_registration`): making a sync or editing its target,

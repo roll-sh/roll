@@ -247,6 +247,8 @@ impl Secrets {
     pub fn create_value_request(&self, project: &str, slug: &str, path: &str, n: NewValueRequest, caller: &Caller) -> Result<ValueRequest> {
         let path = names::path(path)?;
         caller.need(Action::Write, &Scope::at(project, slug, &path))?;
+        // Its answer is written later as the asker, with no session to ask then.
+        caller.need_registration(&Scope::at(project, slug, &path), "asking for values that are written as you when they're answered")?;
         let mut keys: Vec<String> = Vec::new();
         for k in n.keys.iter().map(|k| k.trim()) {
             names::key(k)?;

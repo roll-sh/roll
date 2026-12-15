@@ -2,10 +2,14 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import type { NoteRecording } from "@/lib/preview-recording";
-import { noteRecording, sessionRecording } from "@/lib/previews-api";
+import { flowRecording, noteRecording, previewsApi, sessionRecording, type PreviewFlow } from "@/lib/previews-api";
+import { Flows } from "./preview-flows";
 import { NoteReplay, SessionReplay } from "./preview-replay";
 
-vi.mock("@/lib/previews-api", async (orig) => ({ ...(await orig<typeof import("@/lib/previews-api")>()), noteRecording: vi.fn(), sessionRecording: vi.fn() }));
+vi.mock("@/lib/previews-api", async (orig) => {
+  const real = await orig<typeof import("@/lib/previews-api")>();
+  return { ...real, noteRecording: vi.fn(), sessionRecording: vi.fn(), flowRecording: vi.fn(), previewsApi: { ...real.previewsApi, flows: vi.fn() } };
+});
 
 const ORIGIN = "https://web-pr7-shop.preview.roll.site";
 
@@ -117,4 +121,51 @@ it("opens a linked session at its moment, and copies a link to the moment shown"
   await waitFor(() => expect(scrubber).toHaveValue("500"));
   await userEvent.click(screen.getByRole("button", { name: "Copy link" }));
   await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/dashboard/projects/prj_1/previews?session=pvs_1&of=pv_1&at=2500`));
+});
+
+/** A failed flow's row has "Watch the run": it opens the player on the step the flow failed at,
+ * that step marked on the scrubber and current in the timeline with why it failed. */
+it("watches a failed flow's run from the step it failed at", async () => {
+  const failed: PreviewFlow = {
+    id: "pvf_1",
+    name: "checkout",
+    page: "/",
+    steps: [{ click: "#order" }, { text: "Paid" }, "shot"],
+    recorded: [{ click: "#order" }, "shot"],
+    from: { preview: "pv_1", session: `pvs_${"a".repeat(24)}` },
+    by: "ada",
+    at: Date.now(),
+    changed_by: null,
+    changed_at: null,
+    version: 1,
+    to_give: 0,
+    last_run: { preview: "pv_7", head: "cs_abcdef1", at: Date.now(), failed: { step: 2, why: 'text "Paid" isn\'t on the page' }, checkpoints: [{ page: "flow:checkout.1", step: 'text "Paid" isn\'t on the page' }], on_copy: true, recording: true },
+  };
+  vi.mocked(previewsApi.flows).mockResolvedValue({ flows: [failed, { ...failed, id: "pvf_2", name: "signup", last_run: { ...failed.last_run!, recording: false } }], log: [] });
+  vi.mocked(flowRecording).mockResolvedValue({
+    flow: "pvf_1",
+    preview: "pv_7",
+    origin: ORIGIN,
+    recording: {
+      v: 1,
+      path: "/",
+      at: 6000,
+      events: [
+        { k: "snap", t: 0, w: 1280, h: 800, x: 0, y: 0, nodes: [{ i: 1, p: 0, n: "html" }, { i: 2, p: 1, n: "body" }, { i: 3, p: 2, x: "Shop" }] },
+        { k: "step", t: 1000, n: 1 },
+        { k: "click", t: 1010, x: 40, y: 60 },
+        { k: "step", t: 3000, n: 2, why: 'text "Paid" isn\'t on the page' },
+        { k: "error", t: 4000, m: "TypeError: boom" },
+      ],
+    },
+  });
+  render(<Flows projectId="prj_1" />);
+  // Only a run whose recording is kept can be watched.
+  expect(await screen.findAllByRole("button", { name: "Watch the run" })).toHaveLength(1);
+  await userEvent.click(screen.getByRole("button", { name: "Watch the run" }));
+  const scrubber = await screen.findByLabelText("Where in the replay");
+  expect(flowRecording).toHaveBeenCalledWith("prj_1", "pvf_1");
+  await waitFor(() => expect(scrubber).toHaveValue("500"));
+  expect(screen.getByRole("button", { name: "Go to step 2, where it failed" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /^0:03 Step: Step 2: text "Paid" isn't on the page$/ })).toHaveAttribute("aria-current", "true");
 });

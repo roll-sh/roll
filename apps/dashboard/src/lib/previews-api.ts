@@ -937,6 +937,17 @@ export async function sessionRecording(id: string, session: string): Promise<Ses
   return (await res.json()) as SessionRecording;
 }
 
+/** A failed flow's last run's recording (`GET …/flows/{flow}/recording`), with its steps marked,
+ * or `null` when it's gone (its next run replaced it, or the project's sessions' bytes let it go).
+ * Untrusted, for the sandboxed player only. */
+export async function flowRecording(projectId: string, flow: string): Promise<FlowRecording | null> {
+  const res = await fetch(apiUrl(`${project(projectId)}/flows/${encodeURIComponent(flow)}/recording`), withSession({ headers: apiHeaders(), cache: "no-store" }));
+  onApiStatus(res.status);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
+  return (await res.json()) as FlowRecording;
+}
+
 /** The `n`th picture a kept session's replay shows (`GET …/sessions/{session}/pictures/{n}`), as
  * `notePicture`. */
 export async function sessionPicture(id: string, session: string, n: number): Promise<string | null> {
@@ -1160,6 +1171,8 @@ export interface PreviewFlow {
     version?: number;
     /** It failed at a page that asked to sign in, signed out: its service has no sign-in for its flows. */
     needs_sign_in?: boolean;
+    /** Its run's recording is kept (`flowRecording`): it failed on a preview that keeps them. */
+    recording?: boolean;
   } | null;
 }
 
@@ -1209,6 +1222,12 @@ export function flowPage(path: string): { name: string; n: number; engine: FlowE
 /** `GET …/sessions/{session}`. */
 export interface SessionRecording extends ReplayData {
   session: string;
+}
+
+/** `GET …/flows/{flow}/recording`: the preview its run was on, and its recording. */
+export interface FlowRecording extends ReplayData {
+  flow: string;
+  preview: string;
 }
 
 /** A note waiting on roll for its window (`GET …/drafts/{draft}`), as its reviewer's page sent
