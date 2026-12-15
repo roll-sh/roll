@@ -35,6 +35,7 @@ pub mod dls;
 pub mod jwt;
 pub mod mapping;
 pub mod opensearch;
+pub mod patterns;
 pub mod privileges;
 pub mod query;
 pub mod realms;
@@ -1040,24 +1041,22 @@ pub(crate) fn denied_lookup(eff: &Effective, st: &crate::meta::ClusterState, now
     Ok(names.into_iter().map(|n| format!("{n}{selector}")).filter(|n| !eff.allows_index(action, n)).collect())
 }
 
-/// A write an ingest pipeline moved to `index` (`_index`, `reroute`): authorized there as an
-/// index write, as Elasticsearch authorizes each bulk item at the index it finally goes to, and
-/// (`creates`: nothing is there yet) its creation, as an item that creates its index is
-/// ([`check_writes`]), before the index is created.
-pub fn check_moved_write(ctx: &Ctx, index: &str, creates: bool) -> EsResult<()> {
-    const ACTION: &str = "indices:data/write/index";
-    let Some(p) = ctx.principal.get() else { return Ok(()) };
-    if p.is_superuser() {
-        return Ok(());
+/// A write an ingest pipeline moved to `index` (`_index`, `reroute`): authorized there as the
+/// bulk item it is, as Elasticsearch and OpenSearch authorize each item at the index it finally
+/// goes to ([`check_writes`]): its creation (`creates`: nothing is there yet) before the index is
+/// created, the shard action, and the write's own action, an index or a create (`op`).
+///
+/// It was the bare `indices:data/write/index` alone, which `create_doc` holds: a caller who
+/// may only add documents to the destination overwrote the ones there (an index item needs
+/// `…/index:op_type/index`), and a raw `indices:data/write/index` wrote without
+/// `indices:data/write/bulk[s]`, which it can't do when it names the index itself.
+pub fn check_moved_write(ctx: &Ctx, index: &str, creates: bool, op: WriteOp, id: &str, routing: Option<&str>) -> EsResult<()> {
+    let mut item = WriteItem::new(&ctx.state(), index.to_string(), op, id, routing);
+    item.creates = creates;
+    match authorize_writes(ctx, std::slice::from_ref(&item)).pop().flatten() {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    let eff = effective(&file_roles(ctx.cluster), &ctx.state(), p);
-    if creates {
-        let create = if p.os().is_some() { "indices:admin/create" } else { "indices:admin/auto_create" };
-        if !eff.allows_index(create, index) {
-            return Err(denied(p, create, Some(&[index.to_string()])));
-        }
-    }
-    if eff.allows_index(ACTION, index) { Ok(()) } else { Err(denied(p, ACTION, Some(&[index.to_string()]))) }
 }
 
 fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
@@ -1134,6 +1133,10 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             let action = if ctx.api.name() == "create" { "indices:data/write/index" } else { action.as_str() };
             if !eff.allows_index(action, &name) {
                 return Err(denied(p, action, None));
+            }
+            // It runs as a one-item bulk request, a cluster permission there (3.9, observed).
+            if !eff.allows_cluster(BULK) {
+                return Err(denied(p, BULK, None));
             }
             let creates = ctx.api.name() != "delete" && crate::write::resolve_existing(&st, &name).is_none() && matches!(crate::write::write_index_name(&st, &name), Ok(None));
             return if creates && !eff.allows_index("indices:admin/create", &name) { Err(denied(p, "indices:admin/create", None)) } else { Ok(None) };
@@ -1219,6 +1222,11 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             if !eff.allows_index_action(&action) {
                 return Err(denied(p, &action, Some(std::slice::from_ref(&name))));
             }
+            // The bulk it runs as, by name, before its item: a raw `…/write/delete` with
+            // `…/write/bulk[s]` deletes nothing (9.5.5, observed for all three).
+            if !eff.allows_index_action(BULK) {
+                return Err(denied(p, BULK, None));
+            }
             let op = match ctx.api.name() {
                 "delete" => WriteOp::Delete,
                 "create" => WriteOp::Create,
@@ -1245,10 +1253,22 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         Scope::Index => {
             let targets = request_indices(ctx);
             let denied_on: Vec<String> = targets.into_iter().filter(|i| !eff.allows_index(&action, i)).collect();
-            if denied_on.is_empty() { Ok(None) } else { Err(denied(p, &action, Some(&denied_on))) }
+            if !denied_on.is_empty() {
+                return Err(denied(p, &action, Some(&denied_on)));
+            }
+            // An update writes through a one-item bulk request too: the bulk by name, after its
+            // own action (9.5.5, observed).
+            if ctx.api.name() == "update" && !eff.allows_index_action(BULK) {
+                return Err(denied(p, BULK, None));
+            }
+            Ok(None)
         }
     }
 }
+
+/// The bulk request every write runs as: Elasticsearch authorizes it by name (some role grants
+/// it on some index), OpenSearch as a cluster permission.
+const BULK: &str = "indices:data/write/bulk";
 
 /// The `indices:admin/refresh` a `refresh=true` by-query request runs as its caller once its
 /// documents are written (Elasticsearch's `AbstractAsyncBulkByScrollAction` refreshes with the
@@ -1428,8 +1448,11 @@ const RESTRICTED_READS: [&str; 6] = [dls::READ, "indices:data/read/get", "indice
 /// field, or puts an indexed field under one's name, decides what a restriction on it
 /// matches. It reads a field by the name its query gives, and a name that isn't a field's own
 /// path (a pass-through leaf's bare name, a field alias) reads another field once one is
-/// mapped over it. And its query reads two index settings ([`RESTRICTION_SETTINGS`]). A
-/// caller whose own reads of the index are under a restriction changes none of the three.
+/// mapped over it, by a mapping update or by a write's dynamic mapping
+/// ([`RuntimeGuard::check_dynamic`]). It reads a field as the field is mapped: its analyzers,
+/// what it indexes of a value, what is copied into it. And its query reads index settings
+/// ([`RESTRICTION_SETTINGS`]). A caller whose own reads of the index are under a restriction
+/// changes none of these: its mapping changes only add fields ([`changed`]).
 /// Which fields its restriction reads isn't asked: a script, another runtime field's script
 /// or a pattern reaches fields its text doesn't name. A caller that reads every document is
 /// asked nothing. Elasticsearch has no such rule (a role that holds `manage` beside its query
@@ -1437,18 +1460,34 @@ const RESTRICTED_READS: [&str; 6] = [dls::READ, "indices:data/read/get", "indice
 /// interceptors for callers under document level security ([`AliasAuth`]).
 pub struct RuntimeGuard(Option<dls::ReadSecurity>);
 
-/// The index settings a query reads when it is built, a restriction's too: the fields a
-/// `query_string`, `simple_query_string`, `multi_match` or `more_like_this` with no fields
-/// of its own reads, and whether `query_string` takes a term a field can't parse for no match.
-pub const RESTRICTION_SETTINGS: [&str; 2] = ["index.query.default_field", "index.query_string.lenient"];
+/// The index settings that decide what a restriction matches. A query reads two when it is
+/// built: the fields a `query_string`, `simple_query_string`, `multi_match` or
+/// `more_like_this` with no fields of its own reads, and whether `query_string` takes a term
+/// a field can't parse for no match. The two pipelines rewrite every later document before it
+/// is indexed, the fields a restriction reads among them. With them, every key under
+/// [`RESTRICTION_ANALYSIS`]: a restriction's `match` analyzes its text with the index's
+/// analyzers, so a stop word, a synonym or another tokenizer decides what it finds.
+pub const RESTRICTION_SETTINGS: [&str; 4] = ["index.query.default_field", "index.query_string.lenient", "index.default_pipeline", "index.final_pipeline"];
 
-/// What a mapping change does to what a restriction reads ([`moved`]).
+/// The prefix of the analysis settings ([`RESTRICTION_SETTINGS`]).
+pub const RESTRICTION_ANALYSIS: &str = "index.analysis.";
+
+/// What a mapping change does to what a restriction reads ([`moved`], [`changed`]).
 enum Moved {
     /// A runtime field (by the name a search sees) that has an indexed field under its name
     /// and had none.
     UnderRuntime(String),
     /// A name an indexed field answered to, which another field answers to now.
     Name(String),
+    /// A pass-through container, new or of a raised priority, that outranks the one a name
+    /// is read through: its next leaf of that name takes the name.
+    Outranks(String, String),
+    /// A field that was mapped and is mapped another way now.
+    Changed(String),
+    /// A new field that copies its values into a field that was mapped.
+    CopiesInto(String, String),
+    /// A new dynamic template whose fields copy their values somewhere.
+    CopyingTemplate(String),
 }
 
 impl Moved {
@@ -1456,6 +1495,10 @@ impl Moved {
         match self {
             Moved::UnderRuntime(n) => format!("{verb} a field under runtime field [{n}]"),
             Moved::Name(n) => format!("{verb} a field over the name [{n}], which another field answers to"),
+            Moved::Outranks(c, x) => format!("{verb} pass-through object [{c}] with a higher priority than [{x}], whose fields names are read through"),
+            Moved::Changed(p) => format!("{verb} field [{p}] another way than it is mapped (a caller under a restriction only adds fields)"),
+            Moved::CopiesInto(f, t) => format!("{verb} field [{f}], which copies into field [{t}]"),
+            Moved::CopyingTemplate(n) => format!("{verb} dynamic template [{n}], whose fields copy their values into another"),
         }
     }
 }
@@ -1482,16 +1525,22 @@ impl RuntimeGuard {
         )
     }
 
-    /// The first of [`RESTRICTION_SETTINGS`] that `settings` names, set or reset (with or
-    /// without the `index.` prefix).
-    fn restriction_setting(settings: &crate::meta::settings::Settings) -> Option<&'static str> {
-        RESTRICTION_SETTINGS.into_iter().find(|k| settings.keys().any(|s| s == k || k.strip_prefix("index.") == Some(s.as_str())))
+    /// The first setting of `settings` (in name order, with the `index.` prefix) that is one
+    /// of [`RESTRICTION_SETTINGS`] or under [`RESTRICTION_ANALYSIS`], set or reset, with or
+    /// without the prefix.
+    fn restriction_setting(settings: &crate::meta::settings::Settings) -> Option<String> {
+        settings
+            .keys()
+            .map(|k| if k.starts_with("index.") { k.clone() } else { format!("index.{k}") })
+            .filter(|k| RESTRICTION_SETTINGS.contains(&k.as_str()) || k.starts_with(RESTRICTION_ANALYSIS))
+            .min()
     }
 
     /// A settings update of `index`: a caller whose reads of it are restricted sets none of
-    /// the settings its restriction's query reads ([`RESTRICTION_SETTINGS`]). A role's
-    /// `must_not` over a `query_string` with no fields would otherwise show every document
-    /// once `index.query.default_field` names a field no document holds.
+    /// the settings that decide what its restriction matches ([`RESTRICTION_SETTINGS`], the
+    /// analysis settings). A role's `must_not` over a `query_string` with no fields would
+    /// otherwise show every document once `index.query.default_field` names a field no
+    /// document holds, and a `match` once its word is a stop word of the search analyzer.
     pub fn check_settings(&self, index: &str, update: &crate::meta::settings::Settings) -> EsResult<()> {
         match Self::restriction_setting(update).filter(|_| self.restricted(index)) {
             Some(k) => Err(Self::refused(index, &format!("sets [{k}]"))),
@@ -1499,13 +1548,39 @@ impl RuntimeGuard {
         }
     }
 
-    /// What the settings of a create's or a rollover's own body say that a restriction's
-    /// query reads (`None`: nothing), for [`Self::check_created`].
-    pub fn body_setting(settings: &crate::meta::settings::Settings) -> Option<&'static str> {
-        Self::restriction_setting(settings).map(|k| match k {
-            "index.query.default_field" => "creates the index with [index.query.default_field] set",
-            _ => "creates the index with [index.query_string.lenient] set",
-        })
+    /// What the settings of a create's or a rollover's own body say that decides what a
+    /// restriction matches (`None`: nothing), for [`Self::check_created`].
+    pub fn body_setting(settings: &crate::meta::settings::Settings) -> Option<String> {
+        Self::restriction_setting(settings).map(|k| format!("creates the index with [{k}] set"))
+    }
+
+    /// What a create's or a rollover's own body says that a caller under a restriction may
+    /// not ([`Self::body_runtime`], [`Self::body_setting`]), for [`Self::check_created`].
+    pub fn body_refused(mappings: Option<&crate::json::Map>, settings: &crate::meta::settings::Settings) -> Option<String> {
+        Self::body_runtime(mappings).map(str::to_string).or_else(|| Self::body_setting(settings))
+    }
+
+    /// A write's dynamic mapping update of `idx`, `merged` the mapping it would leave, asked
+    /// inside the cluster update that merges it ([`crate::write::apply_dynamic_update`]). A
+    /// writer whose reads of the index are under a restriction maps nothing that moves what a
+    /// name reads ([`moved`]): a pass-through object's new leaf of a higher priority than the
+    /// leaf its bare name reads takes the name, for every reader of the index, and a
+    /// restriction on the name then reads a field only the writer's documents hold. The write
+    /// is refused and maps nothing. A leaf that takes no name is the writer's to map, and a
+    /// writer that reads every document maps as on Elasticsearch.
+    pub fn check_dynamic(&self, cluster: &Cluster, st: &crate::meta::ClusterState, idx: &crate::meta::IndexMeta, merged: &crate::mapping::Mapping) -> EsResult<()> {
+        if !self.restricted(&idx.name) {
+            return Ok(());
+        }
+        // A dynamic update only adds fields, and none at a path that names a field already:
+        // without a runtime field or a pass-through leaf no name can move.
+        if idx.mapping.runtime.is_empty() && idx.mapping.passthrough_leaves().is_empty() {
+            return Ok(());
+        }
+        match moved(cluster, st, idx, Some(&idx.mapping), &std::sync::Arc::new(merged.clone()))? {
+            Some(m) => Err(Self::refused(&idx.name, &m.what("writes"))),
+            None => Ok(()),
+        }
     }
 
     /// A mapping update of `idx` as it was sent, before it is parsed (what its body says is
@@ -1544,7 +1619,9 @@ impl RuntimeGuard {
     /// restriction's own rule, so they hold for fields no property path spells: a field
     /// alias, a sub-field a type makes (`pattern_text`'s `template_id`), a `flattened`
     /// field's key, and a pass-through leaf's bare name, which a field or an alias of that
-    /// path, or a leaf of a higher priority, takes over.
+    /// path, or a leaf of a higher priority, takes over. And the update only adds fields
+    /// ([`changed`]): it changes no field that was mapped, copies nothing into one, and maps
+    /// no pass-through object over the one a name is read through.
     pub fn check_update(&self, cluster: &Cluster, st: &crate::meta::ClusterState, idx: &crate::meta::IndexMeta, merged: &crate::mapping::Mapping) -> EsResult<()> {
         if !self.restricted(&idx.name) {
             return Ok(());
@@ -1559,7 +1636,7 @@ impl RuntimeGuard {
         if *merged == *idx.mapping {
             return Ok(());
         }
-        match moved(cluster, st, idx, Some(&idx.mapping), &std::sync::Arc::new(merged.clone()))? {
+        match changed(cluster, st, idx, &idx.mapping, &std::sync::Arc::new(merged.clone()))? {
             Some(m) => Err(Self::refused(&idx.name, &m.what("maps"))),
             None => Ok(()),
         }
@@ -1583,18 +1660,21 @@ impl RuntimeGuard {
     }
 
     /// An index the request made (a create, a rollover from `from`), with `body` what its own
-    /// mappings say of runtime fields ([`Self::body_runtime`]) or its own settings of what a
-    /// restriction's query reads ([`Self::body_setting`]), and `own_mappings` the mappings it
-    /// sent. For a caller whose reads of the new index are restricted:
+    /// mappings say of runtime fields or its own settings of what decides a restriction's
+    /// matches ([`Self::body_refused`]), `own_mappings` the mappings it sent, and `templates`
+    /// the mapping the same request makes without them (`None`: that index couldn't be made).
+    /// For a caller whose reads of the new index are restricted:
     /// - its own body defines no runtime field or runtime dynamic template, and sets none
-    ///   of [`RESTRICTION_SETTINGS`];
-    /// - its own mappings leave no indexed field under a runtime field's name, a template's
-    ///   included (the restriction would read the indexed field, which no document holds, in
-    ///   the runtime field's place): decided on the field table of the index as made, as
-    ///   [`Self::check_update`] decides it;
-    /// - its own mappings map no field that takes part in a contest for a name
-    ///   ([`contested`]): a field or an alias at a pass-through leaf's bare name, a leaf
-    ///   whose bare name another field has, a template's included.
+    ///   of [`RESTRICTION_SETTINGS`] or the analysis settings;
+    /// - its own mappings are to the templates' what a mapping update is to an index's
+    ///   ([`Self::check_update`], [`changed`]): they leave no indexed field under a runtime
+    ///   field's name, move no name a template's field answers to, map no pass-through object
+    ///   over the one such a name is read through, map no field of the templates another
+    ///   way, and copy nothing into one. What the body maps beside the templates' fields is
+    ///   the caller's.
+    ///
+    /// Without `templates`, the first rule and the name's are asked of the index as made
+    /// alone ([`moved`], [`contested`]).
     ///
     /// The reads of a rollover's new index are those of the index it rolls over from: a role
     /// that names only the alias (or the data stream) has no entry for the new index's name
@@ -1603,7 +1683,17 @@ impl RuntimeGuard {
     /// What an index or component template alone gives the index isn't the caller's: writing
     /// one with runtime fields is refused for a restricted caller ([`Self::check_template`]),
     /// so a template's are an unrestricted administrator's, as on Elasticsearch.
-    pub fn check_created(&self, cluster: &Cluster, st: &crate::meta::ClusterState, from: Option<&str>, idx: &crate::meta::IndexMeta, body: Option<&'static str>, own_mappings: Option<&crate::json::Map>) -> EsResult<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_created(
+        &self,
+        cluster: &Cluster,
+        st: &crate::meta::ClusterState,
+        from: Option<&str>,
+        idx: &crate::meta::IndexMeta,
+        body: Option<&str>,
+        own_mappings: Option<&crate::json::Map>,
+        templates: Option<&std::sync::Arc<crate::mapping::Mapping>>,
+    ) -> EsResult<()> {
         if !self.restricted(&idx.name) && !from.is_some_and(|f| self.restricted(f)) {
             return Ok(());
         }
@@ -1611,6 +1701,12 @@ impl RuntimeGuard {
             return Err(Self::refused(&idx.name, what));
         }
         let Some(own) = own_mappings else { return Ok(()) };
+        if let Some(templates) = templates {
+            return match changed(cluster, st, idx, templates, &idx.mapping)? {
+                Some(m) => Err(Self::refused(&idx.name, &m.what("creates the index with"))),
+                None => Ok(()),
+            };
+        }
         if let Some(m) = moved(cluster, st, idx, None, &idx.mapping)? {
             return Err(Self::refused(&idx.name, &m.what("creates the index with")));
         }
@@ -1642,7 +1738,7 @@ impl RuntimeGuard {
         if after.runtime != before.runtime {
             return Err(Self::refused(stream, "changes the data stream's runtime fields"));
         }
-        match moved(cluster, st, write, Some(&std::sync::Arc::new(before.clone())), &std::sync::Arc::new(after.clone()))? {
+        match changed(cluster, st, write, &std::sync::Arc::new(before.clone()), &std::sync::Arc::new(after.clone()))? {
             Some(m) => Err(Self::refused(stream, &m.what("maps"))),
             None => Ok(()),
         }
@@ -1654,17 +1750,55 @@ impl RuntimeGuard {
     /// they match, written by others too, and the caller's restriction on those would read
     /// its script. The cluster privilege to write templates doesn't change that; a caller
     /// with no role query writes them as before. Nor does it write one that sets a setting
-    /// a restriction's query reads ([`RESTRICTION_SETTINGS`]), by the same reasoning.
+    /// that decides what a restriction matches ([`RESTRICTION_SETTINGS`], the analysis
+    /// settings), by the same reasoning.
     pub fn check_template(ctx: &Ctx, name: &str, mappings: Option<&crate::json::Map>, settings: Option<&crate::meta::settings::Settings>) -> EsResult<()> {
-        let Some(what) = Self::body_runtime(mappings).or_else(|| settings.and_then(Self::body_setting)) else { return Ok(()) };
+        let Some(what) = Self::body_runtime(mappings).map(str::to_string).or_else(|| settings.and_then(Self::body_setting)) else { return Ok(()) };
         if !dls::ReadSecurity::of(ctx).is_some_and(|sec| sec.restricts_documents_somewhere()) {
             return Ok(());
         }
         let what = what.replace("creates the index with", "defines").replace("] set", "]");
         Err(EsError::security(
             403,
-            format!("template [{name}] {what}, and the caller reads documents under a document restriction (a role's query): what a restriction reads (a runtime field, a setting its query reads) is a template's to define for a caller that reads every document"),
+            format!("template [{name}] {what}, and the caller reads documents under a document restriction (a role's query): what a restriction reads (a runtime field, a setting that decides what it matches) is a template's to define for a caller that reads every document"),
         ))
+    }
+}
+
+/// The gate of a client's write ([`crate::write::MappingGate`]): its principal's
+/// authorization to update the mapping, and, for a writer under a document restriction, what
+/// its document's dynamic update may map ([`RuntimeGuard::check_dynamic`]). Every write a
+/// client makes carries one: a document, a bulk item, an update, a by-query's or a reindex's
+/// write, a pipeline's result, into an index or a data stream.
+pub struct WriteGate<'a, 'c> {
+    ctx: &'a Ctx<'c>,
+    /// Whether the mapping update itself is authorized here (an update's isn't asked).
+    auto_put: bool,
+}
+
+impl<'a, 'c> WriteGate<'a, 'c> {
+    /// An index request's gate.
+    pub fn of(ctx: &'a Ctx<'c>) -> Self {
+        WriteGate { ctx, auto_put: true }
+    }
+
+    /// The gate of an update's write: the updated document's dynamic update is checked, the
+    /// `auto_put` authorization isn't (it wasn't for an update before either).
+    pub fn of_update(ctx: &'a Ctx<'c>) -> Self {
+        WriteGate { ctx, auto_put: false }
+    }
+}
+
+impl crate::write::MappingGate for WriteGate<'_, '_> {
+    fn authorize(&self, idx: &crate::meta::IndexMeta) -> EsResult<()> {
+        match self.auto_put {
+            true => check_mapping_update(self.ctx, idx),
+            false => Ok(()),
+        }
+    }
+
+    fn merged(&self, st: &crate::meta::ClusterState, cur: &crate::meta::IndexMeta, merged: &crate::mapping::Mapping) -> EsResult<()> {
+        RuntimeGuard::of(self.ctx).check_dynamic(self.ctx.cluster, st, cur, merged)
     }
 }
 
@@ -1713,6 +1847,94 @@ fn moved(
     let mut names: Vec<&String> = before.aliases.keys().filter(|n| !before.fields.contains_key(*n)).collect();
     names.sort();
     Ok(names.into_iter().find(|n| read(&before, n).is_some_and(|was| read(&after, n).as_deref() != Some(was.as_str()))).map(|n| Moved::Name(n.clone())))
+}
+
+/// What the mapping `after` changes in what a restriction reads, against `before`, beyond
+/// adding fields: a caller under a restriction only adds. In order:
+///
+/// - what [`moved`] finds: an indexed field under a runtime field's name, a name that reads
+///   another field;
+/// - a pass-through container, new or of a raised priority, that outranks the container a
+///   bare name is read through in `before`. It needs no leaf yet: the next document that
+///   carries one (the caller's own write, or anyone's) gives it the name;
+/// - a field of `before` mapped another way: its analyzers (a restriction's `match` reads
+///   the search analyzer), what it indexes of a value (`ignore_above`, `null_value`, a
+///   normalizer), its multi-fields, what it copies. Any parameter, so one made updatable
+///   later is covered;
+/// - a new field that copies its values into a field of `before`, and a new dynamic
+///   template whose fields copy theirs anywhere: later documents then index another field's
+///   values into the one a restriction reads.
+fn changed(
+    cluster: &Cluster,
+    st: &crate::meta::ClusterState,
+    idx: &crate::meta::IndexMeta,
+    before: &std::sync::Arc<crate::mapping::Mapping>,
+    after: &std::sync::Arc<crate::mapping::Mapping>,
+) -> EsResult<Option<Moved>> {
+    use crate::mapping::{Mapper, MapperRef, ObjectMapper};
+    if let Some(m) = moved(cluster, st, idx, Some(before), after)? {
+        return Ok(Some(m));
+    }
+    // The container each bare name is read through in `before`: the leaf of the highest
+    // priority, unless a field or an alias of that path, or a runtime field, has the name.
+    let mut through: std::collections::BTreeMap<String, (i64, String)> = Default::default();
+    for (priority, bare, full) in before.passthrough_leaves() {
+        if before.runtime_answers(&bare) || matches!(before.lookup(&bare), Some(MapperRef::Field(_) | MapperRef::Alias(_))) {
+            continue;
+        }
+        let container = full.strip_suffix(bare.as_str()).map(|c| c.trim_end_matches('.').to_string()).unwrap_or_default();
+        let best = through.entry(bare).or_insert((priority, container.clone()));
+        if priority > best.0 {
+            *best = (priority, container);
+        }
+    }
+    if !through.is_empty() {
+        let was = before.passthrough_containers();
+        let mut now = after.passthrough_containers();
+        now.sort_by(|a, b| a.1.cmp(&b.1));
+        for (priority, path) in now {
+            if was.contains(&(priority, path.clone())) {
+                continue;
+            }
+            if let Some((_, (_, under))) = through.iter().find(|(_, (p, c))| *c != path && priority > *p) {
+                return Ok(Some(Moved::Outranks(path, under.clone())));
+            }
+        }
+    }
+    fn first_changed(before: &ObjectMapper, after: &ObjectMapper, prefix: &str) -> Option<String> {
+        for (k, was) in &before.children {
+            let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+            match (was, after.children.get(k)) {
+                (Mapper::Object(o), Some(Mapper::Object(o2))) => {
+                    if let Some(p) = crate::stack::maybe_grow(|| first_changed(o, o2, &path)) {
+                        return Some(p);
+                    }
+                }
+                (Mapper::Field(f), Some(Mapper::Field(g))) if f == g => {}
+                (Mapper::Alias(a), Some(Mapper::Alias(b))) if a == b => {}
+                _ => return Some(path),
+            }
+        }
+        None
+    }
+    if let Some(path) = first_changed(&before.root, &after.root, "") {
+        return Ok(Some(Moved::Changed(path)));
+    }
+    for (path, m) in after.field_paths() {
+        let MapperRef::Field(f) = m else { continue };
+        if f.copy_to.is_empty() || before.lookup(&path).is_some() {
+            continue;
+        }
+        if let Some(target) = f.copy_to.iter().find(|t| matches!(before.lookup(t), Some(MapperRef::Field(_)))) {
+            return Ok(Some(Moved::CopiesInto(path, target.clone())));
+        }
+    }
+    let templates = |m: &crate::mapping::Mapping| m.dynamic_templates.clone().unwrap_or_default();
+    let had = templates(before);
+    if let Some(t) = templates(after).into_iter().find(|t| t.mapping.contains_key("copy_to") && !had.contains(t)) {
+        return Ok(Some(Moved::CopyingTemplate(t.name)));
+    }
+    Ok(None)
 }
 
 /// The first field the request's own mappings (`own`, as sent) map into a contest for a name
@@ -1832,13 +2054,93 @@ fn refuse_updates(ctx: &Ctx, p: &Principal, items: &[WriteItem], out: &mut [Opti
 /// (some role grants `indices:data/write/bulk` on some index, as `index`, `delete`, `write` and
 /// `all` do and a raw `…/write/update` or `…/write/delete` doesn't), on OpenSearch as a cluster
 /// permission (`cluster_composite_ops`). A 403 naming the bulk otherwise, as both answer (9.5.5
-/// and 3.9, observed).
+/// and 3.9, observed). Its items are authorized one by one after it ([`authorize_writes`]).
 pub fn authorize_bulk_request(ctx: &Ctx) -> EsResult<()> {
-    const BULK: &str = "indices:data/write/bulk";
+    authorize_by_name(ctx, BULK)
+}
+
+/// `slices=auto` on a by-query request or a reindex: the request counts its source's shards as
+/// its caller (`BulkByScrollParallelizationHelper`: a `_search_shards` of the indices it
+/// names), before it searches them. On Elasticsearch `indices:admin/shards/search_shards` on
+/// one of them is enough (`read`, `view_index_metadata`, `manage` and `all` hold it; a raw
+/// `indices:data/read/search` doesn't), and the 403 names every index when none has it; on
+/// OpenSearch every index needs it (`indices_all` holds it, `read` and `crud` don't). 9.5.5 and
+/// 3.9, observed. A number of slices asks for nothing.
+pub fn authorize_search_shards(ctx: &Ctx, exprs: &[String]) -> EsResult<()> {
+    const ACTION: &str = "indices:admin/shards/search_shards";
+    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(()) };
+    let st = ctx.state();
+    let eff = effective(&file_roles(ctx.cluster), &st, p);
+    let mut names: Vec<String> = Vec::new();
+    for expr in exprs {
+        let name = try_authz_name(expr, ctx.now_ms)?;
+        if crate::meta::resolve::is_wildcard(&name) || name == "_all" {
+            names.extend(crate::meta::resolve::resolve(&st, std::slice::from_ref(&name), &crate::meta::resolve::IndicesOptions::LENIENT_EXPAND_OPEN, ctx.now_ms)?);
+        } else {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names.dedup();
+    let held = names.iter().filter(|n| eff.allows_index(ACTION, n)).count();
+    let allowed = if p.os().is_some() { held == names.len() } else { held > 0 || names.is_empty() };
+    if allowed { Ok(()) } else { Err(denied(p, ACTION, Some(&names))) }
+}
+
+/// The scroll a delete or update by query reads its next batch with, as its caller: on
+/// Elasticsearch by the action's name (some role grants `indices:data/read/scroll` on some
+/// index: `read` and `all` do, a raw `indices:data/read/search` doesn't), on OpenSearch as a
+/// cluster permission (`cluster_composite_ops_ro`). A 403 naming the scroll otherwise, once the
+/// first batch is written, as both answer (9.5.5 and 3.9, observed).
+pub fn authorize_scroll(ctx: &Ctx) -> EsResult<()> {
+    authorize_by_name(ctx, SCROLL)
+}
+
+const SCROLL: &str = "indices:data/read/scroll";
+
+/// A scroll's next page (`GET`/`POST _search/scroll`), as Elasticsearch 9.5.5 authorizes it
+/// (`RBACEngine.authorizeIndexAction` for a scroll, observed): the caller's roles as they are
+/// now must grant `indices:data/read/scroll` by name on some index, whatever indices the scroll
+/// reads. So a role taken away since the scroll was opened ends it at the next page (403, the
+/// scroll left where it was: the page comes once the role is back), `read` on another index
+/// continues it, and a raw `indices:data/read/search` alone opens a scroll it can't continue.
+/// An API key needs it in its own descriptors and its owner's roles. Whose scroll it is comes
+/// after ([`crate::search::contexts::owner_of`]: anyone else's is the 404 of no such context).
+/// An OpenSearch-flavor cluster's check is the plugin's cluster permission (`authorize_action`).
+pub fn authorize_scroll_page(ctx: &Ctx) -> EsResult<()> {
+    match ctx.principal.get() {
+        Some(p) if p.os().is_none() => authorize_scroll(ctx),
+        _ => Ok(()),
+    }
+}
+
+/// The answer to a `_search/scroll` whose id doesn't parse. Elasticsearch's authorization reads
+/// the id (does it name local indices?), and its failure there is the request's denial for
+/// anyone, the superuser too: a 403 naming the scroll action, the parse error its cause.
+/// Without a principal, and on OpenSearch, the parse error itself (400).
+pub fn unparsed_scroll_id(ctx: &Ctx, cause: EsError) -> EsError {
+    match ctx.principal.get() {
+        Some(p) if p.os().is_none() => denied(p, SCROLL, None).caused_by(cause),
+        _ => cause,
+    }
+}
+
+/// `DELETE _search/scroll/_all` (the path's, the body's, or among a list's ids): the cluster
+/// action `cluster:admin/indices/scroll/clear_all` on Elasticsearch (`manage`, `all`), where a
+/// clear by id needs no privilege. An OpenSearch-flavor cluster's is `authorize_action`'s.
+pub fn authorize_clear_all_scrolls(ctx: &Ctx) -> EsResult<()> {
+    const CLEAR_ALL: &str = "cluster:admin/indices/scroll/clear_all";
+    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser() && p.os().is_none()) else { return Ok(()) };
+    if effective(&file_roles(ctx.cluster), &ctx.state(), p).allows_cluster(CLEAR_ALL) { Ok(()) } else { Err(denied(p, CLEAR_ALL, None)) }
+}
+
+/// An action a by-query request performs as its caller that names no index: granted on some
+/// index (Elasticsearch), or a cluster permission (OpenSearch).
+fn authorize_by_name(ctx: &Ctx, action: &str) -> EsResult<()> {
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(()) };
     let eff = effective(&file_roles(ctx.cluster), &ctx.state(), p);
-    let allowed = if p.os().is_some() { eff.allows_cluster(BULK) } else { eff.allows_index_action(BULK) };
-    if allowed { Ok(()) } else { Err(denied(p, BULK, None)) }
+    let allowed = if p.os().is_some() { eff.allows_cluster(action) } else { eff.allows_index_action(action) };
+    if allowed { Ok(()) } else { Err(denied(p, action, None)) }
 }
 
 /// Elasticsearch's checks of the writes of a request whose own action was authorized by name
@@ -1875,24 +2177,43 @@ impl<'a> BatchWrites<'a> {
 fn check_writes(p: &Principal, eff: &Effective, items: &[WriteItem]) -> Vec<Option<EsError>> {
     const AUTO_CREATE: &str = "indices:admin/auto_create";
     const SHARD: &str = "indices:data/write/bulk[s]";
-    // OpenSearch: an index a write creates needs `indices:admin/create`; then the shard action
-    // and the item's own action, both named in one 403.
+    // OpenSearch: an index a write creates needs `indices:admin/create`. Then a shard's writes
+    // are one request, authorized as one: the shard action and the action of each kind of item
+    // in it. Every item of the request fails on any of them missing, all named in one 403 (the
+    // shard action, then the items' as they come), so an index item beside a delete the caller
+    // may not make isn't written either (3.9, observed for `_bulk` and for a by-query's writes).
     if let Some(id) = p.os() {
-        return items
+        let mut out: Vec<Option<EsError>> = items
             .iter()
             .map(|it| {
-                let names = std::slice::from_ref(&it.name);
-                if it.creates && !eff.allows_index("indices:admin/create", &it.name) {
-                    audit::access_denied(p, "indices:admin/create", Some(names));
-                    return Some(opensearch::denied(p, id, "indices:admin/create"));
-                }
-                let missing: Vec<&str> = [SHARD, it.op.base_action()].into_iter().filter(|a| !eff.allows_index(a, &it.name)).collect();
-                (!missing.is_empty()).then(|| {
-                    audit::access_denied(p, &missing.join(", "), Some(names));
-                    opensearch::denied(p, id, &missing.join(", "))
+                (it.creates && !eff.allows_index("indices:admin/create", &it.name)).then(|| {
+                    audit::access_denied(p, "indices:admin/create", Some(std::slice::from_ref(&it.name)));
+                    opensearch::denied(p, id, "indices:admin/create")
                 })
             })
             .collect();
+        let mut requests: Vec<(&(String, u32), Vec<&'static str>)> = Vec::new();
+        for it in items.iter().zip(&out).filter(|(_, denied)| denied.is_none()).map(|(it, _)| it) {
+            let actions = match requests.iter_mut().find(|(s, _)| *s == &it.shard) {
+                Some((_, a)) => a,
+                None => {
+                    requests.push((&it.shard, vec![SHARD]));
+                    &mut requests.last_mut().expect("pushed").1
+                }
+            };
+            if !actions.contains(&it.op.base_action()) {
+                actions.push(it.op.base_action());
+            }
+        }
+        for (i, it) in items.iter().enumerate() {
+            let Some((_, actions)) = requests.iter().find(|(s, _)| out[i].is_none() && *s == &it.shard) else { continue };
+            let missing: Vec<&str> = actions.iter().copied().filter(|a| !eff.allows_index(a, &it.name)).collect();
+            if !missing.is_empty() {
+                audit::access_denied(p, &missing.join(", "), Some(std::slice::from_ref(&it.name)));
+                out[i] = Some(opensearch::denied(p, id, &missing.join(", ")));
+            }
+        }
+        return out;
     }
     let mut out: Vec<Option<EsError>> = items
         .iter()
@@ -2512,12 +2833,12 @@ fn denied(p: &Principal, action: &str, indices: Option<&[String]>) -> EsError {
         _ => ("", who(p)),
     };
     let on = indices.map(|i| format!(" on indices [{}]", i.join(","))).unwrap_or_default();
-    let by = privileges::granted_by(action, indices.is_none());
-    let grant = if by.is_empty() {
-        String::new()
-    } else {
-        format!(", this action is granted by the {} privileges [{}]", if indices.is_none() { "cluster" } else { "index" }, by.join(","))
-    };
+    // The privileges that grant the action, by what the action is: an index action refused by
+    // its name alone (a composite request's, a by-query's bulk and scroll) lists the index
+    // privileges too, as Elasticsearch does.
+    let by_cluster = if indices.is_none() { privileges::granted_by(action, true) } else { Vec::new() };
+    let (kind, by) = if by_cluster.is_empty() { ("index", privileges::granted_by(action, false)) } else { ("cluster", by_cluster) };
+    let grant = if by.is_empty() { String::new() } else { format!(", this action is granted by the {kind} privileges [{}]", by.join(",")) };
     EsError::security(403, format!("action [{action}]{towards} is unauthorized for {who}{on}{grant}"))
 }
 
@@ -2839,6 +3160,12 @@ mod tests {
             denied(&p, "indices:data/read/search", Some(&["i".to_string()])).reason(),
             "action [indices:data/read/search] is unauthorized for user [u] with effective roles [a,b] on indices [i], this action is granted by the index privileges [read,all]"
         );
+        // An index action refused by its name alone: the index privileges that grant it.
+        assert_eq!(
+            denied(&p, "indices:data/write/bulk", None).reason(),
+            "action [indices:data/write/bulk] is unauthorized for user [u] with effective roles [a,b], this action is granted by the index privileges [create_doc,create,delete,index,write,all]"
+        );
+        assert_eq!(denied(&p, "indices:data/read/scroll", None).reason(), "action [indices:data/read/scroll] is unauthorized for user [u] with effective roles [a,b], this action is granted by the index privileges [read,all]");
     }
 
     #[test]

@@ -401,7 +401,24 @@ pub fn scroll(ctx: &Ctx) -> EsResult<Reply> {
     let Some(id) = id else {
         return Err(EsError::action_request_validation(&["scrollId is missing".into()]));
     };
+    // Elasticsearch's order: the request is read (a keep-alive that isn't a time is the REST
+    // layer's 400), then authorized, then run (a keep-alive past the limit, whose scroll it is).
+    if let Some(k) = &ka {
+        TimeValue::parse(k, "scroll")?;
+    }
+    authorize_page(ctx, &id)?;
     Reply::ok(scroll_by(ctx, &id, ka.as_deref())?)
+}
+
+/// Authorizes the next page of this cluster's scroll `id` for the request's caller, by its
+/// roles as they are now ([`crate::xpack::security::authorize_scroll_page`]); an id that
+/// doesn't parse is the denial Elasticsearch answers
+/// ([`crate::xpack::security::unparsed_scroll_id`]).
+pub(crate) fn authorize_page(ctx: &Ctx, id: &str) -> EsResult<()> {
+    if let Err(e) = check_scroll_id(id) {
+        return Err(crate::xpack::security::unparsed_scroll_id(ctx, e));
+    }
+    crate::xpack::security::authorize_scroll_page(ctx)
 }
 
 /// The next page of this cluster's scroll `id` (kept alive `ka` longer), rendered.

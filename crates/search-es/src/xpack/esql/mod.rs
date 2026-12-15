@@ -701,11 +701,11 @@ pub fn async_get(ctx: &Ctx) -> EsResult<Reply> {
     let id = ctx.path_param("id").unwrap_or_default();
     // An id that doesn't decode is a bad request, before any lookup.
     async_results::check_id(id)?;
-    let Some(e) = crate::xpack::async_results::get_own(ctx, id, Kind::Esql)? else { return Err(not_found(id)) };
-    if let Some(k) = ctx.query("keep_alive") {
-        let ms = crate::units::TimeValue::parse(k, "keep_alive")?.as_millis();
-        ctx.cluster.xpack.results.touch(id, ctx.now_ms.saturating_add(ms));
-    }
+    // Parsed before the lookup: 400 for one that doesn't parse, whatever the id. The answer
+    // keeps the expiry the query was stored with, as Elasticsearch's does.
+    let keep_alive = ctx.query("keep_alive").map(|k| crate::units::TimeValue::parse(k, "keep_alive")).transpose()?.map_or(-1, |t| t.as_millis());
+    let Some(mut e) = crate::xpack::async_results::get_own(ctx, id, Kind::Esql)? else { return Err(not_found(id)) };
+    async_results::move_expiry(ctx, id, &mut e, keep_alive);
     let out = e.response.as_object().cloned().unwrap_or_default();
     Reply::ok(with_id(id, false, &out))
 }

@@ -4,7 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { codeApi, isNotFound } from "@/lib/code-api";
 import { linesHash, parseLines, splitLine } from "@/lib/line-spec";
 import { useModal } from "../use-modal";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 
 const MAX_RESULTS = 50;
 /** Without a paths endpoint, walk at most this many directories. */

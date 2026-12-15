@@ -3,6 +3,7 @@ import { ArrowLeft, Database, ExternalLink, GitMergeConflict, ListOrdered, Memor
 import { usePollLoop } from "@/lib/use-poll-loop";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
+import { confirmAction } from "@/components/confirm-dialog";
 import { useWorkspace } from "@/lib/workspace-store";
 import { codeApi, type Blocker, type Change, type ChangeState, type Compare, type Lane, type LandResult, type Repo, type Status, type Verdict } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
@@ -397,7 +398,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     {busy === "enqueue-urgent" ? <span className="shimmer">Queueing…</span> : "Urgent"}
                   </button>
                 )}
-                {canLand && (
+                {/* A writer's (the API refuses anyone else's land or queue). */}
+                {canLand && writer && (
                   <button
                     onClick={() => (queuePolicy ? enqueue() : land("land", () => codeApi.landChange(c.id)))}
                     // Landing again conflicts again until a new revision is on top of the branch.
@@ -457,7 +459,10 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             {c.state === "landed" && c.landed_as && (
               <p className={`rise mt-4 px-4 py-2.5 text-[13px] text-muted ${sheet}`}>
                 Landed on <span className="font-mono text-fg">{r.default_branch}</span> as{" "}
-                <span className="font-mono text-fg">{shortId(c.landed_as)}</span>.
+                <Link href={`/${r.full_name}/changeset/${encodeURIComponent(c.landed_as)}`} className="font-mono text-fg hover:text-accent">
+                  {shortId(c.landed_as)}
+                </Link>
+                .
               </p>
             )}
             {landed?.status === "queued" && c.state === "queued" && (
@@ -647,7 +652,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     </ul>
                   </Part>
                 )}
-                <PreviewPart change={c} busy={busy} run={run} />
+                <PreviewPart change={c} busy={busy} run={run} writer={writer} />
                 {c.state !== "landed" && c.state !== "closed" && (
                   <Part title="Search this pull request">
                     <CodeSearch repo={r.full_name} rev={c.head} defaultBranch={r.default_branch} placeholder="Search this pull request…" />
@@ -680,9 +685,18 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           Mark as draft
                         </button>
                       )}
-                      <button onClick={() => run("close", () => codeApi.closeChange(c.id))} disabled={busy !== null} className={btn}>
-                        <X className="size-3.5" /> Close pull request
-                      </button>
+                      {/* A writer's (the API refuses anyone else), asked first: there's no reopening. */}
+                      {writer && (
+                        <button
+                          onClick={async () => {
+                            if (await confirmAction(`Close #${c.number}? It can't be reopened: its branch pushed again opens a new pull request.`, { action: "Close", danger: true })) run("close", () => codeApi.closeChange(c.id));
+                          }}
+                          disabled={busy !== null}
+                          className={btn}
+                        >
+                          <X className="size-3.5" /> Close pull request
+                        </button>
+                      )}
                     </div>
                     {queuePolicy && admin && canLand && (
                       <div>
@@ -821,7 +835,7 @@ function ChecksPart({
   );
 }
 
-function PreviewPart({ change, busy, run }: { change: Change; busy: string | null; run: ReturnType<typeof useAction>["run"] }) {
+function PreviewPart({ change, busy, run, writer }: { change: Change; busy: string | null; run: ReturnType<typeof useAction>["run"]; writer: boolean }) {
   const p = change.preview;
   const open = change.state !== "landed" && change.state !== "closed";
   if (p?.environment)
@@ -888,13 +902,12 @@ function PreviewPart({ change, busy, run }: { change: Change; busy: string | nul
               )}
             </ul>
           )}
-          <button
-            onClick={() => run("preview-delete", () => codeApi.deletePreview(change.id))}
-            disabled={busy !== null}
-            className={btn}
-          >
-            <Trash2 className="size-3.5" /> Delete preview
-          </button>
+          {/* Making and deleting a preview are a writer's (the API refuses anyone else). */}
+          {writer && (
+            <button onClick={() => run("preview-delete", () => codeApi.deletePreview(change.id))} disabled={busy !== null} className={btn}>
+              <Trash2 className="size-3.5" /> Delete preview
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-3">
@@ -902,7 +915,7 @@ function PreviewPart({ change, busy, run }: { change: Change; busy: string | nul
             A preview runs this pull request from <span className="font-mono">roll.toml</span> with its own branch of the
             repo&apos;s Postgres and Redis, and scales to zero when idle.
           </p>
-          {open && (
+          {open && writer && (
             <button onClick={() => run("preview", () => codeApi.createPreview(change.id))} disabled={busy !== null} className={btn}>
               {busy === "preview" ? <span className="shimmer">Creating…</span> : "Create preview"}
             </button>

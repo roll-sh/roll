@@ -744,6 +744,13 @@ into the list in the same transaction (on the whole family).
 - roll's MCP server sets the marks after each call's answer (`mark_flow` in roll-mcp: only it has
   the answer parsed), through `Access::mark`. A person's session is never marked (a person, not an
   agent), and the operator's own connection holds no grant.
+- roll code's own MCP server (`/v1/code/mcp`) serves owner tokens (`rlc_…`), which aren't grants:
+  it keeps the same two marks per token in control.db, set by the same rules for roll code's tools
+  (except that a read of a public repo's content doesn't set `private`: only data that isn't public
+  can leave), and refuses (`403 flow_guard`) what the guard would ask about here, since it has no approvals to
+  wait on; the refusal says to connect through `/v1/mcp` with a scoped token. The policy's
+  `flow_guard` (`off` turns it off) and `flow_guard_acts` decide there too (docs/code/mcp.md,
+  "Flow guard").
 
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
 are never parsed for it.
@@ -774,6 +781,15 @@ tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flo
   that uses the approval). The call's row then names the approval, as a remembered rule's does.
   `remember` is refused on such an approval: the rules allow the call already, so a rule would add
   nothing.
+- The person sees what goes out. An upstream's tool call's approval keeps `{tool, arguments}`: the
+  arguments the agent sends, redacted as any request's body is (a secret-named field redacted,
+  strings cut at 2 KiB), and the access page shows them as the agent's own words. The request hash
+  binds the exact arguments. A chat card or mail about it keeps only their keys and each one's
+  length (`redacts_body: ["arguments"]` on the call's catalogue row), as a SQL body's.
+- A tool the guard can hold takes the `approval` argument whatever the token's rules say
+  ([Approvals](#approvals)), and a fronted roll code tool waits like roll's own: its ask answers
+  `approval_pending` with a `retry` carrying `approval`, which the gate's message names (an MCP
+  client can't send `X-Roll-Approval`; a plain HTTP call is told that header).
 - A hop to an owner carries the first node's decision: the owner doesn't ask again.
 - roll's own quiet work for a grant (an MCP Events delivery, a completion) is refused rather than
   asked, as every ask of it is.
@@ -820,7 +836,9 @@ halves off). A call that is egress with both marks says so instead.
 Add the server by its URL. The client finds roll's authorization server, registers itself, and
 opens the browser on roll's consent screen. There you see the client, choose what it may do (a
 preset, then any narrowing), and approve. The client gets a one-hour access token and a refresh
-token.
+token. Rules that could `reveal` or `admin` anything (an `ask` too) are given only by a session
+that signed in or confirmed it's you in the last two hours: otherwise "Confirm it's you" first
+(docs/permissions.md, "Step-up").
 
 ```sh
 # Claude Code
@@ -1217,7 +1235,16 @@ What was decided, and why (2026-12-02):
     - **What it installed is reviewed.** The upstream's `stdio.packages` is `{deployment,
       digest, installed: [{name, version, provenance}], missing_signatures, changes}`; `changes`
       is `{added, removed, changed}` against what the deployment before it installed (`error`
-      instead of `digest` when the record couldn't be read). Each tool the gateway lists from a
+      instead of `digest` when the record couldn't be read). The record is read with the bearer
+      made for the deployment that's live alone: for a moment after a switch, apps' router still
+      serves the deployment before it, whose instances hold the previous bearer, and its record
+      would be taken for the new one's. A read that may work later (the bridge unreachable,
+      refusing roll's bearer, or answering an error, as can happen while the deployment takes
+      over) isn't kept as its answer: `packages` stays the deployment before it's, with `unread`
+      (`{deployment, tries, since, next, error}`), and it's read again on a message after `next`,
+      from 2 s and doubling to 30 s. After 5 failed reads over 5 minutes at least, `error` is kept
+      until the next redeploy. A record that was read and isn't one (or is over the cap) is kept
+      as `error` at once. Each tool the gateway lists from a
       stdio server is marked with that digest (`_meta["roll/packages"]`, never offered to an
       agent), and a tool's pin hashes it (`roll_access::upstreams::PACKAGES_META`). So a
       deployment that installed anything else holds every tool as `changed` until it's reviewed
@@ -1353,6 +1380,14 @@ and finds a pinned tool, prompt or resource changed or gone, or something new, i
 - **`notifications/tools/list_changed`** (and prompts', when it was asked for) on every open
   `subscriptions/listen`, the operator's too: the count of what was told is in the store, and each
   listen compares it every few seconds, on any node.
+
+A held tool isn't unknown to an agent that would be offered it: a `tools/call` of its name (or a
+search-mode run of it) answers the route's `held` text as a tool error (`code: "held"`: "tracker's
+create_issue changed since it was reviewed: it's held until an operator reviews it again"), and
+`roll_find_tools` ranks held tools with the rest and says when one it matched is held
+(`structuredContent.held`) rather than answering the next best name. An unknown name's "did you
+mean" never names a delete or a deploy (a model follows it unread), so a held `create_issue` is
+never turned into its upstream's `delete_issue`.
 
 Only what's listed is read: an upstream nobody lists or calls isn't read, and tells nothing until
 it is. An `oauth` upstream is read in each person's own lane, and the claims make that one alert.
@@ -3003,7 +3038,12 @@ every action where its body decides (a `build` makes an apps update a deploy), a
 makes it admin, and any product's rules when it lends or copies another product's resource. The operator's tools and a token's plainly allowed
 ones drop it (92 → 73 KB of what a model reads with every product on when a connection never
 asks; per tool since 2026-11-25, so a token that reads freely and asks before deleting carries it
-on its deletes only). A fronted set's tools (roll code's) take it wherever any tool could. An approval runs exactly the request it was asked for (same method, path
+on its deletes only). A fronted set's tools (roll code's) take it wherever any tool could. With
+the policy's `flow_guard: ask`, the [flow guard](#flow-guard) counts too: a tool that can send data
+out (`Tool::egress`, a fronted set's open-world tool that isn't read-only, a write or deploy to a
+roll code repo, an upstream's tool not pinned `read`) or that needs one of `flow_guard_acts` keeps
+it. A fronted tool's refusal by the gate reads as roll's own tools' do (`approval_pending`, its
+`retry`, where to widen the token). An approval runs exactly the request it was asked for (same method, path
 and body), once, and asking the same thing again waits on the same approval rather than making
 another. `access_wait_approval` waits for a decision without running anything. A denied call
 fails with the user's reason.
@@ -3096,7 +3136,9 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
   rotate on every use, and a used one fails; a connection expires 30 days after its last refresh.
 - `scope` (`read-only`, `agent`, `project`, `development`, `previews`, `full`) picks the preset the
   consent screen starts from. The user decides what's granted, and the consent screen is the only
-  place a connection's rules come from: a client can't widen them.
+  place a connection's rules come from: a client can't widen them. A consent or a step-up whose
+  rules `reveal` or `admin` on any product (or reach roll secrets' step-up environments) needs a
+  fresh session, 403 `reauth_required` otherwise (`Access::needs_step_up`).
 - Each connection is a grant: it's listed with its client, last use and rules, and revoking it ends
   every token it has, at once.
 - Step-up (SEP-835): when an OAuth connection's own rules refuse a tool call and adding one rule

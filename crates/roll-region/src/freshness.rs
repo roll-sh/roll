@@ -1,7 +1,7 @@
 //! What a read-region node may serve now (docs/secrets/multi-region.md, 4.2), on its own
 //! monotonic clock: no clock is compared between machines.
 
-use crate::{FRESH_FOR, MAX_STALE};
+use crate::{FRESH_FOR, MAX_STALE, VALUES_MAX_STALE};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,9 @@ pub struct Freshness {
     /// Home `seq`s past the replica's, ascending, each with when it was first asked about.
     seen: VecDeque<(u64, Instant)>,
     replica: Option<u64>,
+    /// The newest home `seq` seen, and when it was first seen: a home whose beacon stopped moving
+    /// leaves nothing to be behind, so values ask that it moved lately ([`Freshness::check_values`]).
+    newest: Option<(u64, Instant)>,
 }
 
 impl Freshness {
@@ -60,6 +63,9 @@ impl Freshness {
     /// answer never stretches the window.
     pub fn confirm(&mut self, seq: u64, asked: Instant) {
         self.confirmed = Some(self.confirmed.map_or(asked, |c| c.max(asked)));
+        if self.newest.is_none_or(|(s, _)| seq > s) {
+            self.newest = Some((seq, asked));
+        }
         let newer = self.seen.back().map_or(self.replica.is_none_or(|r| seq > r), |(s, _)| seq > *s);
         if newer && self.seen.len() < SEEN_MAX {
             self.seen.push_back((seq, asked));
@@ -86,6 +92,24 @@ impl Freshness {
             return Err(Refusal::Behind);
         }
         Ok(Position { seq, stale })
+    }
+
+    /// Whether this node serves values from its replica at `now` (docs/secrets.md, "In several
+    /// regions": phase 2's bound on revocation): [`Freshness::check`], and the replica within
+    /// [`VALUES_MAX_STALE`] of the home, which moved within it. A revocation the home committed
+    /// is in every beacon `seq` after it, so a replica that has every `seq` this node saw over
+    /// [`VALUES_MAX_STALE`] ago has it within that, plus a beat and an ask; a home whose beacon
+    /// stopped moving while it answers (its beat stalled) is no proof of anything, so values
+    /// wait for it.
+    pub fn check_values(&self, now: Instant) -> Result<Position, Refusal> {
+        let at = self.check(now)?;
+        if at.stale > VALUES_MAX_STALE {
+            return Err(Refusal::Behind);
+        }
+        match self.newest {
+            Some((_, first)) if now.saturating_duration_since(first) <= VALUES_MAX_STALE => Ok(at),
+            _ => Err(Refusal::Behind),
+        }
     }
 }
 
@@ -119,6 +143,32 @@ mod tests {
         // An older ask answered late doesn't move the window back.
         f.confirm(70, s(1));
         assert_eq!(f.check(s(79)), Ok(Position { seq: 69, stale: Duration::from_secs(9) }));
+    }
+
+    #[test]
+    fn values_need_the_replica_within_seconds_of_a_home_whose_beacon_moves() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut f = Freshness::default();
+        f.confirm(1, s(0));
+        f.replica(1);
+        assert!(f.check_values(s(0)).is_ok());
+        // The home moves on (a revocation inside seq 2): the replica lags 4 s, then 6 s.
+        f.confirm(2, s(1_000));
+        assert_eq!(f.check_values(s(5_000)).map(|p| p.seq), Ok(1));
+        for t in 2..=6 {
+            f.confirm(t + 1, s(t * 1_000));
+        }
+        assert_eq!(f.check_values(s(6_001)), Err(Refusal::Behind), "values stop past 5 s behind");
+        assert!(f.check(s(6_001)).is_ok(), "metadata goes on to 60 s");
+        f.replica(7);
+        assert!(f.check_values(s(6_001)).is_ok());
+        // The beacon stops moving while the home still answers: values stop, metadata doesn't.
+        for t in 7..=12 {
+            f.confirm(7, s(t * 1_000));
+        }
+        assert_eq!(f.check_values(s(12_000)), Err(Refusal::Behind));
+        assert!(f.check(s(12_000)).is_ok());
     }
 
     #[test]

@@ -151,6 +151,19 @@ describe("DiffViewer: a gap's lines, twenty at a time", () => {
   });
 });
 
+describe("DiffViewer: a link to a comment", () => {
+  it("opens at the thread a notification's #<comment id> names", async () => {
+    window.history.replaceState(null, "", "#cmt_target");
+    const t = thread({ id: "thr_far", body: "here" });
+    t.comments[0] = { ...t.comments[0], id: "cmt_target" };
+    view([thread({ id: "thr_other" }), t]);
+    expect(await screen.findByText("here")).toBeInTheDocument();
+    expect(document.getElementById("thread-thr_far")!.className).toContain("border-accent");
+    expect(document.getElementById("thread-thr_other")!.className).not.toContain("border-accent");
+    window.history.replaceState(null, "", "#");
+  });
+});
+
 describe("DiffViewer: Viewed", () => {
   it("folds a file marked Viewed, counts it, and remembers it for the pull request", async () => {
     localStorage.clear();

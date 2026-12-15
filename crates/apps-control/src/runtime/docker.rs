@@ -2692,16 +2692,21 @@ pub struct DockerBuilder {
     /// Each builder's layouts, each held by the build that uses it: two builds of a project at
     /// once never write to one layout.
     held: Mutex<HashMap<String, Vec<Arc<tokio::sync::Mutex<()>>>>>,
+    /// Its runtime's [`HOME_LABEL`] (`key=value`), known from where the layouts are: on the images
+    /// it builds and the scanner's containers. None without layouts (a test's builder).
+    home_label: Option<String>,
 }
 
 impl DockerBuilder {
     pub fn new(at_once: usize) -> DockerBuilder {
-        DockerBuilder { slots: tokio::sync::Semaphore::new(at_once), reserved: tokio::sync::Semaphore::new(1), scanner: Default::default(), layouts: None, held: Default::default() }
+        DockerBuilder { slots: tokio::sync::Semaphore::new(at_once), reserved: tokio::sync::Semaphore::new(1), scanner: Default::default(), layouts: None, held: Default::default(), home_label: None }
     }
 
     /// Images into the daemon through a loopback registry from layouts under `dir` (the
     /// runtime's [`layouts_beside`] its scratch directory, which removes a project's with it).
     pub fn with_layouts(mut self, dir: PathBuf) -> DockerBuilder {
+        // Beside the scratch directory ([`layouts_beside`]), so the runtime's home is its parent.
+        self.home_label = dir.parent().map(|home| format!("{HOME_LABEL}={}", home.display()));
         self.layouts = Some(dir);
         self
     }
@@ -2968,6 +2973,9 @@ impl Builder for DockerBuilder {
                 }
             }
             cmd.args(["--tag", &job.tag, "--label", &format!("{LABEL}={}", job.service), "--label", &format!("{LABEL}.deployment={}", job.deployment)]);
+            if let Some(home) = &self.home_label {
+                cmd.args(["--label", home]);
+            }
             if let Some(t) = &job.target {
                 cmd.args(["--target", t]);
             }
@@ -3069,7 +3077,7 @@ impl Builder for DockerBuilder {
     }
 
     async fn scan(&self, image: &str, service: &str, log: &LogSink) -> anyhow::Result<Option<super::Scanned>> {
-        let (found, sbom) = self.scanner.scan(image, service, |n| log.line(n)).await?;
+        let (found, sbom) = self.scanner.scan(image, service, self.home_label.as_deref(), |n| log.line(n)).await?;
         Ok(Some(super::Scanned { scanner: super::scan::SCANNER.to_string(), found, sbom }))
     }
 

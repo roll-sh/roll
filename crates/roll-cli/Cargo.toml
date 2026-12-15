@@ -33,7 +33,9 @@ apps-build.workspace = true
 # `roll apps cp`: files to and from an instance as tar (Docker's `docker cp`).
 tar.workspace = true
 # `roll deploy --local-image`: an image's layers gzipped before they go up, as `docker push` does.
-flate2.workspace = true
+# zlib-rs, as search-server (a dev-dependency) turns on: the release and the tests gzip a pushed
+# layer with one backend, so its digest is the one the tests see (review 28).
+flate2 = { workspace = true, features = ["zlib-rs"] }
 agent-proto.workspace = true
 libc.workspace = true
 # `roll gateway`: the standalone model gateway.
@@ -148,6 +150,9 @@ s3-server.workspace = true
 s3-store.workspace = true
 # `tests/secrets.rs`: roll secrets in process.
 roll-secrets.workspace = true
+# `tests/secrets.rs`: a read region's spooled reveals, merged at the home, verified offline.
+roll-region.workspace = true
+roll-keyring.workspace = true
 # `tests/secrets.rs`: a fake Google's identity tokens.
 # `tests/search.rs` runs the `roll` binary against an in-process search control plane.
 search-control.workspace = true

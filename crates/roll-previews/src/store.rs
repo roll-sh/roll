@@ -274,6 +274,28 @@ CREATE TABLE IF NOT EXISTS mask_bases (
     claim_until INTEGER NOT NULL,
     PRIMARY KEY (kind, parent, name)
 );
+-- A seeded base (`seed.base`; Neon's and Supabase's seeded parents): the project's seed run once,
+-- at the default branch's head, into a branch of each of a preview's data resources (`branches`,
+-- JSON [`SeedBranch`]), which previews whose seed inputs match branch from instead of seeding.
+-- `digest` is what it was seeded from (the inputs, the masked bases or parents, trust), `lineage`
+-- the same without the inputs and masked bases (a newer one of a lineage replaces it), `inputs`
+-- the seed's inputs' digest alone. `making` while one converge makes it (until `claim_until`),
+-- then `ready`; `bytes` and `usd_month` what its branches hold, read again by the leader.
+CREATE TABLE IF NOT EXISTS seed_bases (
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    lineage TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    inputs TEXT NOT NULL,
+    branches TEXT NOT NULL,
+    state TEXT NOT NULL,
+    made_at INTEGER NOT NULL,
+    claim_until INTEGER NOT NULL,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    usd_month REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, name)
+);
 -- A page someone refused at a head (Chromatic's Deny), with why: the review fails until a new
 -- head or an accept; an accept of the page clears it, as a refusal clears the page's accept.
 CREATE TABLE IF NOT EXISTS visual_page_refusals (
@@ -1136,6 +1158,43 @@ pub enum BaseClaim {
     Make { name: String },
     /// Another converge is making one: mask this branch itself meanwhile.
     Busy,
+}
+
+/// One data resource's branch in a seeded base: what it was made from (`from`, a masked base's
+/// ref; empty: the parent itself) and its ref (empty until it's made).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SeedBranch {
+    pub kind: Kind,
+    pub parent: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub r#ref: String,
+}
+
+/// What [`Store::claim_seed_base`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SeedClaim {
+    /// Branch each resource from its branch here.
+    Ready { name: String, branches: Vec<SeedBranch> },
+    /// Make one named so (and say [`Store::seed_base_ready`]).
+    Make { name: String },
+    /// Another converge is making it.
+    Busy,
+}
+
+/// A seeded base's row, as the leader's sweep reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeedBaseRow {
+    pub project_id: String,
+    pub name: String,
+    pub lineage: String,
+    pub repo: String,
+    pub inputs: String,
+    pub branches: Vec<SeedBranch>,
+    pub ready: bool,
+    pub made_at: i64,
+    pub claim_until: i64,
 }
 
 /// A restore point (`…/restore-points`): the preview's data saved as it was, to put back later.
@@ -2878,6 +2937,102 @@ impl Store {
             })
             .filter_map(|(_, name, r#ref, _, _)| Some((name, r#ref?)))
             .collect())
+    }
+
+    /// The seeded base of `project` keyed `digest`: the newest ready one to branch from; else, if
+    /// no converge is making one, a claim on making one now (a new name each time, so nothing a
+    /// failed or lapsed one left is found again), held until `now + hold_ms`, for `branches`
+    /// (their refs empty); else nothing (another is making it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_seed_base(&self, project: &str, digest: &str, lineage: &str, repo: &str, inputs: &str, branches: &[SeedBranch], hold_ms: i64) -> Result<SeedClaim> {
+        let now = self.now_ms()?;
+        let planned = serde_json::to_string(branches).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| {
+            let ready: Option<(String, String)> = c
+                .query_row("SELECT name, branches FROM seed_bases WHERE project_id = ? AND digest = ? AND state = 'ready' ORDER BY made_at DESC LIMIT 1", params![project, digest], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((name, branches)) = ready {
+                return Ok(SeedClaim::Ready { name, branches: serde_json::from_str(&branches).unwrap_or_default() });
+            }
+            let making: Option<String> = c.query_row("SELECT name FROM seed_bases WHERE project_id = ? AND digest = ? AND state = 'making' AND claim_until > ?", params![project, digest, now], |r| r.get(0)).optional()?;
+            if making.is_some() {
+                return Ok(SeedClaim::Busy);
+            }
+            let name = format!("{}{}-{now}", crate::SEED_BASE_PREFIX, &digest[..digest.len().min(8)]);
+            c.execute(
+                "INSERT INTO seed_bases (project_id, name, digest, lineage, repo, inputs, branches, state, made_at, claim_until) VALUES (?, ?, ?, ?, ?, ?, ?, 'making', ?, ?) ON CONFLICT (project_id, name) DO NOTHING",
+                params![project, name, digest, lineage, repo, inputs, planned, now, now + hold_ms],
+            )?;
+            Ok(SeedClaim::Make { name })
+        })
+    }
+
+    /// The seeded base `name` is made: previews whose seed inputs match branch from `branches`.
+    pub fn seed_base_ready(&self, project: &str, name: &str, branches: &[SeedBranch]) -> Result<()> {
+        let now = self.now_ms()?;
+        let made = serde_json::to_string(branches).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| c.execute("UPDATE seed_bases SET branches = ?, state = 'ready', made_at = ? WHERE project_id = ? AND name = ?", params![made, now, project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// Let go of the claim on making the seeded base `name` (its seed failed): nobody waits on it,
+    /// the next preview makes another, and the leader's sweep deletes what it left.
+    pub fn release_seed_base(&self, project: &str, name: &str) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE seed_bases SET claim_until = 0 WHERE project_id = ? AND name = ? AND state = 'making'", params![project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// The seeded base `name` is being deleted: no preview branches from it any more.
+    pub fn retire_seed_base(&self, project: &str, name: &str) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE seed_bases SET state = 'going', claim_until = 0 WHERE project_id = ? AND name = ?", params![project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// Forget the seeded base `name` (its branches were deleted).
+    pub fn drop_seed_base(&self, project: &str, name: &str) -> Result<()> {
+        self.db.write(|c| c.execute("DELETE FROM seed_bases WHERE project_id = ? AND name = ?", params![project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// Every seeded base (of `project`, or all), newest first.
+    pub fn seed_bases(&self, project: Option<&str>) -> Result<Vec<SeedBaseRow>> {
+        // A handful a project: read whole.
+        let rows: Vec<SeedBaseRow> = self.db.read(|c| {
+            c.query("SELECT project_id, name, lineage, repo, inputs, branches, state, made_at, claim_until FROM seed_bases ORDER BY made_at DESC", params![], |r| {
+                Ok(SeedBaseRow {
+                    project_id: r.get(0)?,
+                    name: r.get(1)?,
+                    lineage: r.get(2)?,
+                    repo: r.get(3)?,
+                    inputs: r.get(4)?,
+                    branches: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    ready: r.get::<_, String>(6)? == "ready",
+                    made_at: r.get(7)?,
+                    claim_until: r.get(8)?,
+                })
+            })
+        })?;
+        Ok(rows.into_iter().filter(|row| project.is_none_or(|p| p == row.project_id)).collect())
+    }
+
+    /// What the seeded base `name`'s branches hold now (the leader reads it).
+    pub fn set_seed_base_usage(&self, project: &str, name: &str, bytes: i64, usd_month: f64) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE seed_bases SET bytes = ?, usd_month = ? WHERE project_id = ? AND name = ?", params![bytes, usd_month, project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// What `project`'s seeded bases hold: (bytes, a month asleep), counted in its usage with its
+    /// previews' branches.
+    pub fn seed_base_usage(&self, project: &str) -> Result<(i64, f64)> {
+        let rows: Vec<(i64, f64)> = self.db.read(|c| c.query("SELECT bytes, usd_month FROM seed_bases WHERE project_id = ?", params![project], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        Ok(rows.into_iter().fold((0, 0.0), |(b, u), (x, y)| (b + x, u + y)))
+    }
+
+    /// Whether `r#ref` is `kind:parent`'s masked base to branch from now (a seeded base made on
+    /// one that isn't any more is replaced by the next preview).
+    pub fn mask_base_current(&self, kind: Kind, parent: &str, r#ref: &str, fresh_since: i64) -> Result<bool> {
+        let known: Option<String> = self.db.read(|c| c.query_row("SELECT name FROM mask_bases WHERE kind = ? AND parent = ? AND ref = ? AND state = 'ready'", params![kind.as_str(), parent, r#ref], |r| r.get(0)).optional())?;
+        Ok(known.is_some() && !self.old_mask_bases(kind, parent, fresh_since)?.iter().any(|(_, x)| x == r#ref))
     }
 
     /// Every data parent that has a masked base.
