@@ -2543,6 +2543,36 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   picker, which brought base-ui's combobox and floating-ui) is `request-review.tsx`, loaded only
   with the page a writer works on. Its budget goes from 1,120 KiB to 990 (946 now).
 
+## A pull request's timeline (#2816)
+
+- The conversation interleaves, by time, each push after the first ("Revision 3 pushed", its
+  changes a click away: the revision picked and the diff brought up), each review (who, what verdict,
+  on which revision, a link to its card) and how it ended (landed as, closed), as GitHub's timeline
+  does (`lib/change-timeline.ts`, `components/code/timeline.tsx`; the conversation takes `events`).
+  Labels, draft and the queue keep only their latest state, so they aren't in it yet.
+
+## The twenty-ninth review's fixes (#2818)
+
+- A part of the diff that ends at the head (a revision picked, Since your review) takes comments on
+  its new side only (`compose.newSideOnly`): the server anchors an old-side comment at the merge
+  base, which isn't that part's old side.
+- Line links: a followed link opens only the file it names (`reveal` carries its path), so a click
+  in another file afterwards marks without a jump; the link a page followed or made is followed
+  once per page (`followed`, module-wide), so picking a revision (another viewer) doesn't re-follow
+  it; the same address again isn't written (the router would reload the route); a range whose first
+  line is outside the diff opens at the first it shows; the row is looked for inside its file; line
+  numbers aren't tab stops. Line links are opt-in (`lineLinks`, the code pages): the agents
+  session's diff doesn't rewrite its address or scroll its canvas.
+- The sticky file header takes `--diff-top` (0 in the agents session's own scroller) and is square,
+  so stuck mid-file its corners don't show lines.
+- Revisions: another pull request starts on all its changes (the pick and the list reset); a part
+  cut at the files a compare holds says so (`Truncated`); past a hundred, "Load older revisions"
+  reads the next page; a range from revision 1 is the last revision on its own base; Since your
+  review says when the base moved; a part shows nothing of the last pick while the next is read.
+- The menu: items are checkboxes (a range checks several) in `role="none"` list items, Enter gives
+  the keyboard back to the button, Tab closes it.
+- The revisions route is in the auth matrix test.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2551,7 +2581,12 @@ Ranked by what a person notices first. The top item is in progress.
    since #2719 (releases' `previous` comes from the API), kept until then because the land check
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
-2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
+2. **The twenty-ninth review's rest** (#2804-#2809, against GitHub and GitLab): each revision's
+   commits and messages in the menu (`Compare.changesets` is read and unused), a rebase marked in the
+   menu itself; the pick in the URL (shareable, kept on reload); line links pinned to a revision
+   (GitLab's `diff_id`), a line in a folded gap opened; Viewed marks on a picked revision; a range by
+   touch (Shift only).
+3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Blame's rows don't link a message's `#123` (history and the changeset's page do).
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
@@ -2564,40 +2599,40 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - PDF, notebooks and video get "binary".
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **A pull request's page, against GitHub's** (#2793's review): a timeline of pushes,
-   reviews, labels, draft and queue events; an update/rebase from the page (the files both
+4. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
+   change-events table); an update/rebase from the page (the files both
    changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
    new revision at stale lines; editing and deleting diff comments, reactions, mentions; Viewed marks across devices; file-level comments; reopening; the linked
    issue by number (the change has only its `wi_` id).
-4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
+5. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
    fork's blame in lockdown.
-5. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
+6. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
    ref; a semicolon CSV is one column; the table isn't searchable or virtualized; an empty file
    edited previews a blank line removed.
-6. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
+7. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
    (exact renames only); a new file and Markdown have no preview; the editor's view switch has no
    arrow keys; delete mode doesn't guard a typed message; opening the editor runs the folder's
    last-change scan it doesn't use.
-7. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
+8. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
    mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
-8. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
+9. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
    button's "copied" isn't announced.
-9. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
+10. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
    reads have no fault hook to make one fail); "Owned by" links names no roll owner may have;
    `RepoIndex::lookup` repeats `definitions` and `references`' SQL; the touch button hides on a
    sideways pan too.
-10. **The twenty-first review's rest** (#2716-#2721):
+11. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-11. **The twentieth review's rest** (#2699-#2711), most harmful first:
+12. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
-12. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+13. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2607,24 +2642,24 @@ Ranked by what a person notices first. The top item is in progress.
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
    - Renames with edits (under 100% similar) still read as a delete and an add.
-13. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+14. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-14. **The seventeenth review's rest**, most harmful first:
+15. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-15. **The twelfth review's rest**, most harmful first:
+16. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
-16. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+17. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-17. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+18. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-18. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+19. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
 19. Left as they are, with the reasons: generated notes saved as a release's body keep no outside

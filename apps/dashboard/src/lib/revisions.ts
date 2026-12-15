@@ -11,8 +11,8 @@ export function pickRevision(prev: RevisionPick | null, rev: number, extend: boo
 }
 
 /**
- * The trees a pick compares: from the head before its first revision (revision 1's base) to its
- * last's head. `baseMoved`: the two sit on different bases (a rebase or a merged default branch
+ * The trees a pick compares: from the head before its first revision (from revision 1, the last's
+ * base) to its last's head. `baseMoved`: the two sit on different bases (a rebase or a merged default branch
  * between them), so the diff holds what the base changed too. Null when a revision isn't loaded.
  */
 export function revisionSpan(revs: readonly ChangeRevision[], pick: RevisionPick): { from: string; to: string; baseMoved: boolean } | null {
@@ -21,9 +21,10 @@ export function revisionSpan(revs: readonly ChangeRevision[], pick: RevisionPick
   const last = at(pick.to);
   const before = pick.from > 1 ? at(pick.from - 1) : null;
   if (!first || !last || (pick.from > 1 && !before)) return null;
-  const from = before ? before.head : first.base;
-  const fromBase = before ? before.base : first.base;
-  return { from, to: last.head, baseMoved: fromBase !== last.base };
+  // From the first revision: everything the last one holds, on its own base (a rebase since
+  // revision 1 isn't the change's).
+  if (!before) return { from: last.base, to: last.head, baseMoved: false };
+  return { from: before.head, to: last.head, baseMoved: before.base !== last.base };
 }
 
 /** A pick as "revision 3" or "revisions 2–4". */

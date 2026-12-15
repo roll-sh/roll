@@ -637,7 +637,7 @@ impl Apps {
                 true => self.deps.secrets.bind_ref_runtime(who, &project, service, v, env).await,
                 false => self.deps.secrets.bind_ref(who, &project, service, v).await,
             };
-            makers.insert(k.clone(), bound.map_err(|why| Error::Forbidden(format!("{k}: {v} comes back with this rollback and is bound to whoever rolls back: {why:#}")))?);
+            makers.insert(k.clone(), bound.map_err(|why| crate::integrations::StepUp::or(why, |why| Error::Forbidden(format!("{k}: {v} comes back with this rollback and is bound to whoever rolls back: {why:#}"))))?);
         }
         Ok(makers)
     }

@@ -219,7 +219,7 @@ impl Apps {
         }
         // While the old project still stands for it: once it's moved, nothing reaches its folders
         // there through it.
-        let left_out = self.leave_link_keys(&svc, who).await;
+        let left_out = self.leave_link_keys(&svc, who).await?;
         let (sid, old, new, name) = (svc.id.clone(), svc.project.clone(), target.clone(), svc.name.clone());
         let entry = Audit::service("service.moved", &svc.id, "", actor, json!({ "from": svc.project, "to": target, "left_out": left_out }));
         self.audited([entry], move |s| s.move_service(&sid, &old, &new, &name, maker.as_deref())).await?;

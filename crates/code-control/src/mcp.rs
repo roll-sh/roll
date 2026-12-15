@@ -1712,6 +1712,8 @@ struct Call<'a> {
     /// `/v1/code/mcp`'s flow guard (`crate::mcp_flow`): a request it holds isn't sent. roll's own
     /// `/v1/mcp` fronts these tools through rolld's gate, which guards each request itself.
     guard: Option<&'a crate::mcp_flow::Guard<'a>>,
+    /// The requests the call sent, for whether what it read was public (`crate::mcp_flow::Reads`).
+    reads: &'a crate::mcp_flow::Reads,
 }
 
 impl Call<'_> {
@@ -1721,6 +1723,7 @@ impl Call<'_> {
             let body = json!({ "error": msg, "code": crate::mcp_flow::REFUSED, "flow": why });
             return Api { status: StatusCode::FORBIDDEN, body, raw: Vec::new(), content_type: "application/json".into(), outside: false };
         }
+        self.reads.note(path);
         let mut b = Request::builder().method(method).uri(path);
         for name in ["authorization", "x-roll-agent", "x-roll-user"] {
             if let Some(v) = self.headers.get(name) {
@@ -1886,9 +1889,10 @@ async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, lockd
         Ok(g) => g,
         Err(e) => return json!({ "content": [{ "type": "text", "text": e.to_string() }], "structuredContent": { "error": e.to_string() }, "isError": true }),
     };
-    let mut result = guarded(&m.api, headers, None, guard.as_ref(), name, args).await;
+    let reads = crate::mcp_flow::Reads::default();
+    let mut result = guarded(&m.api, headers, None, guard.as_ref(), &reads, name, args).await;
     if let (Some(g), Some(b)) = (&guard, &bearer) {
-        match g.mark(b, args, &result, lockdown) {
+        match g.mark(b, args, &reads, &result, lockdown) {
             Ok(true) => m.maybe_prune(crate::db::now()),
             Ok(false) => {}
             Err(e) => tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written"),
@@ -1946,13 +1950,21 @@ fn lockdown_asked(uri: &axum::http::Uri, headers: &HeaderMap) -> std::result::Re
 
 /// Run one of [`tools`] against `api` with the caller's headers (`Authorization`, `X-Roll-Agent`,
 /// `X-Roll-User`), `extensions` on each request it makes: the tool's MCP result. roll's own MCP
-/// server (`/v1/mcp`) fronts roll code's tools with this, through rolld's gate.
-pub async fn call(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
-    guarded(api, headers, extensions, None, name, args).await
+/// server (`/v1/mcp`) fronts roll code's tools with this, through rolld's gate. A repo's content
+/// that was public, by `/v1/code/mcp`'s flow guard's rule (`crate::mcp_flow::Reads`), says so in
+/// `_meta` ([`roll_auth::mcp::PUBLIC_READ`]), so `/v1/mcp`'s guard doesn't mark it private either;
+/// roll-mcp takes it out before the answer leaves roll.
+pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
+    let reads = crate::mcp_flow::Reads::default();
+    let mut result = guarded(api, headers, extensions, None, &reads, name, args).await;
+    if result["isError"] != true && crate::mcp_flow::DATA.contains(&name) && !reads.private(code, name, args) {
+        result["_meta"][roll_auth::mcp::PUBLIC_READ] = Value::Bool(true);
+    }
+    result
 }
 
-async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, guard: Option<&crate::mcp_flow::Guard<'_>>, name: &str, args: &Value) -> Value {
-    let c = Call { api, headers, extensions, guard };
+async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, guard: Option<&crate::mcp_flow::Guard<'_>>, reads: &crate::mcp_flow::Reads, name: &str, args: &Value) -> Value {
+    let c = Call { api, headers, extensions, guard, reads };
     // A value of the wrong type says so, rather than "is required" (roll_auth::mcp, as roll's own
     // /v1/mcp does).
     let product = if name.contains("agent") { "agents" } else { "code" };

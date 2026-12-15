@@ -73,6 +73,12 @@ pub(crate) const RETRIED: &str = "the preview's next deploy tries again once the
 /// The audit's why for a deleted template service's preview databases.
 const DELETED_WHY: &str = "its template service was deleted: a preview's database is made again, empty, by its preview";
 
+/// Why nothing is restored into `env`, a preview's environment whose code may be from outside the
+/// repo.
+fn untrusted_restore(env: &str) -> String {
+    format!("{env} may run code from outside the repo: nothing is restored into it (its code would read the data)")
+}
+
 /// Why an environment of a template runs nothing ([`Apps::template_env_off`]).
 pub(crate) enum Off {
     /// A preview's database left out: this node makes none, or it was made at the node's cap.
@@ -242,9 +248,23 @@ impl Apps {
     /// refused while the preview may run code from outside the repo.
     pub(crate) async fn refuse_untrusted_restore(self: &Arc<Self>, project: &str, env: &str) -> Result<()> {
         if env.starts_with("pv-") && self.preview_untrusted(project, env).await? {
-            return Err(Error::Forbidden(format!("{env} may run code from outside the repo: nothing is restored into it (its code would read the data)")));
+            return Err(Error::Forbidden(untrusted_restore(env)));
         }
         Ok(())
+    }
+
+    /// Why a volume restore into `row` of `svc` is refused, whatever the backup, as the
+    /// environment shows it: a preview's environment with a volume only, by the restore's own
+    /// two checks ([`Apps::refuse_untrusted_restore`], [`Apps::template_env_off`]). A read that
+    /// fails says nothing; the restore itself still fails closed.
+    pub(crate) async fn restore_refused(self: &Arc<Self>, svc: &ServiceRow, row: &EnvRow) -> Option<String> {
+        if !row.name.starts_with("pv-") || svc.run.volume.is_none() {
+            return None;
+        }
+        if self.preview_untrusted(&svc.project, &row.name).await.ok()? {
+            return Some(untrusted_restore(&row.name));
+        }
+        self.template_env_off(svc, row).await.ok()?.map(|off| format!("{} runs nothing: {}", row.name, off.why()))
     }
 
     /// The lock a restore into `env` of `service` holds from recording its seed to its check after

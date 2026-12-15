@@ -37,7 +37,7 @@ mod sqlite;
 pub mod translate;
 mod value;
 
-pub use pg::{ConnectionLimit, limit_connections, pg_config, read_only_server};
+pub use pg::{ConnectionLimit, in_recovery, limit_connections, pg_config, read_only_server};
 pub use sqlite::uncounted_allocations;
 pub use value::{FromValue, Params, ToValue, Value, ValueRef};
 

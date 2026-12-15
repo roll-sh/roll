@@ -1350,6 +1350,41 @@ async fn a_previews_data_branch_is_looked_at_from_the_sheet() {
     assert!(matches!(e.engine.browse(&p.id, "postgres:nope", None).await, Err(roll_previews::Error::NotFound(_))));
 }
 
+/// SQL on a data branch from the sheet (`POST …/data/{resource}/query`): it runs on the
+/// preview's own Postgres branch through the product, and the activity says who ran it, never
+/// the SQL; a kind with no way to run it is a 409, a branch the preview doesn't have a 404, and a
+/// fork's preview takes none (403).
+#[tokio::test]
+async fn sql_runs_on_the_previews_own_branch_and_a_forks_takes_none() {
+    use tower::ServiceExt;
+    let e = env(json!({ "enabled": true }));
+    e.code.open(change("chg_sql", 8));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_sql").unwrap().unwrap();
+    let res = e.engine.store.resources(&p.id).unwrap();
+    let id = |k: Kind| res.iter().find(|r| r.kind == k).map(|r| format!("{}:{}", r.kind.as_str(), r.parent)).unwrap();
+    let branch = res.iter().find(|r| r.kind == Kind::Postgres).and_then(|r| r.r#ref.clone()).unwrap();
+    let post = |res: String, sql: &str| {
+        let router = roll_previews::api::router(e.engine.clone());
+        let req = axum::http::Request::post(format!("/v1/previews/{}/data/{}/query", p.id, res.replace(':', "%3A"))).header("content-type", "application/json").body(axum::body::Body::from(json!({ "sql": sql }).to_string())).unwrap();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            (resp.status().as_u16(), serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap())
+        }
+    };
+    let (status, out) = post(id(Kind::Postgres), "UPDATE users SET name = 'x' WHERE secret_marker").await;
+    assert_eq!((status, out["results"][0]["rows"][0][0].clone()), (200, json!(branch)), "{out}");
+    assert_eq!(e.pg.queries.lock().clone(), vec![(branch.clone(), "UPDATE users SET name = 'x' WHERE secret_marker".to_string())]);
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m.contains("ran SQL on its postgres branch")) && !said.iter().any(|m| m.contains("secret_marker")), "{said:?}");
+    assert_eq!(post(id(Kind::Redis), "SELECT 1").await.0, 409);
+    assert_eq!(post("postgres:nope".into(), "SELECT 1").await.0, 404);
+    e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
+    let (status, out) = post(id(Kind::Postgres), "SELECT 1").await;
+    assert_eq!((status, out["error"].as_str()), (403, Some("a fork's preview takes no SQL")), "{out}");
+    assert_eq!(e.pg.queries.lock().len(), 1, "nothing ran for the fork's preview");
+}
+
 /// An agent's run on a page (`POST …/try`): what it showed, masked as logs are, its picture
 /// behind its run's id for a while (another preview's id gets nothing), a bad step refused.
 #[tokio::test]

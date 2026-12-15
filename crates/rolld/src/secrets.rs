@@ -114,6 +114,8 @@ fn rotation_answer((status, v): (axum::http::StatusCode, Json), what: &str, swap
     let why = format!("{what}: {}", v["error"].as_str().unwrap_or(status.as_str()));
     let error = match status.as_u16() {
         400 => Error::BadRequest(why),
+        // A product's step-up (roll apps' rotating a link): the person is asked to confirm it's them.
+        403 if v["code"] == "step_up_required" => Error::StepUpRequired(why),
         403 => Error::Forbidden(why),
         404 => Error::NotFound(why),
         409 => Error::Conflict("conflict", why),
@@ -2593,6 +2595,24 @@ impl ForApps {
     }
 }
 
+/// roll secrets' answer to roll apps acting as a person, in its own words: its step-up as
+/// [`apps_control::integrations::StepUp`], which roll apps answers as its own
+/// `step_up_required` so the person is asked to confirm it's them (never a plain refusal).
+fn for_apps(e: Error) -> anyhow::Error {
+    match e {
+        Error::StepUpRequired(why) => apps_control::integrations::StepUp(why).into(),
+        e => anyhow::anyhow!("{e}"),
+    }
+}
+
+/// [`for_apps`] for a reference's refusal.
+fn refused_for_apps(e: roll_secrets::Refusal) -> anyhow::Error {
+    match e {
+        roll_secrets::Refusal::Failed(e) => for_apps(e),
+        e => anyhow::anyhow!("{e}"),
+    }
+}
+
 #[async_trait::async_trait]
 impl apps_control::integrations::SecretSource for ForApps {
     fn name(&self) -> &'static str {
@@ -2906,7 +2926,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     async fn write_folder(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, set: Vec<apps_control::integrations::FolderVar>, unset: Vec<String>, retire_now: bool, message: &str) -> anyhow::Result<apps_control::integrations::FolderWrite> {
         use apps_control::integrations::FolderWrite;
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
         let (project, env, service, message) = (project.to_string(), env.to_string(), service.to_string(), message.to_string());
         tokio::task::spawn_blocking(move || {
             let p = ws.get(roll_workspace::Scope::All, &project).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2940,8 +2960,8 @@ impl apps_control::integrations::SecretSource for ForApps {
                     (Some(c), None) => Ok(FolderWrite::Applied { seq: c.seq }),
                     (None, None) => Ok(FolderWrite::Applied { seq: 0 }),
                 },
-                Err(roll_secrets::Error::Conflict("approval_required", _)) => Ok(FolderWrite::Requested { id: secrets.open_request(&project, &env, batch(), &caller).map_err(|e| anyhow::anyhow!("{e}"))?.id }),
-                Err(e) => Err(anyhow::anyhow!("{e}")),
+                Err(roll_secrets::Error::Conflict("approval_required", _)) => Ok(FolderWrite::Requested { id: secrets.open_request(&project, &env, batch(), &caller).map_err(for_apps)?.id }),
+                Err(e) => Err(for_apps(e)),
             }
         })
         .await?
@@ -3066,12 +3086,12 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// just before, and who asked as roll secrets records a maker.
     async fn rotate_key(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, key: &str) -> anyhow::Result<apps_control::integrations::RotatedKey> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
         let (project, env, key, folder) = (project.to_string(), env.to_string(), key.to_string(), apps_control::model::service_folder(service));
         tokio::task::spawn_blocking(move || {
             let apps = roll_secrets::Caller::consumer("roll:apps");
             let version = secrets.secrets(&project, &env, &folder, &apps)?.into_iter().find(|s| s.key == key && s.source == roll_secrets::Source::Own).map(|s| s.version).ok_or_else(|| anyhow::anyhow!("no key {key} in {env}'s {folder}"))?;
-            secrets.rotate(&project, &env, &folder, &key, &caller).map_err(|e| anyhow::anyhow!("{e}"))?;
+            secrets.rotate(&project, &env, &folder, &key, &caller).map_err(for_apps)?;
             Ok(apps_control::integrations::RotatedKey { version, by: caller.made_by().to_string() })
         })
         .await?
@@ -3080,9 +3100,9 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// The check [`Self::rotate_key`]'s rotation makes first (write on the key), without rotating.
     async fn may_rotate_key(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, key: &str) -> anyhow::Result<()> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
         let folder = apps_control::model::service_folder(service);
-        caller.need(roll_secrets::Action::Write, &roll_secrets::Scope::at(project, env, &folder).key(key)).map_err(|e| anyhow::anyhow!("{e}"))
+        caller.need(roll_secrets::Action::Write, &roll_secrets::Scope::at(project, env, &folder).key(key)).map_err(for_apps)
     }
 
     /// roll secrets' `retire_previous_now` in the service's folder, as `by`.
@@ -3172,11 +3192,11 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// (`Secrets::bind_ref`: they may reveal it for the service now): the maker to keep.
     async fn bind_ref(&self, who: apps_control::integrations::Asker<'_>, project: &str, service: &str, reference: &str) -> anyhow::Result<String> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
         let (service, reference, _project) = (service.to_string(), reference.to_string(), project.to_string());
         tokio::task::spawn_blocking(move || {
             let r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
-            let maker = secrets.bind_ref(&r, &reference, &caller).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let maker = secrets.bind_ref(&r, &reference, &caller).map_err(refused_for_apps)?;
             Ok(serde_json::to_value(&maker)?.as_str().unwrap_or_default().to_string())
         })
         .await?
@@ -3186,11 +3206,11 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// (`Secrets::bind_ref_runtime`; the gate asked for deploy on the service).
     async fn bind_ref_runtime(&self, who: apps_control::integrations::Asker<'_>, _project: &str, service: &str, reference: &str, runtime_env: &str) -> anyhow::Result<String> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
         let (service, reference, runtime_env) = (service.to_string(), reference.to_string(), runtime_env.to_string());
         tokio::task::spawn_blocking(move || {
             let r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
-            let maker = secrets.bind_ref_runtime(&r, &reference, &caller, &runtime_env).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let maker = secrets.bind_ref_runtime(&r, &reference, &caller, &runtime_env).map_err(refused_for_apps)?;
             Ok(serde_json::to_value(&maker)?.as_str().unwrap_or_default().to_string())
         })
         .await?
@@ -3266,7 +3286,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// fixed host it goes to; untrusted in an untrusted preview, as `resolve_as`).
     async fn use_once(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, use_id: &'static str, purpose: &str, to: Option<&'static str>) -> anyhow::Result<String> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
         let (project, env, service, reference, purpose) = (project.to_string(), env.to_string(), service.to_string(), reference.to_string(), purpose.to_string());
         tokio::task::spawn_blocking(move || {
             let untrusted = matches!(secrets.environment(&project, &env, &roll_secrets::Caller::consumer(&format!("app:{service}"))), Ok(e) if e.kind == roll_secrets::EnvironmentKind::Ephemeral && !e.trusted);
@@ -3274,7 +3294,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             if untrusted {
                 r = r.untrusted();
             }
-            secrets.use_once(&r, &reference, &caller, use_id, &purpose, to).map(|v| v.value.expose().to_string()).map_err(|e| anyhow::anyhow!("{e}"))
+            secrets.use_once(&r, &reference, &caller, use_id, &purpose, to).map(|v| v.value.expose().to_string()).map_err(refused_for_apps)
         })
         .await?
     }
@@ -4219,6 +4239,19 @@ mod tests {
         let protected = said(true, roll_secrets::Refusal::Protected("production is protected".into()));
         assert_eq!(protected, said(true, roll_secrets::Refusal::NoSuchKey("K".into())));
         assert_ne!(said(false, roll_secrets::Refusal::NoSuchKey("K".into())), protected);
+    }
+
+    /// Step-up crosses between roll secrets and roll apps as itself, both ways: never a plain 403.
+    #[test]
+    fn step_up_reaches_the_person_between_secrets_and_apps() {
+        use apps_control::integrations::StepUp;
+        let asked = super::for_apps(roll_secrets::Error::StepUpRequired("confirm it's you".into()));
+        assert_eq!(StepUp::of(&asked).as_deref(), Some("confirm it's you"));
+        assert!(StepUp::of(&super::refused_for_apps(roll_secrets::Refusal::Failed(roll_secrets::Error::StepUpRequired("x".into())))).is_some());
+        assert!(StepUp::of(&super::for_apps(roll_secrets::Error::Forbidden("no".into()))).is_none());
+        let rotated = |code| super::rotation_answer((axum::http::StatusCode::FORBIDDEN, json!({ "error": "no", "code": code })), "a link", |_| false).err().unwrap().error;
+        assert!(matches!(rotated("step_up_required"), roll_secrets::Error::StepUpRequired(_)));
+        assert!(matches!(rotated("forbidden"), roll_secrets::Error::Forbidden(_)));
     }
 
     #[test]
