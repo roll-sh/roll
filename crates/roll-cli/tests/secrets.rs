@@ -1268,11 +1268,15 @@ async fn local_agent(s: &Server, env: &[(&str, &str)], more: &[&str]) -> LocalAg
             kept.lock().unwrap().push_str(&format!("{line}\n"));
         }
     });
-    // Made with a random value, readable by its owner only.
+    // Made with a random value, readable by its owner only (and, with `--file-group`, that group).
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777, 0o600);
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(&token_file).unwrap();
+        match more.iter().position(|f| *f == "--file-group") {
+            None => assert_eq!(meta.permissions().mode() & 0o777, 0o600),
+            Some(i) => assert_eq!((meta.permissions().mode() & 0o777, meta.gid().to_string()), (0o640, more[i + 1].to_string())),
+        }
     }
     let token = std::fs::read_to_string(&token_file).unwrap().trim().to_string();
     LocalAgent { url, token, log, _child: child }
@@ -1361,7 +1365,10 @@ async fn a_revoked_logins_local_agent_answers_a_refusal_within_one_poll() {
 
 /// `--write` (the Kubernetes injector's file for an app that reads only a file): the agent's
 /// folder is in the file (0600) before the agent listens, `--health` (the sidecar's exec probe)
-/// says it's ready, a change rewrites the file whole, and roll's refusal removes it. No value is
+/// says it's ready, a change rewrites the file whole, and roll's refusal removes it. With
+/// `--template` the file is the template rendered, each value escaped by its filter, and with
+/// `--file-group` it and the token file are 0640 in that group (a pod's containers of different
+/// users); a template naming a key the folder hasn't got stops the agent at start. No value is
 /// logged.
 #[tokio::test]
 async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_refuses() {
@@ -1381,6 +1388,41 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
     // The probe never logs in: an identity it can't log in with doesn't matter.
     let probe_env = [("ROLL_IDENTITY", "idn_fakeprobe"), ("ROLL_OIDC_TOKEN_FILE", "/nonexistent/fake-token")];
     ok(&s.api, &probe_env, &["secrets", "agent", "--health", "--port", &port], None).await;
+
+    // A template, rendered into a file in the agent's group.
+    ok(&s.api, &[], &[&at[..], &["set", "NOTE=fake \"quoted\"\nsecond line"]].concat(), None).await;
+    let template = s._dir.path().join("app.tmpl");
+    std::fs::write(&template, "greeting: {{ .GREETING | yaml }}\nnote: {{ .NOTE | yaml }}\njson: {{ .NOTE | json }}\nraw: {{.GREETING}}\n").unwrap();
+    let out = s._dir.path().join("run").join("app.yaml");
+    #[cfg(unix)]
+    let gid = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::remove_file(s._dir.path().join("run").join("agent-token")).unwrap();
+        // Our own primary group, which we're in.
+        std::fs::metadata(&template).unwrap().gid().to_string()
+    };
+    #[cfg(unix)]
+    let grouped = ["--file-group", gid.as_str()];
+    #[cfg(not(unix))]
+    let grouped: [&str; 0] = [];
+    let t = local_agent(&s, &[("ROLL_TOKEN", &token)], &[&["--write", out.to_str().unwrap(), "--template", template.to_str().unwrap()][..], &grouped[..]].concat()).await;
+    let rendered = std::fs::read_to_string(&out).unwrap();
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&rendered).unwrap();
+    assert_eq!((doc["greeting"].as_str(), doc["note"].as_str()), (Some("fake-hello"), Some("fake \"quoted\"\nsecond line")), "{rendered}");
+    assert!(rendered.contains("json: \"fake \\\"quoted\\\"\\nsecond line\"\n") && rendered.ends_with("raw: fake-hello\n"), "{rendered}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(&out).unwrap();
+        assert_eq!((meta.permissions().mode() & 0o777, meta.gid().to_string()), (0o640, gid.clone()));
+    }
+    drop(t);
+    // A key the folder hasn't got: the agent doesn't start, naming the key (never rendered empty).
+    std::fs::write(&template, "url={{ .DATABASE_URL | shell }}\ngreeting={{ .GREETING }}\n").unwrap();
+    let refused = roll(&s.api, &[("ROLL_TOKEN", &token)], &["secrets", "-p", "shop", "-e", "production", "agent", "--port", "0", "--token-file", s._dir.path().join("run").join("other-token").to_str().unwrap(), "--write", s._dir.path().join("run").join("bad.conf").to_str().unwrap(), "--template", template.to_str().unwrap()], None).await;
+    assert!(refused.code != Some(0) && refused.stderr.contains("names DATABASE_URL, which the folder hasn't got") && !refused.stderr.contains("fake-"), "{}", refused.stderr);
+    assert!(!s._dir.path().join("run").join("bad.conf").exists());
+
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
     let started = std::time::Instant::now();
     while !std::fs::read_to_string(&file).unwrap_or_default().contains("GREETING=fake-two") {
