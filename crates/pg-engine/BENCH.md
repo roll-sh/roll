@@ -4033,64 +4033,6 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
-## A UNION under an ORDER BY in its plan's form (2026-12-14, agent 361)
-
-cand/a361-33 (HANDOFF "A set operation runs in the form the statement's plan has of it"). A non-ALL UNION
-under an ORDER BY its columns lead now runs as PostgreSQL 18.6 plans it there, a Unique over its rows sorted
-on every column: its rows come out in every column's order, and of values that are equal and differ the one
-kept is the first that plan's Sorts and Merge Append give. What that costs depends on whether equal rows can
-differ.
-
-Builds: verify, soff2 = origin a129241897's sources, son2 = the candidate's one line before its last
-(`SetOpNode::key_norms` typing a nested UNION by its first arm; no statement here has one), both `cargo build
---profile verify --bin roll-engine`. One server a build on one data directory, perf stat of the server around
-the statement run twice in a session; M user instructions a statement, two passes of each build (off, on, off,
-on). `a361g_t` is 1,000,000 rows `(id int, k int, t text, f float8)`, `k = id % 40`, `t = 'v' || id`;
-`a361n_t` 1,000,000 rows `(id int, n numeric, m numeric)`, `n = id` and `m = id % 40`, each written with one,
-two or three zero decimals by `id % 3`. Every statement ends in an OFFSET past its rows.
-
-| statement (each `... ORDER BY 1` unless said) | origin | the candidate | |
-|---|---|---|---|
-| ints, 2,000,000 rows of 60 values | 5,201.6 5,198.5 | 5,202.2 5,202.7 | level |
-| two int columns, 2,000,000 rows, under 4,000 groups | 6,001.8 6,066.3 | 6,095.0 5,989.1 | level |
-| the same, `ORDER BY 1, 2` | 5,995.2 6,066.6 | 6,065.9 5,989.4 | level |
-| ints, 1,200,000 rows, 1,000,000 values, the arms in order | 6,444.7 6,445.1 | 6,124.2 5,837.3 | -7.2% |
-| text, 1,200,000 rows, 1,000,000 values | 7,574.0 7,874.9 | 7,925.4 7,625.1 | level (the passes spread 4%) |
-| numerics, 1,200,000 rows, 1,000,000 values | 9,191.2 9,186.0 | 7,401.4 7,422.2 | -19.3% |
-| numerics, 2,000,000 rows of 60 values | 6,746.7 6,791.3 | 12,935.9 12,937.3 | +91.1% |
-| the int UNION with no ORDER BY | 4,746.9 4,746.1 | 4,745.9 4,747.3 | level |
-| the numeric UNION with no ORDER BY | 5,945.9 5,946.9 | 5,947.0 5,946.4 | level |
-| UNION ALL of the ints | 5,520.1 5,529.0 | 5,528.8 5,519.7 | level |
-| INTERSECT of the ints | 5,268.3 5,287.1 | 5,265.7 5,265.5 | level |
-| INTERSECT of the numerics | 6,282.1 6,281.6 | 6,282.3 6,283.4 | level |
-
-The statements: `SELECT k FROM a361g_t UNION SELECT k + 20 FROM a361g_t`; `SELECT k, id % 1000 FROM a361g_t
-UNION SELECT k + 20, id % 1500 FROM a361g_t`; `SELECT id FROM a361g_t WHERE id <= 600000 UNION SELECT id FROM
-a361g_t WHERE id > 400000` and the same of `t`, and of `n` over `a361n_t`; `SELECT m FROM a361n_t UNION
-SELECT m + 20 FROM a361n_t`. EXPLAIN shows each under its ORDER BY as `Unique -> Merge Append -> a Sort an
-arm`.
-
-**Rows identical when equal** (ints, text): level. Both builds hash the arms' rows as the hashed form reads
-them; origin then sorted what was left on the ORDER BY's columns, the candidate sorts it on every column
-(that is the Unique's output: no two of those rows tie) and opens no Sort above. The in-order int UNION is
-7% cheaper for that Sort node; the text UNION's passes spread 4% on both builds.
-
-**Rows that can be equal and differ** (numerics): the form itself runs, since the row it keeps of a group is
-the first its Sorts leave. Mostly distinct rows cost 19% less (no hash table: two arms' Sorts and the
-merge). Many equal rows cost 91% more: 18.6's plan sorts all 2,000,000 where origin hashed them down to 60
-and sorted those. Which of `1.0`, `1.00` and `1.000` comes out is decided by that sort (origin kept the
-first in input order: 8 of 9 values of the golden's statement differed from 18.6's), so the cost is the
-compatibility's own; a UNION with no ORDER BY above, which 18.6 hashes, is level.
-
-**The 22 at SF1** (lane c, `bench/run22.sh`, v15 = soff2, v16 = son2, both orders): 73.662 and 73.656 G
-before, 73.654 and 73.625 G after (-0.03%), every query's result hash equal in all four passes; the largest
-move is q13 (-0.38%: 4,105.9, 4,102.0 to 4,101.1, 4,075.9 M). No query of the 22 has a set operation.
-
-On the way: the first form of the change sorted the plain types through the node's older path (every arm
-collected, a row's key copied for the hash, the quicksort over values) and read +5% on the 60-value int
-UNION and +29% on the text one (builds on origin 7d8e523eef: 5,265.2, 5,216.3 to 5,520.1, 5,513.5; 7,579.8,
-7,580.1 to 9,792.5, 9,795.0); the hashed form's own table and the Sort's byte keys took both back to level.
-
 ## A Sort above a WindowAgg: its hidden key counted, not carried (2026-12-14, agent 361)
 
 cand/a361-32 (HANDOFF "A window's hidden keys: shown and counted where PostgreSQL carries them"). The Sort
@@ -6903,6 +6845,56 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## GiST and SP-GiST index scans begin at their first read (B2, candidate 2) (2026-12-14, agent 360)
+
+HANDOFF "GiST and SP-GiST index scans begin at their first read" has what it means. Plain dist builds: **c37b** = origin
+`8856aa7c28`, **c37n** = + this (`cand/a360-25`'s code).
+
+### GiST cells (`bench/mkdatagm.sh`: a360_gm, 1M rows, a box and a point each, GiST on both; a360_gm_e empty)
+
+20 statements a cell, M user instructions a statement, c37b / c37n / c37n / c37b. pi-gnf: a 2% box search (`b && box`,
+20 rows of 1,000) never fetched, the probe side of a hash join over an empty inner side (nested loops and merge joins
+off: with them, roll and 18.6 plan a nested loop driven by the box scan, which reads it); pi-gft: the same search
+fetched (`count(*), sum(w)`); pi-gknn: a KNN of a point, `ORDER BY p <-> point LIMIT 10` (a point_ops scan).
+
+| cell | c37b | c37n | c37n | c37b | |
+|---|---:|---:|---:|---:|---:|
+| gnf | 81.90 | 0.49 | 0.49 | 81.90 | -99.4% |
+| gft | 179.28 | 179.28 | 179.28 | 179.28 | level |
+| gknn | 1.00 | 0.99 | 1.00 | 1.00 | level |
+
+(The first pi-gnf, nested loops on: 178.00 / 177.99 / 178.00 / 178.00, the scan fetched in both.)
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c37b -> c37n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9127 -> 5.9127 (+0.00%) | 2 / 2 |
+| q02 | 1.5330 -> 1.5350 (+0.13%) | 2 / 2 |
+| q03 | 3.2204 -> 3.2203 (-0.00%) | 2 / 2 |
+| q04 | 0.9192 -> 0.9192 (+0.01%) | 2 / 2 |
+| q05 | 1.7803 -> 1.7801 (-0.01%) | 2 / 2 |
+| q06 | 2.6921 -> 2.6922 (+0.00%) | 2 / 2 |
+| q07 | 2.1704 -> 2.1707 (+0.02%) | 2 / 2 |
+| q08 | 0.9977 -> 0.9966 (-0.11%) | 2 / 2 |
+| q09 | 6.7842 -> 6.7824 (-0.03%) | 2 / 2 |
+| q10 | 4.2173 -> 4.2199 (+0.06%) | 2 / 2 |
+| q11 | 0.4771 -> 0.4759 (-0.25%) | 2 / 2 |
+| q12 | 5.7073 -> 5.7060 (-0.02%) | 2 / 2 |
+| q13 | 3.5038 -> 3.5173 (+0.39%) | 2 / 2 |
+| q14 | 0.9671 -> 0.9672 (+0.01%) | 2 / 2 |
+| q15 | 1.0541 -> 1.0541 (-0.00%) | 2 / 2 |
+| q16 | 1.9629 -> 1.9624 (-0.02%) | 2 / 2 |
+| q17 | 1.3185 -> 1.3181 (-0.03%) | 2 / 2 |
+| q18 | 13.8501 -> 13.8515 (+0.01%) | 2 / 2 |
+| q19 | 0.3599 -> 0.3599 (-0.00%) | 2 / 2 |
+| q20 | 0.5367 -> 0.5368 (+0.01%) | 2 / 2 |
+| q21 | 4.6748 -> 4.6790 (+0.09%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4453 (-0.01%) | 2 / 2 |
+| sum | 65.085 -> 65.103 (+0.03%) | |
+
+No GiST in the 22; q13 (+0.39%) and q11 (-0.25%) are within their spread (q13 -0.31% in candidate 1's pair).
 
 ## A bitmap heap scan begins at its first read (B2, candidate 1) (2026-12-14, agent 360)
 
@@ -11296,6 +11288,85 @@ The steps before the DELETE (copy_in, the two index builds, copy_out, insert_sel
 ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632 G) and, with the
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
+
+## Numerics sized from their stored parts, cand/a356-25 (2026-12-14, agent 356)
+
+HANDOFF "Numerics sized from their stored parts: ANALYZE, VACUUM's measure, index builds and stored
+INSERTs". Plain dist on `7be0a48a04`: **h31** that head, **r63** the candidate (`fa59195885`). Earlier
+forms r58 (`2047e8f3e0`), r59 (`914c703747`), r60 (`aea4216f05`), r61 (`24f118d655`), r62
+(`0e5f6db36d`); the A/A h31aa (`cb4cf0df89`, not for landing).
+
+**ANALYZE and the load** (TPC-H SF1; `tpch/anl.sh`: one ANALYZE on the pristine data, autovacuum off;
+`tpch/load3.sh quiet`: the load with autovacuum off and one ANALYZE, through the clean close; user
+instructions of the server's cgroup, G, h31 r63 r63 h31):
+
+| | h31 | r63 | change |
+|---|---|---|---|
+| ANALYZE, format 4 | 110.955 / 110.953 | 94.288 / 94.288 | -15.02% |
+| ANALYZE, format 5 | 121.676 / 121.676 | 90.200 / 90.201 | -25.87% |
+| load, format 4 | 645.65 / 645.69 | 448.15 / 448.11 | -30.59% |
+| load, format 5 | 673.78 / 673.60 | 476.08 / 475.99 | -29.34% |
+
+Format 5's ANALYZE against format 4's: +9.66% on h31, -4.34% on r63.
+
+**CREATE INDEX on loaded lineitem, each alone** (`tpch/idxmem.sh`, format 4, r58 = r63's sizing without
+the split; peak anon+shmem above the level before it at 0.1 s samples, MB, and user instructions, G;
+h31 r58 r58 h31):
+
+| index | h31 peak | r58 peak | h31 instructions | r58 instructions |
+|---|---|---|---|---|
+| (l_orderkey, l_linenumber) | 912 / 909 | 908 / 911 | 63.49 / 63.46 | 35.94 / 35.94 |
+| (l_shipdate) | 88 / 90 | 78 / 84 | 53.01 / 53.03 | 16.03 / 16.17 |
+| (l_extendedprice) | 89 / 89 | 74 / 75 | 79.08 / 79.08 | 45.37 / 45.30 |
+| (l_comment) | 90 / 89 | 70 / 73 | 64.26 / 64.26 | 31.74 / 31.75 |
+
+**Load peak memory, a measured cost** (VmHWM, MB, the quiet load): format 4 h31 1,404 / 1,397, r63
+1,431 / 1,419 (+1.8%); format 5 h31 1,397 / 1,408, r63 1,424 / 1,430 (+1.7%). The 0.2 s trace (r58,
+format 4, cgroup anon+shmem, `SAMPLE=` in `load3.sh`): every run peaks near the end of the index phase
+(h31 17.4 s into a 22.2 s phase and 31.9 s into 32.2 s; r58 15.1 s into 16.3 s and 10.8 s into 11.7
+s), at 1,331 / 1,333 (h31) and 1,357 / 1,352 MB (r58), a spike over the same plateau of about 1,310 MB
+as the builds fill the block cache; the index phase about 40% shorter. Each build alone is level or
+lower (above); the explanation (the shorter index phase overlapping what the COPY left running) is not
+verified: the loader runs COPY, indexes and ANALYZE in one call, with no point to insert a flush
+between them.
+
+**The heap model:** relpages, reltuples and relallvisible of the 23 TPC-H relations after the load and
+an ANALYZE, identical on h31 and r58, formats 4 and 5.
+
+**The forms, the bulk script's steps alone** (`bulk.sh` with `MEAS`; user instructions, G; h31 rN rN
+h31; the same in formats 4 and 5 within 0.05%):
+
+| form | VACUUM | insert_select | delete_quarter | stored_tuple_len | measure_rows_with |
+|---|---|---|---|---|---|
+| h31 | 1.305 | 4.299 | 3.836 | 2,420 B | 32,745 B |
+| r58 (an arm inlined) | +0.64% | +0.19% | +0.17% | 2,854 B | 33,097 B |
+| r59 (its body out of line) | +0.80% | -0.14% | +0.01% | 2,607 B | 33,097 B |
+| r60 (in the catch-all arm) | +0.46% | -0.65% | +0.14% | 2,589 B | 33,097 B |
+| r61 (tuple_len's too) | +0.69% | -0.65% | +0.08% | 2,589 B | 32,922 B |
+| r62 (`small_numeric_digits` restored) | +0.69% | -0.65% | +0.13% | 2,589 B | 32,922 B |
+| r63 (split by `NUM`) | -0.46% | -0.21% | 0.00% | 2,345 B | 32,617 B |
+
+Instructions in the two functions: h31 586 and 6,465, r62 631 and 6,552, r63 582 and 6,440.
+
+r62's VACUUM was outside the A/A h31aa (+0.00%, two pairs), but the A/A moved every hot function by
+0x60 bytes, a multiple of 32 (alignment and jump padding unchanged), so it measured no layout noise;
+r62's two functions held real extra code (NOPs 35 -> 38, 229 -> 234 of 631 / 6,552).
+
+**TPC-H q02 / q10, exact** (`tpch/cnt2.sh`, M, h31 rN rN h31): r58 to r61 +0.25 to +0.55% in both
+formats, `relsize::varlena_payload` 3,291 bytes against h31's 5,868 (a call per numeric `Value`); r62,
+`varlena_payload` as h31's: q02 -0.40 / -0.03%, q10 +0.02 / -0.02% (formats 4 / 5).
+
+**gate2** (h31 against r63, two alternating pairs; g42):
+- Switch off: the bulk script copy_in -0.38 / -0.38%, create_index -0.77 / -0.56%, insert_select -0.21
+  / -0.21%, vacuum -0.45 / -0.52%, the rest level; the 22 level (q02 +0.01 / +0.23%, q10 +0.02 /
+  +0.03%, q13 +0.08 / +0.73%, the pairs disagree); the TPC-H-data reads level (point -4.18 / -0.16%,
+  the first pair's foreign load 3.1 cores).
+- Format 5: the 22 -0.01 / -0.05%; the bulk script copy_in -0.38%, vacuum -0.34 / -0.46%,
+  insert_select -0.21%, the rest within its spread.
+
+**TPC-B** (`tpcb.sh`, user instructions a transaction, h31 r63 r63 h31): format 4 32 clients -0.48%, 8
+clients +1.79% (both builds' runs in the high plan mode, 314 to 325 k: the plan mix, not the change);
+format 5 32 clients -1.22%, 8 clients -0.62%.
 
 ## Storage format 5, cand/a356-23: a column block's rows run up to another source's head (2026-12-13,
 agent 356)

@@ -27403,148 +27403,6 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
-## A set operation runs in the form the statement's plan has of it (agent 361)
-
-cand/a361-33. The Left item "A sorted UNION keeps a group's first row in input order" of "An unbounded bpchar
-sorts, partitions and dedups without its trailing spaces" (agent 351's trace and cases), and more than it:
-the rows' order differed too, for any type.
-
-**What PostgreSQL 18.6 does.** A non-ALL UNION has two forms: a HashAggregate over its arms' Append, and a
-Unique over its rows sorted on every column, ascending, in the select list's order (generate_union_paths: the
-union's pathkeys are its group list's), which is either one Sort of the Append or a Merge Append of the arms,
-each under its own Sort. An ORDER BY above that those columns lead takes the sorted form when it costs less
-than hashing and sorting what is left, directly or through a subquery, a filter or computed columns above it.
-Two things show:
-
-- the rows come out in every column's order, not the ORDER BY's alone: `SELECT a, b ... UNION SELECT a, b
-  ... ORDER BY 1` is sorted on (a, b);
-- of values that are equal and differ (`1.0` and `1.00`, a bpchar's trailing spaces, a nondeterministic
-  collation's strings) the one kept is the first in that form's order: the one tuplesort's quicksort leaves
-  first, or, under a Merge Append, the one its binary heap gives first. Each arm is sorted alone, and an arm
-  whose next row ties with another's stays at the heap's root: 1.0, 2.00, 3 UNION 1.00, 2.0, 1.000 keeps 1.0
-  and 2.0, and with the arms the other way round 1.00 and 2.00.
-
-A sorted INTERSECT or EXCEPT (a SetOp over two Sorts) keeps the first row of the input it reads first, in
-that input's Sort's order.
-
-**What roll did.** `SetOpNode` asked `explain::distinct_order` of the set operation alone. Alone it hashes, so
-under an ORDER BY it ran `hashed_union` and the Sort above ordered what that kept: the first of each group in
-input order, in the ORDER BY's order with the other columns as the hash table left them (33 of 35 rows of the
-two-column int statement above in other places, with the same EXPLAIN on both). Planned sorted alone
-(enable_hashagg off) it removed duplicates in input order and sorted after.
-
-**What changed.**
-
-- `sql/explain.rs`: `SetOpOrder` (the columns, and whether a Merge Append makes the order), `setop_order`
-  (the set operation alone) and `setop_below` (its node inside the tree of the Sort, or the LIMIT over one,
-  above it: every form's node now carries the set operation's address as its key). `sorted_union` no longer
-  merges the arms in the ORDER BY's own order when that names every column (`ORDER BY 2, 1`, `ORDER BY 1
-  DESC`): 18.6 sorts above the hashed form there. A subquery's sorted alternative goes up through the
-  Subquery Scan a projection over it shows (`SELECT n, n + 1 FROM (... UNION ...) s ORDER BY 1` is Subquery
-  Scan -> Unique -> Merge Append, as 18.6; it was Sort -> Subquery Scan -> HashAggregate). EXPLAIN ANALYZE
-  shows the form that ran: the Sort over the arms or their Merge Append is counted at the set operation's
-  address + 1, each arm's Sort with its input's key.
-- `exec/pghash.rs`: `note_order_grouping` notes a set operation below a Sort as it notes a grouping (through
-  projections, filters, subqueries planned apart); `setop_order` reads the note (one build of that Sort's
-  level in place of the set operation's own: no build is added) or asks for the form alone; `sort_elided`
-  takes a Sort right over a set operation whose plan has none.
-- `exec/nodes.rs` (agent 360's file): `SetOpNode::order` (found once a node) in place of its four
-  `distinct_order` calls and `SortedSetOpNode::sort_keys`'s; `ties_differ`, `col_types` (the first arm's: a
-  nested UNION's left is a set operation); `output_order`; the two calls into `setop_sorted`. `key_norms`
-  types the columns so too: a three-arm UNION of a bpchar column kept `'cd'` and `'cd  '` apart (5 rows for
-  18.6's 3, hashed, on origin).
-- `exec/setop_sorted.rs` (new): the forms themselves, for rows that can be equal and differ, and under EXPLAIN
-  ANALYZE for any: all rows, or each arm's, through `nodes::sort_all` (PostgreSQL's quicksort within
-  work_mem, its figures counted), the arms merged by a binary heap written from the rule above (a unit test
-  holds it: `a_tie_stays_with_the_arm_at_the_root`), the first of each run kept; a sorted INTERSECT / EXCEPT's
-  first input sorted before its groups are made.
-- `sql/parse.rs`: an import only debug builds use (a compiler warning since cand/a361-30).
-
-Where equal values are identical (ints, text, dates) nothing is sorted that wasn't: the rows are hashed as
-before and what is left is sorted on every column, which is the Unique's output exactly (no two rows tie).
-
-**Measured.** BENCH "A UNION under an ORDER BY in its plan's form". Verify builds, origin a129241897's
-sources against the candidate's one line before its last (`key_norms`' typing of a nested UNION, which none of
-these statements has), both `cargo build --profile verify --bin roll-engine`; M user instructions a statement
-over 1,000,000-row tables, two passes of each build:
-
-| statement (each `... ORDER BY 1` unless said) | origin | the candidate | |
-|---|---|---|---|
-| ints, 2,000,000 rows of 60 values | 5,201.6 5,198.5 | 5,202.2 5,202.7 | level |
-| two int columns, 2,000,000 rows, under 4,000 groups | 6,001.8 6,066.3 | 6,095.0 5,989.1 | level |
-| the same, `ORDER BY 1, 2` | 5,995.2 6,066.6 | 6,065.9 5,989.4 | level |
-| ints, 1,200,000 rows, 1,000,000 values, the arms in order | 6,444.7 6,445.1 | 6,124.2 5,837.3 | -7.2% |
-| text, 1,200,000 rows, 1,000,000 values | 7,574.0 7,874.9 | 7,925.4 7,625.1 | level (the passes spread 4%) |
-| numerics, 1,200,000 rows, 1,000,000 values | 9,191.2 9,186.0 | 7,401.4 7,422.2 | -19.3% |
-| numerics, 2,000,000 rows of 60 values | 6,746.7 6,791.3 | 12,935.9 12,937.3 | +91.1% |
-| the int UNION with no ORDER BY | 4,746.9 4,746.1 | 4,745.9 4,747.3 | level |
-| the numeric UNION with no ORDER BY | 5,945.9 5,946.9 | 5,947.0 5,946.4 | level |
-| UNION ALL of the ints | 5,520.1 5,529.0 | 5,528.8 5,519.7 | level |
-| INTERSECT of the ints | 5,268.3 5,287.1 | 5,265.7 5,265.5 | level |
-| INTERSECT of the numerics | 6,282.1 6,281.6 | 6,282.3 6,283.4 | level |
-
-The plain types are level: the same hashing, one sort of what is left (on every column where it was on the
-ORDER BY's). The numeric UNION whose rows are mostly distinct costs less (no hash table is built: its rows
-go through the two arms' Sorts and the merge). The one that costs more is the numeric UNION of many equal
-values: 18.6's form sorts every row, 2,000,000 of them, where roll hashed them down to 60 and sorted those;
-which of 1.0, 1.00 and 1.000 is kept is the first that sort leaves, so the sort is what keeps PostgreSQL's
-row. The 22 at SF1, the same two builds, both orders: 73.662 and 73.656 G before, 73.654 and 73.625 G after,
-every result hash equal, the largest move q13 -0.38%.
-
-**Tests.** `tests/sql/a361_setop_order.sql`, recorded from PostgreSQL 18.6: the row order of a two-column int
-UNION under `ORDER BY 1`; the value kept under a Merge Append (two arms, the arms swapped, three arms, 3 + 3
-rows and 2,000 + 3,000) and under one Sort of the Append; bpchar and numeric columns together; a
-nondeterministic collation where the first row in input order isn't the Sort's first; through a subquery,
-with a filter and with a computed column above; `ORDER BY 2, 1` and `ORDER BY 1 DESC` (hashed, then sorted);
-enable_hashagg off, alone; sorted INTERSECT and EXCEPT, both ways round; EXPLAIN ANALYZE of both sorted
-forms; agent 351's cases (an unbounded bpchar's trailing spaces, alone, with a computed column above and
-with hashing off; numerics beside); agent 360's (a column holding NULLs in order as it is; `ORDER BY a DESC`,
-`ORDER BY a NULLS FIRST` and an INTERSECT's `ORDER BY b DESC` with their Sort above: the form is ascending,
-NULLs last, whatever the ORDER BY); three arms of a bpchar column. Four mutants, each failing the golden:
-the heap sinking an arm below one that ties with it (18 lines, and the unit test), the note not left (48
-lines), the Merge Append form read as one Sort (12 lines), a sorted INTERSECT's input not sorted (48 lines).
-They ran two commits of the work earlier (before the rebase over agent 351's candidate, the hashed table for
-plain types and the golden's last statements), on the code they change as it is now.
-
-**Gates.** Quick-check on 452d90220b (the code commit, on origin a129241897): all ok. Clippy: none new in
-the changed files; tests: 501 passed in 12 binaries (big_tables, deep_input, golden, heap_order_scan,
-parallel_scan, pk_clustered, query_spill, session_state, stored_filters, wire, wire_waits and the lib's unit
-tests), and on the checked build; regress: 51148/51150 units match, 0 newly differing; isolation: 1647/1648
-permutations; pg_dump: 14609 passed. `crash-binary` was not run: left to the train (no dist build was made
-for this candidate). The golden was recorded from PostgreSQL 18.6 on the final code and equal on its first
-run. The whole golden suite runs inside quick-check; run on its own on the way, it caught the first form
-typing a nested UNION's columns by its left input (`a361_distinct_collation`'s three-arm UNION under an ICU
-collation came out in bytes' order).
-
-**Whose lines.** `exec/nodes.rs`: agent 360's OK on the `SetOpNode` lines (its question, whether the sorted
-form follows the ORDER BY's direction, settled on 18.6: it doesn't, and its three cases are in the golden);
-`key_norms`' one line came after that OK. `SetOpNode::combine`: agent 351 dropped its own hunk there for
-this one, and its two cases are in the golden.
-
-**Left.**
-
-- Under a LIMIT 18.6 plans `Limit -> Sort (top-N) -> HashAggregate` where roll shows and runs `Limit -> Unique
-  -> Merge Append` (the bounded sort isn't weighed): the rows, and for values that differ the one kept, follow
-  roll's plan there. The next candidate's, with the three plan differences below (the widths, the Subquery
-  Scan's charge, the form under a Sort with hashing off).
-- A non-ALL UNION's column widths: 18.6 takes the type's (numeric 32, text 32, char(4) 20) from the Append
-  up; roll the arms' statistics. Costs agree while nothing leaves work_mem.
-- A Subquery Scan over a set operation with computed outputs is charged cpu_tuple_cost a row; 18.6 charges
-  nothing when the query reads the subquery's columns as they are (183.00 for roll's 233.00).
-- A sorted INTERSECT's EXPLAIN ANALYZE: its Sorts' Memory (88kB and 132kB for 18.6's 49kB and 97kB) and the
-  second input's rows (3000 for 2335: 18.6 stops reading it when the first ends) are as on origin. Of the
-  probe's 111 lines (`~/.cache/a361/so5.sql`, seven EXPLAIN ANALYZE of set operations) origin differs from
-  18.6 in 48, the candidate in these 6.
-- A Merge Append's arm that 18.6 reads in an index's order (no Sort) is sorted here: equal values that differ
-  come in the quicksort's order, not the index's.
-- A sort past work_mem keeps what its runs give (agent 351's Left), a UNION's and an arm's alike. A sorted
-  form of rows that can differ collects each arm whole before it sorts it (the memory the sorted set
-  operations took before; the sort itself spills as PostgreSQL's does).
-- With enable_hashagg off and an ORDER BY the columns don't lead, 18.6 keeps `Unique -> Merge Append` under
-  the Sort where roll shows and runs `Unique -> Sort -> Append` (`sorted_union` weighs the two sorted forms
-  after the Sort is put over them): `(SELECT a, b ... UNION SELECT a, b ...) ORDER BY a DESC`.
-- The Sort above a set operation under a projection isn't left out (it sorts rows already in order).
-
 ## A window's hidden keys: shown and counted where PostgreSQL carries them (agent 361)
 
 The Left items "A Sort above a WindowAgg (`Memory: 1940kB` for 1706; `Disk: 912kB` for 800)" and "the VERBOSE
@@ -32236,6 +32094,71 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## GiST and SP-GiST index scans begin at their first read (B2, candidate 2) (agent 360)
+
+BENCH "GiST and SP-GiST index scans begin at their first read" has the tables. Measured on origin `8856aa7c28` (B2's
+candidate 1 landed), handed in as `cand/a360-25`. Agent 356's file (`exec/scan.rs`), reviewed by 356 (one finding:
+the open-time decision made exact, applied); `exec/search.rs`'s `candidates` split in two for it.
+
+**What was wrong.** A GiST or SP-GiST index scan PostgreSQL 18.6 begins at its first fetch (IndexNext's
+index_beginscan and index_rescan; gistgettuple's first call counts a GiST scan, spgrescan an SP-GiST one; GiST locks the
+pages it reads, SP-GiST the index's relation then) did its work at open in roll: a searched scan (`searched_rows`: the
+search structure's search, the rows fetched and checked) and its count; a GiST point_ops scan's count; a KNN scan's
+(`knn_scan`) count and its SIRead lock of the index. So a scan never fetched (a hash join's outer side over an empty
+inner side) was counted in pg_stat_user_indexes, a KNN one SIRead-locked (a false 40001 where 18.6 commits,
+`roll-knn-begin`), and a searched one did its search for nothing (pi-gnf: 99.4% of the statement).
+
+**The change** (`exec/scan.rs`, `exec/search.rs`).
+
+- `Keys::Pending` holds a `Run`: `Bitmap` (candidate 1's), `Searched`, and `Index { ix, keys, lock }`, which `ScanNode::begin`
+  dispatches (the run restored if it fails); candidate 1's Begun gating, first-call begin in `next`, `count_rest` and Drop
+  guard cover all three.
+- Searched scans: the decision stays at open and is exactly the search's: `search::candidates` is now `prepare` (None
+  exactly where it was None before searching: no shape, conditions it doesn't narrow by, no structure, one newer than
+  the snapshot) then `Prepared::candidates` (the search), so the two can't drift. The node is built
+  `Run::Searched` with the `Prepared`; `run_searched` counts, searches, and checks the rows found (`rows_checked`, the old
+  `searched_rows`). A structure changed between open and the first read (a race) reads every row and checks it
+  (`every_row_checked`, a batch at a time, only the rows kept held). Searched scans never run under SSI (a serializable
+  scan reads every row through the index scan path, which B1 begins at its first read).
+- GiST point_ops (a point's KNN is one too: `gist_point_scan`) and KNN of a box, circle, polygon, btree_gist or pg_trgm
+  index (`knn_scan`): `keyed_scan` wraps their keys in `Run::Index`; `begin_index` takes a KNN scan's lock (the index's
+  relation, `read_entries` over its ranges) then counts. GistKeys still searches and page-locks lazily as it's read.
+  nearest_scan's setup stays at open (it decides the node's shape; time only).
+- No size change: `ScanNode` 2,272 bytes, `Option<Keys>` 40.
+
+**Still at open, by design.** A trigram GiST or GIN index's candidates are searched in `prepare` (`Prep::Found`), as
+before, beside the dense bitmap scan's entry read (candidate 1): time only, nothing counted or locked. A KNN scan's lock
+is the index's relation (roll's KNN trees aren't page-modelled), where 18.6 locks the GiST pages it reads.
+
+**B2's last candidate.** TID scans (`tid_keys`: an error's timing), extension AMs (`ScanState::open`; pgvector's count and
+lock points first), a range scan's run-time keys (`ranges`, at open where 18.6 evaluates them at the first fetch) and
+`ctx.searched` (skipcount).
+
+**Measured.** A 2% GiST box search never fetched (pi-gnf, a hash join over an empty inner side, 1M rows): 81.90 -> 0.49 M
+user instructions a statement (-99.4%); fetched (pi-gft): 179.28 -> 179.28; a KNN LIMIT 10 (pi-gknn): 1.00 -> 1.00; the 22
+65.085 -> 65.103 G (+0.03%, hashes equal).
+
+**Correctness.**
+
+- *Golden* `a360_gist_begin`, recorded from PostgreSQL 18.6 (pg_stat_user_indexes deltas): GiST box searched, point_ops,
+  SP-GiST point and text, KNN of a point and of a box, each fetched (1) and never fetched under an empty-inner hash join
+  (0), a KNN rescanned under 40 outer rows (40); the indexes made before the rows and each scan run first (roll's GiST
+  models and structures are kept by inserts; one made by a statement is newer than its snapshot).
+- *big_tables* `searched_scans_decide_as_the_search_does`: the golden's never-fetched scans don't reach these paths in
+  its harness (their structures aren't current there; the output is the same either way), so this test asserts each path
+  is taken (`SEARCHED_SCANS`, `INDEX_RUNS_BEGUN`), that a GiST index with no structure (a tsvector's) takes the general
+  route without reading every row (`SEARCHED_EVERY_ROW`), and that never fetched (a forced hash join) none searches,
+  begins or counts. Mutants, each failing it: m37-1 searched at open (gs_b 4 against 3), m37-2 KNN locked and counted at
+  open (gs_b 8 against 7), m37-3 point_ops counted at open, m37-4 the decision by its conditions alone (the tsvector scan
+  read every row).
+- *Isolation spec* `roll-knn-begin`: a write skew over a never-fetched KNN of a box (GiST) in two orders and over an
+  SP-GiST KNN: 18.6 commits all three. m37-2 fails it (40001, 1 of 3 permutations).
+- The whole isolation suite against a verify-checked roll-engine: 1,902 / 1,903, the one the upstream schedule's known
+  `intra-grant-inplace`. `QC_CHECKED=1` on this head: see the hand-in.
+
+**Open, found on the way.** Measuring: with nested loops on, a join of a box scan and an empty table plans a nested loop
+driven by the box scan, which reads it (roll and 18.6 alike): never-fetched cells force the hash join.
 
 ## A bitmap heap scan begins at its first read (B2, candidate 1) (agent 360)
 
@@ -37653,6 +37576,15 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-25`** (plain dist, **r63** on `7be0a48a04`; numerics sized from their stored parts):
+- ANALYZE of TPC-H SF1 -15.0% (format 4) and -25.9% (format 5); format 5's ANALYZE is now 4.3% under
+  format 4's (was +9.7%). The quiet load -30.6% / -29.3%, CREATE INDEX -43 to -70%. The bulk script's
+  VACUUM -0.46%; the 22, the reads and TPC-B level; the heap model's numbers unchanged.
+- **A measured cost:** load peak memory +1.7 to 1.8%, the faster index phase (each build alone level or
+  lower; the overlap with the COPY's work not verified).
+- **Left:** format 5's writer encode (about 2.6% of a load); the encoder check's cheaper form, parked.
+- The default stays off.
+
 **`cand/a356-23`** (plain dist, **r57** on `a53fbac8ba`; a column block's rows run up to another
 source's head):
 - Format 5's range reads over newer versions: in an L0 file -6.81% (1,000 rows) and -4.19% (100
@@ -37984,6 +37916,102 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Numerics sized from their stored parts: ANALYZE, VACUUM's measure, index builds and stored INSERTs (`cand/a356-25`, agent 356)
+
+Builds, plain dist: **h31** origin's `7be0a48a04`, **r63** this candidate on it (`fa59195885`; the code
+handed in, `b43d691abd`'s, differs by two lines clippy asked for, its machine code identical). BENCH
+"Numerics sized from their stored parts, cand/a356-25" has every cell. Agent 351 agreed the
+`relsize.rs` lines (`scaled_numeric_digits`, a copy of `small_numeric_digits`' body; `numeric_digits`
+pub(crate) for a test's oracle).
+
+**Where it was.** Lever 2 of format 5's load cost (the flip table on `a53fbac8ba`): format 5's ANALYZE
+was +9.7% against format 4 (121.7 against 111.0 G on TPC-H SF1).
+- `measure_rows_with` sizes every row for the heap model.
+- Format 5 sizes a row from its block (`ColDir::tuple_len`) and leaves it unmade, but gave up on a
+  numeric column. Every TPC-H table but nation and region has numerics, so every row was made from its
+  columns (`rows_into`), decoded whole (`decode_table_row`) and sized through `Value`s
+  (`row_tuple_size`).
+- Format 4's sizer of stored bytes (`row::stored_tuple_len`) had no numeric case either. Format 4
+  decoded every TPC-H row whole too: over a third of its ANALYZE.
+- The same sizer serves index builds (`parbuild`) and `StoredInsert` (INSERT ... SELECT and multi-row
+  COPY copying stored rows), which decoded and re-encoded every numeric row.
+
+**What changed:**
+- `relsize::scaled_numeric_digits(v, scale)`: `small_numeric_digits`' digits from a numeric's stored
+  parts, no `Numeric` made. A copy of its body: `small_numeric_digits` is unchanged, so
+  `varlena_payload` compiles as before (sharing the body made it a call per numeric `Value` sized:
+  TPC-H q02 +0.3%, q10 +0.2%).
+- `row::stored_tuple_len_with` sizes a stored numeric (`numeric_len`: tag `NUMERIC` up to 16 bytes,
+  NaN and the infinities; `NUMERIC_DEC` and scales past 36 still decoded).
+- `ColDir::tuple_len` sizes a column block's `Kind::Num` value (`num_datum`).
+- Both split by a const `NUM`: the loop every other row runs is the code it was (`NUM` false); a row it
+  leaves unsized is sized again with numerics, out of line (`stored_tuple_len_num`, `tuple_len_num`,
+  None at once where no column is a numeric).
+
+**Why the split.** Six forms; each numeric case placed in the loop changed the loop's code for every
+value, including tables with no numerics (the bulk script's VACUUM, int/int/text/float8):
+- r58 (an arm inlined): VACUUM +0.64%, insert_select +0.19%, delete +0.17%;
+- r59 (the arm's body out of line): VACUUM +0.80%;
+- r60 (the case in the catch-all arm): VACUUM +0.46%;
+- r61 (tuple_len's case out of line too): VACUUM +0.69%;
+- r62 (`small_numeric_digits` restored): q02/q10 level, VACUUM +0.69%. `stored_tuple_len` 631
+  instructions against h31's 586, `measure_rows_with` 6,552 against 6,465: real code on the common
+  path, not padding (NOPs 35 -> 38, 229 -> 234). An A/A (h31 plus a cold function, `cb4cf0df89`) moved
+  every hot function by 0x60 bytes, a multiple of 32: alignment and padding unchanged, so it couldn't
+  measure layout noise (VACUUM +0.00%);
+- r63 (the const split): `stored_tuple_len` 582, `measure_rows_with` 6,440, `varlena_payload` as h31's;
+  VACUUM -0.46%.
+
+**Measured** (r63 against h31; BENCH has every cell):
+- ANALYZE of TPC-H SF1, exact: format 4 -15.0% (110.95 -> 94.29 G), format 5 -25.9% (121.68 -> 90.20
+  G). Format 5's ANALYZE is now 4.3% under format 4's (was +9.7%).
+- The quiet load (autovacuum off, one ANALYZE): format 4 -30.6% (645.7 -> 448.1 G), format 5 -29.3%
+  (673.7 -> 476.0 G).
+- CREATE INDEX on loaded lineitem, alone (r58): -43% to -70%, each build's peak memory level or lower.
+- The bulk script: VACUUM -0.46%, insert_select -0.21%, delete and ANALYZE level.
+- The heap model unchanged: relpages, reltuples and relallvisible of all 23 TPC-H relations identical
+  on both builds, both formats.
+- gate2: switch off the bulk script copy_in -0.38%, create_index -0.77 / -0.56%, VACUUM -0.45 / -0.52%,
+  the 22 and the reads level; format 5 the 22 -0.01 / -0.05%. TPC-B level within its spread (32 clients
+  -0.48% format 4, -1.22% format 5; format 4 at 8 clients +1.79%, both builds in the high plan mode:
+  the plan mix).
+- **A measured cost:** load peak memory +1.7 to 1.8% (VmHWM, 1,401 -> 1,425 MB). Each CREATE INDEX
+  alone peaks level or lower; the load's 0.2 s trace peaks near the end of the index phase in every
+  run, a spike over the same plateau. The explanation, the shorter index phase overlapping what the
+  COPY left running, is not verified.
+
+**Typmods** (the stored path now takes numeric rows): a typmod change is a coercion in the projection,
+so those rows go the decoded way as before (`each_stored`'s identity check). Golden
+`a356_stored_numeric_typmods`, recorded from PostgreSQL 18.6: same types, (8,2) rounding, (4,1)
+overflow, (6,1) narrowing, a widening (5,2) into (10,4) and multi-row COPY read back as text,
+unconstrained into (12,3), NaN, the infinities, values past i64 and at stored lengths' edges.
+
+**Tests:**
+- `colblock::numerics_are_sized_from_their_parts`: block, stored and value-path sizes agree over
+  scales 0 to 8 at base-10000 boundaries, zero, negatives, NULLs and a NULL mask; digits against the
+  text counter (`relsize::numeric_digits`); stored lengths' edges (-128 / -129, 32,767 / 32,768 ...)
+  checked as shortest two's complement; NaN, the infinities, past i64, and None for scale 40 and past
+  i128.
+- Mutant: `scaled_numeric_digits` dividing by 10,001 for the next group fails it on the digit check.
+- The golden above, both ways. clippy (`--all-targets --features powerloss`), the storage and relsize
+  unit tests, switch off and on: pass.
+- Quick-check on `b43d691abd` (r63 with clippy's `question_mark` in the two `NUM` arms; its six sizing
+  functions' sizes and instruction counts identical to r63's): switch off in two passes (the second
+  checked), with `vacuum_toast_measure` and `autovacuum` added to golden, `models_kept`, `big_tables`
+  and the rest: pass; switch on (the diagnostic commit) in three passes: pass, column blocks written
+  in regress and isolation; `disk_full` and the two full-disk power cuts with column blocks: pass,
+  blocks counted.
+
+**Left:**
+- (Parked, not built) the encoder's round-trip check made cheaper: `col_write` generic over a sink
+  (`Write` for readers, `Same` comparing against the source rows), the check through readers' own
+  writers. About -0.35% of a format 5 load; the read path's writer made generic isn't worth it now.
+  Patch: `patches/a356-24-sink-check.patch` (origin `wip/a356-24-parked`).
+- Format 5's load: the writer's encode, about 2.6% of a load (`colblock::encode_in`: `split`, the
+  per-value lookup and the dictionary's linear search; a hashed dictionary and each column gathered
+  once, about -0.6%).
+- The default stays off.
 
 ## Storage format 5: a column block's rows run up to another source's head (`cand/a356-23`, agent 356)
 

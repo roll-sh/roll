@@ -74,6 +74,12 @@ EXPLAIN (COSTS OFF) SELECT c, n FROM a361s_a UNION SELECT c, n FROM a361s_b ORDE
 SELECT c, n FROM a361s_a UNION SELECT c, n FROM a361s_b ORDER BY 2, 1;
 EXPLAIN (COSTS OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1 DESC;
 SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1 DESC;
+-- Values that could differ and don't (every value at one scale): the groups' rows are sorted, not every row. Rows
+-- mostly distinct, at one scale and at several (the lengths show which were kept).
+EXPLAIN (COSTS OFF) SELECT (id % 7)::numeric AS u FROM a361s_big UNION SELECT (id % 9)::numeric FROM a361s_big2 ORDER BY 1;
+SELECT (id % 7)::numeric AS u FROM a361s_big UNION SELECT (id % 9)::numeric FROM a361s_big2 ORDER BY 1;
+SELECT count(*), sum(length(u::text)) FROM (SELECT id::numeric AS u FROM a361s_big UNION SELECT (id + 1000)::numeric FROM a361s_big2 ORDER BY 1) s;
+SELECT count(*), sum(length(u::text)) FROM (SELECT id + n AS u FROM a361s_big UNION SELECT id + n FROM a361s_big2 ORDER BY 1) s;
 -- The sorted form is ascending, NULLs last, whatever the ORDER BY (agent 360's cases): a column with NULLs in
 -- order as it is; descending or NULLS FIRST, a Sort above the hashed form.
 EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a;

@@ -682,7 +682,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             secondary: false,
             emitted: 0,
             keys: Some(if pending {
-                Keys::Pending(Box::new(BitmapRun {
+                Keys::Pending(Box::new(Run::Bitmap(BitmapRun {
                     // (Its node in the shared plan, which open_node always passes. A copy would key
                     // EXPLAIN ANALYZE's counts per bitmap node at its own addresses, lost.)
                     src: match shared {
@@ -693,7 +693,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
                         }
                     },
                     above: raw_need.map(<[bool]>::to_vec),
-                }))
+                })))
             } else {
                 Keys::List(keys.into_iter())
             }),
@@ -754,7 +754,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
         plan.access = Access::Seq;
         plan.index = None;
         plan.filter = filter;
-        return Ok(keyed_scan(s, plan, ix, keys, ctx));
+        return Ok(keyed_scan(s, plan, ix, keys, None, ctx));
     }
     // A KNN scan of a GiST index the search structures place: nearest-first (`knn_scan`).
     if let Some(node) = knn_scan(s, &ranges, ctx)? {
@@ -770,17 +770,14 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
         && b.order.is_empty()
         // (An index-only scan under EXPLAIN ANALYZE counts its heap fetches as it goes.)
         && !(matches!(s.access, Access::Index { only: true, .. }) && ctx.instrumented())
-        && let Some(rows) = searched_rows(&s.table, ix, quals, ctx)?
+        // (Decided here exactly as the search decides, searched as it begins: `Run::Searched`.)
+        && let Some(sd) = searched(&s.table, ix, quals, ctx)?
+        && let Some(prep) = sd.prepare(ctx)?
     {
         let mut plan = s.clone();
         plan.access = Access::Seq;
         plan.index = None;
-        let stat = if super::pgstat::scan_counts(ctx) {
-            super::pgstat::count_index_scan(ctx, ix.oid);
-            StatTarget::Index(ix.oid)
-        } else {
-            StatTarget::Off
-        };
+        let stat = if super::pgstat::scan_counts(ctx) { StatTarget::Index(ix.oid) } else { StatTarget::Off };
         return Ok(Box::new(ScanNode {
             stat,
             sample: None,
@@ -805,7 +802,14 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             kills: None,
             secondary: false,
             emitted: 0,
-            keys: Some(Keys::List(Vec::new().into_iter())),
+            keys: Some(Keys::Pending(Box::new(Run::Searched(Box::new(SearchedRun {
+                src: match shared {
+                    Some(src) => super::planref::PlanRef::Shared(src.clone()),
+                    None => super::planref::PlanRef::Own(Box::new(s.clone())),
+                },
+                searched: sd,
+                prep: Some(prep),
+            }))))),
             ios: false,
             ios_entries: None,
             tid_order: false,
@@ -843,7 +847,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             prune_next: 0,
             nblocks: None,
             fetcher: None,
-            fetched: rows.into_iter().map(|(k, r)| (Vec::new(), k, Some(r))).collect(),
+            fetched: Default::default(),
             batch: FETCH_BATCH_MIN as u32,
             ios_cols: None,
             am: None,
@@ -3863,6 +3867,33 @@ impl ScanNode {
         Ok(())
     }
 
+    /// A GiST or SP-GiST index scan's beginning (`SearchedRun`): counted (gistgettuple's
+    /// first call; spgrescan, after IndexNext's index_beginscan), then the rows the search it
+    /// decided as it opened places that its conditions hold for, in heap order; every row
+    /// its conditions hold for where the structure changed between (a race: the decision is
+    /// `search::prepare`'s, exactly the search's).
+    fn run_searched(&mut self, r: &mut SearchedRun, ctx: &ExecCtx) -> Result<()> {
+        SEARCHED_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let s: &ScanPlan = &r.src;
+        let (Access::Index { quals, .. }, Some((ix, _))) = (&s.access, &s.index) else { unreachable!("a searched scan's plan") };
+        let sd = &r.searched;
+        let found = match r.prep.take() {
+            Some(p) => p.candidates(&sd.t, &sd.bix, Some(sd.snap), ctx)?,
+            None => None,
+        };
+        let rows = match found {
+            Some(super::search::Found::Keys(keys) | super::search::Found::Exact(keys)) => rows_checked(&s.table, keys, quals, ctx)?,
+            // (Its structure changed since it opened: no longer the snapshot's.)
+            _ => every_row_checked(&s.table, quals, ctx)?,
+        };
+        if super::pgstat::scan_counts(ctx) {
+            super::pgstat::count_index_scan(ctx, ix.oid);
+        }
+        self.fetched = rows.into_iter().map(|(k, r)| (Vec::new(), k, Some(r))).collect();
+        self.keys = Some(Keys::List(Vec::new().into_iter()));
+        Ok(())
+    }
+
     /// Its first range, for a size decision (`RangeSize`): doesn't begin it.
     fn first_range_size(&self) -> Option<RangeSize<'_>> {
         let (Phase::Bound { ranges, .. } | Phase::Begun(ranges)) = &self.phase;
@@ -3872,11 +3903,19 @@ impl ScanNode {
     /// Begins the scan, once (`Phase`, `begin_scan`): what reading its ranges' bounds needs.
     fn begin(&mut self, ctx: &ExecCtx) -> Result<Begun> {
         if let Some(Keys::Pending(_)) = self.keys {
-            let Some(Keys::Pending(run)) = self.keys.take() else { unreachable!() };
+            let Some(Keys::Pending(mut run)) = self.keys.take() else { unreachable!() };
+            let done = match &mut *run {
+                Run::Bitmap(b) => self.run_bitmap(b, ctx),
+                Run::Searched(r) => self.run_searched(r, ctx),
+                Run::Index { ix, lock, .. } => begin_index(*ix, lock.as_deref(), ctx),
+            };
             // (Failed, it stays to begin, as a range scan does.)
-            if let Err(e) = self.run_bitmap(&run, ctx) {
+            if let Err(e) = done {
                 self.keys = Some(Keys::Pending(run));
                 return Err(e);
+            }
+            if let Run::Index { keys, .. } = *run {
+                self.keys = Some(keys);
             }
         }
         if let Phase::Bound { .. } = self.phase {
@@ -4916,6 +4955,9 @@ impl ScanNode {
                 let rows = fetch_rows(&batch, ctx)?;
                 am.pending.extend(checks.into_iter().zip(batch).zip(rows).map(|((c, k), r)| (c, k, r)));
             }
+        }
+        if let Some(Keys::Pending(_)) = self.keys {
+            self.begin(ctx)?;
         }
         if let Some(Keys::Near(n)) = &mut self.keys {
             return n.next(ctx);
@@ -8041,8 +8083,8 @@ impl Node for ScanNode {
         }
         if !self.par_tried {
             self.par_tried = true;
-            // (A pending bitmap begins before its filter is compiled: it takes out of the
-            // filter what the bitmap checked.)
+            // (A keyed scan begins at its first read; a bitmap's before its filter is
+            // compiled: it takes out of the filter what the bitmap checked.)
             if let Some(Keys::Pending(_)) = self.keys {
                 self.begin(ctx)?;
             }
@@ -9029,6 +9071,11 @@ impl Searched {
     fn keys(&self, ctx: &ExecCtx) -> Result<Option<super::search::Found>> {
         super::search::candidates(&self.t, &self.bix, &self.conds, Some(self.snap), ctx)
     }
+
+    /// `keys`' decision before it searches (`search::prepare`): None exactly where `keys` is.
+    fn prepare(&self, ctx: &ExecCtx) -> Result<Option<super::search::Prepared>> {
+        super::search::prepare(&self.t, &self.bix, &self.conds, Some(self.snap), ctx)
+    }
 }
 
 /// `Searched::keys` of a scan of `ix` with conditions `quals` (None: every row is to be read).
@@ -9117,16 +9164,14 @@ fn search_conds(quals: &[crate::sql::plan::IndexQual], ctx: &ExecCtx) -> Option<
     Some(conds)
 }
 
-/// `search_keys`' rows that `quals` hold for, in heap order (None: every row is to be read).
-fn searched_rows(
+/// The rows at `keys` (a search's) that `quals` hold for, in heap order (`heap_order`; in
+/// key order where the heap isn't modelled, as a sequential scan reads it).
+fn rows_checked(
     t: &Arc<Table>,
-    ix: &Index,
+    keys: Vec<Vec<u8>>,
     quals: &[crate::sql::plan::IndexQual],
     ctx: &ExecCtx,
-) -> Result<Option<Vec<(Vec<u8>, bytes::Bytes)>>> {
-    let Some(super::search::Found::Keys(keys)) = search_keys(t, ix, quals, ctx)? else {
-        return Ok(None);
-    };
+) -> Result<Vec<(Vec<u8>, bytes::Bytes)>> {
     let rows = fetch_rows(&keys, ctx)?;
     let need = super::need::of(quals.iter().map(|q| &q.orig));
     let mut out = Vec::new();
@@ -9147,8 +9192,83 @@ fn searched_rows(
             out.push((k, bytes));
         }
     }
+    // (None: the heap isn't modelled, the rows stay in key order, which is the heap's then.)
     let _ = heap_order(t, &mut out, false, ctx);
-    Ok(Some(out))
+    Ok(out)
+}
+
+/// Scans that read through a search structure as they began (`ScanNode::run_searched`), for tests.
+pub static SEARCHED_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Searched scans that read every row as they began (`every_row_checked`), for tests.
+pub static SEARCHED_EVERY_ROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Every row of `t` that `quals` hold for, in heap order: a searched scan's rows where its
+/// structure changed between its open and its first read (`ScanNode::run_searched`). Read a
+/// batch at a time, each checked as it comes: only the rows kept are held.
+fn every_row_checked(t: &Arc<Table>, quals: &[crate::sql::plan::IndexQual], ctx: &ExecCtx) -> Result<Vec<(Vec<u8>, bytes::Bytes)>> {
+    const BATCH: usize = 1024;
+    SEARCHED_EVERY_ROW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut from = index_prefix(t.oid, 0);
+    let end = prefix_end(&from);
+    let need = super::need::of(quals.iter().map(|q| &q.orig));
+    let mut out = Vec::new();
+    loop {
+        let batch: Vec<(Vec<u8>, bytes::Bytes)> = {
+            let txn = ctx.txn.borrow();
+            let it = match ctx.snapshot().as_deref() {
+                Some(sn) => txn.scan_snap(&from, &end, sn),
+                None => txn.scan(&from, &end),
+            };
+            it.take(BATCH).collect::<Result<_>>()?
+        };
+        let Some((last, _)) = batch.last() else { break };
+        // (The next batch from just past the last key read.)
+        from = last.clone();
+        from.push(0);
+        let full = batch.len() == BATCH;
+        for (k, bytes) in batch {
+            ctx.check()?;
+            let row = match &need {
+                Some(n) => decode_table_row_need(t, &bytes, n)?,
+                None => decode_table_row(t, &bytes)?,
+            };
+            let mut ok = true;
+            for q in quals {
+                if !eval_bool(&q.orig, &row, ctx)? {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                out.push((k, bytes));
+            }
+        }
+        if !full {
+            break;
+        }
+    }
+    // (None: the heap isn't modelled, the rows stay in key order, which is the heap's then.)
+    let _ = heap_order(t, &mut out, false, ctx);
+    Ok(out)
+}
+
+/// GiST point_ops and KNN scans begun (`begin_index`), for tests.
+pub static INDEX_RUNS_BEGUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// An index scan's beginning whose keys are made already (`Run::Index`): its SIRead lock
+/// over `lock`'s entry ranges where it takes one, then its count.
+fn begin_index(ix: u32, lock: Option<&[(Vec<u8>, Vec<u8>)]>, ctx: &ExecCtx) -> Result<()> {
+    INDEX_RUNS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(ranges) = lock {
+        let me = ctx.txn.borrow().id;
+        ctx.txn.borrow_mut().predicate_lock(ix, None);
+        ctx.sess.db.ssi.read_entries(me, ix, ranges)?;
+    }
+    if super::pgstat::scan_counts(ctx) {
+        super::pgstat::count_index_scan(ctx, ix);
+    }
+    Ok(())
 }
 
 enum PointCond {
@@ -9331,9 +9451,33 @@ enum Keys {
     Gist(Box<GistKeys>),
     /// A KNN scan's rows, read already (`ScanNode::next_keyed` takes them as they are).
     Near(Box<super::nearest::NearestRows>),
-    /// A bitmap heap scan's keys, not found yet: its bitmap index scans run as it begins
-    /// (`ScanNode::begin`), at its first read, as BitmapHeapNext runs them.
-    Pending(Box<BitmapRun>),
+    /// The keys of a scan that hasn't begun: found, counted and locked as it begins
+    /// (`ScanNode::begin`), at its first read, as PostgreSQL's scan begins at its first fetch.
+    Pending(Box<Run>),
+}
+
+/// What a keyed scan does as it begins (`Keys::Pending`).
+enum Run {
+    /// A bitmap heap scan's bitmap index scans (BitmapHeapNext).
+    Bitmap(BitmapRun),
+    /// A GiST or SP-GiST index scan's search (`ScanNode::run_searched`): the rows found, counted.
+    /// (Boxed: its structure, conditions and prepared search are the largest of the three.)
+    Searched(Box<SearchedRun>),
+    /// An index scan whose keys are made already, read as it goes (a GiST point_ops scan's,
+    /// a KNN scan's): counted as it begins (gistgettuple's first call, spgrescan after
+    /// IndexNext's index_beginscan), and SIRead-locked then where `lock` says, over those
+    /// entry ranges (a KNN scan: the index's relation, its pages not modelled).
+    Index { ix: u32, keys: Keys, lock: Option<Vec<(Vec<u8>, Vec<u8>)>> },
+}
+
+/// A GiST or SP-GiST index scan's search at its first read (`Run::Searched`).
+struct SearchedRun {
+    /// The scan's own plan node (shared, as `BitmapRun`'s).
+    src: super::planref::PlanRef<ScanPlan>,
+    /// Its structure and conditions, and the search they decided as it opened
+    /// (`search::prepare`), taken as it begins.
+    searched: Searched,
+    prep: Option<super::search::Prepared>,
 }
 
 impl Keys {
@@ -9343,7 +9487,7 @@ impl Keys {
             Keys::List(l) | Keys::Visible(l) => l.len(),
             Keys::Gist(_) | Keys::Near(_) => 0,
             Keys::Pending(_) => {
-                debug_assert!(false, "a bitmap scan's keys counted before it began");
+                debug_assert!(false, "a keyed scan's keys counted before it began");
                 0
             }
         }
@@ -9482,13 +9626,10 @@ fn gist_point_scan(
 
 /// A scan of `s`'s index `ix` reading the rows `keys` name, in their order, as `plan`.
 #[inline(never)]
-fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, ctx: &ExecCtx) -> BoxNode {
-    let stat = if super::pgstat::scan_counts(ctx) {
-        super::pgstat::count_index_scan(ctx, ix.oid);
-        StatTarget::Index(ix.oid)
-    } else {
-        StatTarget::Off
-    };
+fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, lock: Option<Vec<(Vec<u8>, Vec<u8>)>>, ctx: &ExecCtx) -> BoxNode {
+    let stat = if super::pgstat::scan_counts(ctx) { StatTarget::Index(ix.oid) } else { StatTarget::Off };
+    // (Counted, and locked where `lock` says, as it begins: `Run::Index`.)
+    let keys = Keys::Pending(Box::new(Run::Index { ix: ix.oid, keys, lock }));
     Box::new(ScanNode {
         stat,
         sample: None,
@@ -9572,11 +9713,8 @@ fn knn_scan(s: &ScanPlan, ranges: &[(Vec<u8>, Vec<u8>)], ctx: &ExecCtx) -> Resul
         return Ok(None);
     }
     let Some(near) = nearest_scan(s, ix, quals, b, ctx)? else { return Ok(None) };
-    if predicate_locked(&s.table, ctx) {
-        let me = ctx.txn.borrow().id;
-        ctx.txn.borrow_mut().predicate_lock(ix.oid, None);
-        ctx.sess.db.ssi.read_entries(me, ix.oid, ranges)?;
-    }
+    // (The index's relation locked as it begins, at its first read: `Run::Index`.)
+    let lock = predicate_locked(&s.table, ctx).then(|| ranges.to_vec());
     let mut parts = Vec::new();
     if let Some(f) = &s.filter {
         crate::sql::binder::optimize::conjuncts(f.clone(), &mut parts);
@@ -9594,7 +9732,7 @@ fn knn_scan(s: &ScanPlan, ranges: &[(Vec<u8>, Vec<u8>)], ctx: &ExecCtx) -> Resul
         1 => parts.pop(),
         _ => Some(crate::sql::expr::Expr::And(parts)),
     };
-    Ok(Some(keyed_scan(s, plan, ix, Keys::Near(Box::new(near)), ctx)))
+    Ok(Some(keyed_scan(s, plan, ix, Keys::Near(Box::new(near)), lock, ctx)))
 }
 
 /// A KNN scan's rows nearest-first (`nearest`; None: not one the search structures place,

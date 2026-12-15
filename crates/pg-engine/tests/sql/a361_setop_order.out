@@ -692,6 +692,42 @@ n:numeric
 1.00
 -- SELECT 9
 
+> EXPLAIN (COSTS OFF) SELECT (id % 7)::numeric AS u FROM a361s_big UNION SELECT (id % 9)::numeric FROM a361s_big2 ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: (((a361s_big.id % 7))::numeric)
+        ->  Sort
+              Sort Key: (((a361s_big.id % 7))::numeric)
+              ->  Seq Scan on a361s_big
+        ->  Sort
+              Sort Key: (((a361s_big2.id % 9))::numeric)
+              ->  Seq Scan on a361s_big2
+-- EXPLAIN
+
+> SELECT (id % 7)::numeric AS u FROM a361s_big UNION SELECT (id % 9)::numeric FROM a361s_big2 ORDER BY 1
+u:numeric
+0
+1
+2
+3
+4
+5
+6
+7
+8
+-- SELECT 9
+
+> SELECT count(*), sum(length(u::text)) FROM (SELECT id::numeric AS u FROM a361s_big UNION SELECT (id + 1000)::numeric FROM a361s_big2 ORDER BY 1) s
+count:int8 | sum:int8
+4000 | 14893
+-- SELECT 1
+
+> SELECT count(*), sum(length(u::text)) FROM (SELECT id + n AS u FROM a361s_big UNION SELECT id + n FROM a361s_big2 ORDER BY 1) s
+count:int8 | sum:int8
+3001 | 19857
+-- SELECT 1
+
 > EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a
 QUERY PLAN:text
 Unique

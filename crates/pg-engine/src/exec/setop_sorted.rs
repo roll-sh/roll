@@ -15,7 +15,10 @@
 //!   each of its groups' first row given out as many times as the operation keeps the group.
 //!
 //! Where equal values are identical none of this can be seen, and `SetOpNode` makes the same
-//! rows by hashing them and sorting what is left (`Order::sorted`).
+//! rows by hashing them and sorting what is left (`Order::sorted`). So it is, too, for a UNION
+//! whose values could differ but don't: when no group holds two rows that differ (`unmixed`:
+//! the numerics of a value all have one scale, the usual data), whichever row a sort would
+//! leave first is the same row, and the groups' rows are sorted, not every row.
 
 use super::agg::{KeyNorm, group_key};
 use super::nodes::compare_values;
@@ -103,6 +106,13 @@ pub(super) fn union(
     counted: Option<&Counted>,
     ctx: &ExecCtx,
 ) -> Result<Vec<Row>> {
+    // (No group with rows that differ: the groups' rows in the columns' order are the form's
+    // output. Under EXPLAIN ANALYZE the form itself runs: its Sorts' figures are theirs.)
+    if counted.is_none()
+        && let Some(groups) = unmixed(&arms, norms, ctx)?
+    {
+        return order.sorted(groups, None, ctx);
+    }
     if let Some(c) = counted {
         let total: usize = arms.iter().map(Vec::len).sum();
         ctx.count(c.at, |s| {
@@ -133,6 +143,66 @@ pub(super) fn union(
         }
     }
     Ok(out)
+}
+
+/// One row of each group of `arms`' rows, when no group holds two rows that differ. None: one
+/// does (the form's own order decides which is kept), or the rows are mostly distinct (looked
+/// at every 4,096 rows: sorting them all then costs no more than this table).
+fn unmixed(arms: &[Vec<Row>], norms: &[Option<KeyNorm>], ctx: &ExecCtx) -> Result<Option<Vec<Row>>> {
+    use std::borrow::Cow;
+    let plain = norms.iter().all(Option::is_none);
+    let mut groups: super::fasthash::HashMap<Cow<[Value]>, &Row> = Default::default();
+    let mut seen = 0usize;
+    for r in arms.iter().flatten() {
+        seen += 1;
+        if seen % 4096 == 0 {
+            ctx.check()?;
+            if groups.len() * 2 > seen {
+                return Ok(None);
+            }
+        }
+        // (A row is its own key where equality needs no norm: nothing is copied.)
+        let key = if plain { Cow::Borrowed(&r[..]) } else { Cow::Owned(group_key(r, norms)) };
+        match groups.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                if !e.get().iter().zip(r).all(|(a, b)| identical(a, b)) {
+                    return Ok(None);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(r);
+            }
+        }
+    }
+    Ok(Some(groups.into_values().cloned().collect()))
+}
+
+/// Whether two equal values are the same value in all that can be seen of them: a numeric's
+/// scale (`1.0`, `1.00`), a float's sign of zero, a string's bytes (a bpchar's trailing spaces,
+/// a nondeterministic collation's equal strings). Of the kinds not listed, no: their equality
+/// may hide more (an interval's `1 day` and `24:00:00`, an array's elements).
+fn identical(a: &Value, b: &Value) -> bool {
+    use Value::*;
+    match (a, b) {
+        (Null, Null) => true,
+        (Numeric(x), Numeric(y)) => x.scale() == y.scale() && x == y,
+        (Float4(x), Float4(y)) => x.to_bits() == y.to_bits(),
+        (Float8(x), Float8(y)) => x.to_bits() == y.to_bits(),
+        (Text(x), Text(y)) => x.as_bytes() == y.as_bytes(),
+        (Bytea(x), Bytea(y)) => x == y,
+        (Bool(_), Bool(_))
+        | (Int2(_), Int2(_))
+        | (Int4(_), Int4(_))
+        | (Int8(_), Int8(_))
+        | (Oid(_), Oid(_))
+        | (Char(_), Char(_))
+        | (Date(_), Date(_))
+        | (Time(_), Time(_))
+        | (Timestamp(_), Timestamp(_))
+        | (Timestamptz(_), Timestamptz(_))
+        | (Uuid(_), Uuid(_)) => a == b,
+        _ => false,
+    }
 }
 
 /// A sorted INTERSECT or EXCEPT [ALL]: `first` is the input the SetOp reads first (EXCEPT's
@@ -255,6 +325,20 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn equal_values_that_differ_are_not_identical() {
+        use crate::types::Value;
+        let num = |s: &str| {
+            let Ok(n) = s.parse::<crate::types::numeric::Numeric>() else { panic!("a numeric") };
+            Value::Numeric(std::sync::Arc::new(n))
+        };
+        assert!(num("1.0") == num("1.00") && !super::identical(&num("1.0"), &num("1.00")));
+        assert!(super::identical(&num("1.50"), &num("1.50")));
+        assert!(Value::Float8(0.0) == Value::Float8(-0.0) && !super::identical(&Value::Float8(0.0), &Value::Float8(-0.0)));
+        assert!(!super::identical(&Value::text("cd"), &Value::text("cd  ")) && super::identical(&Value::text("cd"), &Value::text("cd")));
+        assert!(super::identical(&Value::Int4(7), &Value::Int4(7)) && !super::identical(&Value::Int4(7), &Value::Int8(7)));
     }
 
     #[test]
