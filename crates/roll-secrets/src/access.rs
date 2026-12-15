@@ -860,11 +860,27 @@ impl Caller {
     /// proved who it is lately (sudo mode's two hours, docs/accounts.md) and `env` of `project`
     /// (`None`: any of its environments) needs it (docs/secrets.md, "Step-up"): `what` is said in
     /// the refusal, which names no value. The one check every step-up guard goes through:
-    /// [`Caller::need`] for a reveal, and each guarded call that isn't one (a backup, an approval's
-    /// bypass, a purge, a delete). Anything that isn't a session passes.
+    /// [`Caller::need`] for a reveal, [`Caller::need_fresh_write`] for a change of values, and each
+    /// guarded call that isn't one (a backup, an approval's bypass, a purge, a delete). Anything
+    /// that isn't a session passes.
     pub(crate) fn need_fresh(&self, project: &str, env: Option<&str>, what: &str) -> crate::Result<()> {
+        self.need_fresh_where(env, what, |needs| Ok(needs(project, env)))
+    }
+
+    /// [`Caller::need_fresh`] for changing what keys resolve to in `env`: asked in the change's own
+    /// transaction by [`crate::write::apply_approved`], which every value write goes through (a set,
+    /// a delete, a move, an import, a promote, a rollback, a restore, an applied change request, a
+    /// link set), with the environment as that transaction reads it. An overwrite can point an app
+    /// somewhere else, which is worse than a reveal.
+    pub(crate) fn need_fresh_write(&self, c: &code_sql::Conn<'_>, env: &crate::envs::EnvRow, what: &str) -> crate::Result<()> {
+        self.need_fresh_where(Some(&env.slug), what, |_| crate::envs::asks_step_up(c, env))
+    }
+
+    /// The refusal behind [`Caller::need_fresh`] and [`Caller::need_fresh_write`]: a stale session
+    /// where `asks` says the environment (`None`: any of the project's) asks for a recent proof.
+    fn need_fresh_where(&self, env: Option<&str>, what: &str, asks: impl FnOnce(&NeedsStepUp) -> crate::Result<bool>) -> crate::Result<()> {
         let Some(s) = &self.step_up else { return Ok(()) };
-        if s.fresh_until > code_sql::now_ms() || !(s.needs)(project, env) {
+        if s.fresh_until > code_sql::now_ms() || !asks(&s.needs)? {
             return Ok(());
         }
         let place = match env {
@@ -876,7 +892,8 @@ impl Caller {
 
     /// [`Caller::need_fresh`] for a registration that reveals later as this caller, asked when it's
     /// made, pointed somewhere new, resumed or forced to run: a sync, a bound `roll://` reference, a
-    /// key's hosts (placeholders), a gateway, a folder shared with other projects. Its later use runs
+    /// key's hosts (placeholders), a gateway, a folder shared with other projects, a secret request
+    /// (its answer is written as the asker: a write, the same risk as one). Its later use runs
     /// as its maker (`Secrets::maker_caller` is `acting_as`, with no session for step-up to ask), so
     /// the session registering it is asked now, for the environment it will reveal (`at.env`; none:
     /// any of the project's). What reveals now goes through [`Caller::need`] instead (a share, a

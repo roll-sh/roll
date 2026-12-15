@@ -10788,10 +10788,11 @@ async fn a_policy_floor_holds_against_a_project_admin_and_new_projects_are_born_
 
 /// Step-up (docs/secrets.md, "Step-up"): a protected environment whose protection says `step_up`
 /// asks a signed-in person's session for a recent sign-in (sudo mode's two hours) before it hands
-/// out a value, with a 403 `step_up_required` that holds none, or registers something that reveals
+/// out a value, with a 403 `step_up_required` that holds none, registers something that reveals
 /// later as them (a sync, a bound `roll://` reference: they run as their maker, with no session to
-/// ask). The same session, once it confirmed it's them, reveals and registers; a project's token,
-/// which has no session, is unaffected.
+/// ask), or changes a value (an overwrite can point an app somewhere else). The same session, once
+/// it confirmed it's them, reveals, registers and writes; a project's token, which has no session,
+/// is unaffected.
 #[tokio::test]
 async fn step_up_asks_a_stale_session_to_confirm_before_revealing_and_leaves_tokens_alone() {
     use roll_secrets::{Refusal, ResourceRef};
@@ -10804,7 +10805,7 @@ async fn step_up_asks_a_stale_session_to_confirm_before_revealing_and_leaves_tok
     let session = |fresh_until: i64| roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until, session: "ses_ada".into() };
     let syncs = format!("/v1/secrets/projects/{}/syncs", api.project);
     let sync = json!({ "environment": "production", "kind": "fake", "target": { "name": "x", "token_key": "PLATFORM_TOKEN" } });
-    let token = api.token(json!({ "environments": ["production"], "actions": ["read", "reveal"] }));
+    let token = api.token(json!({ "environments": ["production"], "actions": ["read", "reveal", "write"] }));
     let value = "/environments/production/secrets/DB_URL/value";
     let full = format!("/v1/secrets/projects/{}{value}", api.project);
     let ada = |fresh_until: i64| api.signed_in_until("ada", false, fresh_until, Method::GET, &full, None);
@@ -10828,6 +10829,11 @@ async fn step_up_asks_a_stale_session_to_confirm_before_revealing_and_leaves_tok
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{v}");
     let stale = api.secrets.caller_of(false, Some(&session(0)), None).unwrap();
     assert!(matches!(api.secrets.bind_ref(&logs, "roll://production/DB_URL", &stale), Err(Refusal::Failed(roll_secrets::Error::StepUpRequired(_)))));
+    // Nor a write: one that points DB_URL somewhere else is as bad as reading it.
+    let key = format!("/v1/secrets/projects/{}/environments/production/secrets/DB_URL", api.project);
+    let (s, v) = api.signed_in_until("ada", false, 0, Method::PUT, &key, Some(json!({ "value": "fake-elsewhere" }))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("changing or deleting values"), "{v}");
 
     let (s, v) = ada(fresh).await;
     assert_eq!((s, v["value"].as_str()), (StatusCode::OK, Some("fake-db-url")), "{v}");
@@ -10837,6 +10843,10 @@ async fn step_up_asks_a_stale_session_to_confirm_before_revealing_and_leaves_tok
     api.secrets.bind_ref(&logs, "roll://production/DB_URL", &confirmed).unwrap();
     let (s, v) = api.req(Method::GET, value, None, Some(&token)).await;
     assert_eq!((s, v["value"].as_str()), (StatusCode::OK, Some("fake-db-url")), "{v}");
+    let (s, v) = api.signed_in_until("ada", false, fresh, Method::PUT, &key, Some(json!({ "value": "fake-db-url-2" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = api.req(Method::PUT, "/environments/production/secrets/DB_URL", Some(json!({ "value": "fake-db-url-3" })), Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 /// roll secrets' policy's `step_up_protected` asks it of every protected environment, whatever its
