@@ -280,8 +280,8 @@ enum Failure {
     /// The caller has no authorization of their own to use there (an `oauth` upstream): roll's
     /// words, and the `code` the refusal carries.
     Person { code: &'static str, message: String },
-    /// A person's connection went to `step_up` (connect.rs): roll's words, naming scopes only when
-    /// they're plain, and the scopes the upstream asked for, as it wrote them (outside text).
+    /// A person's connection went to `step_up` (connect.rs): roll's words, counting the scopes, and
+    /// the scopes the upstream asked for, as it wrote them (outside text).
     StepUp { message: String, asked: String },
     /// It answered 429, or roll is leaving it alone since it did: for how long, when that's known.
     Busy(Option<Duration>),
@@ -353,10 +353,7 @@ impl Failure {
             Failure::Unreachable(w) => w.clone(),
             Failure::Rpc { code, message } => format!("the upstream answered JSON-RPC error {code}: {message}"),
             Failure::Refused => "it refused roll's credential (HTTP 401)".to_string(),
-            Failure::Scope(asked) => match roll_access::upstreams::plain_scopes(asked) {
-                Some(words) => format!("it refused roll's credential (HTTP 403): it needs scope {words}"),
-                None => format!("it refused roll's credential (HTTP 403): it needs {}", roll_access::upstreams::scopes_said(asked, " more")),
-            },
+            Failure::Scope(asked) => format!("it refused roll's credential (HTTP 403): it needs {}", roll_access::upstreams::scopes_said(asked, " more")),
             Failure::Person { message, .. } | Failure::StepUp { message, .. } | Failure::Credential(message) => message.clone(),
             Failure::Busy(Some(wait)) => format!("it asked roll to wait (HTTP 429): nothing more is sent to it for {} s", seconds(*wait)),
             Failure::Busy(None) => "it asked roll to wait (HTTP 429), without saying how long".to_string(),

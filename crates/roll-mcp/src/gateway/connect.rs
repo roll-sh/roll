@@ -440,7 +440,7 @@ impl Gateway {
                 if changed {
                     tracing::info!(upstream = %up.id, user = %user, "an upstream MCP server asked for more scope than a person's connection has: it waits for them to connect again");
                 }
-                // Its scope words are its own text: named only when plain, and kept apart.
+                // Its scope words are its own text: counted in roll's words, and kept apart.
                 let said = |s: &str, more: &str| roll_access::upstreams::scopes_said(s, more);
                 Failure::StepUp {
                     message: format!(

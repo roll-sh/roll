@@ -418,25 +418,12 @@ pub fn scope_union(had: Option<&str>, asked: &str) -> Option<String> {
     (!joined.is_empty() && words.len() <= 64 && joined.len() <= 1024).then_some(joined)
 }
 
-/// Scopes an upstream asked for that roll may name in its own sentences: at most 8 words, each at
-/// most 64 bytes of letters, digits and `:._/-`. Anything else is the upstream's text, which roll
-/// counts but never says in its own voice (docs/mcp.md, "When an upstream needs more scope").
-pub fn plain_scopes(scopes: &str) -> Option<&str> {
-    let plain = |w: &str| w.len() <= 64 && w.bytes().all(|b| b.is_ascii_alphanumeric() || b":._/-".contains(&b));
-    let words: Vec<&str> = scopes.split_whitespace().collect();
-    (!words.is_empty() && words.len() <= 8 && words.into_iter().all(plain)).then_some(scopes)
-}
-
-/// Scopes as roll's sentences say them: the words when they're plain ([`plain_scopes`]), else how
-/// many there are (`"3 more scopes"` with `more` = `" more"`).
+/// Scopes an upstream asked for, as roll's sentences say them: only how many (`"3 more scopes"`
+/// with `more` = `" more"`). The words are the upstream's text, which roll never says in its own
+/// voice (docs/mcp.md, "When an upstream needs more scope"): a scope word can be any sentence.
 pub fn scopes_said(scopes: &str, more: &str) -> String {
-    match plain_scopes(scopes) {
-        Some(words) => words.to_string(),
-        None => {
-            let n = scopes.split_whitespace().count();
-            format!("{n}{more} scope{}", if n == 1 { "" } else { "s" })
-        }
-    }
+    let n = scopes.split_whitespace().count();
+    format!("{n}{more} scope{}", if n == 1 { "" } else { "s" })
 }
 
 /// A `state` or a PKCE verifier: 260 bits, in characters both may be written with.
