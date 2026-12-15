@@ -2924,6 +2924,8 @@ impl Apps {
             },
             checks: r.checks.clone(),
             preview_seed: self.preview_seed_of(&r).await,
+            left_out: self.template_left_out(&svc, &r).await.ok().flatten().map(|why| crate::template_previews::Off::LeftOut(why).why()),
+            restore_refused: self.restore_refused(&svc, &r).await,
             heartbeat_states: self.heartbeat_states_of(&r.service, &r.name, &r.heartbeats).await,
             heartbeats: r.heartbeats.clone(),
             split: r.split.clone(),

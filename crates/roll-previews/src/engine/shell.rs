@@ -315,7 +315,7 @@ pub struct TryRun {
     pub step_failed: Option<String>,
     pub text: String,
     pub errors: Vec<String>,
-    /// How its sign-in went (`github.login`): signed in first, where it stopped, or why it
+    /// How its sign-in went (`checks.login`): signed in first, where it stopped, or why it
     /// didn't (a fork's preview). None when the project has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
@@ -370,7 +370,7 @@ impl Engine {
         }
         let _going = Going(count);
         let _slot = tokio::time::timeout(std::time::Duration::from_secs(30), self.shooting.clone().acquire_owned()).await.map_err(|_| Error::Conflict("the node's browsers are all busy: try again in a moment".into()))?.map_err(|e| Error::Internal(e.to_string()))?;
-        // Signed in first, as the screenshots are (a trusted preview's `github.login`).
+        // Signed in first, as the screenshots are (a trusted preview's `checks.login`).
         let row = self.store.row(id)?;
         let (login, why_not) = self.run_login(&row).await;
         let started = std::time::Instant::now();

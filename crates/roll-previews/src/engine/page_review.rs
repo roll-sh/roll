@@ -26,7 +26,7 @@ impl Engine {
         let path = if path.len() <= 2000 && path.starts_with('/') { path } else { "" };
         let r = self.store.row(id)?;
         let trusted = r.trusted;
-        let states = self.store.settings(&r.project_id)?.github.states;
+        let states = self.store.settings(&r.project_id)?.checks.states;
         let flows = self.store.flows(&r.project_id)?;
         let p = self.store.view(r)?;
         let first = p.services.first().map(|s| s.name.as_str()) == Some(service);

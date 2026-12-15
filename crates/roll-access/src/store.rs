@@ -2181,6 +2181,18 @@ impl Store {
         true
     }
 
+    /// A use claimed by [`Store::touch_due`] that wasn't written after all (a read region sent its
+    /// request home): due again at once.
+    pub fn untouch(&self, key: &str) {
+        self.touched.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+
+    /// Whether the grant has been used from `ip`'s network (an address with none: yes).
+    pub fn knows_network(&self, id: &str, ip: Option<&str>) -> Result<bool> {
+        let Some(net) = ip.and_then(network_of) else { return Ok(true) };
+        Ok(self.db.read(|c| c.query_row("SELECT 1 FROM grant_networks WHERE grant_id = ? AND network = ?", params![id, net], |_| Ok(())).optional())?.is_some())
+    }
+
     /// Write a grant's last use (after [`Store::touch_due`]) and the network it came from: a
     /// network it hasn't been used from before, while it's used from few ([`ROAMING`]), comes back
     /// for a person to hear of.
@@ -2545,6 +2557,11 @@ impl Store {
 
     /// Write an audit row now. One the database refuses goes to this node's writer, which keeps it
     /// until it's written; when its queue is full, this waits for room (never drops the row).
+    ///
+    /// In a read region the row goes to the region's spool instead, without waiting: one the spool
+    /// refuses (past its rows held, or too large) is counted into its next batch and merged as a
+    /// gap, and rows held in memory when the process dies are lost (docs/secrets.md, "In several
+    /// regions"). A read region with no spool keeps none: its gate sends every request home.
     pub fn audit(&self, e: &AuditEvent) {
         if self.db.is_read_only() {
             return self.spool_audit(e);

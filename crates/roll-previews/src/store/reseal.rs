@@ -5,7 +5,7 @@
 //! column's associated data is what its own code seals it to:
 //!
 //! - `settings.json`: the rules' pasted values (`env`, `env_for`), `replay_login`'s body and
-//!   `github.login`'s and `github.logins`' steps, each sealed on its own inside the rules
+//!   `checks.login`'s and `checks.logins`' steps, each sealed on its own inside the rules
 //!   ([`Store::rules_values`]); a project's rules are one value here, counted once;
 //! - `previews.vars`: a preview's own variables;
 //! - `keys.value` (`screenshots`): the screenshot links' key;
@@ -118,6 +118,8 @@ impl Keys<'_> {
     fn rules(&self, project: &str, json: &str) -> Reseal {
         use crate::settings::{GITHUB_LOGIN_SCOPE, REPLAY_LOGIN_SCOPE, logins_scope};
         let Ok(mut rules) = serde_json::from_str::<serde_json::Value>(json) else { return Reseal::Current };
+        // An older node's rules (the check rules under `github`) are read as today's.
+        crate::settings::upgrade(&mut rules);
         let mut inside = Inside::default();
         if let Some(env) = rules.get_mut("env").and_then(|e| e.as_object_mut()) {
             for (name, v) in env.iter_mut() {
@@ -132,8 +134,8 @@ impl Keys<'_> {
             }
         }
         inside.value(self, &rules_aad(project, REPLAY_LOGIN_SCOPE, "body"), rules.pointer_mut("/replay_login/body"));
-        inside.value(self, &rules_aad(project, GITHUB_LOGIN_SCOPE, "steps"), rules.pointer_mut("/github/login/steps"));
-        if let Some(logins) = rules.pointer_mut("/github/logins").and_then(|l| l.as_object_mut()) {
+        inside.value(self, &rules_aad(project, GITHUB_LOGIN_SCOPE, "steps"), rules.pointer_mut("/checks/login/steps"));
+        if let Some(logins) = rules.pointer_mut("/checks/logins").and_then(|l| l.as_object_mut()) {
             for (service, login) in logins.iter_mut() {
                 inside.value(self, &rules_aad(project, &logins_scope(service), "steps"), login.get_mut("steps"));
             }
@@ -354,6 +356,32 @@ mod tests {
 
         // With the new key alone, everything opens.
         reads(&keyed(&file, DeploymentKeys::from(NEW)));
+    }
+
+    /// Rules an older roll kept with the check rules under `github` (a sealed `github.login`, a
+    /// service's `github.logins`) are in today's shape after the next start, and their sign-ins
+    /// still open: what's sealed moves as it is, under the associated data it was sealed with.
+    #[test]
+    fn sealed_sign_ins_stored_under_github_open_after_the_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.db");
+        let sealer = code_review::secret::Sealer::with_keys(&DeploymentKeys::from(NEW)).unwrap();
+        let steps = |typed: &str| serde_json::json!([{ "type": ["#pw", typed] }]).to_string();
+        let mut rules = serde_json::to_value(Settings::default()).unwrap();
+        rules.as_object_mut().unwrap().remove("checks");
+        rules["github"]["screenshot"] = true.into();
+        rules["github"]["login"] = serde_json::json!({ "page": "/login", "steps": sealer.seal(&rules_aad("prj_1", "github.login", "steps"), &steps("pw-first")) });
+        rules["github"]["logins"] = serde_json::json!({ "admin": { "page": "/admin", "steps": sealer.seal(&rules_aad("prj_1", "github.logins.admin", "steps"), &steps("pw-admin")) } });
+        let before = Store::open(&Target::Sqlite(file.clone()), Default::default()).unwrap();
+        before.db.write(|c| c.execute("INSERT INTO settings (project_id, json, updated_at) VALUES ('prj_1', ?, 0)", [rules.to_string().as_str()])).unwrap();
+        drop(before);
+        let s = keyed(&file, DeploymentKeys::from(NEW));
+        let stored: serde_json::Value = serde_json::from_str(&s.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = 'prj_1'", (), |r| r.get::<_, String>(0))).unwrap()).unwrap();
+        assert!(stored["github"].get("login").is_none() && stored["checks"]["login"]["steps"].as_str().is_some_and(|v| v.starts_with("v1:")), "moved, still sealed: {stored}");
+        let read = s.settings("prj_1").unwrap();
+        assert!(read.checks.screenshot);
+        assert_eq!(read.checks.login.unwrap().steps.literals(), ["pw-first"]);
+        assert_eq!(read.checks.logins["admin"].steps.literals(), ["pw-admin"]);
     }
 
     /// A reseal page reads at most [`PAGE_BYTES`] of sealed values: big recordings go a few a

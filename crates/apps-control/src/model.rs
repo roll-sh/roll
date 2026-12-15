@@ -2603,6 +2603,15 @@ pub struct Environment {
     /// when it did. None: not a preview, or nothing to run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_seed: Option<crate::preview_seed::PreviewSeed>,
+    /// A template's preview (`pv-`) left out: why it runs nothing (no passwords, no volume, its
+    /// deploys `inactive`), and how it's tried again. None: it isn't one, or it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<String>,
+    /// A preview's environment (`pv-`) with a volume: why nothing is restored into it, whatever
+    /// the backup (its code may be from outside the repo; a template's preview that runs
+    /// nothing). None: one may go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_refused: Option<String>,
     /// Its heartbeats ([]: none; their tokens never), and how each stands.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub heartbeats: Vec<Heartbeat>,

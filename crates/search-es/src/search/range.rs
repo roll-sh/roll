@@ -461,6 +461,17 @@ pub fn range_query(ctx: &QueryCtx, r: &Range) -> EsResult<QueryRef> {
     };
     let from = r.from.as_ref().filter(|v| !v.is_null());
     let to = r.to.as_ref().filter(|v| !v.is_null());
+    // A restriction's range on a string field with a bound that is a number or date math: the
+    // field compares as text (`"10" <= "5"`), which isn't what the range says. The whole
+    // restriction matches nothing (`QueryCtx::restriction_filter`).
+    if ctx.restriction && matches!(f.kind, Kind::Text | Kind::MatchOnlyText | Kind::SearchAsYouType | Kind::Keyword | Kind::ConstantKeyword | Kind::Wildcard) {
+        let not_text = |v: Option<&Value>| v.is_some_and(|v| matches!(v, Value::Num(_)) || v.as_str().is_some_and(|s| s.starts_with("now") || s.contains("||")));
+        if not_text(from) || not_text(to) {
+            let why = format!("a document restriction's range on [{}] has a numeric or date bound, and the field is mapped [{}]", r.field, f.ty);
+            ctx.ill_typed.borrow_mut().get_or_insert(why.clone());
+            return Ok(match_none(&why));
+        }
+    }
     // `RangeQueryBuilder.doToQuery`: open on both sides it is an `exists` query (whatever the
     // field type, relation or format), which Lucene rewrites to `*:*` when every doc has it.
     if from.is_none() && to.is_none() && r.field != "_seq_no" {

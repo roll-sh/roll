@@ -202,18 +202,21 @@ describe("CodeChange: since your review", () => {
     await u.click(await screen.findByRole("button", { name: "Since your review (rev 1)" }));
     expect(api.compareTrees).toHaveBeenCalledWith("acme/web", "cs_old000000", "cs_head000000");
     expect(await screen.findByText("src/since.ts")).toBeInTheDocument();
+    // Comments there only on the new side: the server anchors the old side at the merge base.
+    expect(screen.getAllByRole("button", { name: /^Comment on line / }).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: /^Comment on old line / })).toBeNull();
     await u.click(screen.getByRole("button", { name: "All changes" }));
     expect(screen.queryByText("src/since.ts")).toBeNull();
 
     // One revision: what its push changed, from the head before it, and the base it moved to said.
     await u.click(screen.getByRole("button", { name: "Revisions" }));
-    await u.click(screen.getByRole("menuitemradio", { name: /^Revision 2/ }));
+    await u.click(screen.getByRole("menuitemcheckbox", { name: /^Revision 2/ }));
     expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_old000000", "cs_two");
     expect(await screen.findByText(/The base moved between these revisions/)).toBeInTheDocument();
     // Shift-click: the range from it to the latest.
     await u.click(screen.getByRole("button", { name: "Revision 2" }));
     await u.keyboard("{Shift>}");
-    await u.click(screen.getByRole("menuitemradio", { name: /^Revision 3/ }));
+    await u.click(screen.getByRole("menuitemcheckbox", { name: /^Revision 3/ }));
     await u.keyboard("{/Shift}");
     expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_old000000", "cs_head000000");
     expect(screen.getByRole("button", { name: "Revisions 2–3" })).toBeInTheDocument();

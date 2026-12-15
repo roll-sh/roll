@@ -19,7 +19,7 @@ import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
 import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, primary } from "../ui";
 import { DiffViewer, type DiffReview } from "./diff";
-import { DiffParts, showRevision, usePart, useRevisions } from "./revisions";
+import { DiffParts, showRevision, Truncated, usePart, useRevisions } from "./revisions";
 import { timelineItems } from "./timeline";
 import { changeEvents } from "@/lib/change-timeline";
 import { pickLabel, revisionSpan, type RevisionPick } from "@/lib/revisions";
@@ -239,7 +239,13 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const [since, setSince] = useState(false);
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
   const [pick, setPick] = useState<RevisionPick | null>(null);
-  const revisions = useRevisions(change?.id, change?.revision ?? 0);
+  const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
+  // Another pull request (the same page, a link followed) starts on all its changes.
+  const changeKey = change?.id;
+  useEffect(() => {
+    setPick(null);
+    setSince(false);
+  }, [changeKey]);
   // By name and ids, never the objects: the repo is read again every few seconds and the reviews on
   // every event, and a diff fetched again redraws (its scroll, folds and find gone).
   const repoName = repo?.full_name;
@@ -249,7 +255,9 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     if (!reviewedHead) setSince(false);
   }, [reviewedHead]);
   // The two trees a part of the diff compares: since this person's review, or the revisions picked.
-  const span = pick ? revisionSpan(revisions, pick) : since && reviewedHead && head ? { from: reviewedHead, to: head, baseMoved: false } : null;
+  // Since your review: the base moved when the revision it read sits on another (known once read).
+  const reviewedBase = reviewed ? revisions.find((r) => r.revision === reviewed.revision)?.base : undefined;
+  const span = pick ? revisionSpan(revisions, pick) : since && reviewedHead && head ? { from: reviewedHead, to: head, baseMoved: !!reviewedBase && reviewedBase !== base } : null;
   const { diff: partDiff, error: partError } = usePart(repoName, span?.from, span?.to);
   // The conversation's pushes, reviews and ending, by the fields they read (the change is read again often).
   const [state, landedAs, updatedAt] = [change?.state, change?.landed_as ?? null, change?.updated_at ?? 0];
@@ -560,6 +568,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     <>
                       <DiffParts
                         revisions={revisions}
+                        more={more}
                         pick={pick}
                         onPick={setPick}
                         since={reviewed ? { label: `Since your review (rev ${reviewed.revision})`, on: since, set: setSince } : undefined}
@@ -573,9 +582,9 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           // Its own Viewed marks (a file's patch here isn't the whole diff's; a revision's
                           // none), and threads and comments only on a part that ends at the head (their
                           // lines are the head's).
-                          <DiffViewer
+                          <DiffViewer lineLinks
                             files={partDiff.files}
-                            review={span.to === head ? { ...diffReview, threads: partThreads } : { threads: [] }}
+                            review={span.to === head ? { ...diffReview, compose: diffReview.compose && { ...diffReview.compose, newSideOnly: true }, threads: partThreads } : { threads: [] }}
                             viewedScope={pick ? undefined : `${c.id}:since`}
                             at={repo ? { repo: repo.full_name, rev: partDiff.head } : undefined}
                           />
@@ -583,13 +592,9 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label={pick ? `Loading ${pickLabel(pick)}…` : "Loading what changed since your review…"} /></div>
                         )
                       ) : (
-                        <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
+                        <DiffViewer lineLinks files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
                       )}
-                      {!span && diff.files_truncated && (
-                    <p className="mt-3 text-[12px] text-subtle">
-                      {(diff.files_total - diff.files.length).toLocaleString("en-US")} more changed files aren&apos;t shown: a diff here holds the first {diff.files.length.toLocaleString("en-US")}. Check the change out to read them all.
-                    </p>
-                  )}
+                      <Truncated diff={span ? partDiff : diff} />
                     </>
                   ) : (
                     <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading diff…" /></div>
