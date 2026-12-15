@@ -567,7 +567,8 @@ export function LineComposer({
   // What's written outlives the composer's row (context expanded, whitespace hidden, the layout
   // switched, a range extended): the tab keeps it for this page's file; adding, posting or
   // cancelling empties it.
-  const [body, setBody] = useDraft(`line-comment:${typeof window === "undefined" ? "" : window.location.pathname}:${selection.path}`, () => "");
+  // By the selection's side and first line (a range extends from it): another line's comment starts empty.
+  const [body, setBody] = useDraft(`line-comment:${typeof window === "undefined" ? "" : window.location.pathname}:${selection.path}:${selection.side}:${selection.start}`, () => "");
   const add = (text: string) => {
     setBody("");
     onAdd(text);
