@@ -18,7 +18,8 @@
           "secrets.roll.sh/identity": "idn_fakefakefake",
           "secrets.roll.sh/environment": "production",
           "secrets.roll.sh/template-configmap": "web-templates/app.conf.tmpl",
-          "secrets.roll.sh/template-output": "app.conf"
+          "secrets.roll.sh/template-output": "app.conf",
+          "secrets.roll.sh/containers": "web,worker"
         }
       },
       "spec": {
@@ -26,7 +27,8 @@
         "securityContext": { "fsGroup": 2000, "runAsGroup": 3000 },
         "containers": [
           { "name": "web", "image": "shop/web:fake", "securityContext": { "runAsUser": 1000 } },
-          { "name": "worker", "image": "shop/worker:fake", "securityContext": { "runAsUser": 1001 }, "env": [ { "name": "MODE", "value": "fake" } ] }
+          { "name": "worker", "image": "shop/worker:fake", "securityContext": { "runAsUser": 1001 }, "env": [ { "name": "MODE", "value": "fake" } ] },
+          { "name": "logs", "image": "vendor/log-shipper:fake", "securityContext": { "runAsUser": 1002 } }
         ]
       }
     }
