@@ -2516,7 +2516,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   500", `?more=1`, the query kept); past that, narrowing the path is still the way.
 
 
-## A file's name stays in view (#STICKY)
+## A file's name stays in view (#2804)
 
 - A file's header in a diff (its name, counts and actions) sticks under the page's header while its
   lines scroll, as GitHub's does, on every diff: the file's box clips its corners with
