@@ -51,7 +51,7 @@ export function githubAlias(repo: string, rest: string): string | null {
 export const Route = createFileRoute("/$owner/$repo/$")({
   beforeLoad: async ({ context, params: { owner, repo, _splat = "" } }) => {
     // GitHub's `/commits/<rev>/<path>` with a slash in its branch (`/commits/feature/login`).
-    if (/^commits\/[^/]+\/./.test(_splat)) {
+    if (/^(-\/)?commits\/[^/]+\/./.test(_splat)) {
       const to = await (await import("@/lib/slash-rev")).slashCommits(context.repo, _splat);
       if (to) throw redirect({ href: to, statusCode: 302 });
     }
