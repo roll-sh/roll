@@ -326,6 +326,19 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
 - **Nothing secret is in a `RunTask` request** (it shows in `DescribeTasks` and CloudTrail): the
   env (data URLs with their passwords, a sandbox's machine token) is only in the bundle. The
   presigned URL in the request opens the bundle until it's deleted or expires.
+- **A preview's build is kept** (docs/previews.md, "On the fleet", with `ROLL_CODE_FARGATE_BUILDS=1`).
+  Its task is a second copy of the preview template per image (family
+  `<template>-<hash of template, image and "build-1">`) in which `run` isn't essential and
+  `guard` mounts the working directory read only: the guard is `roll-fetch pack`, which waits on
+  the preview port. Once `run` has exited 0, the node sends it a presigned PUT for the build's
+  own key (`roll_fetch::handoff`: one line each way); it packs the working directory
+  (`roll_fetch::pack_files`: the files, no env, at most `ROLL_PREVIEWS_BUILD_MAX_GB`), uploads it
+  in one PUT and answers, and the task ends. A start of that revision gives `fetch` the run's
+  bundle (the env alone) and `--files`, a presigned GET of the build's
+  (`roll_fetch::unpack_files`, the tree's rules). Builds live at
+  `code/builds/<preview>/<service>/<revision>/<when>-<random>.tgz`, each key written once;
+  roll previews deletes them (their push went, their preview did, the cap), and the bucket
+  drops their noncurrent versions after a day.
 - **Every task ends by itself.** A check's `guard` exits at its deadline (timeout + 11 minutes),
   which stops the task; a preview's `guard` is its proxy and exits once no byte has gone either
   way for the preview's idle time plus two minutes. So a node that dies mid-run leaves nothing
@@ -371,7 +384,11 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   - A check's output is read from CloudWatch Logs once it ends, not streamed.
   - The `fetch` image comes from the stack's `ImageTag`, which changes on stack updates, not on
     every deploy: the bundle format (`roll-bundle-1`) must stay readable by the previous
-    `roll-fetch`.
+    `roll-fetch`, and so must `roll-fetch pack`'s flags and `roll_fetch::handoff`'s two lines.
+    A stack that sets `ROLL_CODE_FARGATE_BUILDS=1` must be updated with an `ImageTag` whose
+    `fetch` image has them (any build from the release that added the setting): on an older one
+    a build's guard exits at once and every start of a service with `build` fails.
+  - A build's package cache isn't kept on Fargate (docs/previews.md, `## Next`).
 
 ## Postgres computes' networks
 
@@ -598,6 +615,8 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CODE_FARGATE_SPOT` | `1` (`ChecksOnSpot`) | checks on Fargate Spot |
 | `ROLL_CODE_FARGATE_PREVIEW_PORT` | `9970` | where nodes reach a preview task |
 | `ROLL_CODE_FARGATE_BUCKET`, `_PREFIX` | `ROLL_S3_BUCKET`, `code/runs/` | where bundles go |
+| `ROLL_CODE_FARGATE_BUILDS`, `_BUILDS_PREFIX` | `1`, `code/builds/` | a preview's `build` kept once per revision, and where (docs/previews.md, "On the fleet"); set by the stack, whose `fetch` image has to know how |
+| `ROLL_PREVIEWS_BUILD_MAX_GB` | `4` (at most 6) | the most a kept build's files may hold, unpacked |
 | `ROLL_SANDBOX_BACKEND` | `fargate` with a `SandboxImage`, else `none` | agent sandboxes as Fargate tasks |
 
 Public ports (NLB listener → node port): 443 → 8443 (HTTPS: dashboard, API, git, S3, REST data

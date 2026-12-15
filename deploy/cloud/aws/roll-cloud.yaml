@@ -510,6 +510,13 @@ Resources:
             Prefix: code/runs/
             ExpirationInDays: 1
             NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          # Previews' kept builds (docs/previews.md, "On the fleet"): roll deletes them with
+          # their pushes and past its cap, and a key is never written twice, so a deleted
+          # build's gigabytes don't wait 35 days.
+          - Id: code-builds-noncurrent-1-day
+            Status: Enabled
+            Prefix: code/builds/
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
           # The dashboard's assets of each build, which a node on an older build serves to a
           # newer build's pages while a deploy rolls (apps/dashboard/assets.mjs). deploy.sh
           # uploads a build's again when its list is 25 days old.
@@ -1327,6 +1334,10 @@ Resources:
             - { Name: ROLL_CODE_FARGATE_PUBLIC_IP, Value: "1" }
             - { Name: ROLL_CODE_FARGATE_SPOT, Value: !If [ChecksSpot, "1", "0"] }
             - { Name: ROLL_CODE_FARGATE_PREVIEW_PORT, Value: !Ref PreviewPort }
+            # A preview's `build` kept once per revision (docs/previews.md, "On the fleet"). Said
+            # here, with the templates: it needs their `fetch-<ImageTag>` to know `roll-fetch pack`,
+            # and that image moves with this stack, not with deploys.
+            - { Name: ROLL_CODE_FARGATE_BUILDS, Value: "1" }
             # Every product but Postgres, whose computes need Docker, until it runs in process.
             - { Name: ROLL_PRODUCTS, Value: "redis,streams,tasks,storage,nosql,queues,code,search" }
             - { Name: ROLL_QUEUES_USER, Value: roll-admin }
