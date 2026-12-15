@@ -2475,6 +2475,52 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   review (rev N)" beside "All changes" (GitHub's "changes since your last review"): what differs
   between the head they reviewed and the head now, tree to tree (`compare/{reviewed}..{head}`), with
   its threads and Viewed marks as the whole diff has them.
+
+## Behind the default branch, before landing (#2797)
+
+- An open pull request whose base the default branch has moved past says so before anyone tries
+  to land it (GitHub's "out-of-date"): how many newer changesets, and the files both changed,
+  where landing may conflict (roll merges each file three ways: lines apart still merge), or that
+  none are its files. It reads the default branch's side since they parted
+  (`compare/{head}...{default}`), so a conflict isn't found only by landing.
+
+## The rail stays; links to a file (#2800)
+
+- A pull request's rail (what decides whether it lands: blockers, checks, the review) stays in view
+  all the way down a long diff, under the page's header, scrolling on its own when taller than the
+  window; the public page's too.
+- A file's header copies a link to it in the diff (`#diff-<path>`), and the page opens at the file
+  a link names once the diff is drawn (it comes after the page, so the browser's own jump missed).
+
+## The twenty-eighth review's fixes (#2802)
+
+- The behind note (#2797) never showed: it asked the pull request's own compare how far behind it
+  was, and its base is where it left the default branch, so never behind (its test mocked an
+  answer the server can't give). It counts the default branch's side now.
+- The page read the repo again every 2.5 s and every effect keyed on that object ran again: the
+  whole diff was fetched anew (1,000 files of patches a poll, a tab), "Since your review" fell back
+  to loading and redrew, and a `#diff-` link snapped the page back to its file. Effects key on the
+  repo's name and the reviewed head; a link to a file or a comment acts once.
+- "Since your review" has its own Viewed marks (a file's patch there isn't the whole diff's) and
+  only its files' new-side threads; its error stays in it; it goes back to all changes when there's
+  nothing newer than the reviewed head.
+- `j` and `k` stay on the file they went to while its header is in the top half (a short file at
+  the page's end never reaches the top). A line comment's draft is the selection's side and first
+  line's; a reply's box closes with its row (Resolve shows again), keeping what it says.
+- The AI review menu is placed against the window (the rail scrolls on its own and clipped it), as
+  a `pop`. The `#L` redirect keeps the address's other query.
+
+## A search past its first hundred (#2803)
+
+- A code search cut at its first 100 matches offers the rest up to the API's 500 ("show up to
+  500", `?more=1`, the query kept); past that, narrowing the path is still the way.
+
+
+## A file's name stays in view (#2804)
+
+- A file's header in a diff (its name, counts and actions) sticks under the page's header while its
+  lines scroll, as GitHub's does, on every diff: the file's box clips its corners with
+  `overflow-clip`, not `hidden` (which made it a scroller the header stuck inside, so never).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2491,18 +2537,17 @@ Ranked by what a person notices first. The top item is in progress.
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
-   - Search has no page past its cap, and searches code only.
+   - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
    - PDF, notebooks and video get "binary".
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): a revisions list (any two
    revisions compared); a timeline of pushes,
-   reviews, labels, draft and queue events; conflicts shown before landing (compare's `behind`)
-   with an update/rebase; auto-land when checks pass; a sticky rail and file headers on long
-   diffs, a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
+   reviews, labels, draft and queue events; an update/rebase from the page (the files both
+   changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
    new revision at stale lines; editing and deleting diff comments, reactions, mentions; links to
-   a file and a line; Viewed marks across devices; file-level comments; reopening; the linked
+   a line; Viewed marks across devices; file-level comments; reopening; the linked
    issue by number (the change has only its `wi_` id).
 4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
