@@ -3293,7 +3293,7 @@ async fn a_review_request_in_roll_code_waits_on_its_reviewer() {
         let (source, change) = (source.clone(), c.id.clone());
         async move { source.review_asked(&[change], &owner).await.unwrap().into_iter().collect::<Vec<_>>() }
     };
-    assert_eq!(asked(ada.id.clone()).await, [c.id.clone()]);
+    assert_eq!(asked(ada.id.clone()).await, std::slice::from_ref(&c.id));
     assert!(asked(bob.id.clone()).await.is_empty(), "nobody asked bob");
     code.submit_review(&repo, &c, &reviewer, &json!({ "verdict": "comment", "body": "Looks right" }), &code_control::review::Origin::ROLL).await.unwrap();
     assert!(asked(ada.id).await.is_empty(), "reviewed at this head");

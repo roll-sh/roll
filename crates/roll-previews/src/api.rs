@@ -306,6 +306,9 @@ struct ListQuery {
     waiting_on: Option<String>,
 }
 
+/// Whose previews a list's `by=` and `for=` take: the caller's own.
+const WHOSE: [&str; 1] = ["me"];
+
 /// The person a list is asked `by=me` or `for=me` of: their account, every name they go by, and
 /// the projects they're on when they're behind a token (a person's token sees only those, as
 /// their session does; a session's are the gate's).
@@ -351,8 +354,8 @@ async fn list(
     // `by=me`, `for=me`: every name the caller goes by, the person signed in or behind their
     // token. A person's token sees only the projects its person is on, as their session does.
     for (name, value) in [("by", &q.by), ("for", &q.waiting_on)] {
-        if value.as_deref().is_some_and(|v| v != "me") {
-            return Err(Error::BadRequest(format!("{name} is me, not {}", value.as_deref().unwrap_or_default())));
+        if let Some(other) = value.as_deref().filter(|v| !WHOSE.contains(v)) {
+            return Err(Error::BadRequest(format!("{name} is me, not {other}")));
         }
     }
     let (person, visible) = match (q.by.is_some(), q.waiting_on.is_some()) {
