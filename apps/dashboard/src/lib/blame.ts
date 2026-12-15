@@ -13,6 +13,8 @@ export interface BlameRow {
   range: BlameRange | null;
   /** First line of a run: the gutter shows the changeset here. */
   first: boolean;
+  /** Second line of a run: its message's first line goes here (GitHub's blame). */
+  second: boolean;
   /** 0 or 1, alternating per run. */
   band: 0 | 1;
 }
@@ -37,7 +39,7 @@ export function blameRows(blame: Pick<Blame, "ranges">, lines: number): BlameRow
     const key = r ? r.changeset : null;
     const first = i === 0 || key !== prev;
     if (first) band = band === 0 ? 1 : 0;
-    rows.push({ line: i + 1, range: r, first, band });
+    rows.push({ line: i + 1, range: r, first, second: !first && !!rows[i - 1]?.first, band });
     prev = key;
   }
   return rows;
