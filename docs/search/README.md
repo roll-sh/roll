@@ -2049,25 +2049,31 @@ on the watchdog's machine, are folded in):
   weigh: a request that reads a just-finished async result (`GET _async_search/{id}`) during
   another request's save would answer before that result is stored, so a crash would lose a
   result the client saw (Elasticsearch stores a finished result before it serves it);
-- `keep_alive` on `GET _async_search/status/{id}` changes nothing in roll, for the opener too
-  (Elasticsearch moves the expiry to it, earlier as well as later; its `GET _async_search/{id}`
-  shortens too, roll's only extends). To build for the opener alone: Elasticsearch applies it for
-  any caller before its owner check (compatibility.md), which roll doesn't follow;
 - a `data` key narrowed with `indices` still holds cluster `monitor`, so it reads cluster-wide
   status beyond its indices: every index's name and mapping in the cluster state, the task list
   and, since #2657, any stored async result's status (times, shard counts, an HTTP status; it
   needs the id). To decide: a narrowed key without `monitor` (which clients then break), or a
   narrower privilege of roll's own (review 1 of #2657);
-- a role's raw cluster action is a prefix in Elasticsearch (`cluster:monitor/async_search/stat`
-  grants `…/status` there); roll matches it exactly, across the whole evaluator, so it's stricter
-  (review 1 of #2657);
-- a stored async result the breaker deferred on a wake answers 429 before its owner is checked,
-  and is read back and charged for a caller who'd then get 404 (`async_results::get_own`,
-  `get_for_status`; it needs the id; review 1 of #2657);
-- `GET _sql/async/status/{id}` answers a `start_time_in_millis` Elasticsearch's hasn't for a
-  finished query (review 1 of #2657);
-- a failed async search's status has no `_shards` or `completion_time_in_millis` (Elasticsearch
-  answers both: its failure path keeps the counts, roll's stores no response; review 1 of #2657);
+- what a restricted reader can still move under its own restriction (compatibility.md, "A
+  restricted reader changes no field a name reads"; each is open on Elasticsearch too): a write
+  under a pass-through object of a higher priority maps its leaf, and the bare name is then
+  that leaf's for every reader (closing it for restricted writers needs the caller in the
+  write path's dynamic update; closing it for everyone would break pass-through priorities);
+  a template that maps a field over a name another template's leaf answers to; analysis
+  settings changed on a closed index (not checked); and a field a restriction names that
+  isn't mapped yet, which a restricted manager maps its own way first (`ignore_above`, a
+  normalizer);
+- differences from Elasticsearch 9.5.5 the pass-through fixture ran into
+  (`passthrough_runtime_name.json` asks around them): a hit's `fields` lists runtime fields
+  after the mapped ones, and a field before its multi-field when a pattern reaches both, where
+  Elasticsearch orders them all as one map; and `_query` and `_sql` with `format=txt` answer
+  `text/plain; charset=UTF-8`, Elasticsearch `text/plain`;
+- what the async-status parity pass found on Elasticsearch 9.5.5 and left (compatibility.md
+  lists each): a privilege name is lowercased before it's resolved there (`CLUSTER:MONITOR/HEAL`,
+  `MONITOR`), and roll refuses it as unknown; `?` and `\` in a raw action name are a wildcard
+  and an escape there; `keep_alive` on `GET _eql/search/{id}` and `GET _sql/async/{id}` still
+  only extends (not checked against Elasticsearch); an async search whose body doesn't parse is
+  stored as a failure with an id where Elasticsearch answers the 400 alone;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);

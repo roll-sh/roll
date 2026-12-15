@@ -16,6 +16,7 @@ import { KeysTarget } from "./finder";
 import { blobHref, changesetHref, commitsHref } from "./paths";
 import { LastChangeBar, Readme } from "./sections";
 import { DownloadLink } from "@/components/code/download-link";
+import { EditLink } from "./edit-links";
 
 const INFO = "mr-auto flex min-w-0 items-center gap-x-2 overflow-hidden pl-1 font-mono text-[11.5px] whitespace-nowrap text-subtle";
 /** Languages that are words: their lines wrap unless the viewer says otherwise. */
@@ -208,6 +209,8 @@ export function FileView({
             <Owners repo={repo} path={path} off={defaultBranch && rev !== defaultBranch ? defaultBranch : null} />
           </div>
           {menu}
+          <EditLink repo={repo} rev={rev} path={path} className={TOOL} />
+          <EditLink repo={repo} rev={rev} path={path} mode="delete" className={TOOL} />
           {rawLink}
         </div>
         {view.doc ? (
@@ -242,6 +245,8 @@ export function FileView({
       actions={
         <>
           {menu}
+          <EditLink repo={repo} rev={rev} path={path} className={TOOL} />
+          <EditLink repo={repo} rev={rev} path={path} mode="delete" className={TOOL} />
           {rawLink}
         </>
       }

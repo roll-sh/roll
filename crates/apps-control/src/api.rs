@@ -34,7 +34,7 @@ impl IntoResponse for Error {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Error::Forbidden(_) => StatusCode::FORBIDDEN,
+            Error::Forbidden(_) | Error::StepUpRequired(_) => StatusCode::FORBIDDEN,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::TooSoon(..) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -44,8 +44,10 @@ impl IntoResponse for Error {
         }
         // (A database failure says only its log reference: `Error::Db`.)
         let mut body = json!({ "error": self.to_string() });
-        if let Error::Refused(code, _) = &self {
-            body["code"] = json!(code.as_str());
+        match &self {
+            Error::Refused(code, _) => body["code"] = json!(code.as_str()),
+            Error::StepUpRequired(_) => body["code"] = json!("step_up_required"),
+            _ => {}
         }
         let mut r = (status, Json(body)).into_response();
         if let Error::TooSoon(secs, _) = &self {
@@ -282,6 +284,7 @@ async fn on_transfer_owner(State(apps): S, req: Request, next: Next) -> Response
 }
 
 async fn offer_transfer(State(apps): S, Path(id): Path<String>, ext: Extensions, Json(body): Json<Value>) -> R {
+    need_fresh(&ext, "transferring a service")?;
     Ok((StatusCode::CREATED, Json(apps.offer_transfer(&id, body, actor(&ext), recorded_maker(&ext)).await?)).into_response())
 }
 
@@ -708,6 +711,7 @@ async fn patch_service(State(apps): S, Path(id): Path<String>, ext: Extensions, 
 /// what became of its roll secrets folders when it had any (deleted as the caller, or kept and
 /// why).
 async fn delete_service(State(apps): S, Path(id): Path<String>, ext: Extensions) -> R {
+    need_fresh(&ext, "deleting a service")?;
     match apps.delete_service(&id, actor(&ext), asker(&ext), recorded_maker(&ext)).await? {
         Some(v) => ok(v),
         None => Ok(StatusCode::NO_CONTENT.into_response()),
@@ -912,6 +916,7 @@ async fn query_links(State(apps): S, Path((id, env, q)): Path<(String, String, S
 /// `POST …/template/queries/{q}/links {days?, max_age?}`: a link that runs the saved query for
 /// whoever holds it, its path (the token in it) answered once.
 async fn add_query_link(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    need_fresh(&ext, "making a link that hands out a saved query's rows")?;
     let entry = Audit::service("template.query_link_made", &id, &env, actor(&ext), json!({ "saved": q }));
     // Who it reads as from now on, asked again on every read (`LinkMakers`).
     let maker = acting(&apps, &ext).map_err(|_| Error::Forbidden("a link reads as whoever made it: sign in, or use a token".into()))?;
@@ -1420,6 +1425,9 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
 
 /// A push login for the service's image in roll's registry (`roll deploy --local-image`).
 async fn registry_login(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    if env == "production" {
+        need_fresh(&ext, "getting production's registry login")?;
+    }
     Ok(Json(apps.registry_login(&id, &env, actor(&ext)).await?).into_response())
 }
 
@@ -1869,6 +1877,24 @@ fn token(ext: &Extensions) -> Option<&roll_auth::Grant> {
     roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session)
 }
 
+/// Step-up, roll secrets' rule (docs/secrets.md, "Step-up"; docs/apps/README.md, "Who can do
+/// what"): a signed-in person's session must have signed in or confirmed it's them in the last
+/// two hours (sudo mode, `roll_auth::SignedIn::fresh_until`, resolved by rolld's gate on every
+/// request) to reveal production's variables, get production's registry login, make a saved
+/// query's link, or delete or transfer a service. Otherwise 403 `step_up_required`, the body
+/// roll secrets answers, so the dashboard's "Confirm it's you" asks and runs the call again.
+/// Anything that isn't a session passes: the operator, an open daemon, a token (`rlt_…`,
+/// `rlo_…`, whose `SignedIn` the gate adds beside a grant), an agent.
+fn need_fresh(ext: &Extensions, what: &str) -> Result<(), Error> {
+    let session = ext.get::<roll_auth::SignedIn>().filter(|_| token(ext).is_none());
+    match session {
+        Some(u) if !u.fresh_at(code_sql::now_ms()) => Err(Error::StepUpRequired(format!(
+            "confirm it's you first: {what} needs you to have signed in or confirmed it's you in the last two hours (the dashboard asks; GET /v1/accounts/me/reauth says how), then try again"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The person who opens a stream (a shell, an exec, a tunnel): a signed-in user, or the person
 /// whose own token it is. What they hold open ends when they're cut off ([`crate::cut_off`]).
 fn opener(ext: &Extensions) -> Option<String> {
@@ -2281,6 +2307,9 @@ async fn variables(State(apps): S, Path((id, env)): Path<(String, String)>) -> R
 }
 
 async fn reveal(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    if env == "production" {
+        need_fresh(&ext, "revealing production's variables")?;
+    }
     let who = asker(&ext);
     let v = apps.variables(&id, &env, Some(who)).await?;
     apps.audit("variables.revealed", &id, &env, actor(&ext), json!({})).await;
