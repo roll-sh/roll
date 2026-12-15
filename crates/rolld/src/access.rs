@@ -741,6 +741,15 @@ fn code_tool_actions(name: &str) -> Vec<roll_auth::scope::Action> {
     all
 }
 
+/// Whether a route of a fronted roll code tool is one the flow guard always holds after outside
+/// text (a catalogue row's `flow_holds`).
+fn code_tool_flow_holds(name: &str) -> bool {
+    code_control::mcp::ROUTES.iter().filter(|r| r.0 == name).any(|(_, method, route)| {
+        let sample = route.split('/').map(|s| if s.starts_with('{') { "x" } else { s }).collect::<Vec<_>>().join("/");
+        roll_access::catalog::find(method, route, &sample).is_some_and(|f| f.row.flow_holds.is_some())
+    })
+}
+
 impl roll_mcp::ToolSet for CodeTools {
     fn tools(&self) -> Vec<Value> {
         code_control::mcp::tools()
@@ -754,6 +763,11 @@ impl roll_mcp::ToolSet for CodeTools {
                 let actions = code_tool_actions(&name);
                 let names: Vec<&str> = actions.iter().map(|a| a.as_str()).collect();
                 t["_meta"] = serde_json::json!({ "roll/product": product, "roll/fronts": format!("roll code's {name}"), "roll/actions": names });
+                // The flow guard holds it after outside text whatever the policy's acts (a bot's
+                // instructions): it keeps the approval argument.
+                if code_tool_flow_holds(&name) {
+                    t["_meta"]["roll/flow_holds"] = Value::Bool(true);
+                }
                 // As roll's own tools: a delete or a deploy (landing ships to the default branch) is
                 // destructive for clients that read hints.
                 if actions.iter().any(|a| matches!(a, Action::Delete | Action::Deploy)) {
