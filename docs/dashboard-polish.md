@@ -2354,6 +2354,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A history page reads only the refs at its changesets (`GET …/refs?at=`, MCP's `list_refs` too):
   every tag came with every page. A followed rename in a changeset deleting over 2,000 files looks
   among the same name only.
+
+## Code search shows each match's surroundings (#SEARCHCTX)
+
+- `GET …/search?context=1-3` (and MCP's `search_code`) keeps the lines before and after each match
+  (`before`, `after`; code-index's matcher, at a revision too). The search page asks for two and
+  shows each file's matches in runs with their surroundings, those that touch joined and a `⋯`
+  between the rest, the matched lines brighter (`lib/search-context.ts`).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2371,7 +2378,7 @@ Ranked by what a person notices first. The top item is in progress.
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
-   - Search shows no context lines, no page past its cap, code only.
+   - Search has no page past its cap, and searches code only.
    - Branches can't be deleted or made; a branch doesn't link its open change; tags sort by time.
    - PDF, CSV, notebooks and video get "binary"; an SVG has no source view.
    - Single-child folders aren't folded (`src/main/java/com/acme`); a submodule row is plain text.
