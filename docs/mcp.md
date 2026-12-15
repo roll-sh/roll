@@ -744,6 +744,13 @@ into the list in the same transaction (on the whole family).
 - roll's MCP server sets the marks after each call's answer (`mark_flow` in roll-mcp: only it has
   the answer parsed), through `Access::mark`. A person's session is never marked (a person, not an
   agent), and the operator's own connection holds no grant.
+- roll code's own MCP server (`/v1/code/mcp`) serves owner tokens (`rlc_…`), which aren't grants:
+  it keeps the same two marks per token in control.db, set by the same rules for roll code's tools
+  (except that a read of a public repo's content doesn't set `private`: only data that isn't public
+  can leave), and refuses (`403 flow_guard`) what the guard would ask about here, since it has no approvals to
+  wait on; the refusal says to connect through `/v1/mcp` with a scoped token. The policy's
+  `flow_guard` (`off` turns it off) and `flow_guard_acts` decide there too (docs/code/mcp.md,
+  "Flow guard").
 
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
 are never parsed for it.
