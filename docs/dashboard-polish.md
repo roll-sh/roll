@@ -2581,7 +2581,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - The revisions picked are in the address (`?revisions=2-3`, `usePick`): a view to share, kept on
   reload; another pull request starts where its own address says.
 
-## A rebase marked; Viewed on a picked revision (#MARKS)
+## A rebase marked; Viewed on a picked revision (#2825)
 
 - A revision on another base than the one before it reads "rebased" in the revisions menu and
   "pushed, rebased" in the timeline: its diff holds what the default branch changed, said before
