@@ -2469,7 +2469,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
     Delete showed to readers the API refuses: they're a writer's, and Close asks first.
   - "Landed as" on the signed-in page links its changeset, as the public one does.
 
-## Since your review (#SINCE)
+## Since your review (#2794)
 
 - When a person's latest review of a pull request read an older head, its diff offers "Since your
   review (rev N)" beside "All changes" (GitHub's "changes since your last review"): what differs
