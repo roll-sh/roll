@@ -2369,7 +2369,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   reader's private download through `DownloadLink`). The header's Clone menu keeps the default
   branch's.
 
-## A CSV or TSV file is a table (#CSV)
+## A CSV or TSV file is a table (#2772)
 
 - A `.csv` or `.tsv` file opens as a table (GitHub's): its first row the header, each row
   numbered, quoted fields as RFC 4180 has them (commas, line breaks, doubled quotes), a cell's
