@@ -21,9 +21,11 @@ use std::sync::atomic::Ordering;
 
 /// A full record's and a change record's first byte: a change record holds only the fields
 /// that differ from the record before. (0xe2, a change record of its fields whole, was
-/// written only under `est_key`.)
-const FULL: u8 = 0xe1;
-const COMPACT: u8 = 0xe3;
+/// written only under `est_key`. 0xe1 and 0xe3, records without each page's line pointers as
+/// left (`EstHeap::left`), are refused: the table is estimated afresh, as its pages entering
+/// the pages record from a guess gave rows a ctid another row had.)
+const FULL: u8 = 0xe4;
+const COMPACT: u8 = 0xe5;
 
 /// Where the records are kept: table `oid`'s full record under `rec_key(oid, 0)`, its change
 /// records under 1, 2, ... in order. Every key is as long as the others, as the store needs
@@ -166,6 +168,8 @@ pub(super) struct Log {
     pub moved: Vec<(u64, Tid)>,
     pub runs_saved: usize,
     pub reset: bool,
+    /// Pages whose line pointers and free bytes as left (`EstHeap::left`) were set.
+    pub left: Vec<u32>,
 }
 
 /// An `EstHeap`'s fields as last made durable (`take`, `restore`): a change record holds
@@ -301,6 +305,45 @@ fn encode_heap_full(e: &mut Enc, h: &EstHeap) {
         e.u64(*k);
         e.tid(*t);
     }
+    // (Each page's line pointers and room as left, each the page before's difference: pages
+    // of like rows a byte or two.)
+    e.varint(h.left.len() as u64);
+    let mut prev = (0u64, 0u64);
+    for &(items, room) in &h.left {
+        e.diff(prev.0, u64::from(items));
+        e.diff(prev.1, u64::from(room));
+        prev = (u64::from(items), u64::from(room));
+    }
+}
+
+/// The pages `log` says were left since the last record, with their line pointers and room.
+fn encode_left(e: &mut Enc, h: &EstHeap, log: &[u32]) {
+    let mut pages: Vec<u32> = log.iter().copied().filter(|&p| (p as usize) < h.left.len()).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    e.varint(pages.len() as u64);
+    for p in pages {
+        let (items, room) = h.left[p as usize];
+        e.varint(u64::from(p));
+        e.varint(u64::from(items));
+        e.varint(u64::from(room));
+    }
+}
+
+fn decode_left(d: &mut Dec, h: &mut EstHeap) -> Option<()> {
+    for _ in 0..d.varint()? {
+        let p = usize::try_from(d.varint()?).ok()?;
+        let items = u16::try_from(d.varint()?).ok()?;
+        let room = u16::try_from(d.varint()?).ok()?;
+        if p >= super::LEFT_MAX {
+            return None;
+        }
+        if h.left.len() <= p {
+            h.left.resize(p + 1, (u16::MAX, 0));
+        }
+        h.left[p] = (items, room);
+    }
+    Some(())
 }
 
 fn scalars(e: &mut Enc, h: &EstHeap) {
@@ -421,6 +464,7 @@ fn encode_heap_changes(e: &mut Enc, h: &EstHeap, sent: &mut Sent) {
             e.varint(t.1 as u64);
         }
     }
+    encode_left(e, h, &h.log.left);
     sent.nums = now;
 }
 
@@ -485,6 +529,7 @@ fn decode_heap_changes(d: &mut Dec, h: &mut EstHeap) -> Option<()> {
             h.moved.insert(k, (u32::try_from(d.varint()?).ok()?, u16::try_from(d.varint()?).ok()?));
         }
     }
+    decode_left(d, h)?;
     Some(())
 }
 
@@ -500,6 +545,18 @@ fn decode_heap_full(d: &mut Dec, h: &mut EstHeap) -> Option<()> {
     for _ in 0..d.u32()? {
         let k = d.u64()?;
         h.moved.insert(k, d.tid()?);
+    }
+    let n = usize::try_from(d.varint()?).ok()?;
+    if n > super::LEFT_MAX {
+        return None;
+    }
+    h.left.clear();
+    let mut prev = (0u64, 0u64);
+    for _ in 0..n {
+        let items = d.diff(prev.0)?;
+        let room = d.diff(prev.1)?;
+        h.left.push((u16::try_from(items).ok()?, u16::try_from(room).ok()?));
+        prev = (items, room);
     }
     Some(())
 }
@@ -630,7 +687,7 @@ fn take_shard(db: &Database, cat: &Catalog, rf: &mut RelFiles, writes: &mut Vec<
             saved.changes_bytes += len;
         }
         e.dirty = false;
-        e.log = Log { moved: Vec::new(), runs_saved: e.runs.len(), reset: false };
+        e.log = Log { moved: Vec::new(), runs_saved: e.runs.len(), reset: false, left: Vec::new() };
     }
     left
 }
@@ -670,6 +727,23 @@ pub fn kept_records(db: &Database, oid: u32) -> (Vec<u64>, Option<u64>) {
         .filter_map(|r| r.ok()?.0.get(PREFIX.len() + 4..)?.try_into().ok().map(u64::from_be_bytes))
         .collect();
     (held, db.relfiles.of(oid).read().est_saved.get(&oid).and_then(|s| s.seq))
+}
+
+/// For tests: every estimate's records made as the build before `left` wrote them (their
+/// first bytes 0xe1 and 0xe3), as a data directory it closed holds them.
+#[doc(hidden)]
+pub fn age_records(db: &Database) {
+    let mut writes = Vec::new();
+    for (k, v) in db.store.scan(PREFIX, &prefix_end(PREFIX), db.store.visible_ts()).flatten() {
+        let mut v = v.to_vec();
+        match v.first_mut() {
+            Some(b) if *b == FULL => *b = 0xe1,
+            Some(b) if *b == COMPACT => *b = 0xe3,
+            _ => continue,
+        }
+        writes.push((k, Some(bytes::Bytes::from(v))));
+    }
+    db.store.commit(writes, |_| Ok(())).expect("records aged");
 }
 
 /// The database is closing: every estimate's changes folded into a full record.
@@ -738,7 +812,7 @@ pub(super) fn restore(t: &Table, ctx: &ExecCtx) -> Option<(EstHeap, Vec<(u32, bt
         saved.seq = Some(seq);
         saved.changes_bytes += v.len();
     }
-    h.log = Log { moved: Vec::new(), runs_saved: h.runs.len(), reset: false };
+    h.log = Log { moved: Vec::new(), runs_saved: h.runs.len(), reset: false, left: Vec::new() };
     h.sent = Some(Sent::of(&h));
     let btrees = btrees.into_iter().filter(|(i, _)| ixs.contains(i)).collect();
     Some((h, btrees, saved))
@@ -782,7 +856,7 @@ mod tests {
         let mut copy = EstHeap::default();
         decode_heap_full(&mut Dec(&full.0), &mut copy).expect("a full record");
         h.sent = Some(Sent::of(&h));
-        h.log = Log { moved: Vec::new(), runs_saved: h.runs.len(), reset: false };
+        h.log = Log { moved: Vec::new(), runs_saved: h.runs.len(), reset: false, left: Vec::new() };
         let (mut x, mut bytes) = (0x2545_F491_4F6C_DD1Du64, 0);
         let mut next = || {
             x ^= x << 13;
@@ -829,7 +903,7 @@ mod tests {
             let mut d = Dec(&e.0);
             decode_heap_changes(&mut d, &mut copy).expect("a change record");
             assert!(d.0.is_empty(), "round {round}: {} bytes left", d.0.len());
-            h.log = Log { moved: Vec::new(), runs_saved: h.runs.len(), reset: false };
+            h.log = Log { moved: Vec::new(), runs_saved: h.runs.len(), reset: false, left: Vec::new() };
             assert!(kept(&h) == kept(&copy), "round {round}");
         }
         // (~1.5 places a record, ~12 bytes each: the rest is a few bytes.)
