@@ -290,10 +290,18 @@ impl Apps {
     /// run that reached the server is audited as `template.queried` by `actor`, whether it
     /// answered or failed (`failed`), never with the query or the server's words (they can echo
     /// it); one refused before it runs isn't.
-    pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>) -> Result<Answer> {
+    /// A run of `person`'s (none: a token of no one's) is kept in their history
+    /// ([`crate::template_history`]), failed or not.
+    pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>, person: Option<String>) -> Result<Answer> {
         let limit = ask.limit.unwrap_or(DEFAULT_ROWS);
         let (query, saved) = self.asked(service, env, ask).await?;
-        let a = self.run_query(service, env, &query, limit, actor, &saved_audit(&saved)).await?;
+        let began = Instant::now();
+        let ran = self.run_query(service, env, &query, limit, actor, &saved_audit(&saved)).await;
+        // Not for an environment that isn't there.
+        if let Some(p) = person.filter(|_| !matches!(ran, Err(Error::NotFound(_)))) {
+            self.keep_query_run(service, env, &p, &query, ran.as_ref().ok().map(|a| a.rows.len()), began.elapsed()).await;
+        }
+        let a = ran?;
         if let Some(saved) = &saved {
             self.refreshed(service, env, saved, Some(&a)).await;
         }

@@ -10,12 +10,14 @@
 //!
 //! Phase 2 serves values too ([`Served::Values`]): audited through the region's [`spool`], which the
 //! home merges into the one audit chain, and only while the replica is within
-//! [`VALUES_MAX_STALE`] of the home.
+//! [`VALUES_MAX_STALE`] of the home. Whether a key rotation still waits on a region's spool is
+//! [`drain`]'s.
 //!
 //! Phase 1 (5, "Phase 1") asks the home for its beacon directly
 //! ([`BEACON_PATH`]): a node is fresh while it confirmed the home's `seq` within [`FRESH_FOR`], so
 //! reads stop that long into a home outage. The ledger (phase 3) replaces the ask.
 
+pub mod drain;
 mod freshness;
 mod serve;
 mod sign;

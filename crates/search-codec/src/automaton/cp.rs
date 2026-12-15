@@ -31,9 +31,10 @@ pub(crate) struct CpDfa {
 }
 
 impl CpDfa {
-    /// Subset construction over code point intervals under Lucene's work limit. The NFA must not
-    /// carry raw byte transitions.
-    pub(crate) fn determinize(nfa: &Nfa, work_limit: u32) -> Result<CpDfa, TooComplex> {
+    /// Subset construction over code point intervals under Lucene's work limit, to at most
+    /// `max_states` states (what the caller's table has room for: the work limit lets a
+    /// deterministic chain grow as long as it is). The NFA must not carry raw byte transitions.
+    pub(crate) fn determinize(nfa: &Nfa, work_limit: u32, max_states: usize) -> Result<CpDfa, TooComplex> {
         if nfa.states.is_empty() {
             return Ok(CpDfa::default());
         }
@@ -110,6 +111,9 @@ impl CpDfa {
                 let id = match ids.get(&targets) {
                     Some(&id) => id,
                     None => {
+                        if sets.len() >= max_states {
+                            return Err(too_complex());
+                        }
                         let id = sets.len() as u32;
                         ids.insert(targets.clone(), id);
                         sets.push(targets.clone());
@@ -299,18 +303,24 @@ impl CpDfa {
             next > MAX_CP
         };
         let mut good: Vec<bool> = (0..n).map(|s| self.accept[s] && covers_all(&self.trans[s])).collect();
-        loop {
-            let mut changed = false;
-            for s in 0..n {
-                if good[s] && self.trans[s].iter().any(|r| !good[r.2 as usize]) {
-                    good[s] = false;
-                    changed = true;
-                }
-            }
-            if !changed {
-                return good;
+        // A state that leads to one that isn't good isn't good either: followed backwards from
+        // each such state once. (Sweeping every state until nothing changes is quadratic on a
+        // chain: the complement of `a{50000}` took 22 s.)
+        let mut into: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (s, row) in self.trans.iter().enumerate() {
+            for r in row {
+                into[r.2 as usize].push(s as u32);
             }
         }
+        let mut stack: Vec<u32> = (0..n as u32).filter(|&s| !good[s as usize]).collect();
+        while let Some(s) = stack.pop() {
+            for &p in &into[s as usize] {
+                if std::mem::replace(&mut good[p as usize], false) {
+                    stack.push(p);
+                }
+            }
+        }
+        good
     }
 }
 
@@ -388,7 +398,7 @@ mod tests {
             .collect();
         for _ in 0..300 {
             let (n1, n2) = (random_nfa(&mut rng), random_nfa(&mut rng));
-            let (d1, d2) = (CpDfa::determinize(&n1, 1 << 20).unwrap(), CpDfa::determinize(&n2, 1 << 20).unwrap());
+            let (d1, d2) = (CpDfa::determinize(&n1, 1 << 20, usize::MAX).unwrap(), CpDfa::determinize(&n2, 1 << 20, usize::MAX).unwrap());
             let (both, not1) = (d1.intersection(&d2, usize::MAX).unwrap(), d1.complement());
             for w in &words {
                 let (a, b) = (n1.matches_str(w), n2.matches_str(w));

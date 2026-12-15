@@ -13,7 +13,8 @@ describe("activityOf", () => {
     expect(activityOf(step("command"))).toBe("running");
     expect(activityOf(step("test"))).toBe("running");
     expect(activityOf(step("comment"))).toBe("writing");
-    expect(activityOf(step("other", "mcp__roll__report"))).toBe("writing");
+    expect(activityOf(step("roll", "list_repos"))).toBe("reading");
+    expect(activityOf(step("roll", "ask_bot @rev"))).toBe("writing");
     expect(activityOf(step("other", "todo"))).toBeNull();
     expect(activityOf(step("read", "x", "done"))).toBeNull();
     expect(activityOf(null)).toBeNull();

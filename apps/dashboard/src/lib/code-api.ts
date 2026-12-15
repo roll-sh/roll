@@ -1104,6 +1104,15 @@ export interface PreviewEnvironment {
   page_a11y?: { issues: { kind: string; count: number; first: string | null; impact?: "minor" | "moderate" | "serious" | "critical" | null; help?: string | null }[]; lang: boolean; title: boolean; seo?: string[] };
 }
 
+/** A change's revision: what a push (or `revise`) made its head, on which base. */
+export interface ChangeRevision {
+  /** From 1. */
+  revision: number;
+  base: string;
+  head: string;
+  created_at: number;
+}
+
 export interface Change {
   id: string;
   repo_id: string;
@@ -2302,6 +2311,8 @@ export function createCodeApi(
     storeUnstored: (id: string, fingerprint: string, body: { key?: string; environment?: string; path?: string }) =>
       call<UnstoredStored>("POST", `${ch(id)}/unstored/${enc(fingerprint)}/store`, body),
 
+    /** Each push's head and base, newest first, 100 a page (`before`: the next page). */
+    revisions: (id: string, before?: number) => call<ChangeRevision[]>("GET", `${ch(id)}/revisions${before ? `?before=${before}` : ""}`),
     reviews: (id: string) => call<Review[]>("GET", `${ch(id)}/reviews`),
     submitReview: (id: string, body: { verdict: Verdict; body?: string; comments?: NewReviewComment[] }) =>
       call<Review>("POST", `${ch(id)}/reviews`, body),

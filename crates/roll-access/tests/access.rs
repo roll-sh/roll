@@ -6466,10 +6466,11 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     }
     let second = spool.list("access/spool/us-west-2/").unwrap().into_iter().find(|k| k.ends_with("00000000000000000002")).unwrap();
     spool.delete(&second).unwrap();
+    let keys_id = keys.id();
     let reader = roll_region::spool::Reader { store: spool, keys, product: roll_access::spool::SPOOL_PRODUCT.into(), region: "us-west-2".into() };
-    let m = store.merge_spool(&reader).unwrap();
+    let m = store.merge_spool(&reader, &keys_id).unwrap();
     assert_eq!((m.batches, m.rows, m.breaks.len()), (2, 2, 1));
-    assert_eq!(store.merge_spool(&reader).unwrap().rows, 0, "nothing twice");
+    assert_eq!(store.merge_spool(&reader, &keys_id).unwrap().rows, 0, "nothing twice");
     assert_eq!(store.spool_breaks().unwrap().len(), 1);
     let v = store.verify_audit_chain().unwrap();
     assert!(v.ok && v.rows == 3, "two merged rows and the gap's: {v:?}");

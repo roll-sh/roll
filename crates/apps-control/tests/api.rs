@@ -3435,6 +3435,27 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     };
     assert!(h.contains_key("retry-after") && !h.contains_key("x-roll-stale"), "{h:?}");
     call(&w.api, "PUT", &env, Some(json!({ "paused": false }))).await;
+    // Each person's runs are their own history (Supabase's recent runs): kept sealed, read and
+    // cleared only by them, none for a token of no one's.
+    let as_person = |user: &str, method: &str, uri: String, body: Option<Value>| {
+        let mut r = Request::builder().method(method).uri(uri).header("content-type", "application/json").body(body.map_or_else(Body::empty, |b| Body::from(b.to_string()))).unwrap();
+        r.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.trim_start_matches("usr_").into(), admin: true, code_owner: None, fresh_until: 0, session: format!("ses_{user}") });
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    *w.fake.exec_answers.lock() = vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: one.as_bytes().to_vec(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
+    assert_eq!(as_person("usr_a", "POST", format!("{base}/query"), Some(json!({ "query": "SELECT 'hunter3'" }))).await.0, StatusCode::OK);
+    let (st, mine) = as_person("usr_a", "GET", format!("{base}/history"), None).await;
+    assert!(st == StatusCode::OK && mine.as_array().map(Vec::len) == Some(1) && mine[0]["query"] == "SELECT 'hunter3'" && mine[0]["rows"] == 1 && mine[0]["failed"] == false, "{mine}");
+    assert_eq!(as_person("usr_b", "GET", format!("{base}/history"), None).await.1, json!([]), "only A's own");
+    assert_eq!(call(&w.api, "GET", &format!("{base}/history"), None).await.0, StatusCode::BAD_REQUEST, "no person, no history");
+    let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
+    assert!(!raw.windows(7).any(|x| x == b"hunter3"), "sealed at rest");
+    assert_eq!(as_person("usr_a", "DELETE", format!("{base}/history"), None).await.1["deleted"], 1);
+    assert_eq!(as_person("usr_a", "GET", format!("{base}/history"), None).await.1, json!([]));
     // Restored: version 1's text back, as version 3, version 2 kept.
     let (st, q) = call(&w.api, "POST", &format!("{base}/queries/{sq}/versions/{v1}/restore"), None).await;
     assert_eq!((st, &q["query"], &q["version"]), (StatusCode::OK, &json!(text), &json!(3)), "{q}");
@@ -3762,7 +3783,9 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     assert_eq!(call(&w.api, "PUT", &format!("{base}/production"), Some(json!({"data": "branch"}))).await.0, StatusCode::BAD_REQUEST, "production's is the database itself");
     let (st, e) = call(&w.api, "PUT", &format!("{base}/staging"), Some(json!({"data": "branch"}))).await;
     assert_eq!(st, StatusCode::OK, "{e}");
-    assert_eq!(e["data"], json!({"mode": "branch", "branches": [{"kind": "postgres", "ref": "main"}]}), "{e}");
+    // Named by its id and name (where the Data tab opens it), never what it hands out.
+    let made = &e["data"]["branches"][0];
+    assert!(e["data"]["mode"] == "branch" && made["kind"] == "postgres" && made["ref"] == "main" && made["branch"].as_str().is_some_and(|b| b.starts_with("br_")) && made["name"].as_str().is_some() && made.as_object().map(|o| o.len()) == Some(4), "{e}");
     let (_, v) = call(&w.api, "GET", &format!("{base}/staging/variables/values"), None).await;
     let url = v["DATABASE_URL"].as_str().unwrap_or_default().to_string();
     assert!(url.starts_with("postgres://branch:own@db.roll.test:5432/main?branch=roll-apps-"), "its branch's own login: {v}");

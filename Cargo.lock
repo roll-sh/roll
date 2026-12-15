@@ -8922,6 +8922,7 @@ dependencies = [
  "hex",
  "roll-crypto",
  "roll-keyring",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
