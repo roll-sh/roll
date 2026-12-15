@@ -17,7 +17,7 @@ import type { GatewayCommands } from "@/lib/agents-gateway";
 import { cn, Segmented, Select } from "../ui";
 import { useAgents, useAgentsSnapshot } from "../use-agents";
 import { message, Problem } from "./shared";
-import { Connecting } from "../../ui";
+import { Connecting } from "../../loading";
 
 const RANGES = [
   { value: "7", label: "7 days" },

@@ -3,7 +3,7 @@ import { Check, ChevronDown, GitBranch, Search, Tag } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { codeApi, type Ref } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { useDismiss } from "../menu-keys";
 import { Link } from "@/components/link";
 import { branchesHref } from "./paths";
