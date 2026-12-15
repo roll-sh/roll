@@ -620,6 +620,9 @@ pub struct FakeApps {
     pub flow_reports: Mutex<HashMap<String, std::collections::VecDeque<HashMap<String, roll_previews::PageReport>>>>,
     /// The files each flow's scripts name, by flow: what a run asked for its coverage says.
     pub coverage: Mutex<HashMap<String, Vec<String>>>,
+    /// What a run asked to record hands back of each flow named here (its recording's JSON, and
+    /// when its steps started), as `shot.js` does of a failed one.
+    pub flow_recordings: Mutex<HashMap<String, (String, Vec<roll_previews::recording::StepAt>)>>,
     /// What each flow's scripts' maps say of their files' lines, by flow, then file.
     pub coverage_lines: Mutex<HashMap<String, std::collections::BTreeMap<String, String>>>,
     /// How many screenshot runs fail next (after saying what they were asked).
@@ -951,7 +954,13 @@ impl Apps for FakeApps {
         } else {
             Vec::new()
         };
-        Ok(Some(roll_previews::ports::Shot { png, speed: None, health, a11y: None, phone: None, pages, text: None, links: None, api, crops, bodies: self.served.lock().clone(), login, skipped, coverage, container_ms: *self.container_ms.lock() }))
+        let recordings = if opts.record {
+            let said = self.flow_recordings.lock();
+            opts.flows.iter().filter_map(|f| said.get(&f.name).map(|(json, steps)| roll_previews::recording::FlowTake { flow: f.name.clone(), steps: steps.clone(), json: json.clone() })).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(roll_previews::ports::Shot { png, speed: None, health, a11y: None, phone: None, pages, text: None, links: None, api, crops, bodies: self.served.lock().clone(), login, skipped, coverage, recordings, container_ms: *self.container_ms.lock() }))
     }
     async fn try_page(&self, _preview: &str, _service: &str, _path: &str, _steps: &[roll_previews::settings::Step], login: Option<&roll_previews::ports::Login>) -> anyhow::Result<Option<roll_previews::ports::Tried>> {
         self.try_logins.lock().push(login.cloned());

@@ -1460,6 +1460,8 @@ impl Engine {
         let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows: Vec::new(), browsers, crops, stories, modes, login, changed, stories_first, story_runs, pages_only: false, engine: None, within_ms: None, coverage: false, view: None };
         // The page's words are its code's: what it was given is masked before they're kept (and
         // reach the pull request's comment); a run whose masks can't be read fails as a run.
+        // Its failed flows' recordings, where its Chromium runs kept them (never main's).
+        let mut flow_takes: Vec<crate::recording::FlowTake> = Vec::new();
         let taken = match flows_shot {
             Err(e) => Err(e),
             Ok(flows_shot) => match self.apps.screenshot(&r.id, &first.name, &opts).await {
@@ -1473,6 +1475,7 @@ impl Engine {
                             shot.skipped.pages.extend(f.skipped.pages);
                             shot.bodies.extend(f.bodies);
                             shot.container_ms += f.container_ms;
+                            flow_takes = f.recordings;
                         }
                     }
                     self.mask_shot(&r.id, &mut shot).await.map(|()| Some(shot)).map_err(|e| anyhow::anyhow!("reading what its page mustn't show: {e}"))
@@ -1546,6 +1549,8 @@ impl Engine {
                 }
                 let at = self.store.now_ms().unwrap_or_default();
                 let main = self.is_main(r).await;
+                // What a failed flow's recording mustn't show: the preview's values, as a session's.
+                let flow_masks = if flow_takes.is_empty() || main { None } else { self.masks(&r.id).await.ok() };
                 // A flow not replayed keeps its last run, as its checkpoints are kept.
                 for f in ran_flows.iter().filter(|f| !f.pages().iter().any(|k| flows_kept.contains(k))) {
                     let checkpoints = f.pages().into_iter().map(|page| crate::flows::CheckpointRun { step: pages.iter().find(|p| p.path == page).and_then(|p| p.report.step.clone()), page }).collect();
@@ -1579,8 +1584,25 @@ impl Engine {
                         engine_recent: Vec::new(),
                         version: f.version,
                         needs_sign_in,
+                        recording: false,
                     };
-                    if let Err(e) = self.store.set_flow_run(&r.project_id, &f.name, &run, main) {
+                    // A failed run's recording (docs/previews.md, "A failed flow's run as a replay"):
+                    // Chromium's, where its run handed one back, cleaned and masked as a session's.
+                    let recording = match (&run.failed, flow_takes.iter().find(|t| t.flow == f.name)) {
+                        (Some(failed), Some(take)) if !main => {
+                            let (take, failed, masks) = (take.clone(), failed.clone(), flow_masks.clone());
+                            match tokio::task::spawn_blocking(move || crate::recording::flow_run(&take, &failed, masks.as_deref())).await {
+                                Ok(Ok(json)) => Some(json),
+                                Ok(Err(e)) => {
+                                    warn!(preview = %r.id, flow = %f.name, error = %e, "previews: a failed flow's recording");
+                                    None
+                                }
+                                Err(_) => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Err(e) = self.store.set_flow_run(&r.project_id, &f.name, &run, main, recording.as_deref()) {
                         warn!(preview = %r.id, error = %e, "previews: a flow's run");
                     }
                 }

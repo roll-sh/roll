@@ -384,6 +384,20 @@ CREATE INDEX IF NOT EXISTS flow_log_project ON flow_log (project_id, at);
 -- (docs/previews.md, Flows picked by what a change's code reaches): the files its scripts'
 -- source maps name (`json`, a `coverage::Covered`), of the flow's steps as replayed (`steps`, a
 -- digest). The newest `coverage::HEADS_KEPT` revisions a flow, `coverage::PROJECT_BYTES` a project.
+-- A failed flow's run's recording (docs/previews.md, "A failed flow's run as a replay"): its last
+-- run's (`flows.last_run`, at `run_at` on `preview_id`), sealed as a session's and bound to the
+-- project, the flow and that run; replaced or gone with that run, and counted with the project's
+-- sessions' bytes (`recording::PROJECT_SESSION_BYTES`).
+CREATE TABLE IF NOT EXISTS flow_recordings (
+    project_id TEXT NOT NULL,
+    flow_id TEXT NOT NULL,
+    preview_id TEXT NOT NULL,
+    run_at INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    stored INTEGER NOT NULL,
+    sealed TEXT NOT NULL,
+    PRIMARY KEY (project_id, flow_id)
+);
 CREATE TABLE IF NOT EXISTS flow_coverage (
     project_id TEXT NOT NULL,
     flow TEXT NOT NULL,
@@ -845,7 +859,8 @@ pub struct Hook {
 }
 
 /// A hook's columns, as [`hook_row`] reads them.
-const FLOW_COLUMNS: &str = "id, name, page, steps, recorded, source, by, at, changed_by, changed_at, version, last_run";
+const FLOW_COLUMNS: &str = "id, name, page, steps, recorded, source, by, at, changed_by, changed_at, version, last_run, \
+     (SELECT COUNT(*) FROM flow_recordings r WHERE r.project_id = flows.project_id AND r.flow_id = flows.id)";
 
 fn json_of<T: serde::Serialize + ?Sized>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|e| Error::Internal(e.to_string()))
@@ -871,7 +886,8 @@ fn flow_row(r: &code_sql::Row<'_>) -> code_sql::Result<crate::flows::Flow> {
         changed_at: r.get(9)?,
         version: r.get(10)?,
         to_give,
-        last_run: r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str(&s).ok()),
+        // Whether its run's recording is still kept (the project's bytes may have let it go).
+        last_run: r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str::<crate::flows::LastRun>(&s).ok()).map(|run| crate::flows::LastRun { recording: r.get::<_, i64>(12).is_ok_and(|n| n > 0), ..run }),
     })
 }
 
@@ -1420,13 +1436,47 @@ fn prune_replay_assets(c: &Conn<'_>, of: Pruned<'_>) -> code_sql::Result<()> {
 /// each once: what [`crate::recording::PROJECT_SESSION_BYTES`] bounds.
 fn project_session_bytes(c: &Conn<'_>, project: &str) -> code_sql::Result<i64> {
     let sessions: i64 = c.query_row("SELECT COALESCE(SUM(stored), 0) FROM sessions WHERE project_id = ?", [project], |r| r.get(0))?;
+    // Failed flows' runs' recordings count as kept sessions do.
+    let flows: i64 = c.query_row("SELECT COALESCE(SUM(stored), 0) FROM flow_recordings WHERE project_id = ?", [project], |r| r.get(0))?;
     let assets: i64 = c.query_row(
         "SELECT COALESCE(SUM(a.stored), 0) FROM replay_assets a WHERE EXISTS (SELECT 1 FROM replay_asset_uses u JOIN sessions s ON s.preview_id = u.preview_id AND s.id = u.rec \
          WHERE u.preview_id = a.preview_id AND u.digest = a.digest AND s.project_id = ?1)",
         [project],
         |r| r.get(0),
     )?;
-    Ok(sessions + assets)
+    Ok(sessions + flows + assets)
+}
+
+/// The project's sessions' bytes ([`project_session_bytes`]) held under
+/// [`crate::recording::PROJECT_SESSION_BYTES`]: the oldest go first, sampled sessions before
+/// everything else, then sessions where something went wrong and failed flows' runs' recordings
+/// alike, by when each was kept.
+fn hold_session_bytes(c: &Conn<'_>, project: &str) -> code_sql::Result<()> {
+    let mut total = project_session_bytes(c, project)?;
+    if total <= crate::recording::PROJECT_SESSION_BYTES as i64 {
+        return Ok(());
+    }
+    // (sampled first, when, which table, its preview or flow, its id)
+    let mut rows: Vec<(i64, i64, bool, String, String)> = c.query("SELECT CASE WHEN why = '' THEN 0 ELSE 1 END, at, preview_id, id FROM sessions WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, false, r.get(2)?, r.get(3)?)))?;
+    rows.extend(c.query("SELECT run_at, flow_id FROM flow_recordings WHERE project_id = ?", [project], |r| Ok((1, r.get(0)?, true, r.get(1)?, String::new())))?);
+    rows.sort();
+    for (_, _, flow, of, id) in rows {
+        if total <= crate::recording::PROJECT_SESSION_BYTES as i64 {
+            break;
+        }
+        if flow {
+            c.execute("DELETE FROM flow_recordings WHERE project_id = ? AND flow_id = ?", [project, &of])?;
+        } else {
+            c.execute("DELETE FROM sessions WHERE preview_id = ? AND id = ?", [&of, &id])?;
+            prune_replay_assets(c, Pruned::Preview(&of))?;
+        }
+        total = project_session_bytes(c, project)?;
+    }
+    Ok(())
+}
+
+fn flow_recording_aad(project: &str, flow: &str, run_at: i64) -> String {
+    format!("preview-flow-recording:{project}:{flow}:{run_at}")
 }
 
 fn session_log_aad(preview: &str, id: &str) -> String {
@@ -2201,6 +2251,7 @@ impl Store {
             c.execute("DELETE FROM flows WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flow_log WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flow_coverage WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM flow_recordings WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM session_filters WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
@@ -4487,6 +4538,7 @@ impl Store {
             };
             c.execute("DELETE FROM flows WHERE project_id = ? AND id = ?", [project, id])?;
             c.execute("DELETE FROM flow_coverage WHERE project_id = ? AND flow = ?", [project, &name])?;
+            c.execute("DELETE FROM flow_recordings WHERE project_id = ? AND flow_id = ?", [project, id])?;
             c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'deleted', ?, ?, ?)", params![project, id, name, by, now, version])?;
             Ok(())
         })
@@ -4507,16 +4559,37 @@ impl Store {
     /// version: how often it's flaky, engine by engine. A run of another version's steps
     /// (`run.version`: one that ended after an edit) records nothing: its outcome says nothing of
     /// the steps the flow has now.
-    pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun, main: bool) -> Result<()> {
+    ///
+    /// The run before goes with its recording, and `recording` (a failed run's, cleaned:
+    /// [`crate::recording::flow_run`]) is kept beside this one, sealed and bound to the project,
+    /// the flow and this run, within the project's sessions' bytes ([`hold_session_bytes`]); none
+    /// without the deployment key.
+    pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun, main: bool, recording: Option<&str>) -> Result<()> {
         use crate::flows::{EngineRecent, FlowState, RECENT_RUNS};
+        // Sealed before the write, for the flow it names now (one renamed meanwhile keeps none).
+        let id: Option<String> = self.db.read(|c| c.query_row("SELECT id FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get(0)).optional())?;
+        let sealed = match (recording, self.sealer.get(), &id) {
+            (Some(json), Some(sealer), Some(id)) => Some((id.clone(), json.len(), sealer.seal(&flow_recording_aad(project, id, run.at), &crate::recording::pack(json)))),
+            _ => None,
+        };
         self.db.write(|c| {
-            let Some((before, version)) = c.query_row("SELECT last_run, version FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))).optional()? else {
+            let Some((flow, before, version)) = c.query_row("SELECT id, last_run, version FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))).optional()? else {
                 return Ok(());
             };
             if run.version != 0 && run.version != version {
                 return Ok(());
             }
+            // The run before goes, and its recording with it.
+            c.execute("DELETE FROM flow_recordings WHERE project_id = ? AND flow_id = ?", [project, &flow])?;
+            if let Some((of, size, sealed)) = sealed.as_ref().filter(|(of, ..)| *of == flow) {
+                c.execute(
+                    "INSERT INTO flow_recordings (project_id, flow_id, preview_id, run_at, size, stored, sealed) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params![project, of, run.preview, run.at, *size as i64, sealed.len() as i64, sealed],
+                )?;
+                hold_session_bytes(c, project)?;
+            }
             let mut run = run.clone();
+            run.recording = false;
             // Kept before versions were (0), or of this version: the history goes on.
             let before = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok()).filter(|b| b.version == 0 || b.version == version);
             (run.recent, run.recent_changes, run.engine_recent) = before.map(|b| (b.recent, b.recent_changes, b.engine_recent)).unwrap_or_default();
@@ -5410,18 +5483,9 @@ impl Store {
                 params![k.preview, crate::recording::SESSIONS_KEPT as i64],
             )?;
             prune_replay_assets(c, Pruned::Project(k.project))?;
-            // The project's bytes (its sessions', and the assets they show, each once): the oldest
-            // go, sampled ones first, until it's under its cap.
-            let rows: Vec<(String, String)> = c.query("SELECT preview_id, id FROM sessions WHERE project_id = ? ORDER BY why <> '', at, id", [k.project], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let mut total = project_session_bytes(c, k.project)?;
-            for (preview, id) in rows {
-                if total <= crate::recording::PROJECT_SESSION_BYTES as i64 {
-                    break;
-                }
-                c.execute("DELETE FROM sessions WHERE preview_id = ? AND id = ?", [&preview, &id])?;
-                prune_replay_assets(c, Pruned::Preview(&preview))?;
-                total = project_session_bytes(c, k.project)?;
-            }
+            // The project's bytes (its sessions', the assets they show, each once, and its failed
+            // flows' runs' recordings): the oldest go, sampled ones first, until it's under its cap.
+            hold_session_bytes(c, k.project)?;
             Ok(true)
         })?;
         Ok(kept.then_some(sid))
@@ -5536,6 +5600,14 @@ impl Store {
         let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT sealed, service FROM sessions WHERE preview_id = ? AND id = ? AND at > ?", params![id, session, since], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
         let (Some((sealed, service)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
         Ok(sealer.open(&session_aad(id, session), &sealed).and_then(|packed| crate::recording::unpack(&packed)).map(|json| KeptSession { json, service }))
+    }
+
+    /// Flow `flow`'s last run's recording, opened, with the preview it ran on: `None` when its last
+    /// run kept none, or it doesn't open with this key.
+    pub fn flow_recording(&self, project: &str, flow: &str) -> Result<Option<(String, String)>> {
+        let row: Option<(String, i64, String)> = self.db.read(|c| c.query_row("SELECT preview_id, run_at, sealed FROM flow_recordings WHERE project_id = ? AND flow_id = ?", [project, flow], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?;
+        let (Some((preview, run_at, sealed)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
+        Ok(sealer.open(&flow_recording_aad(project, flow, run_at), &sealed).and_then(|packed| crate::recording::unpack(&packed)).map(|json| (json, preview)))
     }
 
     /// The handle a signed-in visitor of preview `id` goes by (`visits`), or their id.
