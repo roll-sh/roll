@@ -343,7 +343,11 @@ function Uploads({ files, onFiles, entries, problem }: { files: File[]; onFiles:
   const [folders, setFolders] = useState<string[]>([]);
   // A name picked twice keeps the last one.
   const uploadsWithout = (names: string[]) => files.filter((f) => !names.includes(f.name));
-  const add = (list: FileList | null) => list && onFiles([...uploadsWithout([...list].map((f) => f.name)), ...list]);
+  const add = (list: FileList | null) => {
+    if (!list) return;
+    setFolders([]);
+    onFiles([...uploadsWithout([...list].map((f) => f.name)), ...list]);
+  };
   return (
     <div className="space-y-3">
       <div
