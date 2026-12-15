@@ -2434,6 +2434,24 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - 28 files took only the loading lines (`Connecting`) from `components/ui`, which loads all of it
   (icons, the dot field, the clipboard): they take them from `components/loading`, and a
   convention keeps it. Repo page: 575 of 590 KiB.
+
+## Lockdown's sweep (#2786)
+
+- Three reviews in a row found a new field carrying a fork's words past MCP's lockdown (search
+  context, a tree's `fold`, a submodule's address). A test now plants one word in every name,
+  content and message a fork chooses and calls every read tool at its revision under lockdown
+  (files, trees, history, its changeset, a compare, search with context, blame): the word in any
+  answer fails it, whatever the field is called. Checked against a mutant: without `before` and
+  `after` withheld, it fails at search.
+
+## The twenty-seventh review's rest (#2791)
+
+- The sidebar's tree folds as the file table does (`src/main/java`, opening at the run's end, and
+  opening and closing by its own path).
+- A link to a line of a rendered Markdown file or an SVG picture opens its Code view, as a CSV's
+  does (one check in `FileView` for every preview).
+- A relative submodule address (`../lib`, git's: relative to the repo's own) names the roll repo
+  beside it (`render::relative_url`; one that climbs out, or isn't `owner/repo`, none).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2455,10 +2473,9 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - PDF, notebooks and video get "binary".
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **The twenty-seventh review's rest** (#2774-#2781): a relative submodule address (`../lib`)
-   isn't resolved; the link is GitHub's `/tree/<sha>` on every host; the sidebar's tree doesn't
-   fold; `#L` to an SVG or Markdown preview isn't redirected; a blame range's `before` is withheld
-   on a fork's blame in lockdown.
+3. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
+   on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
+   fork's blame in lockdown.
 4. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
    ref; a semicolon CSV is one column; the table isn't searchable or virtualized; an empty file

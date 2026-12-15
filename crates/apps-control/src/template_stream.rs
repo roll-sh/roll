@@ -491,7 +491,7 @@ mod tests {
             s.body(f).map(|c| String::from_utf8(c.unwrap().to_vec()).unwrap()).collect::<String>().await
         };
         let csv = file(Format::Csv).await;
-        assert_eq!(csv, "\"a\"\r\n\"1\"\r\n\"2\"\r\n# roll: cut at 2 rows: there are more; fields that came after the first rows aren't in this file: b\\u{d}\\u{a}=1+1, '=c\\u{2c}d\r\n");
+        assert_eq!(csv, "\"a\"\r\n\"1\"\r\n\"2\"\r\n# roll: cut at 2 rows: there are more. fields that came after the first rows aren't in this file: b\\u{d}\\u{a}=1+1 | '=c\\u{2c}d\r\n");
         assert!(csv.split(['\r', '\n']).all(|l| !l.starts_with(['=', '+', '-', '@'])), "{csv}");
         let j: Value = serde_json::from_str(&file(Format::Json).await).unwrap();
         assert_eq!(j, json!({ "template": "mongodb", "limit": 2, "rows": [[1], [2, "=x"]], "columns": ["a", "b\r\n=1+1", "=c,d"], "cut": "rows", "took_ms": 3 }));

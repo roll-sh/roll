@@ -872,6 +872,9 @@ pub struct Store {
     /// What chains the audit log (crate::audit_chain), from `ROLL_SECRET_KEY`; without it rows
     /// aren't chained.
     pub(crate) audit_key: Option<crate::audit_chain::AuditKey>,
+    /// A read region's spool: the gate's rows and grants' uses go there, for the home to merge
+    /// (crate::spool).
+    pub(crate) spool: std::sync::OnceLock<Arc<roll_region::spool::Writer>>,
 }
 
 /// A token used from this many networks roams (CI runners, phones): new ones aren't news.
@@ -1537,7 +1540,8 @@ impl Store {
         let pending = audit_pending.clone();
         let key = audit_key.clone();
         std::thread::Builder::new().name("roll-access-audit".into()).spawn(move || audit_writer(writer, key, rx, pending)).map_err(|e| Error::Internal(e.to_string()))?;
-        let store = Store { db, touched: Default::default(), audit_tx, audit_pending, audit_key };
+        db.ensure_schema(crate::spool::SCHEMA)?;
+        let store = Store { db, touched: Default::default(), audit_tx, audit_pending, audit_key, spool: Default::default() };
         // A read region's replica (docs/secrets/multi-region.md) writes nothing: the home's nodes
         // fill these in, and the rows replicate.
         if store.db.is_read_only() {
@@ -2179,6 +2183,12 @@ impl Store {
     /// network it hasn't been used from before, while it's used from few ([`ROAMING`]), comes back
     /// for a person to hear of.
     pub fn record_use(&self, id: &str, ip: Option<&str>) -> Option<NewNetwork> {
+        // A read region's replica: the use goes to the spool, and the home writes it (a new
+        // network isn't told from there).
+        if self.db.is_read_only() {
+            self.spool_use(id, ip);
+            return None;
+        }
         let now = code_sql::now_ms();
         let network = ip.and_then(network_of);
         let r = self.db.write_unsynced(|c| {
@@ -2534,6 +2544,9 @@ impl Store {
     /// Write an audit row now. One the database refuses goes to this node's writer, which keeps it
     /// until it's written; when its queue is full, this waits for room (never drops the row).
     pub fn audit(&self, e: &AuditEvent) {
+        if self.db.is_read_only() {
+            return self.spool_audit(e);
+        }
         if write_audit(&self.db, self.audit_key.as_ref(), std::slice::from_ref(e)).is_empty() {
             return;
         }
@@ -2554,6 +2567,10 @@ impl Store {
     /// own cost. A full queue hands the row back for the caller to write ([`Store::audit`], which
     /// waits for room if the database refuses it too): nothing is dropped.
     pub fn queue_audit(&self, e: AuditEvent) -> Option<AuditEvent> {
+        if self.db.is_read_only() {
+            self.spool_audit(&e);
+            return None;
+        }
         self.audit_pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match self.audit_tx.try_send(e) {
             Ok(()) => None,

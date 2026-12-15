@@ -845,6 +845,44 @@ async fn an_exported_audit_log_verifies_offline_with_saved_keys_for_its_own_proj
     assert!(o.code != Some(0) && o.stderr.contains("edited"), "{}{}", o.stdout, o.stderr);
 }
 
+/// A read region's reveals merged at the home (docs/secrets/multi-region.md, 4.5): v3 rows naming
+/// the region, numbered among the home's own v1 rows on the project's one chain. Its export verifies
+/// offline with saved keys, and a row moved to another region fails it.
+#[tokio::test]
+async fn an_export_with_a_read_regions_rows_verifies_offline_and_a_moved_row_fails_it() {
+    let Server { api, secrets, projects, _dir, .. } = start().await;
+    let shop = projects.list(roll_workspace::Scope::All).unwrap().into_iter().find(|p| p.name == "shop").unwrap().id;
+    let at = ["secrets", "-p", "shop", "-e", "production"];
+    ok(&api, &[], &[&at[..], &["set", "HOST=db.internal"]].concat(), None).await;
+    // A node in us-west-2 spools a reveal's row as roll secrets does there (its replica takes no
+    // row), sealed with the deployment key's spool key; the home merges it.
+    let store: Arc<dyn roll_region::spool::Store> = Arc::new(roll_region::spool::Dir::new(_dir.path().join("spool")).unwrap());
+    let keys = roll_region::spool::SpoolKeys::derive(&roll_keyring::DeploymentKeys::new("k".repeat(32).into(), None, None).unwrap());
+    let node = roll_region::spool::Writer::start(store.clone(), keys.clone(), roll_secrets::region::SPOOL_PRODUCT, "us-west-2", "node-1").unwrap();
+    let read_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 - 1_000;
+    let row = serde_json::json!({ "kind": "audit", "project": shop, "entry": { "id": 0, "at": read_at, "actor": "operator", "action": "secrets.reveal", "environment": "production", "path": "/", "keys": ["HOST"], "summary": "revealed HOST", "ip": "198.51.100.7" } });
+    node.submit_wait(row, std::time::Duration::from_secs(10)).unwrap();
+    let reader = roll_region::spool::Reader { store, keys, product: roll_secrets::region::SPOOL_PRODUCT.into(), region: "us-west-2".into() };
+    let s = secrets.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || s.merge_spool(&reader).unwrap()).await.unwrap().rows, 1);
+    ok(&api, &[], &[&at[..], &["set", "PORT=5432"]].concat(), None).await;
+    let s = secrets.clone();
+    tokio::task::spawn_blocking(move || s.sweep_audit_chain(i64::MAX / 2).unwrap()).await.unwrap();
+    let export = ok(&api, &[], &["secrets", "-p", "shop", "audit", "--format", "jsonl", "--limit", "10000"], None).await;
+    assert!(export.contains(r#""region":"us-west-2""#), "{export}");
+    let files = tempfile::tempdir().unwrap();
+    let (log, jwks) = (files.path().join("audit.jsonl"), files.path().join("jwks.json"));
+    std::fs::write(&jwks, secrets.audit_jwks().unwrap().to_string()).unwrap();
+    std::fs::write(&log, &export).unwrap();
+    let offline = "http://127.0.0.1:9";
+    let verify = ["secrets", "-p", shop.as_str(), "audit", "verify", "--file", log.to_str().unwrap(), "--jwks", jwks.to_str().unwrap(), "--allow-unsigned-tail"];
+    let out = ok(offline, &[], &verify, None).await;
+    assert!(out.contains("signed through #"), "{out}");
+    std::fs::write(&log, export.replacen(r#""region":"us-west-2""#, r#""region":"eu-west-1""#, 1)).unwrap();
+    let o = roll(offline, &[], &verify, None).await;
+    assert!(o.code != Some(0) && o.stderr.contains("edited"), "{}{}", o.stdout, o.stderr);
+}
+
 /// `roll run --watch`: a write restarts the command with the new value, read through a delta
 /// (docs/secrets.md, "Delta reads": audited as returning only the key that changed), a poll that
 /// fails waits its interval and keeps the command running (never spins), and SIGTERM to roll

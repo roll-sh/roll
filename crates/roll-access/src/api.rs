@@ -1084,6 +1084,13 @@ async fn decide_token(a: Arc<Access>, ext: &Extensions, id: String, approve: boo
     if !matches!(who(&a, ext)?, Who::Operator) {
         return Err(Error::Forbidden("only an admin approves people's tokens".into()));
     }
+    // An approval gives the token its rules: an admin's session that does it is asked as one
+    // that makes them (step-up), denying never.
+    if approve {
+        let id2 = id.clone();
+        let waiting = blocking(a.clone(), move |a| a.store.get(&id2)).await?;
+        a.step_up_for(ext, &waiting.rules)?;
+    }
     let by = actor(ext);
     let (by2, id2) = (by.clone(), id.clone());
     let g = blocking(a.clone(), move |a| a.store.decide_pending(&id2, approve, &by2)).await?;
@@ -1458,6 +1465,10 @@ async fn approve(State(a): S, ext: Extensions, Path(id): Path<String>, body: axu
         serde_json::from_slice(&body).map_err(|_| Error::BadRequest("invalid body: expected {\"remember\"?: \"1h\"|…, \"proof\"?: {\"passkey\": {\"id\", \"credential\"}} | {\"totp\": \"123456\"}}".into()))?
     };
     let remembered = remembered(&a, &id, ap.remember.as_deref()).await?;
+    // Remembering it widens the grant for a while: given only as a token's rules are (step-up).
+    if let Some((_, rules, _)) = &remembered {
+        a.step_up_for(&ext, &roll_auth::scope::Scope(rules.clone()))?;
+    }
     let factor = proved_factor(&a, &ext, &id, ap.proof.as_ref()).await?;
     let decided = blocking(a.clone(), move |a| a.decide(&id, true, &by, None, factor)).await?;
     a.changed(&decided);
