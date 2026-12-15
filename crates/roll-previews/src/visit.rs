@@ -359,8 +359,8 @@ mod tests {
         fn maker_reaches(&self, user: &str, _project: &str) -> bool {
             user == "usr_ada" && self.project.load(Ordering::SeqCst)
         }
-        fn names_of(&self, user: &str) -> anyhow::Result<Vec<String>> {
-            Ok(if user == "usr_ada" { vec!["ada".into()] } else { Vec::new() })
+        fn names_of(&self, user: &str) -> anyhow::Result<crate::ports::Names> {
+            Ok(crate::ports::Names { handle: if user == "usr_ada" { "ada".into() } else { String::new() }, github: Vec::new() })
         }
     }
 

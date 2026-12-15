@@ -1196,6 +1196,8 @@ pub fn change(id: &str, n: i64) -> ChangeInfo {
         approved: false,
         author: "carol".into(),
         verified_author: Some("carol".into()),
+        host: Some("github".into()),
+        author_from_host: false,
         github_pr: Some(100 + n),
         owner_id: "own_acme".into(),
     }

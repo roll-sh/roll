@@ -198,6 +198,14 @@ impl CodeSource {
             approved: c.run_approved,
             author: c.author.clone(),
             verified_author: c.github_author.clone(),
+            host: c.origin.as_ref().map(|o| o.host.as_str().to_string()),
+            // A change roll code made from a host's merge request is named as the host shows its
+            // opener (`hosts::ingest::upsert_change`; the host's own name, `gitlab`, until it
+            // read them): a name on that host, not the change's own author. A change pushed to
+            // roll that a merge request adopted keeps its own.
+            author_from_host: c.origin.as_ref().is_some_and(|o| {
+                c.author == o.host.as_str() || o.author.as_deref() == Some(c.author.as_str()) || c.github_author.as_deref() == Some(c.author.as_str())
+            }),
             github_pr: c.github_pr.map(|n| n as i64),
             owner_id: repo.owner_id.clone(),
         }
