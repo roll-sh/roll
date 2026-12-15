@@ -5148,14 +5148,14 @@ async fn only_the_last_three_heads_output_is_kept() {
     assert_eq!(lines, ["seed output"]);
 }
 
-/// A fake Docker that keeps images (`[preview] build`): what each container ran, and the images
-/// its builds were kept as. A build exits with `build_exit`; a started service answers at `at`.
+/// A fake isolation that keeps builds (`[preview] build`): what each container ran, and the
+/// builds kept. A build exits with `build_exit`; a started service answers at `at`.
 struct Builder {
     /// Containers made with a tree copied in: (name, command).
     prepared: parking_lot::Mutex<Vec<(String, String)>>,
-    /// Containers made from a kept image: (image, command).
-    created: parking_lot::Mutex<Vec<(String, String)>>,
-    images: parking_lot::Mutex<Vec<code_preview::isolation::KeptImage>>,
+    /// Containers made from a kept build: (the build, command).
+    created: parking_lot::Mutex<Vec<(code_preview::BuildRef, String)>>,
+    images: parking_lot::Mutex<Vec<code_preview::KeptBuild>>,
     build_exit: std::sync::atomic::AtomicI32,
     at: std::net::SocketAddr,
 }
@@ -5192,28 +5192,30 @@ impl code_preview::Isolation for Builder {
     fn reach(&self, url: &str) -> String {
         url.to_string()
     }
-    fn keeps_images(&self) -> bool {
-        true
+    fn keeps_builds(&self) -> code_preview::Keeps {
+        code_preview::Keeps::OnThisNode
     }
-    async fn commit(&self, _: &str, image: &str, labels: &[(String, String)]) -> anyhow::Result<()> {
-        let labels = labels.iter().cloned().collect();
-        self.images.lock().push(code_preview::isolation::KeptImage { id: image.to_string(), names: vec![image.to_string()], labels });
+    async fn keep_build(&self, _: &str, of: &code_preview::BuildRef) -> anyhow::Result<()> {
+        let mut images = self.images.lock();
+        let id = format!("{}/{}/{}", of.change, of.service, of.revision);
+        let made_ms = images.len() as u128;
+        images.push(code_preview::KeptBuild { id, of: of.clone(), current: true, bytes: 1, made_ms });
         Ok(())
     }
-    async fn has_image(&self, image: &str) -> bool {
-        self.images.lock().iter().any(|i| i.id == image)
+    async fn has_build(&self, of: &code_preview::BuildRef) -> bool {
+        self.images.lock().iter().any(|i| i.of == *of)
     }
-    async fn create(&self, job: &code_preview::Job) -> anyhow::Result<()> {
-        self.created.lock().push((job.image.clone(), job.run.clone()));
+    async fn create(&self, job: &code_preview::Job, from: &code_preview::BuildRef) -> anyhow::Result<()> {
+        self.created.lock().push((from.clone(), job.run.clone()));
         Ok(())
     }
-    async fn images(&self, label: &str, value: &str) -> Vec<code_preview::isolation::KeptImage> {
-        self.images.lock().iter().filter(|i| i.labels.get(label).map(String::as_str) == Some(value)).cloned().collect()
+    async fn builds(&self, change: Option<&str>) -> Vec<code_preview::KeptBuild> {
+        self.images.lock().iter().filter(|i| change.is_none_or(|c| i.of.change == c)).cloned().collect()
     }
-    async fn remove_image(&self, image: &str) -> bool {
+    async fn remove_build(&self, id: &str) -> bool {
         let mut images = self.images.lock();
         let before = images.len();
-        images.retain(|i| i.id != image);
+        images.retain(|i| i.id != id);
         images.len() < before
     }
 }
@@ -5245,8 +5247,8 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
     (rt, iso)
 }
 
-/// With `build`, a revision is built once and kept as an image: every later start of it (a wake
-/// after a sleep) runs only `run`, from that image, with no tree copied in.
+/// With `build`, a revision is built once and kept: every later start of it (a wake after a
+/// sleep) runs only `run`, from that build, with no tree copied in.
 #[tokio::test]
 async fn a_build_runs_once_per_revision_and_starts_run_only_run() {
     use roll_previews::ports::Apps;
@@ -5259,7 +5261,7 @@ async fn a_build_runs_once_per_revision_and_starts_run_only_run() {
     rt.wake(&p.id, "web").await.unwrap();
     rt.sleep(&p.id, "web").await;
     rt.wake(&p.id, "web").await.unwrap();
-    let image = roll_previews::runtime::image_name(&p.id, "web", "cs_7a");
+    let image = roll_previews::runtime::build_ref(&p.id, "web", "cs_7a");
     let built: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
     assert_eq!(built, ["npm ci && npm run build"], "built once, the only container a tree went into");
     assert_eq!(*iso.created.lock(), [(image.clone(), "node app.js".to_string()), (image.clone(), "node app.js".to_string())], "both starts ran only run, from the build");
@@ -5308,7 +5310,7 @@ async fn only_the_builds_of_pushes_it_keeps_stay() {
         rt.wake(&p.id, "web").await.unwrap();
     }
     assert_eq!(iso.prepared.lock().len(), 5, "each head built once");
-    let mut revisions: Vec<String> = iso.images.lock().iter().map(|i| i.labels["sh.roll.code.revision"].clone()).collect();
+    let mut revisions: Vec<String> = iso.images.lock().iter().map(|i| i.of.revision.clone()).collect();
     revisions.sort();
     assert_eq!(revisions, ["cs_8b", "cs_8c", "cs_8d", "cs_8e"], "the first head's build went with its push");
 }
