@@ -38,13 +38,13 @@ const settings = {
 } as PreviewSettings;
 
 /** Each service's sign-in for its flows is in the previews settings as roll answers it (a typed
- * value of its own as "***"), and saving sends `github.logins` with it, a new service's too. */
+ * value of its own as "***"), and saving sends `checks.logins` with it, a new service's too. */
 it("saves a sign-in for another service's flows", async () => {
   vi.mocked(previewsApi.putSettings).mockResolvedValue(settings);
   render(<PreviewSettingsDialog projectId="prj_1" resources={[]} names={new Map()} settings={settings} open onClose={() => {}} onSaved={() => {}} />);
   const field = screen.getByRole("textbox", { name: "Flows' sign-ins" });
-  expect(JSON.parse((field as HTMLTextAreaElement).value)).toEqual(settings.github.logins);
-  const logins = { ...settings.github.logins, api: { page: "/session", steps: [{ type: ["#token", "$API_TOKEN"] }] } };
+  expect(JSON.parse((field as HTMLTextAreaElement).value)).toEqual(settings.checks.logins);
+  const logins = { ...settings.checks.logins, api: { page: "/session", steps: [{ type: ["#token", "$API_TOKEN"] }] } };
   fireEvent.change(field, { target: { value: JSON.stringify(logins) } });
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].github?.logins).toEqual(logins);
