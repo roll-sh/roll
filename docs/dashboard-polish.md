@@ -2368,6 +2368,40 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   git, `…/archive/<ref>.zip`, by its full name so a tag and a branch of one name differ; a token
   reader's private download through `DownloadLink`). The header's Clone menu keeps the default
   branch's.
+
+## A CSV or TSV file is a table (#2772)
+
+- A `.csv` or `.tsv` file opens as a table (GitHub's): its first row the header, each row
+  numbered, quoted fields as RFC 4180 has them (commas, line breaks, doubled quotes), a cell's
+  long text on hover; Preview and Code switch as a Markdown file's do. Parsed in the loader and
+  bounded (1,000 rows, 50 columns, 500 characters a cell; said when cut), so only what shows leaves
+  it (`lib/csv.ts`).
+
+## The twenty-sixth review's fixes (#2774)
+
+- SECURITY: MCP's lockdown withheld a fork's search match (`text`) but not the lines around it
+  that `context` added (`before`, `after`): six lines of a fork's own words a match reached a
+  model. They're its author's text now (roll-auth's lockdown fields; a blame range's `before`, a
+  changeset id, is withheld on an outside record with them).
+- A CSV with a quote that never closes was one cell of the rest of the file (cut, unsaid): it's
+  read as text. Columns cut at exactly the 1,000th row say so; blank lines aren't rows.
+- A link to a line of a CSV (a search hit, a permalink, `#L12`) opens its Code view, where lines
+  are; the table's scroller takes the keyboard and has a name.
+- Shift+Tab with a selection ending in its last line's indent kept the selection (it collapsed);
+  a file starting with a newline indents from its first line.
+- A tag's ZIP on Tags is named for the tag (`repo-v1.zip`, as its release's), unless a branch has
+  its name. A search match's context lines aren't links (one stop a match). An upload's folder
+  note clears when files are picked.
+
+## An SVG's source, and where a submodule lives (#2777)
+
+- An SVG shows as a picture with Preview and Code beside it (its source highlighted as XML,
+  `?plain=1`), as a Markdown file's.
+- A submodule's row names the commit it pins (`lib @ abc1234`) and links to where it lives at that
+  commit, as GitHub's does: the tree API reads the root's `.gitmodules` (only when the folder has
+  a submodule) and gives each one `submodule: {commit, url}`, its address turned into a web page's
+  (`https://host/path` from an https, ssh or `git@host:` address; nothing for a relative or other
+  one, `render::web_url`).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2385,32 +2419,38 @@ Ranked by what a person notices first. The top item is in progress.
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Search has no page past its cap, and searches code only.
-   - Branches can't be deleted or made; a branch doesn't link its open change; tags sort by time.
-   - PDF, CSV, notebooks and video get "binary"; an SVG has no source view.
-   - Single-child folders aren't folded (`src/main/java/com/acme`); a submodule row is plain text.
+   - A branch doesn't link its open change; tags sort by time. (No New or Delete branch: in roll a
+     pushed branch opens its pull request, and deleting one closes it; a branch made empty here
+     would open an empty one.)
+   - PDF, notebooks and video get "binary".
+   - Single-child folders aren't folded (`src/main/java/com/acme`).
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
+3. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
+   (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
+   ref; a semicolon CSV is one column; the table isn't searchable or virtualized; an empty file
+   edited previews a blank line removed.
+4. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
    (exact renames only); a new file and Markdown have no preview; the editor's view switch has no
    arrow keys; delete mode doesn't guard a typed message; opening the editor runs the folder's
    last-change scan it doesn't use.
-4. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
+5. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
    mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
-5. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
+6. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
    button's "copied" isn't announced.
-6. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
+7. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
    reads have no fault hook to make one fail); "Owned by" links names no roll owner may have;
    `RepoIndex::lookup` repeats `definitions` and `references`' SQL; the touch button hides on a
    sideways pan too.
-7. **The twenty-first review's rest** (#2716-#2721):
+8. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-8. **The twentieth review's rest** (#2699-#2711), most harmful first:
+9. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
-9. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+10. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2420,27 +2460,27 @@ Ranked by what a person notices first. The top item is in progress.
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
    - Renames with edits (under 100% similar) still read as a delete and an add.
-10. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+11. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-11. **The seventeenth review's rest**, most harmful first:
+12. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-12. **The twelfth review's rest**, most harmful first:
+13. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
-13. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+14. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-14. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+15. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-15. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+16. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-16. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+17. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
    mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
    GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
@@ -2450,7 +2490,7 @@ Ranked by what a person notices first. The top item is in progress.
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-17. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+18. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

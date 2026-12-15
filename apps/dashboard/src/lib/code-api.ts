@@ -456,6 +456,8 @@ export interface TreeEntry {
   mode: string;
   size: number | null;
   last_change: { changeset: string; message: string; time: number } | null;
+  /** A submodule's commit, and where it lives (from `.gitmodules`; null when it isn't a web address). */
+  submodule?: { commit: string; url: string | null };
 }
 
 export interface Tree {

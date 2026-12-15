@@ -132,6 +132,8 @@ export type FileView =
   | { kind: "binary" }
   | { kind: "large" }
   | { kind: "markdown"; info: TextInfo; doc: Doc | null }
+  /** A CSV or TSV file as rows (the first its header), bounded (`lib/csv.ts`). */
+  | { kind: "table"; info: TextInfo; table: import("./csv").Table }
   | { kind: "code"; info: TextInfo; text: string; tokens: import("./highlight").Token[][] | null; outline: import("./highlight").FileSymbol[] };
 
 export interface FileData {
@@ -149,7 +151,8 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const [head, log] = await Promise.all([orNull(code.blobHead(repo, rev, path)), orNull(code.log(repo, { rev, path, limit: 1 }))]);
   if (!head) return null;
   const at = { changeset: head.changeset ?? log?.items[0]?.id ?? null, last: log?.items[0] ?? null, now: nowSeconds(), size: head.size };
-  if (IMAGE.test(path)) return { ...at, view: { kind: "image" } };
+  // A picture shows as one; an SVG's source is text too (Code: `?plain=1`).
+  if (IMAGE.test(path) && !(plain && /\.svg$/i.test(path))) return { ...at, view: { kind: "image" } };
   if (head.size > VIEW_MAX_BYTES) return { ...at, view: { kind: "large" } };
   const blob = await orNull(code.blob(repo, head.changeset ?? rev, path));
   if (!blob) return null;
@@ -164,6 +167,10 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const lang = languageFor(path);
   const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, label: lang && languageName(lang), highlighted: size <= HIGHLIGHT_MAX_BYTES };
   if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, rev, path) } };
+  if (/\.(csv|tsv)$/i.test(path) && !plain) {
+    const table = (await import("./csv")).parseTable(text, path);
+    if (table) return { ...base, view: { kind: "table", info, table } };
+  }
   const lit = await highlightFile(text, lang);
   return { ...base, view: { kind: "code", info, text, tokens: lit?.tokens ?? null, outline: lit?.outline ?? [] } };
 }
