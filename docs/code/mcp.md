@@ -73,11 +73,13 @@ the same rules and for the same hour:
 - `untrusted`: an answer holding an `outside` record (a stranger's comment or issue, a fork's
   change), unless lockdown kept it from the model; a bot's transcript (`bot_session`, `bot_chat`,
   `teammate_replies`) whatever the connection.
-- `private`: a repo's content (`read_file`, `search_code`, `blame`, `compare`, `get_changeset`,
-  `log`, `search`, `fetch`, and the transcripts) that isn't public. Each request the call made
-  names its repo as cluster routing finds it; a private or internal repo's, or one that can't be
-  shown public (a search across repos, a chat's or an exchange's transcript), marks, and a public
-  repo's doesn't. A bot session's transcript is its session's repo's. So a bot that reads a
+- `private`: any read-only tool's answer (`readOnlyHint`) that isn't public: a repo's content
+  (`read_file`, `search_code`, `blame`, `compare`, `get_changeset`, `log`, `search`, `fetch`, and
+  the transcripts) as much as its issues, comments, changes and review requests (`get_work`,
+  `list_comments`, `get_change`, …). Each request the call made names its repo as cluster routing
+  finds it; a private or internal repo's, or one that can't be shown public (a search or a list
+  across repos, `my_work`, a bot's settings, a chat's or an exchange's transcript), marks, and a
+  public repo's doesn't. A bot session's transcript is its session's repo's. So a bot that reads a
   stranger's issue and the public repo's files still answers on it. roll's own `/v1/mcp` marks
   roll code's reads by this same rule (`mcp_flow::Reads`; docs/mcp.md, "Flow guard").
 
@@ -86,8 +88,10 @@ There are no approvals to wait on here, so what `/v1/mcp` would ask a person abo
 where a person can approve it):
 
 - while both marks are live, a request that sends data out: a tool that reaches outside roll
-  (`openWorldHint` and not read-only) and a write (`write`, `deploy`) to a public repo (its
-  comments, issues and changes);
+  (`openWorldHint` and not read-only), a write (`write`, `deploy`, `admin`) to a public repo (its
+  comments, issues, changes and description), and a request whose body makes a repo or a bot
+  public (`create_repo` and `create_agent_project` unless `visibility` is `private`, `make_bot`
+  unless it's `members`, or a change to `public`: only `visibility` is read, never the text);
 - while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
   (`delete` when left out).
 

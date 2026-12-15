@@ -683,6 +683,13 @@ pub fn tools() -> Vec<Value> {
     all
 }
 
+/// Whether `name` is a read-only tool (its `readOnlyHint`).
+fn read_only(name: &str) -> bool {
+    static READ_ONLY: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| every_tool().into_iter().filter(|t| t["annotations"]["readOnlyHint"] == true).filter_map(|t| t["name"].as_str().map(str::to_string)).collect());
+    READ_ONLY.iter().any(|n| n == name)
+}
+
 fn every_tool() -> Vec<Value> {
     let repo = s("Repository, \"owner/repo\"");
     let rev = s("Revision: a branch, tag, changeset (cs_…) or git commit; default: the default branch");
@@ -1950,14 +1957,14 @@ fn lockdown_asked(uri: &axum::http::Uri, headers: &HeaderMap) -> std::result::Re
 
 /// Run one of [`tools`] against `api` with the caller's headers (`Authorization`, `X-Roll-Agent`,
 /// `X-Roll-User`), `extensions` on each request it makes: the tool's MCP result. roll's own MCP
-/// server (`/v1/mcp`) fronts roll code's tools with this, through rolld's gate. A repo's content
-/// that was public, by `/v1/code/mcp`'s flow guard's rule (`crate::mcp_flow::Reads`), says so in
-/// `_meta` ([`roll_auth::mcp::PUBLIC_READ`]), so `/v1/mcp`'s guard doesn't mark it private either;
-/// roll-mcp takes it out before the answer leaves roll.
+/// server (`/v1/mcp`) fronts roll code's tools with this, through rolld's gate. A read-only tool's
+/// answer of what was public, by `/v1/code/mcp`'s flow guard's rule (`crate::mcp_flow::Reads`),
+/// says so in `_meta` ([`roll_auth::mcp::PUBLIC_READ`]), so `/v1/mcp`'s guard doesn't mark it
+/// private either; roll-mcp takes it out before the answer leaves roll.
 pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
     let reads = crate::mcp_flow::Reads::default();
     let mut result = guarded(api, headers, extensions, None, &reads, name, args).await;
-    if result["isError"] != true && crate::mcp_flow::DATA.contains(&name) && !reads.private(code, name, args) {
+    if result["isError"] != true && read_only(name) && !reads.private(code, name, args) {
         result["_meta"][roll_auth::mcp::PUBLIC_READ] = Value::Bool(true);
     }
     result

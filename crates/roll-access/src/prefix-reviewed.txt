@@ -101,7 +101,6 @@ POST /v1/code/agents/{owner}/lookup/{source}/{kind}
 GET /v1/code/agents/{owner}/machines
 DELETE /v1/code/agents/{owner}/machines/{machine}
 PATCH /v1/code/agents/{owner}/machines/{machine}
-POST /v1/code/agents/{owner}/machines/{machine}/projects
 GET /v1/code/agents/{owner}/sandboxes
 POST /v1/code/agents/{owner}/sandboxes
 GET /v1/code/agents/{owner}/sandboxes/usage
