@@ -69,6 +69,9 @@ pub struct Job {
     /// A check of roll CI's: hardened ([`crate::docker::Hardening`]). Others (previews, roll
     /// previews' seeds) run as they always have.
     pub hardened: bool,
+    /// A preview's `build`: once it exits 0 its files may be kept ([`Isolation::keep_build`]), so
+    /// what it ran in has to last until then.
+    pub keep: bool,
 }
 
 /// A job's own network ([`Job::network`]).
@@ -79,14 +82,59 @@ pub struct Network {
     pub gateway: String,
 }
 
-/// An image an isolation keeps ([`Isolation::images`]).
+/// What an isolation keeps of what a preview's `build` left ([`Isolation::keeps_builds`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeps {
+    /// Nothing: a start builds again.
+    Nothing,
+    /// The container's whole filesystem, as an image on this node (Docker): whatever `build`
+    /// installed, wherever. Another node has none of them, and they go from a node a preview
+    /// moved away from.
+    Image,
+    /// The working directory's files only, in object storage, for every node (Fargate): a
+    /// preview that moves starts from the same build. Whatever `build` put anywhere else (a
+    /// system package, a global install) isn't there at the start, so only a build that says it
+    /// stays in its tree (`roll.toml` `build_keeps = "tree"`) can be kept this way.
+    Tree,
+}
+
+/// Why [`Isolation::keep_build`] couldn't keep a build that succeeded, when it's what the build
+/// left that can't be kept (more than a build may hold, a file that can't be read): the same
+/// build would be refused again. Returned inside its `anyhow::Error`; any other error (the
+/// upload, the node) may not come back.
+#[derive(Debug)]
+pub struct Unkeepable(pub String);
+
+impl std::fmt::Display for Unkeepable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unkeepable {}
+
+/// Which build: one per preview, service and revision.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BuildRef {
+    /// The preview (what a job's [`Job::change`] is).
+    pub change: String,
+    pub service: String,
+    pub revision: String,
+}
+
+/// A build an isolation keeps ([`Isolation::builds`]).
 #[derive(Clone, Debug, PartialEq)]
-pub struct KeptImage {
-    /// Its id, which removes it whatever its names.
+pub struct KeptBuild {
+    /// What removes it ([`Isolation::remove_build`]), whatever else is kept of its ref.
     pub id: String,
-    /// Its names (`repo:tag`): none for one a later image of the same name replaced.
-    pub names: Vec<String>,
-    pub labels: std::collections::BTreeMap<String, String>,
+    pub of: BuildRef,
+    /// Whether it's the one a start of its ref runs from: not one a later build of the same ref
+    /// replaced (a crash's leftover).
+    pub current: bool,
+    /// What it takes to keep (Docker: what it adds to its base image; Fargate: its object).
+    pub bytes: u64,
+    /// When it was kept (Unix ms).
+    pub made_ms: u128,
 }
 
 /// Where a job's cache is mounted, and the package managers' variables that point into it.
@@ -186,31 +234,34 @@ pub trait Isolation: Send + Sync {
     fn reach(&self, url: &str) -> String;
     /// Drop a job cache ([`Job::cache`]); nothing where caches aren't kept.
     async fn drop_cache(&self, _name: &str) {}
-    /// Whether it keeps images made from a job's container ([`Isolation::commit`]): a preview's
-    /// `build` run once and started from (Docker). Fargate keeps none: a start builds again.
-    fn keeps_images(&self) -> bool {
+    /// What it keeps of what a preview's `build` left: a `build` run once per [`BuildRef`] and
+    /// started from (Docker: an image; Fargate: the working directory's files, in object storage).
+    fn keeps_builds(&self) -> Keeps {
+        Keeps::Nothing
+    }
+    /// Keep what the finished job `name` (one with [`Job::keep`], which exited 0) left as the
+    /// build `of`. The environment's values it ran with aren't kept: an image's are reset to its
+    /// base's or blank, a bundle holds the files only. A build that isn't kept whole isn't kept;
+    /// one that can't be, for what it left, is an [`Unkeepable`].
+    async fn keep_build(&self, _name: &str, _of: &BuildRef) -> anyhow::Result<()> {
+        anyhow::bail!("{} keeps no build", self.name())
+    }
+    /// Whether it keeps a build of `of`.
+    async fn has_build(&self, _of: &BuildRef) -> bool {
         false
     }
-    /// Keep a finished job's container as the image `image`, with `labels`. The container's
-    /// environment's values aren't kept in it (each is reset to the base image's, or blank).
-    async fn commit(&self, _name: &str, _image: &str, _labels: &[(String, String)]) -> anyhow::Result<()> {
-        anyhow::bail!("{} keeps no image", self.name())
+    /// Make a job's container from the build of `from` it keeps, as [`Isolation::prepare`] does
+    /// but with no tree copied in (the build holds it, and what `build` made of it).
+    async fn create(&self, _job: &Job, _from: &BuildRef) -> anyhow::Result<()> {
+        anyhow::bail!("{} keeps no build", self.name())
     }
-    /// Whether it keeps `image` (made by [`Isolation::commit`]).
-    async fn has_image(&self, _image: &str) -> bool {
-        false
-    }
-    /// Make a job's container from an image it keeps, as [`Isolation::prepare`] does but with
-    /// nothing copied in (the image holds its tree) and nothing pulled.
-    async fn create(&self, _job: &Job) -> anyhow::Result<()> {
-        anyhow::bail!("{} keeps no image", self.name())
-    }
-    /// The images it keeps labelled `label=value`: this daemon's only, none when it can't tell.
-    async fn images(&self, _label: &str, _value: &str) -> Vec<KeptImage> {
+    /// The builds it keeps, all of them or one preview's: none when it can't tell which are its.
+    async fn builds(&self, _change: Option<&str>) -> Vec<KeptBuild> {
         Vec::new()
     }
-    /// Remove a kept image (a name or an id), unless a container still uses it: whether it went.
-    async fn remove_image(&self, _image: &str) -> bool {
+    /// Remove a kept build ([`KeptBuild::id`]), unless something running still needs it there:
+    /// whether it went.
+    async fn remove_build(&self, _id: &str) -> bool {
         false
     }
     /// Whether a finished job's container was killed for its memory limit.

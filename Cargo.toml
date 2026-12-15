@@ -156,6 +156,7 @@ percent-encoding = "2"
 urlencoding = "2"
 tempfile = "3"
 libc = "0.2"
+rustix = "1"
 # roll-cli on Windows: the console, file ACLs and the local agent as a service (already in the
 # lock through tokio and others).
 windows-sys = "0.61"

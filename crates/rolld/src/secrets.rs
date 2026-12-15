@@ -3303,10 +3303,19 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// as the service: the service follows the environment's base, imports and references into
     /// folders the asker may not reveal (production's, a protected environment's). Every key must
     /// resolve for them, and every `roll://` reference's key in its own folder; a shell's ask
-    /// counts sensitive values too.
-    async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, ask: apps_control::integrations::Reveal<'_>) -> bool {
-        let Some((secrets, _)) = self.0.get().cloned() else { return false };
-        let Ok(caller) = secrets.caller_of(who.operator, who.user, who.grant) else { return false };
+    /// counts sensitive values too. Roll secrets asking their session to confirm it's them is a
+    /// [`apps_control::integrations::StepUp`], never a no: they have the rights.
+    async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, ask: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+        // A step-up passes through; any other refusal is a no.
+        let refused = |e: Error| match e {
+            Error::StepUpRequired(_) => Err(for_apps(e)),
+            _ => Ok(false),
+        };
+        let Some((secrets, _)) = self.0.get().cloned() else { return Ok(false) };
+        let caller = match secrets.caller_of(who.operator, who.user, who.grant) {
+            Ok(c) => c,
+            Err(e) => return refused(e),
+        };
         let mut folders: Vec<(String, String, Vec<String>)> = Vec::new();
         let [root, own] = service_paths(service);
         if !ask.keys.is_empty() {
@@ -3318,18 +3327,22 @@ impl apps_control::integrations::SecretSource for ForApps {
         for r in ask.refs {
             match roll_secrets::Reference::parse(r) {
                 Ok(Some(r)) if r.project.is_none() => folders.push((r.env, r.path, vec![r.key])),
-                _ => return false,
+                _ => return Ok(false),
             }
         }
         let (project, consumer, sensitive) = (project.to_string(), format!("app:{service}"), ask.sensitive);
         tokio::task::spawn_blocking(move || {
-            folders.iter().all(|(env, path, keys)| match secrets.values_seen_by(&project, env, path, &consumer, sensitive, &caller) {
-                Ok(v) => keys.iter().all(|k| v.values.contains_key(k) && !v.problems.iter().any(|p| &p.key == k)),
-                Err(_) => false,
-            })
+            for (env, path, keys) in &folders {
+                match secrets.values_seen_by(&project, env, path, &consumer, sensitive, &caller) {
+                    Ok(v) if keys.iter().all(|k| v.values.contains_key(k) && !v.problems.iter().any(|p| &p.key == k)) => {}
+                    Ok(_) => return Ok(false),
+                    Err(e) => return refused(e),
+                }
+            }
+            Ok(true)
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(Ok(false))
     }
 }
 
@@ -4716,10 +4729,10 @@ mod tests {
         let operator = apps_control::integrations::Asker { operator: true, user: None, grant: None };
         let keys = ["DB_URL".to_string()];
         let ask = apps_control::integrations::Reveal { keys: &keys, folder_keys: &[], refs: &[], sensitive: false };
-        assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await);
+        assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await.unwrap());
         let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
         let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
-        assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", "svc_web", ask).await);
+        assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", "svc_web", ask).await.unwrap());
         // The read is the service's in the audit log.
         let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &roll_secrets::Caller::operator()).unwrap();
         assert!(audit.iter().any(|a| a.actor == "app:svc_web"), "{audit:?}");

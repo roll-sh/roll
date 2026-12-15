@@ -2,7 +2,7 @@ import { Check, ChevronDown } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { codeApi, type ChangeRevision, type Compare } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
-import { pickLabel, pickRevision, revisionSpan, type RevisionPick } from "@/lib/revisions";
+import { pickLabel, pickRevision, rebased, revisionSpan, type RevisionPick } from "@/lib/revisions";
 import { useDismiss, walkArrows } from "../menu-keys";
 import { ago } from "../ui";
 
@@ -28,6 +28,10 @@ export function RevisionMenu({
   const box = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   useDismiss(open, useCallback(() => setOpen(false), []), box, trigger);
+  // Ranging is one opening's: closed, the next click picks one again.
+  useEffect(() => {
+    if (!open) setRange(false);
+  }, [open]);
   // Only revisions whose previous one is read (the oldest of a long list's first page isn't).
   const rows = revisions.filter((r) => revisionSpan(revisions, { from: r.revision, to: r.revision }));
   const label = pick ? pickLabel(pick) : "revisions";
@@ -61,8 +65,9 @@ export function RevisionMenu({
               role="menuitemcheckbox"
               aria-checked={range}
               onClick={() => setRange((r) => !r)}
-              className={`min-h-6 shrink-0 rounded-md px-1.5 py-0.5 text-[11px] hover:bg-fg/[0.06] ${range ? "text-accent" : "text-subtle"}`}
+              className={`inline-flex min-h-6 shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] hover:bg-fg/[0.06] ${range ? "text-accent" : "text-subtle"}`}
             >
+              {range && <Check className="size-3.5" strokeWidth={1.5} />}
               Range
             </button>
           </div>
@@ -117,12 +122,6 @@ export function RevisionMenu({
   );
 }
 
-/** Whether a revision sits on another base than the one before it (a rebase, a merged main). */
-export function rebased(revisions: readonly ChangeRevision[], r: ChangeRevision) {
-  const before = revisions.find((x) => x.revision === r.revision - 1);
-  return !!before && before.base !== r.base;
-}
-
 /** The route's page size: a full page means there may be older ones. */
 const PAGE = 100;
 
@@ -146,13 +145,26 @@ export function useRevisions(changeId: string | undefined, revision: number): { 
   }, [changeId, revision]);
   const mine = read && read.id === changeId ? read : null;
   const oldest = mine?.list.at(-1)?.revision;
+  // One page at a time: a second press while one is read adds nothing twice.
+  const reading = useRef(false);
   const more =
     mine?.full && oldest && oldest > 1
-      ? () =>
-          codeApi.revisions(mine.id, oldest).then(
-            (r) => setRead((cur) => (cur && cur.id === mine.id ? { id: cur.id, list: [...cur.list, ...r.filter((x) => x.revision < oldest)], full: r.length >= PAGE } : cur)),
-            () => {},
-          )
+      ? () => {
+          if (reading.current) return;
+          reading.current = true;
+          codeApi
+            .revisions(mine.id, oldest)
+            .then(
+              (r) =>
+                setRead((cur) => {
+                  if (!cur || cur.id !== mine.id) return cur;
+                  const last = cur.list.at(-1)?.revision ?? Infinity;
+                  return { id: cur.id, list: [...cur.list, ...r.filter((x) => x.revision < last)], full: r.length >= PAGE };
+                }),
+              () => {},
+            )
+            .finally(() => (reading.current = false));
+        }
       : null;
   return { revisions: mine?.list ?? [], more };
 }
@@ -203,6 +215,10 @@ export function DiffParts({
   defaultBranch?: string;
 }) {
   const menu = revisions.length > 1;
+  // A pick the revisions read can't show (an address's `?revisions=99`): back to every change.
+  useEffect(() => {
+    if (pick && revisions.length && !revisionSpan(revisions, pick)) onPick(null);
+  }, [pick, revisions, onPick]);
   if (!since && !menu) return null;
   const tab = (on: boolean) => `rounded-md px-2.5 py-1 transition ${on ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`;
   const choose = (on: boolean) => {
@@ -273,18 +289,25 @@ export function readPick(search: string): RevisionPick | null {
  * The revisions picked, kept in the address (`?revisions=2-3`): a view to share, kept on reload.
  * Read again for each pull request (`key`, its id): another one starts where its address says.
  */
-export function usePick(key: string | undefined): [RevisionPick | null, (p: RevisionPick | null) => void] {
+export function usePick(key: string | undefined): [RevisionPick | null, (p: RevisionPick | null) => void, boolean] {
   const [pick, setState] = useState<RevisionPick | null>(null);
+  // An address's pick until it's applied (the first render has no window on the server): the
+  // whole diff shown meanwhile doesn't follow the address's line link, which is the pick's.
+  const [waiting, setWaiting] = useState(() => typeof window !== "undefined" && readPick(window.location.search) !== null);
   useEffect(() => {
-    if (key) setState(readPick(window.location.search));
+    if (!key) return;
+    setState(readPick(window.location.search));
+    setWaiting(false);
   }, [key]);
   const setPick = useCallback((p: RevisionPick | null) => {
     setState(p);
     const u = new URL(window.location.href);
     if (p) u.searchParams.set(PARAM, p.from === p.to ? `${p.from}` : `${p.from}-${p.to}`);
     else u.searchParams.delete(PARAM);
+    // A line link was the view it was made in: another view doesn't take it.
+    if (u.search !== window.location.search && u.hash.startsWith("#diff-")) u.hash = "";
     // Only a new address: the same one again is a reload to the router.
     if (u.href !== window.location.href) window.history.replaceState(window.history.state, "", `${u.pathname}${u.search}${u.hash}`);
   }, []);
-  return [pick, setPick];
+  return [pick, setPick, waiting];
 }
