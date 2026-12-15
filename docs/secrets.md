@@ -741,7 +741,7 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   | `template` | the file rendered from this template instead (below; 16 KiB at most) |
   | `template-configmap` | the template from a ConfigMap in the pod's namespace, `NAME/KEY` |
   | `template-output` | the rendered file's name in `/run/roll` (default `secrets`) |
-  | `file-group` | the group (a GID) the agent's files are shared through when its containers run as different users (default the pod's `fsGroup`; below) |
+  | `file-group` | the group (a GID) the agent's files are shared through when its containers run as different users (else the pod's `fsGroup`, only with a `containers` list; below) |
   | `containers` | which containers get the agent (default every one, init containers too) |
   | `run-as-user` | the sidecar's user, when the pod's `securityContext` names none |
   | `port` | the agent's port on 127.0.0.1 (default 2773) |
@@ -751,9 +751,10 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   Each is checked strictly, and so is the pod: an annotation the injector doesn't know, a value
   that doesn't parse, `containers` naming a container the pod hasn't got, a container already
   mounting `/run/roll` or setting the variables below, a container or volume already named as the
-  injector's (`roll-secrets-agent`, `roll-secrets-oidc`, `roll-secrets-template`), `write` with a
-  template or both kinds of template, or containers that run as different users with no group to
-  share the agent's files through (below). Each is a denied admission whose message names the annotation or field (`secrets.roll.sh/port: a
+  injector's (`roll-secrets-agent`, `roll-secrets-oidc`, `roll-secrets-template`) or a container,
+  served or not, already mounting a volume of those names, `write` with a
+  template or both kinds of template, or containers that run as different users that the pod
+  didn't ask to share the agent's files with (below). Each is a denied admission whose message names the annotation or field (`secrets.roll.sh/port: a
   port, 1–65535 (got "99999")`), never a pod half injected.
 - **A native sidecar.** The agent is the first init container, with `restartPolicy: Always`, so it
   starts before the app (and before the app's own init containers, which can read too) and runs
@@ -778,21 +779,26 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   capability, has a read-only root filesystem and `RuntimeDefault` seccomp, and runs as non-root
   unless the app runs as root.
 - **Containers of different users** share the agent's files through a group, as Vault Agent
-  Injector's do: the group `file-group` names, else the pod's `fsGroup`. The sidecar runs as the
+  Injector's do, only when the pod asks: the group `file-group` names, or the pod's `fsGroup` when
+  `containers` lists the containers the agent serves. A pod's `fsGroup` alone is no ask: every
+  container gets it, a sidecar someone else added (a log shipper) too, so a pod of different users
+  with an `fsGroup` and the default `containers` (all) is denied, saying to name the group or list
+  the containers. The sidecar runs as the
   `run-as-user` annotation's user, else the pod's `runAsUser`, else the first container's, and
   writes the token file and its file `0640`, owned by that user and the group (`roll secrets agent
-  --file-group GID --file-mode 0640`). Every container it serves that runs as another user must
+  --file-group GID --file-mode 0640`). Every container it serves (the listed ones, with a list)
+  that runs as another user must
   have the group: the pod's `fsGroup` or one of its `supplementalGroups` (every container gets
   those), or the container's own `runAsGroup`; one without it is denied, naming it. The sidecar
   gets the group as its own `runAsGroup` when the pod doesn't give it to every container. A pod
   whose containers run as different users with no group at all is denied, saying how to share one.
   Containers of one user keep `0600` even with an `fsGroup`, unless `file-group` asks.
-  **Anything running with the group can read the token, and so ask the agent for every value it
-  can read**, and read the file's values: every container of the pod with its `fsGroup` or
-  `supplementalGroups`, not only those the agent serves (`containers`). Share a group only among
-  containers you'd give the values to; to keep one out, give the pod no `fsGroup` and give the
-  group only to the containers that read (`runAsGroup`). The volume stays an in-memory `emptyDir`
-  mounted by the sidecar and the containers it serves only.
+  **Every container the agent serves can read the token, and so ask the agent for every value it
+  can read**, and read the file's values. A container it doesn't serve has no mount of the volume,
+  whatever its groups (one that names the injector's volumes itself is denied), so list in
+  `containers` only those you'd give the values to; `file-group` without a list serves them all.
+  The volume stays an in-memory `emptyDir` mounted by the sidecar and, read-only, the containers it
+  serves only.
 - **A file, for apps that read only one** (`write`), as Vault's templates are mostly used: the agent
   also writes its folder to `/run/roll/secrets.env` (dotenv, quoted as every `.env` roll writes) or
   `/run/roll/secrets.json`, `ROLL_SECRETS_FILE` in the app's environment, and writes it again (a new
@@ -837,8 +843,9 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
 
 The webhook's tests (`injector_test.go`, AdmissionReview fixtures in `testdata/`): the exact patch
 and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, containers
-of different users sharing through the pod's `fsGroup` (the exact patch, with a ConfigMap's
-template), an annotation's group and an inline template, and denied with no group, and the TLS
+of different users sharing through the pod's `fsGroup` with a `containers` list (the exact patch,
+with a ConfigMap's template; the unlisted container untouched), denied with only the `fsGroup`,
+served through an annotation's group, and denied with no group, an inline template, and the TLS
 bootstrap against a fake API server. The steps: [The
 injector](secrets/platforms.md#the-injector).
 ## AWS Lambda
