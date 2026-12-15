@@ -5279,8 +5279,11 @@ impl Apps {
         let r = self.listed_vars(&svc, &row, row.active.as_deref().unwrap_or("")).await?;
         let mut shown = r.secrets_shown(false);
         shown.refs.clear();
+        if shown.is_empty() {
+            return Ok(());
+        }
         match self.may_reveal_shown(who, &svc.project, env, &svc.id, &shown, false).await {
-            Err(e @ Error::StepUpRequired(_)) if !shown.is_empty() => Err(e),
+            Err(e @ Error::StepUpRequired(_)) => Err(e),
             _ => Ok(()),
         }
     }

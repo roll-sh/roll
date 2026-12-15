@@ -1981,8 +1981,8 @@ fn need_fresh_on(ext: &Extensions, env: &str, what: &str) -> Result<(), Error> {
 /// answered): fewer approvals, a freeze lifted or changed, its visitors' access changed at all (a
 /// new token, password, sign-in or bypass secret is a new way in; `null` none), its address
 /// allowlist widened or its firewall changed but for deny rules added, deploys no longer waiting
-/// for CI, or egress opened. (`untrusted`
-/// is a `pv-` environment's and the operator's only, so never production's.) A stale session does none of these on production.
+/// for CI, or egress opened. A stale session does none of these on production. (`untrusted` is a
+/// `pv-` environment's and the operator's only, so never production's.)
 fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
     if put.get("approvals").is_some_and(|a| n(Some(a)) < n(before.get("approvals"))) {
