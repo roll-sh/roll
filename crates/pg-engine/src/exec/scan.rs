@@ -6718,11 +6718,14 @@ impl ScanNode {
                         })
                         .collect();
                     let (lo, hi) = (bounds[0].clone(), bounds[bounds.len() - 1].clone());
+                    // (A row the snapshot doesn't see isn't listed at all: the source doesn't
+                    // read it either, so every key passed over is a row the chunk's source
+                    // counts, `DisplacedFill::fill_count`.)
                     for (key, at, anchor) in d.iter().filter(|(k, ..)| *k >= lo && *k < hi).cloned() {
-                        fills[chunk(&key)].skip.push(key.clone());
                         let s = txn.scan_snap(&key, &prefix_end(&key), &snap);
                         let row = if toast.is_some() { s.raw() } else { s }.next().transpose()?;
                         if let Some((k, v)) = row.filter(|(k, _)| *k == key) {
+                            fills[chunk(&key)].skip.push(key.clone());
                             let c = anchor.as_deref().map_or(fills.len() - 1, chunk);
                             fills[c].put.push((at, anchor, k, v));
                         }

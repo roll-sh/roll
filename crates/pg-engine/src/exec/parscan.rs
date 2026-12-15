@@ -444,6 +444,9 @@ impl FillRows for ListFill {
     }
 }
 
+/// Bare counts a `DisplacedFill` took without making its rows (`DisplacedFill::fill_count`; tests).
+pub static DISPLACED_COUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Rows `DisplacedFill` put in their places (tests distinguish this source).
 pub static DISPLACED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -463,11 +466,15 @@ pub struct DisplacedFill<F> {
     done: bool,
     /// `batch`'s rows of column blocks left unmade (storage format 5: `fill_lazy`).
     lz: LazyRows,
+    /// A count under way (`fill_count`): the rows held from the fills before it still to
+    /// count, the rows passed over still ahead (each a row the source counts: `skip` holds
+    /// only keys whose row was read), and the displaced rows still to give.
+    count: Option<(usize, usize, usize)>,
 }
 
 impl<F> DisplacedFill<F> {
     pub fn new(inner: F) -> Self {
-        DisplacedFill { inner, skip: Vec::new(), put: Vec::new(), batch: RowBatch::default(), at: (0, 0), done: false, lz: LazyRows::default() }
+        DisplacedFill { inner, skip: Vec::new(), put: Vec::new(), batch: RowBatch::default(), at: (0, 0), done: false, lz: LazyRows::default(), count: None }
     }
 
     /// Its lists in order.
@@ -484,7 +491,7 @@ impl<F: FillRows> DisplacedFill<F> {
     #[cold]
     #[inline(never)]
     fn fill_displaced_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> Result<()> {
-        let DisplacedFill { inner, skip, put, batch, at, done, lz } = self;
+        let DisplacedFill { inner, skip, put, batch, at, done, lz, .. } = self;
         // (As `fill`'s: the source's next rows are `b`'s as they are, and their unmade runs
         // `lazy`'s, when none of them is passed over and no displaced row comes before one.)
         if b.is_empty() && batch.remaining() == 0 && !*done {
@@ -591,6 +598,51 @@ impl<F: FillRows> FillRows for DisplacedFill<F> {
 
     fn fill_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> Result<()> {
         self.fill_displaced_lazy(b, lazy, max)
+    }
+
+    /// A bare count's rows: the source's own count (`FillRows::fill_count`, a store `Scan`'s
+    /// rows counted where they lie), less the rows passed over at their keys, plus the
+    /// displaced rows given before their anchors; first the rows held from the fills before
+    /// it. Each call `max` at most, nothing below 0: the rows passed over come out of what the
+    /// source counts as it counts them (each is one of its rows), the displaced ones are added
+    /// once it is done.
+    fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> Result<usize> {
+        let (mut held, mut ahead, mut give) = match self.count.take() {
+            Some(c) => c,
+            None => {
+                DISPLACED_COUNTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let held = self.batch.remaining();
+                self.batch.clear();
+                self.lz.clear();
+                (held, self.skip.len() - self.at.0.min(self.skip.len()), self.put.len() - self.at.1.min(self.put.len()))
+            }
+        };
+        let mut n = 0;
+        while n < max {
+            let mut m = held.min(max - n);
+            held -= m;
+            if m == 0 && !self.done {
+                m = self.inner.fill_count(b, max - n)?;
+                self.done = m == 0;
+            }
+            let off = m.min(ahead);
+            ahead -= off;
+            n += m - off;
+            if self.done && held == 0 {
+                debug_assert_eq!(ahead, 0, "rows passed over that the source didn't count");
+                let g = give.min(max - n);
+                give -= g;
+                n += g;
+                break;
+            }
+        }
+        self.count = Some((held, ahead, give));
+        b.clear();
+        Ok(n)
+    }
+
+    fn counts_after_lazy(&self) -> bool {
+        self.inner.counts_after_lazy()
     }
 
     fn fill(&mut self, b: &mut RowBatch, max: usize) -> Result<()> {

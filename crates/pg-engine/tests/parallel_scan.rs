@@ -2508,6 +2508,61 @@ fn inserts_into_free_space_through_chunks_inner() {
 }
 
 #[test]
+fn counts_over_displaced_rows_match_serial() {
+    on_session_thread(counts_over_displaced_rows_inner);
+}
+
+/// A bare count of a modelled heap whose later rows went into earlier pages' free space, through
+/// the workers' chunks: each chunk counts its source's rows where they lie, less the rows passed
+/// over at their keys, plus the displaced rows put in it (`DisplacedFill::fill_count`), none made,
+/// and gives the serial path's count; so after rows the model lists as displaced are deleted (the
+/// snapshot sees none of them: nothing passed over or put for them). A full read through the
+/// chunks gives the serial path's rows, before and after.
+fn counts_over_displaced_rows_inner() {
+    use pg_engine::exec::parscan::{DISPLACED_COUNTS, DISPLACED_ROWS};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE f (id int, g int, x numeric(10, 2), t text, pad text); \
+         INSERT INTO f SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), repeat('p', 1500) FROM generate_series(1, 6000) i",
+    )
+    .unwrap();
+    s.query("VACUUM f").unwrap();
+    // (In several statements, so a store writing column blocks compacts them into some.)
+    for k in 0..6 {
+        let (a, b) = (6001 + k * 9000, 6000 + (k + 1) * 9000);
+        s.query(&format!("INSERT INTO f SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), '' FROM generate_series({a}, {b}) i")).unwrap();
+    }
+    s.query("ANALYZE f").unwrap();
+    assert_eq!(
+        out(&mut s, "SELECT count(*) > 0 FROM (SELECT id, ctid, lag(ctid) OVER (ORDER BY id) p FROM f) z WHERE ctid < p"),
+        ["[Bool(true)]"]
+    );
+    let counts = ["SELECT count(*) FROM f"];
+    let full = "SELECT id, g, x, t FROM f";
+    let check = |s: &mut Session, what: &str| {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let serial: Vec<Vec<String>> = counts.iter().map(|q| out(s, q)).collect();
+        let serial_full = out(s, full);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let (taken, put) = (DISPLACED_COUNTS.load(Relaxed), DISPLACED_ROWS.load(Relaxed));
+        for (q, want) in counts.iter().zip(&serial) {
+            assert_eq!(&out(s, q), want, "{what}: {q}");
+        }
+        assert!(DISPLACED_COUNTS.load(Relaxed) > taken, "{what}: counted through the chunks, no row made");
+        assert_eq!(out(s, full), serial_full, "{what}: {full}");
+        assert!(DISPLACED_ROWS.load(Relaxed) > put, "{what}: the full read put displaced rows in their places");
+    };
+    check(&mut s, "as inserted");
+    // (Rows the free space took, listed by the model as displaced, deleted: their line pointers
+    // stay in the heap until a VACUUM.)
+    s.query("DELETE FROM f WHERE id BETWEEN 6001 AND 6400 OR id % 997 = 0").unwrap();
+    check(&mut s, "after deletes");
+}
+
+#[test]
 fn reordered_heaps_through_batches() {
     on_session_thread(reordered_heaps_through_batches_inner);
 }
