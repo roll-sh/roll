@@ -808,9 +808,10 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
   `QueuedMessage.delivers`), so the conversation, the card and the queue show "Delegated task
   finished · <titles>" with the results under it, never as the user's words, and a queued wake
   can't be edited in the composer (T3's `delegated_task` notification).
-- **Stopping.** `task_cancel` interrupts the child and everything it delegated; `run.interrupt`
-  on a thread does the same for every task it delegated (T3's Stop). Cancelled tasks report
-  `cancelled` and wake nobody; deleting a thread stops its tasks first.
+- **Stopping.** `task_cancel` interrupts the child and everything it delegated. `run.interrupt`
+  on a thread does the same for every task it delegated (T3's Stop). With a `run` id, it
+  leaves the thread and its tasks alone if that run already ended. Cancelled tasks report
+  `cancelled` and wake nobody. Deleting a thread stops its tasks first.
 - **Limits** (`[delegation]` in the daemon's `config.toml`): `max_depth` (3; a user's thread is
   depth 0) and `max_children` (6 unfinished tasks per thread). A provider must be installed and
   logged in, and a model must be one it lists.
@@ -1960,8 +1961,7 @@ settle with them before this is marketed; API keys have no such question.
 
 The Agents row in the dashboard sidebar opens `/dashboard/agents` and stays highlighted on
 every agents view. It shows how many are live (accent when one waits on you). The "+" opens
-`/dashboard/agents/new`. Under the projects, the sidebar lists up to four live threads, then
-"n more". Each opens its conversation at `/dashboard/agents/<thread>`. The teammate panel
+`/dashboard/agents/new`. Individual live threads appear on the canvas. The teammate panel
 docks beside the page as it does elsewhere in the dashboard.
 
 Back and Forward walk the views. The header's × and ⌘J return to the page that opened the

@@ -78,9 +78,11 @@ async fn a_preview_with_no_services_says_so() {
 }
 
 /// A repo with only a `package.json` (Next.js) gets a suggested `[preview]` from roll apps'
-/// detector, read on its default branch through real roll code; a monorepo with an app in each of
-/// two folders gets `[[preview.services]]`, one in each; one whose `roll.toml` has a `[preview]`
-/// gets none.
+/// detector, read on its default branch through real roll code: installed and built once
+/// (`build`), started from that (`run`), and ready only once its root page answers. A pnpm
+/// monorepo with an app in each of two folders gets `[[preview.services]]`, one in each, each
+/// rebuilt by a push to the root's lockfile or a workspace package it uses, never by another
+/// app's. One whose `roll.toml` has a `[preview]` gets none.
 #[tokio::test]
 async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let dir = tempfile::tempdir().unwrap();
@@ -90,12 +92,21 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
     let package = r#"{"scripts": {"build": "next build", "start": "next start"}, "dependencies": {"next": "15.0.0", "react": "19.0.0"}}"#;
     let configured = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
-    let server = r#"{"scripts": {"start": "node server.js"}}"#;
+    let server = r#"{"name": "server", "scripts": {"start": "node server.js"}}"#;
+    let site = r#"{"name": "site", "scripts": {"build": "next build", "start": "next start"}, "dependencies": {"next": "15.0.0", "react": "19.0.0", "@acme/ui": "workspace:*"}}"#;
     // The same app in both; only `api` says how its previews run it.
     for (name, files) in [
         ("web", json!({ "package.json": { "content": package } })),
         ("api", json!({ "package.json": { "content": package }, "roll.toml": { "content": configured } })),
-        ("mono", json!({ "apps/site/package.json": { "content": package }, "apps/server/package.json": { "content": server }, "apps/server/server.js": { "content": "" } })),
+        ("mono", json!({
+            "package.json": { "content": r#"{"name": "mono", "private": true}"# },
+            "pnpm-workspace.yaml": { "content": "packages:\n  - apps/*\n  - packages/*\n" },
+            "pnpm-lock.yaml": { "content": "lockfileVersion: '9.0'\n" },
+            "apps/site/package.json": { "content": site },
+            "apps/server/package.json": { "content": server },
+            "apps/server/server.js": { "content": "" },
+            "packages/ui/package.json": { "content": r#"{"name": "@acme/ui"}"# },
+        })),
     ] {
         let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": name })).await.unwrap();
         code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": files })).unwrap(), None, false).await.unwrap();
@@ -114,17 +125,34 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let web = of("acme/web");
     let toml = web["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the Next.js repo: {web}"));
     let spec = code_preview::RollToml::parse(toml).unwrap().preview.expect("a [preview] section");
-    // Its own scripts, built then started, in the image roll apps builds it from.
-    assert_eq!((spec.image.as_str(), spec.run.as_str(), spec.port), ("node:22-slim", "npm install && npm run build && npm run start", 8080), "{toml}");
+    // Its own scripts in the image roll apps builds it from: installed and built once per
+    // revision, started from that, and ready once it answers.
+    assert_eq!(
+        (spec.image.as_str(), spec.build.as_deref(), spec.run.as_str(), spec.port, spec.health.as_deref()),
+        ("node:22-slim", Some("npm install && npm run build"), "npm run start", 8080, Some("/")),
+        "{toml}"
+    );
     assert_eq!(web["base"], code.store.get_ref(&code.find_repo_following("acme", "web").unwrap().id, "main").unwrap().unwrap().to_string());
     assert_eq!(of("acme/api")["toml"], json!(null), "a repo with a [preview] gets none");
     let mono = of("acme/mono");
     let toml = mono["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the monorepo: {mono}"));
     let parsed = code_preview::RollToml::parse(toml).unwrap();
-    let services: Vec<(Option<&str>, Option<&str>, &str)> = parsed.services.iter().map(|s| (s.name.as_deref(), s.dir.as_deref(), s.run.as_str())).collect();
-    assert_eq!(services.len(), 2, "{toml}");
-    assert!(services.contains(&(Some("site"), Some("apps/site"), "npm install && npm run build && npm run start")), "{toml}");
-    assert!(services.contains(&(Some("server"), Some("apps/server"), "npm install && node server.js")), "{toml}");
+    assert_eq!(parsed.services.len(), 2, "{toml}");
+    let service = |name: &str| parsed.services.iter().find(|s| s.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("a {name} service: {toml}"));
+    let (site, server) = (service("site"), service("server"));
+    assert_eq!((site.dir.as_deref(), site.build.as_deref(), site.run.as_str()), (Some("apps/site"), Some("npm install && npm run build"), "npm run start"), "{toml}");
+    assert_eq!((server.dir.as_deref(), server.build.as_deref(), server.run.as_str()), (Some("apps/server"), Some("npm install"), "node server.js"), "{toml}");
+    // What a push rebuilds, read as a preview reads each service's `watch` (relative to its `dir`).
+    let rebuilds = |name: &str, path: &str| {
+        let watch = roll_previews::code::service_of("acme/mono", service(name)).watch;
+        let patterns: Vec<_> = watch.iter().map(|w| code_control::review::pattern::Pattern::new(w).unwrap()).collect();
+        code_control::review::pattern::any_match(&patterns, path)
+    };
+    for path in ["apps/site/app/page.tsx", "pnpm-lock.yaml", "package.json", "packages/ui/button.tsx"] {
+        assert!(rebuilds("site", path), "a push to {path} rebuilds the site: {toml}");
+    }
+    assert!(rebuilds("server", "pnpm-lock.yaml") && !rebuilds("server", "packages/ui/button.tsx"), "the server uses no workspace package: {toml}");
+    assert!(!rebuilds("site", "apps/server/server.js") && !rebuilds("site", "apps/site-old/x.ts"), "another app's push keeps the site's build: {toml}");
 }
 
 /// A roll code event wakes only the previews of the projects whose repo it names: another
@@ -2351,9 +2379,9 @@ async fn by_me_lists_only_your_changes_previews_in_your_projects() {
         fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
             true
         }
-        fn names_of(&self, user: &str) -> anyhow::Result<Vec<String>> {
+        fn names_of(&self, user: &str) -> anyhow::Result<roll_previews::ports::Names> {
             let h = user.trim_start_matches("usr_");
-            Ok(vec![h.to_string(), format!("{h}-gh")])
+            Ok(roll_previews::ports::Names { handle: h.to_string(), github: vec![format!("{h}-gh")] })
         }
     }
     let _ = e.engine.visitors.set(Arc::new(Names));
@@ -3049,6 +3077,11 @@ impl roll_previews::ports::Visitors for FailedMailbox {
 /// A preview whose seed fails, its change by `carol-gh` (GitHub's word) though it calls itself
 /// `mallory`'s, with a secret its seed prints, and mail through [`FailedMailbox`].
 fn failing_preview() -> (Env, Arc<FailedMailbox>) {
+    failing_preview_of(ChangeInfo { author: "mallory".into(), verified_author: Some("carol-gh".into()), ..change("chg_f", 4) })
+}
+
+/// [`failing_preview`] of change `c` (`chg_f`).
+fn failing_preview_of(c: ChangeInfo) -> (Env, Arc<FailedMailbox>) {
     let e = env_with_config(json!({ "enabled": true, "seed": { "image": "node:22", "run": "node seed.js" } }), |c| {
         c.api_url = Some("https://roll.example".into());
         c.web_url = Some("https://roll.example".into());
@@ -3057,8 +3090,60 @@ fn failing_preview() -> (Env, Arc<FailedMailbox>) {
     let mailbox = Arc::new(FailedMailbox::default());
     let _ = e.engine.visitors.set(mailbox.clone());
     e.apps.seed_exit.store(3, Ordering::SeqCst);
-    e.code.open(ChangeInfo { author: "mallory".into(), verified_author: Some("carol-gh".into()), ..change("chg_f", 4) });
+    e.code.open(c);
     (e, mailbox)
+}
+
+/// Change `chg_f` as roll code says it came from a merge request on `host` that `carol-gh`
+/// opened (the host's checked login, the name it shows, a change named after it, as
+/// `hosts::ingest` records one), read through the real `CodeSource` from real roll code.
+async fn opened_on(host: &str) -> ChangeInfo {
+    use roll_previews::ports::Source as _;
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let files = |text: &str| serde_json::from_value::<code_control::WriteFiles>(json!({ "message": text, "files": { "index.html": { "content": text } } })).unwrap();
+    code.land_api(&repo, &admin, &files("one"), None, false).await.unwrap();
+    let main = code.store.get_ref(&repo.id, "main").unwrap().unwrap();
+    let cs = code.write(&repo, &admin, &serde_json::from_value(json!({ "base": main.to_string(), "message": "two", "files": { "index.html": { "content": "two" } } })).unwrap()).await.unwrap();
+    let c = code.create_change_as(&repo, &admin, &json!({ "title": "t", "changeset": cs.to_string(), "author": "carol-gh" }), None, true).await.unwrap();
+    code.db
+        .sql()
+        .execute("UPDATE changes SET github_pr = 7, host = ?, github_author = 'carol-gh', host_author = 'carol-gh' WHERE id = ?", [host, c.id.as_str()])
+        .unwrap();
+    let got = roll_previews::code::CodeSource::new(code).change(&c.id).await.unwrap().unwrap();
+    ChangeInfo { host: got.host, verified_author: got.verified_author, author: got.author, author_from_host: got.author_from_host, ..change("chg_f", 4) }
+}
+
+/// What a failed preview of `c` mails, and whether it's in `by=me` of the member whose roll
+/// handle is `carol` and whose linked GitHub login is `carol-gh`.
+async fn mailed_and_mine(c: ChangeInfo) -> (Vec<String>, bool) {
+    let (e, mailbox) = failing_preview_of(c);
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_f").unwrap().unwrap();
+    assert_eq!(p.state, State::Failed);
+    e.engine.tend_tells().await;
+    let to = mailbox.0.lock().iter().map(|m| m.0.clone()).collect();
+    let carol = roll_previews::ports::Names { handle: "carol".into(), github: vec!["carol-gh".into()] };
+    (to, !e.engine.authored_by(vec![p], &carol).await.unwrap().is_empty())
+}
+
+/// A GitLab merge request opened by `carol-gh`, a login that is also a member's linked GitHub
+/// login: GitLab's account isn't theirs (roll's accounts link no GitLab identity), so its failed
+/// preview mails nobody and it isn't in their `by=me`.
+#[tokio::test]
+async fn another_hosts_opener_is_nobody_in_roll() {
+    assert_eq!(mailed_and_mine(opened_on("gitlab").await).await, (Vec::<String>::new(), false));
+}
+
+/// A GitHub pull request opened by `carol-gh`, the GitHub login a member linked: its failed
+/// preview mails them and it's in their `by=me`.
+#[tokio::test]
+async fn a_github_openers_linked_login_is_theirs() {
+    assert_eq!(mailed_and_mine(opened_on("github").await).await, (vec!["usr_carol".to_string()], true));
 }
 
 /// A failed preview mails its change's author (Vercel's failed-deployment mail): the account the

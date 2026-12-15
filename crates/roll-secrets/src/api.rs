@@ -2163,10 +2163,13 @@ async fn est_settings(State(s): S, Who(c): Who, Path((project, id)): Path<(Strin
     Ok(ok(blocking(s, move |s| s.est_settings(&project, &id, &c)).await?))
 }
 
-/// A new EST enrolment binding: its password is in this answer only.
+/// A new EST enrolment binding, or with `count` a list of one-time ones: their passwords are in
+/// this answer only.
 async fn add_est_binding(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let n: crate::est::NewBinding = body(&b)?;
-    Ok(secret_response(created(blocking(s, move |s| s.add_est_binding(&project, &id, n, &c)).await?)))
+    let batch = n.count.is_some();
+    let mut made = blocking(s, move |s| s.add_est_binding(&project, &id, n, &c)).await?;
+    Ok(secret_response(if batch { created(made) } else { created(made.pop().ok_or_else(|| crate::Error::Internal("no EST binding made".into()))?) }))
 }
 
 /// Whether an EST binding's reenrolls renew onto the same key only.

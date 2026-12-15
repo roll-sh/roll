@@ -2,7 +2,7 @@ import { ArrowUp } from "lucide-react";
 import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { Markdown } from "@/components/code/markdown";
 import { ApiError } from "@/lib/code-call";
-import { viewerBots, type BotRequest } from "@/lib/bots-api";
+import { viewerBots, type BotRequest, type RequestAnswer } from "@/lib/bots-api";
 import { approvalOf, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
 import { manageOf, manageTitle } from "@/lib/bot-together";
 import { TeammateHead } from "./chat-together";
@@ -44,8 +44,28 @@ export interface Answering {
   onKey: (e: KeyboardEvent<HTMLElement>) => void;
 }
 
+/** A reply from the chat box and one from a card both clear Needs you once accepted. */
+export async function submitAnswer(owner: string, r: BotRequest, body: RequestAnswer) {
+  const saved = await viewerBots.answer(owner, r.id, body);
+  dropInboxItem(r.id);
+  if (r.manage && body.option === "approve") void afterManage(owner, r.manage);
+  return saved;
+}
+
+/** The provider can report an exact match for a choice as its option id even when typed. */
+export function answerText(r: BotRequest) {
+  const label = r.options.find((o) => o.id === r.answer?.option)?.label;
+  return [label, r.answer?.text].filter(Boolean).join(": ");
+}
+
+/** A receipt for these exact words, including the follow-up for a report question. */
+export function confirmedAnswer(requests: readonly BotRequest[] | undefined, id: string, text: string) {
+  const saved = requests?.find((r) => r.id === id);
+  return saved?.state === "answered" && (saved.thread_request || saved.answer?.turn) && answerText(saved) === text ? saved : null;
+}
+
 /** Answering `r` as `owner`'s bot: `onAnswered` gets what was sent, in words ("Approve", "Keep it: “why”"). */
-export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: string) => void, onFailed?: () => void): Answering {
+export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: string, saved: BotRequest) => void, onFailed?: () => void): Answering {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -55,11 +75,8 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
     setBusy(option ?? "text");
     setError(null);
     try {
-      await viewerBots.answer(owner, r.id, option ? { option, text: words } : { text: words });
-      // Answered wherever it was (the panel, a session, a pull request): out of Needs you and the sidebar's count at once.
-      dropInboxItem(r.id);
-      if (r.manage && option === "approve") void afterManage(owner, r.manage);
-      onAnswered(words && option ? `${said}: “${words}”` : said);
+      const saved = await submitAnswer(owner, r, option ? { option, text: words } : { text: words });
+      onAnswered(words && option ? `${said}: “${words}”` : said, saved);
     } catch (e) {
       onFailed?.();
       setError(answerError(e));
