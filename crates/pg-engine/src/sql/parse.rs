@@ -197,6 +197,7 @@ fn parse_one(sql: &str) -> Result<super::literals::Stmts> {
 
 /// `sql`, one statement whose literals `sc` holds, through its template.
 fn parse_scanned_one(sql: &str, sc: super::literals::Scan) -> Result<super::literals::Stmts> {
+    #[cfg(debug_assertions)]
     use super::literals::Stmts;
     let r = super::literals::parse(sql, sc, || parse_opts(sql, 0));
     // (Debug builds: the tree the template makes is the parser's.)
