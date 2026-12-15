@@ -1196,7 +1196,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // roll's MCP server: each tool call is a request through the gated API.
     let tool_sets: Vec<std::sync::Arc<dyn roll_mcp::ToolSet>> = match &code {
-        Some(_) => vec![std::sync::Arc::new(access::CodeTools)],
+        Some(c) => vec![std::sync::Arc::new(access::CodeTools(c.code.clone()))],
         None => Vec::new(),
     };
     // The MCP gateway (docs/mcp.md, "Gateway"): its routes are the API's, so the calls `/v1/mcp`

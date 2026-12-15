@@ -1,5 +1,5 @@
 import { useSigninHref } from "@/lib/signin-href";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Trash2 } from "lucide-react";
 import { EditableBody } from "@/components/code/edit-in-place";
 import { Markdown } from "@/components/code/markdown";
@@ -23,6 +23,9 @@ import { useConversation, type ConvSubject, type Shown } from "./use-conversatio
 
 type Conv = ReturnType<typeof useConversation>;
 
+/** A line between the comments that isn't one (a pull request's push, review or landing), by time. */
+export type ConvEvent = { id: string; at: number; node: ReactNode };
+
 const MAX = 64 * 1024;
 
 /**
@@ -32,7 +35,7 @@ const MAX = 64 * 1024;
  * mentions. Read in the browser as the viewer, again every 2 s while a bot works. Where this roll
  * has no comments yet it shows nothing at all.
  */
-export function Conversation(props: { subject: ConvSubject; viewer: ViewerSeat; signedIn: boolean; org: boolean; title?: string }) {
+export function Conversation(props: { subject: ConvSubject; viewer: ViewerSeat; signedIn: boolean; org: boolean; title?: string; events?: ConvEvent[] }) {
   const conv = useConversation(props.subject, props.viewer.handle);
   return <ConversationView conv={conv} {...props} />;
 }
@@ -46,8 +49,11 @@ export function ConversationView({
   org,
   title = "Conversation",
   team,
+  events = [],
 }: {
   conv: Conv;
+  /** What else happened, interleaved with the comments by time (GitHub's timeline). */
+  events?: ConvEvent[];
   subject: ConvSubject;
   viewer: ViewerSeat;
   signedIn: boolean;
@@ -84,6 +90,10 @@ export function ConversationView({
     );
   const now = Math.floor(Date.now() / 1000);
   const comments: Shown[] = [...state.comments, ...mine].sort((a, b) => a.created_at - b.created_at || (a.pending ? 1 : 0) - (b.pending ? 1 : 0));
+  // Comments and events by time; a comment being posted stays last.
+  const items: ({ c: Shown } | { e: ConvEvent })[] = [...comments.map((c) => ({ c })), ...events.map((e) => ({ e }))].sort(
+    (a, b) => ("c" in a && a.c.pending ? Infinity : "c" in a ? a.c.created_at : a.e.at) - ("c" in b && b.c.pending ? Infinity : "c" in b ? b.c.created_at : b.e.at),
+  );
   const byTracking = new Map(state.sessions.filter((s) => s.tracking).map((s) => [s.tracking!, s]));
   // A session whose tracking comment isn't in the list yet (it was just made) still shows.
   const loose = state.sessions.filter((s) => !s.tracking || !comments.some((c) => c.id === s.tracking));
@@ -99,8 +109,15 @@ export function ConversationView({
         <ReactionBar reactions={reactions} />
       </div>
       <ol className="space-y-3">
-        {comments.map((c) =>
-          c.tracking ? (
+        {items.map((it) => {
+          if ("e" in it)
+            return (
+              <li key={it.e.id} id={it.e.id}>
+                {it.e.node}
+              </li>
+            );
+          const c = it.c;
+          return c.tracking ? (
             <li key={c.id} className="bot-arrive">
               <TrackingComment comment={c} session={byTracking.get(c.id) ?? null} now={now} viewer={viewer} org={org} onChanged={refresh} teamHref={teamOf(byTracking.get(c.id), c)} />
             </li>
@@ -108,15 +125,15 @@ export function ConversationView({
             <li key={c.id} className={c.pending ? "" : "bot-arrive"}>
               <CommentCard comment={c} reactions={reactions} target={c.id === target} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} subject={subject} mine={!!viewer.handle && c.author.kind === "person" && c.author.name === viewer.handle} onChanged={refresh} />
             </li>
-          ),
-        )}
+          );
+        })}
         {loose.map((s) => (
           <li key={s.id} className="bot-arrive">
             <TrackingComment comment={null} session={s} now={now} viewer={viewer} org={org} onChanged={refresh} teamHref={teamOf(s, null)} />
           </li>
         ))}
       </ol>
-      {comments.length === 0 && loose.length === 0 && (
+      {comments.length === 0 && loose.length === 0 && events.length === 0 && (
         <p className="rounded-xl border border-dashed border-line px-4 py-5 text-center text-[13px] text-subtle">
           No comments yet.{signedIn ? " Mention a bot to hand it the work." : ""}
         </p>
@@ -138,7 +155,19 @@ export function ConversationView({
 }
 
 /** A repo page's conversation, seated as the viewer: who they are and whether they write here. */
-export function RepoConversation({ repo, kind, id, title }: { repo: Pick<Repo, "owner" | "owner_kind" | "full_name">; kind: "change" | "work"; id: string; title?: string }) {
+export function RepoConversation({
+  repo,
+  kind,
+  id,
+  title,
+  events,
+}: {
+  repo: Pick<Repo, "owner" | "owner_kind" | "full_name">;
+  kind: "change" | "work";
+  id: string;
+  title?: string;
+  events?: ConvEvent[];
+}) {
   const viewer = useViewer();
   const signedIn = viewer.status === "signed_in";
   return (
@@ -148,6 +177,7 @@ export function RepoConversation({ repo, kind, id, title }: { repo: Pick<Repo, "
       signedIn={signedIn}
       org={repo.owner_kind === "org"}
       title={title}
+      events={events}
     />
   );
 }

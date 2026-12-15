@@ -65,7 +65,7 @@ impl Restrictions {
     pub fn build_in(&self, own: &QueryCtx) -> EsResult<QueryRef> {
         let mut built = Vec::with_capacity(self.0.len());
         for q in &self.0 {
-            built.push(Restriction::of(own.owner_filter(q)?));
+            built.push(Restriction::of(own.restriction_filter(q)?));
         }
         Ok(match built.len() {
             1 => built.remove(0),
@@ -182,6 +182,10 @@ pub struct QueryCtx<'a> {
     /// first one met is recorded in `unmapped`.
     pub strict_unmapped: std::cell::Cell<bool>,
     pub unmapped: RefCell<Option<String>>,
+    /// In a security filter's context: why the filter being built reads its field another
+    /// way than its text says (a numeric range on a string field), so it matches nothing
+    /// ([`QueryCtx::restriction_filter`]).
+    pub ill_typed: RefCell<Option<String>>,
     /// A security filter's context ([`QueryCtx::for_security`]): a runtime field never stands
     /// in for an indexed one, and one it reaches is evaluated or the filter doesn't build.
     pub restriction: bool,
@@ -371,6 +375,7 @@ impl<'a> QueryCtx<'a> {
             exact_knn: std::cell::Cell::new(false),
             strict_unmapped: std::cell::Cell::new(false),
             unmapped: RefCell::new(None),
+            ill_typed: RefCell::new(None),
             restriction: false,
             runtime_only: RefCell::new(None),
             percolate: RefCell::new(Vec::new()),
@@ -425,7 +430,68 @@ impl<'a> QueryCtx<'a> {
         let scope = super::runtime::RuntimeScope::of_restriction(&self.cluster.scripts, self.cluster.state(), self.idx, table, self.shard as i32)?;
         c.runtime_source = super::runtime::RuntimeSource::Fixed(scope);
         c.restriction = true;
+        // A field a restriction names and the index doesn't map is recorded
+        // ([`Self::restriction_filter`]).
+        c.strict_unmapped.set(true);
         Ok(c)
+    }
+
+    /// One filter of a restriction, built in this context (a security filter's:
+    /// [`Self::for_security`]). **It fails closed**: the filter matches nothing, whatever
+    /// clause the field is under (a `must_not` too), when
+    ///
+    /// - it names a field the index doesn't map, by a name or by a pattern that reaches no
+    ///   field. What an unmapped field means is whoever maps it next to say: the first
+    ///   document that carries it picks its type, and a document can keep it from ever being
+    ///   mapped (a field limit that ignores what is past it). On Elasticsearch a negated
+    ///   clause on an unmapped field matches every document;
+    /// - a `range` reads a string field with a bound that is a number or date math: the
+    ///   field would compare as text (`"10" <= "5"`), which isn't what the range says.
+    ///
+    /// Not unmapped: a metadata field, an object's path, a runtime field of the mapping. A
+    /// query that fails to build (a value its field can't parse) is an error as before, and
+    /// the reader reads nothing.
+    pub fn restriction_filter(&self, q: &Query) -> EsResult<QueryRef> {
+        self.unmapped.borrow_mut().take();
+        self.ill_typed.borrow_mut().take();
+        let filter = self.owner_filter(q)?;
+        if let Some(field) = self.unmapped.borrow_mut().take() {
+            return Ok(match_none(&format!("a document restriction names [{field}], which the index doesn't map")));
+        }
+        if let Some(why) = self.ill_typed.borrow_mut().take() {
+            return Ok(match_none(&why));
+        }
+        Ok(filter)
+    }
+
+    /// Whether `name`, which no indexed field answers to, still names something of the index
+    /// a restriction may ask for: a metadata field, an object's path, a runtime field of the
+    /// mapping (evaluated, or noted: [`Self::note_runtime_only`]), a pattern.
+    fn named_otherwise(&self, name: &str) -> bool {
+        name.starts_with('_') || name.contains('*') || self.table.objects.contains_key(name) || self.idx.mapping.runtime.contains_key(name) || self.idx.mapping.runtime_answers(name)
+    }
+
+    /// In a security filter's context, records a name or pattern that reaches no field of
+    /// the index, indexed or runtime, as unmapped ([`Self::restriction_filter`]). A pattern
+    /// made of an object's or a field's path (`obj.*`, what `exists` expands) isn't one.
+    fn note_unreached(&self, pattern: &str) {
+        if !self.restriction || !self.strict_unmapped.get() || self.unmapped.borrow().is_some() {
+            return;
+        }
+        let unreached = match pattern.contains('*') {
+            false => !self.named_otherwise(pattern),
+            true => {
+                let below = pattern.strip_suffix(".*").is_some_and(|o| !o.contains('*') && (self.table.objects.contains_key(o) || self.table.get(o).is_some() || self.named_otherwise(o)));
+                let runtime = self.idx.mapping.runtime.iter().any(|(key, rf)| {
+                    let subs = rf.params.get("fields").and_then(Value::as_object).filter(|_| rf.ty == "composite");
+                    crate::xcontent::filter::glob_match(pattern, key) || subs.is_some_and(|s| s.keys().any(|sub| crate::xcontent::filter::glob_match(pattern, &format!("{key}.{sub}"))))
+                });
+                !below && !runtime
+            }
+        };
+        if unreached {
+            *self.unmapped.borrow_mut() = Some(pattern.to_string());
+        }
     }
 
     /// A reader's document restriction as a filter of this context's queries: each of its
@@ -477,14 +543,22 @@ impl<'a> QueryCtx<'a> {
     /// negated clause through.
     pub fn matching(&self, pattern: &str) -> Vec<String> {
         self.note_runtime_only(pattern, false);
-        self.table.matching(pattern)
+        let found = self.table.matching(pattern);
+        if found.is_empty() {
+            self.note_unreached(pattern);
+        }
+        found
     }
 
     /// The indexed fields a pattern reaches, for a caller that takes the runtime fields it
     /// reaches from [`Self::runtime_matching`] as well and builds each one's query by its
     /// name (which evaluates it, or notes it: [`Self::runtime_field`], [`Self::field`]).
     pub fn matching_beside_runtime(&self, pattern: &str) -> Vec<String> {
-        self.table.matching(pattern)
+        let found = self.table.matching(pattern);
+        if found.is_empty() {
+            self.note_unreached(pattern);
+        }
+        found
     }
 
     /// The reader's document restriction on this index as a filter (`None`: it sees every
@@ -554,7 +628,8 @@ impl<'a> QueryCtx<'a> {
 
     pub fn field(&self, name: &str) -> Option<Arc<FieldInfo>> {
         let f = self.table.get(name).cloned().or_else(|| self.table.keyed(name));
-        if f.is_none() && self.strict_unmapped.get() && self.unmapped.borrow().is_none() {
+        // In a security filter's context only what names nothing of the index is unmapped.
+        if f.is_none() && self.strict_unmapped.get() && self.unmapped.borrow().is_none() && !(self.restriction && self.named_otherwise(name)) {
             *self.unmapped.borrow_mut() = Some(name.to_string());
         }
         if f.is_none() {
@@ -1232,6 +1307,12 @@ impl<'a> QueryCtx<'a> {
                     extra.push(arc(FieldExistsQuery { field: n }));
                 }
             }
+        }
+        // For a restriction a value the mapping dropped still exists (malformed, longer than
+        // `ignore_above`): its field's name is in `_ignored`. A negated `exists` hides the
+        // document whose value a field's type refused, whoever picked the type.
+        if self.restriction {
+            extra.extend(fields.iter().map(|f| arc(TermQuery::new(IGNORED_FIELD, f.name.as_bytes().to_vec())) as QueryRef));
         }
         if fields.len() == 1 && extra.is_empty() {
             return Ok(arc(ConstantScoreQuery::new(one(&fields[0]))));
