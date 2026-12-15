@@ -49,7 +49,11 @@ pub struct Settings {
     /// → `{name: value}`, over `env` and under a preview's own. Every glob that matches a
     /// preview's branch applies, in the globs' order.
     pub env_for: BTreeMap<String, BTreeMap<String, String>>,
+    /// What's posted to the change's pull request: a comment, a commit status, a deployment.
     pub github: GithubRule,
+    /// The screenshot runs and what they check (pages, budgets, states, browsers, flows' engines,
+    /// the app's sign-ins), on every host a change comes from.
+    pub checks: ChecksRule,
     /// Who may open a preview's URLs: `link` (default) needs the preview's link, which carries
     /// its access token once and then a cookie; `team` is people signed in to roll who may open
     /// the project (`visit.rs`), and the link's token lets nobody in; `public` is anyone who can
@@ -165,8 +169,8 @@ pub struct Settings {
     pub replay_writes: bool,
     /// The app's sign-in a replay sends first, once to each side's run on its copy (Speedscale's
     /// token transforms, Signadot's SmartTests run as a test user): one request, its JSON body's
-    /// `$NAME`s from the preview's own environment, as `github.login`'s are. Its requests then
-    /// carry the session that answer made. `github.login` is browser steps, which a replay
+    /// `$NAME`s from the preview's own environment, as `checks.login`'s are. Its requests then
+    /// carry the session that answer made. `checks.login` is browser steps, which a replay
     /// doesn't take: it needs this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_login: Option<ReplayLogin>,
@@ -526,12 +530,22 @@ pub struct SecretsRule {
     pub allow_production: bool,
 }
 
+/// What's posted to a change's pull request on GitHub (and the hosts that take the same).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GithubRule {
     pub comment: bool,
     pub status: bool,
     pub deployment: bool,
+}
+
+/// The visual and check rules (docs/previews.md, "Checks"): what a preview's screenshot runs take,
+/// time and compare, and the app's sign-ins for them. They're roll's own checks, whichever host
+/// the change is on (roll code, GitHub, GitLab…). Until 2026-12 they were `github`'s keys, which
+/// are still read as these ([`upgrade`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChecksRule {
     /// A screenshot of the first service at each new head (it wakes the service once per push).
     #[serde(default)]
     pub screenshot: bool,
@@ -626,20 +640,21 @@ pub struct GithubRule {
     pub browser_paths: BTreeMap<String, Vec<String>>,
 }
 
-/// The most services `github.logins` signs in on.
+/// The most services `checks.logins` signs in on.
 pub const MAX_LOGINS: usize = 10;
 
-/// What `github.logins.<service>`'s sealed steps are bound to.
+/// What `checks.logins.<service>`'s sealed steps are bound to: the name they were sealed under
+/// when they were `checks.logins`, kept so they open without a reseal.
 pub fn logins_scope(service: &str) -> String {
     format!("github.logins.{service}")
 }
 
-/// A service's name as `github.logins` takes it: 1 to 63 of a-z, 0-9, `-` and `_`.
+/// A service's name as `checks.logins` takes it: 1 to 63 of a-z, 0-9, `-` and `_`.
 fn service_name_ok(s: &str) -> bool {
     (1..=63).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-/// `github.login`: the page the app signs in on, and the steps that do it.
+/// `checks.login`: the page the app signs in on, and the steps that do it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoginRule {
@@ -654,7 +669,7 @@ impl LoginRule {
     }
 }
 
-/// `github.login.steps`. A `type` step's text that isn't a `$NAME` may be a password someone
+/// `checks.login.steps`. A `type` step's text that isn't a `$NAME` may be a password someone
 /// pasted, so the steps never leave roll as written: they serialize with each such text as
 /// [`MASKED`] (what `GET …/settings` answers) and print the same way, and the store keeps steps
 /// that hold one sealed whole (`v1:…`, a string where the list was), opened only for a run's
@@ -804,7 +819,7 @@ impl std::fmt::Debug for LoginSteps {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayLogin {
-    /// The service signed in to (unset: the first, as `github.login`'s page is). Only its
+    /// The service signed in to (unset: the first, as `checks.login`'s page is). Only its
     /// replayed requests carry the session: a cookie is its host's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
@@ -835,7 +850,7 @@ fn is_post(m: &str) -> bool {
 pub const MAX_REPLAY_LOGIN_BODY: usize = 4 << 10;
 
 /// How a value of `replay_login.body` that isn't a `$NAME` or a reference, and a value
-/// `github.login`'s steps type that isn't a `$NAME`, is answered.
+/// `checks.login`'s steps type that isn't a `$NAME`, is answered.
 pub const MASKED: &str = "***";
 
 /// `replay_login.body`. A value in it that isn't a `$NAME` or a `roll://` reference may be a
@@ -997,7 +1012,7 @@ pub fn var_ref(t: &str) -> Option<&str> {
     ok.then_some(n)
 }
 
-/// A mode the first page is taken in (`github.modes`): at least one of a color scheme (`dark`,
+/// A mode the first page is taken in (`checks.modes`): at least one of a color scheme (`dark`,
 /// `light`), a language (`de-DE`) and a time zone (`Europe/Berlin`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1048,7 +1063,7 @@ pub fn snapshot_name_ok(n: &str) -> bool {
     (1..=80).contains(&n.len()) && !n.starts_with(['/', '.']) && !n.contains("..") && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
 }
 
-/// The most screenshot containers that take a Storybook's stories side by side (`github.story_runs`).
+/// The most screenshot containers that take a Storybook's stories side by side (`checks.story_runs`).
 pub const MAX_STORY_RUNS: usize = 4;
 
 fn one() -> u8 {
@@ -1059,10 +1074,10 @@ fn is_one(n: &u8) -> bool {
     *n == 1
 }
 
-/// The most stories one of a Storybook's runs takes (`github.storybook`).
+/// The most stories one of a Storybook's runs takes (`checks.storybook`).
 pub const MAX_STORIES: usize = 40;
 
-/// `github.storybook`'s service and where it serves Storybook (a path ending in `/`).
+/// `checks.storybook`'s service and where it serves Storybook (a path ending in `/`).
 pub fn storybook_entry(e: &str) -> Option<(&str, &str)> {
     let label = |s: &str| !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     match page_entry(e) {
@@ -1077,7 +1092,7 @@ pub fn story_id_ok(id: &str) -> bool {
     id.split_once("--").is_some_and(|(a, b)| part(a) && part(b))
 }
 
-/// The browsers `github.browsers` may name (Chromium always takes the screenshot):
+/// The browsers `checks.browsers` may name (Chromium always takes the screenshot):
 /// `webkit-phone` is WebKit at a phone's size and density, as a touch device (mobile Safari's
 /// engine).
 pub const BROWSERS: [&str; 3] = ["firefox", "webkit", "webkit-phone"];
@@ -1188,7 +1203,7 @@ pub fn flags_header(rule: &[FlagRule], cookie: &str) -> Option<String> {
     (!out.is_empty()).then(|| out.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(","))
 }
 
-/// The most endpoints timed (`github.endpoints`).
+/// The most endpoints timed (`checks.endpoints`).
 pub const MAX_ENDPOINTS: usize = 5;
 
 /// The unix second `data_at` means at `now` (unix seconds): `-24h`/`-30m`/`-7d` back from now, or
@@ -1278,7 +1293,7 @@ pub fn egress_host_ok(h: &str) -> bool {
         && !labels.last().is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A `github.pages` entry: a path of the first service's, or `<service>:<path>` of another's
+/// A `checks.pages` entry: a path of the first service's, or `<service>:<path>` of another's
 /// (Percy snapshots each app). `None` when it's neither.
 pub fn page_entry(e: &str) -> Option<(Option<&str>, &str)> {
     if let Some((svc, _)) = e.split_once(":/")
@@ -1320,6 +1335,7 @@ impl Default for Settings {
             env: BTreeMap::new(),
             env_for: BTreeMap::new(),
             github: GithubRule::default(),
+            checks: ChecksRule::default(),
             access: Access::Link,
             visual_review: VisualReviewRule::Off,
             regressions: RegressionsRule::Off,
@@ -1363,7 +1379,13 @@ impl Default for SecretsRule {
 
 impl Default for GithubRule {
     fn default() -> Self {
-        GithubRule { comment: true, status: true, deployment: true, screenshot: false, baseline: true, pages: Vec::new(), hide: Vec::new(), budget: Budget::default(), visual_threshold: 0.0, widths: Vec::new(), openapi: None, endpoints: Vec::new(), states: Vec::new(), browsers: Vec::new(), flow_browsers: Vec::new(), storybook: None, story_runs: 1, modes: Vec::new(), login: None, logins: BTreeMap::new(), browser_paths: BTreeMap::new() }
+        GithubRule { comment: true, status: true, deployment: true }
+    }
+}
+
+impl Default for ChecksRule {
+    fn default() -> Self {
+        ChecksRule { screenshot: false, baseline: true, pages: Vec::new(), hide: Vec::new(), budget: Budget::default(), visual_threshold: 0.0, widths: Vec::new(), openapi: None, endpoints: Vec::new(), states: Vec::new(), browsers: Vec::new(), flow_browsers: Vec::new(), storybook: None, story_runs: 1, modes: Vec::new(), login: None, logins: BTreeMap::new(), browser_paths: BTreeMap::new() }
     }
 }
 
@@ -1394,7 +1416,8 @@ pub fn check_reference(v: &str) -> std::result::Result<(), String> {
 /// JSON pointers into the body.
 pub const REPLAY_LOGIN_SCOPE: &str = "replay_login";
 
-/// What `github.login`'s sealed steps are bound to, as a rule's variable is to its scope.
+/// What `checks.login`'s sealed steps are bound to, as a rule's variable is to its scope: the name
+/// they were sealed under when they were `checks.login`, kept so they open without a reseal.
 pub const GITHUB_LOGIN_SCOPE: &str = "github.login";
 
 /// The references a project's rules hold: `(scope, name, reference)`, `scope` `env`,
@@ -1413,13 +1436,58 @@ pub fn is_production(env: &str) -> bool {
     e.contains("prod") || e.split(['-', '_']).any(|w| matches!(w, "prd" | "live" | "main" | "master"))
 }
 
+/// [`ChecksRule`]'s keys, which were `github`'s until 2026-12: `github.<key>` is still read as
+/// `checks.<key>` ([`upgrade`]).
+pub const CHECK_KEYS: [&str; 18] = [
+    "screenshot", "baseline", "pages", "hide", "budget", "visual_threshold", "widths", "openapi", "endpoints", "states", "browsers", "flow_browsers", "storybook", "story_runs", "modes", "login", "logins",
+    "browser_paths",
+];
+
+/// Rules as JSON (a stored row, or a patch) in today's shape: each check key under `github` (its
+/// old name, [`CHECK_KEYS`]) moved to `checks`, unless `checks` has that key too, which wins. What
+/// moves is moved as it is, a sealed `login`'s `v1:…` too: its associated data never named where
+/// it sits ([`GITHUB_LOGIN_SCOPE`]). Answers a line for each old key dropped for a new one.
+pub fn upgrade(rules: &mut Value) -> Vec<String> {
+    let Some(rules) = rules.as_object_mut() else { return Vec::new() };
+    let checks_ok = rules.get("checks").is_none_or(Value::is_object);
+    let Some(Value::Object(github)) = rules.get_mut("github") else { return Vec::new() };
+    // A `checks` that isn't an object is refused when it's read: nothing moves into it.
+    if !checks_ok {
+        return Vec::new();
+    }
+    let moved: Vec<(&str, Value)> = CHECK_KEYS.iter().filter_map(|k| github.remove(*k).map(|v| (*k, v))).collect();
+    if moved.is_empty() {
+        return Vec::new();
+    }
+    let Value::Object(checks) = rules.entry("checks").or_insert_with(|| Value::Object(Default::default())) else { unreachable!("checked above") };
+    let mut dropped = Vec::new();
+    for (k, v) in moved {
+        if checks.contains_key(k) {
+            dropped.push(format!("github.{k} was left out: checks.{k} is set too, and it's the one kept (github.{k} is its old name)"));
+        } else {
+            checks.insert(k.to_string(), v);
+        }
+    }
+    dropped
+}
+
+impl Settings {
+    /// Rules as the store keeps them (JSON), read in today's shape ([`upgrade`]): `None` when they
+    /// don't parse (a newer version's, say).
+    pub fn parse(json: &str) -> Option<Settings> {
+        let mut v: Value = serde_json::from_str(json).ok()?;
+        upgrade(&mut v);
+        serde_json::from_value(v).ok()
+    }
+}
+
 impl Settings {
     /// The rules that keep a change from landing in roll (`required`), named as roll code's
     /// blockers are (`code_control::model::PREVIEW_RULES`): only those a preview can meet
     /// (a visual review needs screenshots; a release check, a `release`).
     pub fn required_rules(&self) -> Vec<String> {
         [
-            ("visual", self.visual_review == VisualReviewRule::Required && self.github.screenshot),
+            ("visual", self.visual_review == VisualReviewRule::Required && self.checks.screenshot),
             ("notes", self.notes == NotesRule::Required),
             ("release", self.release_checks == ReleaseChecksRule::Required && self.release.is_some()),
             ("browser", self.browser_checks == BrowserChecksRule::Required),
@@ -1443,6 +1511,10 @@ impl Settings {
         if !patch.is_object() {
             return Err(Error::BadRequest("settings are a JSON object".into()));
         }
+        // The old names of the check rules (`checks.screenshot`) are `checks`'s.
+        let mut patch = patch.clone();
+        upgrade(&mut patch);
+        let patch = &patch;
         let mut v = serde_json::to_value(self).expect("settings serialize");
         merge(&mut v, patch);
         let mut s: Settings = serde_json::from_value(v).map_err(|e| Error::BadRequest(format!("settings: {e}")))?;
@@ -1451,13 +1523,13 @@ impl Settings {
             s.replay_login = self.replay_login.clone();
         }
         // A sign-in's typed values serialize masked too: one that comes back that way (a patch
-        // that leaves `github.login` out, or sends what it read) is the one there was.
-        if let (Some(new), Some(old)) = (&mut s.github.login, &self.github.login) {
+        // that leaves `checks.login` out, or sends what it read) is the one there was.
+        if let (Some(new), Some(old)) = (&mut s.checks.login, &self.checks.login) {
             new.steps.keep(&old.steps);
         }
         // Each service's the same way, by its name.
-        for (svc, new) in s.github.logins.iter_mut() {
-            if let Some(old) = self.github.logins.get(svc) {
+        for (svc, new) in s.checks.logins.iter_mut() {
+            if let Some(old) = self.checks.logins.get(svc) {
                 new.steps.keep(&old.steps);
             }
         }
@@ -1661,8 +1733,8 @@ impl Settings {
                 return bad(format!("env: {k} is over 32 KiB"));
             }
         }
-        if self.github.hide.len() > MAX_HIDE || !self.github.hide.iter().all(|s| selector_ok(s)) {
-            return bad(format!("github.hide: at most {MAX_HIDE} CSS selectors of up to 200 characters (no braces, semicolons or comments)"));
+        if self.checks.hide.len() > MAX_HIDE || !self.checks.hide.iter().all(|s| selector_ok(s)) {
+            return bad(format!("checks.hide: at most {MAX_HIDE} CSS selectors of up to 200 characters (no braces, semicolons or comments)"));
         }
         if let Some(at) = &self.data_at {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -1670,85 +1742,85 @@ impl Settings {
                 return bad(format!("data_at: {at:?} isn't -<n>m, -<n>h, -<n>d or an RFC 3339 time within 30 days"));
             }
         }
-        let w = &self.github.widths;
+        let w = &self.checks.widths;
         if w.len() > 3 || w.iter().any(|x| width_entry(&format!("@{x}")).is_none()) || (1..w.len()).any(|i| w[..i].contains(&w[i])) {
-            return bad("github.widths: up to 3 different widths, 320 to 2560 pixels".into());
+            return bad("checks.widths: up to 3 different widths, 320 to 2560 pixels".into());
         }
-        if !(0.0..=50.0).contains(&self.github.visual_threshold) {
-            return bad("github.visual_threshold: a percent from 0 to 50".into());
+        if !(0.0..=50.0).contains(&self.checks.visual_threshold) {
+            return bad("checks.visual_threshold: a percent from 0 to 50".into());
         }
-        let b = &self.github.budget;
+        let b = &self.checks.budget;
         if b.load_ms > 600_000 || b.bytes > 10 << 30 || b.lcp_ms > 600_000 || !(0.0..=100.0).contains(&b.cls) {
-            return bad("github.budget: load_ms and lcp_ms up to 600000, bytes up to 10 GiB, cls from 0 to 100".into());
+            return bad("checks.budget: load_ms and lcp_ms up to 600000, bytes up to 10 GiB, cls from 0 to 100".into());
         }
         if b.routes.len() > MAX_ROUTE_BUDGETS || b.routes.iter().any(|(name, ms)| name.trim().is_empty() || name.len() > 200 || name.chars().any(char::is_control) || *ms == 0 || *ms > 600_000) {
-            return bad(format!("github.budget.routes: up to {MAX_ROUTE_BUDGETS} routes (a trace's root span name, as GET /orders), each 1 to 600000 ms"));
+            return bad(format!("checks.budget.routes: up to {MAX_ROUTE_BUDGETS} routes (a trace's root span name, as GET /orders), each 1 to 600000 ms"));
         }
-        let pages = &self.github.pages;
+        let pages = &self.checks.pages;
         if pages.len() > MAX_PAGES || pages.iter().any(|p| page_entry(p).is_none() || p == "/") || pages.iter().enumerate().any(|(i, p)| pages[..i].contains(p)) {
             return bad(format!(
-                "github.pages: at most {MAX_PAGES} different paths besides /, each starting with / or naming a service (admin:/users), up to 200 characters, no #, quotes or spaces"
+                "checks.pages: at most {MAX_PAGES} different paths besides /, each starting with / or naming a service (admin:/users), up to 200 characters, no #, quotes or spaces"
             ));
         }
-        let states = &self.github.states;
+        let states = &self.checks.states;
         let bad_state = states.iter().enumerate().any(|(i, s)| {
             !state_name_ok(&s.name) || states[..i].iter().any(|o| o.name == s.name) || !page_path_ok(&s.page) || s.steps.is_empty() || s.steps.len() > MAX_STEPS || !s.steps.iter().all(step_ok)
         });
         if states.len() > MAX_STATES || bad_state {
             return bad(format!(
-                "github.states: at most {MAX_STATES}, each a name (a-z, 0-9, -), a page of the first service's and 1 to {MAX_STEPS} steps: click or type on a selector (text up to 200 characters), press one of {}, or wait up to 5000 ms",
+                "checks.states: at most {MAX_STATES}, each a name (a-z, 0-9, -), a page of the first service's and 1 to {MAX_STEPS} steps: click or type on a selector (text up to 200 characters), press one of {}, or wait up to 5000 ms",
                 STEP_KEYS.join(", ")
             ));
         }
-        if let Some(l) = &self.github.login {
+        if let Some(l) = &self.checks.login {
             let steps = l.steps.steps();
             if !page_path_ok(&l.page) || steps.is_empty() || steps.len() > MAX_STEPS || !steps.iter().all(step_ok) {
-                return bad(format!("github.login: a page of the first service's and 1 to {MAX_STEPS} steps, as a state's; a type step's text may be $NAME, a variable of the preview's"));
+                return bad(format!("checks.login: a page of the first service's and 1 to {MAX_STEPS} steps, as a state's; a type step's text may be $NAME, a variable of the preview's"));
             }
             if l.steps.typed().any(|t| t == MASKED) {
-                return bad(format!("github.login: {MASKED} is how a typed value is answered, never the value: type it again (or $NAME, a variable of the preview's); it's kept only for a step that still types on the selector it had"));
+                return bad(format!("checks.login: {MASKED} is how a typed value is answered, never the value: type it again (or $NAME, a variable of the preview's); it's kept only for a step that still types on the selector it had"));
             }
         }
-        if self.github.logins.len() > MAX_LOGINS {
-            return bad(format!("github.logins: at most {MAX_LOGINS} services"));
+        if self.checks.logins.len() > MAX_LOGINS {
+            return bad(format!("checks.logins: at most {MAX_LOGINS} services"));
         }
-        if self.github.browser_paths.len() > MAX_LOGINS {
-            return bad(format!("github.browser_paths: at most {MAX_LOGINS} services"));
+        if self.checks.browser_paths.len() > MAX_LOGINS {
+            return bad(format!("checks.browser_paths: at most {MAX_LOGINS} services"));
         }
-        for (svc, list) in &self.github.browser_paths {
+        for (svc, list) in &self.checks.browser_paths {
             if !service_name_ok(svc) || list.len() > MAX_BRANCH_GLOBS || list.iter().any(|p| p.len() > 200 || p.trim_start().starts_with('!') || code_control::review::pattern::Pattern::new(p).is_none()) {
-                return bad(format!("github.browser_paths.{svc}: a service's name (a-z, 0-9, - and _), and at most {MAX_BRANCH_GLOBS} patterns of 1–200 characters (gitignore-style, no negation) of what only its browser runs"));
+                return bad(format!("checks.browser_paths.{svc}: a service's name (a-z, 0-9, - and _), and at most {MAX_BRANCH_GLOBS} patterns of 1–200 characters (gitignore-style, no negation) of what only its browser runs"));
             }
         }
-        for (svc, l) in &self.github.logins {
+        for (svc, l) in &self.checks.logins {
             let steps = l.steps.steps();
             if !service_name_ok(svc) || !page_path_ok(&l.page) || steps.is_empty() || steps.len() > MAX_STEPS || !steps.iter().all(step_ok) {
-                return bad(format!("github.logins.{svc}: a service's name (a-z, 0-9, - and _), and a page of that service's and 1 to {MAX_STEPS} steps, as github.login's"));
+                return bad(format!("checks.logins.{svc}: a service's name (a-z, 0-9, - and _), and a page of that service's and 1 to {MAX_STEPS} steps, as checks.login's"));
             }
             if l.steps.typed().any(|t| t == MASKED) {
-                return bad(format!("github.logins.{svc}: {MASKED} is how a typed value is answered, never the value: type it again (or $NAME, a variable of the preview's); it's kept only for a step that still types on the selector it had"));
+                return bad(format!("checks.logins.{svc}: {MASKED} is how a typed value is answered, never the value: type it again (or $NAME, a variable of the preview's); it's kept only for a step that still types on the selector it had"));
             }
         }
         if let Some(Err(m)) = self.replay_login.as_ref().map(ReplayLogin::check) {
             return bad(format!("replay_login: {m}"));
         }
-        let br = &self.github.browsers;
+        let br = &self.checks.browsers;
         if br.iter().enumerate().any(|(i, b)| !BROWSERS.contains(&b.as_str()) || br[..i].contains(b)) {
-            return bad(format!("github.browsers: some of {}, each once (Chromium always takes the screenshot)", BROWSERS.join(", ")));
+            return bad(format!("checks.browsers: some of {}, each once (Chromium always takes the screenshot)", BROWSERS.join(", ")));
         }
-        let fb = &self.github.flow_browsers;
+        let fb = &self.checks.flow_browsers;
         if fb.iter().enumerate().any(|(i, b)| !crate::flows::FLOW_BROWSERS.contains(&b.as_str()) || fb[..i].contains(b)) {
-            return bad(format!("github.flow_browsers: some of {}, each once (Chromium always replays the flows)", crate::flows::FLOW_BROWSERS.join(", ")));
+            return bad(format!("checks.flow_browsers: some of {}, each once (Chromium always replays the flows)", crate::flows::FLOW_BROWSERS.join(", ")));
         }
-        let modes = &self.github.modes;
+        let modes = &self.checks.modes;
         if modes.len() > 3 || modes.iter().enumerate().any(|(i, m)| !m.ok() || modes[..i].iter().any(|n| n.name == m.name)) {
-            return bad("github.modes: up to 3, each a name (a-z, 0-9, -) and a color_scheme (dark or light), a locale (de-DE) or a timezone (Europe/Berlin)".into());
+            return bad("checks.modes: up to 3, each a name (a-z, 0-9, -) and a color_scheme (dark or light), a locale (de-DE) or a timezone (Europe/Berlin)".into());
         }
-        if !(1..=MAX_STORY_RUNS as u8).contains(&self.github.story_runs) {
-            return bad(format!("github.story_runs: 1 to {MAX_STORY_RUNS} screenshot containers taking the stories side by side"));
+        if !(1..=MAX_STORY_RUNS as u8).contains(&self.checks.story_runs) {
+            return bad(format!("checks.story_runs: 1 to {MAX_STORY_RUNS} screenshot containers taking the stories side by side"));
         }
-        if self.github.storybook.as_deref().is_some_and(|s| storybook_entry(s).is_none()) {
-            return bad("github.storybook: the name of the service that serves Storybook (web), and the path it's under when not / (web:/storybook/, ending in /)".into());
+        if self.checks.storybook.as_deref().is_some_and(|s| storybook_entry(s).is_none()) {
+            return bad("checks.storybook: the name of the service that serves Storybook (web), and the path it's under when not / (web:/storybook/, ending in /)".into());
         }
         let word = |s: &str| (1..=60).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
         let flags_ok = self.flags.len() <= MAX_FLAGS
@@ -1783,12 +1855,12 @@ impl Settings {
         if !flags_ok {
             return bad(format!("flags: at most {MAX_FLAGS}, each a name and 1-10 options, every one of 1-60 letters, digits, -, _ or ., each once"));
         }
-        let eps = &self.github.endpoints;
+        let eps = &self.checks.endpoints;
         if eps.len() > MAX_ENDPOINTS || eps.iter().any(|p| !page_path_ok(p)) || eps.iter().enumerate().any(|(i, p)| eps[..i].contains(p)) {
-            return bad(format!("github.endpoints: at most {MAX_ENDPOINTS} different GET paths of the first service's (/api/users), up to 200 characters, no #, quotes or spaces"));
+            return bad(format!("checks.endpoints: at most {MAX_ENDPOINTS} different GET paths of the first service's (/api/users), up to 200 characters, no #, quotes or spaces"));
         }
-        if self.github.openapi.as_deref().is_some_and(|p| !page_path_ok(p)) {
-            return bad("github.openapi: a path of the first service's (/openapi.json), up to 200 characters, no #, quotes or spaces".into());
+        if self.checks.openapi.as_deref().is_some_and(|p| !page_path_ok(p)) {
+            return bad("checks.openapi: a path of the first service's (/openapi.json), up to 200 characters, no #, quotes or spaces".into());
         }
         Ok(())
     }
@@ -1852,9 +1924,9 @@ mod tests {
         }
         assert!(Settings::default().patched(&json!({ "data_at": "soon" })).is_err());
         // Widths: up to three different ones a tablet or a wide screen has, kept as `@<width>`.
-        assert!(Settings::default().patched(&json!({ "github": { "widths": [768, 1920] } })).is_ok());
+        assert!(Settings::default().patched(&json!({ "checks": { "widths": [768, 1920] } })).is_ok());
         for bad in [json!([768, 768]), json!([100]), json!([400, 500, 600, 700])] {
-            assert!(Settings::default().patched(&json!({ "github": { "widths": bad } })).is_err(), "{bad}");
+            assert!(Settings::default().patched(&json!({ "checks": { "widths": bad } })).is_err(), "{bad}");
         }
         assert_eq!((width_entry("@768"), width_entry("@0768"), width_entry("/pricing")), (Some(768), None, None));
         let s = Settings::default().patched(&json!({ "enabled": true, "github": { "comment": false } })).unwrap();
@@ -1874,22 +1946,22 @@ mod tests {
         let login = Settings::default().patched(&json!({ "replay_login": { "path": "/login", "body": { "user": "$QA_USER", "password": "pw", "otp": "roll://staging/OTP" } } })).unwrap();
         assert_eq!(serde_json::to_value(&login).unwrap()["replay_login"]["body"], json!({ "user": "$QA_USER", "password": "***", "otp": "roll://staging/OTP" }));
         assert_eq!(login.patched(&json!({ "enabled": true })).unwrap().replay_login, login.replay_login);
-        // `github.login`'s steps are one list, read and written back whole: a typed value sent
+        // `checks.login`'s steps are one list, read and written back whole: a typed value sent
         // back masked is the one its selector had, and one with nothing to keep is refused.
-        let typed = |s: &Settings| s.github.login.as_ref().unwrap().steps.literals();
-        let steps = Settings::default().patched(&json!({ "github": { "login": { "page": "/login", "steps": [{ "type": ["#user", "qa"] }, { "type": ["#pw", "$PW"] }] } } })).unwrap();
-        let again = steps.patched(&json!({ "github": { "login": { "page": "/login", "steps": [{ "wait": 100 }, { "type": ["#user", "***"] }] } } })).unwrap();
+        let typed = |s: &Settings| s.checks.login.as_ref().unwrap().steps.literals();
+        let steps = Settings::default().patched(&json!({ "checks": { "login": { "page": "/login", "steps": [{ "type": ["#user", "qa"] }, { "type": ["#pw", "$PW"] }] } } })).unwrap();
+        let again = steps.patched(&json!({ "checks": { "login": { "page": "/login", "steps": [{ "wait": 100 }, { "type": ["#user", "***"] }] } } })).unwrap();
         assert_eq!((typed(&steps), typed(&again), typed(&again.patched(&json!({ "github": { "comment": false } })).unwrap())), (vec!["qa".to_string()], vec!["qa".to_string()], vec!["qa".to_string()]));
-        assert!(steps.patched(&json!({ "github": { "login": { "page": "/login", "steps": [{ "type": ["#other", "***"] }] } } })).is_err(), "nothing was typed on #other");
+        assert!(steps.patched(&json!({ "checks": { "login": { "page": "/login", "steps": [{ "type": ["#other", "***"] }] } } })).is_err(), "nothing was typed on #other");
         // Per-branch variables: checked like `env`, and replaced whole (a removed one goes).
         assert!(Settings::default().patched(&json!({ "env_for": { "feat/*": { "ROLL_X": "1" } } })).is_err());
         let two = Settings::default().patched(&json!({ "env_for": { "feat/*": { "A": "1", "B": "2" } } })).unwrap();
         let one = two.patched(&json!({ "env_for": { "feat/*": { "A": "1" } } })).unwrap();
         assert_eq!(one.env_for["feat/*"].len(), 1);
         // Route budgets too: a route taken out of them goes.
-        let two = Settings::default().patched(&json!({ "github": { "budget": { "routes": { "GET /a": 300, "GET /b": 200 } } } })).unwrap();
-        let one = two.patched(&json!({ "github": { "budget": { "routes": { "GET /b": 200 } } } })).unwrap();
-        assert_eq!(one.github.budget.routes.keys().collect::<Vec<_>>(), ["GET /b"]);
+        let two = Settings::default().patched(&json!({ "checks": { "budget": { "routes": { "GET /a": 300, "GET /b": 200 } } } })).unwrap();
+        let one = two.patched(&json!({ "checks": { "budget": { "routes": { "GET /b": 200 } } } })).unwrap();
+        assert_eq!(one.checks.budget.routes.keys().collect::<Vec<_>>(), ["GET /b"]);
         let r = Settings::default().patched(&json!({ "resources": { "redis:rdb_1": "skip", "nosql:n1": "schema" } })).unwrap();
         assert_eq!(r.mode_of(Kind::Redis, "rdb_1"), None);
         assert_eq!(r.mode_of(Kind::Nosql, "n1"), Some(Mode::Schema));
@@ -1936,17 +2008,17 @@ mod tests {
         ] {
             assert!(Settings::default().patched(&json!({ "relations": bad })).is_err(), "{bad}");
         }
-        assert!(Settings::default().patched(&json!({ "github": { "hide": ["time", ".clock, #ad"] } })).is_ok());
+        assert!(Settings::default().patched(&json!({ "checks": { "hide": ["time", ".clock, #ad"] } })).is_ok());
         assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": { "users.email": "email", "users.address.city": "redact", ".ds-logs-2026.11.18-000001.user.email": "redact" } } })).is_ok());
         for bad in [json!({ "users": "redact" }), json!({ "users.email": "hash" }), json!({ "*.email": "redact" }), json!({ ".kibana.email": "redact" })] {
             assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": bad } })).is_err(), "{bad}");
         }
-        assert!(Settings::default().patched(&json!({ "github": { "hide": ["a} body {display:none"] } })).is_err());
-        assert!(Settings::default().patched(&json!({ "github": { "pages": ["/pricing", "admin:/", "admin:/users"] } })).is_ok());
+        assert!(Settings::default().patched(&json!({ "checks": { "hide": ["a} body {display:none"] } })).is_err());
+        assert!(Settings::default().patched(&json!({ "checks": { "pages": ["/pricing", "admin:/", "admin:/users"] } })).is_ok());
         assert_eq!(page_entry("admin:/users"), Some((Some("admin"), "/users")));
         assert_eq!(page_entry("/a:/b"), Some((None, "/a:/b")));
         for pages in [json!(["Admin:/"]), json!(["admin://evil.example/"]), json!(["pricing"]), json!(["/a\"b"]), json!(["/a", "/a"]), json!(["/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9", "/10", "/11"])] {
-            assert!(Settings::default().patched(&json!({ "github": { "pages": pages } })).is_err(), "{pages}");
+            assert!(Settings::default().patched(&json!({ "checks": { "pages": pages } })).is_err(), "{pages}");
         }
         let schema = Settings::default().patched(&json!({ "data": "schema" })).unwrap();
         assert_eq!(schema.mode_of(Kind::Redis, "rdb_1"), None);

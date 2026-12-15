@@ -41,6 +41,8 @@ pub enum VerifyError {
     Missing(&'static str),
     Malformed(&'static str),
     Stale(i64),
+    /// From a region the receiver's settings don't list.
+    UnknownRegion,
     BadSignature,
 }
 
@@ -50,6 +52,7 @@ impl std::fmt::Display for VerifyError {
             VerifyError::Missing(h) => write!(f, "missing header {h}"),
             VerifyError::Malformed(h) => write!(f, "malformed header {h}"),
             VerifyError::Stale(ms) => write!(f, "timestamp is {ms} ms away from this node's clock"),
+            VerifyError::UnknownRegion => f.write_str("from a region this deployment doesn't list"),
             VerifyError::BadSignature => f.write_str("bad signature"),
         }
     }
@@ -87,7 +90,7 @@ impl Keys {
         let ts = now_ms();
         // A value that isn't a valid header value is dropped rather than sent mangled.
         let client = client.filter(|c| !c.contains('\n') && HeaderValue::from_str(c).is_ok()).unwrap_or("");
-        let sig = mac(self.0.sealing(), from, ts, method, path_and_query, client, body).finalize().into_bytes();
+        let sig = mac(self.0.sealing(), from, ts, method, path_and_query, client, &hex::encode(Sha256::digest(body))).finalize().into_bytes();
         let mut h = HeaderMap::new();
         if let Ok(v) = HeaderValue::from_str(from) {
             h.insert(FROM_HEADER, v);
@@ -102,22 +105,63 @@ impl Keys {
 
     /// Check a hop's signature over its method, path, query and body.
     pub fn verify(&self, headers: &HeaderMap, method: &Method, path_and_query: &str, body: &[u8]) -> Result<Verified, VerifyError> {
+        self.verify_digest(headers, method, path_and_query, &Sha256::digest(body).into())
+    }
+
+    /// [`Keys::verify`] with the body's SHA-256, hashed as it was read.
+    pub fn verify_digest(&self, headers: &HeaderMap, method: &Method, path_and_query: &str, body_sha256: &[u8; 32]) -> Result<Verified, VerifyError> {
+        let h = Head::of(headers)?;
+        let sig = hex::decode(h.sig).map_err(|_| VerifyError::Malformed(SIG_HEADER))?;
+        let digest = hex::encode(body_sha256);
+        // The MAC before the clock, so a forged hop learns nothing about this node's clock (a
+        // receiver that read the body only after [`precheck`] has said that much already).
+        let good = self.0.any(|k| mac(k, h.from, h.ts, method, path_and_query, h.client, &digest).verify_slice(&sig).is_ok());
+        if !good {
+            return Err(VerifyError::BadSignature);
+        }
+        h.in_time()?;
+        Ok(Verified { from: h.from.to_string(), client: (!h.client.is_empty()).then(|| h.client.to_string()) })
+    }
+}
+
+/// What's checked of a hop before its body is read: every header there and well formed, its
+/// timestamp within [`MAX_SKEW`], and its region one `known` names. Not the signature, which
+/// covers the body: a receiver refuses what fails this before holding a byte of the body.
+pub fn precheck(headers: &HeaderMap, known: impl Fn(&str) -> bool) -> Result<(), VerifyError> {
+    let h = Head::of(headers)?;
+    if h.sig.len() != 64 || !h.sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(VerifyError::Malformed(SIG_HEADER));
+    }
+    if !known(h.from) {
+        return Err(VerifyError::UnknownRegion);
+    }
+    h.in_time()
+}
+
+/// A hop's headers.
+struct Head<'a> {
+    from: &'a str,
+    ts: i64,
+    sig: &'a str,
+    client: &'a str,
+}
+
+impl<'a> Head<'a> {
+    fn of(headers: &'a HeaderMap) -> Result<Head<'a>, VerifyError> {
         let from = one(headers, FROM_HEADER)?.ok_or(VerifyError::Missing(FROM_HEADER))?;
         let ts = one(headers, TS_HEADER)?.ok_or(VerifyError::Missing(TS_HEADER))?;
         let sig = one(headers, SIG_HEADER)?.ok_or(VerifyError::Missing(SIG_HEADER))?;
         let client = one(headers, CLIENT_HEADER)?.unwrap_or("");
         let ts: i64 = ts.parse().map_err(|_| VerifyError::Malformed(TS_HEADER))?;
-        let sig = hex::decode(sig).map_err(|_| VerifyError::Malformed(SIG_HEADER))?;
-        // The MAC before the clock, so a forged hop learns nothing about this node's clock.
-        let good = self.0.any(|k| mac(k, from, ts, method, path_and_query, client, body).verify_slice(&sig).is_ok());
-        if !good {
-            return Err(VerifyError::BadSignature);
-        }
-        let off = now_ms().saturating_sub(ts);
+        Ok(Head { from, ts, sig, client })
+    }
+
+    fn in_time(&self) -> Result<(), VerifyError> {
+        let off = now_ms().saturating_sub(self.ts);
         if off.unsigned_abs() > MAX_SKEW.as_millis() as u64 {
             return Err(VerifyError::Stale(off));
         }
-        Ok(Verified { from: from.to_string(), client: (!client.is_empty()).then(|| client.to_string()) })
+        Ok(())
     }
 }
 
@@ -135,10 +179,10 @@ fn one<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<Option<&'a str>
     v.to_str().map(Some).map_err(|_| VerifyError::Malformed(name))
 }
 
-fn mac(key: &[u8; 32], from: &str, ts: i64, method: &Method, path_and_query: &str, client: &str, body: &[u8]) -> Hmac<Sha256> {
+/// `digest`: the hex SHA-256 of the body.
+fn mac(key: &[u8; 32], from: &str, ts: i64, method: &Method, path_and_query: &str, client: &str, digest: &str) -> Hmac<Sha256> {
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length");
-    let digest = hex::encode(Sha256::digest(body));
-    for (i, part) in ["roll-region-v1", from, &ts.to_string(), method.as_str(), path_and_query, client, &digest].iter().enumerate() {
+    for (i, part) in ["roll-region-v1", from, &ts.to_string(), method.as_str(), path_and_query, client, digest].iter().enumerate() {
         if i > 0 {
             m.update(b"\n");
         }
@@ -178,6 +222,15 @@ mod tests {
         assert!(keys(&new, Some(&old)).verify(&h, &Method::POST, "/v1/secrets/x?y=1", b"{}").is_ok());
         assert_eq!(keys(&new, None).verify(&h, &Method::POST, "/v1/secrets/x?y=1", b"{}"), Err(VerifyError::BadSignature));
         assert!(carries(&h) && !carries(&HeaderMap::new()));
+        // Before the body: the headers, the clock and the region, never the signature.
+        assert_eq!(precheck(&h, |r| r == "us-west-2"), Ok(()));
+        assert_eq!(precheck(&h, |r| r == "eu-west-1"), Err(VerifyError::UnknownRegion));
+        let mut old = h.clone();
+        old.insert(TS_HEADER, HeaderValue::from(now_ms() - 2 * MAX_SKEW.as_millis() as i64));
+        assert!(matches!(precheck(&old, |_| true), Err(VerifyError::Stale(_))));
+        let mut bare = h.clone();
+        bare.remove(SIG_HEADER);
+        assert_eq!(precheck(&bare, |_| true), Err(VerifyError::Missing(SIG_HEADER)));
         assert_eq!(format!("{k:?}"), "Keys(Ring(..))", "Debug names no key");
     }
 }

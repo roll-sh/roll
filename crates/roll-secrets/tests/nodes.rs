@@ -795,12 +795,25 @@ impl roll_region::Home for LinkToHome {
         self.router.clone().oneshot(axum::http::Request::from_parts(parts, axum::body::Body::from(body))).await.map_err(|e| e.to_string())
     }
 
-    async fn beacon(&self) -> Result<u64, String> {
+    /// As rolld's home answers it: the marks kept, and how far each run is merged.
+    async fn beacon(&self, marks: &[roll_region::spool::Mark]) -> Result<roll_region::Beacon, String> {
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("the link to the home is down (the test's fault switch)".into());
         }
-        let s = self.secrets.clone();
-        tokio::task::spawn_blocking(move || s.beacon()).await.unwrap().map_err(|e| e.to_string())
+        let (s, marks) = (self.secrets.clone(), marks.to_vec());
+        let (seq, merged) = tokio::task::spawn_blocking(move || {
+            let seq = s.beacon()?;
+            let mut merged = Vec::new();
+            for m in marks.into_iter().filter(|m| m.product == roll_secrets::region::SPOOL_PRODUCT) {
+                s.note_spool_mark("us-west-2", &m.node, m.batch)?;
+                merged.push(roll_region::spool::Mark { batch: s.spool_merged("us-west-2", &m.node)?, ..m });
+            }
+            Ok::<_, roll_secrets::Error>((seq, merged))
+        })
+        .await
+        .unwrap()
+        .map_err(|e| e.to_string())?;
+        Ok(roll_region::Beacon { seq, merged: Some(merged) })
     }
 }
 
@@ -854,14 +867,17 @@ impl Regions {
         let opts = Options { keyring: Ok(common::keyring()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, clouds: None, workloads: None, gateways: None };
         let reader = Arc::new(Secrets::new(replica, ws.clone(), opts).unwrap());
         assert!(reader.read_only() && !home.read_only());
+        let mut writers = Vec::new();
         if let Some(store) = &spool {
-            reader.set_spool(Arc::new(roll_region::spool::Writer::start(store.clone(), spool_keys(), roll_secrets::region::SPOOL_PRODUCT, "us-west-2", "node-1").unwrap()));
+            let w = Arc::new(roll_region::spool::Writer::start(store.clone(), spool_keys(), roll_secrets::region::SPOOL_PRODUCT, "us-west-2", "node-1").unwrap());
+            reader.set_spool(w.clone());
+            writers.push(w);
         }
         let link = Arc::new(LinkToHome { router: roll_secrets::router(home.clone()), secrets: home.clone(), down: Default::default(), forwarded: Default::default(), seen: Default::default() });
         let (clock, offset) = test_clock();
         let r = reader.clone();
         let replica: roll_region::Replica = Arc::new(move || r.beacon().map_err(|e| e.to_string()));
-        let region = Arc::new(roll_region::Region::new("us-west-2", link.clone(), replica).clock(clock));
+        let region = Arc::new(roll_region::Region::new("us-west-2", link.clone(), replica).clock(clock).spools(writers));
         region.poll().await;
         let app = roll_region::layer(roll_secrets::router(reader), region.clone(), roll_secrets::region::served);
         Regions { dir, ws, project, home, spool, link, region, app, frozen, clock: offset }
@@ -1078,6 +1094,33 @@ async fn a_spool_batch_edited_or_missing_is_reported_and_never_appended() {
     r.home.sweep_audit_chain(i64::MAX / 2).unwrap();
     let v = r.home.verify_audit(&r.project, Default::default(), &Caller::operator()).unwrap();
     assert!(v.ok, "the breaks are rows on the chain, not breaks in it: {v:?}");
+}
+
+/// A node's newest batches deleted, with nothing after them: the home kept the node's high-water
+/// mark from its beacon ask, so the merge reports them missing, and the project's chain says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nodes_newest_batches_deleted_after_the_home_heard_of_them_are_missing() {
+    let spool = scratch();
+    let r = Regions::spooled(Arc::new(roll_region::spool::Dir::new(spool.path()).unwrap())).await;
+    const REVEAL: &str = "/environments/production/secrets/DB_URL/value";
+    assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
+    assert_eq!(r.merge().batches, 1);
+    for _ in 0..2 {
+        assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
+    }
+    // The node's next beacon ask tells the home it stored batch 3; then 2 and 3 go.
+    r.region.poll().await;
+    let b = batches(spool.path());
+    assert_eq!(b.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2, 3]);
+    for (_, path) in &b[1..] {
+        std::fs::remove_file(path).unwrap();
+    }
+    let m = r.merge();
+    let whys: Vec<(u64, u64, &str)> = m.breaks.iter().map(|b| (b.batch, b.through, b.why.as_str())).collect();
+    assert_eq!(whys, [(2, 3, "missing")]);
+    assert_eq!(r.merge().breaks.len(), 0, "reported once");
+    let gaps = r.rows("audit.spool_gap");
+    assert!(gaps.len() == 1 && gaps[0].summary.contains("batches 2–3"), "{gaps:?}");
 }
 
 /// A store the test holds shut: a put waits until it's opened, or fails while it's down.
