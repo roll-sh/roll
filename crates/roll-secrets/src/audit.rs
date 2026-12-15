@@ -840,52 +840,52 @@ impl Secrets {
 
     /// The home: merge one read region's spooled rows into the chains (`secrets:spool-merge:<region>`,
     /// one node at a time), and delete merged batches past their keeping.
+    /// A merge that stops early is an error, after its state is noted (what waits, for the reseal:
+    /// spool_drain.rs).
     pub fn merge_spool(&self, reader: &roll_region::spool::Reader) -> Result<roll_region::spool::Merged> {
         let keep = self.db.now_ms()? - roll_region::spool::KEEP_MERGED.as_millis() as i64;
-        let res = roll_region::spool::merge(reader, &SpoolSink(self), Some(keep));
+        let m = roll_region::spool::merge(reader, &SpoolSink(self), Some(keep));
         let at = code_sql::now_ms();
-        let round = match &res {
-            Ok(m) => serde_json::json!({ "at": at, "batches": m.batches, "rows": m.rows, "breaks": m.breaks.len(), "deleted": m.deleted }),
-            Err(e) => serde_json::json!({ "at": at, "error": e }),
-        };
-        self.spool_rounds.lock().unwrap_or_else(|e| e.into_inner()).insert(reader.region.clone(), round);
-        for b in res.as_ref().map(|m| m.breaks.as_slice()).unwrap_or_default() {
+        let round = serde_json::json!({ "at": at, "batches": m.batches, "rows": m.rows, "breaks": m.breaks.len(), "deleted": m.deleted, "error": m.error });
+        self.spool_home.rounds.lock().unwrap_or_else(|e| e.into_inner()).insert(reader.region.clone(), round);
+        for b in &m.breaks {
             tracing::error!(region = %b.region, node = %b.node, batch = b.batch, through = b.through, why = b.why.as_str(), "a spool batch wasn't appended: {}", b.why.detail());
         }
-        res.map_err(Error::Internal)
+        self.note_drain(&reader.region, &m)?;
+        match &m.error {
+            Some(e) => Err(Error::Internal(e.clone())),
+            None => Ok(m),
+        }
     }
 
-    /// `GET /v1/secrets/health`'s `region.spool`: in a read region this node's writer; at the home
-    /// each region's nodes merged so far, the last merge, and the breaks found. `None` where
-    /// there's no spool.
-    pub(crate) fn spool_health(&self) -> Result<Option<serde_json::Value>> {
-        if let Some(w) = self.spool.get() {
-            return Ok(Some(serde_json::json!({ "writer": w.status().json() })));
+    /// `GET /v1/secrets/health`'s `region.spool`, and whether every read region's spool is drained
+    /// under the current key (spool_drain.rs): in a read region this node's writer; wherever
+    /// regions spool, each one's nodes merged lately, its last merge, what waits, whether it's
+    /// drained, and the breaks found. `None` (and drained) with one region.
+    pub(crate) fn spool_health(&self) -> Result<(Option<serde_json::Value>, bool)> {
+        let drains = self.spool_drains()?;
+        let writer = self.spool.get().map(|w| w.status().json());
+        if drains.is_empty() {
+            return Ok((writer.map(|w| serde_json::json!({ "writer": w })), true));
         }
-        let rounds = self.spool_rounds.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if rounds.is_empty() {
-            return Ok(None);
-        }
-        let cursors: Vec<(String, String, i64, i64)> = self.db.read(|c| c.query("SELECT region, node, batch, merged_at FROM audit_spool_cursors ORDER BY region, node", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
+        let (regions, drained) = self.drain_health(&drains)?;
         let breaks: Vec<serde_json::Value> = self.db.read(|c| {
             c.query("SELECT region, node, batch, through, why, at FROM audit_spool_breaks ORDER BY at DESC LIMIT 50", (), |r| {
                 Ok(serde_json::json!({ "region": r.get::<_, String>(0)?, "node": r.get::<_, String>(1)?, "batch": r.get::<_, i64>(2)?, "through": r.get::<_, i64>(3)?, "why": r.get::<_, String>(4)?, "at": r.get::<_, i64>(5)? }))
             })
         })?;
-        let regions: serde_json::Map<String, serde_json::Value> = rounds
-            .into_iter()
-            .map(|(region, last)| {
-                let nodes: Vec<serde_json::Value> = cursors.iter().filter(|c| c.0 == region).map(|(_, node, batch, at)| serde_json::json!({ "node": node, "batch": batch, "merged_at": at })).collect();
-                (region, serde_json::json!({ "nodes": nodes, "last_merge": last }))
-            })
-            .collect();
-        Ok(Some(serde_json::json!({ "regions": regions, "spool_broken": breaks })))
+        let since = drained.then(|| self.keys.as_ref().ok().map(|k| k.current_id().to_string())).flatten();
+        let mut out = serde_json::json!({ "regions": regions, "spool_broken": breaks, "drained_since": since });
+        if let Some(w) = writer {
+            out["writer"] = w;
+        }
+        Ok((Some(out), drained))
     }
 }
 
 /// The home's side of merging a region's spool ([`roll_region::spool::Sink`]): each batch's rows
 /// appended to their projects' chains with the cursor's move, in one transaction.
-struct SpoolSink<'a>(&'a Secrets);
+pub(crate) struct SpoolSink<'a>(pub(crate) &'a Secrets);
 
 /// Keys a read region read: (secret id, its project's path) pairs, by whom, and when.
 type Read = (Vec<(String, String)>, String, i64);
@@ -916,12 +916,6 @@ fn spooled(region: &str, rows: &[serde_json::Value]) -> Spooled {
         }
     }
     out
-}
-
-/// A break's reason, as `audit_spool_breaks.why` holds it.
-fn why_of(s: &str) -> Option<roll_region::spool::Why> {
-    use roll_region::spool::Why;
-    [Why::Missing, Why::Edited, Why::Replayed, Why::Unlinked, Why::TooLarge, Why::Malformed].into_iter().find(|w| w.as_str() == s)
 }
 
 impl roll_region::spool::Sink for SpoolSink<'_> {
@@ -957,7 +951,7 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
             let unnoted: Vec<Unnoted> = c.query("SELECT batch, through, why FROM audit_spool_breaks WHERE region = ? AND node = ? AND noted = 0 AND batch < ? ORDER BY batch", params![region, node, n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let gaps: Vec<AuditEntry> = unnoted
                 .iter()
-                .filter_map(|(b, t, why)| Some(gap_entry(&roll_region::spool::Break { region: region.to_string(), node: node.to_string(), batch: *b as u64, through: *t as u64, why: why_of(why)? }, now)))
+                .filter_map(|(b, t, why)| Some(gap_entry(&roll_region::spool::Break { region: region.to_string(), node: node.to_string(), batch: *b as u64, through: *t as u64, why: roll_region::spool::Why::of(why)? }, now)))
                 .collect();
             for (project, entries) in &got.audit {
                 let told = if before.contains(project) { Vec::new() } else { gaps.clone() };

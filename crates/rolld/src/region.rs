@@ -211,8 +211,19 @@ pub fn start_spools(settings: &Settings, keys: &roll_keyring::DeploymentKeys, no
 /// The home: merge every read region's spool into roll secrets' chains and roll-access's, once a
 /// second, one node at a time per region and product (`secrets:spool-merge:<region>`,
 /// `access:spool-merge:<region>`).
+///
+/// Every home node knows the regions (each one's spool holds the reseal back until it's drained,
+/// whichever node merges it), and a region the operator retires through roll secrets is retired in
+/// roll-access's spool too.
 pub fn merge_spools(settings: &Settings, keys: &roll_keyring::DeploymentKeys, secrets: Arc<roll_secrets::Secrets>, access: Arc<roll_access::Access>, cluster: Arc<roll_cluster::Cluster>) -> anyhow::Result<()> {
     let keys = roll_region::spool::SpoolKeys::derive(keys);
+    let regions: Vec<String> = settings.spools.iter().map(|(r, _)| r.clone()).collect();
+    secrets.set_spool_regions(regions.clone());
+    access.store.set_spool_regions(regions);
+    {
+        let access = access.clone();
+        secrets.on_region_retire(Arc::new(move |region, by| access.retire_spool_region(region, by).map_err(|e| e.to_string())));
+    }
     for (region, config) in &settings.spools {
         let store: Arc<dyn roll_region::spool::Store> = Arc::new(SpoolObjects::open(config)?);
         let reader = |product: &str| roll_region::spool::Reader { store: store.clone(), keys: keys.clone(), product: product.into(), region: region.clone() };
@@ -231,7 +242,7 @@ pub fn merge_spools(settings: &Settings, keys: &roll_keyring::DeploymentKeys, se
                         tracing::warn!(region = %region, error = %e, "merging roll secrets' spool");
                     }
                     if c.singleton(&format!("access:spool-merge:{region}"))
-                        && let Err(e) = a.store.merge_spool(&r.1)
+                        && let Err(e) = a.merge_spool(&r.1)
                     {
                         tracing::warn!(region = %region, error = %e, "merging roll-access's spool");
                     }

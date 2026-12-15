@@ -113,6 +113,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route("/v1/secrets/issuer/rotate", post(rotate_issuer))
         .route("/v1/secrets/audit/jwks", get(audit_jwks))
         .route("/v1/secrets/audit/key/rotate", post(rotate_audit_key))
+        .route("/v1/secrets/regions/{region}/retire", post(retire_region))
         .route(&format!("{P}/audit"), get(audit))
         .route(&format!("{P}/events"), get(events))
         .route(&format!("{P}/notifications"), get(notifications).post(create_notification))
@@ -1549,6 +1550,11 @@ async fn audit_jwks(State(s): S) -> crate::Result<Response> {
 async fn rotate_audit_key(State(s): S, Who(c): Who, b: Bytes) -> crate::Result<Response> {
     let pull = pull(&b)?;
     Ok(ok(blocking(s, move |s| s.rotate_audit_key(pull.as_deref(), &c)).await?))
+}
+
+/// A read region gone for good stops holding a key rotation back (the operator's; spool_drain.rs).
+async fn retire_region(State(s): S, Who(c): Who, Path(region): Path<String>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.retire_region(&region, &c)).await?))
 }
 
 async fn cloud_accounts(State(s): S, Who(c): Who, Path(project): Path<String>) -> crate::Result<Response> {

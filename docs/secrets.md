@@ -1341,9 +1341,42 @@ layer, table read or background work.
   batches touched (roll-access: a `spool_gap` row in its log). The node's next good batch is
   appended after it, so one bad object doesn't hide every later read.
 - **Health.** `GET /v1/secrets/health` gains `region.spool`: in a read region the node's writer
-  (`node`, `batches` stored, rows `pending`, rows `refused`, the last `error`); at the home each
-  region's nodes and the batch each was merged to, its `last_merge`, and `spool_broken`. Absent with
-  one region.
+  (`node`, `batches` stored, rows `pending`, rows `refused`, the last `error`); wherever regions
+  spool, `regions` (each read region named by `ROLL_REGION_SPOOL`, or that ever merged): its
+  `nodes` merged in the last 7 days and the batch each was merged up to, `merged_at` (the last merge
+  that took everything it found), `error` (why the last one stopped), `waiting` (what the last merge
+  that could list the spool left: `batches`, `oldest_at` (when the oldest was sealed),
+  `not_current` (MACed under a key other than the current one), `unread` (not opened, so of
+  unknown key and age)), `old_key_nodes` (runs still writing under an older key), `drained`,
+  `waiting_on` (why it isn't) and `retired`; then `spool_broken`, and `drained_since` (the current
+  key's id once every region is drained, else null; below). `last_merge` is the merging node's own.
+  The merger keeps each region's state in `audit_spool_regions` (written when it changes, or once
+  a minute), so every home node answers the same. Absent with one region.
+- **Key rotation waits for the spools.** A batch is MACed under the key its node sealed with, and
+  the home checks it with the current, previous and next keys: drop `ROLL_SECRET_KEY_PREVIOUS`
+  while a batch MACed under it waits and that batch is a break (`edited`), its reads' audit rows
+  never reaching the chain. So roll secrets' `"resealed": "all"` (and roll-access's reseal `all`
+  in `GET /v1/access/checkup`, whose `reseal.spool` names the regions it waits on) also needs every
+  read region's spool **drained** under the current key (`roll_region::drain`): its last merge ran
+  under the current key, took everything it found and finished within the last 5 minutes, left
+  nothing waiting, and no node of the region still writes under another key (a run whose last
+  merged batch was MACed under one counts as writing for 5 minutes after that merge, unless a newer
+  run of the same node merged since, as a node restarted onto the new key's does). A read-region
+  node still on the old key that has written nothing for 5 minutes isn't seen (it writes no
+  heartbeat): finish the rotation's second step on every region's nodes before waiting for `"all"`.
+- **A region gone for good.** A read region that never merges again (its store unreachable, its
+  nodes gone) is never drained, and health names it (`waiting_on`, `error`, `waiting`). The
+  operator retires it: `POST /v1/secrets/regions/{region}/retire` (the operator's alone, never a
+  grant's). It's refused (409) while the region's spool merged within the last 5 minutes (one that
+  merges drains on its own), so a live region is never written off. It reports what wasn't merged
+  as a gap: a `retired` break in `spool_broken` per node with batches known to wait (first through
+  last) or merged in the last 5 minutes (from the batch after its cursor), an `audit.spool_gap`
+  row where that node's batches went, and an `audit.spool_retire` row in every project's log naming
+  them (roll-access: a `spool_gap` row per node and a `spool_retired` row in its log). The region
+  then stops holding the reseal back. Merging goes on: if the region comes back, its batches merge
+  then, and from its first whole merge after the retirement its own state decides again. A region
+  dropped from `ROLL_REGION_SPOOL` while it held batches still holds the reseal back (its state is
+  kept) until it's retired.
 - **Values and revocation (phase 2's bound, until the ledger).** The design bounds revocation with
   phase 3's deny ledger; phase 2 has none, and decides every local read on the replica's grants,
   sessions and memberships. So a read region serves values only while its replica is within
@@ -1370,8 +1403,6 @@ layer, table read or background work.
 - A merged roll-access row doesn't name its region (its canonical form is unchanged); its gap rows
   do, in their arguments. A new network a token is used from in a read region isn't told (its use
   is merged as a last use only).
-- `ROLL_SECRET_KEY_PREVIOUS` may go only once every spool has been merged past the rotation:
-  health's `resealed` doesn't wait for that yet, so check each region's `last_merge` first.
 - A batch missing from the end of a node's run (nothing after it) can't be told from one not yet
   written.
 - Gateways' connections, live links, dynamic credentials and every other product stay at the home.
@@ -1520,7 +1551,11 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   digest keys' data keys. Each seal records which deployment key made it (its id), and health
   counts those, opening nothing and writing nothing: roll secrets is done with the previous key
   once `GET /v1/secrets/health` reports `"resealed": all`. A data key written before roll recorded
-  the id counts as not resealed until the sweeper has opened it once. roll apps, roll accounts and
+  the id counts as not resealed until the sweeper has opened it once. In several regions `"all"`
+  also waits until every read region's spool has merged what was MACed under the previous key
+  (`region.spool.drained_since`; "In several regions", "Key rotation waits for the spools"), and
+  roll-access's reseal waits the same way for its spooled rows: a region gone for good is
+  retired instead. roll apps, roll accounts and
   roll code reseal their own, on one sweep (`roll_keyring::reseal`): a few pages of 250 a minute,
   each page one write that replaces a value only while it's the one it read, with a cursor per
   current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
@@ -10199,7 +10234,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, rekeying, rekey_stuck: {project, why, retry_at}[], issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `rekeying`: projects still re-encrypting after a data key rotation; `rekey_stuck`: those whose last turn got nowhere, waiting to be tried again ("Taking turns"); `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`) |
+| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, rekeying, rekey_stuck: {project, why, retry_at}[], issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `rekeying`: projects still re-encrypting after a data key rotation; `rekey_stuck`: those whose last turn got nowhere, waiting to be tried again ("Taking turns"); `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`; `region.spool`, in several regions: each read region's spool and whether it's drained, `resealed` being `"all"` only once every one is ("In several regions")) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
@@ -10397,6 +10432,7 @@ isn't in the workspace is 404.
 | `PUT /v1/secrets/policy` | `{production_approvals?, leaks_rotate?, sync_kinds?, no_stored_cloud_keys?, max_token_days?, no_breakglass?, step_up_protected?}` | `Guardrails` (the operator's, or an admin account's): replaces the policy, a field left out having no floor; 400 for an unknown sync kind or a number out of range; audited in every project as `policy.set`. A write below a floor anywhere else answers 403 naming it |
 | `POST /v1/secrets/issuer/rotate` | `{now?, retire?}` | `{kid, signs_from, pulled}` (the operator's): the next issuer key, published now, signing two days later; the one already waiting, if any. `{now: true, retire: kid}` (both or neither): a new key signs now and `kid` leaves the JWKS at once (`pulled`), and the digest keys' `legacy` list. A `kid` the schedule retired already is only pulled (`kid` and `signs_from` null): off the `legacy` list. 404 for a kid that isn't roll's, 409 for one pulled already |
 | `GET /v1/secrets/audit/jwks` | | `{keys, legacy, pulled}` (public): the audit log's digest keys (Ed25519 JWKs, retired ones too, never pulled ones), the issuer keys whose legacy digests count (RSA JWKs), and `[{kid, pulled_at}]` for keys pulled in an emergency, either kind. What `audit verify --file` takes |
+| `POST /v1/secrets/regions/{region}/retire` | | `{region, retired_at, gap: {node, batch, through}[], access}` (the operator's): a read region gone for good stops holding a key rotation's `"resealed": "all"` back; what its nodes hadn't merged is reported as a gap (`retired` breaks, `audit.spool_gap` and `audit.spool_retire` rows; roll-access's in `access`). 409 while its spool merged in the last 5 minutes; 404 for a region that spools nowhere here; `already: true` for one retired that hasn't merged since ("In several regions") |
 | `POST /v1/secrets/audit/key/rotate` | `{now?, retire?}` | `{kid, pulled, signed}` (the operator's): a new digest key signs now and the previous one retires. `{now: true, retire: kid}` (both or neither): `kid` is pulled too, and every project's chain is signed under the new key before the answer (`signed`, how many); 404 for a kid not roll's or pulled already |
 | `GET /cas` | | `Ca[]` (`read` on the project; certificates, never keys) |
 | `POST /cas` | `{name, domains, allow_ip?, max_days?, environments?, intermediate?}` | 201 `Ca` (`admin`): `{id, name, certificate, status, intermediate, csr?, ca_chain?, unconstrained, generation, cross_signed?, previous?, domains, allow_ip, max_days, environments?, created_at, created_by}` (`unconstrained`: installed without name constraints, `PUT …/chain`); an intermediate is `pending` with an empty `certificate` and its `csr` |
