@@ -241,7 +241,7 @@ pub struct SlowerRoute {
     /// the time went. `None` when no span of it did (or main's spans aren't on this node).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grew: Option<GrewSpan>,
-    /// The project's budget for it (`github.budget.routes`), when its p50 is over it.
+    /// The project's budget for it (`checks.budget.routes`), when its p50 is over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_ms: Option<u64>,
 }
@@ -579,7 +579,7 @@ pub struct Preview {
     /// How much its page differs from the project's preview of the default branch (`GET
     /// …/screenshot?base=1` is that one's), when the project has one.
     pub base_change: Option<BaseChange>,
-    /// The project's other pages (`github.pages`) at the latest screenshot.
+    /// The project's other pages (`checks.pages`) at the latest screenshot.
     pub pages: Vec<PageCheck>,
     /// Whether how its pages look against the baseline was accepted (`github.visual_review`).
     pub visual_review: Option<VisualReview>,
@@ -656,7 +656,7 @@ pub struct Preview {
     pub last_active_at: i64,
     pub expires_at: Option<i64>,
     pub created_by: String,
-    /// roll keeps it to compare changes with (`github.baseline`).
+    /// roll keeps it to compare changes with (`checks.baseline`).
     pub baseline: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -1131,12 +1131,12 @@ pub struct PageSpeed {
     /// Its cumulative layout shift (the largest session window, as Core Web Vitals counts it).
     #[serde(default)]
     pub cls: Option<f64>,
-    /// The project's endpoints (`github.endpoints`), timed in the same session.
+    /// The project's endpoints (`checks.endpoints`), timed in the same session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<EndpointTime>,
 }
 
-/// One endpoint's time (`github.endpoints`): the median of 10 GETs after one to warm up, and the
+/// One endpoint's time (`checks.endpoints`): the median of 10 GETs after one to warm up, and the
 /// last one's status (0: no answer).
 #[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 pub struct EndpointTime {
@@ -1307,7 +1307,7 @@ pub struct VisualChange {
     pub phone_percent: Option<f64>,
 }
 
-/// Another page of the first service (`github.pages`): what went wrong while it loaded, how much
+/// Another page of the first service (`checks.pages`): what went wrong while it loaded, how much
 /// it changed since the screenshot at `since`, and how much it differs from the baseline's.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PageCheck {
@@ -1577,13 +1577,13 @@ pub use code_control::model::UNTAKEN_STORIES;
 /// One page of a visual review.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PageReview {
-    /// `""`: the first page (at both widths); else another page's (`github.pages`).
+    /// `""`: the first page (at both widths); else another page's (`checks.pages`).
     pub path: String,
     /// How much it differs from the baseline's.
     pub percent: f64,
     pub by: Option<String>,
     pub at: Option<i64>,
-    /// It moves by itself: the difference may be only that (`github.hide` names what moves).
+    /// It moves by itself: the difference may be only that (`checks.hide` names what moves).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unstable: bool,
     /// Its change's group (Percy's grouped diffs): the pages it shares one with changed the
@@ -1634,7 +1634,7 @@ pub struct Replay {
     /// serve and kept writes weren't replayed. `None` when it ran on copies.
     #[serde(default)]
     pub copies_error: Option<String>,
-    /// How its sign-in went, where the project has one (`replay_login`, or `github.login`, which
+    /// How its sign-in went, where the project has one (`replay_login`, or `checks.login`, which
     /// a replay can't take). `None`: the project has none.
     #[serde(default)]
     pub sign_in: Option<ReplaySignIn>,
@@ -1796,7 +1796,7 @@ pub struct BaseChange {
     pub seo_added: Option<u32>,
     /// Broken links its first page has that the branch's didn't.
     pub links_added: Option<u32>,
-    /// Its API's operations against the branch's (`github.openapi`): added, and removed (what
+    /// Its API's operations against the branch's (`checks.openapi`): added, and removed (what
     /// a caller of main's would find gone).
     pub api: Option<TextDiff>,
     /// What it breaks inside the operations both keep (`openapi::breaking`).
@@ -1806,7 +1806,7 @@ pub struct BaseChange {
     /// nothing compared, said so rather than nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub api_unread: bool,
-    /// Its endpoints' times against the branch's (`github.endpoints`).
+    /// Its endpoints' times against the branch's (`checks.endpoints`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<EndpointAgainst>,
 }

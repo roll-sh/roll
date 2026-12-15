@@ -4,6 +4,26 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-15 18:30 CET.** The eighty-third review is done (#2713 to #2787, read together), and every finding from it is fixed on main. Step-up now covers writes, and key rotation waits for read regions' audit spools. Since #2788:
+- #2789: the injector shares a group with a pod's containers only when the pod asks (`file-group`, or an explicit `containers` list). A container that already mounts one of the injector's volume names is refused.
+- #2790: SPDX SBOMs for every release asset and image, built from the crates compiled into the shipped binary (`cargo auditable` plus syft) and attested. release-cli's actions are pinned, and tag builds no longer use the Rust cache.
+- #2806: step-up for writes, decided for roll apps and MCP. In an environment that asks for step-up, every value change (set, delete, import, promote into, rollback, restore, applying a change request) needs a fresh session. So do opening a secret request and renaming the environment, which would otherwise route around it.
+- #2812: rotation's `"all"` waits for every read region's spool to drain, and for its nodes to stop writing under the old key. A dead region is retired by the operator, and its unmerged batches are recorded as a gap.
+- #2819, the 83rd's fixes, all for read regions (multi-region is off unless `ROLL_REGION` is set, and no deployment runs one):
+  - High: a read region dropped token-abuse alerts (decoys, new networks, unusual requests). Those requests now go home.
+  - Medium: an `ask` answered 500 (now forwarded home); deleting a node's newest spool batches left no gap (now a high-water mark, and values pause once merges lag 60 s); bodies were buffered before a hop was authenticated (headers checked first, streamed under a semaphore).
+  - Low: one seal per batch, a physical-standby check at start, `/internal/` 404, counted drops, wider gap rows.
+
+Gates: a `systemd-run --user` unit allows 1024 open files, and roll-access's tests fail there with "Too many open files". Every gate unit now runs with `LimitNOFILE=65536`. The earlier red roll-access runs on #2764 and #2787 were this.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.** They decide what runs, and what it costs, on AWS.
+2. Serving reads through a home outage, and promoting a read region (L). This builds on phase 3.
+3. Read-your-writes across regions: writes return `X-Roll-Seq`, and a region waits or forwards while behind (S–M).
+4. Agent templates: a command or signal after each render, several template/output pairs, `range` over a folder's keys (M).
+5. EST: one-time enrolment codes by default, and mTLS proof through a trusted TLS-terminating proxy (M); then SCEP and CMP for Intune and Jamf fleets (L).
+6. The eighty-fourth review (cold, read only): #2789 to #2819.
+
 **State, 2026-12-15 08:00 CET.** Every finding of the eighty-second review is fixed on main, the read-then-write-back race in key rotation is closed for every product, and multi-region phases 1 and 2 are built (off unless `ROLL_REGION` is set). Since #2707:
 - #2709 and #2713, the 82nd's fixes:
   - **High:** step-up now asks for a recent sign-in when someone makes, edits or forces anything that later reveals at their rights (syncs, `bind_ref`, placeholders, exports, gateways; `Caller::need_registration`).
