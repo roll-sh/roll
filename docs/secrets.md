@@ -738,6 +738,10 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   | `path` | the folder a read that names none reads (default `/`) |
   | `prefetch` | `ENV:PATH,…` read before the app starts (default the environment's `path`) |
   | `write` | `dotenv` or `json`: the folder also as a file (below) |
+  | `template` | the file rendered from this template instead (below; 16 KiB at most) |
+  | `template-configmap` | the template from a ConfigMap in the pod's namespace, `NAME/KEY` |
+  | `template-output` | the rendered file's name in `/run/roll` (default `secrets`) |
+  | `file-group` | the group (a GID) the agent's files are shared through when its containers run as different users (default the pod's `fsGroup`; below) |
   | `containers` | which containers get the agent (default every one, init containers too) |
   | `run-as-user` | the sidecar's user, when the pod's `securityContext` names none |
   | `port` | the agent's port on 127.0.0.1 (default 2773) |
@@ -747,8 +751,9 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   Each is checked strictly, and so is the pod: an annotation the injector doesn't know, a value
   that doesn't parse, `containers` naming a container the pod hasn't got, a container already
   mounting `/run/roll` or setting the variables below, a container or volume already named as the
-  injector's (`roll-secrets-agent`, `roll-secrets-oidc`), or containers that run as different users.
-  Each is a denied admission whose message names the annotation or field (`secrets.roll.sh/port: a
+  injector's (`roll-secrets-agent`, `roll-secrets-oidc`, `roll-secrets-template`), `write` with a
+  template or both kinds of template, or containers that run as different users with no group to
+  share the agent's files through (below). Each is a denied admission whose message names the annotation or field (`secrets.roll.sh/port: a
   port, 1–65535 (got "99999")`), never a pod half injected.
 - **A native sidecar.** The agent is the first init container, with `restartPolicy: Always`, so it
   starts before the app (and before the app's own init containers, which can read too) and runs
@@ -772,13 +777,39 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   `run-as-user` (the app's image's user), else it's denied saying so. The sidecar drops every
   capability, has a read-only root filesystem and `RuntimeDefault` seccomp, and runs as non-root
   unless the app runs as root.
+- **Containers of different users** share the agent's files through a group, as Vault Agent
+  Injector's do: the group `file-group` names, else the pod's `fsGroup`. The sidecar runs as the
+  `run-as-user` annotation's user, else the pod's `runAsUser`, else the first container's, and
+  writes the token file and its file `0640`, owned by that user and the group (`roll secrets agent
+  --file-group GID --file-mode 0640`). Every container it serves that runs as another user must
+  have the group: the pod's `fsGroup` or one of its `supplementalGroups` (every container gets
+  those), or the container's own `runAsGroup`; one without it is denied, naming it. The sidecar
+  gets the group as its own `runAsGroup` when the pod doesn't give it to every container. A pod
+  whose containers run as different users with no group at all is denied, saying how to share one.
+  Containers of one user keep `0600` even with an `fsGroup`, unless `file-group` asks.
+  **Anything running with the group can read the token, and so ask the agent for every value it
+  can read**, and read the file's values: every container of the pod with its `fsGroup` or
+  `supplementalGroups`, not only those the agent serves (`containers`). Share a group only among
+  containers you'd give the values to; to keep one out, give the pod no `fsGroup` and give the
+  group only to the containers that read (`runAsGroup`). The volume stays an in-memory `emptyDir`
+  mounted by the sidecar and the containers it serves only.
 - **A file, for apps that read only one** (`write`), as Vault's templates are mostly used: the agent
   also writes its folder to `/run/roll/secrets.env` (dotenv, quoted as every `.env` roll writes) or
   `/run/roll/secrets.json`, `ROLL_SECRETS_FILE` in the app's environment, and writes it again (a new
-  file renamed over it, 0600) when the folder's digest moves (`roll secrets agent --write`, ["A
-  local agent"](#a-local-agent)). The app reads it as it is when it reads it: a process that
-  loaded it at start keeps those values until it reads it again. It's in the memory volume, so
-  nothing reaches the node's disk.
+  file renamed over it, 0600, or 0640 in the shared group) when the folder's digest moves (`roll
+  secrets agent --write`, ["A local agent"](#a-local-agent)). The app reads it as it is when it
+  reads it: a process that loaded it at start keeps those values until it reads it again. It's in
+  the memory volume, so nothing reaches the node's disk.
+- **A template** (`template`, or `template-configmap: NAME/KEY`) renders the file instead, as Vault
+  Agent's templates do: `--template` (["A local agent"](#a-local-agent): `{{ .KEY }}`, `{{ .KEY |
+  json }}`…, keys of the agent's own folder only), to `/run/roll/<template-output>` (default
+  `/run/roll/secrets`), `ROLL_SECRETS_FILE` in the app's environment. An inline template reaches
+  the sidecar as a downward API file of the pod's own annotation, a ConfigMap's as a `configMap`
+  volume of that one key (any ConfigMap in the pod's namespace, as the pod could mount itself),
+  either read-only at `/run/roll-template` in the sidecar only; the rendered file goes in the memory
+  volume. The injector doesn't parse the template: a tag that doesn't parse, or a key the folder
+  hasn't got, stops the agent at start with a message naming it (its log, `kubectl logs -c
+  roll-secrets-agent`), so the pod doesn't start.
 - **Idempotent.** The injector marks a pod it changed (`secrets.roll.sh/injected`); a pod with the
   mark and the sidecar (a reinvocation, a copy of an injected pod) is left as it is, and a pod
   re-created by its controller is a new pod from its template, injected once. A pod with the mark
@@ -805,7 +836,9 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   sees one).
 
 The webhook's tests (`injector_test.go`, AdmissionReview fixtures in `testdata/`): the exact patch
-and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, and the TLS
+and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, containers
+of different users sharing through the pod's `fsGroup` (the exact patch, with a ConfigMap's
+template), an annotation's group and an inline template, and denied with no group, and the TLS
 bootstrap against a fake API server. The steps: [The
 injector](secrets/platforms.md#the-injector).
 ## AWS Lambda
@@ -900,6 +933,31 @@ to install. An app moves between it and the Lambda extension unchanged:
   are in the file in the clear: put it in memory (a tmpfs, a Kubernetes `emptyDir` with `medium:
   Memory`, as [the injector](#a-kubernetes-injector) does). `/health` answers 503 (`writing`) until
   the file is written.
+- **A template** (`--template FILE` with `--write OUT`), as Vault Agent's and Infisical's agent's
+  templates are used: `OUT` is `FILE` rendered instead of dotenv or JSON, and rendered again each
+  time the folder changes, as above. `FILE` is read once, at start (64 KiB at most, UTF-8). Its tags
+  are `{{ .KEY }}`, the value of `KEY` in the agent's own folder as it is, and `{{ .KEY | filter
+  }}`, the value escaped for where it goes, filters applied left to right: `json` (a JSON string,
+  quoted), `yaml` (a YAML double-quoted scalar, every control character and line separator
+  escaped), `shell` (a single-quoted shell word), `dotenv` (quoted as every `.env` roll writes) and
+  `base64`. That's all of it: no conditions, loops or functions, and nothing that reads a file or
+  the environment or runs anything, so a template can only arrange the folder's values. Every `{{`
+  opens a tag, and a tag that doesn't parse stops the agent at start, naming its line. A key the
+  folder hasn't got (or that isn't given to this login) is an error at start, where the agent
+  exits naming it, and at every render after, where the file keeps what it had and the agent says
+  which key on stderr: never rendered empty. Names that steer programs aren't left out: the
+  template names its keys. (`roll secrets render` is the one-shot `${KEY}` filler for a config
+  file, with `roll://` references to other folders; the agent's template reads only its folder.)
+- **Sharing with a group** (Unix). The token file the agent makes and `--write`'s file are 0600,
+  for the agent's user. `--file-group GID` makes them the group's too, `0640` (`--file-mode`:
+  `0600`, `0640`, `0400` or `0440`; never writable by another, never readable by everyone), for
+  apps that run as other users with that group, as the containers of a Kubernetes pod with an
+  `fsGroup` ([the injector](#a-kubernetes-injector) does this for a pod whose containers run as
+  different users). The agent's user must be in the group. Whatever runs with the group can read
+  the token, and so ask the agent for every value its login can read, as with Vault Agent
+  Injector's shared files: name a group only its apps have. Group 0 is refused, and so is a group
+  mode without `--file-group`. On Windows both flags are refused: the files are that user's and the
+  Administrators' (as a service, `--token-reader` names who else may read the token).
 - **A probe.** `roll secrets agent --health` asks the agent on `--port` for its `/health` and exits 0
   on a 200 (`ok`, or `degraded`, whose reason it prints on stderr), else 1, for an `exec` probe (a
   sidecar's startup probe): it needs no token or login.
@@ -923,9 +981,10 @@ to install. An app moves between it and the Lambda extension unchanged:
 - **Logs** go to stderr: a line per request without its query string (`GET /secrets/DATABASE_URL 200
   1ms`), folders that changed, lease ids and roll's error messages, never a value.
 
-The token file is 0600, so the agent runs as the app's own user (or both get one `ROLL_AGENT_TOKEN`).
-As a Kubernetes sidecar, the token file sits in a volume only the pod's two containers share, and
-both run as one user so the app can read it; the kubelet's `httpGet` probes come from the node and
+The token file is 0600, so the agent runs as the app's own user (or both get one `ROLL_AGENT_TOKEN`,
+or share a group with `--file-group`). As a Kubernetes sidecar, the token file sits in a volume only
+the pod's containers share, and they run as one user, or share the pod's `fsGroup`, so the app can
+read it; the kubelet's `httpGet` probes come from the node and
 can't reach the pod's 127.0.0.1, so probe with `exec` (`roll secrets agent --health`). [The
 injector](#a-kubernetes-injector) writes all of this for a pod that asks. A systemd unit, a
 sidecar's manifest and an app's read: [A VM or a server](secrets/platforms.md#a-vm-or-a-server) and

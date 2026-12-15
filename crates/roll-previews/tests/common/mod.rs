@@ -330,7 +330,12 @@ impl Brancher for FakeData {
     async fn branch_from(&self, parent: &str, from: &str, name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
         anyhow::ensure!(self.branches.lock().contains(from), "no branch {from} to branch from");
         let id = format!("{parent}~{name}");
-        self.branches.lock().insert(id.clone());
+        // Copy-on-write: what the branch it came from holds.
+        let new = self.branches.lock().insert(id.clone());
+        let rows = self.rows.lock().get(from).cloned();
+        if let (true, Some(rows)) = (new, rows) {
+            self.rows.lock().insert(id.clone(), rows);
+        }
         self.from.lock().insert(id.clone(), from.to_string());
         Ok(Some(Branched::plain(id)))
     }
@@ -431,6 +436,9 @@ impl Brancher for FakeData {
 
 /// A deploy's variables.
 pub type Vars = Vec<(String, String)>;
+
+/// What a seed or release job writes, given its DATABASE_URL ([`FakeApps::on_seed`]).
+pub type OnSeed = Box<dyn Fn(&str) + Send + Sync>;
 
 /// What a test's page does as a screenshot run takes it: (preview, service, the run's variables).
 pub type OnShot = Box<dyn Fn(&str, &str, &Vars) + Send + Sync>;
@@ -552,6 +560,10 @@ pub struct FakeApps {
     pub fail_remove: AtomicUsize,
     /// Runs inside a deploy (an API call landing while the reconciler works).
     pub on_deploy: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Runs inside each seed or release job, with its DATABASE_URL (what it writes there).
+    pub on_seed: Mutex<Option<OnSeed>>,
+    /// How long each seed or release job takes (ms).
+    pub seed_ms: std::sync::atomic::AtomicU64,
     /// Which service each screenshot run was of.
     pub shot_services: Mutex<Vec<String>>,
     /// The same, with whose preview each was: (preview, service).
@@ -852,6 +864,13 @@ impl Apps for FakeApps {
     }
     async fn seed(&self, job: &roll_previews::ports::SeedJob) -> anyhow::Result<(i32, String)> {
         let db = job.env.iter().find(|(k, _)| k == "DATABASE_URL").map(|(_, v)| v.clone()).unwrap_or_default();
+        let ms = self.seed_ms.load(Ordering::SeqCst);
+        if ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        if let Some(f) = self.on_seed.lock().as_ref() {
+            f(&db);
+        }
         self.seeds.lock().push(db);
         *self.last_job_env.lock() = job.env.clone();
         self.seed_egress.lock().push(job.egress);

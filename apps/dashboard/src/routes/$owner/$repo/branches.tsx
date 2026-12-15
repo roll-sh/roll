@@ -1,9 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { GitBranch, Search, Tag } from "lucide-react";
+import { GitBranch, GitPullRequest, Search, Tag } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
-import { branchesHref, changesetHref, commitsHref, compareHref, newReleaseHref, releaseHref, treeHref } from "@/components/repo/paths";
+import { branchesHref, changeHref, changesetHref, commitsHref, compareHref, newReleaseHref, releaseHref, treeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { firstLine, shortId } from "@/lib/code-names";
 import { repoHead } from "@/lib/code-meta";
@@ -15,6 +15,8 @@ import { ROLL_API } from "@/lib/roll-api";
 import { DownloadLink } from "@/components/code/download-link";
 
 type Tab = "branches" | "tags";
+/** Names in version order: runs of digits by their value (`v1.10` after `v1.9`). */
+const VERSION_ORDER = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 // As the ref picker reads them.
 const isTag = (name: string) => name.startsWith("refs/tags/");
 const short = (name: string) => name.replace(/^refs\/(tags|heads)\//, "");
@@ -24,8 +26,8 @@ export const Route = createFileRoute("/$owner/$repo/branches")({
   validateSearch: (s: Record<string, unknown>): { tab?: Tab } => (s.tab === "tags" ? { tab: "tags" } : {}),
   loader: async ({ context: { repo } }) => {
     const data = await import("@/lib/repo-data");
-    const { refs, released, now } = await data.branches(repo);
-    return { refs: or404(refs), released, now };
+    const { refs, released, changes, now } = await data.branches(repo);
+    return { refs: or404(refs), released, changes, now };
   },
   head: ({ match }) => repoHead(match, match.search.tab === "tags" ? "Tags" : "Branches"),
   component: Branches,
@@ -35,7 +37,7 @@ export const Route = createFileRoute("/$owner/$repo/branches")({
 function Branches() {
   const { repo } = Route.useRouteContext();
   const { tab = "branches" } = Route.useSearch();
-  const { refs, released, now } = Route.useLoaderData();
+  const { refs, released, changes, now } = Route.useLoaderData();
   const writer = canChange(useViewer(), repo);
   const hasRelease = new Set(released);
   const [q, setQ] = useState("");
@@ -43,7 +45,8 @@ function Branches() {
   const tags = refs.filter((r) => isTag(r.name));
   const branches = refs.filter((r) => !isTag(r.name)).sort((a, b) => Number(b.name === repo.default_branch) - Number(a.name === repo.default_branch) || (b.latest?.author.time ?? 0) - (a.latest?.author.time ?? 0));
   const branchNames = new Set(branches.map((r) => r.name));
-  const list = (tab === "tags" ? [...tags].sort((a, b) => (b.latest?.author.time ?? 0) - (a.latest?.author.time ?? 0)) : branches).filter((r) => !q.trim() || short(r.name).toLowerCase().includes(q.trim().toLowerCase()));
+  // Tags newest version first (v1.10 before v1.9; every tag has a name, not every one a time read).
+  const list = (tab === "tags" ? [...tags].sort((a, b) => VERSION_ORDER.compare(short(b.name), short(a.name))) : branches).filter((r) => !q.trim() || short(r.name).toLowerCase().includes(q.trim().toLowerCase()));
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
@@ -70,6 +73,12 @@ function Branches() {
                 {short(r.name)}
               </Link>
               {r.name === repo.default_branch && <span className="shrink-0 rounded bg-fg/[0.08] px-1.5 py-px text-[10.5px] text-muted">default</span>}
+              {!isTag(r.name) && changes[r.name] && (
+                // Its open pull request (a pushed branch opens one).
+                <Link href={changeHref(full, changes[r.name].number)} title={changes[r.name].title} className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line px-1.5 py-px text-[11.5px] text-muted hover:border-line-2 hover:text-fg">
+                  <GitPullRequest className="size-3.5" strokeWidth={1.5} />#{changes[r.name].number}
+                </Link>
+              )}
               {r.latest ? (
                 <span className="flex min-w-0 flex-1 items-center gap-2 text-muted max-sm:basis-full">
                   <Portrait name={r.latest.author.name} size={18} />
@@ -111,7 +120,8 @@ function Branches() {
               </Link>
               {/* Its files without git (GitHub's per-branch and per-tag Download ZIP). */}
               <DownloadLink
-                href={`${ROLL_API}/v1/code/repos/${full}/archive/${r.name.split("/").map(encodeURIComponent).join("/")}.zip`}
+                // A tag by its own name (the file's too, as a release's), unless a branch has it.
+                href={`${ROLL_API}/v1/code/repos/${full}/archive/${(isTag(r.name) && !branchNames.has(short(r.name)) ? short(r.name) : r.name).split("/").map(encodeURIComponent).join("/")}.zip`}
                 open={repo.visibility === "public"}
                 className="shrink-0 text-[12px] text-subtle hover:text-fg"
                 title={`${short(r.name)}'s files as a ZIP`}

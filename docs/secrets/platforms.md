@@ -285,7 +285,9 @@ The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. 
    ```
 
 4. Add the label and the annotations to the pod template, and a `runAsUser` (the agent runs as the
-   app's user):
+   app's user). If the pod's containers run as different users, give the pod an `fsGroup` too:
+   the agent shares its files with that group (0640), so every container with the group can ask
+   it for values.
 
    ```yaml
    template:
@@ -300,6 +302,20 @@ The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. 
        serviceAccountName: web
        securityContext: { runAsUser: 10001 }
    ```
+
+   For a file in your app's own format, use a template instead of `write`. Each tag names a key
+   of the agent's folder, with a filter that escapes the value for where it goes (`json`, `yaml`,
+   `shell`, `dotenv`, `base64`):
+
+   ```yaml
+       annotations:
+         secrets.roll.sh/template: |
+           database:
+             url: {{ .DATABASE_URL | yaml }}
+         secrets.roll.sh/template-output: config.yaml   # /run/roll/config.yaml
+   ```
+
+   A longer template goes in a ConfigMap: `secrets.roll.sh/template-configmap: web-templates/config.yaml.tmpl`.
 
 5. Read values from the app as on a VM ([step 4](#a-vm-or-a-server)), with the token file and
    address the app's environment names:

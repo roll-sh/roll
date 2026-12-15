@@ -391,7 +391,20 @@ pub struct Seed {
     pub timeout_s: u32,
     #[serde(default = "seed_memory")]
     pub memory_mb: u32,
+    /// The seed's only (`seed.base`, Neon's and Supabase's seeded parents): run once into a
+    /// seeded base of the preview's data, which every preview whose seed inputs match branches
+    /// copy-on-write instead of running it (docs/previews.md, "Seeded once, branched many").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base: bool,
+    /// The seed's only: the files it reads (paths in the repo, at most [`MAX_SEED_INPUTS`]), what
+    /// its seeded base is keyed by with its `image` and `run`. Empty: the repo's `roll.toml`
+    /// `[preview]` section instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
 }
+
+/// The most files a seed names as its inputs (`seed.inputs`).
+pub const MAX_SEED_INPUTS: usize = 32;
 
 fn seed_timeout() -> u32 {
     600
@@ -1545,6 +1558,18 @@ impl Settings {
             }
             if !(64..=16384).contains(&job.memory_mb) {
                 return bad(format!("{name}.memory_mb: 64 to 16384"));
+            }
+            if name != "seed" && (job.base || !job.inputs.is_empty()) {
+                return bad(format!("{name}: base and inputs are the seed's only"));
+            }
+            if job.inputs.len() > MAX_SEED_INPUTS {
+                return bad(format!("{name}.inputs: at most {MAX_SEED_INPUTS} files"));
+            }
+            for path in &job.inputs {
+                let parts_ok = path.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
+                if path.len() > 512 || !parts_ok || path.contains(['\\', '\0']) {
+                    return bad(format!("{name}.inputs: {path:?} isn't a file's path in the repo (a/b.sql, no leading /, . or ..)"));
+                }
             }
         }
         if self.data == Mode::Subset {

@@ -827,6 +827,8 @@ impl Engine {
             // Masked bases no longer branched from, once nothing comes from them.
             let sweep = { let mut at = self.bases_swept.lock(); let due = at.is_none_or(|t| t.elapsed() >= BASES_SWEPT_EVERY); if due { *at = Some(std::time::Instant::now()); } due };
             if sweep {
+                // Seeded bases first: one is a branch of a masked base, which stays while it does.
+                self.drop_old_seed_bases(None).await;
                 for (kind, parent) in self.store.mask_base_parents()? {
                     if let Ok(b) = self.brancher(kind) {
                         let b = b.clone();
@@ -1481,6 +1483,7 @@ mod masks;
 mod page_review;
 mod points;
 mod replay;
+mod seeds;
 pub use points::MAX_POINTS;
 pub mod shell;
 pub mod traces;

@@ -430,7 +430,8 @@ state. A pass of the reconciler:
        `sh -c <run>` in `<image>`, in the change's tree, with the preview's secrets (resolved
        as services get them) and the branches' variables on top, like a check. Use it to anonymise production rows, run migrations or load fixtures. It runs
        before services deploy; a failure fails the preview with the output's tail, and is
-       retried.
+       retried. With `seed.base` the fresh data comes from a seeded base instead, seeded once
+       ("Seeded once, branched many").
    4c. At each new head (and again on fresh data), the project's `release` runs the same way:
        migrations, like Heroku's release phase or Render's `preDeployCommand`. Services deploy
        only after it succeeds; a failure fails the preview and leaves its services on what they
@@ -649,13 +650,59 @@ Two seeds fill a preview, one job each:
   template previews (MySQL, MongoDB, RabbitMQ: an empty volume and sealed passwords of their own,
   never production's). On a fork's preview it runs against those empty template previews only.
 
-So a first run goes: previews' branches, the project's `seed`, the deploy, then
-`run.preview_seed`. A reset of the whole preview's data (asked for all of it, or the project's
+So a first run goes: previews' branches, the project's `seed` (or its seeded base, below), the
+deploy, then `run.preview_seed`. A reset of the whole preview's data (asked for all of it, or the project's
 `reset_every_hours`) goes: branched again, roll apps' own data reset (`POST …/environments/pv-…/
 data/reset`: its template previews emptied, `run.preview_seed` due again; asked again while it
 answers 409, nothing on an older roll apps), the project's `seed`, the redeploy, then
 `run.preview_seed` once that deploy is live. A reset of one resource leaves the template previews
 as they are. The activity says what was emptied, or why it wasn't.
+
+#### Seeded once, branched many
+
+A slow seed (fixtures, a generated dataset) ran again for every preview. Neon's and Supabase's
+seeded parents are paid for once; with `seed.base` (`"seed": {…, "base": true, "inputs":
+["seed/data.sql"]}`) so is roll's (`engine/seeds.rs`):
+
+- **Once, into a base.** The first preview that needs it makes a seeded base: a branch of each of
+  its data resources, made from the resource's masked base where it's masked ("Masked once,
+  branched many"; masked first, then seeded) and from the parent otherwise, and the seed runs on
+  those, once, in the default branch's tree at its head, with the preview's environment pointed
+  at the base's branches (by value, as a rehearsal's is; refused if any of the preview's own
+  branches' values is still in it). The preview's own branches, made only to read that
+  environment from, go, and its next converge branches from the base like every other.
+- **Branched many.** A preview whose data is all fresh (just made, or all of it reset: a reset
+  Postgres branch is branched again under `seed.base`, as a masked one is) branches each resource
+  copy-on-write from the base and runs no seed. Its `release` still runs on that data. A seed
+  that writes a preview's own values (its URL, `ROLL_PREVIEW`) into its rows gets the maker's:
+  keep `base` off for that.
+- **Keyed by its inputs.** The base is the one for the masked bases (or parents) it was made on,
+  the preview's trust (a fork's previews, which run with fewer secrets, have their own), and a
+  digest of the seed's inputs read at the default branch's head: its `image` and `run`, and each
+  file `inputs` names (at most 32 paths; one over 16 MiB counts as absent), or, naming none, the
+  repo's `roll.toml` `[preview]` section. A change whose head digests differently (or changes
+  one of those paths) runs its own seed on its own branches, as without `base`, and never gets
+  a base seeded from other inputs.
+- **One at a time.** Making one is a claim (`seed_bases`, held for the seed's `timeout_s` plus 15
+  minutes): previews that need it meanwhile wait (said once in their activity, looked at again
+  every 3 s) and then branch from it, never making a second. A seed that fails fails the preview
+  that ran it, its output kept as any seed's ("Kept output"), and makes nothing: its branches go
+  and the claim lets go, so the next preview tries again.
+- **Gone when replaced.** A base no preview branches from goes once it isn't the one previews
+  would use now: a newer one of the same resources, one whose inputs at the default branch's head
+  or masked base moved on, or one of a project that turned `base` off (after a preview's branch
+  is deleted, after a branch from a base, and every 10 minutes on the leader, as masked bases).
+  What it holds counts in the project's usage (`GET …/projects/{project}/usage`'s `bytes` and
+  `sleeping_usd_month`), read again by the leader.
+- **Postgres only, so far.** It needs a product whose branches can branch from a branch
+  (`Brancher::branches_from_base`). A preview with any other branched resource, a structure-only
+  or subset branch, `data_at`, or a masked resource with no masked base (`ROLL_PREVIEWS_MASK_BASE_HOURS=0`)
+  seeds its own data as without it, and its activity says why. roll apps' `run.preview_seed` runs
+  per preview as before.
+
+Tests: `engine.rs::with_seed_base_the_seed_runs_once_and_every_preview_branches_its_rows`,
+`a_change_that_edits_the_seeds_inputs_runs_its_own_seed`,
+`concurrent_first_previews_make_one_seeded_base`.
 
 ## Branches per product
 
@@ -5594,7 +5641,9 @@ type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch"
                   state: "pending" | "ready" | "resetting" | "failed" | "deleting"; error: string | null; bytes: number };
 type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
 type Activity = { at: number; message: string };
-type Job = { image: string; run: string; timeout_s?: number /* 600 */; memory_mb?: number /* 1024 */ };
+type Job = { image: string; run: string; timeout_s?: number /* 600 */; memory_mb?: number /* 1024 */;
+  base?: boolean /* the seed's only: run once into a seeded base previews branch from ("Seeded once, branched many"); false */;
+  inputs?: string[] /* the seed's only: the files it reads, at most 32 (none: roll.toml's [preview] section) */ };
 type Settings = {
   enabled: boolean;
   branches: string[];                 // globs on the change's branch; ["*"]
@@ -7040,16 +7089,18 @@ hosts and `ROLL_PREVIEW_URL_<NAME>`, and suggested for a monorepo with an app in
 ("`[preview]`").
 Then told when your push broke its preview: a failed preview mails its change's author once a
 head, under their own `preview_mail` ("Told when your push broke its preview").
+Then seeded once, branched many: `seed.base` runs a slow seed once into a seeded base each preview
+branches copy-on-write, keyed by its inputs at the default branch's head ("Seeded once, branched
+many").
 Then a failed flow's run as a replay: Chromium's flows' runs record their pages with session
 replay's recorder, a failed flow's recording kept beside its run on a change's preview, and
 "Watch the run" opens the player on the step it failed at ("A failed flow's run as a replay").
 
-1. **Seeded once, branched many**: `seed.base`.
-2. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
+1. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
    MCP tool.
-3. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
+2. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
    old names kept as an alias.
-4. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+3. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

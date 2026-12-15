@@ -262,7 +262,8 @@ impl Engine {
     /// One data resource of a preview brought to what its rules want (branched, reset, masked,
     /// given credentials): `(whether it was reset, a problem to say)`. The resources of a preview
     /// are independent, so a converge runs them together.
-    async fn converge_resource(&self, r: &Row, s: &Settings, name: &str, res: ResourceRow, reset_due: bool, asked: &[String]) -> anyhow::Result<(bool, Option<String>)> {
+    #[allow(clippy::too_many_arguments)]
+    async fn converge_resource(&self, r: &Row, s: &Settings, name: &str, res: ResourceRow, reset_due: bool, asked: &[String], seeded: Option<&str>) -> anyhow::Result<(bool, Option<String>)> {
         let mut reset = false;
         let key = format!("{}:{}", res.kind.as_str(), res.parent);
         let b = match self.brancher(res.kind) {
@@ -287,9 +288,19 @@ impl Engine {
                 if at.is_some() && past.is_none() {
                     self.store.log(&r.id, &format!("{key} keeps no history: branched as of now, not data_at"))?;
                 }
-                // A masked resource from its parent's masked base (masked once, then
+                // From its seeded base (`seed.base`: seeded, and masked where it's masked, once),
+                // or a masked resource from its parent's masked base (masked once, then
                 // copy-on-write), where the product can and the data is as of now.
-                let based = if past.is_none() && at.is_none() { self.branch_from_mask_base(r, s, &key, &res, &b, name).await? } else { None };
+                let based = match seeded {
+                    Some(base) => {
+                        let made = b.branch_from(&res.parent, base, name, Mode::Branch).await.map_err(|e| anyhow::anyhow!("branching {key} from its seeded base: {e:#}"))?;
+                        let made = made.ok_or_else(|| anyhow::anyhow!("{key} can't branch from its seeded base"))?;
+                        self.store.log(&r.id, &format!("branched {key} from its seeded base"))?;
+                        Some(made)
+                    }
+                    None if past.is_none() && at.is_none() => self.branch_from_mask_base(r, s, &key, &res, &b, name).await?,
+                    None => None,
+                };
                 let from_base = based.is_some();
                 let made = match past.or(based) {
                     Some(m) => m,
@@ -311,7 +322,8 @@ impl Engine {
                 self.store.log(&r.id, &format!("branched {key} as {}", made.r#ref))?;
                 self.store.set_seed_needed(&r.id, true)?;
                 if from_base {
-                    // Its base was masked by these rules: nothing to rewrite here.
+                    // Its base was masked by these rules (a seeded one made on its masked base, or
+                    // on a parent with none): nothing to rewrite here.
                     self.store.set_mask_digest(&r.id, res.kind, &res.parent, &rules_digest(s, &key))?;
                 } else {
                     self.mask(&r.id, &b, &key, &made.r#ref, s).await?;
@@ -503,6 +515,9 @@ impl Engine {
         // its data is the preview's own, from now or a push before, and masking it again in place
         // would be that rewrite.
         let mut remask = false;
+        // Under `seed.base`, a reset Postgres branch is branched again too, so it comes from its
+        // seeded base rather than being seeded again (`seeds.rs`).
+        let seeded_base = s.seed.as_ref().is_some_and(|x| x.base);
         for res in self.store.resources(&r.id)? {
             let masked = mask_digest(&s, &res) != mask_digest(&Settings::default(), &res);
             let rules_moved = res.r#ref.is_some() && res.state == ResourceState::Ready && self.store.mask_digest(&r.id, res.kind, &res.parent)?.unwrap_or_default() != mask_digest(&s, &res);
@@ -512,13 +527,13 @@ impl Engine {
                 self.drop_points(&r.id, |d| d.kind == res.kind && d.parent == res.parent).await?;
             }
             let put_back_cut = res.r#ref.is_some() && res.state == ResourceState::Resetting;
-            if res.kind == Kind::Postgres && ((masked && (reset_of(&res) || put_back_cut)) || rules_moved) {
+            if res.kind == Kind::Postgres && ((masked && (reset_of(&res) || put_back_cut)) || (seeded_base && reset_of(&res)) || rules_moved) {
                 // Earlier pushes' copies were masked by the old rules: they go too, never served
                 // with less masked than the rules say.
                 self.drop_pinned_data(&r.id, |d| d.kind == res.kind && d.parent == res.parent).await?;
                 self.delete_branch(&r.id, &res, &name).await?;
                 self.store.drop_resource(&r.id, res.kind, &res.parent)?;
-                let what = if res.mode == Mode::Subset { "a subset" } else { "masked" };
+                let what = if res.mode == Mode::Subset { "a subset" } else if masked || rules_moved { "masked" } else { "seeded from a base" };
                 self.store.log(&r.id, &format!("postgres:{} is {what}: branched again", res.parent))?;
                 reset_any = true;
                 remask = true;
@@ -544,6 +559,12 @@ impl Engine {
             }
             None => Vec::new(),
         };
+        // Under `seed.base`, data that's all fresh comes from its seeded base, or this converge
+        // makes that, or waits for the converge making it (`seeds.rs`).
+        let mut plan = self.seed_plan(r, &s, !points.is_empty()).await?;
+        if matches!(plan, super::seeds::SeedPlan::Wait) {
+            return Ok(());
+        }
         // Nothing serves data while it's replaced (and until its seed and masks have run again).
         let resetting = remask || !points.is_empty() || self.store.resources(&r.id)?.iter().any(reset_of);
         if resetting {
@@ -555,13 +576,18 @@ impl Engine {
         // Every resource at once (a Postgres branch doesn't wait for the bucket's): each records its
         // own progress as it goes, and the first error is the converge's once all are done.
         // A resource being put back to a restore point is only that (no reset, no seed).
+        let seeded_refs = match &plan {
+            super::seeds::SeedPlan::From { refs, .. } => refs.clone(),
+            _ => BTreeMap::new(),
+        };
         let results = futures::future::join_all(self.store.resources(&r.id)?.into_iter().map(|res| {
             let point = points.iter().find(|d| d.kind == res.kind && d.parent == res.parent).filter(|_| res.r#ref.is_some());
+            let seeded = seeded_refs.get(&format!("{}:{}", res.kind.as_str(), res.parent)).map(String::as_str);
             let (s, name, asked) = (&s, &name, &asked);
             async move {
                 match point {
                     Some(p) => self.put_back(r, name, res, p).await.map(|said| (false, said)),
-                    None => self.converge_resource(r, s, name, res, reset_due, asked).await,
+                    None => self.converge_resource(r, s, name, res, reset_due, asked, seeded).await,
                 }
             }
         }))
@@ -579,7 +605,18 @@ impl Engine {
             }
         }
         if let Some(e) = first_error {
+            // Half of it from a seeded base (or branched for making one) goes, so the next
+            // converge starts fresh rather than seeding over it.
+            if !matches!(plan, super::seeds::SeedPlan::Own) {
+                self.drop_fresh_data(r, &name).await;
+            }
             return Err(e);
+        }
+        if let super::seeds::SeedPlan::From { name: base, .. } = &plan {
+            // Seeded already: its seed doesn't run (its release does, on this fresh data).
+            self.store.set_seed_needed(&r.id, false)?;
+            self.store.log(&r.id, &format!("its data comes from the seeded base {base}: the seed didn't run again"))?;
+            self.drop_old_seed_bases(Some(&r.project_id)).await;
         }
         self.store.mark_step(&r.id, &r.head, "data")?;
         // The data as the head the services ran left it, kept for that head's earlier push,
@@ -723,6 +760,16 @@ impl Engine {
         if let Some(seed) = &s.seed
             && self.store.seed_needed(&r.id)?
         {
+            if let super::seeds::SeedPlan::Make { claim, revision, branches } = &mut plan {
+                // The seed runs once, on the seeded base; this preview's own branches were made
+                // only for its environment and go, and its next converge branches from the base.
+                let made = self.make_seed_base(r, &s, &vars, seed, claim, revision, branches).await;
+                self.drop_fresh_data(r, &name).await;
+                made?;
+                self.store.update(&r.id, |row| row.next_at = 0)?;
+                self.kick();
+                return Ok(());
+            }
             self.run_job(r, &s, &vars, "seed", seed).await?;
             self.store.set_seed_needed(&r.id, false)?;
             self.store.log(&r.id, "seeded")?;
@@ -1972,28 +2019,47 @@ impl Engine {
     }
 
     async fn run_job(&self, r: &Row, s: &Settings, vars: &[(String, String)], what: &str, job: &crate::settings::Seed) -> anyhow::Result<()> {
+        self.run_job_on(r, s, vars, what, job, None).await
+    }
+
+    /// [`Self::run_job`], or with `on`, at another revision (a seeded base's, the default
+    /// branch's head) with each of the preview's branch values in its environment swapped for
+    /// another branch's (`(old, new)`): refused if any of the old ones is still in it.
+    pub(super) async fn run_job_on(&self, r: &Row, s: &Settings, vars: &[(String, String)], what: &str, job: &crate::settings::Seed, on: Option<(&str, &[(String, String)])>) -> anyhow::Result<()> {
+        let revision = on.map_or(r.build(), |(rev, _)| rev).to_string();
+        let swap = on.map_or(&[][..], |(_, swap)| swap);
         let untrusted = !(s.secrets.allow_production && r.trusted);
         // Its dynamic credentials last as long as the job does.
         let (mut env, leases, plain) = self.resolve_secrets(r, untrusted, true, what).await?;
         // Its output becomes the preview's error (a teardown's, the pull request's comment): what
         // it was given is masked there, as checks' output is.
         let own: Vec<(String, String)> = project_env(s, r.branch.as_deref()).into_iter().chain(self.store.vars(&r.id)?).collect();
-        let hide = super::masks::secret_values(&env, &plain, &own, vars);
+        let mut hide = super::masks::secret_values(&env, &plain, &own, vars);
+        hide.extend(swap.iter().map(|(_, new)| new.clone()));
         self.add_masks(&r.id, hide.clone());
         // A reference is resolved in `env` already (roll secrets'): never set as its text.
         for (k, v) in vars.iter().filter(|(_, v)| !crate::settings::is_reference(v)) {
             set(&mut env, k, v.clone());
         }
+        for (old, new) in swap {
+            for kv in env.iter_mut().filter(|(_, v)| v == old) {
+                kv.1 = new.clone();
+            }
+        }
+        // Nothing of the preview's own branches left, whole or inside another value.
+        if env.iter().any(|(_, v)| swap.iter().any(|(old, _)| old.len() >= 8 && v.contains(old.as_str()))) {
+            anyhow::bail!("the {what}'s variables still reach this preview's own branches, so it doesn't run elsewhere");
+        }
         set(&mut env, "ROLL_PREVIEW", r.id.clone());
         set(&mut env, "ROLL_REPO", r.repo.clone());
-        set(&mut env, "ROLL_CHANGESET", r.build().to_string());
+        set(&mut env, "ROLL_CHANGESET", revision.clone());
         self.store.log(&r.id, &format!("{what}: {}", job.run.lines().next().unwrap_or("")))?;
         // Followed while it runs and kept once it ends (`kept.rs`), masked as logs are.
         let (live, watch) = self.job_started(&r.id, what);
         let run = crate::ports::SeedJob {
             preview: r.id.clone(),
             repo: r.repo.clone(),
-            revision: r.build().to_string(),
+            revision,
             seed: job.clone(),
             env,
             egress: s.egress_for(r.trusted),
@@ -2094,6 +2160,19 @@ impl Engine {
     /// masked, the product can't, bases are off, or another converge is making the base; a base
     /// that couldn't be made is said and left to the next converge.
     async fn branch_from_mask_base(&self, r: &Row, s: &Settings, key: &str, res: &ResourceRow, b: &Arc<dyn Brancher>, name: &str) -> anyhow::Result<Option<crate::ports::Branched>> {
+        let Some(base) = self.mask_base(r, s, key, res, b).await? else { return Ok(None) };
+        let made = b.branch_from(&res.parent, &base, name, Mode::Branch).await.map_err(|e| anyhow::anyhow!("branching {key} from its masked base: {e:#}"))?;
+        if made.is_some() {
+            self.store.log(&r.id, &format!("branched {key} from its masked base"))?;
+            self.drop_old_mask_bases(b, res.kind, &res.parent).await;
+        }
+        Ok(made)
+    }
+
+    /// The ref of `res`'s parent's masked base for its rules, made now when there's none (see
+    /// [`Self::branch_from_mask_base`]). `None` when the resource isn't masked, the product
+    /// can't, bases are off, another converge is still making it, or it couldn't be made.
+    pub(super) async fn mask_base(&self, r: &Row, s: &Settings, key: &str, res: &ResourceRow, b: &Arc<dyn Brancher>) -> anyhow::Result<Option<String>> {
         let Some(rules) = s.masking.get(key).filter(|c| !c.is_empty()) else { return Ok(None) };
         if !b.branches_from_base() || res.mode != Mode::Branch || self.cfg.mask_base_for.is_zero() {
             return Ok(None);
@@ -2148,12 +2227,7 @@ impl Engine {
                 }
             }
         };
-        let made = b.branch_from(&res.parent, &base, name, Mode::Branch).await.map_err(|e| anyhow::anyhow!("branching {key} from its masked base: {e:#}"))?;
-        if made.is_some() {
-            self.store.log(&r.id, &format!("branched {key} from its masked base"))?;
-            self.drop_old_mask_bases(b, res.kind, &res.parent).await;
-        }
-        Ok(made)
+        Ok(Some(base))
     }
 
     /// Delete `kind:parent`'s masked bases that aren't the one to branch from any more and that
@@ -2385,7 +2459,10 @@ impl Engine {
         self.brancher(res.kind)?.retire(&res.parent, branch, res.kept.as_deref()).await.map_err(|e| anyhow::anyhow!("revoking what the {} branch {branch} handed out: {e:#}", res.kind.as_str()))?;
         self.brancher(res.kind)?.delete(&res.parent, branch, name).await.map_err(|e| anyhow::anyhow!("deleting the {} branch {branch}: {e:#}", res.kind.as_str()))?;
         self.store.log(id, &format!("deleted the {} branch {branch}", res.kind.as_str()))?;
-        // Its masked base may have had it as its last branch.
+        // Its seeded base, then its masked base, may have had it as its last branch.
+        if let Ok(r) = self.store.row(id) {
+            self.drop_old_seed_bases(Some(&r.project_id)).await;
+        }
         let b = self.brancher(res.kind)?.clone();
         self.drop_old_mask_bases(&b, res.kind, &res.parent).await;
         Ok(())

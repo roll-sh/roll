@@ -449,6 +449,10 @@ export interface PreviewJob {
   run: string;
   timeout_s?: number;
   memory_mb?: number;
+  /** The seed's only: run once into a seeded base previews branch from. */
+  base?: boolean;
+  /** The seed's only: the files it reads (its seeded base's key). */
+  inputs?: string[];
 }
 
 /** An open note among a project's (`GET /v1/previews/projects/{project}/notes`): the note, and
