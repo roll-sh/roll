@@ -2510,7 +2510,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - The AI review menu is placed against the window (the rail scrolls on its own and clipped it), as
   a `pop`. The `#L` redirect keeps the address's other query.
 
-## A search past its first hundred (#MORE)
+## A search past its first hundred (#2803)
 
 - A code search cut at its first 100 matches offers the rest up to the API's 500 ("show up to
   500", `?more=1`, the query kept); past that, narrowing the path is still the way.
