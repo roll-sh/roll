@@ -2459,16 +2459,20 @@ Checked against Elasticsearch 9.5.5 (captures in
     map matches every document, and a numeric range on a string field compares strings. On
     roll a role's query (or the filter of an alias that bounds the reader) matches nothing,
     whatever clause the field is under, when it names a field the index doesn't map (a
-    name, or a pattern that reaches no field; a metadata field, an object's path and a
-    runtime field are mapped), or when a `range` has a number or date math for a bound and
-    the field is a string type. And its `exists` also finds a document whose value the
-    mapping dropped (`_ignored`: malformed, longer than `ignore_above`). So a role with
+    name, or a pattern that reaches no field; a metadata field by its exact name, a runtime
+    field, and for `exists` an object with a mapped leaf are mapped; an object's path in
+    any other query, an object with no leaf, and a `nested` or `parent_id` query that
+    forgives a missing path with `ignore_unmapped` are not), or when a `range` has a number
+    or date math for a bound and the field is a string type. And its `exists` also finds a
+    document whose value the mapping dropped (`_ignored`: malformed, longer than
+    `ignore_above`, and under an object's path a leaf past the field limit). So a role with
     `must_not` on an optional field, granted on a pattern of indices, **reads nothing of
     the indices that don't map the field**, where on Elasticsearch it reads all of them:
     map the field there (an empty `keyword` is enough). The reason is the first document:
-    whoever sends a field first picks its type, and a document can keep a field from being
-    mapped at all ([dls-invariant.md](dls-invariant.md), four shapes, each of which reads
-    the hidden document on Elasticsearch 9.5.5).
+    a document can keep a field from being mapped at all (a field limit that ignores what
+    is past it), and an operator's own first document picks a type
+    ([dls-invariant.md](dls-invariant.md); each shape reads the hidden document on
+    Elasticsearch 9.5.5).
   - **A rollover keeps its alias's filter and routing.** Elasticsearch's rollover adds the
     alias to the new index with neither, and drops them from the old one too (checked on
     9.5.5: after `POST /al-view/_rollover` both indices show `al-view` with no filter). On
