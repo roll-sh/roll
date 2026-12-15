@@ -2903,6 +2903,14 @@ async fn a_persons_token_acts_as_them() {
         assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
         let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "read": "allow" })))).await;
         assert_eq!(s, StatusCode::OK, "{out}");
+        // A new secret for rules that reveal is asked the same: a token's rotation, a machine
+        // client's making (its secret is a token).
+        let reveal = json!([{ "product": "apps", "resources": "*", "actions": { "reveal": "allow" } }]);
+        let (_, ci) = d.call(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": reveal }))).await;
+        let (s, e) = d.as_user("usr_alice", Method::POST, &format!("/v1/access/tokens/{}/rotate", ci["grant"]["id"].as_str().unwrap()), None).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
+        let (s, e) = d.as_user("usr_alice", Method::POST, "/v1/access/clients", Some(json!({ "name": "nightly", "rules": reveal }))).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
         d.people.3.lock().unwrap().clear();
         assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await.0, StatusCode::CREATED);
         let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "reveal": "allow" })))).await;

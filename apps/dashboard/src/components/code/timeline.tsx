@@ -23,7 +23,7 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
       <>
         Revision {e.revision} {e.rebased ? "pushed, rebased" : "pushed"} <span className="font-mono text-[11.5px] text-subtle">{shortId(e.head)}</span>
         {e.summary && <span className="max-w-[28rem] min-w-0 truncate text-fg">{e.summary}</span>}
-        {onShow && (
+        {onShow && e.showable && (
           <button type="button" onClick={() => onShow(e.revision)} className="text-accent hover:underline">
             Show its changes
           </button>

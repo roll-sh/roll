@@ -29,3 +29,9 @@ export function revisionSpan(revs: readonly ChangeRevision[], pick: RevisionPick
 
 /** A pick as "revision 3" or "revisions 2–4". */
 export const pickLabel = (p: RevisionPick) => (p.from === p.to ? `revision ${p.from}` : `revisions ${p.from}–${p.to}`);
+
+/** Whether a revision sits on another base than the one before it (a rebase, a merged main). */
+export function rebased(revisions: readonly ChangeRevision[], r: ChangeRevision) {
+  const before = revisions.find((x) => x.revision === r.revision - 1);
+  return !!before && before.base !== r.base;
+}

@@ -2616,7 +2616,9 @@ impl Access {
     /// ([`Access::needs_step_up`]) only while it proved who it is lately (`SignedIn::fresh_until`,
     /// resolved by the gate with the request). 403 `reauth_required` otherwise, as making a token
     /// is: the dashboard asks and tries again. Asked by a token's change, a consent (a device's
-    /// too, and an MCP client's), an OAuth step-up, an admin's approval of a waiting token and an approval remembered; a
+    /// too, and an MCP client's), an OAuth step-up, an admin's approval of a waiting token, an approval
+    /// remembered, and a new secret for existing rules (a token's or a machine client's rotation, a
+    /// machine client's making); a
     /// token's making asks for a recent proof whatever its rules.
     pub(crate) fn step_up_for(&self, ext: &axum::http::Extensions, rules: &roll_auth::scope::Scope) -> Result<()> {
         let Some(u) = ext.get::<roll_auth::SignedIn>() else { return Ok(()) };

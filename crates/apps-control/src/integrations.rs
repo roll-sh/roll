@@ -279,9 +279,10 @@ pub trait SecretSource: Send + Sync {
     /// in the clear: each key resolves for them read as roll secrets' own reveal would read it
     /// (the environment's base, imports and references only as far as they may reveal; a token's
     /// scope; protected environments), and so does each `roll://` reference. `…/variables/values`,
-    /// a shell and a job's output answer only then, never in part. No: the safe default.
-    async fn may_reveal(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _ask: Reveal<'_>) -> bool {
-        false
+    /// a shell and a job's output answer only then, never in part. No: the safe default. A
+    /// [`StepUp`] when roll secrets asks `who`'s session to confirm it's them first.
+    async fn may_reveal(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _ask: Reveal<'_>) -> anyhow::Result<bool> {
+        Ok(false)
     }
     /// What the project's secrets in `env` are, as a digest with no value in it (roll secrets'
     /// versions and keyed fingerprints): it changes when one of them does. Kept with each

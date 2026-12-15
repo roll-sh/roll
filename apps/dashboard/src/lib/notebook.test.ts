@@ -13,7 +13,8 @@ it("reads a notebook's cells and what they printed, keeping nothing that could r
           execution_count: 3,
           source: "print(1)\n",
           outputs: [
-            { output_type: "stream", name: "stdout", text: ["1\n"] },
+            // Printed as a terminal shows it: colours out, a progress line as it was left.
+            { output_type: "stream", name: "stdout", text: ["\u001b[32m1\u001b[0m\n", "10%\r50%\r100%\n"] },
             // HTML is left out for its plain text; a picture only as checked base64.
             { output_type: "display_data", data: { "text/html": "<script>alert(1)</script>", "text/plain": "<DataFrame>" } },
             { output_type: "display_data", data: { "image/png": "iVBORw0K\nGgo=", "text/plain": "<Figure>" } },
@@ -26,7 +27,7 @@ it("reads a notebook's cells and what they printed, keeping nothing that could r
       ],
     }),
   );
-  expect(nb?.lang).toBe("python");
+  expect([nb?.lang, nb?.truncated]).toEqual(["python", false]);
   expect(nb?.cells).toEqual([
     { kind: "markdown", source: "# Title\nSome *text*" },
     {
@@ -34,7 +35,7 @@ it("reads a notebook's cells and what they printed, keeping nothing that could r
       source: "print(1)",
       count: 3,
       outputs: [
-        { kind: "text", text: "1\n", error: false },
+        { kind: "text", text: "1\n100%\n", error: false },
         { kind: "text", text: "<DataFrame>" },
         { kind: "image", src: "data:image/png;base64,iVBORw0KGgo=" },
         { kind: "text", text: "<bad>" },

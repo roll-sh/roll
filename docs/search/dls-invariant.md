@@ -62,8 +62,8 @@ a document it was to be kept from, on roll and on Elasticsearch 9.5.5 alike:
 
 | | The restriction | The writer's first document | What happened |
 | --- | --- | --- | --- |
-| A | `range level lte 5` | `"level": "1"`, so `level` is `text` | the range compared strings, and `"10" <= "5"` |
-| B | `range publish_at lte now` | `"publish_at": "tbd"`, so `text` | the same, with a date |
+| A | `range level lte 5` | `"level": "1"`, so `level` is `text` | the range compared strings, and `"10" <= "5"`. **Open** for a bound written as a string (`lte "5"`), in `query_string` or in `kql` |
+| B | `range publish_at lte now` | `"publish_at": "tbd"`, so `text` | the same, with a date. **Open** for an absolute date (`lte "2025-01-01"`) |
 | C | `must_not exists classified`, `ignore_malformed` on | `"classified": 1`, so `long` | a later `"top-secret"` was dropped as malformed, so the field didn't exist |
 | D | `must_not term flag yes`, a field limit that ignores what is past it | twenty other fields, filling the limit | `flag` was never mapped, and a negated clause on an unmapped field matches everything |
 
@@ -80,11 +80,15 @@ k-NN pre-filter). The whole filter matches nothing, whatever clause the field is
 - and **`exists` counts a value the mapping dropped** (C): the field's name in `_ignored`
   (malformed, longer than `ignore_above`).
 
-A value its field can't parse was an error already (400 on every route, and the reader reads
-nothing). What a restricted writer still chooses after this is between types the
-restriction's literal fits: `"5.7"` into a field it made `long` is stored as 5, and a `term`
-on a field it made `text` matches a token, not the whole value. A range written inside a
-`query_string` is text and isn't covered. An operator who cares maps the field.
+**Shapes A and B are open** (review 2 of #2796): the range rule sees a bound that is a JSON
+number or `now`, and nothing else that reads as a number or a date. A bound written as a
+string, a templated bound, and a range inside `query_string` or `kql` still compare as text
+on a field the writer made `text`. Also open, of the same root: a value the writer's type
+can't parse is an error (400, the reader reads nothing) for `term`, `match`, `range` and
+their like, but not for `query_string`, `kql` or a `lenient` query, which read on; and a
+`dynamic: runtime` index lets the first document pick a runtime field's type. The fix for
+the root is its own change: a field a restriction names doesn't get its type from a
+restricted writer. Until it lands, an operator maps the fields a restriction names.
 
 ## What a restriction reads
 
@@ -156,10 +160,27 @@ new index may carry an alias the state before already has, read the same.
   rolls over to what the templates make.
 - **A new data stream** is compared the same way, with the stream its template alone makes:
   a template's lifecycle is the stream's from the start.
+- **An index that takes over from another** (a rollover's, a data stream's next index) is
+  compared with the one it takes over from as well. Its caller may name it, and the name
+  picks the templates, so the templates must make both names alike. And what the old index
+  has beyond its templates (a field put on it by hand or mapped by a document, a setting
+  set on it) must be in the new one, which it never is: the next index is the templates'
+  alone. So a caller under a restriction rolls over only an index its templates still make
+  as it is, by its own request, by asking a stream to roll over at its next write, or by a
+  lifecycle policy it owns. An operator who wants a restricted field to last maps it in the
+  template.
 - **A deleted index.** The next index under its name is made from the templates, and its
   first documents map it again. So a caller under a restriction deletes an index only when
-  the templates alone make it again as it was (one it made bare, say). A data stream's
-  indices are left out: they are made from the stream's template whoever asks.
+  the templates alone make it again as it was (one it made bare, say). The same for an
+  index that goes with its data stream: a mapping put on a stream reaches its indices and
+  never its template. An index that goes while its stream stays (retention) is made again
+  by nobody.
+- **Where an index's lifecycle stands.** A policy's next steps run as its owner, or (ISM) as
+  the cluster, so whoever moves the step chooses what they do: a move to a delete phase is
+  a delete. ILM's step and ISM's policy and `change_policy` of an index are its
+  fingerprint: `_ilm/move`, `_ilm/retry` and ISM's `add`, `remove` and `change_policy` are
+  refused for a caller under a restriction on the index. The runner's own progress has no
+  caller. ILM policies are in the fingerprint of every index, as ISM's are.
 
 **The chain** is everyone a change is made for (`invariant::in_request`, set where a request
 is dispatched):
@@ -214,11 +235,11 @@ the state unchanged). By what they write:
 | Pipelines, GeoIP databases | `api/ingest.rs`, `api/geoip.rs` | yes, for every index | a pipeline, a delete |
 | Stored scripts | `api/scripts.rs` | yes, for every index | 1 row |
 | Synonym sets | `api/synonyms.rs` | yes, for every index | 1 row |
-| x-pack records a query or a pipeline reads | `xpack/entsearch/query_rules.rs`, `xpack/inference/`, `xpack/enrich.rs`, `xpack/ml/models.rs`, `opensearch/ml/`, `opensearch/ism.rs`, and any family not listed inert | yes, for every index | a ruleset, an enrich policy |
+| x-pack records a query or a pipeline reads | `xpack/entsearch/query_rules.rs`, `xpack/inference/`, `xpack/enrich.rs`, `xpack/ml/models.rs`, `opensearch/ml/`, `opensearch/ism.rs`, and any family not listed inert | yes, for every index | a ruleset |
 | Cluster settings | `api/cluster.rs` | yes, for every index | 1 row |
 | Open, close | `api/indices.rs` | no: a closed index is read by nobody | 2 rows, allowed |
 | Delete | `api/indices.rs` | compared with what the templates make again | the operator's index refused; one made bare allowed |
-| Lifecycle policies and their steps | `xpack/ilm*.rs`, `xpack/slm.rs`, `opensearch/ism*.rs`, `opensearch/sm.rs`, `api/data_stream_lifecycle.rs` | ILM and SLM policies no: their steps run as the policy's owner, and what a step changes is checked as any change. ISM policies, an index's ISM attachment, `index.lifecycle.*` and a stream's lifecycle yes | a lifecycle policy's name |
+| Lifecycle policies and their steps | `xpack/ilm*.rs`, `xpack/slm.rs`, `opensearch/ism*.rs`, `opensearch/sm.rs`, `api/data_stream_lifecycle.rs` | ILM and ISM policies yes, for every index. The step an index is at (ILM), its ISM policy and `change_policy`, `index.lifecycle.*`, a stream's lifecycle and its `rollover_on_write`: the index's own. SLM policies no | a policy, a move to the delete phase, a lifecycle policy's name, a stream's lifecycle, a lazy rollover |
 | Security objects | `xpack/security/` (users, roles, keys, tokens, realms), `xpack/security/opensearch/` | no: they are the restrictions and who holds them, which the security privileges decide | none |
 | Other records | `xpack/watcher`, `xpack/transform`, `xpack/ml`, `xpack/entsearch` (connectors, search applications, experiments), `xpack/fleet.rs`, `xpack/logstash.rs`, `xpack/autoscaling.rs`, `xpack/chat`, `xpack/esql` (views, data sources), `opensearch/` (alerting, ML, notifications, search pipelines, relevance), `api/snapshots.rs` (repositories), `api/desired_nodes.rs`, `api/tasks.rs`, `seal.rs`, `query_suggestions.rs` | no | none |
 
@@ -286,6 +307,11 @@ query changes what the query reads and reads every document.
 - **Documents copied out.** Reindex, transforms and enrich execution read under their
   caller's restriction, and a clone is refused. A restore renamed into an index the caller
   reads whole is the snapshot privileges' question.
+- **A restricted writer can make a restriction read nothing**, for every reader: by
+  filling a field limit so the restriction's field is never mapped, or by picking a type
+  its literal can't be read as. That is availability, and it is the price of failing closed.
+- **`exists` has stand-ins.** `range gte <the least value>` and `wildcard *` find what
+  `exists` finds, and don't count a value the mapping dropped.
 - **When the operator's changes become searchable.** `index.refresh_interval` and write
   blocks are inert: a restricted caller with `manage` can delay when a document the
   operator updated to hide stops being found. That is freshness, not the predicate.

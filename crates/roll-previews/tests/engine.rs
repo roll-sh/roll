@@ -2379,9 +2379,9 @@ async fn by_me_lists_only_your_changes_previews_in_your_projects() {
         fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
             true
         }
-        fn names_of(&self, user: &str) -> anyhow::Result<Vec<String>> {
+        fn names_of(&self, user: &str) -> anyhow::Result<roll_previews::ports::Names> {
             let h = user.trim_start_matches("usr_");
-            Ok(vec![h.to_string(), format!("{h}-gh")])
+            Ok(roll_previews::ports::Names { handle: h.to_string(), github: vec![format!("{h}-gh")] })
         }
     }
     let _ = e.engine.visitors.set(Arc::new(Names));
@@ -3077,6 +3077,11 @@ impl roll_previews::ports::Visitors for FailedMailbox {
 /// A preview whose seed fails, its change by `carol-gh` (GitHub's word) though it calls itself
 /// `mallory`'s, with a secret its seed prints, and mail through [`FailedMailbox`].
 fn failing_preview() -> (Env, Arc<FailedMailbox>) {
+    failing_preview_of(ChangeInfo { author: "mallory".into(), verified_author: Some("carol-gh".into()), ..change("chg_f", 4) })
+}
+
+/// [`failing_preview`] of change `c` (`chg_f`).
+fn failing_preview_of(c: ChangeInfo) -> (Env, Arc<FailedMailbox>) {
     let e = env_with_config(json!({ "enabled": true, "seed": { "image": "node:22", "run": "node seed.js" } }), |c| {
         c.api_url = Some("https://roll.example".into());
         c.web_url = Some("https://roll.example".into());
@@ -3085,8 +3090,60 @@ fn failing_preview() -> (Env, Arc<FailedMailbox>) {
     let mailbox = Arc::new(FailedMailbox::default());
     let _ = e.engine.visitors.set(mailbox.clone());
     e.apps.seed_exit.store(3, Ordering::SeqCst);
-    e.code.open(ChangeInfo { author: "mallory".into(), verified_author: Some("carol-gh".into()), ..change("chg_f", 4) });
+    e.code.open(c);
     (e, mailbox)
+}
+
+/// Change `chg_f` as roll code says it came from a merge request on `host` that `carol-gh`
+/// opened (the host's checked login, the name it shows, a change named after it, as
+/// `hosts::ingest` records one), read through the real `CodeSource` from real roll code.
+async fn opened_on(host: &str) -> ChangeInfo {
+    use roll_previews::ports::Source as _;
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let files = |text: &str| serde_json::from_value::<code_control::WriteFiles>(json!({ "message": text, "files": { "index.html": { "content": text } } })).unwrap();
+    code.land_api(&repo, &admin, &files("one"), None, false).await.unwrap();
+    let main = code.store.get_ref(&repo.id, "main").unwrap().unwrap();
+    let cs = code.write(&repo, &admin, &serde_json::from_value(json!({ "base": main.to_string(), "message": "two", "files": { "index.html": { "content": "two" } } })).unwrap()).await.unwrap();
+    let c = code.create_change_as(&repo, &admin, &json!({ "title": "t", "changeset": cs.to_string(), "author": "carol-gh" }), None, true).await.unwrap();
+    code.db
+        .sql()
+        .execute("UPDATE changes SET github_pr = 7, host = ?, github_author = 'carol-gh', host_author = 'carol-gh' WHERE id = ?", [host, c.id.as_str()])
+        .unwrap();
+    let got = roll_previews::code::CodeSource::new(code).change(&c.id).await.unwrap().unwrap();
+    ChangeInfo { host: got.host, verified_author: got.verified_author, author: got.author, author_from_host: got.author_from_host, ..change("chg_f", 4) }
+}
+
+/// What a failed preview of `c` mails, and whether it's in `by=me` of the member whose roll
+/// handle is `carol` and whose linked GitHub login is `carol-gh`.
+async fn mailed_and_mine(c: ChangeInfo) -> (Vec<String>, bool) {
+    let (e, mailbox) = failing_preview_of(c);
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_f").unwrap().unwrap();
+    assert_eq!(p.state, State::Failed);
+    e.engine.tend_tells().await;
+    let to = mailbox.0.lock().iter().map(|m| m.0.clone()).collect();
+    let carol = roll_previews::ports::Names { handle: "carol".into(), github: vec!["carol-gh".into()] };
+    (to, !e.engine.authored_by(vec![p], &carol).await.unwrap().is_empty())
+}
+
+/// A GitLab merge request opened by `carol-gh`, a login that is also a member's linked GitHub
+/// login: GitLab's account isn't theirs (roll's accounts link no GitLab identity), so its failed
+/// preview mails nobody and it isn't in their `by=me`.
+#[tokio::test]
+async fn another_hosts_opener_is_nobody_in_roll() {
+    assert_eq!(mailed_and_mine(opened_on("gitlab").await).await, (Vec::<String>::new(), false));
+}
+
+/// A GitHub pull request opened by `carol-gh`, the GitHub login a member linked: its failed
+/// preview mails them and it's in their `by=me`.
+#[tokio::test]
+async fn a_github_openers_linked_login_is_theirs() {
+    assert_eq!(mailed_and_mine(opened_on("github").await).await, (vec!["usr_carol".to_string()], true));
 }
 
 /// A failed preview mails its change's author (Vercel's failed-deployment mail): the account the

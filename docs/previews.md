@@ -69,7 +69,8 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   - A change gets a preview when the project's rules match it: its branch matches `branches`
     (globs, `*` by default), it is not a draft unless `drafts`, and it is trusted or its head is
     approved.
-  - With `skip_authors` set (globs on who opened the change: a pull request's GitHub login, so
+  - With `skip_authors` set (globs on who opened the change, as its host names them: a GitHub
+    pull request's login, GitLab's username, and so on, so
     `dependabot[bot]`, or `*[bot]` for every bot account), a change by one of them gets no
     preview, as Netlify's and Vercel's users skip dependency bots with an ignored build step. A
     `[preview]` title or a `preview` label still asks for one (a Git URL service's pull requests carry no labels, so there only the title asks). A Git URL service's pull requests
@@ -112,8 +113,10 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   - **What the project's own filters leave out isn't held.** A change the project's filters
     leave out has no preview coming: its author in `skip_authors` (a dependency bot), or nothing
     it changes since its merge base taken by `paths` and `ignore_paths` (a README). For the
-    rules, an author counts only when the host checked it: a GitHub pull request's `user.login`
-    as roll code's GitHub sync records it (`github_author`, never roll's own App). A change's
+    rules, an author counts only when the host checked it: the account the host says opened the
+    merge request (a GitHub pull request's `user.login`, GitLab's username, …) as roll code's
+    sync records it (`github_author`, any host's despite the name; never roll's own App). It is a
+    name on that host matched by the project's globs, never looked up as a person in roll. A change's
     own `author` is its word (an API body's `author`, which any writer's or agent's token sets;
     a pushed commit's author name), so `skip_authors` still skips its preview but its rules hold
     it, as for `[skip preview]`. Holding it
@@ -5348,12 +5351,17 @@ service's: "Notes on every preview", below).
   the head it told of (`previews.failed_told`), moved in the same write that queues the mail (a
   compare-and-swap), so a retry that fails again at the same head, or a second node that saw the
   same failure, queues nothing, and the next push's failure is told again. The author is a roll
-  account: a pull request's author as its host checked it (`verified_author`, a GitHub login one
-  account linked, `Visitors::account_of_github`; a login two accounts claim names nobody), never
-  the name a change gives itself; a roll change's own author (its handle) only when the change is
-  trusted, since a fork's names whoever its pusher wrote, so a fork's preview mails only a person
-  its host vouched for; a preview of no change, the person who made it (`created_by`). These are
-  the names `GET /v1/previews?by=me` matches a person by (`Engine::authored_by`). Nobody else is told (the project's watchers have the `failed` event and the
+  account: a GitHub pull request's author as GitHub checked it (`verified_author` on a change
+  whose `origin.host` is `github`, `ChangeInfo::github_login`: a GitHub login one account linked,
+  `Visitors::account_of_github`; a login two accounts claim names nobody), never the name a
+  change gives itself. Another host's merge request (GitLab, Bitbucket, Gitea, Azure DevOps)
+  names an account on that host, and roll's accounts link no identity there (only GitHub's), so
+  its opener reaches nobody, by its login or by the name the host shows for them (the change's
+  `author` roll code took from the host): GitLab's `alice` is not the person whose GitHub login
+  is `alice`. A roll change's own author (its handle) counts only when the change is trusted,
+  since a fork's names whoever its pusher wrote, so a fork's preview mails only a person its host
+  vouched for; a preview of no change, the person who made it (`created_by`). These are the names
+  `GET /v1/previews?by=me` matches a person by (`Engine::authored_by`). Nobody else is told (the project's watchers have the `failed` event and the
   "Tell me when a pull request's preview fails" automation). The mail says the preview's
   change (`acme/web #4`) and title, its project's name, the head, the error's first 10 lines and
   the end (20 lines) of the newest output kept for that head that didn't come up ("Kept output"),
@@ -5369,7 +5377,8 @@ service's: "Notes on every preview", below).
   default, `GET`/`PUT /v1/previews/mail/me`, the Account page's Failed previews switch), read
   when the mail goes, so turning it off holds back what's queued. There's no project switch: it's
   one mail a push, to the person who pushed. `a_failed_preview_mails_its_changes_author_once_a_head`,
-  `preview_mail_off_sends_nothing`.
+  `preview_mail_off_sends_nothing`, `another_hosts_opener_is_nobody_in_roll`,
+  `a_github_openers_linked_login_is_theirs`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -5496,7 +5505,7 @@ every route rolld serves under `/v1/previews` with one.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/previews?project=&state=&notes=&by=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word); `by=me`: only the previews of the caller's own changes ("Your previews": the change's author by roll handle or a linked GitHub login, roll code's `author` or a pull request's checked opener; a preview made by hand without a change, by who made it), the person signed in or behind their token, in the projects they're on (a person's token: its person's memberships, as their session's); 400 for the operator (no person) and for another word, and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
+| `GET /v1/previews?project=&state=&notes=&by=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word); `by=me`: only the previews of the caller's own changes ("Your previews": the change's author by roll handle or a linked GitHub login, roll code's `author` as the change's own word or a GitHub pull request's checked opener by a linked GitHub login; another host's merge request's opener, by login or by the name the host shows, is nobody's, as roll's accounts link only GitHub; a preview made by hand without a change, by who made it), the person signed in or behind their token, in the projects they're on (a person's token: its person's memberships, as their session's); 400 for the operator (no person) and for another word, and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/health` | | `{reseal: {key, resealed: "all" \| n, unopened, finished_at} \| null}`: the reseal after a deployment-key rotation ("Credentials at rest", "Key rotation"); null with no deployment key. The operator's and an admin account's (roll-access's catalogue: a token or another person gets 403) |
@@ -6431,7 +6440,9 @@ Until 2026-12 the check rules were `github`'s keys (`github.screenshot`). Those 
     It wakes the service once per push, so it's off by default.
 - **Your previews** (`/dashboard/previews`, Vercel's Deployments list filtered by its author):
   the previews of the signed-in person's own changes in every project they're on
-  (`GET /v1/previews?by=me`), newest first, in the Previews tab's rows and filter
+  (`GET /v1/previews?by=me`: by their roll handle, or a GitHub pull request's opener by a GitHub
+  login they linked; another host's merge requests are nobody's, as "Told when your push broke
+  its preview" says), newest first, in the Previews tab's rows and filter
   (`components/workspace/preview-rows.tsx`), each naming its project; a row opens the preview in
   its project's tab. A page rather than a Home section: Home's sections say what waits in each
   project, and this is a list to filter. The project's tab links it ("Yours in every project"),
@@ -7163,33 +7174,33 @@ replay's recorder, a failed flow's recording kept beside its run on a change's p
 Then SQL on a preview's branch: the data sheet's "SQL" runs a person's statements on a Postgres
 branch signed in as its own role, writes and all, bounded, with `previews_branch_query` for agents
 ("A shell, files and ports in a preview"). Then check settings named for what they are: the check
-rules moved from `github` to `checks`, the old names still read ("Checks").
+rules moved from `github` to `checks`, the old names still read ("Checks"). Then a suggestion
+that's ready when it says so: the detected section's install and build in `build`, its `health`,
+and a folder app watching what its build reads outside it ("A repo without `[preview]`"). Then one
+author per host: a merge request's opener is a GitHub login only on GitHub, for failure mail and
+"Your previews" ("Told when your push broke its preview").
 
 1. **Built once on the fleet too**: a `build`'s output kept as a bundle in object storage, and a
    repo's package cache beside it, so a start on Fargate (roll.sh's runtime) runs only `run`
    instead of installing and building at every wake.
-2. **A suggestion that's ready when it says so**: the detected section splits install and build
-   into `build`, says `health = "/"`, and watches the root lockfile and the workspace's packages.
-3. **One author per host**: a merge request's opener is looked up only on its own host, never as a
-   GitHub login, for failure mail, "Your previews" and `skip_authors`.
-4. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
+2. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
    rules, so a repo that builds from a Dockerfile gets a preview without roll apps.
-5. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
+3. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-6. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
+4. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
    to review, notes that mention you or are assigned to you, across projects.
-7. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
+5. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
    through roll code's comment, with the note's crop, replay and logs as its context.
-8. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+6. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-9. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
+7. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
    each note, mailed and filterable.
-10. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
+8. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
     from applying said when it's saved.
-11. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+9. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-12. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+10. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
