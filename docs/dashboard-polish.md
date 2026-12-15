@@ -2618,7 +2618,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - PDFs stay a download: the API serves them as attachments (a PDF opens as a document that can hold
   scripts and links), and showing one inside the dashboard would run a PDF viewer on its origin.
 
-## Notebooks read as notebooks (#NB)
+## Notebooks read as notebooks (#2832)
 
 - A Jupyter notebook (`.ipynb`, nbformat 4) reads as one on its file page, as on GitHub: text cells
   as markdown (raw HTML stays text, `#N` linked), code cells highlighted in the kernel's language
