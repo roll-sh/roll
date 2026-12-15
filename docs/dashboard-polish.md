@@ -2435,7 +2435,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   (icons, the dot field, the clipboard): they take them from `components/loading`, and a
   convention keeps it. Repo page: 575 of 590 KiB.
 
-## Lockdown's sweep (#SWEEP)
+## Lockdown's sweep (#2786)
 
 - Three reviews in a row found a new field carrying a fork's words past MCP's lockdown (search
   context, a tree's `fold`, a submodule's address). A test now plants one word in every name,
