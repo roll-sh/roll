@@ -355,8 +355,10 @@ fn outputs(a: &LocalAgent) -> anyhow::Result<Vec<writer::Output>> {
     anyhow::ensure!(outputs.len() <= writer::MAX_OUTPUTS, "--write and --render name {} files: {} at most", outputs.len(), writer::MAX_OUTPUTS);
     let absolute = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     let mut taken: Vec<(std::path::PathBuf, &str)> = vec![];
-    if let Some(t) = &a.token_file {
-        taken.push((absolute(t), "the token file"));
+    // The token file, given or the default one (an output there would overwrite the agent's own
+    // request token).
+    if let Some(t) = a.token_file.clone().or_else(default_token_file) {
+        taken.push((absolute(&t), "the token file"));
     }
     if let Some(f) = &a.fallback {
         taken.push((absolute(f), "the fallback"));
