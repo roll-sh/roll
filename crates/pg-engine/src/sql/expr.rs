@@ -1050,8 +1050,12 @@ impl fmt::Debug for Expr {
             Expr::Outer(l, i, _) => write!(f, "^{l}#{i}"),
             Expr::Param(i, _) => write!(f, "${}", i + 1),
             Expr::Call(d, args, _) => write!(f, "{}({:?})", d.name, args),
-            Expr::Cast(e, _, t, _) => write!(f, "({e:?})::{}", t.typname()),
-            Expr::Relabel(e, t) => write!(f, "({e:?})::{}", t.typname()),
+            // (With the typmod: `same_as` must tell `t::char(8)` from `t::bpchar`, an index on the
+            // first holding cut-down keys, as Postgres's equal() compares resulttypmod.)
+            Expr::Cast(e, _, t, _) | Expr::Relabel(e, t) => match t.typmod() {
+                m if m >= 0 => write!(f, "({e:?})::{}({m})", t.typname()),
+                _ => write!(f, "({e:?})::{}", t.typname()),
+            },
             Expr::SqlSyntax(e) => e.fmt(f),
             Expr::Collate(e, c, _) => write!(f, "({e:?} COLLATE {c})"),
             Expr::Xml(x) => write!(
