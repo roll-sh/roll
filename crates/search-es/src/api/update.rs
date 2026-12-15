@@ -347,7 +347,9 @@ async fn update_attempt(ctx: &Ctx<'_>, expr: &str, id: &str, args: &WriteArgs, b
         None => new_source,
     };
     let value = document::parse_doc(&new_source)?;
-    let prepared = write::prepare(ctx.cluster, idx.clone(), id, routing.as_deref(), &new_source, &value, None).await?;
+    // The updated document's dynamic mapping update is the caller's, as an index request's is.
+    let gate = crate::xpack::security::WriteGate::of_update(ctx);
+    let prepared = write::prepare_checked(ctx.cluster, idx.clone(), id, routing.as_deref(), &new_source, &value, None, Some(&gate)).await?;
     let out = write::apply_index(prepared, &a, false, id)?;
     Ok(UpdateOutcome { write: out, source: Some(new_source) })
 }

@@ -2055,14 +2055,13 @@ on the watchdog's machine, are folded in):
   needs the id). To decide: a narrowed key without `monitor` (which clients then break), or a
   narrower privilege of roll's own (review 1 of #2657);
 - what a restricted reader can still move under its own restriction (compatibility.md, "A
-  restricted reader changes no field a name reads"; each is open on Elasticsearch too): a write
-  under a pass-through object of a higher priority maps its leaf, and the bare name is then
-  that leaf's for every reader (closing it for restricted writers needs the caller in the
-  write path's dynamic update; closing it for everyone would break pass-through priorities);
-  a template that maps a field over a name another template's leaf answers to; analysis
-  settings changed on a closed index (not checked); and a field a restriction names that
-  isn't mapped yet, which a restricted manager maps its own way first (`ignore_above`, a
-  normalizer);
+  restricted reader changes nothing its restriction reads"; each is open on Elasticsearch
+  too): a template that maps a field over a name another template's leaf answers to; a field
+  a restriction names that isn't mapped yet, which a restricted manager maps its own way
+  first (`ignore_above`, a normalizer); and what shapes later documents' mapping without
+  mapping a field (`dynamic`, `index.mapping.*`, a dynamic template that copies nothing).
+  Also: a by-query that answers 403 for its `refresh` has written by then (review 1 of
+  #2757; not compared with Elasticsearch);
 - differences from Elasticsearch 9.5.5 the pass-through fixture ran into
   (`passthrough_runtime_name.json` asks around them): a hit's `fields` lists runtime fields
   after the mapped ones, and a field before its multi-field when a pattern reaches both, where
