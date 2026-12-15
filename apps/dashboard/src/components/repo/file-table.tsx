@@ -35,15 +35,17 @@ export function FileTable({ repo, rev, tree, now, header, flat = false }: { repo
             </tr>
           )}
           {entries.map((e) => {
-            const href = e.kind === "dir" ? treeHref(repo, rev, e.path) : e.kind === "submodule" ? null : blobHref(repo, rev, e.path);
+            // A folder holding only a folder opens at the end of the run (`src/main/java`).
+            const href = e.kind === "dir" ? treeHref(repo, rev, e.fold ? `${e.path}/${e.fold}` : e.path) : e.kind === "submodule" ? null : blobHref(repo, rev, e.path);
             return (
               <tr key={e.path} className={row}>
                 <td className={cell}>
                   <span className="flex min-w-0 items-center gap-2.5">
                     <EntryIcon kind={e.kind} name={e.name} />
                     {href ? (
-                      <Link title={e.name} href={href} className="block truncate leading-6 hover:underline">
+                      <Link title={e.fold ? `${e.name}/${e.fold}` : e.name} href={href} className="block truncate leading-6 hover:underline">
                         {e.name}
+                        {e.fold && <span className="text-subtle">/{e.fold}</span>}
                       </Link>
                     ) : e.submodule ? (
                       // A submodule: where it lives, at the commit it pins (GitHub's `name @ abc1234`).

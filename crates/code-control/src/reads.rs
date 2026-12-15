@@ -438,6 +438,21 @@ impl Code {
             Some(l) if entries.iter().any(|e| !l.contains_key(&e.name)) => Some("history"),
             _ => None,
         };
+        // A folder holding only a folder folds into it (GitHub's `src/main/java`): the path past it,
+        // for the first 50 folders, 8 deep.
+        let mut folds: HashMap<String, String> = HashMap::new();
+        for e in entries.iter().filter(|e| e.kind == EntryKind::Dir).take(50) {
+            let mut at = e.path.clone();
+            for _ in 0..8 {
+                match self.store.list_tree(&r.id, &cs, &at)?.as_deref() {
+                    Some([only]) if only.kind == EntryKind::Dir => at = only.path.clone(),
+                    _ => break,
+                }
+            }
+            if at != e.path {
+                folds.insert(e.name.clone(), at[e.path.len() + 1..].to_string());
+            }
+        }
         // A submodule's address, from the root's `.gitmodules` (read only when the folder has one).
         let modules = if entries.iter().any(|e| e.kind == EntryKind::Submodule) {
             match self.store.read_file(&r.id, &cs, ".gitmodules").await? {
@@ -458,6 +473,9 @@ impl Code {
                     "size": e.size,
                     "last_change": last.as_ref().and_then(|l| l.get(&e.name)).cloned(),
                 });
+                if let Some(f) = folds.get(&e.name) {
+                    v["fold"] = json!(f);
+                }
                 if e.kind == EntryKind::Submodule {
                     v["submodule"] = json!({ "commit": e.oid.hex(), "url": modules.get(&e.path).and_then(|u| render::web_url(u)) });
                 }
