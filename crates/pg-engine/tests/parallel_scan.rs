@@ -2508,6 +2508,82 @@ fn inserts_into_free_space_through_chunks_inner() {
 }
 
 #[test]
+fn counts_over_displaced_rows_match_serial() {
+    on_session_thread(counts_over_displaced_rows_inner);
+}
+
+/// A bare count of a modelled heap whose rows went into earlier pages' free space, through the
+/// workers' chunks: each chunk counts its source's rows where they lie, less the rows passed over at their
+/// keys, plus the displaced rows put in it (`DisplacedFill::fill_count`), none made, and gives the
+/// serial path's count; so where the model lists rows the snapshot doesn't see (another session's,
+/// inserted after a REPEATABLE READ snapshot): nothing passed over or put for them. A full read
+/// through the chunks gives the serial path's rows in both.
+fn counts_over_displaced_rows_inner() {
+    use pg_engine::exec::parscan::{DISPLACED_COUNTS, DISPLACED_COUNTS_AFTER_FILLS, DISPLACED_ROWS};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    // (Runs of 400 padded rows, each page they fill left with room for a few small ones, and of
+    // 60 small rows, most going into that room in earlier pages: the keys passed over lie
+    // all through the key range, some in each chunk past the rows a worker's first fill hands
+    // up before its count begins.)
+    let rows = |a: u32, b: u32| {
+        format!(
+            "INSERT INTO f SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), CASE WHEN i % 460 < 400 THEN repeat('p', 300) ELSE '' END \
+             FROM generate_series({a}, {b}) i"
+        )
+    };
+    s.query("CREATE TABLE f (id int, g int, x numeric(10, 2), t text, pad text)").unwrap();
+    // (In several statements, so a store writing column blocks compacts them into some.)
+    for k in 0..6 {
+        s.query(&rows(1 + k * 10000, (k + 1) * 10000)).unwrap();
+    }
+    s.query("ANALYZE f").unwrap();
+    assert_eq!(
+        out(&mut s, "SELECT count(*) > 0 FROM (SELECT id, ctid, lag(ctid) OVER (ORDER BY id) p FROM f) z WHERE ctid < p"),
+        ["[Bool(true)]"]
+    );
+    let count = "SELECT count(*) FROM f";
+    // (Every row, through a filter stored-value comparisons don't decide: a scan with no filter
+    // hands its rows to the client serially, not through the chunks.)
+    let full = "SELECT id, g, x, t FROM f WHERE t LIKE 'f%'";
+    let serial = |s: &mut Session| {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        (out(s, count), out(s, full))
+    };
+    let check = |s: &mut Session, what: &str, (serial_count, serial_full): &(Vec<String>, Vec<String>)| {
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        // (The full read first: what the lists change for every read is seen before the count.)
+        let put = DISPLACED_ROWS.load(Relaxed);
+        assert_eq!(&out(s, full), serial_full, "{what}: {full}");
+        assert!(DISPLACED_ROWS.load(Relaxed) > put, "{what}: the full read put displaced rows in their places");
+        let taken = DISPLACED_COUNTS.load(Relaxed);
+        assert_eq!(&out(s, count), serial_count, "{what}: {count}");
+        assert!(DISPLACED_COUNTS.load(Relaxed) > taken, "{what}: counted through the chunks, no row made");
+    };
+    let after_fills = DISPLACED_COUNTS_AFTER_FILLS.load(Relaxed);
+    let as_inserted = serial(&mut s);
+    check(&mut s, "as inserted", &as_inserted);
+    // (Rows the model lists that the snapshot doesn't see: a REPEATABLE READ snapshot taken, then
+    // another session's rows inserted, the small ones into earlier pages' room. The model lists
+    // them as displaced, in the last chunk with the rows it reads; the scan doesn't read them:
+    // not passed over, not put, not counted.)
+    let mut other = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    s.query("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+    let before = serial(&mut s);
+    other.query(&rows(60001, 62300)).unwrap();
+    check(&mut s, "rows listed, not seen", &before);
+    s.query("COMMIT").unwrap();
+    assert_ne!(out(&mut s, count), before.0, "the other session's rows seen after");
+    // (With column blocks a reader takes its first batch before it counts: counts begun after
+    // the fills handed rows up, the rows they left counted.)
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        assert!(DISPLACED_COUNTS_AFTER_FILLS.load(Relaxed) > after_fills, "counts begun after fills");
+    }
+}
+
+#[test]
 fn reordered_heaps_through_batches() {
     on_session_thread(reordered_heaps_through_batches_inner);
 }
