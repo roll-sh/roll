@@ -1,7 +1,7 @@
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, Database, ExternalLink, GitMergeConflict, ListOrdered, MemoryStick, MessageSquare, Trash2, X } from "lucide-react";
 import { usePollLoop } from "@/lib/use-poll-loop";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { confirmAction } from "@/components/confirm-dialog";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -224,6 +224,27 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
 
   const base = change?.base;
   const head = change?.head;
+  // "Since your review" (GitHub's "changes since your last review"): the head this person's latest
+  // review read, when the change has moved on, and what differs between it and the head now.
+  const me = info?.auth.caller.kind === "owner" ? info.auth.caller.owner : null;
+  const reviewed = useMemo(() => {
+    const mine = (review.reviews ?? []).filter((x) => x.reviewer.kind === "user" && x.reviewer.name === me).sort((a, b) => b.revision - a.revision)[0];
+    return mine && mine.head !== head ? mine : null;
+  }, [review.reviews, me, head]);
+  const [since, setSince] = useState(false);
+  const [sinceDiff, setSinceDiff] = useState<Compare | null>(null);
+  useEffect(() => {
+    setSinceDiff(null);
+    if (!since || !repo || !reviewed || !head) return;
+    let alive = true;
+    codeApi.compareTrees(repo.full_name, reviewed.head, head).then(
+      (d) => alive && setSinceDiff(d),
+      (e) => alive && setDiffError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [since, repo, reviewed, head]);
   useEffect(() => {
     if (!repo || !base || !head) return;
     let alive = true;
@@ -518,7 +539,31 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     <p className="text-[13px] text-danger">{diffError}</p>
                   ) : diff ? (
                     <>
-                      <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
+                      {reviewed && (
+                        <div className="mb-3 flex w-fit rounded-lg border border-line bg-panel p-0.5 text-[12px]" role="radiogroup" aria-label="Which changes">
+                          {([false, true] as const).map((on) => (
+                            <button
+                              key={String(on)}
+                              type="button"
+                              role="radio"
+                              aria-checked={since === on}
+                              onClick={() => setSince(on)}
+                              className={`rounded-md px-2.5 py-1 transition ${since === on ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+                            >
+                              {on ? `Since your review (rev ${reviewed.revision})` : "All changes"}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {since && reviewed ? (
+                        sinceDiff ? (
+                          <DiffViewer files={sinceDiff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: sinceDiff.head } : undefined} />
+                        ) : (
+                          <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading what changed since your review…" /></div>
+                        )
+                      ) : (
+                        <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
+                      )}
                       {diff.files_truncated && (
                     <p className="mt-3 text-[12px] text-subtle">
                       {(diff.files_total - diff.files.length).toLocaleString("en-US")} more changed files aren&apos;t shown: a diff here holds the first {diff.files.length.toLocaleString("en-US")}. Check the change out to read them all.
