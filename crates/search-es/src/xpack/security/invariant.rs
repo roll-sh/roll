@@ -128,7 +128,6 @@ const INERT_SETTINGS: &[&str] = &[
     "index.priority",
     "index.hidden",
     "index.codec",
-    "index.max_result_window",
     "index.max_inner_result_window",
     "index.max_rescore_window",
     "index.max_docvalue_fields_search",
@@ -194,7 +193,10 @@ const INERT_FAMILIES: &[&str] = &[
     "ml.event",
     "ml.filter",
     "ml.snapshot_upgrade",
-    "ilm.",
+    // A lifecycle's bookkeeping. The step an index is at is the index's own
+    // ([`LIFECYCLE_STEPS`]); the policies are in the fingerprint.
+    "ilm.step",
+    "ilm.state",
     "slm.",
     "sm.",
     "dsl.",
@@ -227,6 +229,14 @@ pub fn inert_family(family: &str) -> bool {
 
 /// Which ISM policy runs on which index, by index name: an index's own.
 const ISM_MANAGED: &str = "ism.managed";
+
+/// Where the lifecycle of an index stands, by index name, and what of each record says so:
+/// ILM's step, ISM's policy and the jump a `change_policy` asked for. A lifecycle's next
+/// steps run as the policy's owner or as the cluster, so whoever moves the step chooses what
+/// they do: a move to a delete phase is a delete, a move to a rollover a rollover. The
+/// runner's own progress is the cluster's (no caller); a caller's move (`_ilm/move`,
+/// `_ilm/retry`, ISM's `add`, `remove` and `change_policy`) is the index's fingerprint moving.
+const LIFECYCLE_STEPS: &[(&str, &[&str])] = &[("ilm.step", &["phase", "action", "step"]), (ISM_MANAGED, &["policy_id", "change_policy"])];
 
 /// Whether a restriction can read index setting `key` (it isn't in [`INERT_SETTINGS`]).
 pub fn reads_setting(key: &str) -> bool {
@@ -307,7 +317,8 @@ fn stream_moved(a: &DataStream, b: &DataStream) -> Option<String> {
         replicated: _,
         // The cluster runs it on the stream's indices: retention, and downsampling.
         lifecycle,
-        rollover_on_write: _,
+        // Asking for a rollover at the next write: that write may be anyone's.
+        rollover_on_write,
         failure_indices: _,
         failure_rollover_on_write: _,
         options: _,
@@ -319,6 +330,9 @@ fn stream_moved(a: &DataStream, b: &DataStream) -> Option<String> {
     }
     if *lifecycle != b.lifecycle {
         return Some("changes the data stream's lifecycle".into());
+    }
+    if !*rollover_on_write && b.rollover_on_write {
+        return Some("asks the data stream to roll over at its next write".into());
     }
     setting_moved(settings, &b.settings).map(|k| format!("sets [{k}] on the data stream"))
 }
@@ -405,7 +419,9 @@ impl Moves {
                                 alone.aliases.insert(alias.clone(), meta.clone());
                             }
                         }
-                        index_moved(&alone, made, &|_, _| false).map(|what| format!("creates the index another way than its templates do: it {what}"))
+                        index_moved(&alone, made, &|_, _| false)
+                            .map(|what| format!("creates the index another way than its templates do: it {what}"))
+                            .or_else(|| taken_over(p, n, made).into_iter().find_map(|from| takes_over_another_way(from, made_alone(from).as_deref(), &alone, made)))
                     }
                     None => Some("creates an index its templates alone don't make".into()),
                 },
@@ -418,10 +434,12 @@ impl Moves {
         }
         // An index this update deletes. The next index under its name is made from the
         // templates, and its first documents map it again: a caller under a restriction on
-        // the index deletes it only when the templates alone make it the way it was. (A data
-        // stream's indices are made from its template whoever asks.)
+        // the index deletes it only when the templates alone make it the way it was. That
+        // holds for an index that goes with its data stream too (the next stream of the name
+        // is its template's, and a mapping put on the stream's indices isn't in it). A
+        // stream's index that goes while the stream stays is made again by nobody.
         for (name, was) in &p.indices {
-            if n.indices.contains_key(name) || parent(p, name).is_some() {
+            if n.indices.contains_key(name) || parent(p, name).is_some_and(|ds| n.data_streams.contains_key(&ds)) {
                 continue;
             }
             let reached = names(name);
@@ -450,17 +468,21 @@ impl Moves {
                 }
             }
         }
-        // The ISM policy the cluster runs on an index, when a caller's request changed it.
-        if let (was, now) = (p.xpack.family_shared(ISM_MANAGED), n.xpack.family_shared(ISM_MANAGED))
-            && !matches!((&was, &now), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
-            && (was.is_some() || now.is_some())
-        {
-            let policy = |f: &Option<Arc<crate::xpack::store::Family>>, index: &str| f.as_ref().and_then(|f| f.get(index)).and_then(|r| r.get("policy_id")).cloned();
+        // Where an index's lifecycle stands, when a caller's request moved it.
+        for (family, keys) in LIFECYCLE_STEPS {
+            let (was, now) = (p.xpack.family_shared(family), n.xpack.family_shared(family));
+            if matches!((&was, &now), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) || (was.is_none() && now.is_none()) {
+                continue;
+            }
+            let at = |f: &Option<Arc<crate::xpack::store::Family>>, index: &str| f.as_ref().and_then(|f| f.get(index)).map(|r| keys.iter().map(|k| r.get(k).cloned()).collect::<Vec<_>>());
             for name in n.indices.keys().filter(|i| p.indices.contains_key(*i)) {
-                if policy(&was, name) != policy(&now, name) {
+                // ILM's first step of an index it starts to manage is the cluster's own;
+                // attaching an ISM policy is a request's.
+                let (was, now) = (at(&was, name), at(&now, name));
+                if was != now && (was.is_some() || *family == ISM_MANAGED) {
                     let reached = names(name);
                     if asked(&reached) {
-                        moves.indices.push((reached, "changes the lifecycle policy that runs on the index".into()));
+                        moves.indices.push((reached, "moves where the index's lifecycle policy stands".into()));
                     }
                 }
             }
@@ -565,6 +587,65 @@ fn same_arcs<T: PartialEq>(a: &BTreeMap<String, Arc<T>>, b: &BTreeMap<String, Ar
     a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, va), (kb, vb))| ka == kb && (Arc::ptr_eq(va, vb) || **va == **vb))
 }
 
+/// What `made`, an index this update makes, takes over from: the indices that held an alias
+/// it has (a rollover's), and its data stream's write index before.
+fn taken_over<'a>(p: &'a Metadata, n: &Metadata, made: &IndexMeta) -> Vec<&'a Arc<IndexMeta>> {
+    let mut out: Vec<&Arc<IndexMeta>> = p.indices.values().filter(|i| i.name != made.name && made.aliases.keys().any(|a| i.aliases.contains_key(a))).collect();
+    let stream = n.data_streams.values().find(|d| d.indices.contains(&made.name));
+    out.extend(stream.and_then(|d| p.data_streams.get(&d.name)).and_then(|d| d.write_index()).and_then(|w| p.indices.get(w)).filter(|w| w.name != made.name));
+    out
+}
+
+/// Why `made` takes over the writes of `from` another way than `from` read (`None`: it
+/// doesn't). `from_alone` is `from` as the templates alone make it now, `alone` the same for
+/// `made`.
+///
+/// - **Its name.** A rollover's caller may name the new index, and the name picks the
+///   templates: the templates must make both names alike, or the alias would write to an
+///   index without the operator's mapping, settings or pipeline.
+/// - **What `from` has beyond its templates**: a field put on it by hand or mapped by a
+///   document, a setting set on it. The next index is the templates' alone, so it would be
+///   left out, and what was left out would be mapped again by whoever writes first. What
+///   the templates gained since `from` was made is the operator's, and goes through.
+fn takes_over_another_way(from: &IndexMeta, from_alone: Option<&IndexMeta>, alone: &IndexMeta, made: &IndexMeta) -> Option<String> {
+    use crate::mapping::{MapperRef, ObjectMapper};
+    if let Some(from_alone) = from_alone {
+        let mut was = from_alone.clone();
+        // The aliases were compared already.
+        was.aliases = alone.aliases.clone();
+        if let Some(what) = index_moved(&was, alone, &|_, _| false) {
+            return Some(format!("takes over from [{}] under a name the templates make another way: it {what}", from.name));
+        }
+    }
+    let same = |a: &MapperRef, b: Option<MapperRef>| match (a, b) {
+        (MapperRef::Field(f), Some(MapperRef::Field(g))) => *f == g,
+        (MapperRef::Alias(x), Some(MapperRef::Alias(y))) => *x == y,
+        (MapperRef::Object(o), Some(MapperRef::Object(o2))) => {
+            let own = |o: &ObjectMapper| {
+                let mut o = o.clone();
+                o.children.clear();
+                o
+            };
+            own(o) == own(o2)
+        }
+        _ => false,
+    };
+    let left_out = |what: String| Some(format!("takes over from [{}] and leaves out {what}, which that index has beyond its templates", from.name));
+    for (path, m) in from.mapping.field_paths() {
+        if !from_alone.is_some_and(|a| same(&m, a.mapping.lookup(&path))) && !same(&m, made.mapping.lookup(&path)) {
+            return left_out(format!("field [{path}]"));
+        }
+    }
+    for (name, rf) in &from.mapping.runtime {
+        if from_alone.and_then(|a| a.mapping.runtime.get(name)) != Some(rf) && made.mapping.runtime.get(name) != Some(rf) {
+            return left_out(format!("runtime field [{name}]"));
+        }
+    }
+    let (of_from, of_made) = (read_settings(&from.settings), read_settings(&made.settings));
+    let of_alone = from_alone.map(|a| read_settings(&a.settings)).unwrap_or_default();
+    of_from.iter().find(|(k, v)| of_alone.get(*k) != Some(v) && of_made.get(*k) != Some(v)).and_then(|(k, _)| left_out(format!("[{k}]")))
+}
+
 /// The index `made` as the state before the update alone makes it: from its templates (or,
 /// for a data stream's index, from the stream's template and the stream), with nothing a
 /// request said. `None` when the state before doesn't make it at all.
@@ -575,7 +656,9 @@ fn made_alone(prev: &ClusterState, next: &ClusterState, made: &IndexMeta) -> Opt
     let mut probe = prev.clone();
     // Made again under a name the state before had: as a new index is.
     probe.metadata.indices.remove(name);
-    match next.metadata.data_streams.values().find(|d| d.contains(name)) {
+    // Its data stream: the one it is in after the update, or (an index the update deletes
+    // with its stream) the one it was in.
+    match next.metadata.data_streams.values().find(|d| d.contains(name)).or_else(|| prev.metadata.data_streams.values().find(|d| d.contains(name))) {
         Some(ds) => {
             let empty = Settings::default();
             // The stream's own mappings and settings are fingerprinted by themselves.
@@ -736,7 +819,9 @@ pub fn fingerprint(st: &ClusterState, index: &str) -> String {
         text.push_str(&format!("|{}|{:?}|{:?}|{:?}", ds.name, ds.mappings, read_settings(&ds.settings), ds.lifecycle));
         text.push_str(&format!("|{:?}", md.data_stream_aliases.iter().filter(|(_, a)| a.data_streams.contains(&ds.name)).map(|(n, a)| (n, stream_alias_read(a))).collect::<Vec<_>>()));
     }
-    text.push_str(&format!("|{:?}", md.xpack.get(ISM_MANAGED, index).and_then(|r| r.get("policy_id"))));
+    for (family, keys) in LIFECYCLE_STEPS {
+        text.push_str(&format!("|{:?}", md.xpack.get(family, index).map(|r| keys.iter().map(|k| r.get(k)).collect::<Vec<_>>())));
+    }
     text.push_str(&format!("|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", md.index_templates, md.component_templates, md.templates, md.pipelines, md.scripts, md.synonyms, md.persistent, md.transient));
     for f in md.xpack.family_names().filter(|f| !inert_family(f)) {
         text.push_str(&format!("|{f}={:?}", md.xpack.family(f).filter(|f| !f.is_empty())));
@@ -751,10 +836,10 @@ mod tests {
     /// An x-pack family is in the fingerprint unless it is named inert, one nobody listed too.
     #[test]
     fn a_family_is_read_unless_listed() {
-        for read in ["enrich.policy", "enrich.built_from", "ml.trained_model", "ml.model_alias", "os_ml.model", "os_ml.connector", "os_ml.model_group", "inference", "inference_secret", "query_rules", "ingest.geoip_database", "ism.policy", "streams", "a.family_added_next_year"] {
+        for read in ["enrich.policy", "enrich.built_from", "ml.trained_model", "ml.model_alias", "os_ml.model", "os_ml.connector", "os_ml.model_group", "inference", "inference_secret", "query_rules", "ingest.geoip_database", "ism.policy", "ilm.policy", "streams", "a.family_added_next_year"] {
             assert!(!inert_family(read), "{read}");
         }
-        for inert in ["security.api_key", "security.role", "watcher.watch", "transform", "connector", "connector.sync_job", "ml.job", "ilm.policy", "ilm.step", "ism.managed", "os_ml.task", "esql.view"] {
+        for inert in ["security.api_key", "security.role", "watcher.watch", "transform", "connector", "connector.sync_job", "ml.job", "ilm.step", "ilm.state", "ism.managed", "os_ml.task", "esql.view"] {
             assert!(inert_family(inert), "{inert}");
         }
     }
@@ -775,6 +860,7 @@ mod tests {
             "index.mapping.ignore_malformed",
             "index.max_terms_count",
             "index.max_regex_length",
+            "index.max_result_window",
             "index.routing_path",
             "index.similarity.default.type",
             "index.search.default_pipeline",
