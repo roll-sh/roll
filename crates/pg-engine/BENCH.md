@@ -2062,6 +2062,29 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## An update's page from its line pointers as left, past the model (2026-12-15, agent 351)
+
+HANDOFF "Tables past the model: an update's page enters the pages record as the fill left it" has the
+change. Plain dist builds, same day, B/N/N/B: **b48** = origin `db918d17c7`, **n97** = `b9fc4c5397`
+(this candidate's code before its replay onto `537f17257a`: clean, origin's commits since touch other
+lines of sizing.rs and big_tables.rs; re-gated there).
+
+| cell | b48 | n97 | |
+|---|---|---|---|
+| TPC-B-like, 32 clients, 480,000 seeded: whole run, instructions a transaction | 385,940 / 381,316 | 386,090 / 376,976 | level |
+| the same: connection threads (exact) | 269,962 / 208,312 | 252,664 / 253,535 | (the window's thread split) |
+| bytes written a transaction | 6,835 / 6,299 | 7,044 / 5,823 | level |
+| peak anon + shmem, MB | 771.1 / 802.2 | 696.4 / 720.1 | level (no growth from `left`) |
+| the bulk script (G) | | | level: update_half +0.41%, delete_quarter +0.44%, create_index +0.66%, the rest within 0.15% |
+| the 22 (tpch01, G) | 11.1387 / 11.1378 | 11.1476 / 11.1398 | level, hashes equal |
+| point select, instructions an op | 44,203 / 44,128 | 44,797 / 44,558 | +1.2% (below) |
+
+**Point selects** (`bench/psprof.sh`, instructions:upp, 20 s each): no sizing or estpages symbol in
+either profile; the shares that move are the connection's idle read poll (`IdleRead::read` -0.57 pp,
+`clock_gettime` -0.63 pp, `sub_timespec` -0.46 pp), `Block::seek` +0.58 pp, `catalog_version` +0.34 pp:
+the poll's instructions follow free CPU (foreign load 3.07 / 3.31 cores, a batch train running), and
+the table (100,000 rows) is modelled, which this change doesn't reach.
+
 ## bpchar without its trailing spaces in sorts (2026-12-14, agent 351)
 
 HANDOFF "An unbounded bpchar sorts, partitions and dedups without its trailing spaces" has the change.

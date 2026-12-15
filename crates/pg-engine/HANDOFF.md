@@ -11112,6 +11112,76 @@ model) and item 2 (nondeterministic DISTINCT).
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## Tables past the model: an update's page enters the pages record as the fill left it (agent 351)
+
+`cand/a351-51`: one code commit and this section. BENCH "An update's page from its line pointers as
+left" has the runs. Agent 362's find: a text-keyed table past the model reported duplicate ctids.
+
+**The bug.** `SELECT count(DISTINCT ctid)` over 420,000 rows of `repeat('k', i % 11) || i` keys, after
+`UPDATE ... WHERE id % 500 = 0` then `... = 7`: 419,662 on origin, 18.6 420,000. 1007's new version at
+(6,137), on row 1064; 18.6 (6,153). Not a restart's: the same with no restart, only a crash (which
+drops the pages record) hid it. An UPDATE's or DELETE's page past the model entered `estpages::Record`
+as `Page::loaded`: full of rows the size of the new version. 1000's row is one of the longest, so the
+record took page 6 for 136 line pointers where it holds 152; 1000's version didn't fit and moved off,
+1007's update pruned it, fitted, stayed (HOT) and took line pointer 137. Any table past the model whose
+rows vary in width; the free space was wrong too (n_tup_hot_upd 1,061 against 18.6's 1,429).
+
+**What changed** (`exec/sizing.rs`, `exec/sizing/estpages.rs`, `exec/sizing/estkeep.rs`,
+`catalog/heapsim.rs`):
+1. `EstHeap::left`: each page's line pointers and free bytes as the page being filled left it
+   (`add_in`, as the fill moves on; the tail's when a new tail replaces it), the first 2^21 pages
+   (4 bytes a page, 8 MiB at most). A table outgrowing the model takes its pages from the model
+   exactly (`from_heap`): their bytes between line pointers and tuples (`Heap::page_bytes`), as
+   `add_in`'s `room` counts them; PageGetHeapFreeSpace (`page_room`) is a line pointer short, and the
+   page being filled was taken over so too (a HOT update that fit by those 4 bytes moved: the first
+   build's `ou` and `a362_ordered_updated` differences).
+2. A page entering the record (`Record::enter`, `update_on` / `deleted_on`) starts from what is known
+   of it: as the record put it out for another of its set (`spill`, kept and carried with the record),
+   or as left (`EstHeap::page_left`; the page being filled and the tail as they are now), whichever has
+   more line pointers (both only grow); with neither, as full, so a new version goes where its line
+   pointer is known. A kept page takes the fill's when they are more (its line pointers from while it
+   was being filled).
+3. Formats: estimate records 0xe4 / 0xe5 carry `left` (delta-coded in the full record, the pages left
+   since in a change record); 0xe1 / 0xe3 are refused, the table estimated afresh at its first use
+   after the upgrade (one read). The pages record is version 2 (the spill); version 1, whose pages
+   entered from the guess, is refused.
+
+**Paths that took `Page::loaded`'s uniform rows:** its two callers (`update_on`, `deleted_on`), and
+through the kept pages' state they seeded: the free space map a VACUUM leaves (`fsm_page`, `vacuumed`)
+and the HOT / new-page / dead counts. `pg_relation_size` and `estimated_pages` (EstHeap.pages, from
+`add_in`'s exact sizes) and the page being filled and the tail (their own exact room) didn't.
+
+**Results** (BENCH): TPC-B 32 whole-run instructions a transaction level (b48 385.9 / 381.3k, n97
+386.1 / 377.0k), bytes written level, peak memory level; the bulk script level (update_half +0.41%,
+delete_quarter +0.44%); the 22 level, hashes equal; point selects 44.2 -> 44.7k (+1.2%): no sizing code
+in either profile, the differences in the connection's idle poll and clock reads (instructions that
+follow CPU load, 2-3 foreign cores and a train running), recorded as such.
+
+**Tests** (18.6): golden `a351_varwidth_ctids` (the repro at 420,000 rows, three UPDATE passes over the
+same pages, `DELETE ... WHERE ctid = '(13,137)'`, count(DISTINCT ctid), n_tup_hot_upd and
+n_tup_newpage_upd); `big_tables::varwidth_rows_keep_ctids_of_their_own_past_the_model` (unique ctids;
+a clean restart's ctids those of none; an estimate's records of the build before refused, the table
+estimated afresh, its ctids unique: `estkeep::age_records`); `estpages` unit test
+`a_page_enters_from_what_was_known_of_it` (left, a kept page, a spill on an eviction in one set, the
+cap). Mutants: the uniform guess back (the test and the golden fail), `left` one line pointer short,
+the spill dropped, the cap's fallback a guess: each fails.
+
+**Left:**
+- Past 2^21 pages (16 GiB of heap) a page entering the record is taken as full: an update's new version
+  goes to another page where 18.6 may keep it on its own (HOT): wrong against 18.6 there, never a
+  shared ctid. The same for an estimate of its pages alone (`known_big`, `stored_estimate`).
+- A page the record puts out keeps its line pointers and room only (`spill`), not its dead versions:
+  taken back, a prune there reclaims nothing until the next update dies on it.
+- A VACUUM's truncated line pointer arrays aren't followed in `left`.
+
+**Lines replaced** (for the push guard):
+- `exec/sizing/estpages.rs`: `Page::loaded` and its two calls, `deleted_on`'s signature (agent 331,
+  2026-11-26, `6d1921a99a`; mine, `92d45d7c49`, `cfc1643047`);
+- `exec/sizing/estkeep.rs`: the FULL / COMPACT tags and the `Log` and full-record coders (2026-11-16,
+  `1b9f54d64c`; agent 337, 2026-11-26, `449252c1c1`; agent 341, 2026-11-27, `c124060ad7`);
+- `exec/sizing.rs`: `from_heap`'s fill-page room line (2026-11-15, `3028e9f42f`), `est_deleted`'s and
+  `add_in`'s lines (mine, `cfc1643047`).
+
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
 `cand/a351-39`: this section and BENCH's, no code. The probe build (`b3c7031eed`, branch
