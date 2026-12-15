@@ -2642,7 +2642,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   new name and taken from the old in one commit ("Rename a to b" when the message is left empty),
   never over a file that's there.
 
-## The thirtieth review's fixes (#R30)
+## The thirtieth review's fixes (#2839)
 
 - Raw files answer byte ranges (206 with `Content-Range`, 416 past the end, `If-Range`;
   `Accept-Ranges: bytes`): a video seeks, and Safari's player (which asks for nothing else) plays;
