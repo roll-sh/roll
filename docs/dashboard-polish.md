@@ -2635,6 +2635,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   and goes to the first that's there, at roll's own address (`feature%2Flogin`), its query kept. An
   address that finds nothing either way is still a 404, and a page that reads costs nothing more.
 
+## The editor numbers its lines and renames (#EDITOR)
+
+- The browser's editor has line numbers beside the text (one text node, moved with its scroll, as
+  wide as the last number), and the file's name is a field: a new name renames it, written at the
+  new name and taken from the old in one commit ("Rename a to b" when the message is left empty),
+  never over a file that's there.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2646,7 +2653,7 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
-   - The browser's editor is a text box (no highlighting or line numbers), and can't rename a file.
+   - The browser's editor doesn't highlight the text (it numbers lines and renames since #EDITOR).
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
    - Search shows at most 500 matches, and searches code only.
@@ -2672,7 +2679,7 @@ Ranked by what a person notices first. The top item is in progress.
    last-change scan it doesn't use.
 7. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
-   mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers;
+   mirrored host's `(#1234)` names roll's 1234;
 8. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
