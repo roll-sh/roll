@@ -948,6 +948,13 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
             true,
         ),
         ("a leaf under an object the restriction names", BARE, r#"{"bool":{"must_not":{"exists":{"field":"classified"}}}}"#, r#"{"classified":{"a":1}}"#, true),
+        (
+            "another leaf under an object the restriction names, which has one",
+            r#"{"mappings":{"properties":{"classified":{"properties":{"a":{"type":"keyword"}}}}}}"#,
+            r#"{"bool":{"must_not":{"exists":{"field":"classified"}}}}"#,
+            r#"{"classified":{"b":1}}"#,
+            true,
+        ),
         ("an object where the restriction names a field", BARE, r#"{"term":{"owner":"a"}}"#, r#"{"owner":{"x":1}}"#, true),
         ("a field a lenient match names, on an index that ignores malformed values", r#"{"settings":{"index.mapping.ignore_malformed":true}}"#, r#"{"bool":{"must_not":{"match":{"status":{"query":"secret","lenient":true}}}}}"#, r#"{"status":1}"#, true),
         ("a term's field whose literal is a number", BARE, r#"{"term":{"owner":5}}"#, r#"{"owner":"x"}"#, true),
