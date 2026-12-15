@@ -42,6 +42,7 @@ pub mod template;
 pub mod template_previews;
 pub mod template_rotate;
 pub mod template_data;
+pub mod template_history;
 pub mod template_saved;
 pub mod template_stream;
 pub mod udp;
@@ -2819,7 +2820,17 @@ impl Apps {
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
         let data = match self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?))).await? {
-            (true, branches) => Some(serde_json::json!({ "mode": "branch", "branches": branches.iter().map(|(k, rr, _)| serde_json::json!({ "kind": k.as_str(), "ref": rr })).collect::<Vec<_>>() })),
+            // Each branch's id and name (never what it hands out): where the Data tab opens it.
+            (true, branches) => Some(serde_json::json!({ "mode": "branch", "branches": branches.iter().map(|(k, rr, m)| {
+                let kept: Value = serde_json::from_str(&m.kept).unwrap_or_default();
+                let mut b = serde_json::json!({ "kind": k.as_str(), "ref": rr });
+                for f in ["id", "name"] {
+                    if let Some(v) = kept.get(f).and_then(Value::as_str) {
+                        b[if f == "id" { "branch" } else { "name" }] = Value::from(v);
+                    }
+                }
+                b
+            }).collect::<Vec<_>>() })),
             (false, _) => None,
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
