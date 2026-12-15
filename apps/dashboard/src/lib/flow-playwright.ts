@@ -35,7 +35,7 @@ export interface FlowToExport {
 export function flowSignIn(
   service: string | undefined,
   first: string | undefined,
-  github: { login?: { page: string; steps: PageState["steps"] } | null; logins?: Record<string, { page: string; steps: PageState["steps"] }> },
+  checks: { login?: { page: string; steps: PageState["steps"] } | null; logins?: Record<string, { page: string; steps: PageState["steps"] }> },
 ): FlowSignIn | null {
   const own = service ? checks.logins?.[service] : undefined;
   if (own) return { from: `checks.logins.${service}`, ...own };

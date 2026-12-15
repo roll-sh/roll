@@ -28,7 +28,8 @@ const settings = {
   secrets: { base: "development", allow_production: false },
   env: {},
   env_for: {},
-  github: { comment: true, status: true, deployment: true, screenshot: true, logins: { admin: { page: "/login", steps: [{ type: ["#pw", "***"] }, { press: "Enter" }] } } },
+  github: { comment: true, status: true, deployment: true },
+  checks: { screenshot: true, logins: { admin: { page: "/login", steps: [{ type: ["#pw", "***"] }, { press: "Enter" }] } } },
   access: "link",
   feedback: true,
   note_mail: true,
@@ -47,5 +48,5 @@ it("saves a sign-in for another service's flows", async () => {
   const logins = { ...settings.checks.logins, api: { page: "/session", steps: [{ type: ["#token", "$API_TOKEN"] }] } };
   fireEvent.change(field, { target: { value: JSON.stringify(logins) } });
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
-  expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].github?.logins).toEqual(logins);
+  expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].checks?.logins).toEqual(logins);
 });

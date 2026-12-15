@@ -292,7 +292,7 @@ resource "roll_preview_settings" "rules" {
   env = { LOG_LEVEL = "debug", STRIPE_KEY = "roll://staging/STRIPE_KEY" }   # sensitive
   # Any other rule the API's Settings has; objects merge into roll's.
   settings = jsonencode({
-    github  = { screenshot = true, pages = ["/", "/pricing"] }
+    checks  = { screenshot = true, pages = ["/", "/pricing"] }   # github.screenshot… before 2026-12
     secrets = { base = "staging" }
     release = { image = "node:22", run = "npm run migrate" }
     # CI opens private previews with its own OIDC token (x-roll-preview-oidc), no secret kept:
@@ -301,7 +301,7 @@ resource "roll_preview_settings" "rules" {
   })
   # Sign-ins (sensitive): roll seals a typed value that isn't a $NAME and answers it as ***; the
   # state keeps what was written.
-  github_login = jsonencode({ page = "/login", steps = [{ type = ["#email", "$QA_USER"] }, { type = ["#password", "$QA_PASSWORD"] }, { click = "button[type=submit]" }] })
+  checks_login = jsonencode({ page = "/login", steps = [{ type = ["#email", "$QA_USER"] }, { type = ["#password", "$QA_PASSWORD"] }, { click = "button[type=submit]" }] })
   replay_login = jsonencode({ path = "/api/login", body = { email = "$QA_USER", password = "$QA_PASSWORD" } })
 }
 

@@ -201,8 +201,8 @@ function Form({
     ignore_paths: words(ignorePaths),
     skip_authors: words(skipAuthors),
     egress_hosts: s.egress === "roll" || (s.egress_forks ?? "roll") === "roll" ? words(egressHosts) : [],
-    github: {
-      ...s.github,
+    checks: {
+      ...s.checks,
       pages: words(pages),
       widths: words(widths).map(Number),
       openapi: openapi.trim() || null,
@@ -664,12 +664,12 @@ function Form({
       </Section>
 
       <Section title="Screenshots and checks">
-        <Toggle label="A screenshot of each push" note="The first service's page at desktop and phone widths, timed and checked for errors and accessibility, in roll and the pull request." checked={!!s.checks.screenshot} onChange={(v) => set("github", { ...s.github, screenshot: v })} />
+        <Toggle label="A screenshot of each push" note="The first service's page at desktop and phone widths, timed and checked for errors and accessibility, in roll and the pull request." checked={!!s.checks.screenshot} onChange={(v) => set("checks", { ...s.checks, screenshot: v })} />
         {s.checks.screenshot && (
           <Toggle
             label="Compare each pull request with the default branch (roll keeps a preview of it)"
             checked={s.checks.baseline !== false}
-            onChange={(v) => set("github", { ...s.github, baseline: v })}
+            onChange={(v) => set("checks", { ...s.checks, baseline: v })}
           />
         )}
         {s.checks.screenshot && (
@@ -752,22 +752,22 @@ function Form({
         {s.checks.screenshot && (
           <div className="grid grid-cols-2 gap-3">
             <Field label="Speed budget (ms)" note="Over it, roll/speed fails. 0 is no limit.">
-              <Num value={s.checks.budget?.load_ms ?? 0} onChange={(v) => set("github", { ...s.github, budget: { ...budget, load_ms: v } })} />
+              <Num value={s.checks.budget?.load_ms ?? 0} onChange={(v) => set("checks", { ...s.checks, budget: { ...budget, load_ms: v } })} />
             </Field>
             <Field label="Size budget (KB)" note="The first page and what it loads.">
-              <Num value={Math.round(budget.bytes / 1024)} onChange={(v) => set("github", { ...s.github, budget: { ...budget, bytes: v * 1024 } })} />
+              <Num value={Math.round(budget.bytes / 1024)} onChange={(v) => set("checks", { ...s.checks, budget: { ...budget, bytes: v * 1024 } })} />
             </Field>
             <Field label="LCP budget (ms)" note="Largest contentful paint; Core Web Vitals call up to 2500 good.">
-              <Num value={budget.lcp_ms ?? 0} onChange={(v) => set("github", { ...s.github, budget: { ...budget, lcp_ms: v } })} />
+              <Num value={budget.lcp_ms ?? 0} onChange={(v) => set("checks", { ...s.checks, budget: { ...budget, lcp_ms: v } })} />
             </Field>
             <Field label="Layout shift budget" note="Cumulative layout shift; up to 0.1 is good.">
-              <Num value={budget.cls ?? 0} step="any" onChange={(v) => set("github", { ...s.github, budget: { ...budget, cls: v } })} />
+              <Num value={budget.cls ?? 0} step="any" onChange={(v) => set("checks", { ...s.checks, budget: { ...budget, cls: v } })} />
             </Field>
           </div>
         )}
         {s.checks.screenshot && (
           <Field label="Visual threshold (%)" note="A page counts as changed for the visual review only past this share of its pixels (up to 50). 0: any change counts.">
-            <Num value={s.checks.visual_threshold ?? 0} step="any" onChange={(v) => set("github", { ...s.github, visual_threshold: Math.min(v, 50) })} />
+            <Num value={s.checks.visual_threshold ?? 0} step="any" onChange={(v) => set("checks", { ...s.checks, visual_threshold: Math.min(v, 50) })} />
           </Field>
         )}
         {s.checks.screenshot && (
@@ -778,7 +778,7 @@ function Form({
                   <input
                     type="checkbox"
                     checked={(s.checks.browsers ?? []).includes(b)}
-                    onChange={(e) => set("github", { ...s.github, browsers: e.target.checked ? [...(s.checks.browsers ?? []).filter((x) => x !== b), b] : (s.checks.browsers ?? []).filter((x) => x !== b) })}
+                    onChange={(e) => set("checks", { ...s.checks, browsers: e.target.checked ? [...(s.checks.browsers ?? []).filter((x) => x !== b), b] : (s.checks.browsers ?? []).filter((x) => x !== b) })}
                   />
                   {b === "firefox" ? "Firefox" : b === "webkit" ? "WebKit" : "WebKit at a phone's size"}
                 </label>
@@ -791,7 +791,7 @@ function Form({
             <textarea value={states} onChange={(e) => setStates(e.target.value)} rows={3} placeholder='[{"name": "cart", "page": "/", "steps": [{"click": "#open-cart"}]}]' className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
           </Field>
         )}
-        {s.checks.screenshot && <Flows projectId={projectId} signIns={saved.github} />}
+        {s.checks.screenshot && <Flows projectId={projectId} signIns={saved.checks} />}
         {s.checks.screenshot && (
           <Field
             label="Flows' sign-ins"
@@ -808,7 +808,7 @@ function Form({
                   <input
                     type="checkbox"
                     checked={(s.checks.flow_browsers ?? []).includes(b)}
-                    onChange={(e) => set("github", { ...s.github, flow_browsers: e.target.checked ? [...(s.checks.flow_browsers ?? []).filter((x) => x !== b), b] : (s.checks.flow_browsers ?? []).filter((x) => x !== b) })}
+                    onChange={(e) => set("checks", { ...s.checks, flow_browsers: e.target.checked ? [...(s.checks.flow_browsers ?? []).filter((x) => x !== b), b] : (s.checks.flow_browsers ?? []).filter((x) => x !== b) })}
                   />
                   {b === "firefox" ? "Firefox" : b === "webkit" ? "WebKit" : "WebKit, phone"}
                 </label>

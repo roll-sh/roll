@@ -743,7 +743,10 @@ export interface PreviewSettings {
   secrets: { base: string; allow_production: boolean };
   /** A patch replaces the whole map. */
   env: Record<string, string>;
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; /** The app's sign-in for the first service's screenshots and flows (a typed value that isn't a `$NAME` is answered as "***"). */ login?: { page: string; steps: PageState["steps"] } | null; /** A sign-in for each service's flows, by the service (as `login`: a typed value that isn't a `$NAME` is answered as "***", which a write may send back to keep it). */ logins?: Record<string, { page: string; steps: PageState["steps"] }>; /** The repo's paths only each service's browser runs, by the service (gitignore-style): a push touching only these, none of them a flows' run's code on main, keeps that run's results. */ browser_paths?: Record<string, string[]>; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
+  /** What's posted to the change's pull request. */
+  github: { comment: boolean; status: boolean; deployment: boolean };
+  /** The screenshot runs and what they check, whichever host a change is on (`github.<key>` before 2026-12, still read as these). */
+  checks: { screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; /** The app's sign-in for the first service's screenshots and flows (a typed value that isn't a `$NAME` is answered as "***"). */ login?: { page: string; steps: PageState["steps"] } | null; /** A sign-in for each service's flows, by the service (as `login`: a typed value that isn't a `$NAME` is answered as "***", which a write may send back to keep it). */ logins?: Record<string, { page: string; steps: PageState["steps"] }>; /** The repo's paths only each service's browser runs, by the service (gitignore-style): a push touching only these, none of them a flows' run's code on main, keeps that run's results. */ browser_paths?: Record<string, string[]>; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
   /** "link": a preview's URLs need its link (its access token once, then a cookie). "team": only people signed in to roll who may open the project (they sign in on the way; the link's token lets nobody in). */
   access: "link" | "team" | "public";
   /** Chromatic's UI Review: `check` posts `roll/visual`; `required` also keeps a change waiting for one from landing in roll. */
@@ -816,9 +819,10 @@ export interface PreviewSettings {
 }
 
 /** A partial update: objects merge (except `resources` and `env`, which are replaced whole). */
-export type SettingsPatch = Partial<Omit<PreviewSettings, "secrets" | "github">> & {
+export type SettingsPatch = Partial<Omit<PreviewSettings, "secrets" | "github" | "checks">> & {
   secrets?: Partial<PreviewSettings["secrets"]>;
   github?: Partial<PreviewSettings["github"]>;
+  checks?: Partial<PreviewSettings["checks"]>;
 };
 
 export interface PreviewUsage {
@@ -1422,7 +1426,8 @@ export const previewsApi = {
   myMail,
   setMyMail,
   settings: (projectId: string) => call<PreviewSettings>("GET", `${project(projectId)}/settings`),
-  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings>("PUT", `${project(projectId)}/settings`, patch),
+  /** The rules as saved; `warnings` when the patch named a check rule both under `checks` and by its old name under `github` (`checks`'s kept). */
+  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[] }>("PUT", `${project(projectId)}/settings`, patch),
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
   /** Columns of the project's branched data that look like people's data and aren't masked. */
   maskSuggestions: (projectId: string) => call<MaskSuggestions>("GET", `${project(projectId)}/mask-suggestions`),
