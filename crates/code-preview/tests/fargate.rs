@@ -5,8 +5,10 @@
 //! The fake "runs" a task the way Fargate would: its `fetch` downloads the bundle through the
 //! presigned URL from the `RunTask` request and unpacks it with `roll_fetch::unpack`; a check's
 //! `run` is the check's command in that tree with the env from the bundle; a preview's guard
-//! port serves the tree. So these check the requests rolld makes (task definitions, network
-//! configuration, no secrets), the handoff end to end, and that nothing is left behind.
+//! port serves the tree; a preview's build runs its command there and then its guard is
+//! `roll-fetch pack`'s own code (`roll_fetch::handoff::serve`) on the preview port. So these check
+//! the requests rolld makes (task definitions, network configuration, no secrets), the handoff
+//! end to end, and that nothing is left behind.
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -67,11 +69,17 @@ impl Fake {
         let mut run = c("run", image);
         run["entryPoint"] = json!(["sh", "-c"]);
         run["workingDirectory"] = json!(workdir);
+        // As the stack's templates: `fetch` writes the working directory and the `roll` volume,
+        // and says what its image can do.
+        let mut fetch = c("fetch", "fetch:1");
+        fetch["mountPoints"] = json!([{ "sourceVolume": "work", "containerPath": workdir }, { "sourceVolume": "roll", "containerPath": "/roll" }]);
+        fetch["dockerLabels"] = json!({ code_preview::fargate::FETCH_BUILDS_LABEL: "1" });
         let def = json!({
             "family": family, "taskDefinitionArn": format!("arn:aws:ecs:us-east-1:1:task-definition/{family}:1"), "revision": 1,
             "status": "ACTIVE", "networkMode": "awsvpc", "requiresCompatibilities": ["FARGATE"], "cpu": "256", "memory": "512",
             "taskRoleArn": "arn:aws:iam::1:role/runner-task", "executionRoleArn": "arn:aws:iam::1:role/runner-exec",
-            "containerDefinitions": [c("fetch", "fetch:1"), c("guard", "fetch:1"), run],
+            "volumes": [{ "name": "work" }, { "name": "roll" }],
+            "containerDefinitions": [fetch, c("guard", "fetch:1"), run],
         });
         self.0.lock().defs.insert(family.into(), def);
     }
@@ -215,7 +223,12 @@ async fn execute(f: Fake, arn: String, req: Value) {
     std::fs::create_dir(&tree).unwrap();
     let fetched = async {
         let bytes = reqwest::get(flag(&fetch, "--url")).await?.error_for_status()?.bytes().await?;
-        roll_fetch::unpack(&bytes[..], &tree, &env, roll_fetch::Limits::default())?;
+        // A kept build's files are the tree, when the run's bundle names them instead of one.
+        let (_, build) = roll_fetch::unpack_run(&bytes[..], &tree, &env, roll_fetch::Limits::default())?;
+        if let Some(build) = build {
+            let bytes = reqwest::get(&build.url).await?.error_for_status()?.bytes().await?;
+            roll_fetch::unpack_files(&bytes[..], &tree, roll_fetch::files_limits(build.max_bytes))?;
+        }
         anyhow::Ok(())
     }
     .await;
@@ -246,6 +259,30 @@ async fn execute(f: Fake, arn: String, req: Value) {
             f.0.lock().logs.insert(format!("check/run/{id}"), text.lines().map(str::to_string).collect());
             set(&f, &arn, |t| {
                 container(t, "run")["exitCode"] = json!(out.status.code().unwrap_or(-1));
+                stop(t, "EssentialContainerExited", "Essential container in task exited");
+            });
+        }
+        // A preview's build: its command, then its guard hands the files over when asked.
+        Some("roll-preview") if command(&req, "guard").get(1).map(String::as_str) == Some("pack") => {
+            let (run, guard) = (command(&req, "run"), command(&req, "guard"));
+            let script = run[0].replace("/roll/env", env.to_str().unwrap());
+            let out = tokio::process::Command::new("sh").arg("-c").arg(script).arg(&run[1]).current_dir(&tree).kill_on_drop(true).output().await.unwrap();
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            f.0.lock().logs.insert(format!("preview/run/{id}"), text.lines().map(str::to_string).collect());
+            // `run` isn't essential in a build's task: it ends, the task goes on.
+            set(&f, &arn, |t| {
+                let c = container(t, "run");
+                c["exitCode"] = json!(out.status.code().unwrap_or(-1));
+                c["lastStatus"] = json!("STOPPED");
+            });
+            let l = f.0.lock().preview.clone().expect("a preview listener");
+            let limits = roll_fetch::files_limits(flag(&guard, "--max-bytes").parse().unwrap());
+            let by = tokio::time::Instant::now() + Duration::from_secs(flag(&guard, "--deadline").parse().unwrap());
+            assert_eq!((flag(&guard, "--tree"), flag(&guard, "--stage")), ("/app".to_string(), code_preview::fargate::STAGE_PATH.to_string()));
+            let kept = roll_fetch::handoff::serve(&l, &flag(&guard, "--token"), &tree, &dir.path().join("build.tgz"), limits, by).await;
+            set(&f, &arn, |t| {
+                container(t, "guard")["exitCode"] = json!(if kept.is_ok() { 0 } else { 1 });
                 stop(t, "EssentialContainerExited", "Essential container in task exited");
             });
         }
@@ -293,6 +330,8 @@ struct Bucket {
     /// Once this key is read, it holds these bytes instead: a write between a read and the
     /// reader's own write.
     after_get: Option<(String, Vec<u8>)>,
+    /// PUTs of keys holding this are refused (403), as an expired signature's would be.
+    refuse_puts: Option<String>,
 }
 
 type Objects = Arc<Mutex<Bucket>>;
@@ -326,6 +365,7 @@ async fn s3(State(o): State<Objects>, req: Request<Body>) -> Response {
     let query = req.uri().query().unwrap_or_default().to_string();
     let bulk_delete = query.split('&').any(|p| p == "delete" || p == "delete=");
     let if_match = req.headers().get("if-match").map(|v| v.to_str().unwrap().to_string());
+    let only_new = req.headers().get("if-none-match").is_some_and(|v| v == "*");
     let method = req.method().clone();
     let body = axum::body::to_bytes(req.into_body(), 1 << 30).await.unwrap();
     let meta = |data: &[u8]| {
@@ -334,10 +374,16 @@ async fn s3(State(o): State<Objects>, req: Request<Body>) -> Response {
     match method {
         Method::PUT => {
             let mut b = o.lock();
+            if b.refuse_puts.as_ref().is_some_and(|r| key.contains(r)) {
+                return (StatusCode::FORBIDDEN, "<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>").into_response();
+            }
             if let Some(want) = if_match
                 && b.objects.get(&key).is_none_or(|d| etag(d) != want)
             {
                 return (StatusCode::PRECONDITION_FAILED, "<Error><Code>PreconditionFailed</Code><Message>no</Message></Error>").into_response();
+            }
+            if only_new && b.objects.contains_key(&key) {
+                return (StatusCode::PRECONDITION_FAILED, "<Error><Code>PreconditionFailed</Code><Message>it exists</Message></Error>").into_response();
             }
             let tag = etag(&body);
             b.objects.insert(key, body.to_vec());
@@ -410,6 +456,26 @@ impl Drop for Store {
 }
 
 impl Store {
+    /// An object's bytes.
+    async fn get(&self, key: &str) -> Vec<u8> {
+        match &self.objects {
+            Some(o) => o.lock().objects.get(&format!("{BUCKET}/{key}")).cloned().expect("the object"),
+            None => {
+                use object_store::ObjectStoreExt;
+                let s3 = object_store::aws::AmazonS3Builder::new()
+                    .with_bucket_name(BUCKET)
+                    .with_region("us-east-1")
+                    .with_endpoint(&self.endpoint)
+                    .with_allow_http(true)
+                    .with_access_key_id(&self.credentials.access_key)
+                    .with_secret_access_key(&self.credentials.secret_key)
+                    .build()
+                    .unwrap();
+                s3.get(&object_store::path::Path::from(key)).await.unwrap().bytes().await.unwrap().to_vec()
+            }
+        }
+    }
+
     /// The keys under `prefix`.
     async fn keys(&self, prefix: &str) -> Vec<String> {
         match &self.objects {
@@ -482,6 +548,8 @@ struct Env {
     fake: Fake,
     fargate: Arc<Fargate>,
     store: Store,
+    /// Where a node reaches a task (the fake's one listener).
+    preview_port: u16,
     _scratch: tempfile::TempDir,
 }
 
@@ -519,9 +587,13 @@ async fn env() -> Env {
         poll: Duration::from_millis(50),
         url_expiry: Duration::from_secs(300),
         limits: roll_fetch::Limits::default(),
+        keeps_builds: true,
+        // Written with a slash, as a person might: keys have none.
+        builds_prefix: "/code/builds/".into(),
+        build_max_bytes: 1 << 20,
     };
     let fargate = Fargate::new(cfg).await.unwrap();
-    Env { fake, fargate, store, _scratch: scratch }
+    Env { fake, fargate, store, preview_port, _scratch: scratch }
 }
 
 async fn until<T>(what: &str, secs: u64, mut f: impl AsyncFnMut() -> Option<T>) -> T {
@@ -823,6 +895,7 @@ async fn a_checks_whole_output_is_read_page_by_page() {
         cache: None,
         network: None,
         hardened: true,
+        keep: false,
     };
     e.fargate.prepare(&job, tree.path()).await.unwrap();
     let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
@@ -830,4 +903,165 @@ async fn a_checks_whole_output_is_read_page_by_page() {
     let want: Vec<String> = (1..=1500).map(|i| i.to_string()).chain(["done".to_string()]).collect();
     assert_eq!(tail.lock().text().lines().collect::<Vec<_>>(), want);
     e.fargate.remove(&job.name).await;
+}
+
+/// A job of a preview's service, as roll previews' runtime makes them: its build (`keep`, no
+/// port) and its starts.
+fn service_job(name: &str, run: &str, port: Option<u16>) -> code_preview::Job {
+    code_preview::Job {
+        kind: code_preview::Kind::Preview,
+        name: name.into(),
+        image: IMAGE.into(),
+        run: run.into(),
+        env: vec![("SESSION_KEY".into(), "sk-s3cr3t".into())],
+        memory_mb: 512,
+        cpus: 0.5,
+        port,
+        change: Some("pv_1".into()),
+        deadline: Duration::from_secs(120),
+        cache: None,
+        network: None,
+        hardened: false,
+        keep: port.is_none(),
+    }
+}
+
+/// A preview's `build` on Fargate is kept once, as its files in object storage (never its env),
+/// and every start of that revision is a task that takes its tree from them and runs only `run`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
+    use code_preview::Isolation;
+    let e = env().await;
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
+    // A revision that isn't a plain key part, as a git host's ref can be.
+    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "feat/x@1".into() };
+    assert_eq!(e.fargate.keeps_builds(), code_preview::Keeps::Tree, "this node and the template's fetch image both say so");
+    assert!(!e.fargate.has_build(&of).await);
+
+    let build = service_job("roll-previews-web-build", "cp index.html built.html && echo \"built with ${SESSION_KEY%%-*}\"", None);
+    e.fargate.prepare(&build, tree.path()).await.unwrap();
+    let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
+    assert_eq!(e.fargate.attach(&build.name, tail.clone()).await.unwrap(), 0);
+    assert_eq!(tail.lock().text().trim(), "built with sk", "the build ran with the start's env");
+    // The build shares its task's network: a line without the task's token is dropped, and
+    // nothing is uploaded where it says.
+    let mut other = tokio::net::TcpStream::connect(("127.0.0.1", e.preview_port)).await.unwrap();
+    other.write_all(format!("put guessed {}/{BUCKET}/code/builds/theirs.tgz\n", e.store.endpoint).as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    other.read_to_string(&mut answer).await.unwrap();
+    assert_eq!((answer.as_str(), e.store.keys("code/builds/").await.len()), ("", 0));
+    e.fargate.keep_build(&build.name, &of).await.unwrap();
+    e.fargate.remove(&build.name).await;
+
+    // One object, the build's own: the files (what the build made too), and no env.
+    let kept = e.fargate.builds(Some("pv_1")).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].of == of && kept[0].current && kept[0].bytes > 0 && kept[0].made_ms > 0, "{kept:?}");
+    assert_eq!(e.store.keys("code/builds/").await, [kept[0].id.clone()]);
+    assert!(kept[0].id.starts_with("code/builds/pv_1/web/x."), "{}", kept[0].id);
+    let bundle = e.store.get(&kept[0].id).await;
+    let out = tempfile::tempdir().unwrap();
+    assert_eq!(roll_fetch::unpack_files(&bundle[..], out.path(), roll_fetch::Limits::default()).unwrap().files, 2);
+    let mut plain = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bundle[..]), &mut plain).unwrap();
+    assert!(!String::from_utf8_lossy(&plain).contains("sk-s3cr3t"), "the env isn't in the build's files");
+    assert!(e.fargate.has_build(&of).await);
+
+    // Two starts of the revision: each a task whose tree is the build's files, running only `run`.
+    for _ in 0..2 {
+        let start = service_job("roll-previews-web", "httpd -f -p $PORT -h /app", Some(8080));
+        e.fargate.create(&start, &of).await.unwrap();
+        let addr = e.fargate.start(&start.name, 8080).await.unwrap();
+        let page = reqwest::get(format!("http://{addr}/built.html")).await.unwrap().text().await.unwrap();
+        assert_eq!(page, "source\n", "what the build made is there, with nothing built again");
+        e.fargate.remove(&start.name).await;
+    }
+    let runs = e.fake.calls("RunTask");
+    assert_eq!(runs.len(), 3, "one build, two starts: {runs:?}");
+    for run in &runs {
+        assert_isolated(run, &["sk-s3cr3t"]);
+        assert_eq!(run["group"], "roll-preview");
+    }
+    assert_eq!(command(&runs[0], "run"), [RUN_SCRIPT, build.run.as_str()]);
+    assert_eq!(command(&runs[0], "guard")[..2], ["roll-fetch", "pack"]);
+    assert_eq!(flag(&command(&runs[0], "guard"), "--max-bytes"), (1u64 << 20).to_string());
+    assert_eq!(flag(&command(&runs[0], "guard"), "--token").len(), 64, "a token of the task's own");
+    for run in &runs[1..] {
+        assert_eq!(command(run, "run"), [RUN_SCRIPT, "httpd -f -p $PORT -h /app"], "only run");
+        assert_eq!(command(run, "guard")[..2], ["roll-fetch", "proxy"]);
+        // Where the build's files are travels in the bundle, with the env: the request is a
+        // start's as any, with nothing that opens the build in it.
+        assert_eq!(command(run, "fetch").len(), command(&runs[0], "fetch").len(), "{run}");
+        assert!(!run.to_string().contains("code/builds"), "{run}");
+    }
+    // Each start got its env in its own bundle, gone once it was in; the build stays.
+    assert_eq!(e.fake.0.lock().envs.values().filter(|env| env.contains("export SESSION_KEY='sk-s3cr3t'")).count(), 3);
+    assert_eq!(e.store.keys("code/runs/").await, Vec::<String>::new());
+    assert_eq!(e.store.keys("code/builds/").await.len(), 1);
+    // A build's task is its own copy of the template: `run` isn't essential there, so the task
+    // outlives the build's process until its files are handed over.
+    let defs = e.fake.calls("RegisterTaskDefinition");
+    let essential: Vec<bool> = defs.iter().map(|d| d["containerDefinitions"][2]["essential"] != false).collect();
+    assert_eq!(essential, [false, true], "{defs:?}");
+    // Its guard reads the working directory and stages the bundle on the `roll` volume; a
+    // start's guard mounts nothing.
+    let guard_mounts = |d: &Value| d["containerDefinitions"][1]["mountPoints"].as_array().cloned().unwrap_or_default();
+    assert_eq!(guard_mounts(&defs[0]), [json!({ "sourceVolume": "work", "containerPath": "/app", "readOnly": true }), json!({ "sourceVolume": "roll", "containerPath": "/roll", "readOnly": false })]);
+    assert!(guard_mounts(&defs[1]).is_empty());
+    assert_ne!(runs[0]["taskDefinition"], runs[1]["taskDefinition"]);
+
+    // It goes when it's removed, and only a build's key ever does.
+    assert!(!e.fargate.remove_build("code/runs/anything.tgz").await);
+    assert!(e.fargate.remove_build(&kept[0].id).await);
+    assert!(!e.fargate.has_build(&of).await);
+    until("every task to stop", 10, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
+}
+
+/// Nothing is kept of a build that failed, whoever asks, nor of one whose files are past the
+/// size a build may leave (said as the build's own doing, which a caller falls back on), nor of
+/// one whose upload was refused (said with no URL or token in it).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_that_fails_or_leaves_too_much_keeps_nothing() {
+    use code_preview::Isolation;
+    let e = env().await;
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
+    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "cs_1".into() };
+    let attach = async |run: &str| {
+        let build = service_job("roll-previews-web-build", run, None);
+        e.fargate.prepare(&build, tree.path()).await.unwrap();
+        let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
+        let code = e.fargate.attach(&build.name, tail.clone()).await.unwrap();
+        let kept = e.fargate.keep_build(&build.name, &of).await;
+        e.fargate.remove(&build.name).await;
+        let text = tail.lock().text();
+        (code, text, kept)
+    };
+    let (code, text, kept) = attach("echo half > built.html; echo boom >&2; exit 3").await;
+    assert_eq!((code, text.trim()), (3, "boom"));
+    assert!(format!("{:#}", kept.unwrap_err()).contains("didn't exit 0"));
+    // 2 MiB where a build may leave 1: what the build left can't be kept, now or again.
+    let (code, _, kept) = attach("dd if=/dev/zero of=big.bin bs=1024 count=2048 2>/dev/null").await;
+    assert_eq!(code, 0);
+    let refused = kept.unwrap_err();
+    assert!(refused.downcast_ref::<code_preview::isolation::Unkeepable>().is_some(), "{refused:#}");
+    assert!(format!("{refused:#}").contains("the files are larger than 1 MiB"), "{refused:#}");
+    // An upload the bucket refuses (the in-process one can be told to): not the build's doing,
+    // and said without the URL it was sent or the task's token.
+    if let Some(bucket) = &e.store.objects {
+        bucket.lock().refuse_puts = Some("code/builds/".into());
+        let (code, _, kept) = attach("echo fine > built.html").await;
+        let refused = kept.unwrap_err();
+        let why = format!("{refused:#}");
+        let token = flag(&command(e.fake.calls("RunTask").last().unwrap(), "guard"), "--token");
+        assert!(code == 0 && refused.downcast_ref::<code_preview::isolation::Unkeepable>().is_none() && why.contains("403"), "{why}");
+        assert!(!why.contains("X-Amz-") && !why.contains("code/builds") && !why.contains(&token), "{why}");
+        bucket.lock().refuse_puts = None;
+    }
+
+    assert!(!e.fargate.has_build(&of).await);
+    assert_eq!(e.store.keys("code/builds/").await, Vec::<String>::new());
+    assert_eq!(e.store.keys("code/runs/").await, Vec::<String>::new());
+    until("every task to stop", 10, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
 }

@@ -2946,8 +2946,9 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
             Ok(c) => c.to_bytes(),
             Err(_) => return page(StatusCode::BAD_GATEWAY, "The service didn't answer", "Its answer broke off. Try again in a moment."),
         };
-        // Only the live deployment's answer: one that left before a switch is the old one's.
-        if live.template().is_some_and(|t| t.deployment == answered_by) {
+        // Only the routed deployment's answer: one that left before a switch is the old one's
+        // (a gradual rollout's last step routes to the canary before it's promoted).
+        if live.cache_from().is_some_and(|d| d == answered_by) {
             apps.responses.put(&cache_env, (&cache_host, &k), &req_headers, &app_headers, bytes.clone(), pol);
         }
         let mut r = Response::from_parts(parts, Body::from(bytes));

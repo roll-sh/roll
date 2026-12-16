@@ -1394,6 +1394,9 @@ pub struct Change {
     pub outside: bool,
     /// Not ready: it can't be queued or landed.
     pub draft: bool,
+    /// When it landed or was closed; none while it's open (and on changes that ended before it was kept).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
     /// Its labels (a GitHub pull request's, or set with `PATCH`); roll previews reads
     /// `preview` and `no-preview`.
     #[serde(default)]
