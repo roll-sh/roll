@@ -3896,6 +3896,25 @@ async fn reactions_on_issues_pull_requests_and_comments() {
     assert_eq!(r["subject"][0]["emoji"].as_str(), Some("rocket"), "{r}");
 }
 
+/// A person's Viewed marks on a pull request's files follow them (GitHub's): kept with roll by
+/// path and the fingerprint the dashboard viewed it at, theirs alone; a token with no person has none.
+#[tokio::test]
+async fn viewed_marks_follow_a_person() {
+    let w = world().await;
+    let change = w.change("acme/web").await;
+    let at = format!("/v1/code/changes/{change}/viewed");
+    let (s, _) = w.as_person("ana", "PUT", &at, Some(json!({ "path": "c.txt", "print": "abc123" }))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    w.as_person("ana", "PUT", &at, Some(json!({ "path": "c.txt", "print": "def456" }))).await;
+    assert_eq!(w.as_person("ana", "GET", &at, None).await.1, json!({ "c.txt": "def456" }), "the newer fingerprint");
+    assert_eq!(w.as_person("bo", "GET", &at, None).await.1, json!({}), "hers alone");
+    assert_eq!(w.a.req("GET", &at, None, A).await.1, json!({}), "a token with no person has none");
+    assert_eq!(w.a.req("PUT", &at, Some(json!({ "path": "c.txt", "print": "x1" })), A).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.as_person("ana", "PUT", &at, Some(json!({ "path": "c.txt", "print": "not ok!" }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(w.as_person("ana", "DELETE", &format!("{at}?path=c.txt"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.as_person("ana", "GET", &at, None).await.1, json!({}));
+}
+
 /// An issue names the person who opened it (GitHub's "ana opened this issue"), and closes as a
 /// duplicate of another of the repo (GitHub's close reason), which reopening drops.
 #[tokio::test]

@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { codeApi, type Thread } from "@/lib/code-api";
+import { diffPrint } from "@/lib/diff-viewed";
 import { fileDiff, thread } from "@/test/fixtures";
 import { DiffViewer, type DiffReview } from "./diff";
 
@@ -253,6 +254,33 @@ describe("DiffViewer: Viewed", () => {
     render(<DiffViewer files={[fileDiff()]} viewedScope="chg_1" />);
     expect(screen.getByRole("checkbox", { name: /^Viewed / })).toBeChecked();
     expect(screen.queryByText("const c = 4;")).toBeNull();
+  });
+});
+
+describe("DiffViewer: Viewed with roll", () => {
+  it("meets roll's marks, sends its own once, and keeps a mark taken off elsewhere off", async () => {
+    localStorage.clear();
+    const files = ["src/a.ts", "src/b.ts"].map((path) => ({ ...fileDiff(), path }));
+    const print = diffPrint(files[0]);
+    localStorage.setItem("roll.viewed.chg_9", JSON.stringify({ "src/b.ts": print }));
+    let there: Record<string, string> = { "src/a.ts": print };
+    const mark = vi.fn(async (path: string, at: string | null) => {
+      if (at) there = { ...there, [path]: at };
+      else delete there[path];
+    });
+    const sync = { read: async () => ({ ...there }), mark };
+    const { unmount } = render(<DiffViewer files={files} viewedScope="chg_9" viewedSync={sync} />);
+    await screen.findByText(/2 \/ 2 viewed/);
+    expect(mark).toHaveBeenCalledWith("src/b.ts", print);
+    unmount();
+    // Taken off in another browser: this one's copy doesn't bring it back.
+    delete there["src/b.ts"];
+    mark.mockClear();
+    render(<DiffViewer files={files} viewedScope="chg_9" viewedSync={sync} />);
+    await screen.findByText(/1 \/ 2 viewed/);
+    expect(mark).not.toHaveBeenCalled();
+    await userEvent.click(screen.getAllByRole("checkbox", { name: /^Viewed / })[1]);
+    expect(mark).toHaveBeenCalledWith("src/b.ts", print);
   });
 });
 
