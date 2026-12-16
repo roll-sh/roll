@@ -2562,13 +2562,6 @@ async fn env_diff(State(apps): S, Path((id, env)): Path<(String, String)>, Query
 
 async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let mut change = body(&b)?;
-    // Any write of production's variables chooses what its code runs as (`NODE_OPTIONS`,
-    // `LD_PRELOAD`, `JAVA_TOOL_OPTIONS` steer the runtime itself): what changing production's code
-    // asks, from a person or a token (review 31, finding 2; roll secrets asks step-up of a write
-    // into a step-up environment too, #2806). Other environments' are as they were.
-    if env == crate::model::PRODUCTION {
-        check_production_code(&apps, &ext, &id, "changing production's variables").await?;
-    }
     // Another environment's values copied (`copy_from`, `copy`: names): set here as given there.
     if let Some(from) = change.get("copy_from").cloned() {
         let Value::String(from) = from else { return Err(Error::BadRequest("copy_from is another environment's name".into())) };
@@ -2603,6 +2596,14 @@ async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)
     // Names only: a value never reaches the trail.
     let set: Vec<String> = change["set"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     let entry = Audit::service("variables", &id, &env, actor(&ext), json!({ "set": set, "unset": change["unset"], "seal": change["seal"] }));
+    // Any write of production's variables chooses what its code runs as (`NODE_OPTIONS`,
+    // `LD_PRELOAD`, `JAVA_TOOL_OPTIONS` steer the runtime itself): what changing production's code
+    // asks, from a person or a token (review 31, finding 2; roll secrets asks step-up of a write
+    // into a step-up environment too, #2806). Other environments' are as they were. Asked last, just
+    // before the write: what's wrong with the change itself is said first.
+    if env == crate::model::PRODUCTION {
+        check_production_code(&apps, &ext, &id, "changing production's variables").await?;
+    }
     let deploys = apps.allowed_on(&id, &env, |on| may(&ext, on, roll_auth::scope::Action::Deploy)).await?;
     let v = apps.audit_change(entry, apps.change_variables(&id, &env, change.clone(), Some(asker(&ext)), deploys)).await?;
     apps.settings_changed();
