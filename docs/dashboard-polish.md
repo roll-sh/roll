@@ -2728,7 +2728,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A pull request's linked issue reads as GitHub's does: `#12` and its title, a link to it, done or
   open by its mark (`LinkedIssue`, read by its id), on both pages; its id until it's read.
 
-## Load diff (#LOADDIFF)
+## Load diff (#2874)
 
 - A file the server doesn't diff by default ("Diff too large to show") has GitHub's "Load diff": both
   sides read as the viewer (their sizes asked first: over 4 MB, the file's own page is the way), and
