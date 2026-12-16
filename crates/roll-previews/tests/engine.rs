@@ -5992,7 +5992,7 @@ async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     assert_eq!((said.len(), author), (1, a.ana.code_owner.as_ref().unwrap()), "one comment, hers");
     assert!(body.starts_with("@rev can you fix this?\n\n"), "{body}");
     assert!(body.contains("> The Pay button is cut off") && body.contains("`/cart`") && body.contains("`button.pay`") && body.contains("`bob`"), "the note, quoted, with where: {body}");
-    assert!(body.contains(&format!("https://roll.test/dashboard/projects/")) && body.contains(&format!("&fb_reply={}", a.note)) && body.contains(&format!("https://api.roll.test/v1/previews/{}/logs", a.preview)), "links to what the preview serves: {body}");
+    assert!(body.contains("https://roll.test/dashboard/projects/") && body.contains(&format!("&fb_reply={}", a.note)) && body.contains(&format!("https://api.roll.test/v1/previews/{}/logs", a.preview)), "links to what the preview serves: {body}");
     assert_eq!(a.woken(), 1, "the mention's durable wake-up");
     let (turn, session): (String, String) = a.code.db.sql().query_row("SELECT id, session_id FROM bot_turns WHERE origin = 'mention'", code_sql::params![], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((asked["turn"].as_str(), asked["session"].as_str()), (Some(turn.as_str()), Some(session.as_str())), "the turn it queued, on the change");
