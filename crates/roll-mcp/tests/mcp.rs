@@ -78,6 +78,8 @@ fn products() -> Router {
         }))
         // A project's log drain: what it's sent leaves roll.
         .route("/v1/apps/projects/{project}/drains", axum::routing::post(|| async { (axum::http::StatusCode::CREATED, axum::Json(json!({ "id": "drn_1" }))) }))
+        // A project's public status page: anyone reads its incidents.
+        .route("/v1/apps/projects/{project}/status-page/incidents", axum::routing::post(|| async { (axum::http::StatusCode::CREATED, axum::Json(json!({ "id": "inc_1" }))) }))
         // A deploy still building (MCP Apps views read it again until it settles).
         .route("/v1/apps/services/{id}/environments/{env}/deploys/{deploy}", get(|| async { axum::Json(json!({ "id": "dep_1", "status": "building" })) }))
         // A fork's caught mail is its code's text, and says so.
