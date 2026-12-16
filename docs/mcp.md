@@ -4248,6 +4248,7 @@ previews and packages are listed once those products are on.
 | `previews_get_trace` | One trace's spans, oldest first (masked). | `GET /v1/previews/{id}/traces/{trace}` |
 | `previews_mask_suggestions` | Columns that look like people's data and aren't masked in previews, with the rule each would take. | `GET /v1/previews/projects/{project}/mask-suggestions` |
 | `previews_suggest` | The roll.toml `[preview]` section roll suggests for each of a project's repos without one, detected on its default branch (nothing applied). | `GET /v1/previews/projects/{project}/suggest` |
+| `previews_seed_base` | What would keep a project's previews from branching from a seeded base (`seed.base`) as its saved rules, canvas and repos stand: stops (no seed, off, no data, a resource that can't take one or isn't branched in full, masks with masked bases off, `data_at`, a default branch with no head) and notes on what its key leaves out; never that a preview will use it (read). | `GET /v1/previews/projects/{project}/seed-base` |
 | `previews_subset_estimate` | How many rows a subset of a project's Postgres would keep under its rules (or a draft), per table and against the cap and deadline, from statistics alone. | `POST /v1/previews/projects/{project}/subset-estimate` |
 | `previews_metrics` | Each of a preview's services' CPU and memory now. | `GET /v1/previews/{id}/metrics` |
 | `previews_logs` | A preview's deploy and service logs. | `GET /v1/previews/{id}/logs` |

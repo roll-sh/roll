@@ -9,6 +9,7 @@ import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
 import { Flows } from "./preview-flows";
+import { SeedBase, type SeedBaseSaid } from "./preview-seed-base";
 import { SuggestPreview } from "./preview-suggest";
 import { Connecting, enterSubmits, Switch } from "../ui";
 import { copyPlain } from "@/lib/clipboard";
@@ -69,17 +70,36 @@ export function PreviewSettingsDialog({
   onSaved: (s: PreviewSettings) => void;
 }) {
   const [key, setKey] = useState(0);
+  // What roll said about the saved seed.base: kept here, so the form a save leaves open starts
+  // again on the rules as saved, with it beside the switch.
+  const [seedBase, setSeedBase] = useState<SeedBaseSaid | null>(null);
   return (
     <Dialog
       open={open}
       onClose={onClose}
-      onExited={() => setKey((k) => k + 1)}
+      onExited={() => {
+        setKey((k) => k + 1);
+        setSeedBase(null);
+      }}
       title="Preview rules"
       lead="Which pull requests get a preview, how their data is branched, and when they sleep and go."
       className="w-[min(600px,100%)]"
     >
       {settings ? (
-        <Form key={key} projectId={projectId} resources={resources} names={names} saved={settings} onDone={onClose} onSaved={onSaved} />
+        <Form
+          key={key}
+          projectId={projectId}
+          resources={resources}
+          names={names}
+          saved={settings}
+          onDone={onClose}
+          onSaved={onSaved}
+          seedBase={seedBase}
+          onSeedBase={(said) => {
+            setSeedBase(said);
+            if (said.saved) setKey((k) => k + 1);
+          }}
+        />
       ) : (
         <div className="text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       )}
@@ -108,6 +128,8 @@ function Form({
   saved,
   onDone,
   onSaved,
+  seedBase,
+  onSeedBase,
 }: {
   projectId: string;
   resources: PlacedResource[];
@@ -115,6 +137,8 @@ function Form({
   saved: PreviewSettings;
   onDone: () => void;
   onSaved: (s: PreviewSettings) => void;
+  seedBase: SeedBaseSaid | null;
+  onSeedBase: (said: SeedBaseSaid) => void;
 }) {
   const [s, setS] = useState(saved);
   const budget = s.checks.budget ?? { load_ms: 0, bytes: 0 };
@@ -192,6 +216,20 @@ function Form({
     );
   };
 
+  // Opened on rules with seed.base on: what would stop it now, beside the switch. Only a hint.
+  useEffect(() => {
+    if (seedBase || !saved.seed?.base) return;
+    let open = true;
+    previewsApi.seedBase(projectId).then(
+      (check) => open && onSeedBase({ check }),
+      () => {},
+    );
+    return () => {
+      open = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, pages, widths, openapi, storybook, endpoints, routeBudgets, states, logins, hide, env, perBranch, ownRepos, issuerRows]);
 
   const next: PreviewSettings = {
@@ -251,8 +289,18 @@ function Form({
     setBusy(true);
     setError(null);
     try {
-      onSaved(await previewsApi.putSettings(projectId, patch));
-      onDone();
+      const rules = await previewsApi.putSettings(projectId, patch);
+      onSaved(rules);
+      // With seed.base on, roll says what would stop it: said beside the switch, the form left
+      // open on the rules as saved. Nothing to say closes it, as any save does.
+      const said = rules.seed?.base
+        ? await previewsApi.seedBase(projectId).then(
+            (check): SeedBaseSaid | null => (check.stops.length || check.notes.length ? { check, saved: true } : null),
+            (e): SeedBaseSaid => ({ error: errorText(e), saved: true }),
+          )
+        : null;
+      if (said) onSeedBase(said);
+      else onDone();
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -566,6 +614,15 @@ function Form({
           job={s.seed}
           placeholder={["postgres:18-alpine", 'psql "$DATABASE_URL" -f seed/anonymise.sql']}
           onChange={(j) => set("seed", j)}
+        />
+        <SeedBase
+          seed={s.seed}
+          onChange={(j) => set("seed", j)}
+          said={seedBase}
+          name={(id) => {
+            const r = resources.find((x) => resourceKey(x) === id);
+            return r ? `${names.get(id) ?? r.ref} (${KIND_LABEL[r.kind]})` : id;
+          }}
         />
         <Job
           label="Release"
