@@ -32866,6 +32866,62 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## An extension AM's index scan begins at its first read (B2, candidate 3b) (agent 360)
+
+BENCH "An extension AM's index scan begins at its first read" has the tables. Measured on `2db995d53a` (3a, since landed),
+replayed onto `f9455043e6` unchanged (`git range-diff`: `=`), handed in as `cand/a360-28`. Agent 356's file (`exec/scan.rs`); `ext/index_am.rs` (the
+extension-AM file, 3-SSI's).
+
+**What was wrong.** For an index of an extension's access method (pgvector's HNSW and IVFFlat), PostgreSQL 18.6 does
+its scan's work at the first fetch:
+1. ExecIndexScan's ExecReScan evaluates the ORDER BY argument, a run-time key.
+2. IndexNext's index_beginscan takes PredicateLockRelation on the index (ampredlocks false).
+3. amgettuple's first call counts the scan and its search (`pgstat_count_index_scan`, `instrument->nsearches`) and
+   then checks the query (hnswscan.c / ivfscan.c, `if (so->first)`).
+
+roll evaluated the ORDER BY argument, opened the scan (`ScanState::open`), counted it in pg_stat_user_indexes and its
+Index Searches, all as the node opened. So a scan never fetched (a hash join's outer side over an empty inner side)
+counted in idx_scan, showed `Index Searches: 1` where 18.6 shows 0, and raised an ORDER BY argument's error where 18.6
+raises none. The searches themselves (HNSW's `get_scan_items`, IVFFlat's `scan_lists`) were already at the first fetch.
+
+**The change** (`ext/index_am.rs`, `exec/scan.rs`).
+
+- `ScanState::pending` keeps what a scan opens from: its routine, index, keys, its ORDER BY arguments unevaluated, its
+  searches. The begun part (`Opened`: the AM's scan, the updated set, the key, the entry form) is made by
+  `ScanState::begin`. `r.load(ctx)` stays at open: 18.6 calls the handler as the planner opens the index, so the
+  library's notices keep their place.
+- `next_stored`'s AM branch begins it at the first fetch, in 18.6's order: the ORDER BY arguments (`Pending::orderbys`),
+  3-SSI's SIRead lock, the scan opened, then counted (`count_index_scan` when `stat` says, `ctx.searched`); the AM's
+  first `next` then checks the query (its dimensions) after the count, as pgvector does.
+- `open_scan`'s AM builder decides `stat` and the searches as before and counts nothing. A rescan reopens the node, so it
+  begins and counts again, as amrescan's `first` does.
+- No new `ScanNode` field: `am` is `Option<Box<ScanState>>` already, and every `am.is_some()` check holds for a pending
+  scan (the read masks, `count_rest`'s exclusions, 3-SSI's row locks unchanged).
+
+**Measured.** Point selects (pi-bsel, 3 x b/n/n/b) 53.32 -> 52.76 K user instructions (-1.07%, the cell's 4% spread); an
+HNSW nearest-10 under SERIALIZABLE (pi-vser) 1,167.3 -> 1,163.7 K (-0.31%); the 22 65.107 -> 65.096 G (-0.02%, hashes
+equal). In the dist build `ScanNode::next_stored` is 3,881 bytes larger (the begin block inlined into it: 25,559 ->
+29,440) and `ScanNode::emit` is unchanged (15,760); point selects and the 22, which run `next_stored`, are level, so the
+block stays where it is.
+
+**Correctness.**
+
+- *Golden* `a360_am_begin`, recorded from PostgreSQL 18.6 with pgvector 0.8.7 (`roll-pgref:18.6-vector0.8.7`). Over an
+  HNSW and an IVFFlat index:
+  - a KNN subquery never fetched (an empty-inner hash join): idx_scan 0 / 0; fetched: 1 / 1;
+  - EXPLAIN ANALYZE Index Searches 0 never executed (through `a360_ab_searches`, 3a's filter), 1 executed;
+  - an ORDER BY argument dividing by zero (an InitPlan): never fetched, the count 0; fetched, `division by zero`;
+  - under SERIALIZABLE, that statement failed and rolled back to its savepoint: `pg_locks` shows the InitPlan's
+    relation (`a360_ab_z`) SIRead-locked and not the index;
+  - a query of other dimensions: `expected 2 dimensions, not 3`, after the count (idx_scan 1).
+- Mutants, each built and failing it:
+  - m40-1, counted at open: idx_scan 1 / 1 for the never-fetched scans;
+  - m40-2, the ORDER BY argument evaluated at open: the never-fetched statement's `division by zero`;
+  - m40-3, searches counted at open: `Index Searches: 1` never executed;
+  - m40-4, the ORDER BY argument evaluated after the lock: `pg_locks` gains `a360_ab_a_v`'s SIReadLock.
+- The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`
+  (`roll-vector-ssi`, 3-SSI's spec, as before). `QC_CHECKED=1` on this head: see the hand-in.
+
 ## A scan's keys are evaluated at its first read (B2, candidate 3a) (agent 360)
 
 BENCH "A scan's keys are evaluated at its first read" has the tables. Measured on origin `5ea65d8960` (3-SSI landed),
