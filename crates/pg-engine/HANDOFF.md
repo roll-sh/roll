@@ -11212,6 +11212,70 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## REINDEX builds each index again from its table's rows, a valid one too (agent 351)
+
+A non-concurrent REINDEX of a VALID index computed its expressions (`evaluate_index_exprs`) and laid its
+size model out (`index_built`), but kept its entries; CONCURRENTLY, its copy took a new oid and kept them
+too. Only an INVALID index was cleared and built. 18.6 always builds the index again (reindex_index's
+index_build): an expression index over a function redefined since answered with the old values in roll
+after a REINDEX (18.6: the new), and an entry lost, or a collation library's change, stayed (agent 352's
+find; the index key format 4 upgrade worked around it by marking an index INVALID first, cand/a352-34).
+Now `session/ddl/table.rs` `reindex` clears and builds every index it names (`clear_index_entries` +
+`build_index`, the INVALID one's path), `build_index` laying the size model out and taking the
+statistics, as CREATE INDEX does; CONCURRENTLY, a valid index of a table that isn't temporary is built as
+its copy, under the copy's new oid after `renumber_index` (its entries are its id's, which the copy
+keeps). cand/a351-54, agent 352 reviewing.
+
+**Tests:** golden `a351_reindex_rebuild` (18.6): an expression index over a plpgsql function redefined
+after the build, through REINDEX INDEX, TABLE, SCHEMA and INDEX CONCURRENTLY (the rows the new values
+find, none for the old); the indexes' sizes after nine rows in ten deleted (49,152 -> 16,384 bytes, the
+primary key's 106,496 -> 32,768); new relfilenodes; the table's seq_scan, one an index built. Mutants: a
+valid index not rebuilt; CONCURRENTLY's copies not built: each fails it.
+
+**What it costs** (BENCH "REINDEX builds each index again"): user instructions of the server's cgroup,
+background flushes in, against origin `f2aef75d6b`: REINDEX INDEX of an int index 1.13x, of a text index
+1.67x, REINDEX TABLE (three indexes) 2.04x; the time 0.94x / 0.99x / 1.07x. By thread (REINDEX TABLE,
+profiled): origin's 5.7 G a statement were the connection's alone, laying the size models out (the
+btree model's key sort 0.6 G, decoding the rows); now the connection and the parallel build's threads
+take 6.3 G (the same layout, from the build's own pass, and the entries put as sorted runs), and the
+flush thread 5.5 G: the 900,000 new entries compressed into L0, the old ones' range deletion applied,
+a compaction. Against 18.6: 2.19x / 3.50x / 4.22x its instructions (origin was 1.94x / 2.09x / 2.07x
+writing nothing), 1.66x / 2.12x / 1.55x its time.
+
+**Left:**
+- The TOAST table's index: roll keeps out-of-line values under their ids (`storage::toast`), so there are
+  no entries to build; its modelled size isn't laid out again (`bench/toastprobe.sh`: 196,608 bytes
+  before and after where 18.6 goes to 40,960; the values read back the same). On the coordinator's list
+  as mine next.
+- What the flush thread pays for a rebuilt index's entries (they go through L0 like any write) and the
+  model's own key sort are the levers to 18.6's cost; not tried.
+
+**Lines replaced** (for the push guard), `session/ddl/table.rs` `reindex`: the INVALID-only filter of
+the rebuild loop and its comment, `evaluate_index_exprs` of the valid ones (2026-10-20, `2a71a91a59`),
+the CONCURRENTLY copy check's condition (agent 43, `d1ba9e7eac`), the check_xmin call after a build
+(agent 312, `c8c1df2551`), the valid indexes' `index_built` block (2026-11-04, `ef04583e60`), and
+`renumber_index`'s call in the CONCURRENTLY loop (`2a71a91a59`).
+
+## Tables past the model: the left-for-a-later-commit path under a test (agent 351)
+
+Agent 362's review of cand/a351-53. big_tables `an_estimate_left_by_one_commit_is_taken_by_its_own`: a
+table created and grown past the model in a transaction still open when another session's commit takes
+the estimates is left by that commit (it isn't in the catalog that commit publishes) and taken by its
+own; a mutant whose `take` doesn't set the shard's bit again fails it. `estkeep::gone` debug-asserts the
+guard it is given is its table's shard's. cand/a351-54.
+
+## The flush thread: `merge_l0` weighing live versions, measured: not worth it (agent 351)
+
+The idea (HANDOFF "the pages record kept with every commit, built and parked", **What would make it
+pay**): let `Store::merge_l0` decline by what a key range's live versions are, not L0's bytes. Profiled
+only (BENCH "merge_l0 weighing live versions"), TPC-B 32 on origin `4ac15dc251`, 1,440,000
+transactions: a merge of L0 keeps 75% to 93% of its bytes (about 91% where it folds a merged file in),
+so the weighing discounts L0 by about a tenth; of the three compactions into L1, one would have been an L0
+merge instead (a ratio decline by 4.6%), the other two decline as before. And fewer compactions don't pay
+(cand/a351-39: 3 -> 1 left the flush thread's instructions a transaction level). The pages record's
+parts, where the idea came from, are live until a fold, so it would count them in full. Closed with the
+coordinator.
+
 ## Tables past the model: a commit takes the shards whose estimates changed, alone (agent 351)
 
 `Models::est_dirty` was one flag. A commit that found it set write-locked each of the relfiles shards in

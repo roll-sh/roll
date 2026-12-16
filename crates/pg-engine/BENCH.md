@@ -2115,6 +2115,54 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## REINDEX builds each index again (2026-12-16, agent 351)
+
+HANDOFF "REINDEX builds each index again from its table's rows, a valid one too" has what it is.
+`bench/reindex.sh`: ri (id int PK, k int of 1,000 values, t text = md5), 300,000 rows, an index on k and
+on t, VACUUM ANALYZE, CHECKPOINT; each statement five times, user instructions of the server's cgroup
+(the flushes the statement's writes start, when they fall in the window) and its time, the median of ten
+(B/N/N/B) or five (18.6). b53 = origin `f2aef75d6b`, n102 = `0626a536a5` (the code of the hand-in); pg =
+PostgreSQL 18.6.
+
+| statement | 18.6 | b53 | n102 [range] | n102 / b53 | n102 / 18.6 |
+|---|---:|---:|---:|---:|---:|
+| REINDEX INDEX ri_k (int) | 955.5 M, 264 ms | 1,849.3 M, 464 ms | 2,093.9 M [1,821, 2,439], 439 ms | 1.13x | 2.19x |
+| REINDEX INDEX ri_t (text) | 1,127.9 M, 341 ms | 2,360.2 M, 727 ms | 3,950.6 M [3,169, 5,484], 723 ms | 1.67x | 3.50x |
+| REINDEX TABLE ri (three) | 2,741.6 M, 1,028 ms | 5,663.5 M, 1,485 ms | 11,576.0 M [11,182, 12,301], 1,590 ms | 2.04x | 4.22x |
+
+Foreign load 1.9 to 2.8 (b53 2.55 / 2.76, n102 1.90 / 2.08; 18.6's 3.37). n102's spread is the flushes:
+whether a statement's entries are flushed inside its window or the next's.
+
+**By thread** (`bench/riprof.sh`: REINDEX TABLE three times under perf record, 5 s after; M a statement):
+b53 roll-conn 5,675 (the btree model's key sort 587, decoding the rows 490, `sizing::ensure` 165); n102
+roll-conn 5,009 (the key sort 603, zstd of the build's runs 435, `put_index_run` 234), the parallel
+build's thread 1,275, roll-flush 5,511 (zstd 837, the merge 627 + 278, cursors 405, `SstWriter::add_from`
+344, the range deletion's `covering` 275).
+
+## merge_l0 weighing live versions, profiled (2026-12-15, agent 351)
+
+HANDOFF "The flush thread: `merge_l0` weighing live versions, measured: not worth it". TPC-B 32 on b52 =
+origin `4ac15dc251`, 160,000 warmed, 1,440,000 counted (2,114 tps, 329.8 k instructions a transaction,
+foreign 2.57, a batch train running: bytes, not instructions); the engine's `merged L0` / `compacted`
+lines and the MANIFEST every second (`bench/l0watch.py`). L0's cap: 32 MiB counted (files x 4/5);
+`L0_MERGE_RATIO` 2.
+
+| L0 merge | files in | bytes in | bytes out | kept |
+|---:|---:|---:|---:|---:|
+| 1 | 3 | 18.42 MB | 16.77 MB | 91.1% |
+| 2 | 3 | 21.32 MB | 16.97 MB | 79.6% |
+| 3 | 3 | 28.24 MB | 25.69 MB | 91.0% |
+| 4 | 3 | 14.25 MB | 10.71 MB | 75.2% |
+| 5 | 3 | 20.21 MB | 17.75 MB | 87.8% |
+| 6 | 3 | 26.58 MB | 24.60 MB | 92.6% |
+| 7 | 3 | 33.98 MB | 31.37 MB | 92.3% |
+
+| merge declined (then a compaction) | L0 | L1 beside it | declined by | at 91% live |
+|---|---|---:|---|---|
+| 1 | 3 files, 30.2 MB (24.2 counted) | 46.1 MB | ratio, 48.3 >= 46.1 | 44.0 < 46.1: merged |
+| 2 | 3 files, 46.7 MB (37.4 counted) | | cap | 34.0: still over |
+| 3 | 3 files, 40.8 MB (32.7 counted) | 57.1 MB | ratio, 65.3 >= 57.1 | 60.1: still declined |
+
 ## A commit takes the shards whose estimates changed, alone (2026-12-15, agent 351)
 
 HANDOFF "Tables past the model: a commit takes the shards whose estimates changed, alone" has what it is.
