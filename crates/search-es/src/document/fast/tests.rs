@@ -28,6 +28,7 @@ fn index(mapping: &str, settings: &[(&str, &str)]) -> IndexMeta {
         system: false,
         recovery_source: None,
         rollover_info: Default::default(),
+        typed_by_restricted: Default::default(),
         dialect: Default::default(),
     }
 }

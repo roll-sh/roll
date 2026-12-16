@@ -959,10 +959,33 @@ behind the `Apps` trait:
      services"); `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
      `ROLL_DEPLOYMENT`, the push, which a request names to reach it again (skew protection).
 - **Shared images and caches.** Images are pulled once per node. Each repo has one package cache
-  (a Docker volume `roll-previews-cache-<repo>`, at `/roll-cache`), shared by every preview of
-  the repo. npm, pnpm, yarn, bun, pip, uv, cargo and go are pointed into it, so the second
-  preview installs from what the first downloaded. The cache goes with the repo's last preview.
-  It saves downloads; `build` saves the install and the build themselves ("`[preview]`").
+  (on Docker a volume at `/roll-cache`), shared by every preview of the repo's own code. npm,
+  pnpm, yarn, bun, pip, uv, cargo and go are pointed into it, so the second preview installs from
+  what the first downloaded. The cache goes with the repo's last preview. It saves downloads;
+  `build` saves the install and the build themselves ("`[preview]`").
+  - **Who shares it.** Only the repo's own code. Code from outside the repo (a fork's preview,
+    `trusted: false`, which runs once a writer approved its head) never touches the repo's
+    cache, on either runtime: not to read it, because the repo's own builds can leave a private
+    registry's packages there, and not to write it, because what's there is what the repo's
+    next install reads. A fork's preview gets an empty cache of its own instead:
+    - **On Docker**, a volume of its own at `/roll-cache`, named for the repo and the preview
+      (`roll-previews-own-cache-<repo>-<digest>`, the digest of the repo's name and the
+      preview's id), shared by that preview's services and builds and by nothing else, and
+      deleted with the preview's last service of the repo.
+    - **On the fleet** (Fargate), none: every build of a fork's preview downloads its packages.
+
+    An approved fork installs slower than the repo's own previews; that's the price. A preview
+    whose change loses its trust moves to a cache of its own at its next start, and one that
+    gains it to the repo's.
+  - **Its name on Docker** is `roll-previews-cache-<repo>-<digest>`: the repo's name as a label
+    (lowercase letters, digits and `-`, 40 at most), to read, and the first 16 hex digits of
+    the SHA-256 of its exact name, so two repos that read the same as labels (`acme/web` and
+    `acme-web`, `a-b/c` and `a/b-c`) never share a volume, whoever owns them. Before, the name
+    was the label alone. Nothing mounts a volume under such a name any more, and nothing sweeps
+    cache volumes by label: one goes when the cache of a repo with that label does (the repo's
+    last preview's service), and until then it only takes room.
+  - **On the fleet** there's no volume: the repo's cache is an object a build's task starts with
+    and its guard saves ("`[preview]`", "On the fleet", "The repo's package cache").
 
 ### `[preview]`
 
@@ -1156,9 +1179,10 @@ runtime runs it once per preview, service and revision, and keeps the result:
     from the node it left).
   - **The cap** (`ROLL_PREVIEWS_IMAGES_MAX_GB`) is the deployment's here, every project's builds
     in one bucket (200 on roll.sh; 20 where it isn't set, a node's on Docker), by the bytes each
-    object takes. Past it the project holding the most loses its oldest build first, again
-    until it fits: one project's big pushes take its own builds, never another's while it
-    holds more. A build that went this way is built again at its next start.
+    object takes, repos' package caches with them. Past it the project holding the most loses
+    its oldest build first, again until it fits: one project's big pushes take its own builds,
+    never another's while it holds more. A build that went this way is built again at its next
+    start.
   - **A start that loses the race**: a build swept between a start finding it and its task
     fetching it (its push went, the cap took it) fails that start saying so ("its kept build
     went while it started"); the next start builds again.
@@ -1169,13 +1193,71 @@ runtime runs it once per preview, service and revision, and keeps the result:
     start builds, as before. `roll-fetch` refuses a flag it doesn't know and a bundle entry it
     doesn't know, so a task asked for something its `fetch` can't do fails where it's seen
     instead of starting in an empty folder.
-  - **Not kept yet**: the repo's package cache (`/roll-cache` is Docker's volume; a build on
-    Fargate downloads its packages again: `## Next`), owners and modes past the executable bit,
-    and hard links (pnpm's store beside its `node_modules` is packed as two copies).
+  - **The repo's package cache.** A build's task has `/roll-cache` as Docker's containers do: a
+    volume of the task's own (in the build's copy of the template), with the same variables
+    pointing npm, pnpm, yarn, bun, pip, uv, cargo and go into it. What lasts between builds is
+    one object per repo beside its builds,
+    `code/builds/repo.caches/<repo>/<when>-<random>.tgz`, kept by the repo's exact name (a part
+    that isn't letters, digits, `_` and `-` goes as `x.<hex>`).
+    - **Restored.** The build's bundle says where the repo's newest one is (a presigned GET,
+      there with the env, never in `RunTask`), and `fetch` unpacks it before `build` runs, by
+      the pushed tree's rules (a cache is what earlier builds' code left: as hostile as a tree).
+      Every file and folder of it is writable by whoever the build's image runs as, as Docker's
+      volume is. One that can't be restored (it went meanwhile, it's past its size, an entry
+      breaks a rule) is an empty cache, said in `fetch`'s log: the build goes on without one.
+    - **Saved.** Once the build's files are kept, the node sends the guard a second line on the
+      same connection: the task's token again, and a presigned PUT (15 minutes) for a key of the
+      cache's own. The guard measures the cache by its files' sizes, packs it by handles and
+      uploads it in one PUT (`If-None-Match: *`) as it does the build's files, and answers; the
+      node sees the object is there, then deletes the repo's older ones. The newest replaces
+      the last; two builds saving at once leave the newer. Nothing here fails the build or
+      un-keeps it, and the start waits for it as it waits for the build to be kept; why a cache
+      wasn't saved is in rolld's log, not in the preview's activity.
+    - **Only when it grew.** A cache is saved again only when it holds at least 16 MiB more than
+      the build started with (or the build started with none and left something). Package
+      managers write a little at every run (a log, a lock, a time), and a build that downloaded
+      nothing shouldn't hold its start to pack and upload the same packages again.
+    - **Its size.** A cache may hold `ROLL_PREVIEWS_CACHE_MAX_GB` (2 by default, at most 4; 0:
+      no cache is restored or saved), unpacked, in at most 1,000,000 entries: the task's 20 GiB
+      holds it beside the build's files, and its bundle on the way in and out. Over the size it
+      isn't saved, the build is kept as any, and the repo's last cache is dropped: the next
+      build starts a new one from what it downloads, instead of every build restoring one
+      that's never brought up to date.
+    - **Whose it is.** Only the repo's own code has it. A build of code from outside the repo (a
+      fork's, `trusted: false`) gets no cache here, as it gets none of the repo's volume on
+      Docker ("Shared images and caches"): nothing in its bundle, its `fetch` or its guard
+      speaks of one, no variable points a package manager at one, rolld signs no URL and sends
+      no line for one, and the task's role can do nothing, so nothing in the task can read or
+      write the bucket. What the repo's own builds left (a private registry's packages) never
+      reaches it, and nothing it leaves is saved.
+    - **Which tasks.** Only a build's own task (a service with `build_keeps = "tree"`). A start
+      from a kept build installs nothing. A start that builds itself (no `build_keeps`, a build
+      that can't be kept) gets no cache: its guard is the preview's proxy, which hands nothing
+      over, and a restore at every wake would cost a service that installs nothing more than it
+      saves one that does.
+    - **Eviction and the cap.** Caches are swept with the builds and count toward the same cap,
+      to the project of a preview that has a service of the repo (the first by id when several
+      projects' previews do). One goes when a newer save replaced it, when no preview has a
+      service of its repo any more (with the repo's last preview's service, and at the sweep,
+      which a daemon that starts runs too), and past the cap as its project's oldest kept thing
+      would. Only keys of a cache's shape under `repo.caches/` are ever deleted as caches, and a
+      build's listing and removal never take one.
+    - **On the owner.** The node that starts a preview's service prepares the build's task and
+      keeps it, so restoring and saving run on the preview's owner, as builds do; the objects
+      are every node's.
+    - **Both ends say so**, as for builds: the preview template's `fetch` container carries
+      `sh.roll.fetch.caches = "1"` when its image knows the bundle's `cache` entry, `--cache`
+      and the handoff's second line. Without it builds are kept as before, with no cache.
+  - **Not kept yet**: owners and modes past the executable bit, and hard links (pnpm's store
+    beside its `node_modules` is packed as two copies).
     `a_kept_build_is_what_every_start_of_its_revision_runs_from`,
     `a_build_that_fails_or_leaves_too_much_keeps_nothing`,
     `where_only_the_tree_is_kept_a_build_is_kept_only_when_its_repo_says_it_stays_there`,
-    `a_build_that_cant_be_kept_builds_each_start_instead`.
+    `a_build_that_cant_be_kept_builds_each_start_instead`,
+    `a_second_build_of_a_repo_starts_with_the_cache_the_first_saved`,
+    `a_build_of_code_from_outside_the_repo_neither_reads_nor_saves_the_cache`,
+    `code_from_outside_the_repo_never_gets_the_repos_package_cache`,
+    `kept_package_caches_are_swept_with_the_builds`.
 - **Runtimes that keep no build** (Fargate without both of the above) build at every start, as
   before (`build`, then `run`), said once in the preview's activity ("web builds each start:
   this runtime keeps no build"). So do roll code's own single-container previews. A roll apps
@@ -5475,11 +5557,77 @@ service's: "Notes on every preview", below).
   their one-click unsubscribe link: the same link and signing as the mail about notes, its token
   signing a scope of its own (`previews-failed-mail`), which turns only `preview_mail` off (the GET
   page says so). `preview_mail` is each person's own (`note_mail_prefs.preview_mail`, on by
-  default, `GET`/`PUT /v1/previews/mail/me`, the Account page's Failed previews switch), read
+  default, `GET`/`PUT /v1/previews/mail/me`, the Account page's "Failed previews and assigned
+  notes" switch: it decides a note's assignment mail too, "Notes assigned, with a priority"), read
   when the mail goes, so turning it off holds back what's queued. There's no project switch: it's
   one mail a push, to the person who pushed. `a_failed_preview_mails_its_changes_author_once_a_head`,
   `preview_mail_off_sends_nothing`, `another_hosts_opener_is_nobody_in_roll`,
   `a_github_openers_linked_login_is_theirs`.
+- **Notes assigned, with a priority** (Linear's assignee and priority on an issue; Marker.io's
+  on a report). A note has an assignee and a priority (`urgent`, `high`, `medium`, `low`, or
+  none), set together or apart with `PUT …/notes/{note}/assignment` by whoever writes the
+  preview; a field not given stays, `null` clears it. They're previews' own
+  (`note_assign`, by the note's review id, as resolved notes and work items are kept): nothing is
+  said on the change, so nothing reaches a pull request, and the page's own list of notes (a
+  share link's guest reads it) never carries them.
+  - **Who.** An assignee is one of the project's own people: a roll account whose own role in the
+    preview's project opens its previews now (`Visitors::opens`: the people a note may mention and
+    the ones its mail reaches; never a viewer, never roll's admin by being one). Anyone else is a
+    400, and it says the same whether the handle names nobody or someone who isn't the project's,
+    so it never says whether an account exists. The note keeps their account (`usr_…`), not
+    their handle.
+  - **After they leave.** An assignment counts only while its assignee's own role still opens
+    the project's previews, asked on every read (`Engine::assignments`). Once they leave the
+    project, or their role stops opening its previews, the note reads as nobody's to everyone
+    (`GET …/notes`, the project's notes and their `assignee=` filter, where it's `none`), nothing
+    of the project is in their `for=me` (it spans only the projects they're on, and a note only
+    where their role opens previews), and mail still queued for them isn't sent
+    (`Visitors::mail` asks again when it goes). The priority is the note's and stays. What's kept
+    isn't rewritten: someone given their role back finds the note theirs again unless it was
+    assigned to someone else meanwhile, as they'd find the rest of the project.
+  - **Mail.** A new assignee is mailed once per assignment ("carol assigned you a note"), with the
+    note's words, its page, its priority and a link to its thread in roll: queued in the write
+    that changes the assignee (`Store::assign_note`), so saying the same assignment again, moving
+    only the priority, or a second node's same request queues nothing, and assigning it to
+    someone else drops what was still queued for the one before. Never the person who assigned
+    it. It goes under the assignee's own `preview_mail` (the Account page's switch, with failed
+    previews: mail that asks something of them, where `note_mail` is about threads), read when it
+    goes with their role, and carries `preview_mail`'s one-click unsubscribe link; nothing when
+    the project's `note_mail` is off (its switch for all mail about notes).
+  - **Filters.** `GET /v1/previews/projects/{project}/notes?assignee=<handle>|me|none&priority=`
+    keeps those, decided before the page is cut. In the dashboard the project's Notes show each
+    note's assignee and priority and filter by "Assigned to you" and a priority; the note's
+    thread on the sheet has the picker (the project's members who open previews, as `@` suggests
+    them) and the priority. `previews_assign_note` and `previews_project_notes` (`assignee`,
+    `priority`) in roll MCP.
+
+  `a_note_is_assigned_to_a_member_with_a_priority_and_mailed_once`.
+- **Waiting on you** (GitHub's `review-requested:@me` and Linear's "My issues", for previews).
+  `GET /v1/previews?for=me` lists the previews with something waiting on the caller, across the
+  projects they're on, newest first, each saying what in `waiting`:
+  - `review`: its change asks them for a review of its current head and hasn't had it: roll
+    code's own review requests (docs/code/reviews.md), read through previews' code port in one
+    batched read (`Source::review_asked`, `Db::review_requests_of`) by the person's own roll code
+    owner (`Names::owner`, from their account), never by a handle alone (an owner of that name
+    may be someone else's). A pull request's reviewers on its host aren't roll's requests.
+  - `assigned`: how many of its open notes are assigned to them (by account).
+  - `mentions`: how many of its open notes mention them (`@handle`, in the note or a reply) with
+    nothing of theirs said under it since; answering takes it off the list. Whose words name
+    someone is what "Mentions" decides when they're written: one of roll's people who can push,
+    or a member whose own role opens the project's previews though they can't (asked again now);
+    never a guest's, nor a review mirrored from GitHub. A note both assigned and mentioning
+    counts as assigned.
+
+  The person is matched as `by=me` matches them (`Visitors::names_of`), signed in or behind their
+  own token; the operator is nobody (400). A note waits only in a project where their own role
+  opens its previews now, as its mail would only reach them there; a review request needs only
+  that they're on the project (roll code asked them). A preview being deleted waits on nobody.
+  It runs on any node of a cluster, as `by=me` does: the list reads previews' shared store and
+  roll code's database, never a preview's holder. `by=me&for=me` is both.
+  "Your previews" has it as a second view (`/dashboard/previews?view=waiting`, "Waiting on you"),
+  each row tagged with why; `previews_list` (`for`) in roll MCP.
+  `for_me_lists_what_waits_on_you_across_your_projects`,
+  `a_review_request_in_roll_code_waits_on_its_reviewer`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -5606,11 +5754,11 @@ every route rolld serves under `/v1/previews` with one.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/previews?project=&state=&notes=&by=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word); `by=me`: only the previews of the caller's own changes ("Your previews": the change's author by roll handle or a linked GitHub login, roll code's `author` as the change's own word or a GitHub pull request's checked opener by a linked GitHub login; another host's merge request's opener, by login or by the name the host shows, is nobody's, as roll's accounts link only GitHub; a preview made by hand without a change, by who made it), the person signed in or behind their token, in the projects they're on (a person's token: its person's memberships, as their session's); 400 for the operator (no person) and for another word, and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
+| `GET /v1/previews?project=&state=&notes=&by=&for=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word); `by=me`: only the previews of the caller's own changes ("Your previews": the change's author by roll handle or a linked GitHub login, roll code's `author` as the change's own word or a GitHub pull request's checked opener by a linked GitHub login; another host's merge request's opener, by login or by the name the host shows, is nobody's, as roll's accounts link only GitHub; a preview made by hand without a change, by who made it), the person signed in or behind their token, in the projects they're on (a person's token: its person's memberships, as their session's); 400 for the operator (no person) and for another word; `for=me`: only the previews with something waiting on the caller ("Waiting on you"), each saying what (`waiting: {review, assigned, mentions}`: its change asks them for a review of its head by roll code's review request; how many of its open notes are assigned to them; how many mention them with no word of theirs after), the person as `by=me`'s, in the projects they're on, and a note only where their own role opens the project's previews; 400 for the operator and for another word; both may be given, and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/health` | | `{reseal: {key, resealed: "all" \| n, unopened, finished_at} \| null}`: the reseal after a deployment-key rotation ("Credentials at rest", "Key rotation"); null with no deployment key. The operator's and an admin account's (roll-access's catalogue: a token or another person gets 403) |
-| `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off", preview_mail: boolean}`: the signed-in person's own settings for the mail about notes ("Your own mail") and about their pushes' failed previews ("Told when your push broke its preview", `true` until they turn it off), in every project; 400 for the operator (no person). Never a token's (403) |
+| `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off", preview_mail: boolean}`: the signed-in person's own settings for the mail about notes ("Your own mail") and about their pushes' failed previews and the notes assigned to them ("Told when your push broke its preview", "Notes assigned, with a priority"; `true` until they turn it off), in every project; 400 for the operator (no person). Never a token's (403) |
 | `PUT /v1/previews/mail/me` | `{note_mail?: "all" \| "threads" \| "off", preview_mail?: boolean}` (one at least; 400 with neither) | `{note_mail, preview_mail}`: what of previews' mail reaches the caller from now on, queued mail too |
 | `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign, that expired, or made before the person last changed their setting (while their mail is on). Public: the token is the credential |
 | `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the mail the link is about is off now for its person (RFC 8058): `note_mail` `off` from a mail about notes, `preview_mail` `false` from a failed preview's; 400 for a bad, expired or superseded link |
@@ -5636,7 +5784,7 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
-| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `at`: when it was left, in milliseconds (a reply's too; decided 2026-11-30, #1450: it was seconds before, roll code's review time passed through, and the page's own button already read milliseconds, as every other `at` here is); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
+| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, assignee?, priority?, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `at`: when it was left, in milliseconds (a reply's too; decided 2026-11-30, #1450: it was seconds before, roll code's review time passed through, and the page's own button already read milliseconds, as every other `at` here is); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `assignee`: the roll handle of whom it's assigned to, only while their own role opens the project's previews, and `priority`: `"urgent" \| "high" \| "medium" \| "low"` ("Notes assigned, with a priority"; never on the page's own list of notes); `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
 | `POST /v1/previews/{id}/notes` | `{body}`: a note in the dashboard's shape ("**Feedback on the preview** · …") or a reply to one of the preview's notes ("**Reply on the preview** · `<note>`"), 64 KiB at most | `{id}` (201, `pvn_…`): posted by roll's window as the caller on a preview of no change, which keeps it itself ("Notes on every preview"). 400 for any other body, 404 for a reply to a note that isn't the preview's, 409 on a change's preview (its notes are reviews on the change) and past 5,000 notes and replies. No MCP tool: a person's call from roll's window |
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the preview's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
@@ -5652,6 +5800,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
 | `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the preview's |
+| `PUT /v1/previews/{id}/notes/{note}/assignment` | `{assignee?: string \| null, priority?: "urgent" \| "high" \| "medium" \| "low" \| null}` (one at least; 400 with neither, or for another field) | `{assignee, priority}` as they read now (`null`: none): `assignee` a roll handle of one of the project's members whose own role opens its previews (400 for anyone else, the same whether the handle names nobody or someone who isn't the project's), `null` for nobody; `priority` `null` for none; a field not given stays as it is. A new assignee is mailed once ("Notes assigned, with a priority"). 404 for a note that isn't the preview's, 409 for a resolved one. Write on the preview (kept by previews: nothing is said on its change) |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 409 on a preview of no change; 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the preview's |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
 | `GET /v1/previews/{id}/mail/{mail}` | | One caught message as sent, as `text/plain` (never rendered) |
@@ -5691,7 +5840,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
 | `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table) or a saved relation it would (said as the subset says it); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
-| `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
+| `GET /v1/previews/projects/{project}/notes?state=&limit=&after=&assignee=&priority=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else); `assignee`: only those assigned to this roll handle, to the caller (`me`: a person's, 400 for the operator) or to nobody (`none`); `priority`: only those of this one (400 for another word). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, assignee?, priority?, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/sessions?by=&path=&why=&preview=&branch=&since=&until=&q=&did=&then=&limit=&after=` | | `{sessions: ProjectSession[], next, people, funnel, on, days}`: the kept sessions across the project's previews ("A project's sessions in one list"), newest first; `by` a handle, `path` a page exactly, `why` `error`, `request`, `rage` or `sample` (400 for anything else), `preview` an id, `branch` the previews of a branch, `since`/`until` when it was kept (ms), `q` words in the page, its errors, its requests' paths or its console lines as kept (masked; any case, 200 characters at most); `did` what its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`: "Filtered by what people did"), `then` another step after it, given up to 4 times for a funnel, each after the one before ("Funnels"; 400 for a step roll can't read, `then` without `did`, or more than 5 steps); `by` 100, `path` 300, `preview` 64 and `branch` 255 characters at most; `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectSession = {id, by, service, path, why, ms, size, at, link, outside?, preview, title, change, branch, number, github_pr, error?, errors, requests, console}`: a session as `GET …/{id}/sessions` lists it, with its preview, its first error's words, how many errors, requests and console lines its timeline holds, and its `link` at its first error. `people`: the handles the readable previews' sessions are of (100 at most); `funnel`: with `did`, `{read, reached: [n…]}`, how many of the sessions the page read reached each step (each session counted on one page), else `null`; `on`, `days`: the project's rule. Only the previews the caller reads, each asked as its notes are: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each session its `preview`'s). `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_project_sessions` |
 | `GET /v1/previews/projects/{project}/session-filters` | | `{filters: [{id, name, filter, by, at}]}`: the project's saved filters of its sessions ("Saved filters"), in the order they were made; `filter` the list's own fields (`by`, `path`, `why`, `preview`, `branch`, `q`, `did`, `then`: a list), `by` who made it. Read on the project, as its flows; one whose `preview` the caller doesn't read isn't listed. No MCP tool (the dashboard's; `previews_project_sessions` takes the fields) |
 | `POST /v1/previews/projects/{project}/session-filters` | `{name, filter}` | 201 `{filter}`: one saved; `filter` checked as the list's address is (400 as there, for an unknown field, or for none), `name` one line of 1 to 60 characters; 409 for a name the project has or past 50. Admin on the project, as its rules |
@@ -5777,6 +5926,7 @@ type Preview = {
   regressions_compared?: boolean;     // compared with main's preview at its head (errors; routes too with traces)
   timeline?: { head: string; started_at: number; steps: { step: "data" | "copies" | "setup" | "deploy" | "checks" | "ready"; at: number }[] };
                                       // how its head came up: each step once, when it first finished
+  waiting?: { review: boolean; assigned: number; mentions: number }; // what of it waits on the caller: only on GET /v1/previews?for=me's rows
   notes?: { open: number; unanswered: number }; // its open notes, counted: only on a list's rows (GET /v1/previews), and only with any; unanswered: nobody but the note's author has said anything under it
   intercepted?: { keys: { key: string; hosts: string[] }[]; swapped: number; refused: number;
                   on_apps?: { requests: number; swapped: number; refused?: string[] } };
@@ -6547,7 +6697,10 @@ Until 2026-12 the check rules were `github`'s keys (`github.screenshot`). Those 
   (`components/workspace/preview-rows.tsx`), each naming its project; a row opens the preview in
   its project's tab. A page rather than a Home section: Home's sections say what waits in each
   project, and this is a list to filter. The project's tab links it ("Yours in every project"),
-  and `G` then `V` outside a project opens it.
+  and `G` then `V` outside a project opens it. Its second view, **Waiting on you**
+  (`?view=waiting`, `GET /v1/previews?for=me`), lists the previews where a review is asked of
+  the person, a note is assigned to them or one mentions them, each row tagged with which
+  ("Waiting on you").
 - **Dashboard**: a Previews tab on each project, with the list (a filter once there are four or
   more: every word against title, branch, slug, repo or `#number`, and All, Needs you, Has notes,
   Failed, Awake, Asleep with their counts; `lib/preview-filter.ts`), status, cost, how many errors
@@ -7282,31 +7435,32 @@ author per host: a merge request's opener is a GitHub login only on GitHub, for 
 "Your previews" ("Told when your push broke its preview"). Then built once on the fleet: on
 Fargate the files of a `build` that says it stays in its tree (`build_keeps = "tree"`) are kept in
 object storage per preview, service and revision, handed over by the build's task, and a start
-fetches them and runs only `run` ("`[preview]`", "On the fleet").
+fetches them and runs only `run` ("`[preview]`", "On the fleet"). Then a repo's package cache on
+the fleet: one object per repo beside its kept builds, restored into a build's task and saved by
+its guard after a green build, the newest replacing the last under the same cap ("`[preview]`",
+"The repo's package cache"). With it, a repo's package cache is only its own code's on either
+runtime (a fork's preview has an empty one of its own on Docker and none on the fleet), and its
+Docker volume is named for the repo's exact name ("Shared images and caches"). Then notes
+assigned, with a priority, and waiting on you: a note's assignee (a project member whose role
+opens its previews) and priority, mailed once per assignment and filterable, and
+`GET /v1/previews?for=me` with "Waiting on you" on "Your previews": reviews asked of you, notes
+assigned to you or mentioning you, across your projects ("Notes assigned, with a priority",
+"Waiting on you").
 
-1. **A repo's package cache on the fleet**: a build on Fargate downloads its packages again each
-   time (`/roll-cache` is a Docker volume). A cache bundle per repo beside its kept builds,
-   restored into a build's task and saved by its guard after a green build of a trusted change
-   (an untrusted build reads it and never writes it), the newest replacing the last under the
-   same cap.
-2. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
+1. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
    rules, so a repo that builds from a Dockerfile gets a preview without roll apps.
-3. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
+2. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-4. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
-   to review, notes that mention you or are assigned to you, across projects.
-5. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
+3. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
    through roll code's comment, with the note's crop, replay and logs as its context.
-6. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+4. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-7. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
-   each note, mailed and filterable.
-8. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
+5. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
     from applying said when it's saved.
-9. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+6. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-10. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+7. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

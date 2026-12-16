@@ -330,7 +330,7 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   "On the fleet"), when this node (`ROLL_CODE_FARGATE_BUILDS=1`) and the preview template's
   `fetch` container (the Docker label `sh.roll.fetch.builds = "1"`) both say they can.
   Its task is a second copy of the preview template per image (family
-  `<template>-<hash of template, image and "build-1">`) in which `run` isn't essential and
+  `<template>-<hash of template, image and "build-2">`) in which `run` isn't essential and
   `guard` mounts the working directory read only: the guard is `roll-fetch pack`, which waits on
   the preview port and obeys only a line with the task's token (random, in its command line;
   the one thing in a `RunTask` request that's told apart, and worth nothing outside the task).
@@ -344,6 +344,19 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   `code/builds/<preview>/<service>/<revision>/<when>-<random>.tgz`, each key written once;
   roll previews deletes them (their push went, their preview did, the cap), and the bucket
   drops their noncurrent versions after a day.
+- **A repo's package cache** (docs/previews.md, "The repo's package cache") is one more object
+  beside them, `code/builds/repo.caches/<repo>/<when>-<random>.tgz`, when the template's `fetch`
+  container also says `sh.roll.fetch.caches = "1"` and `ROLL_PREVIEWS_CACHE_MAX_GB` isn't 0. The
+  build's copy of the template has a volume more for it, `roll-cache` at `/roll-cache` (hence
+  `"build-2"`: a family an older rolld registered is never taken for this one). `fetch` and
+  `run` write it, `guard` reads it. A build's bundle names the repo's newest cache (a presigned
+  GET, with the env); `fetch --cache` unpacks it by the tree's rules
+  (`roll_fetch::cache::restore`; one that can't be restored is an empty one). Once the build's
+  files are kept the node sends the guard a second line on the same connection, with the same
+  token and a presigned PUT for a new key (`roll_fetch::cache::save`: measured first, saved only
+  when it grew and fits, one PUT with `If-None-Match: *`). A build of code from outside the repo
+  has no cache: its bundle names none, its `fetch` and its guard get no `--cache` flags, and no
+  URL is signed for it.
 - **Every task ends by itself.** A check's `guard` exits at its deadline (timeout + 11 minutes),
   which stops the task; a preview's `guard` is its proxy and exits once no byte has gone either
   way for the preview's idle time plus two minutes. So a node that dies mid-run leaves nothing
@@ -394,8 +407,12 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
     the image are set by the same template, so a stack updated with this template and an
     `ImageTag` from before it would say so wrongly: a build's guard then exits at once and a
     start of a service with `build_keeps = "tree"` fails saying the task stopped. Update the
-    stack with a tag built from a commit that has the label.
-  - A build's package cache isn't kept on Fargate (docs/previews.md, `## Next`).
+    stack with a tag built from a commit that has the label. The same holds for
+    `sh.roll.fetch.caches`, and for `fetch --cache`, `pack --cache…` and the handoff's `cache`
+    line: an image from before the label would refuse the flags, so the label goes in with a
+    tag built from a commit that has it.
+  - A start that builds itself (no kept build) gets no package cache, and why a cache wasn't
+    saved is only in rolld's log (docs/previews.md, "The repo's package cache").
 
 ## Postgres computes' networks
 
@@ -624,6 +641,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CODE_FARGATE_BUCKET`, `_PREFIX` | `ROLL_S3_BUCKET`, `code/runs/` | where bundles go |
 | `ROLL_CODE_FARGATE_BUILDS`, `_BUILDS_PREFIX` | `1`, `code/builds/` | a preview's `build` kept once per revision for a service with `build_keeps = "tree"`, and where (docs/previews.md, "On the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.builds`) |
 | `ROLL_PREVIEWS_BUILD_MAX_GB` | `4` (at most 6) | the most a kept build's files may hold, unpacked |
+| `ROLL_PREVIEWS_CACHE_MAX_GB` | `2` (at most 4; `0`: none) | the most a repo's package cache may hold, unpacked: a build that leaves more saves none and is kept all the same |
 | `ROLL_PREVIEWS_IMAGES_MAX_GB` | `200` | the most kept builds hold, the whole fleet's; past it the project holding the most loses its oldest first |
 | `ROLL_SANDBOX_BACKEND` | `fargate` with a `SandboxImage`, else `none` | agent sandboxes as Fargate tasks |
 

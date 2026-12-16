@@ -200,7 +200,7 @@ impl FargateSandboxes {
         let name = task_name(sandbox_id);
         let kept = self.kept(sandbox_id).await?;
         let bundle = format!("{name}-{}", crate::docker::random_suffix());
-        self.fargate.upload(&bundle, kept.env, None).await.map_err(transient)?;
+        self.fargate.upload(&bundle, kept.env, None, None).await.map_err(transient)?;
         let url = self.fargate.bundle_url(&bundle).await.map_err(transient)?;
         let (cpu, memory) = fargate_size(kept.cpu.max(1) as f64, kept.memory_gb.max(1) << 10);
         // Fargate gives 20 GiB unless asked; 21-200 when asked.

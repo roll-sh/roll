@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { previewsApi, type ProjectNote } from "@/lib/previews-api";
+import { NOTE_PRIORITIES, previewsApi, type NotePriority, type ProjectNote } from "@/lib/previews-api";
 import { Connecting } from "../loading";
 import { MentionText } from "./preview-mentions";
+import { AssignmentTags, Option, Picker, PRIORITY_LABEL } from "./preview-note-assign";
 import { errorText, previewOf, since } from "./previews-common";
 
 /** Notes a page of the project's holds. */
@@ -18,7 +19,10 @@ const PAGE = 50;
  * `stamp` changes when the list's counts do, or a note was resolved here: the notes are read again.
  */
 export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: string; stamp: string; open: { preview: string; note: string } | null; onOpen: (n: ProjectNote) => void }) {
-  const [only, setOnly] = useState<"open" | "unanswered">("open");
+  const [only, setOnly] = useState<"open" | "unanswered" | "mine">("open");
+  const [priority, setPriority] = useState<NotePriority | undefined>();
+  // What the list is asked for: "Assigned to you" is every open note of yours, answered or not.
+  const asked = { state: only === "unanswered" ? ("unanswered" as const) : ("open" as const), assignee: only === "mine" ? "me" : undefined, priority, limit: PAGE };
   const [notes, setNotes] = useState<ProjectNote[] | null>(null);
   const [next, setNext] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -28,7 +32,7 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
 
   useEffect(() => {
     const mine = ++turn.current;
-    previewsApi.projectNotes(projectId, { state: only, limit: PAGE }).then(
+    previewsApi.projectNotes(projectId, asked).then(
       (page) => {
         if (mine !== turn.current) return;
         setNotes(page.notes);
@@ -37,14 +41,15 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
       },
       (e) => mine === turn.current && setError(errorText(e)),
     );
-  }, [projectId, only, stamp]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, only, priority, stamp]);
 
   const loadMore = async () => {
     if (!next) return;
     const mine = turn.current;
     setMore(true);
     try {
-      const page = await previewsApi.projectNotes(projectId, { state: only, limit: PAGE, after: next });
+      const page = await previewsApi.projectNotes(projectId, { ...asked, after: next });
       if (mine !== turn.current) return;
       setNotes((n) => [...(n ?? []), ...page.notes]);
       setNext(page.next);
@@ -55,7 +60,7 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
     }
   };
 
-  const tab = (value: "open" | "unanswered", label: string) => (
+  const tab = (value: "open" | "unanswered" | "mine", label: string) => (
     <button
       onClick={() => setOnly(value)}
       aria-pressed={only === value}
@@ -70,6 +75,27 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
       <div className="mt-4 flex items-center gap-1" role="group" aria-label="Show notes">
         {tab("open", "All open")}
         {tab("unanswered", "Unanswered")}
+        {tab("mine", "Assigned to you")}
+        <Picker
+          name="Filter by priority"
+          label={priority ? `Priority: ${PRIORITY_LABEL[priority].toLowerCase()}` : "Any priority"}
+          className={`h-7 rounded-md border px-2 text-[11.5px] transition-colors ${priority ? "border-line-3 bg-fg/[0.07] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
+        >
+          {(close) =>
+            [undefined, ...NOTE_PRIORITIES].map((p) => (
+              <Option
+                key={p ?? "any"}
+                picked={p === priority}
+                onPick={() => {
+                  close();
+                  setPriority(p);
+                }}
+              >
+                {p ? PRIORITY_LABEL[p] : "Any priority"}
+              </Option>
+            ))
+          }
+        </Picker>
       </div>
       {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">Notes didn't load: {error}</p>}
       {!notes && !error && (
@@ -79,9 +105,13 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
       )}
       {notes && notes.length === 0 && (
         <p className="mt-4 text-[12.5px] text-subtle">
-          {only === "unanswered"
-            ? "Every open note has an answer."
-            : "No open notes. People leave them from the feedback button on a preview's pages, and they show here until someone resolves them."}
+          {priority
+            ? `No open note here has priority ${PRIORITY_LABEL[priority].toLowerCase()}.`
+            : only === "unanswered"
+              ? "Every open note has an answer."
+              : only === "mine"
+                ? "No open note is assigned to you."
+                : "No open notes. People leave them from the feedback button on a preview's pages, and they show here until someone resolves them."}
         </p>
       )}
       {notes && notes.length > 0 && (
@@ -130,6 +160,7 @@ function NoteRow({ note: n, project, open, onOpen }: { note: ProjectNote; projec
               outside the team
             </span>
           )}
+          <AssignmentTags assignee={n.assignee} priority={n.priority} />
           {n.work && (
             <span className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10.5px] text-muted tabular-nums" title="An issue was made of it">
               #{n.work.number}

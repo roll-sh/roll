@@ -40,6 +40,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/connect", get(connect))
         .route("/v1/previews/{id}/notes", get(notes).post(post_note))
         .route("/v1/previews/{id}/notes/{note}/resolve", post(resolve_note))
+        .route("/v1/previews/{id}/notes/{note}/assignment", axum::routing::put(assign_note))
         .route("/v1/previews/{id}/notes/{note}/work", post(note_work))
         .route("/v1/previews/{id}/notes/{note}/crop", get(note_crop))
         .route("/v1/previews/{id}/notes/{note}/screen", post(attach_screen))
@@ -299,6 +300,36 @@ struct ListQuery {
     notes: Option<String>,
     /// `me`: only the previews of the caller's own changes (their author, or who made one by hand).
     by: Option<String>,
+    /// `me`: only the previews with something waiting on the caller (a review their change asks
+    /// of them, notes assigned to them or that mention them), each saying what (`waiting`).
+    #[serde(rename = "for")]
+    waiting_on: Option<String>,
+}
+
+/// Whose previews a list's `by=` and `for=` take: the caller's own.
+const WHOSE: [&str; 1] = ["me"];
+
+/// The person a list is asked `by=me` or `for=me` of: their account, every name they go by, and
+/// the projects they're on when they're behind a token (a person's token sees only those, as
+/// their session does; a session's are the gate's).
+struct Me {
+    user: String,
+    names: crate::ports::Names,
+    projects: Option<Visible>,
+}
+
+/// The caller as a person (signed in, or behind their token): the operator isn't one.
+async fn me(e: &Arc<Engine>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, what: &str) -> crate::Result<Me> {
+    match (who, grant.and_then(|axum::Extension(g)| g.user)) {
+        (Some(axum::Extension(u)), _) => Ok(Me { names: names_of(e, u.user.clone(), Some(u.handle)).await?, user: u.user, projects: None }),
+        (None, Some(user)) => {
+            let user = user.to_string();
+            let names = names_of(e, user.clone(), None).await?;
+            let of = user.clone();
+            Ok(Me { names, projects: Some(Visible(Some(blocking(e.clone(), move |e| e.projects_of(&of)).await?))), user })
+        }
+        (None, None) => Err(Error::BadRequest(format!("{what}: the operator has none"))),
+    }
 }
 
 /// Which notes a `notes=`/`state=` filter keeps: `Some(true)` only unanswered ones.
@@ -320,20 +351,20 @@ async fn list(
 ) -> crate::Result<Json<Vec<Preview>>> {
     let state = q.state.as_deref().map(State::parse).transpose()?;
     let with_notes = notes_filter(q.notes.as_deref())?;
-    // `by=me`: every name the caller goes by, the person signed in or behind their token. A
-    // person's token sees only the projects its person is on, as their session does.
-    let (mine, visible) = match q.by.as_deref() {
-        None => (None, visible),
-        Some("me") => match (who, grant.and_then(|axum::Extension(g)| g.user)) {
-            (Some(axum::Extension(u)), _) => (Some(names_of(&e, u.user, Some(u.handle)).await?), visible),
-            (None, Some(user)) => {
-                let user = user.to_string();
-                let names = names_of(&e, user.clone(), None).await?;
-                (Some(names), Visible(Some(blocking(e.clone(), move |e| e.projects_of(&user)).await?)))
-            }
-            (None, None) => return Err(Error::BadRequest("by=me lists a person's own previews: the operator has none".into())),
-        },
-        Some(other) => return Err(Error::BadRequest(format!("by is me, not {other}"))),
+    // `by=me`, `for=me`: every name the caller goes by, the person signed in or behind their
+    // token. A person's token sees only the projects its person is on, as their session does.
+    for (name, value) in [("by", &q.by), ("for", &q.waiting_on)] {
+        if let Some(other) = value.as_deref().filter(|v| !WHOSE.contains(v)) {
+            return Err(Error::BadRequest(format!("{name} is me, not {other}")));
+        }
+    }
+    let (person, visible) = match (q.by.is_some(), q.waiting_on.is_some()) {
+        (false, false) => (None, visible),
+        (by, _) => {
+            let mut me = me(&e, who, grant, if by { "by=me lists a person's own previews" } else { "for=me lists what waits on a person" }).await?;
+            let visible = me.projects.take().unwrap_or(visible);
+            (Some(me), visible)
+        }
     };
     let rows = blocking(e.clone(), move |e| {
         if let Some(p) = &q.project {
@@ -346,13 +377,18 @@ async fn list(
         Ok(rows.into_iter().filter(|r| visible.sees(&r.project_id) && state.is_none_or(|s| r.state == s)).collect::<Vec<_>>())
     })
     .await?;
-    let rows = match mine {
-        Some(names) => e.authored_by(rows, &names).await?,
-        None => rows,
+    let rows = match &person {
+        Some(me) if q.by.is_some() => e.authored_by(rows, &me.names).await?,
+        _ => rows,
     };
     // Every row's open notes, counted in one read of them all (never one per row). One being
     // deleted counts none, as the project's notes list none of its.
     let open = e.open_notes_in(rows.iter().filter(|r| r.desired != crate::Desired::Deleted)).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
+    // `for=me`: what of each waits on the caller, and only the rows with anything.
+    let waiting = match &person {
+        Some(me) if q.waiting_on.is_some() => Some(e.waiting_on(&rows, &me.user, &me.names, &open).await?),
+        _ => None,
+    };
     blocking(e, move |e| {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
@@ -362,8 +398,13 @@ async fn list(
                 (Some(true), Some(n)) if n.unanswered == 0 => continue,
                 _ => {}
             }
+            let waits = waiting.as_ref().map(|w| w.get(&r.id).copied());
+            if waits == Some(None) {
+                continue;
+            }
             let mut p = e.store.view(r)?.light();
             p.notes = count;
+            p.waiting = waits.flatten();
             out.push(p);
         }
         Ok(out)
@@ -380,6 +421,15 @@ struct ProjectNotesQuery {
     limit: Option<usize>,
     /// The `next` of the page before.
     after: Option<String>,
+    /// Only the notes assigned to this roll handle, to the caller (`me`), or to nobody (`none`).
+    assignee: Option<String>,
+    /// Only the notes of this priority (`urgent`, `high`, `medium` or `low`).
+    priority: Option<String>,
+}
+
+/// A priority as a caller names it: 400 for any other word.
+fn priority_of(s: &str) -> crate::Result<crate::notes::Priority> {
+    crate::notes::Priority::parse(s).ok_or_else(|| Error::BadRequest(format!("priority is urgent, high, medium or low, not {s}")))
 }
 
 /// Whether the caller reads preview `r`, asked of the gate's own decision: a person's (their
@@ -397,8 +447,23 @@ fn reads(ext: &axum::http::Extensions, r: &crate::store::Row) -> bool {
 /// A project's open notes across its previews, newest first, a page at a time (`{notes, next}`):
 /// each note names its preview and change. Only the previews the caller reads are read from: a
 /// grant that names some of the project's previews sees those previews' notes and no others.
-async fn project_notes(AxState(e): S, Path(project): Path<String>, Query(q): Query<ProjectNotesQuery>, ext: axum::http::Extensions) -> crate::Result<Json<Value>> {
+async fn project_notes(
+    AxState(e): S,
+    Path(project): Path<String>,
+    who: Option<axum::Extension<roll_auth::SignedIn>>,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    Query(q): Query<ProjectNotesQuery>,
+    ext: axum::http::Extensions,
+) -> crate::Result<Json<Value>> {
     let unanswered = notes_filter(q.state.as_deref())?.unwrap_or(false);
+    let assignee = match q.assignee.as_deref().map(|a| a.trim_start_matches('@')) {
+        None => None,
+        Some("none") => Some(None),
+        Some("me") => Some(Some(me(&e, who, grant, "assignee=me lists a person's own notes").await?.names.handle)),
+        Some(handle) if !handle.is_empty() && handle.len() <= 39 => Some(Some(handle.to_string())),
+        Some(_) => return Err(Error::BadRequest("assignee is a roll handle, me or none".into())),
+    };
+    let only = crate::engine::NotesFilter { unanswered, assignee, priority: q.priority.as_deref().map(priority_of).transpose()? };
     let limit = q.limit.unwrap_or(50).clamp(1, crate::notes::PROJECT_NOTES_MAX);
     let after = match q.after.as_deref() {
         None => None,
@@ -409,7 +474,7 @@ async fn project_notes(AxState(e): S, Path(project): Path<String>, Query(q): Que
         Ok(e.store.rows(Some(&project))?.into_iter().filter(|r| reads(&ext, r)).collect::<Vec<_>>())
     })
     .await?;
-    let (notes, next) = e.project_notes(&rows, unanswered, after, limit).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
+    let (notes, next) = e.project_notes(&rows, &only, after, limit).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
     let mut v = json!({ "notes": notes, "next": next });
     mark_guests(&mut v);
     Ok(Json(v))
@@ -946,9 +1011,16 @@ async fn vars(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serde
 /// The notes left on the preview's pages that nobody has resolved (each with its id, to resolve).
 async fn notes(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serde_json::Value>> {
     check_id(&id)?;
-    e.store.row(&id)?;
-    let untrusted = !e.store.row(&id)?.trusted;
-    let notes = e.open_notes(&id).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
+    let row = e.store.row(&id)?;
+    let untrusted = !row.trusted;
+    let mut notes = e.open_notes(&id).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
+    // Whom each is assigned to and its priority, as they read now (never on the page's own list).
+    let mut assigned = e.assignments([&row]).await?;
+    for n in &mut notes {
+        if let Some((assignee, priority)) = assigned.remove(&(id.clone(), n.id.clone())) {
+            (n.assignee, n.priority) = (assignee, priority);
+        }
+    }
     let mut requests = e.note_requests(&id).await?;
     let recorded = e.store.recorded_notes(&id)?;
     let mut v = serde_json::json!({ "notes": notes });
@@ -1296,6 +1368,39 @@ async fn resolve_note(AxState(e): S, Path((id, note)): Path<(String, String)>, w
     };
     e.resolve_note(&id, &note, &by).await?;
     Ok(Json(serde_json::json!({ "resolved": note })))
+}
+
+/// `PUT …/notes/{note}/assignment` `{assignee?, priority?}` (one at least): a note's assignee (a
+/// roll handle of one of the project's members who can open its previews, `null` for nobody) and
+/// priority (`urgent`, `high`, `medium`, `low`, `null` for none), each left as it is when not
+/// given. `{assignee, priority}` as they read now. Kept by previews and said nowhere else, so
+/// whoever writes the preview may (no review on its change).
+async fn assign_note(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<Value>> {
+    check_id(&id)?;
+    let Value::Object(fields) = body::<Value>(&b)? else { return Err(Error::BadRequest("expected {assignee?, priority?}".into())) };
+    if let Some(other) = fields.keys().find(|k| !matches!(k.as_str(), "assignee" | "priority")) {
+        return Err(Error::BadRequest(format!("unknown field {other}: expected {{assignee?, priority?}}")));
+    }
+    // Absent: left as it is. `null`: cleared.
+    let field = |name: &str| match fields.get(name) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.as_str()))),
+        Some(_) => Err(Error::BadRequest(format!("{name} is a string or null"))),
+    };
+    let (assignee, priority) = (field("assignee")?, field("priority")?);
+    if assignee.is_none() && priority.is_none() {
+        return Err(Error::BadRequest("assignee or priority".into()));
+    }
+    let priority = priority.map(|p| p.map(priority_of).transpose()).transpose()?;
+    let by_user = who.as_ref().map(|axum::Extension(u)| u.user.clone()).or_else(|| grant.as_ref().and_then(|axum::Extension(g)| g.user.as_ref().map(|u| u.to_string())));
+    let by = match (who, grant) {
+        (Some(axum::Extension(u)), None) => u.handle,
+        (_, Some(axum::Extension(g))) => format!("token:{}", g.name),
+        (None, None) => "operator".into(),
+    };
+    let (assignee, priority) = e.assign_note(&id, &note, &by, by_user.as_deref(), assignee, priority).await?;
+    Ok(Json(json!({ "assignee": assignee, "priority": priority })))
 }
 
 /// Its recent requests replayed against main's preview, in the background (202).
@@ -2588,7 +2693,7 @@ async fn unsubscribe_page(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> R
     match e.unsubscribe_what(&q.t) {
         None => bad_unsubscribe(),
         Some(crate::notes::Unsubscribe::Notes) => unsubscribe_html(StatusCode::OK, "Stop roll previews' mail about notes?", "You won't get mail about notes and replies on previews, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
-        Some(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "Stop mail about your failed previews?", "You won't get mail when a preview of your push fails, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
+        Some(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "Stop mail about your failed previews and assigned notes?", "You won't get mail when a preview of your push fails or a note is assigned to you, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
     }
 }
 
@@ -2598,7 +2703,7 @@ async fn unsubscribe_page(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> R
 async fn unsubscribe(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> Response {
     match blocking(e, move |e| e.unsubscribe(&q.t)).await {
         Ok(crate::notes::Unsubscribe::Notes) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "roll previews' mail about notes won't reach you. Your previews mail settings in roll turn it back on.", None),
-        Ok(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "Mail about your pushes' failed previews won't reach you. Your previews mail settings in roll turn it back on.", None),
+        Ok(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "Mail about your pushes' failed previews and notes assigned to you won't reach you. Your previews mail settings in roll turn it back on.", None),
         Err(Error::BadRequest(_)) => bad_unsubscribe(),
         Err(e) => e.into_response(),
     }

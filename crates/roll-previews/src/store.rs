@@ -317,6 +317,17 @@ CREATE TABLE IF NOT EXISTS note_work (
     at INTEGER NOT NULL,
     PRIMARY KEY (preview_id, review_id)
 );
+-- A note's assignee and priority (`PUT …/notes/{note}/assignment`): the assignee an account
+-- (`usr_…`), read back only while their own role opens the project's previews.
+CREATE TABLE IF NOT EXISTS note_assign (
+    preview_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    assignee TEXT,
+    priority TEXT,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (preview_id, review_id)
+);
 CREATE TABLE IF NOT EXISTS resolved_notes (
     preview_id TEXT NOT NULL,
     review_id TEXT NOT NULL,
@@ -941,13 +952,17 @@ pub const VISITORS: usize = 8;
 pub struct Tell {
     pub id: String,
     pub preview: String,
-    /// Their roll handle; their account (`usr_…`) for a failed preview's ([`crate::notes::Why::Failed`]).
+    /// Their roll handle; their account (`usr_…`) for a failed preview's and an assigned note's
+    /// ([`crate::notes::Why::by_account`]).
     pub to: String,
     pub subject: String,
     pub text: String,
     pub attempts: i64,
     pub why: crate::notes::Why,
 }
+
+/// A note's assignee (an account, `usr_…`) and priority, as kept ([`Store::assign_note`]).
+pub type Assigned = (Option<String>, Option<crate::notes::Priority>);
 
 /// A live share link, as [`Store::share_live`] finds it.
 #[derive(Clone, Debug)]
@@ -2540,7 +2555,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "note_assign", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -4123,6 +4138,56 @@ impl Store {
         })
     }
 
+    /// Set note `review`'s assignee (an account, `usr_…`) and priority on preview `preview`, each
+    /// `None` left as it is and `Some(None)` cleared, in one write: what was kept before, and
+    /// what is now. `tell` (a subject and a text) is the mail to an assignee the note wasn't
+    /// assigned to before, queued in the same write ([`Self::claim_tells`]): once per assignment,
+    /// so a second node's same request, or one that only moves the priority, queues nothing, and
+    /// mail still queued for whoever it was assigned to before is dropped.
+    pub fn assign_note(&self, preview: &str, review: &str, by: &str, assignee: Option<Option<&str>>, priority: Option<Option<crate::notes::Priority>>, tell: Option<(&str, &str)>) -> Result<(Assigned, Assigned)> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let was: Assigned = c
+                .query_row("SELECT assignee, priority FROM note_assign WHERE preview_id = ? AND review_id = ?", params![preview, review], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))
+                .optional()?
+                .map(|(a, p)| (a, p.as_deref().and_then(crate::notes::Priority::parse)))
+                .unwrap_or_default();
+            let now_is: Assigned = (assignee.map_or_else(|| was.0.clone(), |a| a.map(str::to_string)), priority.unwrap_or(was.1));
+            if now_is == was {
+                return Ok::<_, Error>((was, now_is));
+            }
+            c.execute(
+                "INSERT INTO note_assign (preview_id, review_id, assignee, priority, by, at) VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (preview_id, review_id) DO UPDATE SET assignee = excluded.assignee, priority = excluded.priority, by = excluded.by, at = excluded.at",
+                params![preview, review, now_is.0, now_is.1.map(crate::notes::Priority::as_str), by, now],
+            )?;
+            if now_is.0 != was.0 {
+                let key = format!("assigned:{review}");
+                c.execute("DELETE FROM note_tells WHERE preview_id = ? AND review_id = ?", params![preview, key])?;
+                if let (Some(to), Some((subject, text))) = (&now_is.0, tell) {
+                    c.execute(
+                        "INSERT INTO note_tells (id, preview_id, review_id, to_handle, subject, text, next_at, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                        params![format!("tel_{}", &new_token()[..12]), preview, key, to, subject, text, now, crate::notes::Why::Assigned.as_str()],
+                    )?;
+                }
+            }
+            Ok((was, now_is))
+        })
+    }
+
+    /// The assignee (an account) and priority kept for `previews`' notes, by `(preview, note)`,
+    /// in one read (200 previews at a time).
+    pub fn assigned_notes_of(&self, previews: &[String]) -> Result<std::collections::HashMap<(String, String), Assigned>> {
+        let mut out = std::collections::HashMap::new();
+        for chunk in previews.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let kept: Vec<(String, String, Option<String>, Option<String>)> =
+                self.db.read(|c| c.query(&format!("SELECT preview_id, review_id, assignee, priority FROM note_assign WHERE preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
+            out.extend(kept.into_iter().map(|(p, n, a, pr)| ((p, n), (a, pr.as_deref().and_then(crate::notes::Priority::parse)))));
+        }
+        Ok(out)
+    }
+
     /// The notes made work items that nobody has resolved, on a change's preview: (preview,
     /// note, change, the item's number). `numbers`: only those of items with these numbers.
     pub fn open_note_work(&self, numbers: Option<&[u64]>) -> Result<Vec<(String, String, String, u64)>> {
@@ -4960,6 +5025,13 @@ impl Store {
     }
 
     /// Whether any preview but `except` has a service from `repo`.
+    /// The project a repo's package cache counts to: that of a preview with a service of the
+    /// repo (the first by id when previews of several projects have one). None: no preview has
+    /// a service of it.
+    pub fn repo_project(&self, repo: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT p.project_id FROM services s JOIN previews p ON p.id = s.preview_id WHERE s.repo = ? ORDER BY p.project_id LIMIT 1", [repo], |r| r.get(0)).optional())?)
+    }
+
     pub fn repo_has_other_services(&self, repo: &str, except: &str) -> Result<bool> {
         Ok(self.db.read(|c| c.query_row("SELECT 1 FROM services WHERE repo = ? AND preview_id <> ? LIMIT 1", [repo, except], |_| Ok(())).optional())?.is_some())
     }
@@ -6762,6 +6834,7 @@ impl Store {
             regressions_compared,
             intercepted,
             notes: None,
+            waiting: None,
             timeline,
             page_speed,
             page_health,

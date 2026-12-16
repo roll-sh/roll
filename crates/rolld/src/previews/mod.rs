@@ -63,7 +63,8 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
     fn names_of(&self, user: &str) -> anyhow::Result<roll_previews::ports::Names> {
         let u = self.accounts.user(user).map_err(|e| anyhow::anyhow!("{e}"))?;
         // GitHub is the only host roll's accounts link (Google signs in, but names no author).
-        Ok(roll_previews::ports::Names { handle: u.handle, github: u.identities.into_iter().filter(|i| i.provider == "github").map(|i| i.login).collect() })
+        let owner = self.accounts.code_owner_id(user).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(roll_previews::ports::Names { handle: u.handle, github: u.identities.into_iter().filter(|i| i.provider == "github").map(|i| i.login).collect(), owner })
     }
 
     fn may_open(&self, user: &str, session: &str, project: &str) -> bool {
@@ -101,6 +102,10 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
 
     fn mentionable(&self, handle: &str, project: &str) -> bool {
         self.accounts.user_by_handle(handle).ok().flatten().is_some_and(|user| self.on_the_project(&user, project))
+    }
+
+    fn opens(&self, user: &str, project: &str) -> bool {
+        self.on_the_project(user, project)
     }
 
     /// A share link's maker: an account that still signs in (not disabled or deleted) and is an

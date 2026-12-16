@@ -165,11 +165,15 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
     try {
       const files = await writes(ready);
       const paths = Object.keys(files);
-      const subject = title.trim() || commitTitle(mode, paths, renamed ? path : undefined);
+      // The file written (a rename's target, not the old name: an all-digit name sorts first).
+      const written = "path" in target && (mode === "edit" || mode === "new") ? target.path : paths[0];
+      const subject = title.trim() || commitTitle(mode, mode === "edit" || mode === "new" ? [written] : paths, renamed ? path : undefined);
       const message = body.trim() ? `${subject}\n\n${body.trim()}` : subject;
       // A new or renamed file never takes the place of one that's there (a write would replace it).
-      if ((mode === "new" || renamed) && (await codeApi.blobHead(repo.full_name, ready.base, paths[0]))) {
-        return setError(`There's already a file at ${paths[0]}: ${renamed ? "name it something else" : "edit that one instead"}.`);
+      // Nor a folder's place (the HEAD answers files only): its own folder's listing says.
+      const folder = ready.entries.some((e) => e.kind !== "file" && e.path === written);
+      if ((mode === "new" || renamed) && (folder || (await codeApi.blobHead(repo.full_name, ready.base, written)))) {
+        return setError(`There's already a ${folder ? "folder" : "file"} at ${written}: ${renamed || folder ? "name it something else" : "edit that one instead"}.`);
       }
       saving.current = true;
       if (how === "change" && proposes) {
@@ -177,7 +181,7 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
         return void navigate({ href: changeHref(repo.full_name, c.number ?? "") });
       }
       const r = await codeApi.land(repo.full_name, { base: ready.base, message, files, ref: rev });
-      if (r.status === "landed") return void navigate({ href: mode === "edit" || mode === "new" ? blobHref(repo.full_name, rev, paths[0]) : treeHref(repo.full_name, rev, dir) });
+      if (r.status === "landed") return void navigate({ href: mode === "edit" || mode === "new" ? blobHref(repo.full_name, rev, written) : treeHref(repo.full_name, rev, dir) });
       if (r.status === "queued") return void navigate({ href: changeHref(repo.full_name, r.change.number ?? "") });
       setError(
         r.status === "conflict"
