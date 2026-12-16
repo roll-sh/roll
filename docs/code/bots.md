@@ -224,6 +224,7 @@ CREATE TABLE bot_turns (
   asked_by      TEXT,                        -- the asker (usr_…), NULL when unattended
   principal     TEXT NOT NULL,               -- whose rights it acts within (usr_…)
   attended      INTEGER NOT NULL,            -- 1 when a person's message started it
+  direct_chat   INTEGER NOT NULL DEFAULT 0,  -- 1 for a signed-in person's own chat request or reply (§7.5)
   message       TEXT NOT NULL,               -- what was asked, fenced as §7.1 says
   model         TEXT,                        -- a per-turn override, if any
   state         TEXT NOT NULL,               -- §2.2
