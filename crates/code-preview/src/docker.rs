@@ -349,7 +349,8 @@ fn no_logins() -> anyhow::Result<&'static Path> {
 }
 
 /// The daemon this process's `docker` reaches, as a `DOCKER_HOST`: the CLI's current context
-/// names it in the configuration a tenant's commands don't read. None: the default socket.
+/// names it in the configuration a tenant's commands don't read. None: the default socket (or
+/// `DOCKER_HOST`, passed on with its `DOCKER_CERT_PATH`: a context's own TLS material isn't).
 async fn daemon_host() -> Option<String> {
     static HOST: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
     HOST.get_or_init(|| async {
