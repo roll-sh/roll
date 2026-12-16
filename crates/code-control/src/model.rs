@@ -1360,6 +1360,19 @@ pub struct ChangeRevision {
     pub summary: String,
     /// The change is an outsider's (a fork's pull request): MCP's lockdown withholds the summary.
     pub outside: bool,
+    /// Who pushed it (revisions after the first, since this was kept): a person, or their agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<RevisionBy>,
+    /// As stored: a `Credit` (`<owner id>` or `agent:<owner id>`), read into `by`.
+    #[serde(skip)]
+    pub pushed_by: Option<String>,
+}
+
+/// Who pushed a revision: their roll code name, and whether their agent did it.
+#[derive(Clone, Debug, Serialize)]
+pub struct RevisionBy {
+    pub name: String,
+    pub agent: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
