@@ -92,6 +92,11 @@ pub struct ApiKeyAuth {
     pub remote: Option<Box<RemoteUser>>,
     /// A key derived from this one ([`derived`]): what narrows it.
     pub derived: Option<Box<derived::DerivedAuth>>,
+    /// A key an API key made: what limited each of its makers beyond their owner's roles
+    /// (each maker's own role descriptors, a derived maker's narrowing), oldest maker first
+    /// ([`api_keys::MAKERS`]). Each is one more set every permission must pass, with its
+    /// queries: a key made by a key does nothing its makers couldn't.
+    pub makers: Vec<Value>,
 }
 
 /// The user a linked remote cluster's request was sent for.
@@ -168,6 +173,7 @@ impl Principal {
                 cross_cluster: false,
                 remote: None,
                 derived: None,
+                makers: Vec::new(),
             })),
             ..Principal::owner()
         }
@@ -798,6 +804,7 @@ pub fn effective(file: &FileRoles, st: &crate::meta::ClusterState, p: &Principal
             let mut sets = a.remote.iter().flat_map(|r| r.roles.iter()).map(permissions_of_descriptors);
             let first = sets.next().unwrap_or_default();
             also.extend(sets);
+            also.extend(a.makers.iter().map(permissions_of_descriptors));
             (permissions_of_descriptors(&a.role_descriptors), Some(first))
         }
         AuthKind::ApiKey(a) => {
@@ -807,6 +814,8 @@ pub fn effective(file: &FileRoles, st: &crate::meta::ClusterState, p: &Principal
             if let Some(d) = &a.derived {
                 also.push(permissions_of_descriptors(&d.narrowing));
             }
+            // A key an API key made: one more set for each of its makers.
+            also.extend(a.makers.iter().map(permissions_of_descriptors));
             if role_descriptors.as_object().is_none_or(|m| m.is_empty()) {
                 (limited, None)
             } else {
@@ -959,16 +968,17 @@ pub fn in_workflow<F: std::future::Future>(ctx: &Ctx<'_>, f: F) -> impl std::fut
 pub fn workflow_restricted(ctx: &Ctx) -> bool {
     let Some(AuthKind::ApiKey(a)) = ctx.principal.get().map(|p| &p.kind) else { return false };
     let restricted = |v: &Value| v.as_object().is_some_and(|m| m.values().any(|d| d.pointer(&["restriction", "workflows"]).is_some()));
-    restricted(&a.role_descriptors) || a.derived.as_ref().is_some_and(|d| restricted(&d.narrowing))
+    restricted(&a.role_descriptors) || a.derived.as_ref().is_some_and(|d| restricted(&d.narrowing)) || a.makers.iter().any(restricted)
 }
 
 /// An API key whose role descriptors restrict it to workflows (`restriction.workflows`) may
 /// only run requests in one of them (`RoleRestriction`), whatever the request.
 fn check_workflow(ctx: &Ctx, p: &Principal) -> EsResult<()> {
     let AuthKind::ApiKey(a) = &p.kind else { return Ok(()) };
-    let Some(descriptors) = a.role_descriptors.as_object() else { return Ok(()) };
     let current = WORKFLOW.try_with(|w| *w).unwrap_or_else(|_| workflow_of(ctx.api.name()));
-    for d in descriptors.values() {
+    // Its own descriptors' restriction, and its makers' (a key made by a key restricted to a
+    // workflow is restricted to it).
+    for d in std::iter::once(&a.role_descriptors).chain(&a.makers).filter_map(Value::as_object).flat_map(|m| m.values()) {
         let Some(allowed) = d.pointer(&["restriction", "workflows"]).and_then(Value::as_array) else { continue };
         if !current.is_some_and(|w| allowed.iter().any(|x| x.as_str() == Some(w))) {
             let action = privileges::action_of(ctx.api.name()).1;
