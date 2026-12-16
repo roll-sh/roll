@@ -65,7 +65,7 @@ describe("CodeLines: the blame gutter", () => {
     expect(shown).toEqual([
       "cs_aaaaaaaaaaaaada3d ago",
       "Start (#12)",
-      "cs_bbbbbbbbbbbbgrace2d ago",
+      "cs_bbbbbbbbbbbbTune gamma2d ago", // a one-line run: its message where the author was
       "cs_aaaaaaaaaaaaada3d ago",
       "Start (#12)",
       "", // line 6: no range covers it

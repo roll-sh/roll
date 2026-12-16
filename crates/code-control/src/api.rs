@@ -622,6 +622,9 @@ async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, Strin
 struct RefsQuery {
     /// Only the refs at these changesets (comma-separated, 200 at most): a history page's marks.
     at: Option<String>,
+    /// Only the refs whose name is this path or a prefix of it at a `/` (a pasted address's
+    /// `feature/login/src/a.ts`: which branch or tag it starts with).
+    within: Option<String>,
 }
 
 async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<RefsQuery>) -> Result<Json<Vec<Value>>> {
@@ -630,9 +633,19 @@ async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String,
     if at.as_ref().is_some_and(|a| a.len() > 200) {
         return Err(Error::Invalid("at names 200 changesets at most".into()));
     }
+    let within: Option<std::collections::HashSet<String>> = q.within.as_deref().map(|w| {
+        let segs: Vec<&str> = w.split('/').filter(|s| !s.is_empty()).take(256).collect();
+        (1..=segs.len()).flat_map(|k| {
+            let p = segs[..k].join("/");
+            [format!("refs/tags/{p}"), p]
+        }).collect()
+    });
     let mut all = code.refs_view(&r)?;
     if let Some(at) = at {
         all.retain(|v| v["changeset"].as_str().is_some_and(|c| at.contains(c)));
+    }
+    if let Some(within) = within {
+        all.retain(|v| v["name"].as_str().is_some_and(|n| within.contains(n)));
     }
     Ok(Json(all))
 }
