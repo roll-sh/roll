@@ -7826,10 +7826,48 @@ saying why, and suggested for a repo that has one ("`[preview]`", "A repo's own 
    with the preview's web services.
 2. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-3. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+3. **A rule this runtime can't keep is refused, not ignored**: `visual_review: "required"`,
+   `egress: "roll"` and a fork's Roll-only egress on a runtime that can't keep them (Fargate today)
+   are refused when they're saved and when a preview starts, saying why, and nothing is held for a
+   review that can't run. One capability answer from the isolation, read by the settings, the
+   runtime and the landing rules.
+4. **Checks on the fleet**: screenshots, the visual review, accessibility, flows, `try` and note
+   crops for a preview on roll.sh, from a browser task of its own beside the services', reaching
+   them through roll's proxy with the preview's key (Chromatic and Argos run each push in their own
+   cloud).
+5. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+   cold task start. Measured first, then a change's services kept up through a working window after
+   a push or a visit, capped per project and counted in the budget.
+6. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
+   only way out is roll's proxy and the endpoints for images and bundles, so `egress: "roll"` and
+   approved forks run on roll.sh (the stack's change is the operator's).
+7. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
+   branch from an outside provider's branch API (Neon's, by the project's own key in roll secrets),
+   as Vercel's previews do through its integration; masks refused there, said so.
+8. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
+   under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
+   (Render and Railway build a repo's Dockerfile for every pull request).
+9. **Pull requests into another branch**: a pull request whose base isn't the default branch becomes
+   a change with its base branch kept, gets its preview and comment, and compares with that branch's
+   preview (stacks, release branches); landing rules stay the default branch's.
+10. **Sign in with Google in a preview**: one stable callback host per project, registered once with
+    the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
+    only, never a fork's.
+11. **A sign-off from the people you name**: a project (or a change) names who signs off, each
+    accepts the preview as a whole from the toolbar, and `roll/sign-off` passes once all have
+    (Chromatic's UI Review), through `Code::blockers`.
+12. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
+    preview runs once its head is ready, with `ROLL_PREVIEW_URL` and the preview's key (trusted
+    changes only), and reports as any check, with no CI workflow and bypass to set up.
+13. **The page a change is about**: `@roll preview open /checkout`, or a line in the description,
+    sets where the comment's link lands and which page is taken first (Netlify's `@netlify /path`).
+14. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
+    repo's service at that change's head here, for writers of both repos, never a fork's head
+    (Signadot's route groups).
+15. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-4. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+16. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
@@ -7849,13 +7887,16 @@ saying why, and suggested for a repo that has one ("`[preview]`", "A repo's own 
       would start it from other data than main's.
 Blocked on other threads or unowned:
 
-1. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+1. **Postgres and roll apps on roll.sh**: the fleet's `ROLL_PRODUCTS` has neither, so a preview
+   there has no copy-on-write Postgres and nothing routed through a `pv-` environment (Compose
+   import, template data); items 7 and 8 above are the previews side's way around it meanwhile.
+2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-2. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-3. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-4. **Previews for the members thread's next products**: search is a member product (#808).
+4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+5. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -7873,9 +7914,9 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-5. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
-6. **TLS on a project's own preview domain**: roll apps' wildcard certificates (their blocked
+7. **TLS on a project's own preview domain**: roll apps' wildcard certificates (their blocked
     item).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a

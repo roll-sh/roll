@@ -1,18 +1,20 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { BotRequest, BotRow, ChatLast, InboxItem } from "@/lib/bots-api";
+import type { BotRequest, BotRow, Chat, ChatLast, InboxItem } from "@/lib/bots-api";
 import { liveOf, publicBot, request, session, step, T0, turn } from "@/test/bots";
 
-const bots = vi.hoisted(() => ({ inbox: vi.fn(), answer: vi.fn() }));
+const bots = vi.hoisted(() => ({ inbox: vi.fn(), answer: vi.fn(), bots: vi.fn(), botSessions: vi.fn(), chat: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
+vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: vi.fn(() => true) }));
 const who = vi.hoisted(() => ({ viewer: {} as Record<string, unknown>, operator: false }));
 vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig()), useViewer: () => who.viewer }));
 vi.mock("@/lib/code-token", async (orig) => ({ ...(await orig()), useOperatorToken: () => who.operator }));
 
 const { SidebarBots } = await import("./sidebar-bots");
 const { RequestChoices, useAnswer } = await import("./request-answer");
-const { applyTeamEvent, markChatRead, resetTeam } = await import("@/lib/bots-team");
+const { applyTeamEvent, loadTeam, markChatRead, putTeamChat, resetTeam, useTeamFollow } = await import("@/lib/bots-team");
+const { useBotStream } = await import("@/lib/bots-live");
 const { resetInbox } = await import("@/lib/bots-inbox");
 
 const bot = (handle: string, over: Partial<BotRow> = {}) =>
@@ -129,21 +131,109 @@ describe("the sidebar's bots", () => {
   });
 
   it("drops a request answered in the panel's chat from Needs you at once", async () => {
-    bots.inbox.mockResolvedValue([item]);
-    act(() => applyTeamEvent({ type: "bot_session", session: session({ display: "needs_you", waiting_for: "ada", updated_at: T0 + 5, requests: [ask] }) }));
+    const inbox = Promise.withResolvers<InboxItem[]>();
+    bots.inbox.mockReturnValue(inbox.promise);
+    const finished = turn({ state: "done", ended_at: T0 + 30 });
+    const waiting = session({
+      subject: { kind: "chat", id: null, title: "Chat", repo: null, number: null },
+      display: "needs_you", waiting_for: "ada", updated_at: T0 + 30, as_of: 1000, turns: [finished], requests: [ask],
+      summary: { id: finished.session, active: false, display: "needs_you", updated_at: T0 + 30, as_of: 1000, last: null, unread: 0 },
+    });
+    const answer = { ...ask, state: "answered" as const, answer: { option: "next", text: null, turn: "btn_2" } };
+    bots.answer.mockResolvedValue(answer);
+    act(() => {
+      resetInbox({ status: "ready" });
+      applyTeamEvent({ type: "bot_session", session: waiting });
+    });
     render(
       <>
         <SidebarBots />
         <Card r={ask} />
       </>,
     );
+    // The bot finished by asking a question. The chat can show it before the inbox does.
+    expect(rowOf("Rev")).toHaveTextContent("Waiting for your reply");
+    await act(async () => inbox.resolve([item]));
     expect(await screen.findByLabelText("1 waiting for you")).toBeInTheDocument();
     expect(rowOf("Rev")).toHaveTextContent("Asks: Keep going with the rest?");
 
     await userEvent.click(screen.getByRole("button", { name: /Keep going/ }));
     expect(bots.answer).toHaveBeenCalledWith("acme", ask.id, { option: "next", text: null });
     await waitFor(() => expect(screen.queryByLabelText("1 waiting for you")).not.toBeInTheDocument());
-    // Not "waits for @ada": she just answered; it carries on.
-    expect(rowOf("Rev")).toHaveTextContent("Carrying on");
+    // The question outlived its turn. Its disappearance doesn't start a new one.
+    expect(rowOf("Rev")).not.toHaveTextContent(/Waits for|Waiting for|Carrying on|Thinking|Working/);
+    act(() => applyTeamEvent({ type: "bot_session", session: { ...waiting, as_of: 1500 } }));
+    expect(rowOf("Rev")).not.toHaveTextContent("Waiting for your reply");
+    const active = { id: waiting.id, active: true, display: "thinking" as const, as_of: 2000, updated_at: waiting.updated_at, last: null, unread: 0 };
+    const resumed = { ...waiting, display: active.display, summary: active, as_of: 2000, waiting_for: null, requests: [answer], turns: [finished, turn({ id: "btn_2", seq: 2 })] };
+    act(() => applyTeamEvent({ type: "bot_session", session: resumed }));
+    act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { as_of: 2000, busy: 1, display: "thinking", chat: active }) }));
+    expect(rowOf("Rev")).toHaveTextContent("Thinking");
+
+    const summary = { id: waiting.id, active: false, display: "done" as const, as_of: 3000, updated_at: waiting.updated_at, last: { text: "All done.", at: waiting.updated_at, from: "bot" as const, by: null }, unread: 0 };
+    act(() => putTeamChat("bot_rev", {
+      ...resumed, display: "done", as_of: 3000, older: null, fresh: [], read_at: T0, summary,
+      turns: [finished, turn({ id: "btn_2", seq: 2, state: "done", ended_at: waiting.updated_at, reply: "All done." })],
+    }));
+    expect(rowOf("Rev")).toHaveTextContent("All done.");
+    // Both earlier reads and an old empty roster entry can arrive after the reply.
+    act(() => applyTeamEvent({ type: "bot_session", session: waiting }));
+    act(() => applyTeamEvent({ type: "bot_session", session: resumed }));
+    act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { as_of: 2500, chat: null }) }));
+    expect(rowOf("Rev")).toHaveTextContent("All done.");
+    // A real approval can still be open after a turn ends. It takes precedence over the reply.
+    const approval = request({ id: "brq_2", kind: "approval", title: "Approve the change?" });
+    act(() => resetInbox({ status: "ready", items: [{ ...item, request: approval, subject: waiting.subject }] }));
+    expect(rowOf("Rev")).toHaveTextContent("Asks: Approve the change?");
+    act(() => resetInbox({ status: "ready", items: [] }));
+    // A new count from the server includes work in other people's chats.
+    act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { as_of: 3500, busy: 1, display: "thinking", chat: summary }) }));
+    expect(rowOf("Rev")).toHaveTextContent("Working");
+    act(() => applyTeamEvent({ type: "bot_session", session: { ...resumed, as_of: 4000, summary: { ...active, as_of: 4000 }, turns: [turn({ id: "btn_3", seq: 3 })] } }));
+    expect(rowOf("Rev")).toHaveTextContent("Thinking");
+    act(() => applyTeamEvent({ type: "bot_session", session: { ...resumed, as_of: 5000, display: "done", summary: { ...summary, as_of: 5000 }, turns: [turn({ id: "btn_3", seq: 3, state: "done" })] } }));
+    expect(rowOf("Rev")).toHaveTextContent("Working");
+    // The owner's copy can omit chat. A stop in that same millisecond still applies.
+    act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { as_of: 3500, chat: undefined, estop: true }) }));
+    expect(rowOf("Rev")).toHaveTextContent("Stopped");
+  });
+
+  it("catches up on reconnect and keeps independent work through a late roster read", async () => {
+    const active = session({ subject: { kind: "chat", id: null, title: "Chat", repo: null, number: null }, as_of: 1000 });
+    const summary = { id: active.id, display: active.display, as_of: 1000, updated_at: T0, last: null, unread: 0 };
+    const page = { ...active, summary, fresh: [], older: null, read_at: T0 };
+    const working = bot("rev", { busy: 1, display: "thinking", as_of: 1000, chat: summary });
+    const done = bot("rev", { as_of: 2000, chat: { ...summary, display: "done", as_of: 2000, last: { text: "Fixed.", from: "bot", at: T0, by: null } } });
+    bots.bots.mockResolvedValue([working]);
+    bots.botSessions.mockResolvedValue([]);
+    bots.chat.mockResolvedValue(page);
+    const stream = vi.mocked(useBotStream);
+    const follow = renderHook(() => useTeamFollow(["acme"]));
+    render(<SidebarBots />);
+    await waitFor(() => expect(rowOf("Rev")).toHaveTextContent("Thinking"));
+
+    stream.mockReturnValue(false);
+    follow.rerender();
+    bots.bots.mockResolvedValue([done]);
+    stream.mockReturnValue(true);
+    follow.rerender();
+    await waitFor(() => expect(rowOf("Rev")).toHaveTextContent("Fixed."));
+
+    const late = Promise.withResolvers<Chat>();
+    bots.bots.mockResolvedValue([working]);
+    bots.chat.mockReturnValue(late.promise);
+    const loading = loadTeam(["acme"]);
+    await waitFor(() => expect(bots.chat).toHaveBeenCalledTimes(2));
+    const review = session({ id: "bss_review", display: "working", live: liveOf(step({ status: "running" })) });
+    act(() => applyTeamEvent({ type: "bot_session", session: review }));
+    await act(async () => {
+      late.resolve(page);
+      await loading;
+    });
+    expect(rowOf("Rev")).toHaveTextContent("Reading");
+    act(() => applyTeamEvent({ type: "bot_session", session: { ...review, display: "needs_you", waiting_for: "lee", turns: [turn({ state: "waiting" })] } }));
+    expect(rowOf("Rev")).toHaveTextContent("Waits for @lee");
+    act(() => applyTeamEvent({ type: "bot_session", session: { ...review, display: "done", updated_at: T0 + 1 } }));
+    expect(rowOf("Rev")).toHaveTextContent("Fixed.");
   });
 });

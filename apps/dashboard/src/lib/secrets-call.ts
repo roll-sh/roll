@@ -9,6 +9,7 @@ import { withSession } from "./code-token";
 import { noteRefusal } from "./elevation-offer";
 import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
+import { noteRevealAsk } from "./reveal-ask";
 import { withReauth } from "./reauth";
 import { apiHeaders, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 
@@ -77,6 +78,7 @@ export async function send<T>(method: string, path: string, body?: unknown, quie
   if (!res.ok) {
     const err = (data ?? {}) as { error?: string; code?: string };
     noteRefusal(res.status, data);
+    noteRevealAsk(res.status, path, data);
     throw new SecretsError(err.error ?? (`${res.status} ${res.statusText}`.trim() || "request failed"), res.status, err.code ?? null);
   }
   return data as T;

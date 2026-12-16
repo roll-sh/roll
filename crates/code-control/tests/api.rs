@@ -518,6 +518,28 @@ async fn history_follows_a_renamed_file() {
     assert_eq!(at.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["main"]);
     let older = followed["items"][1]["id"].as_str().unwrap();
     assert_eq!(a.ok("GET", &format!("{p}/refs?at={older}"), None).await, serde_json::json!([]));
+    // A rename with edits (half its lines kept, git's similarity) is followed too; a file that
+    // shares less with the one deleted beside it starts its own history.
+    let lines = |n: std::ops::Range<u32>| n.map(|i| format!("line {i}\n")).collect::<String>();
+    for (message, files) in [
+        ("lib", json!({ "src/lib.rs": { "content": lines(0..10) }, "src/old.rs": { "content": lines(100..110) } })),
+        ("tweak", json!({ "src/lib.rs": { "content": lines(0..11) } })),
+        ("split", json!({
+            "src/lib.rs": { "delete": true }, "src/core.rs": { "content": format!("{}changed\n", lines(0..8)) },
+            "src/old.rs": { "delete": true }, "src/new.rs": { "content": lines(200..210) },
+        })),
+    ] {
+        a.ok("POST", &land, Some(json!({ "message": message, "files": files }))).await;
+    }
+    let core = a.ok("GET", &format!("{p}/log?path=src/core.rs&follow=1"), None).await;
+    let lib = Some("src/lib.rs".to_string());
+    assert_eq!(messages(&core)[..3], [("split".into(), None), ("tweak".into(), lib.clone()), ("lib".into(), lib)], "{core}");
+    let new = a.ok("GET", &format!("{p}/log?path=src/new.rs&follow=1"), None).await;
+    assert_eq!(messages(&new), [("split".to_string(), None)], "{new}");
+    // A page of one stops at the rename, its cursor under the old name.
+    let one = a.ok("GET", &format!("{p}/log?path=src/core.rs&follow=1&limit=1"), None).await;
+    assert_eq!((messages(&one).len(), &one["cursor_path"]), (1, &json!("src/lib.rs")), "{one}");
+
     // A pasted address's path: the refs it starts with at a slash, at any depth.
     a.ok("POST", &format!("{p}/releases"), Some(json!({ "tag": "rel/a/b/c/d/e" }))).await;
     let names = |v: serde_json::Value| v.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
@@ -592,6 +614,24 @@ async fn readme_is_rendered_and_sanitized() {
     // `.github/`'s comes before the root's, as on GitHub.
     a.ok("POST", &format!("{t}/land"), Some(json!({ "message": "m", "files": { "README.md": { "content": "root\n" }, ".github/README.md": { "content": "github\n" } } }))).await;
     assert_eq!(a.ok("GET", &format!("{t}/readme/main"), None).await["path"], ".github/README.md");
+
+    // A notebook's markdown cells, as a README's: their math, their pictures (attached or beside it).
+    let nb = json!({ "cells": [
+        { "cell_type": "markdown", "source": ["# Fit\n", "$y = x^2$ ![p](attachment:p.png) ![q](q.png)"],
+          "attachments": { "p.png": { "image/png": "iVBORw0K\nGgo=" } } },
+        "not a cell",
+        { "cell_type": "code", "source": "plot()", "outputs": [] },
+    ] });
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "nb", "files": { "nb/fit.ipynb": { "content": nb.to_string() } } }))).await;
+    let v = a.ok("GET", &format!("{p}/notebook/main?path=nb/fit.ipynb"), None).await;
+    let cells = v["cells"].as_array().unwrap();
+    assert_eq!((cells.len(), &cells[1]), (2, &serde_json::Value::Null), "{v}");
+    let html = cells[0].as_str().unwrap();
+    assert!(html.contains("<math") && html.contains("<msup>"), "{html}");
+    assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "{html}");
+    assert!(html.contains("src=\"https://api.roll.sh/v1/code/repos/acme/docs/blob/main/nb/q.png\""), "{html}");
+    let (s, _) = a.req("GET", &format!("{p}/notebook/main?path=lib.ts"), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     // Raw files are never served as HTML.
     a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "page", "files": { "x.html": { "content": "<script>1</script>" } } }))).await;

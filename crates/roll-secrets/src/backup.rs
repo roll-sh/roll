@@ -938,7 +938,7 @@ impl Secrets {
         let allowed_ips = crate::caller::allowed(list("allowed_ips")?)?;
         let actions: Vec<Action> = serde_json::from_str(r.text("actions")).map_err(|_| read("actions"))?;
         let (environments, paths, actions) = match caller {
-            Some(caller) => crate::caller::scope(project, list("environments")?, list("paths")?, actions, caller)?,
+            Some(caller) => crate::caller::scope(project, name, list("environments")?, list("paths")?, actions, caller)?,
             None => (list("environments")?, list("paths")?, actions),
         };
         let text = |v: Option<String>| v.map_or(Cell::Null, Cell::Text);
