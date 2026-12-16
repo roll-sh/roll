@@ -287,12 +287,21 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   - **Each project has a builder of its own** (`roll-apps-buildkit-<project>`, `docker buildx`
     with the docker-container driver, its image pulled into the daemon after: "Images into the
     daemon"), so no other
-    tenant's steps run in its network namespace or read its cache. The builders run on the
-    node's build network, `roll-apps-build`, made as a closed build's is ("Egress":
+    tenant's steps run in its network namespace or read its cache. Each builder runs on a
+    network of its own, named as the builder, made as a closed build's is ("Egress":
     `--internal`, with Docker 28's isolated gateway): no route out and no address of the host's.
-    It's one network for every project, a /22 of `ROLL_APPS_NETWORKS` ("Isolation", "Networks'
-    addresses"). The first try, with one a project from Docker's own address pools (about 30
-    on a host), ran the Docker tests out of them.
+    rolld refuses to build on one whose IPAM still has a gateway (an older Docker ignores the
+    option). It's a /28 of `ROLL_APPS_NETWORKS` ("Isolation", "Networks' addresses"), made with
+    the builder and removed with it. Nothing else is on it but the rolld's build proxy relay
+    (and the layer cache's), one container connected to every builder's network with
+    forwarding off, so a step (which has `NET_RAW`) shares a layer 2 segment with no other
+    project's builder: it can't ARP-spoof or sniff another project's way to the proxy, nor
+    reach a listener another project's step opens. Until 2026-12 every builder shared one
+    network, `roll-apps-build`: a builder still on it is made again on its own, and the build
+    networks' sweep removes it once nothing is on it. `RUN` steps keep BuildKit's default
+    capabilities, `NET_RAW` included: the builder is privileged, and `buildkitd.toml` has no
+    setting for the steps' capabilities. The network of its own is what keeps a step's raw
+    packets from other projects.
   - **Its only way out is an egress proxy** that lets any host through on 443 and 80. It dials
     public addresses only, never:
     - loopback, RFC 1918 or CGNAT (100.64/10);
@@ -335,7 +344,7 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
       `roll-link-<port>` relay isn't on a build's network), and still isn't.
     - The remote build cache reaches a build only at a public `ROLL_APPS_OTLP_URL` on 443 or 80.
       The loopback default never reached one.
-    - With the layer cache on, the build network has its relay to this node's S3 listener
+    - With the layer cache on, each builder's network has the relay to this node's S3 listener
       ("A layer cache every node reads"), so a step reaches roll storage's S3 API there. It
       answers only signed requests, and no step holds a session.
     - Docker without egress proxies (a remote daemon, macOS, `ROLL_APPS_LINK_RELAY=0`) builds on
@@ -454,8 +463,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     environment's build (a fork's) gets no session: its code would write layers that trusted
     builds run, and could read what trusted builds made with their secrets.
   - **How a build reaches them**: the builders' network has no route out. The endpoint is this
-    node's S3 listener on loopback. A relay on the build network answers for it
-    (`roll-layers-<home>`, one per rolld, through a link's socket as links reach loopback), and
+    node's S3 listener on loopback. A relay on the builder's network answers for it
+    (`roll-layers-<home>`, one per rolld connected to each of its builders' networks, through a
+    link's socket as links reach loopback), and
     BuildKit dials the relay directly (`NO_PROXY`), not through the proxy. A public endpoint
     would go through the proxy.
   - **Bounds**: once an hour, on the node that owns the project's first service:
@@ -1267,8 +1277,9 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     of the project's services in that environment (a sandbox's address each; sidecars and
     wakers share it), one service at `max_instances`' cap of 100 twice over while a deploy
     overlaps, plus its jobs, sandboxes, runs, relays and peer;
-  - the node's build network, `roll-apps-build`, is a /22 (1,022): a running builder for each
-    project that built on the node, and each rolld's build proxy;
+  - a project's builder's network is a /28 (14): its builder and its rolld's two build relays
+    (the proxy's and the layer cache's). One a project that built on the node: the default /16
+    holds 4,096, fewer by sixteen for every environment;
   - every other network (a closed build's, a sandbox's own, a private network peer's way out,
     the metadata probe's) is a /27 (30).
 
@@ -1280,15 +1291,15 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   Postgres projects `ROLL_PG_COMPUTE_NETWORKS` (`10.251.0.0/16`), apps `10.252.0.0/16`, previews
   `ROLL_PREVIEWS_NETWORKS` (`10.253.0.0/16`). rolld refuses to start when apps' range overlaps
   either of the others or a route of the host's (a VPN's, a LAN's; Docker's own networks
-  aside). To change it, set `ROLL_APPS_NETWORKS` to an IPv4 range from a /8 to a /22 (the build
-  network's size) that the host doesn't route, for example `10.240.0.0/14` for 1,024
+  aside). To change it, set `ROLL_APPS_NETWORKS` to an IPv4 range from a /8 to a /22 that the
+  host doesn't route, for example `10.240.0.0/14` for 1,024
   environments. Change it only on a node with no environments: existing networks keep their
   subnets, and a network outside the new range isn't moved.
   Every network carries `sh.roll.apps.home=<rolld home>/apps` too: at start rolld removes its own
   home's networks that nothing is on (stopped containers count) and that are more than five
   minutes old, with their relays (an environment that went while rolld was down, a sandbox's
-  left behind). It never removes another home's network, nor `roll-apps-build`, which every
-  rolld on the host shares.
+  left behind). It never removes another home's network, nor a builder's (the build networks'
+  sweep removes those with their builders), nor the retired `roll-apps-build`.
   Containers (instances, sandboxes, sidecars, relays, helpers, the metadata probe) and volumes
   carry the same label, so `docker ps -a`, `docker volume ls` and `docker network ls` with
   `--filter label=sh.roll.apps.home=<rolld home>/apps` list everything a home made but
