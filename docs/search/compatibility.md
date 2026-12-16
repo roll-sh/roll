@@ -504,7 +504,18 @@ backend roles; inside a string they stay the comma-joined text). The
   rules; over several roles, the restricting roles' union: a role with `dls`, `fls` or
   masked fields restricts whatever the user's other roles grant, as OpenSearch does with
   `plugins.security.dfm_empty_overrides_all` at its default, false, which roll doesn't
-  read) by `os_security_dls.json` (35 steps). Where they restrict an
+  read; the aggregations that answer from `_source`, `significant_text` with `source_fields`
+  and `top_hits` under `nested`, read it as the reader may: no term of an excluded field, a
+  masked field's hashes; an `fls` exclusion reaches everything under what it names: `~addr`
+  hides `addr.street` from `_source`, `fields`, doc values, queries and aggregations, `~t`
+  its sub-field `t.kw`, and an excluded field whose source value is an object, a geo point,
+  a shape, a range or a completion input, is gone from `_source`; an object whose leaves a
+  pattern excludes stays as `{}`, as in `~flat.*` answering `"flat": {}`; and a
+  `flat_object`'s root is hidden from queries by an exclusion of what is under it, since
+  OpenSearch searches the root through `._value`) by `os_security_dls.json` (62 steps). An
+  include list is the stricter side: `fls: ["name", "addr"]` hides `addr.street` on roll,
+  where OpenSearch searches and aggregates it. An Elasticsearch role's exception is a
+  field's own path, as on 9.5.5: `except: ["addr"]` leaves `addr.street`. Where they restrict an
   index, an update is refused (500 `security_exception` "Update is not supported when FLS or
   DLS or Fieldmasking is activated"; in `_bulk`, every item of the shard request holding the
   update), and an update by query writes back only what the user reads, as Elasticsearch's
