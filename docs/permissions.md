@@ -1596,7 +1596,9 @@ type Approval = {
   403 (`not_a_person` and the same text), before roll's policy or the flow guard could ask anyone
   to approve a call that can't run (decided 2026-12-14, gap review 13). A person's own token is
   unchanged. `ROLL_ADMIN_TOKEN` isn't a grant, so the gate doesn't decide it; roll code refuses it
-  as before.
+  as before. roll apps' recent queries in a Data tab (`…/template/history`, read and cleared) are
+  a person's own the same way: marked so, refused by the gate first, and by roll apps with the
+  same 403 for anyone else.
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that

@@ -662,7 +662,13 @@ function Links({ service, env, saved }: { service: string; env: string; saved: s
             })}>
               Revoke
             </SureButton>
-            {l.stale_from !== null && <span className="w-full">Serving a result from {clock(l.stale_from, true)} while the database wakes</span>}
+            {l.stopped_at !== null ? (
+              <span className="w-full text-danger">
+                Stopped {clock(l.stopped_at, true)}: {l.created_by ?? "its maker"} can no longer {l.stopped_reason === "database" ? "read this database" : "make links here"}, so it reads for nobody
+              </span>
+            ) : (
+              l.stale_from !== null && <span className="w-full">Serving a result from {clock(l.stale_from, true)} while the database wakes</span>
+            )}
           </div>
         ))
       )}

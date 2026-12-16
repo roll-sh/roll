@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// What a target can ask for; a new one gets the two that need someone.
-pub const EVENTS: [&str; 47] = [
+pub const EVENTS: [&str; 48] = [
     "deploy.started",
     "deploy.failed",
     "deploy.base_updated",
@@ -53,6 +53,8 @@ pub const EVENTS: [&str; 47] = [
     "data.copy_expiring",
     // A followed copy's end keeps failing to drop the source's slot: what to run there by hand.
     "data.copy_slot_left",
+    // A saved query's link stopped reading because its maker can't any more (once a day a link).
+    "data.link_stopped",
     "form.submitted",
     "check.down",
     "check.slow",
@@ -78,7 +80,7 @@ pub const EVENTS: [&str; 47] = [
     // Every `audit.*` entry (who changed what), for a SIEM's webhook; never an on-call page.
     "audit",
 ];
-const DEFAULT_EVENTS: [&str; 30] = ["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left"];
+const DEFAULT_EVENTS: [&str; 31] = ["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left", "data.link_stopped"];
 /// Whether a target with `events` hears an event: its own kind, or for a resolution, the alert's
 /// (whoever heard an alert hears it clear; there's nothing else to ask for).
 fn wants(events: &[String], kind: &str, data: &Value, oncall: bool) -> bool {
@@ -988,6 +990,18 @@ impl Apps {
             "alert.log" => (format!("{what}: its log says {}", e.data["pattern"]), format!("{} lines in five minutes matched (the alert is at {}).", e.data["count"], e.data["threshold"])),
             "volume.full" => (format!("{what}: its volume is {}% full", e.data["pct"]), format!("It holds {:.1} GB of its {} GB: give it more room (`roll apps set --volume`) or delete what it doesn't need before it fills up.", e.data["used_bytes"].as_f64().unwrap_or(0.0) / 1_073_741_824.0, e.data["size_gb"])),
             "data.copy_expiring" => (format!("{what}: a database copy is about to stop following its source"), format!("Copy {} has followed its source into postgres {} for a long time without a cutover; roll ends it as abandoned (its subscription and the source's slot dropped) at {}. Cut over (`roll apps data copy --cutover {}`) or cancel it before then.", e.data["copy"].as_str().unwrap_or(""), e.data["database"].as_str().unwrap_or(""), e.data["ends_at"], e.data["copy"].as_str().unwrap_or(""))),
+            "data.link_stopped" => {
+                let query = e.data["name"].as_str().unwrap_or("a saved query");
+                let maker = e.data["maker"].as_str().unwrap_or("someone");
+                let cant = match e.data["database"].as_str() {
+                    Some(db) if e.data["why"] == "database" => format!("read postgres {db}"),
+                    _ => "make links to the service's saved queries".into(),
+                };
+                (
+                    format!("{what}: a link to saved query {query} stopped reading"),
+                    format!("The link to saved query {query} stopped reading: its maker {maker} can no longer {cant}. Whoever holds it gets a 404 until they can again; someone who can makes a new one in the Data tab, where this one shows as stopped."),
+                )
+            }
             "data.copy_slot_left" => (
                 format!("{what}: a database copy's slot is left on its source"),
                 format!(
