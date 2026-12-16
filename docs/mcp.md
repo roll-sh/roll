@@ -811,6 +811,25 @@ are read for it only for whether they make something public (`visibility`), neve
   `members` (an organisation's bot is public when it's left out); and a repo's or a bot's change to
   `public`. What such a create writes (a description, a bot's name and role) is anyone's to read at
   once. A private create isn't held.
+- A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
+  request's targets and their visibility decide, never its text. roll code's own MCP server holds
+  the same routes (`code_control::mcp_flow::LANDS`, kept equal by rolld's tests):
+  - `code_ask_bot` on a public repo's change or issue (the body's `subject`), and
+    `code_message_bot` and `code_report` in a session on one. Anyone who reads the repo reads the
+    session, its messages and its report too. The gate finds the repo with rolld's `change`, `work`
+    and `bot-session` resolvers, then `public-repo`. A chat with a bot is its person's own, so it
+    isn't held.
+  - `code_change_bot` on a public bot when it sets `handle`, `display_name`, `role` or `avatar`
+    (`roll_auth::mcp::PUBLIC_BOT_FIELDS`), which anyone reads at `GET /v1/code/owners/{owner}/bots`
+    (resolver `public-bot`). A members-only bot isn't held, and neither is a change of its model.
+  - Rows that always land outside the grant (`Lands::Out`): a status page's incidents and their
+    updates (`apps_create_incident`, `apps_update_incident`) and the page itself, a notification
+    made or changed (`apps_update_notification` can change whom an email one mails, and every
+    later event goes there), and a log drain's change. roll-mcp marks their tools `openWorldHint`
+    from the row, so each keeps its `approval` argument.
+
+  A fronted roll code tool on such a route carries `_meta["roll/lands"]`, so it keeps its
+  `approval` argument too.
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
   API's and isn't guarded.
 

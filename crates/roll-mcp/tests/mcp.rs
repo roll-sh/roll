@@ -1857,7 +1857,8 @@ async fn data_answers_carry_a_boundary() {
 }
 
 /// Rows read with SQL are anyone's text and private data at once (docs/mcp.md, "Flow guard"):
-/// after a query, an agent's call that sends data out (a log drain) asks a person, saying why.
+/// after a query, an agent's call that sends data out (a log drain, a status page's incident) asks
+/// a person, saying why.
 #[tokio::test]
 async fn reading_rows_then_sending_data_out_asks_a_person() {
     let d = Daemon::with_products(vec!["postgres".into(), "apps".into()]);
@@ -1869,6 +1870,11 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     assert_eq!(asked["structuredContent"]["status"], "approval_pending", "{asked}");
     let why = asked["structuredContent"]["flow"].as_str().unwrap_or_default();
     assert!(why.contains("postgres_query, data from the user's systems") && why.contains("sends data out"), "{asked}");
+    // So does posting on the project's public status page: anyone reads it.
+    let posted = d.tool(&agent, "apps_create_incident", json!({ "project": "pa", "title": "Down", "text": "a row's text" })).await;
+    assert_eq!(posted["structuredContent"]["status"], "approval_pending", "{posted}");
+    let why = posted["structuredContent"]["flow"].as_str().unwrap_or_default();
+    assert!(why.contains("apps_create_incident, whose text lands on a project's public status page"), "{posted}");
 }
 
 /// Search mode lists what an agent at work needs, small enough to load upfront: finding and
