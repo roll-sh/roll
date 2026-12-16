@@ -199,10 +199,7 @@
         "_primary_term" : 1
       },
       "response_headers" : {
-        "content-type" : "application/json",
-        "warning" : [
-          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"the index privilege [index] allowed the update mapping action [indices:admin/mapping/auto_put] on index [esm-ptrt], this privilege will not permit mapping updates in the next major release - users who require access to update mappings must be granted explicit privileges\""
-        ]
+        "content-type" : "application/json"
       }
     },
     {
