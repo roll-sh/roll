@@ -2584,6 +2584,51 @@ fn counts_over_displaced_rows_inner() {
 }
 
 #[test]
+fn bitmap_rechecks_over_column_blocks_match() {
+    on_session_thread(bitmap_rechecks_over_column_blocks_inner);
+}
+
+/// A bitmap heap scan's rows fetched to check its index's quals and kept for the scan, over a
+/// table in its store's last level: with the switch on, column blocks' rows made of the columns
+/// the scan and the quals read alone (`scan::recheck_cols`), alone and as a nested loop's inner
+/// side (TPC-H q05's customers of a nation): the rows and values a sequential scan gives.
+fn bitmap_rechecks_over_column_blocks_inner() {
+    use pg_engine::exec::scan::RECHECK_COLS;
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE br (id int PRIMARY KEY, k int, a int, b text, c numeric(10, 2), d date, pad text); \
+         INSERT INTO br SELECT i, i % 7, i * 3, 'b' || i, i / 4.0, date '2024-01-01' + i % 50, repeat('x', 40) FROM generate_series(1, 20000) i; \
+         CREATE INDEX br_k ON br (k); \
+         CREATE TABLE bn (x int, label text); INSERT INTO bn VALUES (2, 'two'), (5, 'five'); \
+         ANALYZE br; ANALYZE bn",
+    )
+    .unwrap();
+    last_level_only(&s);
+    // (The qual's column (k) read by no output; the output's columns read by no qual.)
+    let queries = [
+        "SELECT count(*), sum(a), md5(string_agg(b || '/' || c || '/' || d, ',' ORDER BY id)) FROM br WHERE k = 3",
+        "SELECT n.label, count(*), sum(r.a), md5(string_agg(r.b || r.c, ',' ORDER BY r.id)) FROM bn n JOIN br r ON r.k = n.x GROUP BY n.label ORDER BY 1",
+    ];
+    let run = |s: &mut Session| -> Vec<Vec<String>> { queries.iter().map(|q| out(s, q)).collect() };
+    s.query("SET enable_bitmapscan = off").unwrap();
+    let by_seq = run(&mut s);
+    s.query("SET enable_bitmapscan = on; SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+    assert!(out(&mut s, &format!("EXPLAIN (COSTS OFF) {}", queries[1])).iter().any(|l| l.contains("Bitmap Heap Scan")), "a bitmap scan inside the nested loop");
+    let fetched = RECHECK_COLS.load(Relaxed);
+    let by_bitmap = run(&mut s);
+    for ((q, a), b) in queries.iter().zip(&by_seq).zip(&by_bitmap) {
+        assert_eq!(a, b, "{q}");
+    }
+    assert!(by_seq[0][0].contains("2857"), "{:?}", by_seq[0]);
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        assert!(RECHECK_COLS.load(Relaxed) > fetched, "the rechecks' rows made of some columns");
+    }
+}
+
+#[test]
 fn reordered_heaps_through_batches() {
     on_session_thread(reordered_heaps_through_batches_inner);
 }
