@@ -28,7 +28,8 @@ export interface Reactions {
  *  and reads them again if the server says otherwise. */
 export function useReactions(kind: "change" | "work", id: string, can: boolean): Reactions {
   const [all, setAll] = useState<{ subject: Reaction[]; comments: Record<string, Reaction[]> }>({ subject: [], comments: {} });
-  const read = useCallback(() => codeApi.reactions(kind, id).then(setAll, () => {}), [kind, id]);
+  // No subject yet (its page is still reading it): nothing to read.
+  const read = useCallback(() => (id ? codeApi.reactions(kind, id).then(setAll, () => {}) : Promise.resolve()), [kind, id]);
   useEffect(() => void read(), [read]);
   const toggle = (emoji: ReactionEmoji, comment?: string) => {
     const list = comment ? (all.comments[comment] ?? []) : all.subject;

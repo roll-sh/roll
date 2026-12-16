@@ -2,14 +2,19 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/code-call";
+import type { BotRow, OwnerBotSettings } from "@/lib/bots-api";
+import type { OwnerContext } from "./owner-context";
 import { publicBot, request, T0 } from "@/test/bots";
 
-const bots = vi.hoisted(() => ({ answer: vi.fn(), inbox: vi.fn(), schedules: vi.fn(), addSchedule: vi.fn(), editSchedule: vi.fn(), runSchedule: vi.fn() }));
+const bots = vi.hoisted(() => ({ answer: vi.fn(), inbox: vi.fn(), schedules: vi.fn(), addSchedule: vi.fn(), editSchedule: vi.fn(), runSchedule: vi.fn(), access: vi.fn(), setAccess: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
+const confirmAccess = vi.hoisted(() => vi.fn());
+vi.mock("@/components/confirm-dialog", async (orig) => ({ ...(await orig()), confirmAction: confirmAccess }));
 
 const { InboxCard } = await import("./needs-you");
 const { Composer } = await import("./chat");
 const { Schedules } = await import("./schedules");
+const { ProfileBody } = await import("./bot-settings");
 
 beforeEach(() => {
   bots.answer.mockReset();
@@ -21,6 +26,26 @@ const item = () => ({
   bot: publicBot(),
   request: request({ deadline: T0 + 3600, on_deadline: "default:keep" }),
   subject: { kind: "change" as const, id: "chg_1", repo: "acme/web", number: 12, title: "Retry flaky uploads" },
+});
+
+it("matches repo access only after confirmation and preserves other grants", async () => {
+  const bot = { ...publicBot(), budget: {}, team: [], credential: "inherit", state: "active" } as unknown as BotRow;
+  const ctx: OwnerContext = {
+    owner: "acme", org: true, settings: { effective_default: "owner_plan" } as OwnerBotSettings, pool: null,
+    options: { manage: true, homes: [], endpoints: [], repos: [{ repo: "acme/web", level: "write" }, { repo: "acme/docs", level: "read" }] },
+  };
+  const other = { repo: "acme/app", level: "read" };
+  bots.schedules.mockResolvedValue([]);
+  bots.access.mockResolvedValue([{ repo: "acme/web", level: "read" }, other]);
+  bots.setAccess.mockImplementation(async (_owner, _handle, rows) => rows);
+  confirmAccess.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  render(<ProfileBody bot={bot} ctx={ctx} viewer="ada" onChanged={vi.fn()} open="access" />);
+  const match = await screen.findByRole("button", { name: "Match my repo access" });
+  await userEvent.click(match);
+  expect(bots.setAccess).not.toHaveBeenCalled();
+  await userEvent.click(match);
+  expect(bots.setAccess).toHaveBeenCalledExactlyOnceWith("acme", "rev", [{ repo: "acme/web", level: "write" }, other, { repo: "acme/docs", level: "read" }]);
+  await waitFor(() => expect(match).not.toBeInTheDocument());
 });
 
 describe("Needs you", () => {

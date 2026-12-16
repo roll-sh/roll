@@ -1081,6 +1081,8 @@ async fn agents_routes_follow_the_auth_matrix() {
     // reaches past a thread's own work, or raises its mode, is the owner's (agents/policy.rs).
     let cmd = |c: Value| json!({ "id": "c2", "command": c });
     let agents_drive = [
+        // Omitting the mode selects auto_edit for an agent. The explicit higher mode stays owner's only.
+        json!({ "type": "thread.create", "project": "prj_1", "provider": "codex" }),
         json!({ "type": "thread.create", "project": "prj_1", "provider": "codex", "runtime_mode": "auto_edit" }),
         json!({ "type": "thread.configure", "thread": "thr_1", "runtime_mode": "ask" }),
         json!({ "type": "thread.fork", "thread": "thr_1" }),
@@ -1094,7 +1096,7 @@ async fn agents_routes_follow_the_auth_matrix() {
         json!({ "type": "diff.get", "thread": "thr_1" }),
     ];
     let owners_only = [
-        json!({ "type": "thread.create", "project": "prj_1", "provider": "codex" }),
+        json!({ "type": "thread.create", "project": "prj_1", "provider": "codex", "runtime_mode": "full_access" }),
         json!({ "type": "thread.configure", "thread": "thr_1", "runtime_mode": "full_access" }),
         json!({ "type": "thread.delete", "thread": "thr_1" }),
         json!({ "type": "thread.change_ended", "thread": "thr_1", "landed": true }),

@@ -431,6 +431,8 @@ export interface BotRequest {
   thread_request: string | null;
   /** A bot's change to bots that waits for the person's yes (§4.4); null for every other request. */
   manage: ManageRequest | null;
+  /** One change to a sandbox, confirmed by its owner's signed-in admin. */
+  sandbox?: "create" | "start" | "stop" | "update" | "delete" | null;
   title: string;
   body: string;
   /** None: the answer is words. */
@@ -438,7 +440,12 @@ export interface BotRequest {
   state: "open" | "answered" | "expired" | "withdrawn";
   /** A report question's answer starts `turn`. Null means an older answer never reached the bot.
    * A provider's own question resumes its run and has no such field. */
-  answer: { option: string | null; text: string | null; turn?: string | null } | null;
+  answer: {
+    option: string | null;
+    text: string | null;
+    turn?: string | null;
+    sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
+  } | null;
   answered_by: string | null;
   deadline: number | null;
   /** What happens at the deadline: one of its options' ids (`decline`), `default:<id>`, or null. */

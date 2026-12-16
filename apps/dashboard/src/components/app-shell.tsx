@@ -84,8 +84,8 @@ export function AppShell({
 
   useEffect(() => setDrawer(false), [pathname]);
   // The teammate panel docks beside the page (components/bots/teammate-host.tsx, at the document's
-  // root so pages come and go under it): the frame makes room for it from 1400 px (where the page keeps
-  // 700 px beside the sidebar; narrower, it floats over the page), and a bot opened
+  // root so pages come and go under it): the frame makes room for it from 1400 px
+  // (narrower, it floats over the page), and a bot opened
   // from the phone's drawer closes the drawer.
   useHostsPanel();
   const docked = useDocked(pathname);
@@ -184,7 +184,7 @@ export function AppShell({
         {/* Room for the docked teammate panel: it grows with the panel's slide (the same 260 ms), so the page narrows in step. */}
         <div
           aria-hidden
-          className={`hidden shrink-0 transition-[width] duration-[260ms] motion-reduce:transition-none min-[1400px]:block ${docked ? "ease-drawer" : "ease-[cubic-bezier(0.4,0,0.2,1)]"}`}
+          className={`hidden shrink-0 transition-[width] duration-[var(--teammate-slide,260ms)] motion-reduce:transition-none min-[1400px]:block ${docked ? "ease-drawer" : "ease-[cubic-bezier(0.4,0,0.2,1)]"}`}
           style={{ width: docked ? ROOM : 0 }}
         />
 
