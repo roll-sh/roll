@@ -1,0 +1,127 @@
+> CREATE TABLE a360_ne_a (id int PRIMARY KEY, k int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_ne_a SELECT i, i % 500, i % 97 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a360_ne_a_v ON a360_ne_a (v)
+-- CREATE INDEX
+
+> CREATE TABLE a360_ne_b (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_ne_b SELECT i, i FROM generate_series(1, 3) i
+-- INSERT 0 3
+
+> CREATE TABLE a360_ne_e (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a360_ne_z (x int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_ne_z VALUES (3)
+-- INSERT 0 1
+
+> VACUUM ANALYZE a360_ne_a
+-- VACUUM
+
+> VACUUM ANALYZE a360_ne_b
+-- VACUUM
+
+> VACUUM ANALYZE a360_ne_e
+-- VACUUM
+
+> VACUUM ANALYZE a360_ne_z
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_ne_a a JOIN a360_ne_e e ON e.k = a.k WHERE a.v = 3
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Hash Join (actual rows=0.00 loops=1)
+        Hash Cond: (a.k = e.k)
+        ->  Bitmap Heap Scan on a360_ne_a a (never executed)
+              Recheck Cond: (v = 3)
+              ->  Bitmap Index Scan on a360_ne_a_v (never executed)
+                    Index Cond: (v = 3)
+                    Index Searches: 0
+        ->  Hash (actual rows=0.00 loops=1)
+              Buckets: 1024  Batches: 1  Memory Usage: 8kB
+              ->  Seq Scan on a360_ne_e e (actual rows=0.00 loops=1)
+-- EXPLAIN
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a360_ne_a LIMIT 0
+QUERY PLAN:text
+Limit (actual rows=0.00 loops=1)
+  ->  Seq Scan on a360_ne_a (never executed)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a360_ne_e e WHERE e.k = (SELECT min(x) FROM a360_ne_z)
+QUERY PLAN:text
+Seq Scan on a360_ne_e e (actual rows=0.00 loops=1)
+  Filter: (k = (InitPlan 1).col1)
+  InitPlan 1
+    ->  Aggregate (never executed)
+          ->  Seq Scan on a360_ne_z (never executed)
+-- EXPLAIN
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_material = off
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_ne_b b JOIN a360_ne_a a ON a.v = b.k
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Nested Loop (actual rows=621.00 loops=1)
+        ->  Seq Scan on a360_ne_b b (actual rows=3.00 loops=1)
+        ->  Index Only Scan using a360_ne_a_v on a360_ne_a a (actual rows=207.00 loops=3)
+              Index Cond: (v = b.k)
+              Heap Fetches: 0
+              Index Searches: 3
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_ne_e e JOIN a360_ne_a a ON a.v = e.k
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Nested Loop (actual rows=0.00 loops=1)
+        ->  Seq Scan on a360_ne_e e (actual rows=0.00 loops=1)
+        ->  Index Only Scan using a360_ne_a_v on a360_ne_a a (never executed)
+              Index Cond: (v = e.k)
+              Heap Fetches: 0
+              Index Searches: 0
+-- EXPLAIN
+
+> RESET enable_material
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a360_ne_a, a360_ne_b, a360_ne_e, a360_ne_z
+-- DROP TABLE
+
