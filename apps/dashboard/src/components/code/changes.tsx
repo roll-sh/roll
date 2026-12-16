@@ -597,13 +597,13 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                             files={partDiff.files}
                             review={span.to === head ? { ...diffReview, compose: diffReview.compose && { ...diffReview.compose, newSideOnly: true }, threads: partThreads } : { threads: [] }}
                             viewedScope={pick ? `${c.id}:${span.from}..${span.to}` : `${c.id}:since`}
-                            at={repo ? { repo: repo.full_name, rev: partDiff.head } : undefined}
+                            at={repo ? { repo: repo.full_name, rev: partDiff.head, base: partDiff.base } : undefined}
                           />
                         ) : (
                           <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label={pick ? `Loading ${pickLabel(pick)}…` : "Loading what changed since your review…"} /></div>
                         )
                       ) : (
-                        <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
+                        <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head, base: diff.merge_base ?? diff.base } : undefined} />
                       )}
                       <Truncated diff={span ? partDiff : diff} />
                     </>
