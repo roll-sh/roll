@@ -483,7 +483,8 @@ func TestInjectorRendersSeveralTemplates(t *testing.T) {
 // /run/roll, so it writes them, exits, and the app starts after; the containers mount the files
 // read-only and are told only where the file is (nothing listens, there's no token). It needs no
 // native sidecars, so a 1.28 cluster takes it. A port or a prefetch (nothing listens), a pod with
-// no file, a bad mode, and a certificate's directory named twice are denied, naming why.
+// no file, a bad mode, a certificate's directory named twice, and a certificate with no lifetime
+// (nothing renews it) are denied, naming why.
 func TestInjectorInitModeWritesTheFilesOnceBeforeTheApp(t *testing.T) {
 	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"major":"1","minor":"28","gitVersion":"v1.28.9"}`)
@@ -496,6 +497,7 @@ func TestInjectorInitModeWritesTheFilesOnceBeforeTheApp(t *testing.T) {
 		ann := review["request"].(map[string]any)["object"].(map[string]any)["metadata"].(map[string]any)["annotations"].(map[string]any)
 		ann["secrets.roll.sh/mode"] = "init"
 		ann["secrets.roll.sh/cert.tls"] = "mesh:web.shop.svc.internal,10.0.0.5"
+		ann["secrets.roll.sh/cert-lifetime"] = "7d"
 		edit(ann)
 		b, _ := json.Marshal(review)
 		return review, admit(t, in, b)
@@ -529,7 +531,7 @@ func TestInjectorInitModeWritesTheFilesOnceBeforeTheApp(t *testing.T) {
 	if agent["name"] != agentName || restarts || probed || spec["initContainers"].([]any)[1].(map[string]any)["name"] != "migrate" {
 		t.Fatalf("the agent isn't the first init container, a plain one: %v", agent)
 	}
-	if a := fmt.Sprint(agent["args"]); !strings.Contains(a, "agent --once --write /run/roll/secrets.env --write-format dotenv --cert mesh:web.shop.svc.internal,10.0.0.5=/run/roll/tls]") || strings.Contains(a, "--port") || strings.Contains(a, "--token-file") {
+	if a := fmt.Sprint(agent["args"]); !strings.Contains(a, "agent --once --write /run/roll/secrets.env --write-format dotenv --cert mesh:web.shop.svc.internal,10.0.0.5=/run/roll/tls --cert-lifetime 7d]") || strings.Contains(a, "--port") || strings.Contains(a, "--token-file") {
 		t.Fatalf("the agent's flags: %s", a)
 	}
 	for _, c := range append(spec["initContainers"].([]any)[1:], spec["containers"].([]any)...) {
@@ -550,11 +552,14 @@ func TestInjectorInitModeWritesTheFilesOnceBeforeTheApp(t *testing.T) {
 		{func(ann map[string]any) {
 			delete(ann, "secrets.roll.sh/write")
 			delete(ann, "secrets.roll.sh/cert.tls")
+			delete(ann, "secrets.roll.sh/cert-lifetime")
 		}, "name them with"},
 		{func(ann map[string]any) { ann["secrets.roll.sh/mode"] = "daemon" }, "sidecar or init"},
 		{func(ann map[string]any) { ann["secrets.roll.sh/template.tls"] = "{{ .A }}" }, "/run/roll/tls is named twice"},
 		{func(ann map[string]any) { ann["secrets.roll.sh/cert.tls"] = "mesh" }, "CA:NAMES"},
 		{func(ann map[string]any) { ann["secrets.roll.sh/cert.tls"] = "mesh:a b" }, "CA:NAMES"},
+		{func(ann map[string]any) { delete(ann, "secrets.roll.sh/cert-lifetime") }, "never renewed"},
+		{func(ann map[string]any) { ann["secrets.roll.sh/cert-lifetime"] = "1y" }, "90m, 24h, 7d"},
 	} {
 		if _, res := load(c.edit); res.Allowed || res.Patch != nil || !strings.Contains(res.Result.Message, c.says) {
 			t.Fatalf("wanted a refusal saying %q: %+v", c.says, res)

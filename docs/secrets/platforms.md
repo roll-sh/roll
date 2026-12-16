@@ -345,7 +345,8 @@ The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. 
    For a Job or a batch pod that reads its files once, add `secrets.roll.sh/mode: init`: the agent
    writes the files before the app starts and exits, and nothing runs beside the app. Nothing is
    kept up to date after that (no changes, no certificate or lease renewals), and the app gets no
-   `ROLL_AGENT_URL`: it reads the files.
+   `ROLL_AGENT_URL`: it reads the files. A certificate then needs
+   `secrets.roll.sh/cert-lifetime` (`7d`), longer than the pod runs.
 
 5. Read values from the app as on a VM ([step 4](#a-vm-or-a-server)), with the token file and
    address the app's environment names:

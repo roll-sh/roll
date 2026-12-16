@@ -313,7 +313,8 @@ fn differs_on_disk(file: &Path, text: &str) -> bool {
 }
 
 /// `text` in `file`: a new file beside it, 0600 or as `access` says (owner-only on Windows), renamed
-/// over the old one, so a reader sees the old file or the new one, never part of one.
+/// over the old one, so a reader sees the old file or the new one, never part of one. Synced before
+/// the rename, and on Unix its directory after, so a crash leaves one of them whole.
 pub(super) fn write_atomic(file: &Path, text: &str, access: Access) -> anyhow::Result<()> {
     use anyhow::Context;
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -324,8 +325,10 @@ pub(super) fn write_atomic(file: &Path, text: &str, access: Access) -> anyhow::R
     let _ = access;
     #[cfg(windows)]
     crate::sys::acl::private(tmp.as_file()).with_context(|| format!("making {} private", tmp.path().display()))?;
-    std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+    std::io::Write::write_all(&mut tmp, text.as_bytes()).and_then(|()| tmp.as_file().sync_all()).with_context(|| format!("writing {}", file.display()))?;
     tmp.persist(file).with_context(|| format!("writing {}", file.display()))?;
+    #[cfg(unix)]
+    std::fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))?;
     Ok(())
 }
 
