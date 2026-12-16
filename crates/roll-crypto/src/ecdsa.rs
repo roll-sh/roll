@@ -33,6 +33,23 @@ pub fn generate_pkcs8() -> Zeroizing<Vec<u8>> {
     }
 }
 
+/// `pkcs8`'s public key, an uncompressed SEC1 point (what a certificate or CSR carries); `None` if
+/// it isn't a P-256 key.
+pub fn public_key(pkcs8: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(not(feature = "fips"))]
+    {
+        use p256::pkcs8::DecodePrivateKey as _;
+        let key = p256::ecdsa::SigningKey::from_pkcs8_der(pkcs8).ok()?;
+        Some(key.verifying_key().to_encoded_point(false).as_bytes().to_vec())
+    }
+    #[cfg(feature = "fips")]
+    {
+        use aws_lc_rs::signature::KeyPair as _;
+        let pair = aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(&aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8).ok()?;
+        Some(pair.public_key().as_ref().to_vec())
+    }
+}
+
 /// `msg` signed with `pkcs8`; `None` if it isn't a P-256 key.
 pub fn sign(pkcs8: &[u8], msg: &[u8], format: Format) -> Option<Vec<u8>> {
     #[cfg(not(feature = "fips"))]

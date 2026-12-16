@@ -7,7 +7,7 @@ import { codeApi, type PreviewRead } from "@/lib/code-api";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
-import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, retryWords, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
+import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, retryWords, screenshotUrl, resourceId, thanMain, type CaughtMail, type NoteAssignment, type PageCheck, type Preview, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
 import { workFromError } from "@/lib/preview-work";
 import { verdict, type VerdictTarget } from "@/lib/preview-verdict";
 import { formatBytes } from "@/lib/roll-api";
@@ -17,6 +17,7 @@ import { replyBody, replyOf } from "@/lib/preview-replies";
 import { FlowResults } from "./preview-flows";
 import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "./preview-parts";
 import { MentionText, MentionTextarea } from "./preview-mentions";
+import { NoteAssign } from "./preview-note-assign";
 import { NoteReplay } from "./preview-replay";
 import { Sessions } from "./preview-sessions";
 import { SuggestPreview } from "./preview-suggest";
@@ -1620,6 +1621,8 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   const [requests, setRequests] = useState<RequestLine[]>([]);
   // Whether it keeps a session replay (read only when it's opened).
   const [recorded, setRecorded] = useState(false);
+  // Whom it's assigned to and its priority, as previews keeps them.
+  const [assigned, setAssigned] = useState<NoteAssignment>({ assignee: null, priority: null });
   const [replies, setReplies] = useState<{ id: string; by: string; text: string; outside?: boolean }[]>([]);
   const [reply, setReply] = useState("");
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
@@ -1653,6 +1656,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         setOutsideBy(mine.by.startsWith("guest:") ? mine.by : undefined);
         setRequests(mine.requests ?? []);
         setRecorded(mine.recording === true);
+        setAssigned({ assignee: mine.assignee ?? null, priority: mine.priority ?? null });
         setReplies(mine.replies.map((x) => ({ id: x.id, by: x.by, text: x.note, outside: x.outside })));
       },
       (e) => setError(errorText(e)),
@@ -1672,6 +1676,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
                 setMade(mine?.work?.number ?? null);
                 setRequests(mine?.requests ?? []);
                 setRecorded(mine?.recording === true);
+                setAssigned({ assignee: mine?.assignee ?? null, priority: mine?.priority ?? null });
               },
               () => {},
             );
@@ -1699,6 +1704,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
           <MentionText text={note} project={where.project} by={outsideBy} />
         </p>
       )}
+      {note !== null && <NoteAssign previewId={previewId} note={review} project={where.project} value={assigned} onChange={setAssigned} />}
       {crop && (
         <figure className="mt-1.5">
           <img src={crop.url} alt={crop.own ? "Their screen when they left the note" : "The part of the page the note is about"} className="max-h-48 max-w-full rounded-md border border-line-2" />
