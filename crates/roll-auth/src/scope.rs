@@ -1285,7 +1285,8 @@ mod tests {
             assert!(!every_key.matches(&at("ca:ca_a")) && !r.matches(&at("ca:ca_a")) && !every_key.covers(&ca), "keys never reach a CA");
             assert!(ca.matches(&at("ca:ca_a")) && !ca.matches(&at("ca:ca_b")) && !ca.matches(&at("ca")) && !ca.matches(&at("ca_a")) && !ca.matches(&at("ca:")));
             assert!(cas.matches(&at("ca:ca_b")) && !cas.matches(&at("payments")) && cas.covers(&ca) && !ca.covers(&cas));
-            assert!(!ca.matches(&Target::One(Resource { filters_index: true, ..Resource::new("secrets", "prj_1") })), "nor the encryption keys' list");
+            // The key list filters key by key (roll secrets asks each key), and a CA reaches none.
+            assert!(!ca.matches(&at("payments")) && !ca.matches(&Target::One(Resource { index: Some("ca".into()), filters_index: true, ..Resource::new("secrets", "prj_1") })), "nor an encryption key, even one named ca");
             assert!(super::names_ca("payments,ca:ca_a") && !super::names_ca("*") && super::rememberable_part("secrets", &super::ca_part("ca_a")));
             assert!(!Scope(vec![rule(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_1", "index": "tool:x" }], "actions": { "write": "allow" } }))]).problems().is_empty());
         }
