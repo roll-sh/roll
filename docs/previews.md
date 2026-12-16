@@ -736,8 +736,9 @@ seeded parents are paid for once; with `seed.base` (`"seed": {…, "base": true,
   data and a masked base that couldn't be made are each preview's own, said in its activity. No
   stops means only that nothing in the rules, the canvas or the repos stops it.
 
-  The dashboard asks it when the rules are opened with `seed.base` on, and after a save that
-  leaves it on. With a stop or a note to say, the save doesn't close the form: it starts again on
+  The dashboard asks it when the rules are opened with `seed.base` on, and after a save with it
+  on that changes the seed or what its base depends on (`resources`, `data`, `data_at`,
+  `masking`). With a stop or a note to say, the save doesn't close the form: it starts again on
   the rules as saved, with what roll said beside the switch and brought into view ("Saved. As the
   saved rules stand, no preview would branch from a seeded base:", or "some previews wouldn't"
   when every stop is one repo's), each line in the form's own words with the way out (the

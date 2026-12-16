@@ -291,9 +291,11 @@ function Form({
     try {
       const rules = await previewsApi.putSettings(projectId, patch);
       onSaved(rules);
-      // With seed.base on, roll says what would stop it: said beside the switch, the form left
-      // open on the rules as saved. Nothing to say closes it, as any save does.
-      const said = rules.seed?.base
+      // A save of the seed or of what its base depends on, with seed.base on: roll says what would
+      // stop it, said beside the switch in the form left open on the rules as saved. Nothing to
+      // say closes it, as any other save does (the rules say it again when they're opened).
+      const asks = rules.seed?.base && (["seed", "resources", "data", "data_at", "masking"] as const).some((k) => k in patch);
+      const said = asks
         ? await previewsApi.seedBase(projectId).then(
             (check): SeedBaseSaid | null => (check.stops.length || check.notes.length ? { check, saved: true } : null),
             (e): SeedBaseSaid => ({ error: errorText(e), saved: true }),
