@@ -821,10 +821,24 @@ async fn template_columns(State(apps): S, Path((id, env, table)): Path<(String, 
 async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let ask: crate::template_data::QueryAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let (format, saved) = (ask.format, ask.saved.clone());
+    // A linked Postgres' read runs as the caller (`data_source.rs`).
+    let who = acting(&apps, &ext).ok();
     match format {
-        Some(f) => Ok(download(apps.template_download(&id, &env, ask, actor(&ext)).await?, f, saved.as_deref().unwrap_or("query"))),
-        None => ok(apps.template_query(&id, &env, ask, actor(&ext), opener(&ext)).await?),
+        Some(f) => Ok(download(apps.template_download(&id, &env, ask, actor(&ext), who).await?, f, saved.as_deref().unwrap_or("query"))),
+        None => ok(apps.template_query(&id, &env, ask, actor(&ext), opener(&ext), who).await?),
     }
+}
+
+/// `?source=`: where a Data tab read runs (`data_source.rs`), the template database by default.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DataSourceQuery {
+    source: Option<String>,
+}
+
+fn source_of(q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>) -> Result<crate::data_source::Source, Error> {
+    let Ok(Query(q)) = q else { return Err(Error::BadRequest("takes only source (template or pg:<ref>)".into())) };
+    crate::data_source::Source::parse(q.source.as_deref())
 }
 
 /// A download as a file: CSV or JSON. A cut CSV's last line says so (`# roll: `), and answered
@@ -882,21 +896,21 @@ fn history_person(ext: &Extensions) -> Result<String, Error> {
 
 /// `GET …/template/history`: the caller's own last runs in the environment, newest first, with
 /// their text.
-async fn query_history(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    ok(apps.query_history(&id, &env, &history_person(&ext)?).await?)
+async fn query_history(State(apps): S, Path((id, env)): Path<(String, String)>, q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>, ext: Extensions) -> R {
+    ok(apps.query_history(&id, &env, &source_of(q)?, &history_person(&ext)?).await?)
 }
 
 /// `DELETE …/template/history`: the caller's own runs there gone, audited with how many (never a
 /// text).
-async fn clear_query_history(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    let person = history_person(&ext)?;
-    let entry = Audit::service("template.history_cleared", &id, &env, actor(&ext), json!({}));
-    let n = apps.audit_deferred(entry, apps.clear_query_history(&id, &env, &person), |r| r.as_ref().ok().map(|n| vec![("runs", json!(n))])).await?;
+async fn clear_query_history(State(apps): S, Path((id, env)): Path<(String, String)>, q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>, ext: Extensions) -> R {
+    let (person, source) = (history_person(&ext)?, source_of(q)?);
+    let entry = Audit::service("template.history_cleared", &id, &env, actor(&ext), json!({ "source": source.key() }));
+    let n = apps.audit_deferred(entry, apps.clear_query_history(&id, &env, &source, &person), |r| r.as_ref().ok().map(|n| vec![("runs", json!(n))])).await?;
     ok(json!({ "deleted": n }))
 }
 
-async fn saved_queries(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
-    ok(apps.saved_queries(&id, &env).await?)
+async fn saved_queries(State(apps): S, Path((id, env)): Path<(String, String)>, q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>) -> R {
+    ok(apps.saved_queries(&id, &env, &source_of(q)?).await?)
 }
 
 /// `POST …/template/queries {name, query}`: audited by its id, never its text.
