@@ -2355,7 +2355,7 @@ Checked against Elasticsearch 9.5.5 (captures in
     `_terms_enum` answers no terms;
   - a change to the index's mapping or settings through the alias is refused (403).
 - Document level security, a role's query or an alias bound alike, differs from Elasticsearch
-  9.5.5 in ten places, each checked against it:
+  9.5.5 in eleven places, each checked against it:
   - **Runtime fields in a restriction.** A role query, or the filter of an alias that bounds
     the reader, runs the script of a runtime field of the mapping, as Elasticsearch's role
     queries do (`dls_runtime_fields.json`): a term-level or `match` query on its name, a
