@@ -83,7 +83,7 @@ pub(crate) const REGISTRATIONS: &[Table] = &[
         what: "CA",
         prefix: "ca",
         len: 16,
-        plain: &["name", "certificate", "policy", "csr", "chain", "unconstrained", "acme_preauthorize", "generation", "cross_signed"],
+        plain: &["name", "certificate", "policy", "csr", "chain", "unconstrained", "acme_preauthorize", "acme_device_attest", "generation", "cross_signed"],
         sealed: &[("private_key", |p, id, _| crate::pki::aad(p, id))],
     },
     Table { kind: crate::ssh::KIND, table: "ssh_cas", what: "SSH CA", prefix: "sca", len: 16, plain: &["name", "public_key", "policy"], sealed: &[("private_key", |p, id, _| crate::ssh::aad(p, id))] },
