@@ -18,6 +18,7 @@ import { isRunning, MAX_CANVAS, type Thread } from "./agents-api";
 import { keyOf, sharedProjectEdges, type Graph, type GraphNode } from "./agents-graph";
 import { DIRECTIONS, parseOrder, withOrder, type Direction, type Order } from "./agents-layout";
 import { waitingOnYou, type AgentsData } from "./agents-store";
+import type { TeamRow } from "./bots-team";
 
 export type StatusFilter = "running" | "waiting" | "error" | "recent";
 export const STATUS_FILTERS: readonly StatusFilter[] = ["running", "waiting", "error", "recent"];
@@ -36,7 +37,7 @@ export interface ViewFilter {
   projects?: string[];
   status?: StatusFilter[];
   providers?: string[];
-  /** Matched, case-insensitively, against a thread's title, its project's name and its machine's name. */
+  /** Matched against thread titles, project and machine names and sandbox bots' names and handles. */
   text?: string;
 }
 
@@ -534,6 +535,40 @@ const threadFiltered = (f: ViewFilter) => !!(f.status?.length || f.providers?.le
 
 const DAY = 24 * 60 * 60 * 1000;
 
+export type SandboxBots = ReadonlyMap<string, readonly TeamRow[]>;
+
+function botStatusMatches(row: TeamRow, status: StatusFilter, now: number): boolean {
+  switch (status) {
+    case "running":
+      return row.kind === "working";
+    case "waiting":
+      return row.kind === "asks";
+    case "error":
+      return row.state === "failed";
+    case "recent":
+      return row.bot.last_activity !== null && now - row.bot.last_activity * 1000 < DAY;
+  }
+}
+
+/** One machine id per matching bot. Its chat is never part of the text search.
+ * The list, board and project-only canvas have no machine cards to show bots on. */
+export function botHomesInView(data: AgentsData, bots: SandboxBots, f: ViewFilter, display: Display, now: number): string[] {
+  const homes: string[] = [];
+  if (layoutOf(display) !== "canvas" || display.group === "project" || f.projects?.length) return homes;
+  const q = f.text?.trim().toLowerCase();
+  for (const [id, rows] of bots) {
+    if (!machinePicked(data, f, id)) continue;
+    for (const row of rows) {
+      const { bot } = row;
+      if (f.status?.length && !f.status.some((s) => botStatusMatches(row, s, now))) continue;
+      if (f.providers?.length && !f.providers.includes(bot.provider)) continue;
+      if (q && ![bot.display_name, `@${bot.handle}`, data.machines.get(id)?.value.name].some((s) => s?.toLowerCase().includes(q))) continue;
+      homes.push(id);
+    }
+  }
+  return homes;
+}
+
 function statusMatches(data: AgentsData, t: Thread, s: StatusFilter, now: number): boolean {
   switch (s) {
     case "running":
@@ -589,7 +624,7 @@ export function pinOf(view: Pick<ViewLike, "pins">, key: string): Pin | undefine
  * terminal card's place. Cards are only ever children in the tree, so the layout keeps them
  * apart.
  */
-export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "filter" | "pins">, now: number): Graph {
+export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "filter" | "pins">, now: number, botHomes: readonly string[] = []): Graph {
   const f = view.filter;
   const pins = view.pins.filter((p) => graph.nodes.has(p.kind === "terminal" ? keyOf.terminal(p.id) : keyOf.thread(p.id)));
   if (isEmptyFilter(f) && pins.length === 0) return graph;
@@ -601,6 +636,7 @@ export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "
   if (isEmptyFilter(f)) for (const k of graph.nodes.keys()) keep.add(k);
   else {
     const byThread = threadFiltered(f);
+    for (const id of botHomes) withAncestors(keyOf.machine(id));
     for (const n of graph.nodes.values()) {
       if (n.kind === "thread") {
         const r = data.threads.get(n.id);

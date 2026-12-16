@@ -1055,6 +1055,46 @@ async fn a_chat_still_works_when_the_org_forbids_a_local_checkout() {
     w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
 }
 
+/// The canvas follows a bot's actual sandbox, even while the machine is asleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bots_sandbox_is_identified_by_its_machine() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let bot = async || w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev", None).await.1;
+    assert_eq!(bot().await["home"]["id"], Value::Null);
+    let (chat, first) = w.say("ana", "What's in web?", "first").await;
+    let env = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some((_, env, _)) = instances.0.lock().values().next() {
+                break env.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let home = Home::link(&w, &url, "acme", env["ROLL_AGENT_MACHINE"].clone(), env["ROLL_AGENT_TOKEN"].clone()).await;
+    let (_, _, _, _, token) = started(&home.nth("bot.start", 1).await);
+    let b = bot().await;
+    assert_eq!((b["home"]["id"].as_str(), b["home_online"].as_bool()), (Some(home.machine.as_str()), Some(true)), "{b}");
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "A README." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
+    home.away(&w).await;
+    let b = bot().await;
+    assert_eq!((b["home"]["id"].as_str(), b["home_online"].as_bool()), (Some(home.machine.as_str()), Some(false)), "{b}");
+    let (_, public) = w.as_person("ana", "GET", "/v1/code/owners/acme/bots/rev", None).await;
+    assert!(public["home"]["kind"] == "sandbox" && public["home"].get("id").is_none());
+}
+
 /// A bot sees its own admin's sandboxes while they chat. Only that person can commit a precise
 /// operation, once, and the card records what happened even after the turn has finished.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

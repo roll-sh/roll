@@ -70,7 +70,8 @@ import { BulkBar, SelectionHost, useBulk, type Bulk } from "./bulk-bar";
 import { ThreadCollection, useCollection } from "./thread-list";
 import { needsMe, nextOf, rowsOf } from "@/lib/agents-collection";
 import { selection } from "@/lib/agents-selection";
-import { layoutOf } from "@/lib/agents-views";
+import { botHomesInView, layoutOf, type SandboxBots } from "@/lib/agents-views";
+import { useSandboxBots } from "./sandbox-bot";
 import { agentsSurface } from "@/lib/agents-surface";
 import { showInboxToast } from "./threads-sidebar";
 import { useSignInTerminals } from "./sign-in";
@@ -550,10 +551,13 @@ export function AgentsSurface({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [openAutomations]);
-  // Waiting on you isn't running: those show as the waiting count.
-  const running = working.filter((t) => t.status !== "waiting").length;
   const archived = [...data.threads.values()].filter((r) => r.value.archived_at !== null).length;
   const display = views.current.display;
+  const bots = useSandboxBots(demo ? null : client.owner, data.machines, chrome === "window");
+  // Count each bot once, just as it appears on its machine. Its requests open in chat.
+  const botCount = (status: "running" | "waiting") => focused ? 0 : botHomesInView(data, bots, { status: [status] }, display, Date.now()).length;
+  const running = working.filter((t) => t.status !== "waiting").length + botCount("running");
+  const asking = botCount("waiting");
   const direction = directionOf(display, phone);
   const { setDisplay } = views;
   const setDirection = useCallback((d: Direction) => setDisplay(withDirection(display, phone, d)), [setDisplay, display, phone]);
@@ -609,7 +613,7 @@ export function AgentsSurface({
         {/* The full window drives the logo itself (in the dashboard, the shell already does). */}
         {chrome === "window" && <MarkDriver client={client} />}
         <div className="flex min-h-0 flex-1 flex-col">
-          <header className="chrome-in relative z-10 flex h-12 shrink-0 items-center gap-3 pr-2 pl-2 max-sm:gap-2 max-sm:pr-1 max-sm:pl-1" data-drag-region>
+          <header className="@container/agents-header chrome-in relative z-10 flex h-12 shrink-0 items-center gap-3 pr-2 pl-2 max-sm:gap-2 max-sm:pr-1 max-sm:pl-1" data-drag-region>
             <span className="flex shrink-0 items-center gap-2.5">
               {menu}
               <SidebarToggle open={sidebar} onToggle={() => setSidebar(!sidebar)} />
@@ -626,20 +630,16 @@ export function AgentsSurface({
               {(() => {
                 // "All idle" only when it's true: not beside something waiting, not with every machine offline.
                 const anyOnline = [...data.machines.values()].some((r) => reachable(r.value));
-                const [dot, label] =
-                  snap.conn === "error"
-                    ? ["bg-danger", snap.loaded === false ? "Not loaded" : (snap.error ?? "Can't reach roll")]
-                    : snap.conn !== "live"
-                      ? ["bg-subtle", "Reconnecting…"]
-                      : running
-                        ? ["pulse-dot bg-accent", `${running} running`]
-                        : data.machines.size === 0
-                          ? ["bg-subtle", "No machines yet"]
-                          : !anyOnline
-                            ? ["bg-subtle", data.machines.size === 1 ? "Machine offline" : "Machines offline"]
-                            : requests.length > 0
-                              ? ["bg-ok", "Nothing running"]
-                              : ["bg-ok", "All idle"];
+                const status = () => {
+                  if (snap.conn === "error") return ["bg-danger", snap.loaded === false ? "Not loaded" : (snap.error ?? "Can't reach roll")];
+                  if (snap.conn !== "live") return ["bg-subtle", "Reconnecting…"];
+                  if (running) return ["pulse-dot bg-accent", `${running} running`];
+                  if (asking) return ["bg-accent", phone ? "Waiting" : asking === 1 ? "1 bot needs you" : `${asking} bots need you`];
+                  if (!data.machines.size) return ["bg-subtle", "No machines yet"];
+                  if (!anyOnline) return ["bg-subtle", data.machines.size === 1 ? "Machine offline" : "Machines offline"];
+                  return ["bg-ok", requests.length ? "Nothing running" : "All idle"];
+                };
+                const [dot, label] = status();
                 return (
                   <>
                     <span className={`size-1.5 shrink-0 rounded-full ${dot}`} aria-hidden />
@@ -661,15 +661,16 @@ export function AgentsSurface({
               {demo && <span className="shrink-0 rounded-[5px] max-sm:hidden border border-line-2 px-1.5 text-[10px] leading-[18px] font-medium tracking-[0.06em] text-subtle uppercase">Demo</span>}
             </span>
             <span className="ml-auto flex shrink-0 items-center gap-0.5 text-muted" data-nodrag>
+              {/* A docked chat can leave the canvas narrow even in a wide window. */}
               <button
                 onClick={() => openPalette()}
-                className="mr-2 flex h-7 w-60 items-center gap-2 rounded-md border border-line bg-fg/[0.03] pr-1 pl-2.5 text-[12.5px] text-subtle inset-shadow-highlight transition-colors duration-150 hover:border-line-2 hover:bg-fg/[0.05] hover:text-muted max-lg:w-44 max-sm:w-7 max-sm:justify-center max-sm:border-0 max-sm:bg-transparent max-sm:px-0"
+                className="mr-2 flex h-7 w-60 items-center gap-2 rounded-md border border-line bg-fg/[0.03] pr-1 pl-2.5 text-[12.5px] text-subtle inset-shadow-highlight transition-colors duration-150 hover:border-line-2 hover:bg-fg/[0.05] hover:text-muted @max-[960px]/agents-header:w-44 @max-[780px]/agents-header:w-7 @max-[780px]/agents-header:justify-center @max-[780px]/agents-header:border-0 @max-[780px]/agents-header:bg-transparent @max-[780px]/agents-header:px-0"
                 title="Search, run an action, or say what to do (⌘K)"
                 aria-label="Command palette"
               >
                 <Search className="size-3.5 shrink-0" strokeWidth={1.75} />
-                <span className="min-w-0 flex-1 truncate text-left max-sm:hidden">Search or ask agents…</span>
-                <kbd className="rounded-[4px] border border-line-2 bg-fg/[0.04] px-1 font-sans text-[10.5px] leading-[16px] text-subtle max-sm:hidden">⌘K</kbd>
+                <span className="min-w-0 flex-1 truncate text-left @max-[780px]/agents-header:hidden">Search or ask agents…</span>
+                <kbd className="rounded-[4px] border border-line-2 bg-fg/[0.04] px-1 font-sans text-[10.5px] leading-[16px] text-subtle @max-[780px]/agents-header:hidden">⌘K</kbd>
               </button>
               {/* On a phone these are under More; the bar keeps its room for what is live. */}
               <span className="flex max-sm:hidden">
@@ -719,6 +720,7 @@ export function AgentsSurface({
                     <CanvasView
                       canvasRef={canvas}
                       data={data}
+                      bots={bots}
                       showArchived={showArchived}
                       views={views}
                       direction={direction}
@@ -891,6 +893,7 @@ const CanvasView = memo(CanvasViewBody);
 /** What the canvas's cards read (`CanvasCard`), from the canvas view. */
 interface CardInputs {
   data: AgentsData;
+  bots: SandboxBots;
   facts: (t: Thread) => ThreadFacts;
   view: CanvasViews["current"];
   toggle: (kind: PinRec["kind"], id: string) => void;
@@ -922,7 +925,7 @@ function cardDeps(i: CardInputs, n: GraphNode): readonly unknown[] {
   const machine = data.machines.get(n.machine)?.value;
   switch (n.kind) {
     case "machine":
-      return [data.machines.get(n.id)?.value, data.projects];
+      return [data.machines.get(n.id)?.value, data.projects, i.bots.get(n.id)];
     case "project":
       // Its stats count its threads and their runs; its providers are its machine's.
       return [data.projects.get(n.id)?.value, machine, data.threads, data.runs];
@@ -964,7 +967,7 @@ const CanvasCard = memo(function CanvasCard({ node: n, store }: { node: GraphNod
   switch (n.kind) {
     case "machine": {
       const m = data.machines.get(n.id)?.value;
-      return m ? <MachineNode machine={m} /> : null;
+      return m ? <MachineNode machine={m} bots={store.current.bots.get(n.id)} /> : null;
     }
     case "project": {
       const p = data.projects.get(n.id)?.value;
@@ -1033,6 +1036,7 @@ const CanvasCard = memo(function CanvasCard({ node: n, store }: { node: GraphNod
 function CanvasViewBody({
   canvasRef,
   data,
+  bots,
   showArchived,
   views,
   direction,
@@ -1052,6 +1056,7 @@ function CanvasViewBody({
 }: {
   canvasRef: React.RefObject<CanvasHandle | null>;
   data: AgentsClient["data"];
+  bots: SandboxBots;
   showArchived: boolean;
   views: CanvasViews;
   direction: Direction;
@@ -1126,7 +1131,9 @@ function CanvasViewBody({
   const [revealedProject, revealProject] = useState<string | null>(null);
   useEffect(() => revealProject(null), [view.id, display.hide?.includes("emptyProjects")]);
   const viewed = useMemo(() => {
-    const g = applyView(whole, data, { filter, pins: view.pins }, Date.now());
+    const now = Date.now();
+    const homes = focused ? [] : botHomesInView(data, bots, filter, display, now);
+    const g = applyView(whole, data, { filter, pins: view.pins }, now, homes);
     return applyDisplay(g, display, {
       keepProject: (id) => id === focused || id === revealedProject || !!filter.projects?.includes(id) || !!data.projects.get(id)?.value.clone_status,
       // Idle: nothing going on and nothing unseen (a finished run you haven't opened stays).
@@ -1139,7 +1146,7 @@ function CanvasViewBody({
       },
       name: (k) => data.projects.get(k.slice(2))?.value.name ?? k,
     });
-  }, [whole, data, filter, view.pins, display, focused, revealedProject]);
+  }, [whole, data, filter, view.pins, display, focused, revealedProject, bots]);
   const narrowed = useMemo(() => (focused ? focusOn(viewed, `p:${focused}`) : viewed), [viewed, focused]);
   // The canvas at scale (docs/code/agents.md, "Canvas"): the overview shows each project's work
   // that matters now and folds its quiet threads into one card; drilled into a project (its space,
@@ -1267,7 +1274,7 @@ function CanvasViewBody({
   }, []);
   // Pinned conversations and diffs need their thread's detail.
   const followed = view.pins
-    .filter((p) => p.kind !== "terminal")
+    .filter((p) => p.kind !== "terminal" && data.threads.has(p.id))
     .map((p) => p.id)
     .sort()
     .join();
@@ -1319,7 +1326,7 @@ function CanvasViewBody({
   // record renders its own card, and the canvas renders again only when the graph's shape changed:
   // rendering every card's slot on each batch was ~1,700 components (tasks of 20–40 ms at 1000 threads).
   const { resize } = views;
-  const inputs = useMemo<CardInputs>(() => ({ data, facts, view, toggle, resize, folded: folds.folded, inside }), [data, facts, view, toggle, resize, folds.folded, inside]);
+  const inputs = useMemo<CardInputs>(() => ({ data, bots, facts, view, toggle, resize, folded: folds.folded, inside }), [data, bots, facts, view, toggle, resize, folds.folded, inside]);
   const [cardStore] = useState(() => new CardStore(inputs));
   // Set while rendering, so cards rendering in this pass read it; the others hear of it below.
   cardStore.current = inputs;
@@ -1338,7 +1345,7 @@ function CanvasViewBody({
   const shownIds = useMemo(() => new Set(layout === "canvas" ? [...graph.nodes.values()].filter((n) => n.kind === "thread").map((n) => n.id) : collection.rows.map((r) => r.id)), [layout, graph, collection.rows]);
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <ViewsBar views={views} data={data} active={visible} phone={phone} reveal={(k) => canvasRef.current?.reveal(k)} focused={focused ? { id: focused, name: data.projects.get(focused)?.value.name ?? "project", clear: () => onFocus(null) } : undefined} />
+      <ViewsBar views={views} data={data} bots={bots} active={visible} phone={phone} reveal={(k) => canvasRef.current?.reveal(k)} focused={focused ? { id: focused, name: data.projects.get(focused)?.value.name ?? "project", clear: () => onFocus(null) } : undefined} />
       <BulkBar data={data} bulk={bulk} phone={phone} visible={shownIds} />
       <div className="relative min-h-0 flex-1">
         {layout !== "canvas" && (
