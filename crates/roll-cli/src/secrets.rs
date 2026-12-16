@@ -4146,7 +4146,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             if json_out {
                 return print(&v);
             }
-            match s(&v["state"]) {
+            match s(&v["state"]).as_str() {
                 "open" => println!("{} is waiting on another person's approval (a day at most); reveal once it's approved", s(&v["id"])),
                 "approved" => println!("{} is approved: {} may reveal it once, within an hour", s(&v["id"]), s(&v["person"])),
                 state => println!("{} is {state}", s(&v["id"])),
