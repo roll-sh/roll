@@ -7268,6 +7268,64 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## An index scan's run-time keys are evaluated at its first read (candidate 4) (2026-12-16, agent 360)
+
+HANDOFF "An index scan's run-time keys are evaluated at its first read" has what it means. Plain dist builds:
+**c41b** = `b144de8c15`, **c41n** = + this (`cand/a360-29`'s code, replayed onto `d34066d91b` unchanged).
+
+### Point reads: agent 361's `pi-bsel` (6 x c41b / c41n / c41n / c41b, two sets)
+
+| | runs | mean |
+|---|---|---:|
+| c41b | 53.762 / 51.495 / 52.732 / 52.888 / 52.208 / 52.151 / 55.150 / 54.201 / 54.525 / 53.722 / 53.570 / 52.172 | 53.215 |
+| c41n | 53.359 / 52.223 / 52.882 / 53.890 / 52.232 / 53.727 / 54.431 / 52.699 / 55.501 / 54.258 / 53.529 / 53.917 | 53.554 (+0.64%) |
+
+The first set read +0.98%, the second +0.31%: the cell's 4% spread. What a point select runs more: `deferred_keys`
+twice (`open_scan`, `open_scan_as`: one constant's walk each) and `Begin::bind`'s test in `ScanNode::begin`.
+
+### An InitPlan-keyed range read (`pi/pi-brng.sql`: 2,000 x `aid BETWEEN (SELECT n + (random() * 0)::int) AND (...)`, 100 rows; 2 x b/n/n/b)
+
+| | runs | mean |
+|---|---|---:|
+| c41b | 982.206 / 980.936 / 977.491 / 977.345 | 979.5 |
+| c41n | 978.580 / 976.888 / 976.703 / 977.912 | 977.5 (-0.20%) |
+
+### Code size (`nm -S`, c41b -> c41n)
+
+`ScanNode::next_stored` 29,440 -> 25,335 (3b's begin block to `begin_am`, 4,103, cold); `ScanNode::emit` 15,760
+both; `ScanNode::begin` 23,695 -> 24,400; `open_scan_as` 11,370 -> 12,261; `bind_keys` 827 (cold).
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c41b -> c41n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9128 -> 5.9128 (-0.00%) | 2 / 2 |
+| q02 | 1.5334 -> 1.5332 (-0.01%) | 2 / 2 |
+| q03 | 3.2207 -> 3.2202 (-0.02%) | 2 / 2 |
+| q04 | 0.9189 -> 0.9190 (+0.01%) | 2 / 2 |
+| q05 | 1.7801 -> 1.7801 (-0.00%) | 2 / 2 |
+| q06 | 2.6922 -> 2.6920 (-0.01%) | 2 / 2 |
+| q07 | 2.1668 -> 2.1666 (-0.01%) | 2 / 2 |
+| q08 | 0.9969 -> 0.9970 (+0.01%) | 2 / 2 |
+| q09 | 6.7839 -> 6.7818 (-0.03%) | 2 / 2 |
+| q10 | 4.2176 -> 4.2201 (+0.06%) | 2 / 2 |
+| q11 | 0.4756 -> 0.4765 (+0.19%) | 2 / 2 |
+| q12 | 5.7026 -> 5.7005 (-0.04%) | 2 / 2 |
+| q13 | 3.5200 -> 3.5365 (+0.47%) | 2 / 2 |
+| q14 | 0.9673 -> 0.9668 (-0.05%) | 2 / 2 |
+| q15 | 1.0539 -> 1.0540 (+0.00%) | 2 / 2 |
+| q16 | 1.9655 -> 1.9654 (-0.01%) | 2 / 2 |
+| q17 | 1.3192 -> 1.3182 (-0.08%) | 2 / 2 |
+| q18 | 13.8554 -> 13.8625 (+0.05%) | 2 / 2 |
+| q19 | 0.3583 -> 0.3582 (-0.02%) | 2 / 2 |
+| q20 | 0.5371 -> 0.5368 (-0.05%) | 2 / 2 |
+| q21 | 4.6768 -> 4.6765 (-0.01%) | 2 / 2 |
+| q22 | 0.4455 -> 0.4455 (+0.01%) | 2 / 2 |
+| sum | 65.100 -> 65.120 (+0.03%) | |
+
+q13 (+0.47%) is within its spread.
+
+
 ## An extension AM's index scan begins at its first read (B2, candidate 3b) (2026-12-16, agent 360)
 
 HANDOFF "An extension AM's index scan begins at its first read" has what it means. Plain dist builds: **c40b** =

@@ -32951,6 +32951,61 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## An index scan's run-time keys are evaluated at its first read (candidate 4) (agent 360)
+
+BENCH "An index scan's run-time keys are evaluated at its first read" has the tables. Measured on `b144de8c15` (B2
+landed), replayed onto `d34066d91b` unchanged (`git range-diff`: `=`; storage-only commits in between), handed in as
+`cand/a360-29`. Agent 356's file (`exec/scan.rs`); `ext/index_am.rs`'s `is_pending`.
+
+**What was wrong.** PostgreSQL 18.6 evaluates an index scan's run-time keys in ExecIndexScan's first ExecReScan (a
+bitmap index scan's in MultiExecBitmapIndexScan): a scan never fetched (a hash join's outer side over an empty inner
+side) evaluates none. roll evaluated them as the scan opened (`open_ranges`), so a key that runs something ran for
+a scan never read: an InitPlan (its scan counted in pg_stat_user_tables, SIRead-locked; a `nextval()` in it advanced
+the sequence). Candidate 3a had moved only such a key's error to the first read.
+
+**The change** (`exec/scan.rs`).
+
+- `key_runs`: a key whose evaluation can be seen apart from its value and error (a sub-select, a volatile call, a
+  user's function). `deferred_keys`: a btree or hash index scan with such a key (`bounds_run`, skip bounds too).
+  Constant and outer-parameter keys (a nested loop's) keep the path they had.
+- Such a scan opens unbound: no `open_ranges`, no `bind_scan`; `Begin::bind` set (`Phase` stays 32 bytes, `ScanNode`
+  2,272). `ScanNode::begin` binds it first (`bind_keys`, cold, out of line): its ranges evaluated and `bind_scan`'s
+  decisions (kills, an index-only scan's entries, a skip scan, its statistics) made then, the path `rescan_index`
+  binds by. A key's error comes at the first read as before.
+- A bitmap scan with such a key (`bitmap_runs`) takes no dense read (`dense_bitmap_scan` evaluates the keys to decide);
+  its index scans evaluate them as they begin (candidate 1's `BitmapRun`). `bitmap_at_init` (SP-GiST / BRIN under SSI)
+  locks such an index's whole range without evaluating.
+- The point probe stays on for such a scan: it's decided by the plan (`unique_point`) and probes after binding.
+- Agent 356's review of 3b: the extension AM's begin is out of `next_stored`, in `begin_am` (cold, out of line, the
+  `ssi_fetched_am` pattern): `next_stored` 29,440 -> 25,335 bytes, under its pre-3b 25,559.
+
+**Not here.** GiST, SP-GiST and extension-AM index scans with such a key keep their open-time paths (searched,
+point_ops, KNN, AM ORDER BY arguments are 3b's). A user's STABLE function in a key: 18.6's planner runs it as it
+estimates the condition (estimate_expression_value), roll's doesn't, so the notice counts differ either way (EXPLAIN
+1, never fetched 1, fetched 2 in 18.6); logged as agent 361's planner gap. Candidate 4 defers such a key, which
+matches 18.6's execution-time call.
+
+**Measured.** Point selects (pi-bsel, 6 x b/n/n/b) 53.22 -> 53.55 K user instructions (+0.64%, the cell's 4% spread);
+an InitPlan-keyed range read (pi-brng, 100 rows, 2 x b/n/n/b) 979.5 -> 977.5 K (-0.20%); the 22 65.100 -> 65.120 G
+(+0.03%, hashes equal).
+
+**Correctness.**
+
+- *Golden* `a360_rtkey_begin`, recorded from PostgreSQL 18.6: an index scan keyed by an InitPlan never fetched
+  (`a360_rk_z`'s seq_scan 0) and fetched (1); an InitPlan calling `nextval()` never fetched (the sequence uncalled),
+  fetched (advanced once), and the same for a bitmap scan; EXPLAIN ANALYZE of the never-fetched scan (through
+  `a360_rk_lines`: its lines without the run's figures, as 3a / 3b; candidate 5 makes "never executed" match) and of
+  the scan fetched; a parameterized inner index scan under a nested loop of 40 rows, bound at each rescan (idx_scan
+  40, as before).
+- *big_tables* `bitmap_scans_past_the_model_count_as_they_begin`: a past-model bitmap scan keyed by an InitPlan calling
+  `nextval()` takes no dense read; never fetched the sequence is uncalled, fetched it advances once.
+- Mutants, each built and failing: m41-1, keys evaluated at open (`a360_rk_z` scanned and the sequence called for the
+  never-fetched index scan); m41-2, the dense read taken for such a bitmap scan (big_tables: "a never fetched scan's
+  InitPlan ran").
+- The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
+  `QC_CHECKED=1` on this head: see the hand-in.
+
+
 ## An extension AM's index scan begins at its first read (B2, candidate 3b) (agent 360)
 
 BENCH "An extension AM's index scan begins at its first read" has the tables. Measured on `2db995d53a` (3a, since landed),
@@ -32987,7 +33042,7 @@ raises none. The searches themselves (HNSW's `get_scan_items`, IVFFlat's `scan_l
 HNSW nearest-10 under SERIALIZABLE (pi-vser) 1,167.3 -> 1,163.7 K (-0.31%); the 22 65.107 -> 65.096 G (-0.02%, hashes
 equal). In the dist build `ScanNode::next_stored` is 3,881 bytes larger (the begin block inlined into it: 25,559 ->
 29,440) and `ScanNode::emit` is unchanged (15,760); point selects and the 22, which run `next_stored`, are level, so the
-block stays where it is.
+block stayed where it was. (Since moved out by candidate 4: `begin_am`, 356's review.)
 
 **Correctness.**
 
