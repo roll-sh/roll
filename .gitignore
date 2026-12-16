@@ -23,6 +23,8 @@ next-env.d.ts
 !.env.example
 *.pem
 *.key
+# Public vendor roots roll pins (device attestation; fingerprints checked by a test).
+!crates/roll-secrets/src/acme/roots/*.pem
 
 # logs & OS/editor noise
 *.log
