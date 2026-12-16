@@ -2509,8 +2509,8 @@ static ROWS: &[Row] = &[
     // link's own URL isn't behind the gate (rolld's `RULES`: the token decides it).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // A person's own recent queries (their text): only theirs, whatever the grant.
-    row("GET", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("GET", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).refuses_without_person(person_only::QUERY_HISTORY),
+    row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).refuses_without_person(person_only::QUERY_HISTORY),
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     // Its text is what its links hand out: changing it (or restoring an earlier one) takes what
     // making a link takes, admin; a rename only, reveal.
@@ -2728,6 +2728,10 @@ static ROWS: &[Row] = &[
     // `where` is SQL the parent's planner reads, as a role that can only read). The handler also
     // asks the grant for read on the Postgres resource it estimates.
     row("POST", "/v1/previews/projects/{project}/subset-estimate", "previews", ADMIN, one(&["project"], "project")),
+    // What would stop the saved `seed.base` from applying: read, as the settings it reads are. It
+    // says which of the settings' own seed inputs are files at the project's repos' default
+    // branches' heads (and those heads), nothing of a file's content; it makes and wakes nothing.
+    row("GET", "/v1/previews/projects/{project}/seed-base", "previews", R, one(&["project"], "project")),
     // A project's open notes across its previews: each note is its preview's (`preview`), so a
     // grant that names some previews answers theirs and no others. The handler narrows by the
     // same decision before it pages them; this filters what it answers too.
