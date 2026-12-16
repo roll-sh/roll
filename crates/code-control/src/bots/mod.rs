@@ -31,6 +31,14 @@ pub(crate) mod stops;
 pub(crate) mod turn;
 pub(crate) mod ways;
 
+pub use comments::Asked;
+
+/// Someone else's words made safe to quote where a bot will read them (what can hide instructions
+/// or leak data removed, bounded): [`prompt::sanitize`].
+pub fn quotable(text: &str) -> String {
+    prompt::sanitize(text)
+}
+
 /// Whether an automation is one of roll's own for bots (a bot's turns, `aut_bot_…`; a scheduled
 /// ask, `aut_bsc_…`): never listed, streamed or changed through the automations API.
 pub fn hidden_automation(id: &str) -> bool {

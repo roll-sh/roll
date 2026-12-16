@@ -2745,6 +2745,12 @@ static ROWS: &[Row] = &[
     // signs in on those copies' runs with the previews' own variables; the session is never in
     // an answer.
     row("POST", "/v1/previews/{id}/replay", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    // A person asks a bot about a note or a failed preview: their own comment on the preview's
+    // change, posted through roll code's comment path as them (docs/previews.md, "Ask a bot").
+    // Write here, and write on the repo's code inside (`writes_code`), as a note's work item is.
+    // Nobody's to make but a person's, as a comment is: a grant with no person behind it is
+    // refused first, with roll code's own answer. Who may be asked (`GET`) is read, by the prefix.
+    row("POST", "/v1/previews/{id}/ask", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).refuses_without_person(person_only::COMMENTS),
     // A share link lets someone outside the team in, its token only in the answer: reveal, as the
     // bypass secret is. Listing (no tokens) is read and revoking one is delete, by the prefix.
     row("POST", "/v1/previews/{id}/shares", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),

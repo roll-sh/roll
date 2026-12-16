@@ -1472,6 +1472,7 @@ fn short(rev: &str) -> &str {
 }
 
 
+pub mod ask;
 mod converge;
 mod discover;
 mod drains;
