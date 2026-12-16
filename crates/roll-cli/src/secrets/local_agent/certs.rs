@@ -36,6 +36,7 @@ const RENEW_FLOOR: Duration = Duration::from_secs(30);
 /// has a monotonic clock that stood still meanwhile.
 const WAKE: Duration = Duration::from_secs(30);
 /// The directories a set is written in ([`write_set`]): `..cert-` and a random tail.
+#[cfg(unix)]
 const VERSION_PREFIX: &str = "..cert-";
 
 /// One `--cert`: the CA (its name, or its `ca_…` id), the names, and the directory.
