@@ -11,6 +11,8 @@ import {
   defaultDisplay,
   withDirection,
   type Hideable,
+  botsInView,
+  type SandboxBots,
   countView,
   deleteView,
   encodeDoc,
@@ -224,11 +226,11 @@ export function firstShownCard(root: ParentNode = document): HTMLElement | null 
   const cards = [...root.querySelectorAll<HTMLElement>('[data-card][data-key^="t:"]:not([data-leaving])')];
   const at = (el: HTMLElement) => el.getBoundingClientRect();
   cards.sort((a, b) => at(a).top - at(b).top || at(a).left - at(b).left);
-  return cards[0] ?? null;
+  return cards[0] ?? root.querySelector<HTMLElement>("[data-card]:not([data-leaving]):has([data-bot-chat])");
 }
 
 /**
- * The views bar over the canvas: All and the owner's views as tabs (with how many threads each
+ * The views bar over the canvas: All and the owner's views as tabs (with how many threads and bots each
  * picks), a filter field and the filter editor, and saving what's filtered as a view. Keys (not
  * while typing): ⌥1…⌥9 show a view, [ and ] the previous and next, / filters, ⌥S saves the
  * filter as a view.
@@ -236,6 +238,7 @@ export function firstShownCard(root: ParentNode = document): HTMLElement | null 
 export function ViewsBar({
   views: v,
   data,
+  bots,
   active,
   phone,
   focused,
@@ -243,6 +246,7 @@ export function ViewsBar({
 }: {
   views: CanvasViews;
   data: AgentsData;
+  bots?: SandboxBots;
   active: boolean;
   phone: boolean;
   /** The project filling the canvas: a chip that lets go of it. */
@@ -266,8 +270,18 @@ export function ViewsBar({
 
   const { views, select } = v;
   const currentId = v.current.id;
+  const counts = new Map<string, { count: number; label: string }>();
+  for (const view of views) {
+    if (view.id === ALL || !threadFilter(view.filter)) continue;
+    const threads = countView(data, view.filter, now);
+    const matches = bots && !(focused && currentId === view.id) ? botsInView(data, bots, view.filter, view.display, now).count : 0;
+    if (!threads && !matches) continue;
+    const label = [threads && `${threads} thread${threads === 1 ? "" : "s"}`, matches && `${matches} bot${matches === 1 ? "" : "s"}`].filter(Boolean).join(", ");
+    counts.set(view.id, { count: threads + matches, label });
+  }
   const { setDisplay } = v;
   const shownDisplay = v.current.display;
+  const filterLabel = bots?.size && layoutOf(shownDisplay) === "canvas" && !shownDisplay.group && !focused ? "Filter threads and bots" : "Filter threads";
   const setLayout = useCallback(
     (l: Layout) => {
       setDisplay(withLayout(shownDisplay, l));
@@ -299,7 +313,7 @@ export function ViewsBar({
   const toResults = () => {
     const card = firstShownCard(bar.current?.parentElement ?? document);
     if (!card) return false;
-    (card.querySelector<HTMLElement>("[data-drag][tabindex='0']") ?? card).focus({ preventScroll: true });
+    (card.querySelector<HTMLElement>("[data-bot-chat], [data-drag][tabindex='0']") ?? card).focus({ preventScroll: true });
     if (card.dataset.key) reveal?.(card.dataset.key);
     return true;
   };
@@ -348,7 +362,8 @@ export function ViewsBar({
         <SlidingThumb selector="[data-tab][data-selected]" className="rounded-md border border-line-2 bg-panel-2 shadow-card inset-shadow-highlight" />
         {views.map((view, i) => {
           const selected = view.id === v.current.id;
-          const count = view.id === ALL || !threadFilter(view.filter) ? null : countView(data, view.filter, now);
+          const badge = counts.get(view.id);
+          const count = badge?.count ?? 0;
           const waiting = !!view.filter.status?.includes("waiting");
           if (renaming === view.id)
             return (
@@ -398,8 +413,8 @@ export function ViewsBar({
                 {/* Kept beside the shown tab on a narrow strip, a waiting view is its bell and count (its name is the title). */}
                 {!selected && waiting && <BellRing aria-hidden className="hidden size-3.5 text-accent @max-[520px]/views:block" />}
                 <span className={!selected && waiting ? "@max-[520px]/views:sr-only" : undefined}>{view.name}</span>
-                {count !== null && count > 0 && (
-                  <span className={`grid h-4 min-w-4 place-items-center rounded-full px-1 font-mono text-[10px] tabular-nums ${waiting ? "bg-accent/15 text-accent" : "bg-fg/[0.07] text-muted"}`} aria-label={`${count} thread${count === 1 ? "" : "s"}`}>
+                {count > 0 && (
+                  <span className={`grid h-4 min-w-4 place-items-center rounded-full px-1 font-mono text-[10px] tabular-nums ${waiting ? "bg-accent/15 text-accent" : "bg-fg/[0.07] text-muted"}`} aria-label={badge?.label}>
                     {count}
                   </span>
                 )}
@@ -443,7 +458,7 @@ export function ViewsBar({
             items={views
               .filter((x) => x.id !== currentId)
               .map((x) => {
-                const n = x.id === ALL || !threadFilter(x.filter) ? 0 : countView(data, x.filter, now);
+                const n = counts.get(x.id)?.count;
                 return { label: n ? `${x.name} · ${n}` : x.name, onSelect: () => select(x.id) };
               })}
           />
@@ -506,8 +521,8 @@ export function ViewsBar({
                   if (toResults()) e.preventDefault();
                 }
               }}
-              placeholder={onAll ? "Filter threads…  /" : `Filter ${v.current.name}…`}
-              aria-label="Filter threads"
+              placeholder={onAll ? `${filterLabel}…  /` : `Filter ${v.current.name}…`}
+              aria-label={filterLabel}
               className="min-w-0 flex-1 bg-transparent text-[12.5px] text-fg outline-none placeholder:text-subtle"
             />
           </label>

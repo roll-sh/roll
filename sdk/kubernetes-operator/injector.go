@@ -68,6 +68,7 @@ var annotations = map[string]string{
 	"template.NAME":           "one more template, inline, rendered to /run/roll/NAME (16 KiB at most; 32 files a pod, write's included)",
 	"template-configmap.NAME": "one more template, from a ConfigMap of the pod's namespace (NAME/KEY), rendered to /run/roll/NAME",
 	"cert.NAME":               "a certificate from one of the project's CAs, CA:NAMES (the CA's name or ca_… id, then DNS names or IP addresses, comma-separated), its cert.pem, key.pem and chain.pem in /run/roll/NAME (3 files of the pod's 32)",
+	"cert-lifetime":           "how long each cert.NAME certificate lives, 90m, 24h or 7d (5m to the CA's longest; default the CA's, 30 days): required with mode: init, where nothing renews it",
 	"mode":                    "sidecar (the default: the agent runs beside the app and keeps its files up to date) or init (it writes the files once, before the app starts, and exits)",
 	"file-group":              "the group (a GID) the agent's files are shared through (0640), when its containers run as different users; else the pod's fsGroup, only with a containers list",
 	"containers":              "the containers given the agent (comma-separated; default all)",
@@ -170,6 +171,7 @@ var (
 	// A CA's name or ca_… id, and a certificate's name (a DNS name, a wildcard, or an IP address).
 	caRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	certNameRe = regexp.MustCompile(`^[A-Za-z0-9*.:_-]{1,253}$`)
+	lifetimeRe = regexp.MustCompile(`^[1-9][0-9]{0,6}[mhd]$`)
 )
 
 // want is what a pod asked for, validated.
@@ -182,14 +184,15 @@ type want struct {
 	// More templates (template.NAME, template-configmap.NAME), each rendered to /run/roll/NAME.
 	named []namedTemplate
 	// Certificates (cert.NAME), each in /run/roll/NAME.
-	certs      []namedCert
-	init       bool // mode: init
-	fileGroup  *int64
-	containers []string
-	runAsUser  *int64
-	port       int
-	image      string
-	resources  map[string]string
+	certs        []namedCert
+	certLifetime string // cert-lifetime, as given
+	init         bool   // mode: init
+	fileGroup    *int64
+	containers   []string
+	runAsUser    *int64
+	port         int
+	image        string
+	resources    map[string]string
 }
 
 // namedTemplate is a template.NAME or template-configmap.NAME annotation: its file's name in
@@ -342,6 +345,11 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 				return nil, bad("a port, 1–65535")
 			}
 			w.port = n
+		case "cert-lifetime":
+			if !lifetimeRe.MatchString(v) {
+				return nil, bad("a duration in minutes, hours or days: 90m, 24h, 7d")
+			}
+			w.certLifetime = v
 		case "mode":
 			if v != "sidecar" && v != "init" {
 				return nil, bad("sidecar or init")
@@ -394,6 +402,9 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 		}
 		seen[c.name] = true
 	}
+	if w.certLifetime != "" && len(w.certs) == 0 {
+		return nil, refuse("%scert-lifetime is how long each certificate lives, but the pod names none (%scert.NAME)", annotationPrefix, annotationPrefix)
+	}
 	if len(w.certs) > maxCerts {
 		return nil, refuse("the pod names %d certificates (%scert.NAME): %d at most", len(w.certs), annotationPrefix, maxCerts)
 	}
@@ -408,6 +419,11 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 			if _, ok := ann[annotationPrefix+a]; ok {
 				return nil, refuse("%s%s: with %smode: init the agent writes its files and exits, and nothing listens: leave it out", annotationPrefix, a, annotationPrefix)
 			}
+		}
+		// Written once and never renewed: with the CA's default lifetime (30 days) a pod that runs
+		// longer serves an ended certificate, so how long it lasts is the pod's to say.
+		if len(w.certs) > 0 && w.certLifetime == "" {
+			return nil, refuse("%scert.NAME with %smode: init is written once, before the app starts, and never renewed, so a pod that outlives it serves an ended certificate: say how long it lives with %scert-lifetime (as long as the pod runs, within the CA's longest), or leave out %smode: init and the sidecar renews it", annotationPrefix, annotationPrefix, annotationPrefix, annotationPrefix)
 		}
 		if len(seen) == 0 {
 			return nil, refuse("%smode: init writes files before the app starts and exits: name them with %swrite, a template (%stemplate, %stemplate.NAME…) or a certificate (%scert.NAME)", annotationPrefix, annotationPrefix, annotationPrefix, annotationPrefix, annotationPrefix)
@@ -809,6 +825,9 @@ func sidecarFor(w *want, cfg injectorConfig, user, podUser *int64, group *shared
 	}
 	for _, c := range w.certs {
 		args = append(args, "--cert", c.spec+"="+agentDir+"/"+c.name)
+	}
+	if w.certLifetime != "" {
+		args = append(args, "--cert-lifetime", w.certLifetime)
 	}
 	if group != nil {
 		args = append(args, "--file-group", strconv.FormatInt(group.gid, 10), "--file-mode", "0640")

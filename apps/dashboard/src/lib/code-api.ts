@@ -1104,6 +1104,17 @@ export interface PreviewEnvironment {
   page_a11y?: { issues: { kind: string; count: number; first: string | null; impact?: "minor" | "moderate" | "serious" | "critical" | null; help?: string | null }[]; lang: boolean; title: boolean; seo?: string[] };
 }
 
+/** Something that happened to a change besides its pushes and comments (`…/events`). */
+export interface ChangeHistoryEvent {
+  seq: number;
+  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened";
+  at: number;
+  /** Who did it by hand, by name (absent for an agent, the queue, a host). */
+  by?: string;
+  data: { label?: string; from?: string; to?: string; lane?: string };
+  outside?: boolean;
+}
+
 /** A change's revision: what a push (or `revise`) made its head, on which base. */
 export interface ChangeRevision {
   /** From 1. */
@@ -2325,6 +2336,8 @@ export function createCodeApi(
     storeUnstored: (id: string, fingerprint: string, body: { key?: string; environment?: string; path?: string }) =>
       call<UnstoredStored>("POST", `${ch(id)}/unstored/${enc(fingerprint)}/store`, body),
 
+    /** What happened to it besides its pushes and comments, oldest first, 200 a page (`after`: a seq). */
+    changeEvents: (id: string, after?: number) => call<ChangeHistoryEvent[]>("GET", `${ch(id)}/events${after ? `?after=${after}` : ""}`),
     /** Each push's head and base, newest first, 100 a page (`before`: the next page). */
     revisions: (id: string, before?: number) => call<ChangeRevision[]>("GET", `${ch(id)}/revisions${before ? `?before=${before}` : ""}`),
     reviews: (id: string) => call<Review[]>("GET", `${ch(id)}/reviews`),
