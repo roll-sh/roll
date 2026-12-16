@@ -487,7 +487,7 @@ async fn an_apple_device_gets_a_certificate_for_the_key_it_attested() {
     let chain = order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap();
     let pem = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next().unwrap().unwrap();
     let leaf = pem.parse_x509().unwrap();
-    assert_eq!(leaf.public_key().subject_public_key.data.as_ref(), &key.public_key_raw()[..]);
+    assert_eq!(leaf.public_key().subject_public_key.data.as_ref(), key.public_key_raw());
     assert_eq!(leaf.subject().iter_common_name().next().and_then(|c| c.as_str().ok()), Some("C02TEST0001"));
     let san = leaf.subject_alternative_name().unwrap().unwrap().value;
     assert!(matches!(&san.general_names[..], [x509_parser::extensions::GeneralName::OtherName(oid, _)] if oid.to_id_string() == "1.3.6.1.5.5.7.8.3"), "{san:?}");

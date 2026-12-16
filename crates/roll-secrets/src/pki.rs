@@ -1427,6 +1427,7 @@ impl Secrets {
     /// Sign a device's key for its permanent identifier, which ACME's device-attest-01 proved
     /// (acme/attest.rs): recorded as `permanent-identifier:<identifier>`, otherwise as
     /// [`Secrets::sign_read`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sign_device(&self, project: &str, id: &str, public_key: rcgen::SubjectPublicKeyInfo, identifier: &str, source: &str, by: &str, commit: impl FnMut(&code_sql::Conn<'_>, &Signed, i64) -> Result<()>) -> Result<Signed> {
         self.sign_for(project, id, public_key, Subject::Device(identifier), None, source, by, commit)
     }

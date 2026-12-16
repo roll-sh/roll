@@ -228,7 +228,7 @@ fn android(stmt: &Cbor<'_>, e: &Evidence<'_>, policy: DeviceAttest, roots: &Root
         Some(_) => return Err("the device didn't boot verified".into()),
         None => return Err("the attestation has no root of trust".into()),
     }
-    if !hw.ids.iter().any(|v| *v == e.identifier.as_bytes()) {
+    if !hw.ids.contains(&e.identifier.as_bytes()) {
         let none = if hw.ids.is_empty() { " (it attests none: the app needs device ID attestation, which a device owner's app has)" } else { "" };
         return Err(format!("the attestation is of another device: no serial number, IMEI or MEID it attests is {}{none}", e.identifier));
     }
@@ -251,7 +251,7 @@ fn chain<'a>(x5c: &[&'a [u8]], roots: &[Vec<u8>], now: ASN1Time, leaf_dates: boo
     let mut certs = vec![];
     for der in x5c {
         match x509_parser::parse_x509_certificate(der) {
-            Ok((rest, c)) if rest.is_empty() => certs.push(c),
+            Ok(([], c)) => certs.push(c),
             _ => return Err("a certificate in the attestation's x5c doesn't parse".into()),
         }
     }

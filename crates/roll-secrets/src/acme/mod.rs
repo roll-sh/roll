@@ -802,7 +802,7 @@ impl Secrets {
                 let (csr, mut names) = pki::read_csr(&pem).map_err(|e| Problem::new("badCSR", 400, Problem::from(e).detail))?;
                 names.sort();
                 names.dedup();
-                (Csr::Names(csr), names)
+                (Csr::Names(Box::new(csr)), names)
             }
             Some((identifier, attested)) => {
                 let (public, key) = attest::device_csr(&der, identifier).map_err(|m| Problem::new("badCSR", 400, m))?;
@@ -876,7 +876,7 @@ impl Secrets {
         };
         let signed = match (subject, &device) {
             (Csr::Device(public), Some((identifier, _))) => self.sign_device(&live.project, req.ca, public, identifier, "acme", &principal, commit),
-            (Csr::Names(csr), _) => self.sign_read(&live.project, req.ca, csr, names, None, "acme", &principal, commit),
+            (Csr::Names(csr), _) => self.sign_read(&live.project, req.ca, *csr, names, None, "acme", &principal, commit),
             (Csr::Device(_), None) => Err(Error::Internal("a device's CSR on an order for names".into())),
         };
         if let Err(e) = signed {
@@ -1179,7 +1179,7 @@ impl Secrets {
 
 /// What finalize signs: a CSR for names, or a device's attested key.
 enum Csr {
-    Names(rcgen::CertificateSigningRequestParams),
+    Names(Box<rcgen::CertificateSigningRequestParams>),
     Device(rcgen::SubjectPublicKeyInfo),
 }
 
