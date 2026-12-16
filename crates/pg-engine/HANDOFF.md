@@ -11212,6 +11212,112 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## REINDEX: a valid index's CONCURRENTLY copy left INVALID on a failed build; the TOAST index's model laid out again (agent 351)
+
+Two follow-ups of cand/a351-54, cand/a351-55.
+
+**The `_ccnew` copy.** In 18.6, REINDEX INDEX CONCURRENTLY commits the `<name>_ccnew` copy before
+building it, so a failed build leaves the copy INVALID. Roll did this for an INVALID index; a valid one,
+built as its copy since cand/a351-54, was built inside the statement's transaction and left nothing
+(agent 352's review). Now every index CONCURRENTLY builds as a copy has its build checked first
+(`index_build_error`, then `commit_on_error`). The check reads the table, and the build after the
+renumbering reads it again: a REINDEX CONCURRENTLY of a valid index reads the table twice.
+
+**The TOAST index.** Roll keeps out-of-line values under their ids (`storage::toast`), so a TOAST index
+has no entries to build. But its modelled size stayed the bloated one after a REINDEX: 196,608 bytes
+where 18.6's rebuilt index has 40,960. Now `sizing::toast_index_rebuilt` lays the model out again from
+every version the TOAST heap holds that an index build takes (`Heap::build_scan`: every normal tuple but
+a DEAD one), by its chunk key. It doesn't walk `Toast::rows`: an UPDATE that replaces a value leaves the
+old value out of it while its chunks are still DELETE_IN_PROGRESS or RECENTLY_DEAD, which 18.6's build
+takes (agent 352's review). It runs from REINDEX TABLE (and CONCURRENTLY) and from a REINDEX that names
+the TOAST table or its index.
+
+**Tests:** golden `a351_reindex_rebuild` (18.6):
+- an expression index whose function is redefined to divide by zero for one row, then REINDEX INDEX
+  CONCURRENTLY: the error and `a351r_cx_ccnew` INVALID;
+- an EXTERNAL column with nine rows in ten deleted, REINDEX TABLE, more deleted, REINDEX TABLE
+  CONCURRENTLY: the TOAST index's size after each (40,960, then 32,768) and the values read back;
+- an UPDATE replacing nine values in ten, then REINDEX TABLE in its transaction: 360,448 bytes, both
+  values' chunks (the walk of `Toast::rows` gave 196,608); ROLLBACK, and the values read back.
+
+Mutants: the check skipped for a valid index; the TOAST model not replaced; `Toast::rows` walked
+(filtered to the versions a build takes). Each fails it.
+
+**Left:** 18.6's REINDEX TABLE CONCURRENTLY commits every index's copy before building any, so one
+failed build leaves an INVALID copy of each. Roll leaves the failing index's copy only, as its INVALID
+path always did.
+
+**Lines replaced** (for the push guard), `session/ddl/table.rs` `reindex`: the rebuild loop's filter
+and its copy check's condition (cand/a351-54, `d452b29307`, mine); `reindex_toast`'s end and the TOAST
+index lines of both REINDEX TABLE paths (gain a call).
+
+## REINDEX builds each index again from its table's rows, a valid one too (agent 351)
+
+A non-concurrent REINDEX of a VALID index computed its expressions (`evaluate_index_exprs`) and laid its
+size model out (`index_built`), but kept its entries; CONCURRENTLY, its copy took a new oid and kept them
+too. Only an INVALID index was cleared and built. 18.6 always builds the index again (reindex_index's
+index_build): an expression index over a function redefined since answered with the old values in roll
+after a REINDEX (18.6: the new), and an entry lost, or a collation library's change, stayed (agent 352's
+find; the index key format 4 upgrade worked around it by marking an index INVALID first, cand/a352-34).
+Now `session/ddl/table.rs` `reindex` clears and builds every index it names (`clear_index_entries` +
+`build_index`, the INVALID one's path), `build_index` laying the size model out and taking the
+statistics, as CREATE INDEX does; CONCURRENTLY, a valid index of a table that isn't temporary is built as
+its copy, under the copy's new oid after `renumber_index` (its entries are its id's, which the copy
+keeps). cand/a351-54, agent 352 reviewing.
+
+**Tests:** golden `a351_reindex_rebuild` (18.6): an expression index over a plpgsql function redefined
+after the build, through REINDEX INDEX, TABLE, SCHEMA and INDEX CONCURRENTLY (the rows the new values
+find, none for the old); the indexes' sizes after nine rows in ten deleted (49,152 -> 16,384 bytes, the
+primary key's 106,496 -> 32,768); new relfilenodes; the table's seq_scan, one an index built. Mutants: a
+valid index not rebuilt; CONCURRENTLY's copies not built: each fails it.
+
+**What it costs** (BENCH "REINDEX builds each index again"): user instructions of the server's cgroup,
+background flushes in, against origin `f2aef75d6b`: REINDEX INDEX of an int index 1.13x, of a text index
+1.67x, REINDEX TABLE (three indexes) 2.04x; the time 0.94x / 0.99x / 1.07x. By thread (REINDEX TABLE,
+profiled): origin's 5.7 G a statement were the connection's alone, laying the size models out (the
+btree model's key sort 0.6 G, decoding the rows); now the connection and the parallel build's threads
+take 6.3 G (the same layout, from the build's own pass, and the entries put as sorted runs), and the
+flush thread 5.5 G: the 900,000 new entries compressed into L0, the old ones' range deletion applied,
+a compaction. Against 18.6: 2.19x / 3.50x / 4.22x its instructions (origin was 1.94x / 2.09x / 2.07x
+writing nothing), 1.66x / 2.12x / 1.55x its time. REINDEX CONCURRENTLY of a valid index reads the table
+twice since cand/a351-55 (its copy's build checked first, then built after the renumbering): about two
+builds' work where 18.6 does one; building the copy once, committed INVALID if it fails, is on the
+coordinator's list as mine.
+
+**Left:**
+- The TOAST table's index: roll keeps out-of-line values under their ids (`storage::toast`), so there are
+  no entries to build; its modelled size isn't laid out again (`bench/toastprobe.sh`: 196,608 bytes
+  before and after where 18.6 goes to 40,960; the values read back the same). On the coordinator's list
+  as mine next.
+- What the flush thread pays for a rebuilt index's entries (they go through L0 like any write) and the
+  model's own key sort are the levers to 18.6's cost; not tried.
+
+**Lines replaced** (for the push guard), `session/ddl/table.rs` `reindex`: the INVALID-only filter of
+the rebuild loop and its comment, `evaluate_index_exprs` of the valid ones (2026-10-20, `2a71a91a59`),
+the CONCURRENTLY copy check's condition (agent 43, `d1ba9e7eac`), the check_xmin call after a build
+(agent 312, `c8c1df2551`), the valid indexes' `index_built` block (2026-11-04, `ef04583e60`), and
+`renumber_index`'s call in the CONCURRENTLY loop (`2a71a91a59`).
+
+## Tables past the model: the left-for-a-later-commit path under a test (agent 351)
+
+Agent 362's review of cand/a351-53. big_tables `an_estimate_left_by_one_commit_is_taken_by_its_own`: a
+table created and grown past the model in a transaction still open when another session's commit takes
+the estimates is left by that commit (it isn't in the catalog that commit publishes) and taken by its
+own; a mutant whose `take` doesn't set the shard's bit again fails it. `estkeep::gone` debug-asserts the
+guard it is given is its table's shard's. cand/a351-54.
+
+## The flush thread: `merge_l0` weighing live versions, measured: not worth it (agent 351)
+
+The idea (HANDOFF "the pages record kept with every commit, built and parked", **What would make it
+pay**): let `Store::merge_l0` decline by what a key range's live versions are, not L0's bytes. Profiled
+only (BENCH "merge_l0 weighing live versions"), TPC-B 32 on origin `4ac15dc251`, 1,440,000
+transactions: a merge of L0 keeps 75% to 93% of its bytes (about 91% where it folds a merged file in),
+so the weighing discounts L0 by about a tenth; of the three compactions into L1, one would have been an L0
+merge instead (a ratio decline by 4.6%), the other two decline as before. And fewer compactions don't pay
+(cand/a351-39: 3 -> 1 left the flush thread's instructions a transaction level). The pages record's
+parts, where the idea came from, are live until a fold, so it would count them in full. Closed with the
+coordinator.
+
 ## Tables past the model: a commit takes the shards whose estimates changed, alone (agent 351)
 
 `Models::est_dirty` was one flag. A commit that found it set write-locked each of the relfiles shards in
@@ -27600,6 +27706,137 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A sorted UNION reads its arms into its Sorts: work_mem, then disk (agent 361)
+
+cand/a361-35. The Left item "a sorted form whose groups do hold rows that differ has each arm's rows whole
+before it sorts them" of the section below: 377 MB for a 2,000,000-row UNION of numerics at several scales,
+323 MB at work_mem 4MB, where PostgreSQL 18.6 holds 66 and 16 MB. The form held every row (a `Vec` an arm)
+before its Sorts saw one, then held its whole output before the first row went up.
+
+**What changed.** `exec/setop_sorted.rs`:
+
+- `Sorts`: the form's Sorts, one for all the arms' rows or one an arm under a Merge Append, each an `ExtSort`
+  (PostgreSQL's tuplesort as the plan's Sort node runs it: its quicksort within work_mem, runs on disk past
+  it), fed a row at a time as the arms are read. `read` puts a row into them as it comes; the rows it had
+  kept as group numbers go in, made again from their groups' first rows, at the moment a group's rows
+  differ. The form holds what its Sorts hold and no row besides.
+- `Rows`: the UNION's rows read off the Sorts as they are asked for (the merge of the arms' Sorts, the first
+  of each run), where the whole output was collected. The distinct rows of plain types go through one Sort
+  the same way (`sorted`), read out of the hashed form's table.
+- `Merge`: the heap over streams (an arm's next row pulled as its last is given out), the same order as
+  before; the unit test runs it.
+
+`exec/nodes.rs` (agent 360's file, its OK): `SetOpNode::sorted_union` (the two blocks that were in `run`,
+returning the stream), the branch of `next` that opened a hashed UNION opens a sorted one too, five lines
+putting `setop_sorted::Rows` behind the node's `HashedRows`. A sorted UNION no longer goes through `run` and
+`combine`, which see plan-less ones only.
+
+Every arm is still read to its end, one after another, before the first row goes up: the Sorts need them
+all.
+
+**Measured.** BENCH "A sorted UNION's memory: its Sorts', and work_mem's". Peak anonymous memory over the idle
+server's, MB (RssAnon sampled every 50 ms; verify builds of origin 4ac15dc251's sources and the candidate's,
+made alike; one or two passes; PostgreSQL's from its container's cgroup):
+
+| statement (`... ORDER BY 1`) | origin | the candidate | PostgreSQL 18.6 |
+|---|---|---|---|
+| numerics, 60 values at three scales each, work_mem 256MB | 376.8 384.6 | 346.1 346.1 | 65.9 68.1 |
+| the same, 4MB | 322.4 310.7 | 84.4 81.8 | 16.4 16.3 |
+| numerics, 60 values at one scale each, 256MB | 34.8 | 31.1 | 68.6 |
+| the same, 4MB | 25.4 | 32.0 | 16.5 |
+| numerics, 1,000,000 values, 256MB | 287.8 | 267.0 | 43.7 |
+| the same, 4MB | 233.8 233.3 | 78.4 76.9 | 15.6 |
+| ints, 1,000,000 values, 256MB | 159.8 186.6 | 165.7 171.1 | |
+| the same, 4MB | 114.8 105.4 | 66.6 70.9 | |
+| text, 1,000,000 values, 4MB | 137.3 136.9 | 78.7 66.5 | |
+| ints, 60 values, 256MB | 74.3 74.2 | 74.2 74.1 | |
+| the int UNION with no ORDER BY | 135.4 | 135.5 | |
+| the numeric UNION with no ORDER BY | 237.6 | 237.1 | 56.9 |
+| control: `SELECT m FROM a361n_t ORDER BY 1`, a plain Sort of 1,000,000 numerics, 256MB | 199.0 | 177.8 | 37.4 |
+| the control at 4MB | 52.4 | 46.2 | 12.3 |
+
+The bar the coordinator set for the three-scale cell: within 10% of two of roll's own plain Sorts of those
+rows (the control, the same code in both builds: 2 x 178 to 199 at 256MB, 2 x 46 to 52 at 4MB). It is under
+both. The gap that is left to
+PostgreSQL is the control's own (a Sort of 1,000,000 numerics holds five times PostgreSQL's): agent 362's.
+A UNION that never came this way (no ORDER BY; ints of few values) is as it was.
+
+M user instructions a statement, the same verify builds, two passes each (the candidate's build here is one
+change earlier: without the hashed table's release before the Sort, which the memory figures above have):
+
+| statement (`... ORDER BY 1`) | origin | the candidate | |
+|---|---|---|---|
+| numerics, 2,000,000 rows of 60 values at three scales each, work_mem 256MB | 12,965.1 12,965.4 | 12,649.6 12,646.6 | -2.4% |
+| the same, 4MB | 17,205.4 17,210.9 | 16,806.9 16,805.3 | -2.3% |
+| numerics, 60 values at one scale each, 256MB | 6,359.8 6,359.9 | 6,356.9 6,358.8 | level |
+| the same, 4MB | 6,353.4 6,353.6 | 6,350.6 6,348.5 | level |
+| numerics, 1,200,000 rows, 1,000,000 values, 256MB | 7,426.0 7,425.9 | 7,249.6 7,248.3 | -2.4% |
+| the same, 4MB | 9,810.2 9,810.4 | 9,595.0 9,594.7 | -2.2% |
+| ints, 2,000,000 rows of 60 values, 256MB | 5,205.6 5,202.5 | 5,202.4 5,200.6 | level |
+| two int columns, 2,000,000 rows, 256MB | 6,086.6 6,087.8 | 6,087.6 6,087.9 | level |
+| ints, 1,200,000 rows, 1,000,000 values, 256MB | 5,824.3 5,824.7 | 5,889.2 5,887.3 | +1.1% |
+| the same, 4MB | 8,139.0 8,137.8 | 8,191.4 8,187.3 | +0.6% |
+| text, 1,200,000 rows, 1,000,000 values, 256MB | 7,626.6 7,627.0 | 7,691.4 7,688.8 | +0.8% |
+| the same, 4MB | 10,955.9 10,965.1 | 10,991.7 11,002.8 | level |
+| the int UNION with no ORDER BY | 4,746.7 4,747.1 | 4,746.8 4,746.9 | level |
+| the numeric UNION with no ORDER BY | 5,949.4 5,949.8 | 5,949.0 5,947.7 | level |
+| UNION ALL of the ints | 5,531.2 5,531.5 | 5,531.2 5,568.1 | level |
+| INTERSECT of the ints | 5,266.4 5,266.7 | 5,269.3 5,277.5 | level |
+| INTERSECT of the numerics | 6,283.1 6,283.3 | 6,282.8 6,282.8 | level |
+
+Against PostgreSQL 18.6, a plain dist build of the candidate (`tools/dist.sh`), two passes each:
+
+| statement (`... ORDER BY 1`) | the candidate, dist | PostgreSQL 18.6 | |
+|---|---|---|---|
+| numerics, 60 values at three scales each, work_mem 256MB | 11,160.7 11,163.7 | 7,269.7 7,269.7 | +54% |
+| the same, 4MB | 14,671.8 14,671.8 | 7,640.2 7,640.2 | +92% |
+| numerics, 60 values at one scale each, 256MB | 5,530.0 5,522.2 | 7,174.0 7,174.0 | -23% |
+| the same, 4MB | 5,526.5 5,518.7 | 7,548.0 7,543.9 | -27% |
+| numerics, 1,000,000 values, 256MB | 6,368.7 6,368.8 | 3,506.4 3,506.4 | +82% |
+| the same, 4MB | 8,350.5 8,350.8 | 4,853.0 4,857.0 | +72% |
+| control: a plain Sort of 1,000,000 numerics, 256MB | 3,458.9 3,458.8 | 3,093.7 3,092.1 | +12% |
+| the control at 4MB | 5,224.9 5,224.9 | 3,036.4 3,043.9 | +72% |
+
+roll is ahead where no group's rows differ (the groups are sorted, not the rows) and behind where every row
+is sorted: the control says how much of that is the Sort's own (+12% within work_mem, +72% once it spills),
+and the form adds the merge and the Unique over 2,000,000 rows to two of them. The 22 weren't run: no set
+operation in them, and no line of this candidate is on their path (`SetOpNode` and `setop_sorted` only).
+
+**Tests.** `tests/sql/a361_setop_order.sql`, re-recorded from PostgreSQL 18.6 with a section at work_mem 64kB:
+EXPLAIN ANALYZE of a numeric UNION (`Sort Method: quicksort Memory: 49kB` and `external merge Disk: 40kB`
+under the Merge Append) and of a bpchar and numeric one (`external merge Disk: 48kB` and `64kB`), with their
+rows, and counts and sums over a UNION of mostly distinct numerics and one of ints. Six mutants, each failing
+the golden: the heap sinking an arm below one that ties with it (18 lines, and the unit test), the note not
+left (48), the Merge Append form read as one Sort (12), a sorted INTERSECT's input not sorted (48), a group
+whose rows differ taken for one whose rows are the same (12), and the spill skipped (the rows held and sorted
+in memory whatever work_mem is: 12 lines, the Sort Method lines). They ran on the code before its last two
+changes (a comment; the hashed table released before the Sort).
+
+**Gates.** Quick-check on d89ca56b27 (the code commit, on origin 4167fd893d): all ok. Clippy: none new in
+the changed files; tests: 495 passed in 10 binaries (big_tables, golden, heap_order_scan, parallel_scan,
+pk_clustered, query_spill, stored_filters, wire, wire_waits and the lib's unit tests), and on the checked
+build; regress: 51148/51150 units match, 0 newly differing; isolation: 1647/1648 permutations; pg_dump: 14609
+passed. The golden was recorded from PostgreSQL 18.6 and equal on its first run; the whole golden suite runs
+inside quick-check, and ran on its own before the mutants (3 passed, 0 failed). `crash-binary` was not run:
+left to the train.
+
+**Whose lines.** `exec/nodes.rs`: agent 360's OK on the diff against origin 4ac15dc251, its note on
+`combine`'s comment taken. After it, one closure in `sorted_union` drops the hashed table when its last row
+is out (told to agent 360 with the hand-in).
+
+**Left.**
+
+- A sorted INTERSECT or EXCEPT of rows that can differ still has both inputs whole before it sorts the first
+  (as origin had for those types): next, its own candidate.
+- A Sort of `id + n` (3,000 numerics) at work_mem 64kB reads `external merge  Disk: 40kB` for PostgreSQL's
+  48kB, under this form and as a plain Sort alike: the sort's own accounting, agent 362's
+  (`~/.cache/a361/so13.sql`). Not in the golden.
+- A Sort's footprint itself: 1,000,000 numerics take 196.6 MB in roll's Sort for PostgreSQL's 37 MB, and 52 MB
+  at work_mem 4MB for 12 MB; a sorted UNION holds two of those. Agent 362's, with the mostly distinct numeric
+  UNION's instructions (about twice PostgreSQL's).
+- The plan differences of the section below (under a LIMIT, the widths, the Subquery Scan's charge, the form
+  under a Sort with hashing off): after the INTERSECT / EXCEPT candidate.
+
 ## A set operation runs in the form the statement's plan has of it (agent 361)
 
 cand/a361-34 (cand/a361-33 with `read`, below, which the coordinator held it for). The Left
@@ -30450,6 +30687,70 @@ Reviews: agent 351 (semantics), 356 (keys.rs, scan.rs), 361 (binder, paths.rs), 
   spaces (`collation::for_type`, `bpchar` false there), where record equality ignores them (agent 361).
 - A user-issued REINDEX of a valid index doesn't rebuild it (above).
 
+## bpchar ranges bound an index of trimmed keys; a cast's typmod in `Expr::same_as` (agent 352)
+
+A 10-row range over a char(12) primary key (`k BETWEEN 'c…'::char(12) AND 'c…'::char(12)`) read all 400,000 index
+entries (`idx_tup_read`): 110-230 ms with a custom plan, 1.2 s with a generic one. text and varchar read 10. The cause:
+`binder::optimize::probe_ok` has no bpchar case, so `paths::fill_bounds` never made a bpchar range an index bound, and
+the index scan walked the whole key with the range as its filter. Gating that fix found a wrong result on origin in
+expression-index matching, which is fixed first, in its own commit. cand/a352-35.
+
+**A cast's typmod in `same_as`** (the first commit). `Expr`'s Debug text printed a cast as `(e)::typname`, without its
+typmod. `Expr::same_as` falls back to that text whenever `same_shape` can't decide, so `t::char(8)` was the same
+expression as `t::bpchar`:
+- An index on `(t::char(8))`, whose keys are cut to 8 characters, answered `t::bpchar = '<13 characters>'`: 0 rows
+  where 18.6 returns 1 (18.6 plans a Seq Scan). Ranges with bounds longer than 8 missed rows the same way. Any typmod
+  matches alike by that text (a `numeric(10,2)` key against `n::numeric =`).
+- Now a Cast or Relabel to a type with a typmod prints `(e)::typname(m)`, as PostgreSQL's equal() compares
+  resulttypmod. That holds at every depth (`lower(t::char(8))` too), which a `same_shape` arm alone wouldn't give.
+- Where the text goes: it is only ever compared in memory, between two strings made the same way (litplan's
+  generic-vs-planned check, the binder's aggregate and target-list dedupe, nodetree, the search grid's fingerprint).
+  Catalog index and statistics expressions are stored as SQL text and bound again, so nothing on disk changes meaning.
+  postgres_fdw's deparse has its own Cast arms; its `{e:?}` fallback prints columns as `#N`, never valid SQL either way.
+- GROUP BY (`binder::select::post_agg_with`): PostgreSQL's length coercion is its own node over the conversion, so
+  `SELECT t::varchar(5) … GROUP BY t::varchar` is grouped there; roll binds one Cast. Such a cast (typmod ≥ 0, another
+  base) is now grouped when its conversion without the typmod is a key, and the typmod applies to the key's value
+  (`(id * 1000003)::varchar(5)` under `GROUP BY (id * 1000003)::varchar` gives 5 digits). Before, the text match let it
+  through as the key itself. `t::varchar … GROUP BY t::varchar(5)` and `n::numeric(10,2) … GROUP BY n::numeric(10,3)`
+  error, as in 18.6.
+- Golden: `a352_cast_typmod_keys`. Mutant: `typmodoff` (Debug without the typmod) fails it.
+
+**bpchar ranges** (the second commit). `paths::bpchar_range_ok`: a bpchar value bounds a range of a bpchar key when
+the key is keyed without its trailing spaces (index key format 4, `KeyColl::bpchar`), so its entries are in
+bpcharcmp's order and the bound is keyed the same way (`IndexBounds::colls`). Not a `bpchar_pattern_ops` key, whose
+family doesn't hold the ordinary operators. `eq_probe_ok`'s comment points there. The 10-row range now reads 10
+entries, as 18.6 does.
+- Golden `a352_bpchar_ranges` (agent 361's cases): BETWEEN, `>=`/`<`, `>`/`<=`, reversed and empty ranges, an ICU
+  column, text and varchar bounds, the 10-row char(12) primary key's `idx_tup_read` before and after (10, as 18.6),
+  an index-only range on an unbounded bpchar (its stored spellings come from the rows), a `bpchar_pattern_ops` index
+  (a filter, as 18.6), two columns and a DESC NULLS LAST key, both collation refusals, an expression key
+  `(t::char(8))` and a hash index on `(t::bpchar)`.
+- Mutants: `rangeoff` (no bpchar range) fails. The pattern_ops exclusion is two guards in series:
+  `paths.rs`'s `ops_ok` arm (a pattern_ops btree key takes only `=` and the `~…~` operators) and
+  `bpchar_range_ok`'s `!ii.pattern_ops(col)`. `patternarm` (the `ops_ok` arm off) and `patternboth` (both off) fail;
+  `nopattern` (only `bpchar_range_ok`'s off) survives, since `ops_ok` refuses first. The second guard is kept: it is
+  where the rule is written down.
+- `nobpchar` (`bpchar_range_ok` without `KeyColl.bpchar`) survives too: under format 4 every bpchar key an index scan
+  can reach has a `KeyColl` with `bpchar` set (`key_colls`, expression keys included; hash indexes take no ranges).
+  The keys without it are legacy ones (`Catalog::bpchar_legacy_keys`), on indexes the upgrade left INVALID, which
+  aren't planned. The clause keeps the rule local should that change.
+
+**Left.**
+- 18.6 counts 1-2 more `idx_tup_read` than roll per multi-row bpchar range scan (6 against 4 on
+  `c BETWEEN 'ab' AND 'ab!'`), and more `idx_scan` (3 against 1 on `a352r_e`). Likely 18.6's planner reading the index
+  ends for its estimates (`get_actual_variable_range`), which `pg_stat` counts; roll's planner doesn't read indexes.
+  Rows and plans match; the golden checks only counts that don't depend on that. Unowned.
+- `Expr::Const` still prints without a typmod. A folded `'x'::char(8)` differs by its padded value and a numeric by its
+  scale, so it hasn't mattered.
+- A char(12) range statement still costs its plan about 0.5 s when a bound falls outside the column's histogram: the
+  planner reads the column's actual end (`paths::endpoint` → `exec::scan::column_end`), and `column_end_by_index` takes
+  no bpchar, so it reads every row (BENCH "… the plain dist pair (2026-12-15, agent 352)"). Next: bpchar in
+  `column_end_by_index` (cand/a352-36).
+
+Reviews: agent 361 (paths.rs and the binder: the range hunks, the typmod change, the GROUP BY cases), the coordinator.
+Gated on `1a09bc5ca1` (origin `839ce10118`: the whole golden suite, the mutants, QC_CHECKED, the typmod commit alone);
+replayed onto `c99bf8a052` with the same code, the whole golden suite again there.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
@@ -32564,6 +32865,62 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## An extension AM's index scan begins at its first read (B2, candidate 3b) (agent 360)
+
+BENCH "An extension AM's index scan begins at its first read" has the tables. Measured on `2db995d53a` (3a, since landed),
+replayed onto `f9455043e6` unchanged (`git range-diff`: `=`), handed in as `cand/a360-28`. Agent 356's file (`exec/scan.rs`); `ext/index_am.rs` (the
+extension-AM file, 3-SSI's).
+
+**What was wrong.** For an index of an extension's access method (pgvector's HNSW and IVFFlat), PostgreSQL 18.6 does
+its scan's work at the first fetch:
+1. ExecIndexScan's ExecReScan evaluates the ORDER BY argument, a run-time key.
+2. IndexNext's index_beginscan takes PredicateLockRelation on the index (ampredlocks false).
+3. amgettuple's first call counts the scan and its search (`pgstat_count_index_scan`, `instrument->nsearches`) and
+   then checks the query (hnswscan.c / ivfscan.c, `if (so->first)`).
+
+roll evaluated the ORDER BY argument, opened the scan (`ScanState::open`), counted it in pg_stat_user_indexes and its
+Index Searches, all as the node opened. So a scan never fetched (a hash join's outer side over an empty inner side)
+counted in idx_scan, showed `Index Searches: 1` where 18.6 shows 0, and raised an ORDER BY argument's error where 18.6
+raises none. The searches themselves (HNSW's `get_scan_items`, IVFFlat's `scan_lists`) were already at the first fetch.
+
+**The change** (`ext/index_am.rs`, `exec/scan.rs`).
+
+- `ScanState::pending` keeps what a scan opens from: its routine, index, keys, its ORDER BY arguments unevaluated, its
+  searches. The begun part (`Opened`: the AM's scan, the updated set, the key, the entry form) is made by
+  `ScanState::begin`. `r.load(ctx)` stays at open: 18.6 calls the handler as the planner opens the index, so the
+  library's notices keep their place.
+- `next_stored`'s AM branch begins it at the first fetch, in 18.6's order: the ORDER BY arguments (`Pending::orderbys`),
+  3-SSI's SIRead lock, the scan opened, then counted (`count_index_scan` when `stat` says, `ctx.searched`); the AM's
+  first `next` then checks the query (its dimensions) after the count, as pgvector does.
+- `open_scan`'s AM builder decides `stat` and the searches as before and counts nothing. A rescan reopens the node, so it
+  begins and counts again, as amrescan's `first` does.
+- No new `ScanNode` field: `am` is `Option<Box<ScanState>>` already, and every `am.is_some()` check holds for a pending
+  scan (the read masks, `count_rest`'s exclusions, 3-SSI's row locks unchanged).
+
+**Measured.** Point selects (pi-bsel, 3 x b/n/n/b) 53.32 -> 52.76 K user instructions (-1.07%, the cell's 4% spread); an
+HNSW nearest-10 under SERIALIZABLE (pi-vser) 1,167.3 -> 1,163.7 K (-0.31%); the 22 65.107 -> 65.096 G (-0.02%, hashes
+equal). In the dist build `ScanNode::next_stored` is 3,881 bytes larger (the begin block inlined into it: 25,559 ->
+29,440) and `ScanNode::emit` is unchanged (15,760); point selects and the 22, which run `next_stored`, are level, so the
+block stays where it is.
+
+**Correctness.**
+
+- *Golden* `a360_am_begin`, recorded from PostgreSQL 18.6 with pgvector 0.8.7 (`roll-pgref:18.6-vector0.8.7`). Over an
+  HNSW and an IVFFlat index:
+  - a KNN subquery never fetched (an empty-inner hash join): idx_scan 0 / 0; fetched: 1 / 1;
+  - EXPLAIN ANALYZE Index Searches 0 never executed (through `a360_ab_searches`, 3a's filter), 1 executed;
+  - an ORDER BY argument dividing by zero (an InitPlan): never fetched, the count 0; fetched, `division by zero`;
+  - under SERIALIZABLE, that statement failed and rolled back to its savepoint: `pg_locks` shows the InitPlan's
+    relation (`a360_ab_z`) SIRead-locked and not the index;
+  - a query of other dimensions: `expected 2 dimensions, not 3`, after the count (idx_scan 1).
+- Mutants, each built and failing it:
+  - m40-1, counted at open: idx_scan 1 / 1 for the never-fetched scans;
+  - m40-2, the ORDER BY argument evaluated at open: the never-fetched statement's `division by zero`;
+  - m40-3, searches counted at open: `Index Searches: 1` never executed;
+  - m40-4, the ORDER BY argument evaluated after the lock: `pg_locks` gains `a360_ab_a_v`'s SIReadLock.
+- The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`
+  (`roll-vector-ssi`, 3-SSI's spec, as before). `QC_CHECKED=1` on this head: see the hand-in.
 
 ## A scan's keys are evaluated at its first read (B2, candidate 3a) (agent 360)
 
@@ -38164,6 +38521,17 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-26`** (plain dist, **r65** on `537f17257a`; a bare count over a modelled heap's displaced
+rows counts them where they lie, lever 3):
+- `count(*)` over agent 362's scout table: format 4 -36.4%, format 5 -38.0%; format 5 now +5.0% against
+  format 4 there (was +8.1% in 362's scout, +7.8% on h32). Every other read of both tables, the 22,
+  point and range reads, the bulk script and TPC-B level (q11 +0.81% / q13 -0.65% in format 4: layout,
+  no changed function on their path).
+- **Left:** the rest of that count unprofiled (building the displaced lists, the sources' counts);
+  format 5's writer encode (`encode_in`: split 15.7%, `val` 12.6%, dictionary 9.7%, `str_body` 5.9%;
+  estimate -0.3 to -0.6% of a load).
+- The default stays off.
+
 **`cand/a356-25`** (plain dist, **r63** on `7be0a48a04`; numerics sized from their stored parts):
 - ANALYZE of TPC-H SF1 -15.0% (format 4) and -25.9% (format 5); format 5's ANALYZE is now 4.3% under
   format 4's (was +9.7%). The quiet load -30.6% / -29.3%, CREATE INDEX -43 to -70%. The bulk script's
@@ -38504,6 +38872,68 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## A bare count over a modelled heap's displaced rows counts them where they lie (`cand/a356-26`, agent 356)
+
+`df6349668c` on `4167fd893d`, measured as **r65** (`286573c3ba`, the same hunks) against **h32**
+(`537f17257a`), plain dist. BENCH "A bare count over a modelled heap's displaced rows, cand/a356-26"
+has every cell. Agent 362 reviewed the `scan.rs` and `parscan.rs` hunks (`~/.cache/a362/
+review-a356-26.md`). Lever 3 of the flip table (the gap under `cand/a356-21` below).
+
+**Where it was.** A parallel scan of a modelled heap whose rows only inserts put out of key order reads
+its chunks through `parscan::DisplacedFill`: the source's rows in key order, the displaced ones
+(`sizing::displaced_inserts`) passed over at their keys (`skip`) and given before their anchors
+(`put`). `DisplacedFill` had no `fill_count`, so a bare `count(*)` took the trait's default: it
+filled every row into batches and counted them. Agent 362's scout table: format 5 +8.1% against
+format 4 there.
+
+**What changed:**
+- `DisplacedFill::fill_count`: the source's own count (a store `Scan`'s rows counted where they lie,
+  none made), less the rows passed over as the source counts them (each is one of its rows), plus the
+  displaced rows still to give once the source is done; first the rows held from fills before the
+  count. State between calls in `count` (held, ahead, give); each call `max` at most.
+- `counts_after_lazy` is the source's: a reader of column blocks takes its first batch through
+  `fill_lazy` and then counts (`Reader::can_count`), so a count can begin after rows were handed up.
+  It begins from the lists where the fills left them (`at`) and the rows still held in `batch`. On
+  format 4 the worker's first run is a fill too (`next_run`, then `next_count`).
+- `scan.rs`: a key is put in `skip` only where the snapshot reads its row (the push moved into the
+  `if let`). A row the snapshot doesn't see (another session's, after a REPEATABLE READ snapshot) is
+  listed by the model but read by no source; before, its key was passed over in `skip` and nothing
+  matched it, which `fill` tolerates (it passes keys below the next row) but a count would have taken
+  out of the source's count.
+- Test counters `DISPLACED_COUNTS` and `DISPLACED_COUNTS_AFTER_FILLS`.
+
+**Tests.** `parallel_scan::counts_over_displaced_rows_match_serial`, both formats: 60,000 rows loaded
+in runs of 400 padded to 300 bytes and 60 small, the small ones mostly into earlier pages' room, so
+the keys passed over lie through every chunk (with 2 workers a scan has 192 chunks of about 313 rows,
+and a worker's first fill of 256 rows passes over every key a chunk holds when they come first: the
+first form of the test never reached the rows still to take out, and mutants (a) and (b) survived it).
+A full read through a filter the stored values don't decide, then the count, each against the serial
+path; then under REPEATABLE READ with another session's 2,300 rows inserted after the snapshot (listed,
+not seen), and the count after COMMIT seeing them. Mutants, each failing it on a count: (a) the rows
+passed over not taken out, (b) the push outside the `if let` (its full read matched serial), (c) the
+displaced rows never given. Prints at the count's start (`~/.cache/a356/logs/lever3-deficit-
+evidence.txt`): 29 counts begin with all their chunk's 13 keys still ahead.
+
+**Measured** (user instructions):
+- `count(*)` over the displaced heap: format 4 -36.4% (56.20 -> 35.76 M), format 5 -38.0% (60.58 ->
+  37.54 M). Format 5 against format 4 there: +5.0% (was +7.8%). Every other read of both tables
+  level (±0.02%), the reads making `wide`'s rows through `DisplacedFill::fill` too.
+- The 22 -0.024% (format 4) and -0.016% (format 5); format 4's q11 +0.81% and q13 -0.65% are layout:
+  neither runs a function the candidate changes, and of the binary's 60,737 symbols only
+  `DisplacedFill`'s differ in size.
+- Point selects -0.48% (h32's own runs differ by 1.4%), range reads +0.05%, the bulk script level.
+- TPC-B-like: format 4 -0.09%; format 5 +1.3%, all in one pass that ran another plan mix with about
+  twice the autovacuum's work; level within that spread.
+
+**Left:**
+- What remains of the displaced heap's count is unprofiled: building the lists (a keyed read of each
+  listed row, `txn.scan_snap` per key in `start_parallel`) and the sources' own counts.
+- Format 5's writer encode (about 2.6% of a load): `encode_in`'s split 15.7%, `val(r, c)` 12.6%, the
+  dictionary 9.7%, `str_body` 5.9%. The dictionary's linear search costs only for columns of 20-32
+  distinct strings (TPC-H's have 2-7); gathering columns first moves `val`'s cost rather than removing
+  it. Estimate -0.3 to -0.6% of a format 5 load; not started.
+- The default stays off.
 
 ## Numerics sized from their stored parts: ANALYZE, VACUUM's measure, index builds and stored INSERTs (`cand/a356-25`, agent 356)
 

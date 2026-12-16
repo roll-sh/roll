@@ -1,0 +1,1383 @@
+> CREATE TABLE a352r_t (id int, c char(6), b bpchar, i bpchar COLLATE "en-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO a352r_t VALUES (1, 'ab', 'ab', 'ab'), (2, 'ab  ', 'ab  ', 'ab  '), (3, E'ab\x01', E'ab\x01', E'ab\x01'),
+>   (4, 'ab!', 'ab!', 'ab!'), (5, 'a', 'a', 'a'), (6, 'b', 'b ', 'B'), (7, '', '', ''), (8, 'abc', 'abc   ', 'ABC'),
+>   (9, 'aa', 'aa', 'Ab')
+-- INSERT 0 9
+
+> INSERT INTO a352r_t SELECT 100 + g, 'k' || g, 'k' || g || repeat(' ', g % 3), 'k' || g FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> CREATE INDEX a352r_c ON a352r_t (c)
+-- CREATE INDEX
+
+> CREATE INDEX a352r_b ON a352r_t (b)
+-- CREATE INDEX
+
+> CREATE INDEX a352r_i ON a352r_t (i)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352r_t
+-- VACUUM
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352r_t WHERE c BETWEEN 'ab' AND 'ab!'
+QUERY PLAN:text
+Index Scan using a352r_c on a352r_t
+  Index Cond: ((c >= 'ab'::bpchar) AND (c <= 'ab!'::bpchar))
+-- EXPLAIN
+
+> SELECT id FROM a352r_t WHERE c BETWEEN 'ab' AND 'ab!' ORDER BY id
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352r_t WHERE b >= 'ab' AND b < 'ab!'
+QUERY PLAN:text
+Index Scan using a352r_b on a352r_t
+  Index Cond: ((b >= 'ab'::bpchar) AND (b < 'ab!'::bpchar))
+-- EXPLAIN
+
+> SELECT id FROM a352r_t WHERE b >= 'ab' AND b < 'ab!' ORDER BY id
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> SELECT id FROM a352r_t WHERE b > 'ab' AND b <= 'abc' ORDER BY id
+id:int4
+3
+4
+8
+-- SELECT 3
+
+> SELECT id FROM a352r_t WHERE b > 'ab  ' AND b < 'b' ORDER BY id
+id:int4
+3
+4
+8
+-- SELECT 3
+
+> SELECT id FROM a352r_t WHERE c >= 'a' AND c < 'ab' ORDER BY id
+id:int4
+5
+9
+-- SELECT 2
+
+> SELECT id FROM a352r_t WHERE c <= 'aa ' ORDER BY id
+id:int4
+5
+7
+9
+-- SELECT 3
+
+> SELECT id FROM a352r_t WHERE b BETWEEN 'k10' AND 'k12' ORDER BY id
+id:int4
+110
+111
+112
+200
+201
+202
+203
+204
+205
+206
+207
+208
+209
+210
+211
+212
+213
+214
+215
+216
+217
+218
+219
+1100
+1101
+1102
+1103
+1104
+1105
+1106
+1107
+1108
+1109
+1110
+1111
+1112
+1113
+1114
+1115
+1116
+1117
+1118
+1119
+1120
+1121
+1122
+1123
+1124
+1125
+1126
+1127
+1128
+1129
+1130
+1131
+1132
+1133
+1134
+1135
+1136
+1137
+1138
+1139
+1140
+1141
+1142
+1143
+1144
+1145
+1146
+1147
+1148
+1149
+1150
+1151
+1152
+1153
+1154
+1155
+1156
+1157
+1158
+1159
+1160
+1161
+1162
+1163
+1164
+1165
+1166
+1167
+1168
+1169
+1170
+1171
+1172
+1173
+1174
+1175
+1176
+1177
+1178
+1179
+1180
+1181
+1182
+1183
+1184
+1185
+1186
+1187
+1188
+1189
+1190
+1191
+1192
+1193
+1194
+1195
+1196
+1197
+1198
+1199
+1200
+1201
+1202
+1203
+1204
+1205
+1206
+1207
+1208
+1209
+1210
+1211
+1212
+1213
+1214
+1215
+1216
+1217
+1218
+1219
+1220
+1221
+1222
+1223
+1224
+1225
+1226
+1227
+1228
+1229
+1230
+1231
+1232
+1233
+1234
+1235
+1236
+1237
+1238
+1239
+1240
+1241
+1242
+1243
+1244
+1245
+1246
+1247
+1248
+1249
+1250
+1251
+1252
+1253
+1254
+1255
+1256
+1257
+1258
+1259
+1260
+1261
+1262
+1263
+1264
+1265
+1266
+1267
+1268
+1269
+1270
+1271
+1272
+1273
+1274
+1275
+1276
+1277
+1278
+1279
+1280
+1281
+1282
+1283
+1284
+1285
+1286
+1287
+1288
+1289
+1290
+1291
+1292
+1293
+1294
+1295
+1296
+1297
+1298
+1299
+-- SELECT 223
+
+> SELECT id FROM a352r_t WHERE c BETWEEN 'b' AND 'a' ORDER BY id
+id:int4
+-- SELECT 0
+
+> SELECT count(*) FROM a352r_t WHERE b > 'zzz'
+count:int8
+0
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352r_t WHERE i BETWEEN 'ab' AND 'abd'
+QUERY PLAN:text
+Index Scan using a352r_i on a352r_t
+  Index Cond: ((i >= 'ab'::bpchar) AND (i <= 'abd'::bpchar))
+-- EXPLAIN
+
+> SELECT id FROM a352r_t WHERE i BETWEEN 'ab' AND 'abd' ORDER BY id
+id:int4
+1
+2
+3
+4
+8
+9
+-- SELECT 6
+
+> SELECT id FROM a352r_t WHERE i > 'A' AND i < 'b' ORDER BY id
+id:int4
+1
+2
+3
+4
+8
+9
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352r_t WHERE c >= 'ab'::text AND c < 'ab!'::text
+QUERY PLAN:text
+Seq Scan on a352r_t
+  Disabled: true
+  Filter: (((c)::text >= 'ab'::text) AND ((c)::text < 'ab!'::text))
+-- EXPLAIN
+
+> SELECT id FROM a352r_t WHERE c >= 'ab'::text AND c < 'ab!'::text ORDER BY id
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> SELECT id FROM a352r_t WHERE c BETWEEN 'ab'::varchar AND 'ab!'::varchar ORDER BY id
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> SELECT id FROM a352r_t WHERE b >= 'ab  '::text AND b <= 'ab  '::text ORDER BY id
+id:int4
+-- SELECT 0
+
+> CREATE TABLE a352r_k (k char(12) PRIMARY KEY, v int)
+-- CREATE TABLE
+
+> INSERT INTO a352r_k SELECT 'c' || lpad(g::text, 8, '0'), g FROM generate_series(1, 5000) g
+-- INSERT 0 5000
+
+> VACUUM (ANALYZE) a352r_k
+-- VACUUM
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_tup_read AS before FROM pg_stat_user_indexes WHERE indexrelname = 'a352r_k_pkey'
+before:int8
+0
+-- SELECT 1
+
+> SELECT sum(v) FROM a352r_k WHERE k BETWEEN 'c00002000'::char(12) AND 'c00002009'::char(12)
+sum:int8
+20045
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_tup_read AS after FROM pg_stat_user_indexes WHERE indexrelname = 'a352r_k_pkey'
+after:int8
+10
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT b, octet_length(b) FROM a352r_t WHERE b BETWEEN 'ab' AND 'ab!'
+QUERY PLAN:text
+Index Only Scan using a352r_b on a352r_t
+  Index Cond: ((b >= 'ab'::bpchar) AND (b <= 'ab!'::bpchar))
+-- EXPLAIN
+
+> SELECT b, octet_length(b) FROM a352r_t WHERE b BETWEEN 'ab' AND 'ab!' ORDER BY octet_length(b), b
+b:bpchar | octet_length:int4
+ab | 2
+ab | 3
+ab! | 3
+ab   | 4
+-- SELECT 4
+
+> CREATE TABLE a352r_p (id int, b bpchar)
+-- CREATE TABLE
+
+> INSERT INTO a352r_p SELECT g, 'p' || g FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE INDEX a352r_p_b ON a352r_p (b bpchar_pattern_ops)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352r_p
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352r_p WHERE b BETWEEN 'p10' AND 'p11'
+QUERY PLAN:text
+Seq Scan on a352r_p
+  Disabled: true
+  Filter: ((b >= 'p10'::bpchar) AND (b <= 'p11'::bpchar))
+-- EXPLAIN
+
+> SELECT count(*) FROM a352r_p WHERE b BETWEEN 'p10' AND 'p11'
+count:int8
+112
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read FROM pg_stat_user_indexes WHERE indexrelname = 'a352r_p_b'
+idx_scan:int8 | idx_tup_read:int8
+1 | 2000
+-- SELECT 1
+
+> CREATE TABLE a352r_m (a int, b bpchar, d bpchar)
+-- CREATE TABLE
+
+> INSERT INTO a352r_m SELECT g % 10, 'm' || (g / 10) || repeat(' ', g % 2), CASE WHEN g % 7 = 0 THEN NULL ELSE 'd' || g END FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> CREATE INDEX a352r_m_ab ON a352r_m (a, b)
+-- CREATE INDEX
+
+> CREATE INDEX a352r_m_d ON a352r_m (d DESC NULLS LAST)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352r_m
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a352r_m WHERE a = 3 AND b BETWEEN 'm10' AND 'm20'
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using a352r_m_ab on a352r_m
+        Index Cond: ((a = 3) AND (b >= 'm10'::bpchar) AND (b <= 'm20'::bpchar))
+-- EXPLAIN
+
+> SELECT count(*) FROM a352r_m WHERE a = 3 AND b BETWEEN 'm10' AND 'm20'
+count:int8
+112
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT d FROM a352r_m WHERE d > 'd2990' ORDER BY d DESC
+QUERY PLAN:text
+Sort
+  Sort Key: d DESC
+  ->  Index Only Scan using a352r_m_d on a352r_m
+        Index Cond: (d > 'd2990'::bpchar)
+-- EXPLAIN
+
+> SELECT d FROM a352r_m WHERE d > 'd2990' ORDER BY d DESC
+d:bpchar
+d999
+d998
+d997
+d996
+d995
+d993
+d992
+d991
+d990
+d99
+d989
+d988
+d986
+d985
+d984
+d983
+d982
+d981
+d979
+d978
+d977
+d976
+d975
+d974
+d972
+d971
+d970
+d97
+d969
+d968
+d967
+d965
+d964
+d963
+d962
+d961
+d960
+d96
+d958
+d957
+d956
+d955
+d954
+d953
+d951
+d950
+d95
+d949
+d948
+d947
+d946
+d944
+d943
+d942
+d941
+d940
+d94
+d939
+d937
+d936
+d935
+d934
+d933
+d932
+d930
+d93
+d929
+d928
+d927
+d926
+d925
+d923
+d922
+d921
+d920
+d92
+d919
+d918
+d916
+d915
+d914
+d913
+d912
+d911
+d909
+d908
+d907
+d906
+d905
+d904
+d902
+d901
+d900
+d90
+d9
+d899
+d898
+d897
+d895
+d894
+d893
+d892
+d891
+d890
+d89
+d888
+d887
+d886
+d885
+d884
+d883
+d881
+d880
+d88
+d879
+d878
+d877
+d876
+d874
+d873
+d872
+d871
+d870
+d87
+d869
+d867
+d866
+d865
+d864
+d863
+d862
+d860
+d86
+d859
+d858
+d857
+d856
+d855
+d853
+d852
+d851
+d850
+d85
+d849
+d848
+d846
+d845
+d844
+d843
+d842
+d841
+d839
+d838
+d837
+d836
+d835
+d834
+d832
+d831
+d830
+d83
+d829
+d828
+d827
+d825
+d824
+d823
+d822
+d821
+d820
+d82
+d818
+d817
+d816
+d815
+d814
+d813
+d811
+d810
+d81
+d809
+d808
+d807
+d806
+d804
+d803
+d802
+d801
+d800
+d80
+d8
+d799
+d797
+d796
+d795
+d794
+d793
+d792
+d790
+d79
+d789
+d788
+d787
+d786
+d785
+d783
+d782
+d781
+d780
+d78
+d779
+d778
+d776
+d775
+d774
+d773
+d772
+d771
+d769
+d768
+d767
+d766
+d765
+d764
+d762
+d761
+d760
+d76
+d759
+d758
+d757
+d755
+d754
+d753
+d752
+d751
+d750
+d75
+d748
+d747
+d746
+d745
+d744
+d743
+d741
+d740
+d74
+d739
+d738
+d737
+d736
+d734
+d733
+d732
+d731
+d730
+d73
+d729
+d727
+d726
+d725
+d724
+d723
+d722
+d720
+d72
+d719
+d718
+d717
+d716
+d715
+d713
+d712
+d711
+d710
+d71
+d709
+d708
+d706
+d705
+d704
+d703
+d702
+d701
+d699
+d698
+d697
+d696
+d695
+d694
+d692
+d691
+d690
+d69
+d689
+d688
+d687
+d685
+d684
+d683
+d682
+d681
+d680
+d68
+d678
+d677
+d676
+d675
+d674
+d673
+d671
+d670
+d67
+d669
+d668
+d667
+d666
+d664
+d663
+d662
+d661
+d660
+d66
+d659
+d657
+d656
+d655
+d654
+d653
+d652
+d650
+d65
+d649
+d648
+d647
+d646
+d645
+d643
+d642
+d641
+d640
+d64
+d639
+d638
+d636
+d635
+d634
+d633
+d632
+d631
+d629
+d628
+d627
+d626
+d625
+d624
+d622
+d621
+d620
+d62
+d619
+d618
+d617
+d615
+d614
+d613
+d612
+d611
+d610
+d61
+d608
+d607
+d606
+d605
+d604
+d603
+d601
+d600
+d60
+d6
+d599
+d598
+d597
+d596
+d594
+d593
+d592
+d591
+d590
+d59
+d589
+d587
+d586
+d585
+d584
+d583
+d582
+d580
+d58
+d579
+d578
+d577
+d576
+d575
+d573
+d572
+d571
+d570
+d57
+d569
+d568
+d566
+d565
+d564
+d563
+d562
+d561
+d559
+d558
+d557
+d556
+d555
+d554
+d552
+d551
+d550
+d55
+d549
+d548
+d547
+d545
+d544
+d543
+d542
+d541
+d540
+d54
+d538
+d537
+d536
+d535
+d534
+d533
+d531
+d530
+d53
+d529
+d528
+d527
+d526
+d524
+d523
+d522
+d521
+d520
+d52
+d519
+d517
+d516
+d515
+d514
+d513
+d512
+d510
+d51
+d509
+d508
+d507
+d506
+d505
+d503
+d502
+d501
+d500
+d50
+d5
+d499
+d498
+d496
+d495
+d494
+d493
+d492
+d491
+d489
+d488
+d487
+d486
+d485
+d484
+d482
+d481
+d480
+d48
+d479
+d478
+d477
+d475
+d474
+d473
+d472
+d471
+d470
+d47
+d468
+d467
+d466
+d465
+d464
+d463
+d461
+d460
+d46
+d459
+d458
+d457
+d456
+d454
+d453
+d452
+d451
+d450
+d45
+d449
+d447
+d446
+d445
+d444
+d443
+d442
+d440
+d44
+d439
+d438
+d437
+d436
+d435
+d433
+d432
+d431
+d430
+d43
+d429
+d428
+d426
+d425
+d424
+d423
+d422
+d421
+d419
+d418
+d417
+d416
+d415
+d414
+d412
+d411
+d410
+d41
+d409
+d408
+d407
+d405
+d404
+d403
+d402
+d401
+d400
+d40
+d4
+d398
+d397
+d396
+d395
+d394
+d393
+d391
+d390
+d39
+d389
+d388
+d387
+d386
+d384
+d383
+d382
+d381
+d380
+d38
+d379
+d377
+d376
+d375
+d374
+d373
+d372
+d370
+d37
+d369
+d368
+d367
+d366
+d365
+d363
+d362
+d361
+d360
+d36
+d359
+d358
+d356
+d355
+d354
+d353
+d352
+d351
+d349
+d348
+d347
+d346
+d345
+d344
+d342
+d341
+d340
+d34
+d339
+d338
+d337
+d335
+d334
+d333
+d332
+d331
+d330
+d33
+d328
+d327
+d326
+d325
+d324
+d323
+d321
+d320
+d32
+d319
+d318
+d317
+d316
+d314
+d313
+d312
+d311
+d310
+d31
+d309
+d307
+d306
+d305
+d304
+d303
+d302
+d3000
+d300
+d30
+d3
+d2999
+d2998
+d2997
+d2995
+d2994
+d2993
+d2992
+d2991
+-- SELECT 675
+
+> SELECT count(*) FROM a352r_m WHERE d < 'd11'
+count:int8
+96
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_tup_read FROM pg_stat_user_indexes WHERE relname = 'a352r_m' ORDER BY indexrelname
+indexrelname:name | idx_tup_read:int8
+a352r_m_ab | 112
+a352r_m_d | 771
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a352r_t WHERE b COLLATE "en-x-icu" BETWEEN 'ab' AND 'ab!'
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using a352r_b on a352r_t
+        Filter: (((b)::bpchar >= 'ab'::bpchar) AND ((b)::bpchar <= 'ab!'::bpchar))
+-- EXPLAIN
+
+> SELECT count(*) FROM a352r_t WHERE b COLLATE "en-x-icu" BETWEEN 'ab' AND 'ab!'
+count:int8
+4
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a352r_t WHERE i COLLATE "C" BETWEEN 'ab' AND 'abd'
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using a352r_i on a352r_t
+        Filter: (((i)::bpchar >= 'ab'::bpchar) AND ((i)::bpchar <= 'abd'::bpchar))
+-- EXPLAIN
+
+> SELECT count(*) FROM a352r_t WHERE i COLLATE "C" BETWEEN 'ab' AND 'abd'
+count:int8
+4
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_tup_read > 3000 AS read_whole FROM pg_stat_user_indexes WHERE relname = 'a352r_t' ORDER BY indexrelname
+indexrelname:name | read_whole:bool
+a352r_b | t
+a352r_c | f
+a352r_i | t
+-- SELECT 3
+
+> CREATE TABLE a352r_e (id int, t text)
+-- CREATE TABLE
+
+> INSERT INTO a352r_e SELECT g, 'e' || g || repeat(' ', g % 3) FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE INDEX a352r_e_x ON a352r_e ((t::char(8)))
+-- CREATE INDEX
+
+> CREATE INDEX a352r_e_h ON a352r_e USING hash ((t::bpchar))
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352r_e
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352r_e WHERE t::char(8) BETWEEN 'e10' AND 'e11'
+QUERY PLAN:text
+Index Scan using a352r_e_x on a352r_e
+  Index Cond: (((t)::character(8) >= 'e10'::bpchar) AND ((t)::character(8) <= 'e11'::bpchar))
+-- EXPLAIN
+
+> SELECT id FROM a352r_e WHERE t::char(8) BETWEEN 'e10' AND 'e11' ORDER BY id
+id:int4
+10
+11
+100
+101
+102
+103
+104
+105
+106
+107
+108
+109
+1000
+1001
+1002
+1003
+1004
+1005
+1006
+1007
+1008
+1009
+1010
+1011
+1012
+1013
+1014
+1015
+1016
+1017
+1018
+1019
+1020
+1021
+1022
+1023
+1024
+1025
+1026
+1027
+1028
+1029
+1030
+1031
+1032
+1033
+1034
+1035
+1036
+1037
+1038
+1039
+1040
+1041
+1042
+1043
+1044
+1045
+1046
+1047
+1048
+1049
+1050
+1051
+1052
+1053
+1054
+1055
+1056
+1057
+1058
+1059
+1060
+1061
+1062
+1063
+1064
+1065
+1066
+1067
+1068
+1069
+1070
+1071
+1072
+1073
+1074
+1075
+1076
+1077
+1078
+1079
+1080
+1081
+1082
+1083
+1084
+1085
+1086
+1087
+1088
+1089
+1090
+1091
+1092
+1093
+1094
+1095
+1096
+1097
+1098
+1099
+-- SELECT 112
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352r_e WHERE t::bpchar BETWEEN 'e10' AND 'e11'
+QUERY PLAN:text
+Seq Scan on a352r_e
+  Disabled: true
+  Filter: (((t)::bpchar >= 'e10'::bpchar) AND ((t)::bpchar <= 'e11'::bpchar))
+-- EXPLAIN
+
+> SELECT count(*) FROM a352r_e WHERE t::bpchar BETWEEN 'e10' AND 'e11'
+count:int8
+112
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a352r_t, a352r_k, a352r_p, a352r_m, a352r_e
+-- DROP TABLE
+

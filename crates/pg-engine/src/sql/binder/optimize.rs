@@ -4304,8 +4304,9 @@ pub(crate) fn probe_ok(c: &DataType, v: &DataType) -> bool {
 
 /// `probe_ok` for an equality (`=`, `= ANY`), which also probes a char(n) key with a bpchar
 /// value: trimmed and padded to n (`IndexBounds::pads`), it finds the entries bpchareq
-/// does. Not a range: padded keys aren't in bpcharcmp's order below the space character,
-/// and an unconstrained bpchar key's equal values differ in their trailing spaces.
+/// does. Not a range here: padded keys aren't in bpcharcmp's order below the space character,
+/// and an unconstrained bpchar key's equal values differ in their trailing spaces. (Keys without
+/// their trailing spaces are, index key format 4: `paths::bpchar_range_ok` takes their ranges.)
 pub(crate) fn eq_probe_ok(c: &DataType, v: &DataType) -> bool {
     // (citext is keyed by its lowercased text, which equal values share: citext_eq.)
     let citext = |t: &DataType| matches!(t, DataType::Base(b) if b.ext == crate::ext::types::CITEXT);

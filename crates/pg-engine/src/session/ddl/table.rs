@@ -9250,6 +9250,8 @@ impl Ddl<'_, '_> {
                 info(self, format!("index \"{name}\" was reindexed"));
             }
         }
+        // (Built again: its size model laid out from the TOAST table's chunks.)
+        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
         self.save()?;
         Ok(Some("REINDEX".into()))
     }
@@ -9694,7 +9696,13 @@ impl Ddl<'_, '_> {
             if let Some(spc) = spc {
                 self.reindex_move(&indexes, spc, concurrently)?;
             }
-            // An INVALID index is built again (and made valid), or fails as it did.
+            // Each index is built again from the table's rows (reindex_index's index_build),
+            // a valid one too: its entries are what its expressions and collations say now
+            // (a function redefined, a collation library changed, an entry lost or bloat).
+            // An INVALID one is made valid, or fails as it did. CONCURRENTLY, a valid index
+            // of a table that isn't temporary is built as its copy, under the copy's new oid
+            // below (`copies`).
+            let mut copies: Vec<u32> = Vec::new();
             if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone())
                 && t.partkey.is_none()
             {
@@ -9703,14 +9711,16 @@ impl Ddl<'_, '_> {
                     .copied()
                     .filter(|i| self.cat.indexes.get(i).is_some_and(|x| x.valid))
                     .collect();
+                let in_place = !concurrently || t.temporary;
                 for &i in &indexes {
-                    let Some(ix) = self.cat.indexes.get(&i).filter(|x| !x.valid).cloned() else {
+                    let Some(ix) = self.cat.indexes.get(&i).cloned() else {
                         continue;
                     };
                     let ix = (*ix).clone();
-                    if concurrently {
+                    let was_valid = ix.valid;
+                    if concurrently && (!was_valid || !in_place) {
                         // (The copy it builds is committed first: left INVALID when its
-                        // build fails.)
+                        // build fails. A valid index's too, built as its copy below.)
                         let copy_name = self.cat.choose_name(t.schema, &Catalog::object_name(&ix.name, &[], "ccnew"));
                         if let Some(e) = self.index_build_error(&t, &Index {
                             name: copy_name.clone(),
@@ -9734,6 +9744,9 @@ impl Ddl<'_, '_> {
                             return Err(e);
                         }
                     }
+                    if was_valid && !in_place {
+                        continue;
+                    }
                     // (One the index key format 4 upgrade left on the bpchar keys before is built
                     // on the new ones: it fails as the upgrade's rebuild did while the rows
                     // still hold keys equal without their trailing spaces. Saved first: the build
@@ -9741,14 +9754,19 @@ impl Ddl<'_, '_> {
                     if self.cat.bpchar_legacy_keys.remove(&ix.oid) {
                         self.save()?;
                     }
+                    // (`build_index` lays its size model out afresh and takes its statistics,
+                    // as index_build's index_update_stats.)
                     self.clear_index_entries(&t, &ix)?;
                     self.build_index(&t, &ix)?;
                     let oid = ix.oid;
                     self.cat.put_index(Index { valid: true, not_ready: false, ..ix });
-                    self.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
+                    if !was_valid {
+                        self.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
+                    }
                 }
-                // The valid ones are rebuilt too: their expressions are computed.
-                self.evaluate_index_exprs(&t, Some(&valid))?;
+                if !in_place {
+                    copies = valid.clone();
+                }
                 // (reindex_index's indcheckxmin. A concurrent rebuild's new index has none.)
                 for &i in &valid {
                     match concurrently {
@@ -9757,21 +9775,6 @@ impl Ddl<'_, '_> {
                             if let Some(ix) = self.cat.index(i).filter(|ix| ix.check_xmin != 0).map(|i| (**i).clone()) {
                                 self.cat.put_index(Index { check_xmin: 0, ..ix });
                             }
-                        }
-                    }
-                }
-                // (In new files, laid out by a sorted build: the size models start them afresh
-                // and their statistics are the build's, as index_build's index_update_stats.
-                // A concurrent REINDEX builds its copies below. Only indexes of plain columns:
-                // laying a model out evaluates expressions and predicates again, outside the
-                // security-restricted context the rebuild ran them in.)
-                if !concurrently || t.temporary {
-                    for &i in &valid {
-                        let Some(ix) = self.cat.indexes.get(&i).map(|x| (**x).clone()) else { continue };
-                        if ix.predicate.is_none()
-                            && ix.columns.iter().all(|c| matches!(c.key, crate::catalog::IndexKey::Column(_)))
-                        {
-                            self.index_built(&t, &ix)?;
                         }
                     }
                 }
@@ -9787,8 +9790,12 @@ impl Ddl<'_, '_> {
                 let Some(mut t) = self.cat.index_table(table).map(|t| (*t).clone()) else {
                     continue;
                 };
+                let mut built = Vec::new();
                 for ix in indexes {
-                    self.renumber_index(&mut t, ix);
+                    let new = self.renumber_index(&mut t, ix);
+                    if let Some(new) = new.filter(|_| copies.contains(&ix)) {
+                        built.push(new);
+                    }
                     if verbose && let Some(x) = self.cat.indexes.get(&ix) {
                         info(
                             self,
@@ -9803,12 +9810,30 @@ impl Ddl<'_, '_> {
                 self.cat.put_storage(t);
                 if toast {
                     self.cat.alloc_oid();
+                    if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
+                        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
+                    }
+                }
+                // (The valid indexes' copies built from the rows, under their new oids: the
+                // entries are the index's id's, which the copy keeps. `build_index` lays each
+                // copy's size model out and takes its statistics.)
+                if !built.is_empty()
+                    && let Some(t) = self.cat.index_table(table).map(|t| (*t).clone())
+                {
+                    for new in built {
+                        let Some(ix) = self.cat.indexes.get(&new).map(|x| (**x).clone()) else { continue };
+                        self.clear_index_entries(&t, &ix)?;
+                        self.build_index(&t, &ix)?;
+                    }
                 }
             } else {
                 // reindex_relation does the TOAST table's index first.
                 let toast_rel = self.cat.index_table(table).map_or(0, |t| t.toast);
                 if toast && toast_rel != 0 {
                     self.cat.new_filenode(toast_rel + 1);
+                    if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
+                        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
+                    }
                     if verbose {
                         info(self, format!("index \"pg_toast_{table}_index\" was reindexed"));
                     }

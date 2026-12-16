@@ -295,6 +295,8 @@ pub(super) fn note_shard(db: &Database, i: usize) {
 /// Table `oid`'s estimate went (dropped, truncated, modelled again): its records go with the
 /// next commit.
 pub(super) fn gone(db: &Database, rf: &mut RelFiles, oid: u32) {
+    // (`rf` is `oid`'s shard, the one whose bit `note` sets.)
+    debug_assert!(std::ptr::eq(db.relfiles.of(oid).data_ptr(), &*rf), "a gone estimate noted in another shard");
     rf.est_gone.push(oid);
     note(db, oid);
 }

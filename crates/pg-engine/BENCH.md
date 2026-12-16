@@ -2115,6 +2115,54 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## REINDEX builds each index again (2026-12-16, agent 351)
+
+HANDOFF "REINDEX builds each index again from its table's rows, a valid one too" has what it is.
+`bench/reindex.sh`: ri (id int PK, k int of 1,000 values, t text = md5), 300,000 rows, an index on k and
+on t, VACUUM ANALYZE, CHECKPOINT; each statement five times, user instructions of the server's cgroup
+(the flushes the statement's writes start, when they fall in the window) and its time, the median of ten
+(B/N/N/B) or five (18.6). b53 = origin `f2aef75d6b`, n102 = `0626a536a5` (the code of the hand-in); pg =
+PostgreSQL 18.6.
+
+| statement | 18.6 | b53 | n102 [range] | n102 / b53 | n102 / 18.6 |
+|---|---:|---:|---:|---:|---:|
+| REINDEX INDEX ri_k (int) | 955.5 M, 264 ms | 1,849.3 M, 464 ms | 2,093.9 M [1,821, 2,439], 439 ms | 1.13x | 2.19x |
+| REINDEX INDEX ri_t (text) | 1,127.9 M, 341 ms | 2,360.2 M, 727 ms | 3,950.6 M [3,169, 5,484], 723 ms | 1.67x | 3.50x |
+| REINDEX TABLE ri (three) | 2,741.6 M, 1,028 ms | 5,663.5 M, 1,485 ms | 11,576.0 M [11,182, 12,301], 1,590 ms | 2.04x | 4.22x |
+
+Foreign load 1.9 to 2.8 (b53 2.55 / 2.76, n102 1.90 / 2.08; 18.6's 3.37). n102's spread is the flushes:
+whether a statement's entries are flushed inside its window or the next's.
+
+**By thread** (`bench/riprof.sh`: REINDEX TABLE three times under perf record, 5 s after; M a statement):
+b53 roll-conn 5,675 (the btree model's key sort 587, decoding the rows 490, `sizing::ensure` 165); n102
+roll-conn 5,009 (the key sort 603, zstd of the build's runs 435, `put_index_run` 234), the parallel
+build's thread 1,275, roll-flush 5,511 (zstd 837, the merge 627 + 278, cursors 405, `SstWriter::add_from`
+344, the range deletion's `covering` 275).
+
+## merge_l0 weighing live versions, profiled (2026-12-15, agent 351)
+
+HANDOFF "The flush thread: `merge_l0` weighing live versions, measured: not worth it". TPC-B 32 on b52 =
+origin `4ac15dc251`, 160,000 warmed, 1,440,000 counted (2,114 tps, 329.8 k instructions a transaction,
+foreign 2.57, a batch train running: bytes, not instructions); the engine's `merged L0` / `compacted`
+lines and the MANIFEST every second (`bench/l0watch.py`). L0's cap: 32 MiB counted (files x 4/5);
+`L0_MERGE_RATIO` 2.
+
+| L0 merge | files in | bytes in | bytes out | kept |
+|---:|---:|---:|---:|---:|
+| 1 | 3 | 18.42 MB | 16.77 MB | 91.1% |
+| 2 | 3 | 21.32 MB | 16.97 MB | 79.6% |
+| 3 | 3 | 28.24 MB | 25.69 MB | 91.0% |
+| 4 | 3 | 14.25 MB | 10.71 MB | 75.2% |
+| 5 | 3 | 20.21 MB | 17.75 MB | 87.8% |
+| 6 | 3 | 26.58 MB | 24.60 MB | 92.6% |
+| 7 | 3 | 33.98 MB | 31.37 MB | 92.3% |
+
+| merge declined (then a compaction) | L0 | L1 beside it | declined by | at 91% live |
+|---|---|---:|---|---|
+| 1 | 3 files, 30.2 MB (24.2 counted) | 46.1 MB | ratio, 48.3 >= 46.1 | 44.0 < 46.1: merged |
+| 2 | 3 files, 46.7 MB (37.4 counted) | | cap | 34.0: still over |
+| 3 | 3 files, 40.8 MB (32.7 counted) | 57.1 MB | ratio, 65.3 >= 57.1 | 60.1: still declined |
+
 ## A commit takes the shards whose estimates changed, alone (2026-12-15, agent 351)
 
 HANDOFF "Tables past the model: a commit takes the shards whose estimates changed, alone" has what it is.
@@ -4143,6 +4191,92 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A sorted UNION's memory: its Sorts', and work_mem's (2026-12-16, agent 361)
+
+cand/a361-35 (HANDOFF "A sorted UNION reads its arms into its Sorts: work_mem, then disk"). The sorted forms of
+a UNION (cand/a361-34) held every row before sorting and the whole output before giving a row out; they now
+feed the plan's Sorts a row at a time and are read off them. The cell that showed it is the numeric UNION of
+60 values at three scales each, 2,000,000 rows, whose form really runs (the groups' rows differ).
+
+Builds: verify, c0 = origin 4ac15dc251's sources, c2 = the candidate (77e1b267b2's sources; c1, one change
+earlier, for the instruction counts), all `cargo build --profile verify --bin roll-engine`; cd1 = a plain dist
+build of the candidate (`tools/dist.sh`) for the comparison with PostgreSQL 18.6 (the reference container,
+default settings but work_mem and max_parallel_workers_per_gather = 0). Tables as in the section below.
+
+**Peak memory.** The server's RssAnon sampled every 50 ms while the statement runs once in a fresh server, MB
+over its RssAnon before; PostgreSQL's the same from its container's cgroup (`anon`). One or two passes:
+
+| statement (`... ORDER BY 1`) | origin | the candidate | PostgreSQL 18.6 |
+|---|---|---|---|
+| numerics, 60 values at three scales each, work_mem 256MB | 376.8 384.6 | 346.1 346.1 | 65.9 68.1 |
+| the same, 4MB | 322.4 310.7 | 84.4 81.8 | 16.4 16.3 |
+| numerics, 60 values at one scale each, 256MB | 34.8 | 31.1 | 68.6 |
+| the same, 4MB | 25.4 | 32.0 | 16.5 |
+| numerics, 1,000,000 values, 256MB | 287.8 | 267.0 | 43.7 |
+| the same, 4MB | 233.8 233.3 | 78.4 76.9 | 15.6 |
+| ints, 1,000,000 values, 256MB | 159.8 186.6 | 165.7 171.1 | |
+| the same, 4MB | 114.8 105.4 | 66.6 70.9 | |
+| text, 1,000,000 values, 4MB | 137.3 136.9 | 78.7 66.5 | |
+| ints, 60 values, 256MB | 74.3 74.2 | 74.2 74.1 | |
+| the int UNION with no ORDER BY | 135.4 | 135.5 | |
+| the numeric UNION with no ORDER BY | 237.6 | 237.1 | 56.9 |
+| control: `SELECT m FROM a361n_t ORDER BY 1`, a plain Sort of 1,000,000 numerics, 256MB | 199.0 | 177.8 | 37.4 |
+| the control at 4MB | 52.4 | 46.2 | 12.3 |
+
+The bar set for the three-scale cell was the form holding no more than two of roll's own Sorts hold for those
+rows, within 10%: the control puts that at 356 to 398 MB at 256MB and 92 to 105 MB at 4MB, and the cell reads
+346 and 82 to 84. What is left to PostgreSQL's 66 and 16 MB is the control's own gap, a Sort's footprint a row
+(178 to 199 MB for PostgreSQL's 37; 46 to 52 for 12 once spilled): the sort's row store, not this form.
+At 4MB the mostly distinct UNIONs hold a third of what they did, on origin too before cand/a361-33 (the
+hashed form's rows under a Sort node: 76.5 MB for the numerics); the UNIONs that don't come this way are
+unchanged.
+
+**Instructions**, M user instructions a statement, verify, two passes of each build (c0, c1):
+
+| statement (`... ORDER BY 1`) | origin | the candidate | |
+|---|---|---|---|
+| numerics, 2,000,000 rows of 60 values at three scales each, work_mem 256MB | 12,965.1 12,965.4 | 12,649.6 12,646.6 | -2.4% |
+| the same, 4MB | 17,205.4 17,210.9 | 16,806.9 16,805.3 | -2.3% |
+| numerics, 60 values at one scale each, 256MB | 6,359.8 6,359.9 | 6,356.9 6,358.8 | level |
+| the same, 4MB | 6,353.4 6,353.6 | 6,350.6 6,348.5 | level |
+| numerics, 1,200,000 rows, 1,000,000 values, 256MB | 7,426.0 7,425.9 | 7,249.6 7,248.3 | -2.4% |
+| the same, 4MB | 9,810.2 9,810.4 | 9,595.0 9,594.7 | -2.2% |
+| ints, 2,000,000 rows of 60 values, 256MB | 5,205.6 5,202.5 | 5,202.4 5,200.6 | level |
+| two int columns, 2,000,000 rows, 256MB | 6,086.6 6,087.8 | 6,087.6 6,087.9 | level |
+| ints, 1,200,000 rows, 1,000,000 values, 256MB | 5,824.3 5,824.7 | 5,889.2 5,887.3 | +1.1% |
+| the same, 4MB | 8,139.0 8,137.8 | 8,191.4 8,187.3 | +0.6% |
+| text, 1,200,000 rows, 1,000,000 values, 256MB | 7,626.6 7,627.0 | 7,691.4 7,688.8 | +0.8% |
+| the same, 4MB | 10,955.9 10,965.1 | 10,991.7 11,002.8 | level |
+| the int UNION with no ORDER BY | 4,746.7 4,747.1 | 4,746.8 4,746.9 | level |
+| the numeric UNION with no ORDER BY | 5,949.4 5,949.8 | 5,949.0 5,947.7 | level |
+| UNION ALL of the ints | 5,531.2 5,531.5 | 5,531.2 5,568.1 | level |
+| INTERSECT of the ints | 5,266.4 5,266.7 | 5,269.3 5,277.5 | level |
+| INTERSECT of the numerics | 6,283.1 6,283.3 | 6,282.8 6,282.8 | level |
+
+The numeric forms cost 2% less (their rows go into the Sorts as they come, where they were collected and
+handed over); the plain types' distinct rows cost 0.6 to 1.1% more where there are a million of them (a
+row at a time into the Sort, and pulled out of it, where the Sort took a vector), and nothing where there
+are few.
+
+**Against PostgreSQL 18.6**, the dist build, two passes each:
+
+| statement (`... ORDER BY 1`) | the candidate, dist | PostgreSQL 18.6 | |
+|---|---|---|---|
+| numerics, 60 values at three scales each, work_mem 256MB | 11,160.7 11,163.7 | 7,269.7 7,269.7 | +54% |
+| the same, 4MB | 14,671.8 14,671.8 | 7,640.2 7,640.2 | +92% |
+| numerics, 60 values at one scale each, 256MB | 5,530.0 5,522.2 | 7,174.0 7,174.0 | -23% |
+| the same, 4MB | 5,526.5 5,518.7 | 7,548.0 7,543.9 | -27% |
+| numerics, 1,000,000 values, 256MB | 6,368.7 6,368.8 | 3,506.4 3,506.4 | +82% |
+| the same, 4MB | 8,350.5 8,350.8 | 4,853.0 4,857.0 | +72% |
+| control: a plain Sort of 1,000,000 numerics, 256MB | 3,458.9 3,458.8 | 3,093.7 3,092.1 | +12% |
+| the control at 4MB | 5,224.9 5,224.9 | 3,036.4 3,043.9 | +72% |
+
+Where no group's rows differ roll sorts 60 rows and PostgreSQL 2,000,000: ahead by a quarter. Where the form
+runs, roll is behind by half at 256MB and nearly twice at 4MB; the control gives the Sort's own share of
+that (+12% within work_mem, +72% spilled, for one Sort of 1,000,000 numerics), and the form is two such Sorts, a
+merge and a Unique over 2,000,000 rows. The mostly distinct UNION is behind by 72 to 82% for the same
+reason. The Sort's footprint and its spilled speed are agent 362's item, with these figures as its start.
+
 ## A UNION under an ORDER BY in its plan's form (2026-12-15, agent 361)
 
 cand/a361-34 (HANDOFF "A set operation runs in the form the statement's plan has of it"). A non-ALL UNION
@@ -5906,6 +6040,29 @@ TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): u
 - The 10-row range-sum cell (`crng`, `k BETWEEN …::char(12) AND …::char(12)`) didn't finish in 2,400 s on either arm.
   It isn't timed here; why a char(12) range by key is that slow is to look at (both arms alike).
 
+## bpchar ranges bound an index of trimmed keys; a cast's typmod in `same_as`: the plain dist pair (2026-12-15, agent 352)
+
+HANDOFF "bpchar ranges bound an index of trimmed keys; a cast's typmod in `Expr::same_as`" has what changed. Plain dist
+builds (`tools/dist.sh`): **b131** = origin `839ce10118`, **n131** = cand/a352-35's code on it (`1a09bc5ca1`). Lane A,
+`l2prof.sh` with counts only (user instructions of the server's cgroup), B N N B:
+
+| cell | b131 | n131 |
+|---|---|---|
+| point selects (`pgbench -S`, scale 8, 8 clients, 200,000) | 6.570 / 6.497 G | 6.509 / 6.505 G |
+| char(12) primary key, 200,000 point selects (`cpsel`) | 37.106 / 37.124 G | 37.128 / 37.087 G |
+| char(12) primary key, 200,000 10-row range sums (`crng`) | didn't finish in 2,400 s (cand/a352-34's pair) | 9,285 / 9,229 G (844 / 808 s) |
+
+- A 10-row range now reads 10 index entries (`idx_tup_read`, custom and generic plans; it read 400,000): its scan takes
+  0.1-1 ms, as on a text key.
+- What `crng` still spends is planning: a bound outside the column's histogram has the planner read the column's actual
+  end (get_actual_variable_range, `exec::scan::column_end`), and `column_end_by_index`'s types have no bpchar, so it
+  reads every row of the table (480-880 ms a plan; the generic plan's too). Under pgbench a statement averaged 35 ms on
+  char(12) against 0.65 ms on text, with the same plans and reads. Left in HANDOFF.
+
+TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): user instructions a transaction 306,301 /
+308,478 → 310,345 / 311,223, inside TPC-B's spread (b131 is cand/a352-34's n130 code, which measured 312,446 / 311,066).
+TPC-H SF1's 22 (lane C, hashes equal): 65.126 / 65.093 G → 65.095 / 65.101 G; peak anon+shmem 1,594-1,610 MB both.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
@@ -7071,6 +7228,62 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## An extension AM's index scan begins at its first read (B2, candidate 3b) (2026-12-16, agent 360)
+
+HANDOFF "An extension AM's index scan begins at its first read" has what it means. Plain dist builds: **c40b** =
+`2db995d53a` (3a), **c40n** = + this (`cand/a360-28`'s code, replayed onto `f9455043e6` unchanged).
+
+### Point reads: agent 361's `pi-bsel` (3 x c40b / c40n / c40n / c40b)
+
+| | runs | mean |
+|---|---|---:|
+| c40b | 54.046 / 53.855 / 53.128 / 52.450 / 53.423 / 53.041 | 53.324 |
+| c40n | 53.234 / 53.663 / 52.348 / 51.536 / 51.824 / 53.927 | 52.755 (-1.07%) |
+
+Level: the cell's 4% spread.
+
+### Under SERIALIZABLE: an HNSW nearest-10 search (pi-vser over pi/datavec, c40b / c40n / c40n / c40b)
+
+| | c40b | c40n | c40n | c40b | means |
+|---|---:|---:|---:|---:|---:|
+| vser | 1,162.7 | 1,163.8 | 1,163.6 | 1,171.8 | 1,167.3 -> 1,163.7 (-0.31%) |
+
+### Code size (`nm -S`, c40b -> c40n)
+
+`ScanNode::next_stored` 25,559 -> 29,440 bytes (the begin block inlined); `ScanNode::emit` 15,760 both;
+`ScanState::open` (1,362) gone for `ScanState::pending` (616) and the begin closures; `open_scan` 21,353 -> 20,624.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c40b -> c40n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9129 -> 5.9125 (-0.01%) | 2 / 2 |
+| q02 | 1.5342 -> 1.5335 (-0.05%) | 2 / 2 |
+| q03 | 3.2203 -> 3.2206 (+0.01%) | 2 / 2 |
+| q04 | 0.9196 -> 0.9191 (-0.05%) | 2 / 2 |
+| q05 | 1.7804 -> 1.7802 (-0.01%) | 2 / 2 |
+| q06 | 2.6922 -> 2.6923 (+0.01%) | 2 / 2 |
+| q07 | 2.1669 -> 2.1669 (+0.00%) | 2 / 2 |
+| q08 | 0.9971 -> 0.9972 (+0.01%) | 2 / 2 |
+| q09 | 6.7834 -> 6.7828 (-0.01%) | 2 / 2 |
+| q10 | 4.2208 -> 4.2206 (-0.01%) | 2 / 2 |
+| q11 | 0.4762 -> 0.4766 (+0.08%) | 2 / 2 |
+| q12 | 5.7008 -> 5.7002 (-0.01%) | 2 / 2 |
+| q13 | 3.5246 -> 3.5022 (-0.63%) | 2 / 2 |
+| q14 | 0.9673 -> 0.9674 (+0.01%) | 2 / 2 |
+| q15 | 1.0541 -> 1.0542 (+0.01%) | 2 / 2 |
+| q16 | 1.9651 -> 1.9660 (+0.05%) | 2 / 2 |
+| q17 | 1.3182 -> 1.3187 (+0.03%) | 2 / 2 |
+| q18 | 13.8566 -> 13.8669 (+0.07%) | 2 / 2 |
+| q19 | 0.3583 -> 0.3586 (+0.10%) | 2 / 2 |
+| q20 | 0.5369 -> 0.5371 (+0.04%) | 2 / 2 |
+| q21 | 4.6762 -> 4.6764 (+0.01%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4454 (-0.00%) | 2 / 2 |
+| sum | 65.107 -> 65.096 (-0.02%) | |
+
+No extension AM in the 22. q13 (-0.63%) is within its spread (+0.34% in 3a's pair, -0.39% in 3-SSI's).
+
 
 ## A scan's keys are evaluated at its first read (B2, candidate 3a) (2026-12-15, agent 360)
 
@@ -11617,6 +11830,86 @@ The steps before the DELETE (copy_in, the two index builds, copy_out, insert_sel
 ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632 G) and, with the
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
+
+## A bare count over a modelled heap's displaced rows, cand/a356-26 (2026-12-16, agent 356)
+
+HANDOFF "A bare count over a modelled heap's displaced rows counts them where they lie". Plain dist:
+**h32** origin's `537f17257a`, **r65** the candidate on it (`286573c3ba`). The code handed in,
+`df6349668c` on `4167fd893d`, carries the same hunks. User instructions throughout; 4 to 7 foreign
+cores on the lanes, so throughput is not read.
+
+**The target** (agent 344's harness, `s344/bench/gq.sh`, `CHUNKS=8`; the tables `bulk` (200,000 rows)
+and `wide`, a modelled heap with displaced rows (agent 362's scout table); h32 r65 r65 h32 in each
+format; user instructions a query, M):
+
+| query | f4 h32 | f4 r65 | f4 | f5 h32 | f5 r65 | f5 |
+|---|---|---|---|---|---|---|
+| `count(*) FROM wide` | 56.196 / 56.197 | 35.755 / 35.771 | **-36.36%** | 60.576 / 60.583 | 37.531 / 37.555 | **-38.03%** |
+| `count(*) FROM bulk` | 98.768 / 98.785 | 98.767 / 98.776 | -0.01% | 99.258 / 99.273 | 99.265 / 99.300 | +0.02% |
+| `count(*), sum(id) FROM bulk WHERE a > 100` | 394.65 / 394.63 | 394.68 / 394.63 | +0.00% | 389.02 / 389.03 | 389.03 / 388.99 | -0.00% |
+| `max(b), min(b), count(*) FROM bulk WHERE c > 0.5 AND b LIKE ..` | 704.37 / 704.42 | 704.44 / 704.38 | +0.00% | 699.73 / 699.77 | 699.73 / 699.69 | -0.01% |
+| `sum(a) FROM bulk` | 315.24 / 315.26 | 315.20 / 315.22 | -0.01% | 309.91 / 309.93 | 309.90 / 309.94 | -0.00% |
+| `max(c2), min(c4), count(*) FROM wide WHERE c37 > 100 AND c2 LIKE ..` | 327.57 / 327.61 | 327.60 / 327.55 | -0.00% | 281.51 / 281.46 | 281.47 / 281.49 | -0.00% |
+| `sum(c37), count(c50) FROM wide` | 363.03 / 363.03 | 363.05 / 363.04 | +0.00% | 288.20 / 288.20 | 288.17 / 288.20 | -0.00% |
+| `sum(c37), count(c50), max(c2) FROM wide` | 387.03 / 387.05 | 387.02 / 387.02 | -0.00% | 318.57 / 318.59 | 318.56 / 318.61 | +0.00% |
+
+Format 5's wide count against format 4's: +7.8% on h32 (362's scout: +8.1%), **+5.0% on r65**. The
+reads of `wide` that make its rows (the sums, the filtered min / max) go through the same chunks and
+`DisplacedFill::fill`: level. gq has no read of every column of `wide`.
+
+**gate2 g43** (`~/.cache/a356/gate2.sh`: the 22 on lane A, `tpch/pair.sh` both orders; the bulk script
+on C; reads at 8 clients on B):
+
+| | h32 | r65 | change |
+|---|---|---|---|
+| the 22, format 4 (G, sum of the means) | 65.142 | 65.127 | -0.024% |
+| the 22, format 5 | 57.467 | 57.458 | -0.016% |
+| point select (instructions / read) | 42,009 / 41,420 | 41,345 / 41,683 | -0.48% |
+| range read, 100 rows | 489,148 / 489,697 | 489,553 / 489,742 | +0.05% |
+| range read, 1,000 rows | 3,805,081 / 3,804,171 | 3,809,213 / 3,804,092 | +0.05% |
+
+Result hashes equal on every query. Every query within ±0.16% but two in format 4, each the same way in
+both runs: **q11 +0.81%** (477.5 / 478.3 M -> 482.6 / 481.0 M) and **q13 -0.65%** (3,527 / 3,517 M ->
+3,498 / 3,499 M); in format 5 +0.14% and -0.27%. The bulk script: every step within ±0.2% in both
+formats but format 4's CREATE INDEX -0.82%.
+
+**q11 and q13 are layout.** `tpch/prof4.sh` (perf at `-c 4000003`, 10 runs, h32f4 and r65f4): no
+function the candidate changes in either profile (`DisplacedFill`, `fill_count`, `next_count`,
+`can_count`, `counts_after_lazy`, `start_parallel`, `ListFill`); totals level (q11 1,069 / 1,066
+samples in the top 70, q13 8,393 / 8,378); the moves both ways in unchanged code (q13
+`Built::int_span` -61, `joined_to` -27, `LikeSegs::matches` +38; q11 `Block::read` -11,
+`find_block` +10). `nm -S` of both binaries: of 60,737 symbols only `DisplacedFill`'s differ
+(`<DisplacedFill<TxnScan> as FillRows>::fill` 797 -> 814 bytes, its `fill_count` new); every other
+function is the same size, so q11 and q13 run the same code at moved addresses.
+
+**TPC-B-like** (agent 333's split measure, `s344/bench/tpcb.sh`; user instructions a transaction;
+h32 r65 r65 h32, each pass 8 then 32 clients):
+
+| | h32 | r65 |
+|---|---|---|
+| format 4, 8 clients | 266,816 / 271,185 | 269,837 / 272,444 |
+| format 4, 32 clients | 279,248 / 273,557 | 274,293 / 273,258 |
+| format 5, 8 clients | 271,190 / 271,720 | 276,339 / 273,236 |
+| format 5, 32 clients | 275,662 / 274,232 | 281,657 / 275,978 |
+
+Format 4 -0.09% over the four runs; format 5 +1.3%, all of it r65's first pass, which ran another plan
+mix (its `stats0`: pgbench_tellers 98,645 / 61,356 at 8 clients; pgbench_branches 73,854 / 86,148
+and tellers 6,667 / 153,334 at 32) with about twice the autovacuum's `born` (10,673 and 10,405 against 4,566
+to 6,171 in every other run); r65's second pass against h32's: +0.6%. The candidate's code isn't on
+TPC-B's path: level within the plan mix's spread (the coordinator's reading; no reruns).
+
+**Correctness:** `counts_over_displaced_rows_match_serial` (both formats); three mutants, each failing
+it on a count (`~/.cache/a356/t63b.sh`): (a) the rows passed over not taken out, (b) a key passed over
+where the snapshot doesn't read its row (the push outside the `if let` in `scan.rs`; its full read,
+asserted just before, matched serial), (c) the displaced rows never given. That the counts reach the
+rows still to take out: `~/.cache/a356/logs/lever3-deficit-evidence.txt` (prints at `fill_count`'s
+start, not for landing: 29 counts begin with all of their chunk's 13 keys still ahead, more with
+fewer). quick-check `qc44b`: switch off in two passes (489 tests; regress 51,148 / 51,150 units match,
+0 newly differing; iso 1,647 / 1,648; dump 14,609 / 0; then checked), switch on in three (553 tests in
+26 binaries; checked; crash seeds 1-3 x 2 rounds and the power cuts), the column-block crash tests
+rc=0. On the replayed code (`171c182763`, the same hunks; `~/.cache/a356/t64.sh`):
+clippy, `parallel_scan` and `big_tables`' heap-order test in both formats pass, and the three mutants
+fail as above, (b) on "rows listed, not seen".
 
 ## Numerics sized from their stored parts, cand/a356-25 (2026-12-14, agent 356)
 
