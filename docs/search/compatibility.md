@@ -2487,6 +2487,13 @@ Checked against Elasticsearch 9.5.5 (captures in
     roll a filtered alias bounds a reader that reaches the index only through it, so the
     alias moves with its filter and routing: what such a reader sees of the indices written
     after a rollover is what it saw before.
+  - **A key an API key makes.** Elasticsearch refuses an API key that creates an API key
+    unless the new key's descriptors grant nothing (400, "creating derived api keys requires
+    an explicit role descriptor that is empty"). roll makes it (chat's budgets count a key's
+    key as its person's), limited as its maker is: by its owner's roles, by its own
+    descriptors, and by what limited every key in the line that made it (their descriptors
+    with their role queries, a derived key's filter). So a key held to a role query makes no
+    key that reads past it, and a key with `read` makes none that writes.
   - **`now` in a role's query.** Elasticsearch refuses it (400, "could not read the current
     timestamp"). roll accepts it and reads the clock at each request, for searches and
     gets alike: `range publish_at lte now` shows a document from the moment it is due.
