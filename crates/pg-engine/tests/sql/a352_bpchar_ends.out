@@ -1,0 +1,108 @@
+> CREATE FUNCTION a352n_est(q text) RETURNS int LANGUAGE plpgsql AS $$
+> DECLARE j json;
+> BEGIN
+>   EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO j;
+>   RETURN (j->0->'Plan'->>'Plan Rows')::numeric::int;
+> END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE a352n_c (k char(10), v int)
+-- CREATE TABLE
+
+> INSERT INTO a352n_c SELECT 'k' || lpad(g::text, 4, '0') || repeat(' ', g % 3), g FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> CREATE INDEX a352n_c_k ON a352n_c (k)
+-- CREATE INDEX
+
+> ANALYZE a352n_c
+-- ANALYZE
+
+> INSERT INTO a352n_c SELECT 'm' || lpad(g::text, 4, '0') || repeat(' ', g % 2), g FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> INSERT INTO a352n_c SELECT 'a' || lpad(g::text, 4, '0') || repeat(' ', g % 2), g FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> SELECT a352n_est($q$SELECT * FROM a352n_c WHERE k > 'k1000'$q$) AS past_max, a352n_est($q$SELECT * FROM a352n_c WHERE k < 'k0001'$q$) AS past_min
+past_max:int4 | past_min:int4
+15 | 14
+-- SELECT 1
+
+> SELECT a352n_est($q$SELECT * FROM a352n_c WHERE k > 'k0995'$q$) AS last_bin, a352n_est($q$SELECT * FROM a352n_c WHERE k < 'k0005'$q$) AS first_bin
+last_bin:int4 | first_bin:int4
+15 | 14
+-- SELECT 1
+
+> CREATE TABLE a352n_b (k bpchar, v int)
+-- CREATE TABLE
+
+> INSERT INTO a352n_b SELECT 'k' || lpad(g::text, 4, '0') || repeat(' ', g % 3), g FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> CREATE INDEX a352n_b_k ON a352n_b (k DESC)
+-- CREATE INDEX
+
+> ANALYZE a352n_b
+-- ANALYZE
+
+> INSERT INTO a352n_b SELECT 'm' || lpad(g::text, 4, '0') || '  ', g FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> SELECT a352n_est($q$SELECT * FROM a352n_b WHERE k > 'k1000'$q$) AS past_max, a352n_est($q$SELECT * FROM a352n_b WHERE k < 'k0001'$q$) AS past_min
+past_max:int4 | past_min:int4
+13 | 1
+-- SELECT 1
+
+> CREATE TABLE a352n_p (k char(10), v int)
+-- CREATE TABLE
+
+> INSERT INTO a352n_p SELECT 'k' || lpad(g::text, 4, '0'), g FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> CREATE INDEX a352n_p_k ON a352n_p (k bpchar_pattern_ops)
+-- CREATE INDEX
+
+> ANALYZE a352n_p
+-- ANALYZE
+
+> INSERT INTO a352n_p SELECT 'm' || lpad(g::text, 4, '0'), g FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> SELECT a352n_est($q$SELECT * FROM a352n_p WHERE k > 'k1000'$q$) AS past_max
+past_max:int4
+1
+-- SELECT 1
+
+> CREATE COLLATION a352n_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE a352n_i (k char(10) COLLATE a352n_ci, v int)
+-- CREATE TABLE
+
+> INSERT INTO a352n_i SELECT 'k' || lpad(g::text, 4, '0'), g FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> CREATE INDEX a352n_i_k ON a352n_i (k)
+-- CREATE INDEX
+
+> ANALYZE a352n_i
+-- ANALYZE
+
+> INSERT INTO a352n_i SELECT 'M' || lpad(g::text, 4, '0'), g FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> SELECT a352n_est($q$SELECT * FROM a352n_i WHERE k > 'k1000'$q$) AS past_max
+past_max:int4
+13
+-- SELECT 1
+
+> DROP TABLE a352n_c, a352n_b, a352n_p, a352n_i
+-- DROP TABLE
+
+> DROP COLLATION a352n_ci
+-- DROP COLLATION
+
+> DROP FUNCTION a352n_est(text)
+-- DROP FUNCTION
+
