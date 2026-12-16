@@ -175,6 +175,8 @@ GET /v1/code/review-apps/{id}/deliveries                                        
 POST /v1/code/review-apps/{id}/deliveries/{did}/redeliver                       an admin's: review apps hold an rla_ token
 POST /v1/code/review-apps/{id}/rotate                                           a credential: the new token is answered once
 GET /v1/code/threads/{id}                                                       get_change answers a change's threads in full
+PATCH /v1/code/threads/{id}/comments/{cid}                                      a person's own words, edited from the page (an agent replies instead)
+DELETE /v1/code/threads/{id}/comments/{cid}                                     a person's own words, or an admin's call, from the page
 GET /v1/code/agents/{owner}/bots/{handle}                                       list_bots answers each bot in full
 GET /v1/code/agents/{owner}/bots/{handle}/access                                the dashboard's bot settings: what a bot may reach
 GET /v1/code/agents/{owner}/bots/{handle}/instructions                          the dashboard's bot settings: the prompt reads them for the bot

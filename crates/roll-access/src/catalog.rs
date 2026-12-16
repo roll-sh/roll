@@ -175,7 +175,15 @@ pub struct Row {
     /// first, with the product's own 403 (`not_a_person` and this text), so roll's policy never asks
     /// a person to approve a call that can't run.
     pub refuses_without_person: Option<&'static str>,
+    /// What its JSON body makes public, when it does (a roll code repo or bot made without
+    /// `visibility: private`, or changed to `public`: `roll_auth::mcp::makes_public`): the flow
+    /// guard counts the request as a write to something public (docs/mcp.md, "Flow guard").
+    /// Only `visibility` is read, never the body's text.
+    pub publishes: Option<(&'static str, Makes)>,
 }
+
+/// Whether a request's JSON body makes something public ([`Row::publishes`]).
+pub type Makes = fn(&Value) -> bool;
 
 /// The read form of a request whose body decides its action ([`Row::reads_with`]).
 #[derive(Clone, Copy, Debug)]
@@ -418,7 +426,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.publishes.is_some() || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -457,7 +465,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -601,6 +609,11 @@ impl Row {
     }
     const fn standing(mut self) -> Row {
         self.standing = true;
+        self
+    }
+    /// See [`Row::publishes`].
+    const fn publishes(mut self, what: &'static str, f: Makes) -> Row {
+        self.publishes = Some((what, f));
         self
     }
     const fn session_only(mut self, what: &'static str, page: &'static str) -> Row {
@@ -1360,6 +1373,21 @@ fn apps_patch_action(b: &Value) -> Action {
 
 /// A new roll code repo: `admin` when it connects a GitHub repository (any installation's
 /// repositories could be imported that way: listing installations is admin too), else `write`.
+/// A repo or a bot made public: one made that doesn't say otherwise ([`Row::publishes`]).
+fn creates_public(b: &Value) -> bool {
+    roll_auth::mcp::makes_public(b, true)
+}
+
+/// A repo or a bot changed to public ([`Row::publishes`]).
+fn sets_public(b: &Value) -> bool {
+    roll_auth::mcp::makes_public(b, false)
+}
+
+/// A machine's new project's repo (`repo: {name, visibility?}`), made public ([`Row::publishes`]).
+fn project_repo_public(b: &Value) -> bool {
+    roll_auth::mcp::makes_public(&b["repo"], true)
+}
+
 fn code_repo_action(b: &Value) -> Action {
     if b.get("source").is_some_and(Value::is_object) { Action::Admin } else { Action::Write }
 }
@@ -2837,11 +2865,11 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/inbox/unread", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/undone", "code", W, Tgt::Product),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
-    row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
+    row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")).publishes("repo", creates_public),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/clone-snapshot", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/clone-files/{owner}/{repo}/{generation}/{file}", "code", R, one(REPO, "repo")),
-    row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")),
+    row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")).publishes("repo", sets_public),
     row("DELETE", "/v1/code/repos/{owner}/{repo}", "code", D, one(REPO, "repo")),
     // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
     // checks the caller manages the new owner too.
@@ -2984,6 +3012,9 @@ static ROWS: &[Row] = &[
     // ── agents (roll code agents, under /v1/code/agents/{owner}) ──
     row("*", "/v1/code/agents/{owner}/", "agents", M, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/machines/{machine}/commands", "agents", Act::Body(agent_command_action), one(&["owner"], "owner")),
+    // A new roll code repo cloned onto the machine as a project: the prefix's write, and the flow
+    // guard's when the repo is public.
+    row("POST", "/v1/code/agents/{owner}/machines/{machine}/projects", "agents", W, one(&["owner"], "owner")).publishes("repo", project_repo_public),
     row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/update", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
     // Adding a machine mints its long-lived machine token, as approving a login does. The token
@@ -3010,8 +3041,8 @@ static ROWS: &[Row] = &[
     // roll bots (docs/code/bots.md §9.4): reading them is read; making, changing and deleting one
     // and choosing what it may reach are its owner's admins' (they decide what it can do).
     row("GET", "/v1/code/agents/{owner}/bots", "agents", R, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/bots", "agents", ADMIN, one(&["owner"], "owner")),
-    row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", creates_public),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", sets_public),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}", "agents", R, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
