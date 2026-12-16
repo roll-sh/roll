@@ -279,8 +279,10 @@ GET /v1/code/clone-files/{owner}/{repo}/{generation}/{file} → binary pack or i
      Accept-Ranges: bytes, one range (206 with Content-Range, 416 past EOF), or 200
      for the whole file. ETag is the quoted SHA-256. A public file with matching
      If-None-Match returns 304. All downloads are private, no-store to clients.
-GET /refs?at= → [{name /* "main" */, changeset, git: sha | null}]
+GET /refs?at=&within= → [{name /* "main" */, changeset, git: sha | null}]
      at: only the refs at these changesets (cs_… ids, comma-separated, 200 at most; 400 past that): a history page's marks
+     within: only the refs whose name is this path or a prefix of it at a `/` (a tag's name is `refs/tags/…`):
+       which branch a pasted `/tree/feature/login/src` names, at any depth
 GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ & {seq, at, kind: "landed"}], next}
      what landed on the repo after a place in the land log, oldest first (`limit` 1-500, default 100);
      `next` is past everything read (other repos' landings too); `latest=1` answers no events and the
@@ -958,6 +960,9 @@ GET   /v1/code/me/changes → Change[]    a signed-in person's open pull request
       100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned to them (open, claimed or in review; Linear's
       My issues)
+GET|PUT|DELETE /v1/code/changes/{id}/viewed → {[path]: print} | 204    a person's Viewed marks on a pull request's files (GitHub's), kept
+      with roll so they follow them: PUT {path, print /* the fingerprint of the diff it was viewed at, 1-64 letters and digits */},
+      DELETE ?path=; theirs alone, at most 5,000 a pull request (400 past it); a token with no person reads {} and gets 403 on a write
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
       issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`

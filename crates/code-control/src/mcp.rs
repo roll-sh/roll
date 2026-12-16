@@ -1310,7 +1310,11 @@ fn every_tool() -> Vec<Value> {
             "list_refs",
             "List branches and tags",
             "A repository's refs: each branch's and tag's name, the changeset it points at and its git commit.",
-            json!({ "repo": repo, "at": s("Only the refs at these changesets (cs_… ids, comma-separated, 200 at most)") }),
+            json!({
+                "repo": repo,
+                "at": s("Only the refs at these changesets (cs_… ids, comma-separated, 200 at most)"),
+                "within": s("Only the refs whose name is this path or starts it at a slash (which branch `feature/login/src/a.ts` names)"),
+            }),
             &["repo"],
             true,
         ),
@@ -1698,6 +1702,8 @@ impl Api {
         let msg = self.body.get("error").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.status.to_string());
         let msg = match self.status {
             StatusCode::UNAUTHORIZED => format!("{msg}: this needs a token (Authorization: Bearer …)"),
+            // A person's own call in their signed-in session (the page is in `msg`): roll-mcp's words.
+            StatusCode::FORBIDDEN if self.body["code"] == "needs_session" => format!("not allowed: {msg}. Tell the user; it's theirs to do there"),
             StatusCode::FORBIDDEN => format!("not allowed: {msg}"),
             StatusCode::NOT_FOUND => format!("not found: {msg}"),
             _ => msg,
@@ -1769,8 +1775,8 @@ impl Call<'_> {
             {
                 return refused(json!({ "error": msg, "code": crate::mcp_policy::AGENTS_ASK }));
             }
-            if let Some(why) = h.guard.and_then(|g| g.held(&method, path, body.as_ref())) {
-                let msg = crate::mcp_flow::refusal(&why);
+            if let Some((why, until)) = h.guard.and_then(|g| g.held(&method, path, body.as_ref())) {
+                let msg = crate::mcp_flow::refusal(&why, until);
                 return refused(json!({ "error": msg, "code": crate::mcp_flow::REFUSED, "flow": why }));
             }
         }
@@ -2487,7 +2493,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "list_refs" => {
             let base = c.repo(args)?;
-            pass(c.get(&format!("{base}/refs{}", query(&[("at", opt(args, "at"))]))).await)
+            pass(c.get(&format!("{base}/refs{}", query(&[("at", opt(args, "at")), ("within", opt(args, "within"))]))).await)
         }
         "list_releases" => {
             let base = c.repo(args)?;

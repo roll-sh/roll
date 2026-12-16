@@ -2764,6 +2764,25 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   label bug", "ada changed the title from … to …", "ada reopened this"): a pull request closed,
   reopened and closed again shows each.
 
+## Viewed marks follow a person (#2884)
+
+- A signed-in person's Viewed marks on a pull request's diff are kept with roll as well as in the
+  browser (`viewed_files`, `GET`/`PUT`/`DELETE /v1/code/changes/{id}/viewed`, each file by its path
+  and the fingerprint of its diff), so another browser or computer opens with the same files folded,
+  and a file a new revision touched still reads "changed since you viewed". A browser's own marks go
+  up the first time it meets roll for that pull request; after that roll's say wins, so a file
+  unticked on one computer doesn't come back from another's copy. Tokens and bots keep none.
+
+## The thirtieth review's rest (#2887)
+
+- A pasted address's branch is found at any depth (`/tree/a/b/c/d/e/f/src`): the refs route answers
+  the refs a path starts with at a slash (`GET /refs?within=`, MCP's `list_refs` too), one read in
+  place of a probe per segment (four at most before), a branch before a tag of the same name.
+- Blame says a one-line run's message where its author was (the author in its tooltip): there's no
+  second line for it.
+- A notebook reads up to 10 MB (its pictures are most of it); its source (Code) and a notebook that
+  doesn't parse stay to the 2 MB a text file does.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2772,9 +2791,9 @@ Ranked by what a person notices first. The top item is in progress.
    since #2719 (releases' `previous` comes from the API), kept until then because the land check
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
-2. **The thirtieth review's rest** (#2816-#2835): a
-   pick of a revision older than the first hundred is cleared rather than read;  notebooks over 2 MB read "too large", and markdown cells lack images and math;
-   blame shows no message on a one-line run; a slash branch past four segments isn't found.
+2. **A notebook's markdown cells lack images and math** (the thirtieth review): an attached or
+   relative picture and `$…$` show as written (the client's Markdown has neither; comrak's math and
+   KaTeX on the page, within the repo page's weight).
 3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
@@ -2788,7 +2807,7 @@ Ranked by what a person notices first. The top item is in progress.
    - No fork for a reader of a public repo; clone is HTTPS only.
 4. **A pull request's page, against GitHub's** (#2793's review): an update/rebase from the page (the files both
    changed are said since #2797); auto-land when checks pass; a persistent file tree; a pending review's drafts kept on a
-   new revision at stale lines; mentions; Viewed marks across devices; file-level comments.
+   new revision at stale lines; mentions; file-level comments.
 5. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
    fork's blame in lockdown.

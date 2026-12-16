@@ -321,6 +321,43 @@ pub trait Brancher: Send + Sync {
     }
 }
 
+/// A bot a person may ask about a preview ([`Source::askable_bots`]): a row of roll code's
+/// mention list.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct AskableBot {
+    /// How a comment names it: `rev`, or `ada/rev` for a person's own bot.
+    pub name: String,
+    /// Whose bot it is (the owner's name), with its handle what draws its face.
+    pub owner: String,
+    pub display_name: String,
+    pub role: String,
+    /// Its generated face (`{kind, seed, color}`), as roll code's mention list answers it.
+    pub avatar: serde_json::Value,
+    /// How many things it's working on now.
+    pub busy: u64,
+    /// Why a turn of it would hold now ("paused", "emergency stop is on"), if it would.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
+}
+
+/// What asking a bot did ([`Source::ask_bot`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct BotAsked {
+    /// The comment on the change that asks (`cmt_…`).
+    pub comment: String,
+    /// The bot as the comment names it.
+    pub bot: String,
+    /// The bot's session on the change and the turn the comment queued (or steers).
+    pub session: String,
+    pub turn: String,
+    /// Where the change's conversation is shown, when the source has a page for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The same `key` again: nothing new was posted.
+    #[serde(skip)]
+    pub again: bool,
+}
+
 /// The names a person goes by where a change's author is written.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Names {
@@ -795,6 +832,20 @@ pub trait Source: Send + Sync {
     /// where this source can't.
     async fn comment(&self, _change: &str, _body: &str, _by: &str, _outside: bool) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+    /// The bots `asker` may ask on the change: roll code's own mention list's bots there
+    /// (`GET /v1/code/repos/{owner}/{repo}/mentionable`), by roll code's rule for whose mention
+    /// summons which bot, read now. None where this source has no bots.
+    async fn askable_bots(&self, _change: &str, _asker: &roll_auth::SignedIn) -> crate::Result<Vec<AskableBot>> {
+        Ok(Vec::new())
+    }
+    /// `asker`'s comment on the change's conversation that asks `bot` (`@bot` then `text`), posted
+    /// through roll code's own comment path as them, so the mention wakes the bot as one typed
+    /// there does (its durable inbox, never an event). roll code decides who may: a person who
+    /// can write the change's repo, naming a bot their mention summons. The same `key` again
+    /// answers the comment it made then.
+    async fn ask_bot(&self, _change: &str, _asker: &roll_auth::SignedIn, _bot: &str, _text: &str, _key: Option<&str>) -> crate::Result<BotAsked> {
+        Err(crate::Error::Conflict("no bots to ask here".into()))
     }
     /// A work item on the change's repo (roll code's issues: what an agent can claim) with
     /// `title`, `body` and `labels`, `outside` when its words are someone's outside the team: its

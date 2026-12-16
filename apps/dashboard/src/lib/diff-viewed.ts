@@ -51,3 +51,23 @@ export function writeViewed(scope: string, map: ViewedMap) {
     // Private mode or a full quota: the marks last as long as the page.
   }
 }
+
+const SYNCED = (scope: string) => `roll.viewed.synced.${scope}`;
+
+/**
+ * This browser's marks met with roll's: roll's win. Only the first time a browser meets roll for a
+ * pull request do its own marks go up (made before they were kept); after that a mark missing from
+ * roll was taken off somewhere else, and stays off.
+ */
+export function mergeViewed(scope: string, here: ViewedMap, there: ViewedMap): { merged: ViewedMap; up: ViewedMap } {
+  let first = true;
+  try {
+    first = !localStorage.getItem(SYNCED(scope));
+    localStorage.setItem(SYNCED(scope), "1");
+  } catch {
+    // Without storage every visit is a first one: nothing here outlives the page anyway.
+  }
+  if (!first) return { merged: { ...there }, up: {} };
+  const up = Object.fromEntries(Object.entries(here).filter(([path]) => !(path in there)));
+  return { merged: { ...here, ...there }, up };
+}

@@ -518,6 +518,12 @@ async fn history_follows_a_renamed_file() {
     assert_eq!(at.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["main"]);
     let older = followed["items"][1]["id"].as_str().unwrap();
     assert_eq!(a.ok("GET", &format!("{p}/refs?at={older}"), None).await, serde_json::json!([]));
+    // A pasted address's path: the refs it starts with at a slash, at any depth.
+    a.ok("POST", &format!("{p}/releases"), Some(json!({ "tag": "rel/a/b/c/d/e" }))).await;
+    let names = |v: serde_json::Value| v.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(a.ok("GET", &format!("{p}/refs?within=rel/a/b/c/d/e/src/x.rs"), None).await), ["refs/tags/rel/a/b/c/d/e"]);
+    assert_eq!(names(a.ok("GET", &format!("{p}/refs?within=main/src"), None).await), ["main"]);
+    assert!(names(a.ok("GET", &format!("{p}/refs?within=rel/a/b/c/d/ex"), None).await).is_empty());
 }
 
 #[tokio::test]
