@@ -2855,7 +2855,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   "file"` (kept as line 0), on a binary file too; it follows the file to new revisions, mirrors to
   and from GitHub as a file comment, and its suggestions don't apply. MCP's comment tool takes it.
 
-## A pending review's comments follow a new revision (#CARRY)
+## A pending review's comments follow a new revision (#2918)
 
 - Comments written on an older revision of a pull request move to where their lines are now, as
   its threads do (`lib/draft-carry.ts`, the server's `lines::carry` in the browser: every line
