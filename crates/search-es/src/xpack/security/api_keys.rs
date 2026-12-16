@@ -308,9 +308,10 @@ pub struct Settled {
 /// and is **invalidated** otherwise: several possible makers of which one had limits (which
 /// one made it isn't known), none on record, or a maker that itself couldn't be settled.
 pub async fn settle_keys_made_by_keys(cluster: &Cluster) -> EsResult<Settled> {
-    /// What to write on each unsettled key of `st`: its makers' limits and its maker's id,
-    /// or `None` to invalidate it.
-    fn found(st: &crate::meta::ClusterState) -> Vec<(String, Option<(Vec<Value>, Option<String>)>)> {
+    /// A settled key's makers' limits, and its maker's id where one key made it.
+    type Limits = (Vec<Value>, Option<String>);
+    /// What to write on each unsettled key of `st`: its [`Limits`], or `None` to invalidate it.
+    fn found(st: &crate::meta::ClusterState) -> Vec<(String, Option<Limits>)> {
         let text = |k: &Value, f: &str| k.get(f).and_then(Value::as_str).unwrap_or_default().to_string();
         let made_by_key = |k: &Value| k.get("realm").and_then(Value::as_str) == Some("_es_api_key");
         let unsettled = |k: &Value| made_by_key(k) && k.get(MAKERS).is_none() && k.get("invalidated").and_then(Value::as_bool) != Some(true);
@@ -331,9 +332,8 @@ pub async fn settle_keys_made_by_keys(cluster: &Cluster) -> EsResult<Settled> {
                 (true, None) => {
                     let makers: Vec<&(&String, &Value)> = keys.iter().filter(|(mid, m)| mid != id && person(m) == person(k) && created(m) <= created(k)).collect();
                     let of = |m: &(&String, &Value)| limits.get(m.0).cloned().flatten();
-                    let settled = if !grants_any_privileges(k.get("role_descriptors").unwrap_or(&Value::Null)) {
-                        Some((Vec::new(), None))
-                    } else if !makers.is_empty() && makers.iter().all(|m| of(m).is_some_and(|l| l.is_empty())) {
+                    let harmless = !grants_any_privileges(k.get("role_descriptors").unwrap_or(&Value::Null)) || (!makers.is_empty() && makers.iter().all(|m| of(m).is_some_and(|l| l.is_empty())));
+                    let settled = if harmless {
                         Some((Vec::new(), None))
                     } else if let [one] = makers.as_slice() {
                         of(one).map(|l| (l, Some(one.0.clone())))
@@ -1059,7 +1059,7 @@ mod tests {
             makers,
         };
         assert!(makers_of(&key(Value::object(), Vec::new(), None)).is_empty(), "a key with no limit of its own");
-        assert_eq!(makers_of(&key(own.clone(), Vec::new(), None)), [own.clone()], "its descriptors");
+        assert_eq!(makers_of(&key(own.clone(), Vec::new(), None)), std::slice::from_ref(&own), "its descriptors");
         assert_eq!(makers_of(&key(own.clone(), vec![earlier.clone()], Some(narrowing.clone()))), [earlier.clone(), own, narrowing.clone()], "its makers', its own, a derived key's narrowing");
         assert_eq!(makers_of(&key(Value::object(), vec![earlier.clone()], Some(narrowing.clone()))), [earlier, narrowing]);
     }
