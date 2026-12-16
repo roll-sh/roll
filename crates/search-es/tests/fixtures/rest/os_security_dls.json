@@ -1,1462 +1,1462 @@
 {
-  "dialect": "opensearch",
-  "description": "OpenSearch Security: document and field level security and masked fields, alone, over two roles, beside roles that have none, a dls that lists the user's backend roles, and the aggregations that answer from the source (significant_text with source_fields, top_hits under nested), and an fls exclusion of an object or of a field whose source value is an object (OpenSearch 3.9.0; the salt is the reference's plugins.security.compliance.salt)",
-  "steps": [
+  "dialect" : "opensearch",
+  "description" : "OpenSearch Security: document and field level security and masked fields, alone, over two roles, beside roles that have none, a dls that lists the user's backend roles, and the aggregations that answer from the source (significant_text with source_fields, top_hits under nested), and an fls exclusion of an object or of a field whose source value is an object (OpenSearch 3.9.0; the salt is the reference's plugins.security.compliance.salt)",
+  "steps" : [
     {
-      "req": "PUT /esm-docs",
-      "body": {
-        "mappings": {
-          "properties": {
-            "k": {
-              "type": "keyword"
+      "req" : "PUT /esm-docs",
+      "body" : {
+        "mappings" : {
+          "properties" : {
+            "k" : {
+              "type" : "keyword"
             },
-            "secret": {
-              "type": "keyword"
+            "secret" : {
+              "type" : "keyword"
             },
-            "mask": {
-              "type": "keyword"
+            "mask" : {
+              "type" : "keyword"
             },
-            "rx": {
-              "type": "keyword"
+            "rx" : {
+              "type" : "keyword"
             },
-            "n": {
-              "type": "integer"
+            "n" : {
+              "type" : "integer"
             }
           }
         }
       },
-      "status": 200,
-      "response": {
-        "acknowledged": true,
-        "shards_acknowledged": true,
-        "index": "esm-docs"
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-docs"
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "POST /esm-docs/_bulk?refresh=true",
-      "raw": "{\"index\":{\"_id\":\"1\"}}\n{\"k\":\"a\",\"secret\":\"s1\",\"mask\":\"m1\",\"rx\":\"a1b2\",\"n\":1}\n{\"index\":{\"_id\":\"2\"}}\n{\"k\":\"b\",\"secret\":\"s2\",\"mask\":\"m2\",\"rx\":\"c3\",\"n\":2}\n",
-      "headers": {
-        "Content-Type": "application/x-ndjson"
+      "req" : "POST /esm-docs/_bulk?refresh=true",
+      "raw" : "{\"index\":{\"_id\":\"1\"}}\n{\"k\":\"a\",\"secret\":\"s1\",\"mask\":\"m1\",\"rx\":\"a1b2\",\"n\":1}\n{\"index\":{\"_id\":\"2\"}}\n{\"k\":\"b\",\"secret\":\"s2\",\"mask\":\"m2\",\"rx\":\"c3\",\"n\":2}\n",
+      "headers" : {
+        "Content-Type" : "application/x-ndjson"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "status": 200,
-      "response": {
-        "took": 32,
-        "errors": false,
-        "items": [
+      "status" : 200,
+      "response" : {
+        "took" : 33,
+        "errors" : false,
+        "items" : [
           {
-            "index": {
-              "_index": "esm-docs",
-              "_id": "1",
-              "_version": 1,
-              "result": "created",
-              "forced_refresh": true,
-              "_shards": {
-                "total": 2,
-                "successful": 1,
-                "failed": 0
+            "index" : {
+              "_index" : "esm-docs",
+              "_id" : "1",
+              "_version" : 1,
+              "result" : "created",
+              "forced_refresh" : true,
+              "_shards" : {
+                "total" : 2,
+                "successful" : 1,
+                "failed" : 0
               },
-              "_seq_no": 0,
-              "_primary_term": 1,
-              "status": 201
+              "_seq_no" : 0,
+              "_primary_term" : 1,
+              "status" : 201
             }
           },
           {
-            "index": {
-              "_index": "esm-docs",
-              "_id": "2",
-              "_version": 1,
-              "result": "created",
-              "forced_refresh": true,
-              "_shards": {
-                "total": 2,
-                "successful": 1,
-                "failed": 0
+            "index" : {
+              "_index" : "esm-docs",
+              "_id" : "2",
+              "_version" : 1,
+              "result" : "created",
+              "forced_refresh" : true,
+              "_shards" : {
+                "total" : 2,
+                "successful" : 1,
+                "failed" : 0
               },
-              "_seq_no": 1,
-              "_primary_term": 1,
-              "status": 201
+              "_seq_no" : 1,
+              "_primary_term" : 1,
+              "status" : 201
             }
           }
         ]
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/internalusers/esm-u1",
-      "body": {
-        "password": "Esm-pass-1234!",
-        "backend_roles": [
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-u1",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "backend_roles" : [
           "b1"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-u1' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-u1' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-r1",
-      "body": {
-        "cluster_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-r1",
+      "body" : {
+        "cluster_permissions" : [
           "cluster_composite_ops_ro"
         ],
-        "index_permissions": [
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-*"
             ],
-            "dls": "{\"term\":{\"k\":\"a\"}}",
-            "fls": [
+            "dls" : "{\"term\":{\"k\":\"a\"}}",
+            "fls" : [
               "~secret"
             ],
-            "masked_fields": [
+            "masked_fields" : [
               "mask",
               "rx::/[0-9]/::X"
             ],
-            "allowed_actions": [
+            "allowed_actions" : [
               "read"
             ]
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-r1' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-r1' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-r1",
-      "body": {
-        "users": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-r1",
+      "body" : {
+        "users" : [
           "esm-u1"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-r1' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-r1' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_search",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took",
         "max_score",
         "_score"
       ],
-      "note": "OpenSearch scores a DLS query as a +1.0 clause; roll applies it as a filter (docs/search/compatibility.md)",
-      "status": 200,
-      "response": {
-        "took": 48,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "OpenSearch scores a DLS query as a +1.0 clause; roll applies it as a filter (docs/search/compatibility.md)",
+      "status" : 200,
+      "response" : {
+        "took" : 45,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": 2.0,
-          "hits": [
+          "max_score" : 2.0,
+          "hits" : [
             {
-              "_index": "esm-docs",
-              "_id": "1",
-              "_score": 2.0,
-              "_source": {
-                "k": "a",
-                "mask": "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
-                "rx": "aXbX",
-                "n": 1
+              "_index" : "esm-docs",
+              "_id" : "1",
+              "_score" : 2.0,
+              "_source" : {
+                "k" : "a",
+                "mask" : "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
+                "rx" : "aXbX",
+                "n" : 1
               }
             }
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_doc/1",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_doc/1",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
       },
-      "status": 200,
-      "response": {
-        "_index": "esm-docs",
-        "_id": "1",
-        "_version": 1,
-        "_seq_no": 0,
-        "_primary_term": 1,
-        "found": true,
-        "_source": {
-          "k": "a",
-          "mask": "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
-          "rx": "aXbX",
-          "n": 1
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-docs",
+        "_id" : "1",
+        "_version" : 1,
+        "_seq_no" : 0,
+        "_primary_term" : 1,
+        "found" : true,
+        "_source" : {
+          "k" : "a",
+          "mask" : "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
+          "rx" : "aXbX",
+          "n" : 1
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_doc/2",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_doc/2",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
       },
-      "status": 404,
-      "response": {
-        "_index": "esm-docs",
-        "_id": "2",
-        "found": false
+      "status" : 404,
+      "response" : {
+        "_index" : "esm-docs",
+        "_id" : "2",
+        "found" : false
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search",
-      "body": {
-        "query": {
-          "term": {
-            "secret": "s1"
+      "req" : "GET /esm-docs/_search",
+      "body" : {
+        "query" : {
+          "term" : {
+            "secret" : "s1"
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "status": 200,
-      "response": {
-        "took": 6,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "status" : 200,
+      "response" : {
+        "took" : 4,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 0,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_count",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
       },
-      "status": 200,
-      "response": {
-        "count": 1,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "status" : 200,
+      "response" : {
+        "count" : 1,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /_mget",
-      "body": {
-        "docs": [
+      "req" : "GET /_mget",
+      "body" : {
+        "docs" : [
           {
-            "_index": "esm-docs",
-            "_id": "1"
+            "_index" : "esm-docs",
+            "_id" : "1"
           },
           {
-            "_index": "esm-docs",
-            "_id": "2"
+            "_index" : "esm-docs",
+            "_id" : "2"
           }
         ]
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
       },
-      "status": 200,
-      "response": {
-        "docs": [
+      "status" : 200,
+      "response" : {
+        "docs" : [
           {
-            "_index": "esm-docs",
-            "_id": "1",
-            "_version": 1,
-            "_seq_no": 0,
-            "_primary_term": 1,
-            "found": true,
-            "_source": {
-              "k": "a",
-              "mask": "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
-              "rx": "aXbX",
-              "n": 1
+            "_index" : "esm-docs",
+            "_id" : "1",
+            "_version" : 1,
+            "_seq_no" : 0,
+            "_primary_term" : 1,
+            "found" : true,
+            "_source" : {
+              "k" : "a",
+              "mask" : "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
+              "rx" : "aXbX",
+              "n" : 1
             }
           },
           {
-            "_index": "esm-docs",
-            "_id": "2",
-            "found": false
+            "_index" : "esm-docs",
+            "_id" : "2",
+            "found" : false
           }
         ]
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search",
-      "body": {
-        "_source": [
+      "req" : "GET /esm-docs/_search",
+      "body" : {
+        "_source" : [
           "k",
           "mask"
         ],
-        "query": {
-          "match_all": {}
+        "query" : {
+          "match_all" : { }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took",
         "max_score",
         "_score"
       ],
-      "note": "OpenSearch scores a DLS query as a +1.0 clause; roll applies it as a filter (docs/search/compatibility.md)",
-      "status": 200,
-      "response": {
-        "took": 8,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "OpenSearch scores a DLS query as a +1.0 clause; roll applies it as a filter (docs/search/compatibility.md)",
+      "status" : 200,
+      "response" : {
+        "took" : 7,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": 2.0,
-          "hits": [
+          "max_score" : 2.0,
+          "hits" : [
             {
-              "_index": "esm-docs",
-              "_id": "1",
-              "_score": 2.0,
-              "_source": {
-                "k": "a",
-                "mask": "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6"
+              "_index" : "esm-docs",
+              "_id" : "1",
+              "_score" : 2.0,
+              "_source" : {
+                "k" : "a",
+                "mask" : "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6"
               }
             }
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-r2",
-      "body": {
-        "index_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-r2",
+      "body" : {
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-docs"
             ],
-            "dls": "{\"term\":{\"k\":\"b\"}}",
-            "fls": [
+            "dls" : "{\"term\":{\"k\":\"b\"}}",
+            "fls" : [
               "k",
               "n"
             ],
-            "allowed_actions": [
+            "allowed_actions" : [
               "read"
             ]
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-r2' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-r2' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-r2",
-      "body": {
-        "backend_roles": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-r2",
+      "body" : {
+        "backend_roles" : [
           "b1"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-r2' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-r2' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search?sort=n",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_search?sort=n",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "status": 200,
-      "response": {
-        "took": 26,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "status" : 200,
+      "response" : {
+        "took" : 26,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 2,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": [
+          "max_score" : null,
+          "hits" : [
             {
-              "_index": "esm-docs",
-              "_id": "1",
-              "_score": null,
-              "_source": {
-                "k": "a",
-                "mask": "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
-                "rx": "aXbX",
-                "n": 1
+              "_index" : "esm-docs",
+              "_id" : "1",
+              "_score" : null,
+              "_source" : {
+                "k" : "a",
+                "mask" : "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
+                "rx" : "aXbX",
+                "n" : 1
               },
-              "sort": [
+              "sort" : [
                 1
               ]
             },
             {
-              "_index": "esm-docs",
-              "_id": "2",
-              "_score": null,
-              "_source": {
-                "k": "b",
-                "mask": "311badfbbd7fe524ff987852456afa4570b657d88b25912340a99054bea1fb4e",
-                "rx": "cX",
-                "n": 2
+              "_index" : "esm-docs",
+              "_id" : "2",
+              "_score" : null,
+              "_source" : {
+                "k" : "b",
+                "mask" : "311badfbbd7fe524ff987852456afa4570b657d88b25912340a99054bea1fb4e",
+                "rx" : "cX",
+                "n" : 2
               },
-              "sort": [
+              "sort" : [
                 2
               ]
             }
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search",
-      "body": {
-        "query": {
-          "term": {
-            "secret": "s2"
+      "req" : "GET /esm-docs/_search",
+      "body" : {
+        "query" : {
+          "term" : {
+            "secret" : "s2"
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "status": 200,
-      "response": {
-        "took": 4,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "status" : 200,
+      "response" : {
+        "took" : 4,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 0,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/internalusers/esm-u2",
-      "body": {
-        "password": "Esm-pass-1234!"
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-u2",
+      "body" : {
+        "password" : "Esm-pass-1234!"
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-u2' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-u2' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-p",
-      "body": {
-        "cluster_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-p",
+      "body" : {
+        "cluster_permissions" : [
           "cluster_composite_ops_ro"
         ],
-        "index_permissions": [
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-docs"
             ],
-            "allowed_actions": [
+            "allowed_actions" : [
               "read"
             ]
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-p' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-p' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-p",
-      "body": {
-        "users": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-p",
+      "body" : {
+        "users" : [
           "esm-u2"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-p' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-p' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search?sort=n",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_search?sort=n",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "a plain read role alone: every document, every field",
-      "status": 200,
-      "response": {
-        "took": 6,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "a plain read role alone: every document, every field",
+      "status" : 200,
+      "response" : {
+        "took" : 4,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 2,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": [
+          "max_score" : null,
+          "hits" : [
             {
-              "_index": "esm-docs",
-              "_id": "1",
-              "_score": null,
-              "_source": {
-                "k": "a",
-                "secret": "s1",
-                "mask": "m1",
-                "rx": "a1b2",
-                "n": 1
+              "_index" : "esm-docs",
+              "_id" : "1",
+              "_score" : null,
+              "_source" : {
+                "k" : "a",
+                "secret" : "s1",
+                "mask" : "m1",
+                "rx" : "a1b2",
+                "n" : 1
               },
-              "sort": [
+              "sort" : [
                 1
               ]
             },
             {
-              "_index": "esm-docs",
-              "_id": "2",
-              "_score": null,
-              "_source": {
-                "k": "b",
-                "secret": "s2",
-                "mask": "m2",
-                "rx": "c3",
-                "n": 2
+              "_index" : "esm-docs",
+              "_id" : "2",
+              "_score" : null,
+              "_source" : {
+                "k" : "b",
+                "secret" : "s2",
+                "mask" : "m2",
+                "rx" : "c3",
+                "n" : 2
               },
-              "sort": [
+              "sort" : [
                 2
               ]
             }
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-d",
-      "body": {
-        "cluster_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-d",
+      "body" : {
+        "cluster_permissions" : [
           "cluster_composite_ops_ro"
         ],
-        "index_permissions": [
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-docs"
             ],
-            "allowed_actions": [
+            "allowed_actions" : [
               "read"
             ],
-            "dls": "{\"term\":{\"k\":\"a\"}}"
+            "dls" : "{\"term\":{\"k\":\"a\"}}"
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-d' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-d' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-d",
-      "body": {
-        "users": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-d",
+      "body" : {
+        "users" : [
           "esm-u2"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-d' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-d' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search?sort=n",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_search?sort=n",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "a dls role beside the plain one: the dls role's documents only (plugins.security.dfm_empty_overrides_all is false by default)",
-      "status": 200,
-      "response": {
-        "took": 6,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "a dls role beside the plain one: the dls role's documents only (plugins.security.dfm_empty_overrides_all is false by default)",
+      "status" : 200,
+      "response" : {
+        "took" : 4,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": [
+          "max_score" : null,
+          "hits" : [
             {
-              "_index": "esm-docs",
-              "_id": "1",
-              "_score": null,
-              "_source": {
-                "k": "a",
-                "secret": "s1",
-                "mask": "m1",
-                "rx": "a1b2",
-                "n": 1
+              "_index" : "esm-docs",
+              "_id" : "1",
+              "_score" : null,
+              "_source" : {
+                "k" : "a",
+                "secret" : "s1",
+                "mask" : "m1",
+                "rx" : "a1b2",
+                "n" : 1
               },
-              "sort": [
+              "sort" : [
                 1
               ]
             }
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_doc/2",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_doc/2",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
       },
-      "note": "and by id",
-      "status": 404,
-      "response": {
-        "_index": "esm-docs",
-        "_id": "2",
-        "found": false
+      "note" : "and by id",
+      "status" : 404,
+      "response" : {
+        "_index" : "esm-docs",
+        "_id" : "2",
+        "found" : false
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_count",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
       },
-      "status": 200,
-      "response": {
-        "count": 1,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "status" : 200,
+      "response" : {
+        "count" : 1,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-f",
-      "body": {
-        "cluster_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-f",
+      "body" : {
+        "cluster_permissions" : [
           "cluster_composite_ops_ro"
         ],
-        "index_permissions": [
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-docs"
             ],
-            "allowed_actions": [
+            "allowed_actions" : [
               "read"
             ],
-            "fls": [
+            "fls" : [
               "~secret"
             ]
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-f' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-f' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-f",
-      "body": {
-        "users": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-f",
+      "body" : {
+        "users" : [
           "esm-u2"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-f' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-f' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search?sort=n",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_search?sort=n",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "an fls role beside roles with none: its fields only",
-      "status": 200,
-      "response": {
-        "took": 7,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "an fls role beside roles with none: its fields only",
+      "status" : 200,
+      "response" : {
+        "took" : 5,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": [
+          "max_score" : null,
+          "hits" : [
             {
-              "_index": "esm-docs",
-              "_id": "1",
-              "_score": null,
-              "_source": {
-                "k": "a",
-                "mask": "m1",
-                "rx": "a1b2",
-                "n": 1
+              "_index" : "esm-docs",
+              "_id" : "1",
+              "_score" : null,
+              "_source" : {
+                "k" : "a",
+                "mask" : "m1",
+                "rx" : "a1b2",
+                "n" : 1
               },
-              "sort": [
+              "sort" : [
                 1
               ]
             }
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-m",
-      "body": {
-        "cluster_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-m",
+      "body" : {
+        "cluster_permissions" : [
           "cluster_composite_ops_ro"
         ],
-        "index_permissions": [
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-docs"
             ],
-            "allowed_actions": [
+            "allowed_actions" : [
               "read"
             ],
-            "masked_fields": [
+            "masked_fields" : [
               "mask"
             ]
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-m' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-m' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-m",
-      "body": {
-        "users": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-m",
+      "body" : {
+        "users" : [
           "esm-u2"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-m' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-m' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search?sort=n",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_search?sort=n",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "a masking role beside roles with none: masked",
-      "status": 200,
-      "response": {
-        "took": 4,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "a masking role beside roles with none: masked",
+      "status" : 200,
+      "response" : {
+        "took" : 6,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": [
+          "max_score" : null,
+          "hits" : [
             {
-              "_index": "esm-docs",
-              "_id": "1",
-              "_score": null,
-              "_source": {
-                "k": "a",
-                "mask": "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
-                "rx": "a1b2",
-                "n": 1
+              "_index" : "esm-docs",
+              "_id" : "1",
+              "_score" : null,
+              "_source" : {
+                "k" : "a",
+                "mask" : "1268e8efb62fdae641bb1aad660dfe883ebfbc0ca09b803792b0c3006e2e7bf6",
+                "rx" : "a1b2",
+                "n" : 1
               },
-              "sort": [
+              "sort" : [
                 1
               ]
             }
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/internalusers/esm-u3",
-      "body": {
-        "password": "Esm-pass-1234!",
-        "backend_roles": [
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-u3",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "backend_roles" : [
           "a",
           "zz"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-u3' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-u3' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-l",
-      "body": {
-        "cluster_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-l",
+      "body" : {
+        "cluster_permissions" : [
           "cluster_composite_ops_ro"
         ],
-        "index_permissions": [
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-docs"
             ],
-            "dls": "{\"terms\":{\"k\":[${user.roles}]}}",
-            "allowed_actions": [
+            "dls" : "{\"terms\":{\"k\":[${user.roles}]}}",
+            "allowed_actions" : [
               "read"
             ]
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-l' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-l' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-l",
-      "body": {
-        "users": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-l",
+      "body" : {
+        "users" : [
           "esm-u3"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-l' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-l' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-docs/_search?sort=n",
-      "headers": {
-        "Authorization": "Basic ZXNtLXUzOkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-docs/_search?sort=n",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXUzOkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "${user.roles} outside a string is a list of the user's backend roles, each a string",
-      "status": 200,
-      "response": {
-        "took": 15,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "${user.roles} outside a string is a list of the user's backend roles, each a string",
+      "status" : 200,
+      "response" : {
+        "took" : 16,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": [
+          "max_score" : null,
+          "hits" : [
             {
-              "_index": "esm-docs",
-              "_id": "1",
-              "_score": null,
-              "_source": {
-                "k": "a",
-                "secret": "s1",
-                "mask": "m1",
-                "rx": "a1b2",
-                "n": 1
+              "_index" : "esm-docs",
+              "_id" : "1",
+              "_score" : null,
+              "_source" : {
+                "k" : "a",
+                "secret" : "s1",
+                "mask" : "m1",
+                "rx" : "a1b2",
+                "n" : 1
               },
-              "sort": [
+              "sort" : [
                 1
               ]
             }
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /esm-nest",
-      "body": {
-        "mappings": {
-          "properties": {
-            "title": {
-              "type": "text"
+      "req" : "PUT /esm-nest",
+      "body" : {
+        "mappings" : {
+          "properties" : {
+            "title" : {
+              "type" : "text"
             },
-            "hid": {
-              "type": "keyword"
+            "hid" : {
+              "type" : "keyword"
             },
-            "sec": {
-              "type": "keyword"
+            "sec" : {
+              "type" : "keyword"
             },
-            "items": {
-              "type": "nested",
-              "properties": {
-                "name": {
-                  "type": "keyword"
+            "items" : {
+              "type" : "nested",
+              "properties" : {
+                "name" : {
+                  "type" : "keyword"
                 },
-                "price": {
-                  "type": "integer"
+                "price" : {
+                  "type" : "integer"
                 }
               }
             }
           }
         }
       },
-      "status": 200,
-      "response": {
-        "acknowledged": true,
-        "shards_acknowledged": true,
-        "index": "esm-nest"
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-nest"
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "POST /esm-nest/_bulk?refresh=true",
-      "raw": "{\"index\":{\"_id\":\"1\"}}\n{\"title\":\"apple pie\",\"hid\":\"clearone\",\"sec\":\"hiddenone\",\"items\":[{\"name\":\"vitem\",\"price\":31337}]}\n{\"index\":{\"_id\":\"2\"}}\n{\"title\":\"apple tart\",\"hid\":\"cleartwo\",\"sec\":\"hiddentwo\",\"items\":[{\"name\":\"witem\",\"price\":42424}]}\n{\"index\":{\"_id\":\"3\"}}\n{\"title\":\"apple cake\",\"hid\":\"clearone\",\"sec\":\"hiddenone\",\"items\":[{\"name\":\"xitem\",\"price\":55555}]}\n",
-      "headers": {
-        "Content-Type": "application/x-ndjson"
+      "req" : "POST /esm-nest/_bulk?refresh=true",
+      "raw" : "{\"index\":{\"_id\":\"1\"}}\n{\"title\":\"apple pie\",\"hid\":\"clearone\",\"sec\":\"hiddenone\",\"items\":[{\"name\":\"vitem\",\"price\":31337}]}\n{\"index\":{\"_id\":\"2\"}}\n{\"title\":\"apple tart\",\"hid\":\"cleartwo\",\"sec\":\"hiddentwo\",\"items\":[{\"name\":\"witem\",\"price\":42424}]}\n{\"index\":{\"_id\":\"3\"}}\n{\"title\":\"apple cake\",\"hid\":\"clearone\",\"sec\":\"hiddenone\",\"items\":[{\"name\":\"xitem\",\"price\":55555}]}\n",
+      "headers" : {
+        "Content-Type" : "application/x-ndjson"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "status": 200,
-      "response": {
-        "took": 28,
-        "errors": false,
-        "items": [
+      "status" : 200,
+      "response" : {
+        "took" : 18,
+        "errors" : false,
+        "items" : [
           {
-            "index": {
-              "_index": "esm-nest",
-              "_id": "1",
-              "_version": 1,
-              "result": "created",
-              "forced_refresh": true,
-              "_shards": {
-                "total": 2,
-                "successful": 1,
-                "failed": 0
+            "index" : {
+              "_index" : "esm-nest",
+              "_id" : "1",
+              "_version" : 1,
+              "result" : "created",
+              "forced_refresh" : true,
+              "_shards" : {
+                "total" : 2,
+                "successful" : 1,
+                "failed" : 0
               },
-              "_seq_no": 0,
-              "_primary_term": 1,
-              "status": 201
+              "_seq_no" : 0,
+              "_primary_term" : 1,
+              "status" : 201
             }
           },
           {
-            "index": {
-              "_index": "esm-nest",
-              "_id": "2",
-              "_version": 1,
-              "result": "created",
-              "forced_refresh": true,
-              "_shards": {
-                "total": 2,
-                "successful": 1,
-                "failed": 0
+            "index" : {
+              "_index" : "esm-nest",
+              "_id" : "2",
+              "_version" : 1,
+              "result" : "created",
+              "forced_refresh" : true,
+              "_shards" : {
+                "total" : 2,
+                "successful" : 1,
+                "failed" : 0
               },
-              "_seq_no": 1,
-              "_primary_term": 1,
-              "status": 201
+              "_seq_no" : 1,
+              "_primary_term" : 1,
+              "status" : 201
             }
           },
           {
-            "index": {
-              "_index": "esm-nest",
-              "_id": "3",
-              "_version": 1,
-              "result": "created",
-              "forced_refresh": true,
-              "_shards": {
-                "total": 2,
-                "successful": 1,
-                "failed": 0
+            "index" : {
+              "_index" : "esm-nest",
+              "_id" : "3",
+              "_version" : 1,
+              "result" : "created",
+              "forced_refresh" : true,
+              "_shards" : {
+                "total" : 2,
+                "successful" : 1,
+                "failed" : 0
               },
-              "_seq_no": 2,
-              "_primary_term": 1,
-              "status": 201
+              "_seq_no" : 2,
+              "_primary_term" : 1,
+              "status" : 201
             }
           }
         ]
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/internalusers/esm-u4",
-      "body": {
-        "password": "Esm-pass-1234!"
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-u4",
+      "body" : {
+        "password" : "Esm-pass-1234!"
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-u4' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-u4' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-n",
-      "body": {
-        "cluster_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-n",
+      "body" : {
+        "cluster_permissions" : [
           "cluster_composite_ops_ro"
         ],
-        "index_permissions": [
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-nest"
             ],
-            "allowed_actions": [
+            "allowed_actions" : [
               "read"
             ],
-            "fls": [
+            "fls" : [
               "~sec",
               "~items.price"
             ],
-            "masked_fields": [
+            "masked_fields" : [
               "hid",
               "items.name"
             ]
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-n' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-n' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-n",
-      "body": {
-        "users": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-n",
+      "body" : {
+        "users" : [
           "esm-u4"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-n' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-n' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-nest/_search",
-      "body": {
-        "size": 0,
-        "aggs": {
-          "x": {
-            "significant_text": {
-              "field": "title",
-              "min_doc_count": 1,
-              "source_fields": [
+      "req" : "GET /esm-nest/_search",
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "x" : {
+            "significant_text" : {
+              "field" : "title",
+              "min_doc_count" : 1,
+              "source_fields" : [
                 "sec"
               ]
             }
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "significant_text reads source_fields from the source its reader may see: an excluded field gives no term",
-      "status": 200,
-      "response": {
-        "took": 24,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "significant_text reads source_fields from the source its reader may see: an excluded field gives no term",
+      "status" : 200,
+      "response" : {
+        "took" : 31,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 3,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         },
-        "aggregations": {
-          "x": {
-            "doc_count": 3,
-            "bg_count": 6,
-            "buckets": []
+        "aggregations" : {
+          "x" : {
+            "doc_count" : 3,
+            "bg_count" : 6,
+            "buckets" : [ ]
           }
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-nest/_search",
-      "body": {
-        "size": 0,
-        "aggs": {
-          "x": {
-            "significant_text": {
-              "field": "title",
-              "min_doc_count": 1,
-              "source_fields": [
+      "req" : "GET /esm-nest/_search",
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "x" : {
+            "significant_text" : {
+              "field" : "title",
+              "min_doc_count" : 1,
+              "source_fields" : [
                 "hid"
               ]
             }
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "and a masked field gives its hashes, never its values",
-      "status": 200,
-      "response": {
-        "took": 13,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "and a masked field gives its hashes, never its values",
+      "status" : 200,
+      "response" : {
+        "took" : 12,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 3,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         },
-        "aggregations": {
-          "x": {
-            "doc_count": 3,
-            "bg_count": 6,
-            "buckets": [
+        "aggregations" : {
+          "x" : {
+            "doc_count" : 3,
+            "bg_count" : 6,
+            "buckets" : [
               {
-                "key": "e73e3f46cca68129d064810486526e6c0a62d8db26228d860ca9ccd27c880ef3",
-                "doc_count": 2,
-                "score": 2.0,
-                "bg_count": 0
+                "key" : "e73e3f46cca68129d064810486526e6c0a62d8db26228d860ca9ccd27c880ef3",
+                "doc_count" : 2,
+                "score" : 2.0,
+                "bg_count" : 0
               },
               {
-                "key": "98b15cacadcd553ac8e665d1f6f30357c11c972ea789322ec554643fe321785a",
-                "doc_count": 1,
-                "score": 0.3333333333333333,
-                "bg_count": 0
+                "key" : "98b15cacadcd553ac8e665d1f6f30357c11c972ea789322ec554643fe321785a",
+                "doc_count" : 1,
+                "score" : 0.3333333333333333,
+                "bg_count" : 0
               }
             ]
           }
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-nest/_search",
-      "body": {
-        "size": 0,
-        "aggs": {
-          "x": {
-            "nested": {
-              "path": "items"
+      "req" : "GET /esm-nest/_search",
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "x" : {
+            "nested" : {
+              "path" : "items"
             },
-            "aggs": {
-              "h": {
-                "top_hits": {
-                  "size": 3
+            "aggs" : {
+              "h" : {
+                "top_hits" : {
+                  "size" : 3
                 }
               }
             }
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "top_hits under nested: the nested source without its excluded leaf, its masked leaf hashed",
-      "status": 200,
-      "response": {
-        "took": 25,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "top_hits under nested: the nested source without its excluded leaf, its masked leaf hashed",
+      "status" : 200,
+      "response" : {
+        "took" : 21,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 3,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         },
-        "aggregations": {
-          "x": {
-            "doc_count": 3,
-            "h": {
-              "hits": {
-                "total": {
-                  "value": 3,
-                  "relation": "eq"
+        "aggregations" : {
+          "x" : {
+            "doc_count" : 3,
+            "h" : {
+              "hits" : {
+                "total" : {
+                  "value" : 3,
+                  "relation" : "eq"
                 },
-                "max_score": 1.0,
-                "hits": [
+                "max_score" : 1.0,
+                "hits" : [
                   {
-                    "_index": "esm-nest",
-                    "_id": "1",
-                    "_nested": {
-                      "field": "items",
-                      "offset": 0
+                    "_index" : "esm-nest",
+                    "_id" : "1",
+                    "_nested" : {
+                      "field" : "items",
+                      "offset" : 0
                     },
-                    "_score": 1.0,
-                    "_source": {
-                      "name": "49b95f167f17bd9b01fffa7a43e0bf1ab28799e7e3e5b24fe5f2e38d3398bb98"
+                    "_score" : 1.0,
+                    "_source" : {
+                      "name" : "49b95f167f17bd9b01fffa7a43e0bf1ab28799e7e3e5b24fe5f2e38d3398bb98"
                     }
                   },
                   {
-                    "_index": "esm-nest",
-                    "_id": "2",
-                    "_nested": {
-                      "field": "items",
-                      "offset": 0
+                    "_index" : "esm-nest",
+                    "_id" : "2",
+                    "_nested" : {
+                      "field" : "items",
+                      "offset" : 0
                     },
-                    "_score": 1.0,
-                    "_source": {
-                      "name": "6fef3304c6c49447dc40d39bd9f08fef4a46c3d97be12580a4e4dbd4eef8afa8"
+                    "_score" : 1.0,
+                    "_source" : {
+                      "name" : "6fef3304c6c49447dc40d39bd9f08fef4a46c3d97be12580a4e4dbd4eef8afa8"
                     }
                   },
                   {
-                    "_index": "esm-nest",
-                    "_id": "3",
-                    "_nested": {
-                      "field": "items",
-                      "offset": 0
+                    "_index" : "esm-nest",
+                    "_id" : "3",
+                    "_nested" : {
+                      "field" : "items",
+                      "offset" : 0
                     },
-                    "_score": 1.0,
-                    "_source": {
-                      "name": "372cf42cd10fa686594dcf044ed75a5e17e8ed978e261ba0803dd1455b7cc308"
+                    "_score" : 1.0,
+                    "_source" : {
+                      "name" : "372cf42cd10fa686594dcf044ed75a5e17e8ed978e261ba0803dd1455b7cc308"
                     }
                   }
                 ]
@@ -1465,130 +1465,130 @@
           }
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /esm-obj",
-      "body": {
-        "mappings": {
-          "properties": {
-            "name": {
-              "type": "keyword"
+      "req" : "PUT /esm-obj",
+      "body" : {
+        "mappings" : {
+          "properties" : {
+            "name" : {
+              "type" : "keyword"
             },
-            "addr": {
-              "properties": {
-                "street": {
-                  "type": "keyword"
+            "addr" : {
+              "properties" : {
+                "street" : {
+                  "type" : "keyword"
                 },
-                "city": {
-                  "type": "keyword"
+                "city" : {
+                  "type" : "keyword"
                 }
               }
             },
-            "loc": {
-              "type": "geo_point"
+            "loc" : {
+              "type" : "geo_point"
             },
-            "shape": {
-              "type": "geo_shape"
+            "shape" : {
+              "type" : "geo_shape"
             },
-            "rng": {
-              "type": "integer_range"
+            "rng" : {
+              "type" : "integer_range"
             },
-            "sugg": {
-              "type": "completion"
+            "sugg" : {
+              "type" : "completion"
             },
-            "flat": {
-              "type": "flat_object"
+            "flat" : {
+              "type" : "flat_object"
             },
-            "t": {
-              "type": "text",
-              "fields": {
-                "kw": {
-                  "type": "keyword"
+            "t" : {
+              "type" : "text",
+              "fields" : {
+                "kw" : {
+                  "type" : "keyword"
                 }
               }
             }
           }
         }
       },
-      "status": 200,
-      "response": {
-        "acknowledged": true,
-        "shards_acknowledged": true,
-        "index": "esm-obj"
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-obj"
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "POST /esm-obj/_bulk?refresh=true",
-      "raw": "{\"index\":{\"_id\":\"o1\"}}\n{\"name\":\"n1\",\"addr\":{\"street\":\"canarystreet\",\"city\":\"canarycity\"},\"loc\":{\"lat\":1.5,\"lon\":2.5},\"shape\":{\"type\":\"point\",\"coordinates\":[2.5,1.5]},\"rng\":{\"gte\":1,\"lte\":5},\"sugg\":{\"input\":[\"canaryapple\"],\"weight\":3},\"flat\":{\"k\":\"canaryflat\"},\"t\":\"canarytext\"}\n",
-      "headers": {
-        "Content-Type": "application/x-ndjson"
+      "req" : "POST /esm-obj/_bulk?refresh=true",
+      "raw" : "{\"index\":{\"_id\":\"o1\"}}\n{\"name\":\"n1\",\"addr\":{\"street\":\"canarystreet\",\"city\":\"canarycity\"},\"loc\":{\"lat\":1.5,\"lon\":2.5},\"shape\":{\"type\":\"point\",\"coordinates\":[2.5,1.5]},\"rng\":{\"gte\":1,\"lte\":5},\"sugg\":{\"input\":[\"canaryapple\"],\"weight\":3},\"flat\":{\"k\":\"canaryflat\"},\"t\":\"canarytext\"}\n",
+      "headers" : {
+        "Content-Type" : "application/x-ndjson"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "status": 200,
-      "response": {
-        "took": 96,
-        "errors": false,
-        "items": [
+      "status" : 200,
+      "response" : {
+        "took" : 86,
+        "errors" : false,
+        "items" : [
           {
-            "index": {
-              "_index": "esm-obj",
-              "_id": "o1",
-              "_version": 1,
-              "result": "created",
-              "forced_refresh": true,
-              "_shards": {
-                "total": 2,
-                "successful": 1,
-                "failed": 0
+            "index" : {
+              "_index" : "esm-obj",
+              "_id" : "o1",
+              "_version" : 1,
+              "result" : "created",
+              "forced_refresh" : true,
+              "_shards" : {
+                "total" : 2,
+                "successful" : 1,
+                "failed" : 0
               },
-              "_seq_no": 0,
-              "_primary_term": 1,
-              "status": 201
+              "_seq_no" : 0,
+              "_primary_term" : 1,
+              "status" : 201
             }
           }
         ]
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/internalusers/esm-u5",
-      "body": {
-        "password": "Esm-pass-1234!"
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-u5",
+      "body" : {
+        "password" : "Esm-pass-1234!"
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-u5' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-u5' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-o",
-      "body": {
-        "cluster_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-o",
+      "body" : {
+        "cluster_permissions" : [
           "cluster_composite_ops_ro"
         ],
-        "index_permissions": [
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-obj"
             ],
-            "allowed_actions": [
+            "allowed_actions" : [
               "read"
             ],
-            "fls": [
+            "fls" : [
               "~addr",
               "~loc",
               "~shape",
@@ -1600,93 +1600,93 @@
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-o' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-o' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-o",
-      "body": {
-        "users": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-o",
+      "body" : {
+        "users" : [
           "esm-u5"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-o' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-o' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_doc/o1",
-      "headers": {
-        "Authorization": "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-obj/_doc/o1",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
       },
-      "note": "an exclusion of an object hides everything under it, and an excluded field whose source value is an object (a geo point, a shape, a range, a completion) is gone from _source",
-      "status": 200,
-      "response": {
-        "_index": "esm-obj",
-        "_id": "o1",
-        "_version": 1,
-        "_seq_no": 0,
-        "_primary_term": 1,
-        "found": true,
-        "_source": {
-          "name": "n1"
+      "note" : "an exclusion of an object hides everything under it, and an excluded field whose source value is an object (a geo point, a shape, a range, a completion) is gone from _source",
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-obj",
+        "_id" : "o1",
+        "_version" : 1,
+        "_seq_no" : 0,
+        "_primary_term" : 1,
+        "found" : true,
+        "_source" : {
+          "name" : "n1"
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_search",
-      "body": {
-        "fields": [
+      "req" : "GET /esm-obj/_search",
+      "body" : {
+        "fields" : [
           "*"
         ]
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "fields: nothing under an excluded object, no sub-field of an excluded field",
-      "status": 200,
-      "response": {
-        "took": 11,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "fields: nothing under an excluded object, no sub-field of an excluded field",
+      "status" : 200,
+      "response" : {
+        "took" : 11,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": 1.0,
-          "hits": [
+          "max_score" : 1.0,
+          "hits" : [
             {
-              "_index": "esm-obj",
-              "_id": "o1",
-              "_score": 1.0,
-              "_source": {
-                "name": "n1"
+              "_index" : "esm-obj",
+              "_id" : "o1",
+              "_score" : 1.0,
+              "_source" : {
+                "name" : "n1"
               },
-              "fields": {
-                "name": [
+              "fields" : {
+                "name" : [
                   "n1"
                 ]
               }
@@ -1694,50 +1694,50 @@
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_search",
-      "body": {
-        "_source": false,
-        "docvalue_fields": [
+      "req" : "GET /esm-obj/_search",
+      "body" : {
+        "_source" : false,
+        "docvalue_fields" : [
           "addr.street",
           "addr.city",
           "name"
         ]
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "docvalue_fields of an excluded object's leaves",
-      "status": 200,
-      "response": {
-        "took": 6,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "docvalue_fields of an excluded object's leaves",
+      "status" : 200,
+      "response" : {
+        "took" : 7,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": 1.0,
-          "hits": [
+          "max_score" : 1.0,
+          "hits" : [
             {
-              "_index": "esm-obj",
-              "_id": "o1",
-              "_score": 1.0,
-              "fields": {
-                "name": [
+              "_index" : "esm-obj",
+              "_id" : "o1",
+              "_score" : 1.0,
+              "fields" : {
+                "name" : [
                   "n1"
                 ]
               }
@@ -1745,280 +1745,280 @@
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_search",
-      "body": {
-        "query": {
-          "term": {
-            "addr.street": "canarystreet"
+      "req" : "GET /esm-obj/_search",
+      "body" : {
+        "query" : {
+          "term" : {
+            "addr.street" : "canarystreet"
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "a term query on a leaf under an excluded object",
-      "status": 200,
-      "response": {
-        "took": 20,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "a term query on a leaf under an excluded object",
+      "status" : 200,
+      "response" : {
+        "took" : 3,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 0,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_search",
-      "body": {
-        "query": {
-          "query_string": {
-            "query": "canarystreet"
+      "req" : "GET /esm-obj/_search",
+      "body" : {
+        "query" : {
+          "query_string" : {
+            "query" : "canarystreet"
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "query_string with no field",
-      "status": 200,
-      "response": {
-        "took": 46,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "query_string with no field",
+      "status" : 200,
+      "response" : {
+        "took" : 24,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 0,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_search",
-      "body": {
-        "query": {
-          "exists": {
-            "field": "addr"
+      "req" : "GET /esm-obj/_search",
+      "body" : {
+        "query" : {
+          "exists" : {
+            "field" : "addr"
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "exists on the excluded object",
-      "status": 200,
-      "response": {
-        "took": 6,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "exists on the excluded object",
+      "status" : 200,
+      "response" : {
+        "took" : 3,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 0,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_search",
-      "body": {
-        "query": {
-          "term": {
-            "t.kw": "canarytext"
+      "req" : "GET /esm-obj/_search",
+      "body" : {
+        "query" : {
+          "term" : {
+            "t.kw" : "canarytext"
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "a sub-field of an excluded field",
-      "status": 200,
-      "response": {
-        "took": 5,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "a sub-field of an excluded field",
+      "status" : 200,
+      "response" : {
+        "took" : 2,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 0,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_search",
-      "body": {
-        "size": 0,
-        "aggs": {
-          "s": {
-            "terms": {
-              "field": "addr.street"
+      "req" : "GET /esm-obj/_search",
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "s" : {
+            "terms" : {
+              "field" : "addr.street"
             }
           },
-          "c": {
-            "terms": {
-              "field": "addr.city"
+          "c" : {
+            "terms" : {
+              "field" : "addr.city"
             }
           },
-          "k": {
-            "terms": {
-              "field": "t.kw"
+          "k" : {
+            "terms" : {
+              "field" : "t.kw"
             }
           },
-          "n": {
-            "terms": {
-              "field": "name"
+          "n" : {
+            "terms" : {
+              "field" : "name"
             }
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "aggregations on what an exclusion hides",
-      "status": 200,
-      "response": {
-        "took": 13,
-        "timed_out": false,
-        "terminated_early": true,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "aggregations on what an exclusion hides",
+      "status" : 200,
+      "response" : {
+        "took" : 8,
+        "timed_out" : false,
+        "terminated_early" : true,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         },
-        "aggregations": {
-          "s": {
-            "doc_count_error_upper_bound": 0,
-            "sum_other_doc_count": 0,
-            "buckets": []
+        "aggregations" : {
+          "s" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [ ]
           },
-          "c": {
-            "doc_count_error_upper_bound": 0,
-            "sum_other_doc_count": 0,
-            "buckets": []
+          "c" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [ ]
           },
-          "k": {
-            "doc_count_error_upper_bound": 0,
-            "sum_other_doc_count": 0,
-            "buckets": []
+          "k" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [ ]
           },
-          "n": {
-            "doc_count_error_upper_bound": 0,
-            "sum_other_doc_count": 0,
-            "buckets": [
+          "n" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [
               {
-                "key": "n1",
-                "doc_count": 1
+                "key" : "n1",
+                "doc_count" : 1
               }
             ]
           }
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/internalusers/esm-u6",
-      "body": {
-        "password": "Esm-pass-1234!"
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-u6",
+      "body" : {
+        "password" : "Esm-pass-1234!"
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-u6' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-u6' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/roles/esm-o2",
-      "body": {
-        "cluster_permissions": [
+      "req" : "PUT /_plugins/_security/api/roles/esm-o2",
+      "body" : {
+        "cluster_permissions" : [
           "cluster_composite_ops_ro"
         ],
-        "index_permissions": [
+        "index_permissions" : [
           {
-            "index_patterns": [
+            "index_patterns" : [
               "esm-obj"
             ],
-            "allowed_actions": [
+            "allowed_actions" : [
               "read"
             ],
-            "fls": [
+            "fls" : [
               "~flat.*",
               "~addr.s*",
               "~loc.*"
@@ -2026,194 +2026,188 @@
           }
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-o2' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-o2' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "PUT /_plugins/_security/api/rolesmapping/esm-o2",
-      "body": {
-        "users": [
+      "req" : "PUT /_plugins/_security/api/rolesmapping/esm-o2",
+      "body" : {
+        "users" : [
           "esm-u6"
         ]
       },
-      "status": 201,
-      "response": {
-        "status": "CREATED",
-        "message": "'esm-o2' created."
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-o2' created."
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_doc/o1",
-      "headers": {
-        "Authorization": "Basic ZXNtLXU2OkVzbS1wYXNzLTEyMzQh"
+      "req" : "GET /esm-obj/_doc/o1",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU2OkVzbS1wYXNzLTEyMzQh"
       },
-      "note": "an exclusion by pattern under an object: the matching leaves alone",
-      "status": 200,
-      "response": {
-        "_index": "esm-obj",
-        "_id": "o1",
-        "_version": 1,
-        "_seq_no": 0,
-        "_primary_term": 1,
-        "found": true,
-        "_source": {
-          "name": "n1",
-          "addr": {
-            "city": "canarycity"
+      "note" : "an exclusion by pattern under an object: the matching leaves alone",
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-obj",
+        "_id" : "o1",
+        "_version" : 1,
+        "_seq_no" : 0,
+        "_primary_term" : 1,
+        "found" : true,
+        "_source" : {
+          "name" : "n1",
+          "addr" : {
+            "city" : "canarycity"
           },
-          "loc": {
-            "lat": 1.5,
-            "lon": 2.5
-          },
-          "shape": {
-            "type": "point",
-            "coordinates": [
+          "loc" : { },
+          "shape" : {
+            "type" : "point",
+            "coordinates" : [
               2.5,
               1.5
             ]
           },
-          "rng": {
-            "gte": 1,
-            "lte": 5
+          "rng" : {
+            "gte" : 1,
+            "lte" : 5
           },
-          "sugg": {
-            "input": [
+          "sugg" : {
+            "input" : [
               "canaryapple"
             ],
-            "weight": 3
+            "weight" : 3
           },
-          "flat": {},
-          "t": "canarytext"
+          "flat" : { },
+          "t" : "canarytext"
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_search",
-      "body": {
-        "query": {
-          "term": {
-            "flat": "canaryflat"
+      "req" : "GET /esm-obj/_search",
+      "body" : {
+        "query" : {
+          "term" : {
+            "flat" : "canaryflat"
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU2OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU2OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "a flat_object's root under an exclusion of what is under it (~flat.*): its root is searched through sub-fields the pattern matches",
-      "status": 200,
-      "response": {
-        "took": 3,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "a flat_object's root under an exclusion of what is under it (~flat.*): its root is searched through sub-fields the pattern matches",
+      "status" : 200,
+      "response" : {
+        "took" : 3,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 0,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
           },
-          "max_score": null,
-          "hits": []
+          "max_score" : null,
+          "hits" : [ ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     },
     {
-      "req": "GET /esm-obj/_search",
-      "body": {
-        "query": {
-          "term": {
-            "addr.city": "canarycity"
+      "req" : "GET /esm-obj/_search",
+      "body" : {
+        "query" : {
+          "term" : {
+            "addr.city" : "canarycity"
           }
         }
       },
-      "headers": {
-        "Authorization": "Basic ZXNtLXU2OkVzbS1wYXNzLTEyMzQh"
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXU2OkVzbS1wYXNzLTEyMzQh"
       },
-      "mask": [
+      "mask" : [
         "took"
       ],
-      "note": "and a leaf the pattern doesn't match is searched",
-      "status": 200,
-      "response": {
-        "took": 3,
-        "timed_out": false,
-        "_shards": {
-          "total": 1,
-          "successful": 1,
-          "skipped": 0,
-          "failed": 0
+      "note" : "and a leaf the pattern doesn't match is searched",
+      "status" : 200,
+      "response" : {
+        "took" : 3,
+        "timed_out" : false,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
         },
-        "hits": {
-          "total": {
-            "value": 1,
-            "relation": "eq"
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
           },
-          "max_score": 1.0,
-          "hits": [
+          "max_score" : 1.0,
+          "hits" : [
             {
-              "_index": "esm-obj",
-              "_id": "o1",
-              "_score": 1.0,
-              "_source": {
-                "name": "n1",
-                "addr": {
-                  "city": "canarycity"
+              "_index" : "esm-obj",
+              "_id" : "o1",
+              "_score" : 1.0,
+              "_source" : {
+                "name" : "n1",
+                "addr" : {
+                  "city" : "canarycity"
                 },
-                "loc": {
-                  "lat": 1.5,
-                  "lon": 2.5
-                },
-                "shape": {
-                  "type": "point",
-                  "coordinates": [
+                "loc" : { },
+                "shape" : {
+                  "type" : "point",
+                  "coordinates" : [
                     2.5,
                     1.5
                   ]
                 },
-                "rng": {
-                  "gte": 1,
-                  "lte": 5
+                "rng" : {
+                  "gte" : 1,
+                  "lte" : 5
                 },
-                "sugg": {
-                  "input": [
+                "sugg" : {
+                  "input" : [
                     "canaryapple"
                   ],
-                  "weight": 3
+                  "weight" : 3
                 },
-                "flat": {},
-                "t": "canarytext"
+                "flat" : { },
+                "t" : "canarytext"
               }
             }
           ]
         }
       },
-      "response_headers": {
-        "content-type": "application/json; charset=UTF-8"
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
       }
     }
   ],
-  "node_settings": {
-    "plugins.security.compliance.salt": "1cB0nyGn!rA12KoN"
+  "node_settings" : {
+    "plugins.security.compliance.salt" : "1cB0nyGn!rA12KoN"
   }
 }
