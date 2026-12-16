@@ -495,7 +495,8 @@ query changes what the query reads and reads every document.
   (review 5, M1): with a maker, at any remove, invalidated, expired or gone, the key no
   longer authenticates (401), makes no key, runs no stored job (a watch fails, naming the
   maker) and its descriptors no longer count as a restriction reaching an index
-  (`api_keys::maker_problem`, asked on every request). And a key's key is its person's own:
+  (`api_keys::maker_problem`, asked on every request; a browser key's derived keys ask it
+  of their parent too). And a key's key is its person's own:
   their `owner=true` listing and invalidation reach it (`roll_payer_realm`). An update of a
   maker's descriptors is not carried to the keys it made: what limited the maker when it
   made them stays on their record, a snapshot as a key's `limited_by` is. Keys made by a
@@ -504,7 +505,12 @@ query changes what the query reads and reads every document.
   nodes' clocks decided which key came first: review 5, L1): a key that grants nothing, or
   whose person's other keys all pass on no limit, is kept as it is; one whose person has
   exactly one other key gets that key's limits and its id; any other is invalidated, a key
-  with no realm of its person on record among them.
+  with no realm of its person on record among them. The keys the first settlement (#2871)
+  left with no limit are settled once more by this rule
+  (`api_keys::resettle_keys_made_by_keys`: once per cluster, behind a note in the state,
+  each key it changes in the node's log by its id): that one asked the records' clocks. A
+  person who made a narrowed key since loses the keys of theirs it had left unlimited:
+  which key made them can't be told now.
   Elasticsearch refuses a key that makes a key (400). The twin, by reading: a reindex, a transform
   or a restore run by an operator carries a restricted writer's types from an index where
   no restriction names the field into one where a restriction does (a copy of the mapping
