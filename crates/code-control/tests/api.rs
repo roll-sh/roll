@@ -428,6 +428,12 @@ async fn changes_and_work() {
     let c = a.ok("POST", &format!("/v1/code/changes/{cid}/close"), None).await;
     assert_eq!(c["state"], "closed");
     assert!(c["ended_at"].is_i64(), "{c}");
+    // A writer reopens it (GitHub's Reopen): open again, no longer ended; an open one can't be.
+    let c = a.ok("POST", &format!("/v1/code/changes/{cid}/reopen"), None).await;
+    assert_eq!(c["state"], "open");
+    assert!(c.get("ended_at").is_none(), "{c}");
+    assert_eq!(a.req("POST", &format!("/v1/code/changes/{cid}/reopen"), None, None).await.0, StatusCode::CONFLICT);
+    a.ok("POST", &format!("/v1/code/changes/{cid}/close"), None).await;
 
     let open = a.ok("GET", &format!("{p}/changes?state=landed"), None).await;
     assert_eq!(open.as_array().unwrap().len(), 1);

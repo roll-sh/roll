@@ -230,6 +230,7 @@ fn writes() -> Vec<(&'static str, String)> {
         change("POST", "/revise"),
         change("POST", "/land"),
         change("POST", "/close"),
+        change("POST", "/reopen"),
         change("POST", "/checks"),
         change("POST", "/preview"),
         change("DELETE", "/preview"),
@@ -941,6 +942,7 @@ async fn statuses_of_every_route() {
         ("POST", "/revise"),
         ("POST", "/land"),
         ("POST", "/close"),
+        ("POST", "/reopen"),
         ("POST", "/checks"),
         ("POST", "/preview"),
         ("DELETE", "/preview"),
@@ -966,6 +968,7 @@ async fn statuses_of_every_route() {
     let lid = landed["id"].as_str().unwrap();
     a.ok("POST", &format!("/v1/code/changes/{lid}/land"), None).await;
     assert_eq!(call(&a, "POST", &format!("/v1/code/changes/{lid}/close"), None, None).await, StatusCode::CONFLICT);
+    assert_eq!(call(&a, "POST", &format!("/v1/code/changes/{lid}/reopen"), None, None).await, StatusCode::CONFLICT);
     // An empty repo's log is empty, not an error.
     assert_eq!(a.ok("GET", "/v1/code/repos/acme/y/log", None).await, json!({ "items": [], "cursor": null }));
 

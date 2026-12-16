@@ -1101,6 +1101,25 @@ impl Code {
         Ok(c)
     }
 
+    /// Reopen a closed change (GitHub's Reopen): open again at its head, its revisions and threads as
+    /// they were. Refused when it isn't closed (a landed change stays landed) and when its branch
+    /// has another open change, which has the branch's pushes now.
+    pub fn reopen_change(&self, c: &Change, by: Option<&str>) -> Result<Change> {
+        if c.state != ChangeState::Closed {
+            return Err(Error::Conflict(format!("change {} isn't closed", c.number)));
+        }
+        if let Some(branch) = &c.branch
+            && let Some(other) = self.db.change_by_branch(&c.repo_id, branch)?
+            && other.id != c.id
+        {
+            return Err(Error::Conflict(format!("#{} is open for {branch}: it has the branch's pushes now", other.number)));
+        }
+        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Open, None, None, by)?;
+        let c = self.change_or_404(&c.id)?;
+        self.emit_change_kept(&mut promised, &c);
+        Ok(c)
+    }
+
     /// Land a change on the default branch. Returns the land body; a conflict is
     /// [`Error::LandConflict`] (and the change records it). On a queue repo the change is
     /// queued instead (`status: "queued"`), unless an admin asks to `bypass` the queue.

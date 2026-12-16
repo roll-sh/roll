@@ -815,7 +815,16 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   whatever its groups (one that names the injector's volumes itself is denied), so list in
   `containers` only those you'd give the values to; `file-group` without a list serves them all.
   The volume stays an in-memory `emptyDir` mounted by the sidecar and, read-only, the containers it
-  serves only.
+  serves only, as the pod was made. **An ephemeral container** (`kubectl debug`) is added to a
+  running pod, after the injector admitted it, by anyone allowed to update
+  `pods/ephemeralcontainers`, and can mount `roll-secrets-agent` (and read the token, and so every
+  value the agent can read) whatever `containers` lists, or target a container and see its
+  processes and files. Treat that permission as `pods/exec`: grant it in a namespace only to those
+  you'd give its pods' values. The injector's chart has a ValidatingAdmissionPolicy for it, off by
+  default (`ephemeralContainersPolicy.enabled=true`, Kubernetes 1.30 or later), that refuses an
+  ephemeral container mounting the injector's volumes (`roll-secrets-agent`, `roll-secrets-oidc`,
+  `roll-secrets-template`) or targeting the agent's container; one that targets an app container
+  the agent serves still reaches what that container can, as exec into it would.
 - **A file, for apps that read only one** (`write`), as Vault's templates are mostly used: the agent
   also writes its folder to `/run/roll/secrets.env` (dotenv, quoted as every `.env` roll writes) or
   `/run/roll/secrets.json`, `ROLL_SECRETS_FILE` in the app's environment, and writes it again (a new
@@ -836,7 +845,8 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
 - **Several templates.** `template.NAME` (inline) and `template-configmap.NAME` (`NAME/KEY`) each
   add one, rendered to `/run/roll/NAME` (`--render`, ["A local agent"](#a-local-agent)), beside
   the pod's `template` or `write` file or without one; the app finds them by name (only the pod's
-  own file is `ROLL_SECRETS_FILE`). A pod has 32 templates at most, each inline one 16 KiB at most
+  own file is `ROLL_SECRETS_FILE`). A pod has 32 files at most, its `write` or `template` file
+  included (the agent writes no more; the pod is denied at admission), each inline template 16 KiB at most
   (and the pod's annotations 256 KiB together, Kubernetes' limit). A file named twice (two
   templates of one `NAME`, or a `NAME` that's the `template-output`, `secrets.env` or
   `secrets.json` too), a `NAME` that isn't a file name, and `agent-token` are denied. Named
@@ -1017,8 +1027,16 @@ to install. An app moves between it and the Lambda extension unchanged:
   passed on as words; write the shell yourself for one (`--on-render "sh -c 'kill -HUP \"$(cat
   /run/app.pid)\"'"`). It's given no value, in its arguments or its environment: it gets the
   agent's environment without roll's credentials (`ROLL_TOKEN`, `ROLL_AGENT_TOKEN`, every
-  `ROLL_*_TOKEN_FILE` and `_KEY`, as `roll run` drops them), `ROLL_RENDERED` (the files that changed,
-  listed as `PATH` lists folders), no input, and its output goes nowhere. The agent logs its exit
+  `ROLL_*_TOKEN_FILE` and `_KEY`, as `roll run` drops them) or what a workload identity's login
+  reads (`ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `_URL`, `SYSTEM_ACCESSTOKEN`, `SYSTEM_OIDCREQUESTURI`,
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_WEB_IDENTITY_TOKEN_FILE`
+  and the `AWS_CONTAINER_*` credentials), `ROLL_RENDERED` (the files that changed,
+  listed as `PATH` lists folders), no input, and its output goes nowhere. On Linux the agent is
+  non-dumpable from its start, so the command can't read the agent's `/proc/<pid>/environ` or
+  memory. **It still runs as the agent's user** and can do whatever that user can: read the request
+  token's file (and so every value the agent serves), the files it renders, an OIDC token file, the
+  user's `~/.aws`. Run the agent as a user of its own and have the command only tell the app (a
+  signal, the app's own reload hook), or run what it starts as another user. The agent logs its exit
   status and how long it took, never its output, and kills it (its process group, so what it
   started too) after 30 s. **On Windows** a backslash is a path's, never an escape; a bare name is
   found with `PATHEXT` as `roll run` finds it (`reload.cmd`), but `kill` and signals don't exist
@@ -1388,10 +1406,14 @@ layer, table read or background work.
   secret is its own. It rotates with the deployment key, in the same two steps across every region
   (a node signs with the current key and accepts the previous and next). The home refuses a hop
   that doesn't check out (401 `bad_hop`) and takes a good one's client address as the request's.
-  Before it reads a hop's body it checks what it can without it: every hop header there, the
-  timestamp within 60 s of its clock, and the sending region one `ROLL_REGIONS` lists; then it
-  hashes the body as it reads it, holding at most 256 MiB of hop bodies at once (the rest wait
-  their turn) and refusing one not read within 30 s.
+  The body's SHA-256 travels as a header the MAC covers (`x-roll-region-body`), so the home checks
+  the whole signature before it reads a byte of the body: every hop header there, the sending
+  region one `ROLL_REGIONS` lists, the MAC, then the timestamp within 60 s of its clock. A forged
+  hop is refused unread. Only then does it read the body, hashing it as it goes and refusing one
+  that isn't the body signed (401 `bad_hop`), holding at most 256 MiB of signed hops' bodies at
+  once (the rest wait their turn) and answering 408 to one not read within 30 s.
+  **Upgrading:** a node from before this signs no `x-roll-region-body`, and a home after it refuses
+  its hops; upgrade the read regions first (a home from before ignores the header).
 - **The beacon.** The home's `secrets:beacon` singleton bumps the one row of `region_beacon` every
   second. The row replicates with everything else, so a replica's copy says how far it has
   replayed, on any Postgres.
@@ -1489,7 +1511,9 @@ layer, table read or background work.
   as a gap: a `retired` break in `spool_broken` per node with batches known to wait (first through
   last) or merged in the last 5 minutes (from the batch after its cursor), an `audit.spool_gap`
   row where that node's batches went, and an `audit.spool_retire` row in every project's log naming
-  them (roll-access: a `spool_gap` row per node and a `spool_retired` row in its log). The region
+  them (roll-access: a `spool_gap` row per node and a `spool_retired` row in its log). roll-access's
+  spool is checked on its own: if it merged within the last 5 minutes it's left alone, and the
+  answer's `access` says so (`"retired": false` and why); retire again once it stops. The region
   then stops holding the reseal back. Merging goes on: if the region comes back, its batches merge
   then, and from its first whole merge after the retirement its own state decides again. A region
   dropped from `ROLL_REGION_SPOOL` while it held batches still holds the reseal back (its state is

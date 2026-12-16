@@ -190,6 +190,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}/revise", post(revise))
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
+        .route("/v1/code/changes/{id}/reopen", post(reopen_change))
         .route("/v1/code/changes/{id}/checks", post(report_check))
         .route("/v1/code/changes/{id}/preview", post(create_preview).delete(delete_preview))
         .route("/v1/code/changes/{id}/unstored/{fingerprint}", get(unstored_target))
@@ -1209,6 +1210,12 @@ async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) ->
     let (_, c) = code.writable_change(&caller, &id)?;
     let by = crate::inbox::person(&code, &caller)?;
     Ok(Json(code.close_change(&c, by.as_deref())?))
+}
+
+async fn reopen_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
+    let (_, c) = code.writable_change(&caller, &id)?;
+    let by = crate::inbox::person(&code, &caller)?;
+    Ok(Json(code.reopen_change(&c, by.as_deref())?))
 }
 
 async fn report_check(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {

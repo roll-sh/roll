@@ -51,6 +51,10 @@ pub struct State {
     pub error: Option<String>,
     /// When the last merge under `key` that took everything it found finished.
     pub ok_at: Option<i64>,
+    /// When the last merge that took everything it found finished, under any key: a key change
+    /// clears `ok_at` but not this, so a region that merged a moment ago is never retired.
+    #[serde(default)]
+    pub merged_at: Option<i64>,
     /// What the last merge that could see the nodes left (none when it took everything).
     pub waiting: Option<Waiting>,
     /// Runs merged within the window.
@@ -73,6 +77,7 @@ impl State {
         s.error = merged.error.clone();
         if merged.error.is_none() {
             s.ok_at = Some(now);
+            s.merged_at = Some(now);
         }
         if let Some(w) = &merged.waiting {
             s.waiting = Some(w.clone());
@@ -93,7 +98,7 @@ impl State {
     pub fn changed_from(&self, written: Option<&State>) -> bool {
         let Some(w) = written else { return true };
         let runs = |s: &State| s.runs.iter().map(|(k, r)| (k.clone(), r.current)).collect::<Vec<_>>();
-        w.key != self.key || w.error != self.error || w.ok_at.is_some() != self.ok_at.is_some() || w.waiting != self.waiting || runs(w) != runs(self) || self.at - w.at >= WRITE_EVERY_MS
+        w.key != self.key || w.error != self.error || w.ok_at.is_some() != self.ok_at.is_some() || w.merged_at.is_some() != self.merged_at.is_some() || w.waiting != self.waiting || runs(w) != runs(self) || self.at - w.at >= WRITE_EVERY_MS
     }
 
     /// Runs still writing under a key other than `key` at `now`: merged within the window, and no
@@ -169,9 +174,9 @@ pub fn pending(state: Option<&State>, retired: Option<&Retired>, key: &str, now:
 }
 
 /// Whether the operator may retire a region now: only once its merges have failed (or never run)
-/// for the window, so a region whose spool still merges is never written off.
+/// for the window, under whichever key, so a region whose spool still merges is never written off.
 pub fn may_retire(state: Option<&State>, now: i64, window_ms: i64) -> Result<(), String> {
-    match state.and_then(|s| s.ok_at) {
+    match state.and_then(|s| s.merged_at.max(s.ok_at)) {
         Some(ok) if now - ok <= window_ms => Err(format!("its spool merged {} s ago: it drains on its own, and only a region whose merges have failed for {} s is retired", (now - ok).max(0) / 1000, window_ms / 1000)),
         _ => Ok(()),
     }
@@ -239,5 +244,19 @@ mod tests {
         assert_eq!(pending(Some(&s), Some(&r), "k", s.at, WINDOW_MS), None, "retired");
         let back = State::after(Some(&s), "k", &merged(&[], 1, None), s.at + 1);
         assert!(pending(Some(&back), Some(&r), "k", s.at + 1, WINDOW_MS).is_some(), "merging again: its own state decides");
+    }
+
+    #[test]
+    fn a_region_that_merged_under_the_old_key_moments_ago_isnt_retired_after_a_key_change() {
+        let s = State::after(None, "k1", &merged(&[("n.1", true)], 0, None), 1_000);
+        // The first merge under the new key fails: nothing merged under it yet, but the region
+        // merged everything seconds ago.
+        let s = State::after(Some(&s), "k2", &merged(&[], 1, Some("down")), 3_000);
+        assert_eq!(s.ok_at, None);
+        assert!(may_retire(Some(&s), 4_000, WINDOW_MS).unwrap_err().contains("merged 3 s ago"));
+        assert!(may_retire(Some(&s), 1_000 + WINDOW_MS + 1, WINDOW_MS).is_ok(), "failing for the window since");
+        // A state written before `merged_at` existed reads as none.
+        let old: State = serde_json::from_str(r#"{"key":"k","at":1,"error":null,"ok_at":1,"waiting":null,"runs":{}}"#).unwrap();
+        assert_eq!((old.merged_at, may_retire(Some(&old), 2, WINDOW_MS).is_err()), (None, true));
     }
 }
