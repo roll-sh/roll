@@ -10,7 +10,7 @@
   it's the shared runners' addresses. BuildKit (`setup-buildx-action`'s `driver-opts`), the
   Dockerfile's base images (`RUST_IMAGE`, `NODE_IMAGE`, `DEBIAN_IMAGE`) and the fleet builder's
   (`builder/setup.sh`, `base.sh`) now come from AWS's mirror, `public.ecr.aws`, pinned by digest
-  (#PR_NUMBER). deploy/agent's and deploy/code's Dockerfiles still name Docker Hub (not on this path).
+  (#2909). deploy/agent's and deploy/code's Dockerfiles still name Docker Hub (not on this path).
 - **Live:** whatever `deploy/cloud/deploy.sh status` (or `curl https://api.roll.sh/v1/info`, its
   `commit` and `started_at`) says. Merges deploy on their own again since 68c117c (2026-11-28
   18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50. On 2026-12-01
