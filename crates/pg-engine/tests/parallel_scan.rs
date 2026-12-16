@@ -2389,6 +2389,38 @@ fn stored_sort_body() {
             assert_eq!(stored, without_serial_inline(|| out(&mut s, q)), "{q} at {mem}");
         }
     }
+    // (A heap whose rows aren't all where their keys are: small rows that went into earlier
+    // pages' room, as `counts_over_displaced_rows_match_serial` makes them. The chunks put
+    // them in their places (`DisplacedFill`) and hand every row on in heap order, the order
+    // the serial scan reads them in: rows of one key, 2,600 a key here, come out as its sort
+    // has them.)
+    use pg_engine::exec::parscan::DISPLACED_ROWS;
+    // (That test's table, column for column: which rows find room in an earlier page follows
+    // from the rows' widths.)
+    s.query("CREATE TABLE sd (id int, g int, x numeric(10, 2), t text, pad text)").unwrap();
+    for k in 0..6 {
+        s.query(&format!(
+            "INSERT INTO sd SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), CASE WHEN i % 460 < 400 THEN repeat('p', 300) ELSE '' END \
+             FROM generate_series({}, {}) i",
+            1 + k * 10000,
+            (k + 1) * 10000
+        ))
+        .unwrap();
+    }
+    s.query("ANALYZE sd").unwrap();
+    assert_eq!(
+        out(&mut s, "SELECT count(*) > 0 FROM (SELECT id, ctid, lag(ctid) OVER (ORDER BY id) p FROM sd) z WHERE ctid < p"),
+        ["[Bool(true)]"]
+    );
+    for mem in ["64kB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        let q = "SELECT * FROM sd ORDER BY g";
+        let (before, put) = (STORED_SORTS.load(Relaxed), DISPLACED_ROWS.load(Relaxed));
+        let stored = out(&mut s, q);
+        assert_eq!(STORED_SORTS.load(Relaxed), before + 1, "{q} at {mem}: held as stored");
+        assert!(DISPLACED_ROWS.load(Relaxed) > put, "{q} at {mem}: displaced rows put in their places for it");
+        assert_eq!(stored, without_serial_inline(|| out(&mut s, q)), "{q} at {mem}");
+    }
 }
 
 fn vector_batches_match_rows_inner() {
