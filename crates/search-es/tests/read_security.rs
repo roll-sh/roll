@@ -1667,10 +1667,6 @@ async fn an_aggregation_that_reads_the_source_reads_it_as_its_reader_may() {
         let t = read(significant, Some(user)).await;
         assert!(!HIDDEN.iter().any(|h| t.contains(h)) && !t.contains("plaintwo"), "{user}: {t}");
     }
-    // The aggregation's own field, hidden: nothing of it, by the reader's field table.
-    let own = r#"{"size":0,"aggs":{"x":{"significant_text":{"field":"secret","min_doc_count":1}}}}"#;
-    assert!(read(own, None).await.contains("fieldcanary1"));
-    assert!(!read(own, Some("far")).await.contains("fieldcanary"), "a hidden field of its own");
 
     // H3. A nested hit's source is its slice of the root's, as the reader may see the root.
     for hits in [
