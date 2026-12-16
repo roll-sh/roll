@@ -413,8 +413,6 @@ CREATE TABLE IF NOT EXISTS sync_tombstones (
 CREATE INDEX IF NOT EXISTS sync_tombstones_at ON sync_tombstones (deleted_at);
 ";
 
-/// A tombstone's place: the kind, the sync's environment and folder, and exactly where its target
-/// writes ([`SyncTarget::place`], from the target with its URLs by host only).
 /// A sync as lasting access to what it pushes (docs/secrets.md, "Approved reveals"): its kind,
 /// folder, keys and where it pushes them, with no credential in it.
 fn sync_lasting(t: &dyn SyncTarget, environment: &str, path: &str, keys: &Option<Vec<String>>, target: &Json) -> crate::reveal_requests::Lasting {
@@ -423,6 +421,8 @@ fn sync_lasting(t: &dyn SyncTarget, environment: &str, path: &str, keys: &Option
     crate::reveal_requests::Lasting::new("sync", t.kind(), environment, [path.to_string()], keys.clone(), t.place(&shown))
 }
 
+/// A tombstone's place: the kind, the sync's environment and folder, and exactly where its target
+/// writes ([`SyncTarget::place`], from the target with its URLs by host only).
 fn tomb_place(t: &dyn SyncTarget, environment: &str, path: &str, target: &Json) -> String {
     let mut shown = target.clone();
     mask_target(&mut shown);
@@ -1113,7 +1113,7 @@ impl Secrets {
         let r = self.sync_row(project, id)?;
         let scope = Scope::at(project, &r.info.environment, &r.info.path);
         if !caller.allows(Action::Admin, &scope) {
-            caller.need(self.sync_needs(&r.info.kind), &scope)?;
+            caller.need_ungated(self.sync_needs(&r.info.kind), &scope)?;
         }
         let certificate = self.syncs.get(&r.info.kind).is_ok_and(|t| t.certificate());
         if remove && !certificate {
@@ -1219,7 +1219,7 @@ impl Secrets {
         if !change.paused && r.info.paused_why.is_some() {
             caller.need(Action::Admin, &scope)?;
         } else if !caller.allows(Action::Admin, &scope) {
-            caller.need(self.sync_needs(&r.info.kind), &scope)?;
+            caller.need_ungated(self.sync_needs(&r.info.kind), &scope)?;
         }
         if !change.paused {
             let l = self.syncs.get(&r.info.kind).map(|t| sync_lasting(&**t, &r.info.environment, &r.info.path, &r.info.keys, &r.info.target));
@@ -1264,7 +1264,7 @@ impl Secrets {
         self.project(project)?;
         let r = self.sync_row(project, id)?;
         let scope = Scope::at(project, &r.info.environment, &r.info.path);
-        caller.need(self.sync_needs(&r.info.kind), &scope)?;
+        caller.need_ungated(self.sync_needs(&r.info.kind), &scope)?;
         caller.need_registration(&scope, "forcing a push of a sync that pushes values as its maker")?;
         if r.info.paused_at.is_some() {
             return Err(Error::Conflict("paused", format!("sync {id} is paused: resume it first")));

@@ -10974,6 +10974,7 @@ async fn lasting_access_waits_on_an_approval_for_exactly_that_registration() {
         v["lasting"].clone()
     };
     let requests = "/environments/production/reveal-requests";
+    let api = &api;
     let approved = |body: Value| async move {
         let (s, r) = api.as_member("ada", Method::POST, requests, Some(body)).await;
         assert_eq!(s, StatusCode::CREATED, "{r}");
