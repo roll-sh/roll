@@ -12859,7 +12859,7 @@ async fn a_private_git_url_fetches_with_its_login() {
             Ok(TOKEN.lock().clone())
         }
         // Whoever moves its source may reveal production's (changing what it runs asks).
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
             Ok(true)
         }
     }
