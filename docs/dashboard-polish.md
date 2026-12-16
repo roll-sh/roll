@@ -2728,6 +2728,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A pull request's linked issue reads as GitHub's does: `#12` and its title, a link to it, done or
   open by its mark (`LinkedIssue`, read by its id), on both pages; its id until it's read.
 
+## Load diff (#2874)
+
+- A file the server doesn't diff by default ("Diff too large to show") has GitHub's "Load diff": both
+  sides read as the viewer (their sizes asked first: over 4 MB, the file's own page is the way), and
+  diffed here (`diffLines`, its common start and end trimmed), shown as any other file's diff, its
+  gaps, find and Viewed with it. The pages hand the viewer the old side's revision (`DiffAt.base`: a
+  pull request's merge base, a changeset's parent, a compare's base).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2752,7 +2760,7 @@ Ranked by what a person notices first. The top item is in progress.
    - No fork for a reader of a public repo; clone is HTTPS only.
 4. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
    change-events table); an update/rebase from the page (the files both
-   changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
+   changed are said since #2797); auto-land when checks pass; a persistent file tree; a pending review's drafts kept on a
    new revision at stale lines; mentions; Viewed marks across devices; file-level comments.
 5. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
