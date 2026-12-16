@@ -24,7 +24,7 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 Ranked next:
 1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
-2. ACME `device-attest-01` for Apple and Android fleets (M): in review on `secrets-acme-device-attest` (draft-ietf-acme-device-attest-10). **Open question for the user:** Apple's ACME payload sends no External Account Binding, so a stock Apple device can't make an account while every account needs one. The candidate: accounts without a binding that may order only devices, checked against an inventory of the fleet's serials (step-ca checks one with a webhook).
+2. Device-only ACME accounts without an External Account Binding (M): Apple's ACME payload sends none, so stock Apple devices need it. Decided (the thread, under the user's "choose the best for us"): opt-in per CA, an account without a binding may only order `permanent-identifier`s on the CA's device inventory (serials or UDIDs an admin uploads, as step-ca checks a webhook), still only with a hardware attestation. `device-attest-01` itself is #2911.
 3. Read-your-writes across regions (S–M), and serving through a home outage (L, after phase 3).
 4. EST through a trusted TLS-terminating proxy, then SCEP and CMP for Intune and Jamf fleets (L).
 5. Lasting-access approvals in the dashboard: listing the registrations that read a gated environment as people, so an approver can review the ones made before the protection was turned on (S–M).
