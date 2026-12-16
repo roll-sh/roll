@@ -2591,7 +2591,9 @@ fn bitmap_rechecks_over_column_blocks_match() {
 /// A bitmap heap scan's rows fetched to check its index's quals and kept for the scan, over a
 /// table in its store's last level: with the switch on, column blocks' rows made of the columns
 /// the scan and the quals read alone (`scan::recheck_cols`), alone and as a nested loop's inner
-/// side (TPC-H q05's customers of a nation): the rows and values a sequential scan gives.
+/// side (TPC-H q05's customers of a nation): the rows and values a sequential scan gives. An
+/// UPDATE whose targets a bitmap finds writes whole rows (a scan returning its rows' keys is
+/// never masked): the table after it is the one a sequential read expects.
 fn bitmap_rechecks_over_column_blocks_inner() {
     use pg_engine::exec::scan::RECHECK_COLS;
     use std::sync::atomic::Ordering::Relaxed;
@@ -2623,6 +2625,14 @@ fn bitmap_rechecks_over_column_blocks_inner() {
         assert_eq!(a, b, "{q}");
     }
     assert!(by_seq[0][0].contains("2857"), "{:?}", by_seq[0]);
+    let whole = "SELECT count(*), md5(string_agg(t::text, ',' ORDER BY id)) FROM br t";
+    s.query("SET enable_seqscan = on; SET enable_bitmapscan = off").unwrap();
+    let expected = out(&mut s, "SELECT count(*), md5(string_agg((id, k, CASE WHEN k = 1 THEN a + 1 ELSE a END, b, c, d, pad)::text, ',' ORDER BY id)) FROM br");
+    s.query("SET enable_seqscan = off; SET enable_bitmapscan = on").unwrap();
+    assert!(out(&mut s, "EXPLAIN (COSTS OFF) UPDATE br SET a = a + 1 WHERE k = 1").iter().any(|l| l.contains("Bitmap Heap Scan")), "the UPDATE's targets by a bitmap");
+    s.query("UPDATE br SET a = a + 1 WHERE k = 1").unwrap();
+    s.query("SET enable_seqscan = on; SET enable_bitmapscan = off").unwrap();
+    assert_eq!(out(&mut s, whole), expected, "the table after an UPDATE whose targets a bitmap found");
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         assert!(RECHECK_COLS.load(Relaxed) > fetched, "the rechecks' rows made of some columns");
     }

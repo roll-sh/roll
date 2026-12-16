@@ -2765,12 +2765,14 @@ pub static RECHECK_COLS: crate::counter::Counter = crate::counter::Counter::new(
 /// writing column blocks (storage format 5: a column block's row made of these alone, the others
 /// NULL, `Txn::get_sorted_snap_cols`): the scan's (`cols`, `read_mask`: what its readers and its
 /// filter read) and the quals'. The rows are checked, then kept for the scan (`KeptRows`), whose
-/// readers read no other column. None, whole rows: no mask (format 4, a locked or DML scan, a
-/// table storing values out of line), the rows read with their values out of line for the quals
-/// (`stored` false), quals reading every column, or keys not ascending (`get_sorted`'s lookups).
-fn recheck_cols(cols: Option<&[bool]>, qneed: Option<&[bool]>, stored: bool, keys: &[Vec<u8>]) -> Option<Vec<bool>> {
+/// readers read no other column. None, whole rows: no mask (`run_bitmap`: format 4, a scan
+/// returning its rows' keys (an UPDATE's, DELETE's or MERGE's target, a locking level's), a
+/// locked one, a table storing values out of line), the rows read with their out-of-line values
+/// left for the quals (`resolved` false: `qual_row` reads them), quals reading every column, or
+/// keys not ascending (`get_sorted`'s lookups).
+fn recheck_cols(cols: Option<&[bool]>, qneed: Option<&[bool]>, resolved: bool, keys: &[Vec<u8>]) -> Option<Vec<bool>> {
     let (cols, qneed) = (cols?, qneed?);
-    if !stored || !keys.windows(2).all(|w| w[0] < w[1]) {
+    if !resolved || !keys.windows(2).all(|w| w[0] < w[1]) {
         return None;
     }
     let mut m = cols.to_vec();
@@ -3958,8 +3960,13 @@ impl ScanNode {
         let mut notes = BitmapNotes::default();
         // (Storage format 5: the rows its index scans fetch to check their quals, kept for it, are
         // made of the columns it reads, `recheck_cols`. Not through `fetch_mask`, which is worked
-        // out after its filter is cut to what the bitmap left unchecked, below.)
-        let cols = ctx.sess.db.store.colblocks().then(|| read_mask(s, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some())).flatten();
+        // out after its filter is cut to what the bitmap left unchecked, below. The mask marks
+        // `s`'s whole filter, uncut: on a rescan, after the first loop's cut narrowed `need`, the
+        // checked conditions' columns are in it still. Not a scan returning its rows' keys (a
+        // DML target's, a locking level's: whole rows) nor a locked one, `read_mask`.)
+        let cols = (ctx.sess.db.store.colblocks() && !s.with_key)
+            .then(|| read_mask(s, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some()))
+            .flatten();
         let (keys, rows) = bitmap_rows(s, q, cols.as_deref(), &mut notes, ctx)?;
         #[cfg(debug_assertions)]
         if rows.is_some() {
