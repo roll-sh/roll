@@ -1152,7 +1152,7 @@ fn open_scan_as(
     let ios = matches!(s.access, Access::Index { only: true, .. }) && ctx.instrumented();
     let implied = secondary && only.is_none() && filter_implied(s, ctx);
     let rest = if secondary && only.is_none() && !implied && ctx.snapshot().is_some() { filter_rest_plan(s) } else { None };
-    let point = secondary && only.is_none() && ios_cols.is_none() && !ios && !deferred && unique_point(s, ctx);
+    let point = secondary && only.is_none() && ios_cols.is_none() && !ios && unique_point(s, ctx);
     Ok(Box::new(ScanNode {
         stat,
         sample,
@@ -10002,7 +10002,3 @@ fn gist_box_distance(b: &crate::catalog::gistsim::GBox, p: &crate::types::geo::P
         r.min(hypot(p.x - b.hx, p.y - b.ly))
     }
 }
-
-// SIZE PROBE (temporary, agent 360): each line fails to compile and prints the size.
-const _: [(); 0] = [(); std::mem::size_of::<ScanNode>()];
-const _: [(); 0] = [(); std::mem::size_of::<Phase>()];
