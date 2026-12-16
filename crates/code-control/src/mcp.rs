@@ -1698,6 +1698,8 @@ impl Api {
         let msg = self.body.get("error").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.status.to_string());
         let msg = match self.status {
             StatusCode::UNAUTHORIZED => format!("{msg}: this needs a token (Authorization: Bearer …)"),
+            // A person's own call in their signed-in session (the page is in `msg`): roll-mcp's words.
+            StatusCode::FORBIDDEN if self.body["code"] == "needs_session" => format!("not allowed: {msg}. Tell the user; it's theirs to do there"),
             StatusCode::FORBIDDEN => format!("not allowed: {msg}"),
             StatusCode::NOT_FOUND => format!("not found: {msg}"),
             _ => msg,
@@ -1769,8 +1771,8 @@ impl Call<'_> {
             {
                 return refused(json!({ "error": msg, "code": crate::mcp_policy::AGENTS_ASK }));
             }
-            if let Some(why) = h.guard.and_then(|g| g.held(&method, path, body.as_ref())) {
-                let msg = crate::mcp_flow::refusal(&why);
+            if let Some((why, until)) = h.guard.and_then(|g| g.held(&method, path, body.as_ref())) {
+                let msg = crate::mcp_flow::refusal(&why, until);
                 return refused(json!({ "error": msg, "code": crate::mcp_flow::REFUSED, "flow": why }));
             }
         }

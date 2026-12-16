@@ -485,29 +485,50 @@ impl Docker {
 
     /// Networks of this home's with nothing on them, older than five minutes (a newer one may be
     /// a deploy's that hasn't made its instances yet), and their relays: an environment gone while
-    /// rolld was down, a sandbox's or a test's left behind. Never the node's build network (every
-    /// rolld on the host shares it), nor another home's.
+    /// rolld was down, a sandbox's or a test's left behind. Never the shared build network (every
+    /// rolld on the host had it), nor a builder's (the build networks' sweep takes those, with
+    /// their projects), nor another home's.
     async fn prune_networks(&self) {
         let Ok(listed) = docker(&["network", "ls", "--filter", &format!("label={}", self.home_label), "--format", "{{.Name}}\t{{.CreatedAt}}"]).await else { return };
         for line in listed.lines() {
             let Some((name, created)) = line.split_once('\t') else { continue };
-            if name == OPEN_BUILD_NETWORK || made_within(created, chrono::Duration::minutes(5)) {
+            if name == SHARED_BUILD_NETWORK || name.starts_with(&open_builder_name("")) || made_within(created, chrono::Duration::minutes(5)) {
                 continue;
             }
             self.remove_network(name).await;
         }
     }
 
-    /// A build network with no route out and no address of the host's on it (Docker 28's
-    /// isolated gateway), made once (labelled `label`), with a proxy to public hosts on 443
-    /// and 80 (`key` names it and its relay): a step reaches neither the host's services nor its
-    /// metadata nor a private range, only the proxy, and so does BuildKit on `builder` (it pulls
-    /// and fetches through it). None without egress proxies here (a remote daemon, macOS,
-    /// `ROLL_APPS_LINK_RELAY=0`).
-    async fn isolated_build(&self, network: &str, label: &str, key: &str, builder: &str) -> anyhow::Result<Option<super::BuildEgress>> {
-        let Some(proxies) = &self.egress else { return Ok(None) };
+    /// Whether network `name` is this home's (by its label).
+    async fn home_of(&self, name: &str) -> bool {
+        let home = docker(&["network", "inspect", "-f", &format!("{{{{index .Labels \"{HOME_LABEL}\"}}}}"), name]).await;
+        home.is_ok_and(|h| format!("{HOME_LABEL}={}", h.trim()) == self.home_label)
+    }
+
+    /// The retired shared build network ([`SHARED_BUILD_NETWORK`]) once nothing is on it: first
+    /// this home's relay there (an older rolld's of this home made it; this one's never joins
+    /// it) and dead homes' ([`drop_dead_relays`]). Another running rolld's relay or builder there
+    /// keeps it.
+    async fn retire_shared_build_network(&self) {
+        let key = open_build_key(&self.scratch);
+        let _one = BUILD_NETWORKS.lock().await;
+        let on = async || docker(&["ps", "-a", "--filter", &format!("network={SHARED_BUILD_NETWORK}"), "--format", "{{.Names}}"]).await;
+        let Ok(listed) = on().await else { return };
+        let ours = super::egress::relay_name(&key, "");
+        for relay in listed.lines().map(str::trim).filter(|r| r.starts_with(&ours)) {
+            let _ = docker(&["rm", "-fv", relay]).await;
+        }
+        drop_dead_relays(&key).await;
+        if on().await.is_ok_and(|l| l.trim().is_empty()) {
+            let _ = docker(&["network", "rm", SHARED_BUILD_NETWORK]).await;
+        }
+    }
+
+    /// A build's network: no route out and no address of the host's on it (Docker 28's isolated
+    /// gateway), made once on a `/size` (labelled `label`). One with a gateway (an older Docker
+    /// ignores the option and leaves the host's address on an "internal" network) is refused.
+    async fn build_network(&self, network: &str, label: &str, size: u8) -> anyhow::Result<()> {
         if docker(&["network", "inspect", "-f", "{{.Internal}}", network]).await.is_err() {
-            let size = if network == OPEN_BUILD_NETWORK { super::subnets::BUILDS } else { super::subnets::SMALL };
             let args = ["--internal", "--label", label, "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"];
             let made = create_network(&self.networks, &self.home_label, network, size, &args).await;
             if let Err(e) = made
@@ -516,6 +537,22 @@ impl Docker {
                 return Err(e.context("a build's network (Docker 28 or later: its isolated gateway)"));
             }
         }
+        let internal = docker(&["network", "inspect", "-f", "{{.Internal}}", network]).await?;
+        anyhow::ensure!(internal.trim() == "true", "the build network {network} isn't internal: remove it, and roll makes it again");
+        if let Some(g) = gateway(network).await {
+            anyhow::bail!("the build network {network} has the host's address {g} on it: builds need Docker 28 or later (its isolated gateway); remove the network once Docker is upgraded");
+        }
+        Ok(())
+    }
+
+    /// A closed build's network ([`Docker::build_network`]), with a proxy to public hosts on 443
+    /// and 80 (`key` names it and its relay): a step reaches neither the host's services nor its
+    /// metadata nor a private range, only the proxy, and so does BuildKit on `builder` (it pulls
+    /// and fetches through it). None without egress proxies here (a remote daemon, macOS,
+    /// `ROLL_APPS_LINK_RELAY=0`).
+    async fn isolated_build(&self, network: &str, label: &str, key: &str, builder: &str) -> anyhow::Result<Option<super::BuildEgress>> {
+        let Some(proxies) = &self.egress else { return Ok(None) };
+        self.build_network(network, label, super::subnets::SMALL).await?;
         let hosts = [super::egress::ANY_PUBLIC.to_string()];
         let digest = proxies.serve(key, &hosts, false)?;
         let relay = super::egress::relay_name(key, &digest);
@@ -1603,11 +1640,16 @@ impl Runtime for Docker {
             return;
         }
         let Ok(on) = docker(&["ps", "-a", "--filter", &format!("network={name}"), "--format", "{{.Names}}"]).await else { return };
-        // Its link and egress relays go with it: they serve only this network.
+        // Its link and egress relays go with it, but one on other networks too (a home's build
+        // relay, [`build_relay_on`]) only leaves this one.
         let (relays, others): (Vec<&str>, Vec<&str>) = on.lines().filter(|l| !l.trim().is_empty()).partition(|n| n.starts_with(super::links::NAME_PREFIX) || n.starts_with(super::egress::NAME_PREFIX));
         if others.is_empty() {
             for r in relays {
-                let _ = docker(&["rm", "-fv", r]).await;
+                let elsewhere = docker(&["inspect", "-f", "{{len .NetworkSettings.Networks}}", r]).await.ok().and_then(|n| n.trim().parse::<usize>().ok()).is_some_and(|n| n > 1);
+                let _ = match elsewhere {
+                    true => docker(&["network", "disconnect", "-f", name, r]).await,
+                    false => docker(&["rm", "-fv", r]).await,
+                };
             }
             let _ = docker(&["network", "rm", name]).await;
             if let Some(p) = &self.egress {
@@ -1844,18 +1886,26 @@ impl Runtime for Docker {
         self.isolated_build(&network, &format!("{LABEL}.project={project}"), &network, &network).await
     }
 
+    /// The project's builder on a network of its own, made as a closed build's is
+    /// ([`Docker::build_network`], a [`super::subnets::BUILDER`]), with this home's one build proxy
+    /// connected to it ([`build_relay_on`]): a step shares a segment with that proxy only, never
+    /// with another project's builder.
     async fn open_build_egress(&self, project: &str) -> anyhow::Result<Option<super::BuildEgress>> {
+        let Some(proxies) = &self.egress else { return Ok(None) };
+        let network = open_builder_name(project);
+        let _one = BUILD_NETWORKS.lock().await;
+        self.build_network(&network, &format!("{LABEL}=build"), super::subnets::BUILDER).await?;
         let key = open_build_key(&self.scratch);
-        let made = self.isolated_build(OPEN_BUILD_NETWORK, &format!("{LABEL}=build"), &key, &open_builder_name(project)).await?;
-        if made.is_some() {
-            drop_dead_relays(&key).await;
-        }
-        Ok(made)
+        let digest = proxies.serve(&key, &[super::egress::ANY_PUBLIC.to_string()], false)?;
+        let relay = super::egress::relay_name(&key, &digest);
+        let ip = build_relay_on(&relay, &network, &super::egress::alias(&digest), super::egress::PORT, &proxies.socket_dir(&digest), &self.home_label).await.context("the build proxy's relay")?;
+        Ok(Some(super::BuildEgress { proxy: format!("http://{ip}:{}", super::egress::PORT), builder: network.clone(), network }))
     }
 
     /// The layer cache's endpoint on this host's loopback (rolld's S3 listener): a relay on the
-    /// node's build network answers for it (`roll-layers-<home>`, one per rolld on the host, as
-    /// its proxy's relay is), through a link's socket, so the builder dials it straight. Only a
+    /// builder's network answers for it (`roll-layers-<home>`, one per rolld on the host and
+    /// connected to each of its builders' networks, as its proxy's relay is), through a link's
+    /// socket, so the builder dials it straight. Only a
     /// port one of roll's own listeners answers (`Links::allowing`). Anything else (a public
     /// endpoint) goes through the build's proxy as it is.
     async fn reach_from_build(&self, egress: &super::BuildEgress, url: &str) -> anyhow::Result<(String, Option<String>)> {
@@ -1870,28 +1920,31 @@ impl Runtime for Docker {
             return Ok((url.to_string(), None));
         }
         let links = self.links.as_ref().ok_or_else(|| anyhow::anyhow!("this Docker has no relays (remote, macOS or ROLL_APPS_LINK_RELAY=0)"))?;
-        anyhow::ensure!(egress.network == OPEN_BUILD_NETWORK, "only the node's build network reaches the layer cache");
+        anyhow::ensure!(egress.network.starts_with(&open_builder_name("")), "only an open build's network reaches the layer cache");
         let port = parsed.port_or_known_default().ok_or_else(|| anyhow::anyhow!("the layer cache's endpoint has no port"))?;
         links.reach(url);
         anyhow::ensure!(links.serves(port), "port {port} isn't one of roll's own listeners");
         let key = open_build_key(&self.scratch);
         let alias = format!("roll-layers-{}", key.rsplit('-').next().unwrap_or(&key));
         let name = super::egress::relay_name(&key, &format!("layers-{port}"));
-        // As the proxy's relay is labelled, so a dead home's goes with its (`drop_dead_relays`).
-        let args = super::links::relay_args_as(&name, OPEN_BUILD_NETWORK, &alias, port, &links.socket_dir(port), "egress");
-        run_relay(&name, &args, &self.home_label).await.map_err(|e| e.context("the layer cache's relay"))?;
+        let _one = BUILD_NETWORKS.lock().await;
+        build_relay_on(&name, &egress.network, &alias, port, &links.socket_dir(port), &self.home_label).await.context("the layer cache's relay")?;
         let mut reached = parsed.clone();
         reached.set_host(Some(&alias)).context("the layer cache's relay")?;
         Ok((reached.as_str().trim_end_matches('/').to_string(), Some(alias)))
     }
 
     async fn remove_build_egress(&self, project: &str) {
-        // Each builder's container and its cache go with it (`buildx rm`), then the closed
-        // builds' network with its relay. The node's build network stays.
+        // Each builder's container and its cache go with it (`buildx rm`), then its network: the
+        // closed builds' with its relay, the other builder's leaving this home's build relays.
         let closed = build_network_name(project);
         let _ = docker(&["buildx", "rm", "-f", &open_builder_name(project)]).await;
         let _ = docker(&["buildx", "rm", "-f", &closed]).await;
         self.remove_network(&closed).await;
+        {
+            let _one = BUILD_NETWORKS.lock().await;
+            self.remove_network(&open_builder_name(project)).await;
+        }
         // And their OCI layouts ([`DockerBuilder::with_layouts`]).
         let layouts = layouts_beside(&self.scratch);
         let _ = std::fs::remove_dir_all(layouts.join(open_builder_name(project)));
@@ -1899,27 +1952,45 @@ impl Runtime for Docker {
     }
 
     async fn sweep_build_networks(&self, projects: &std::collections::HashSet<String>) {
-        // The projects' builders on the node's build network (buildx's container for a builder
-        // is `buildx_buildkit_<builder>0`), with their caches. Never one whose proxy is another
-        // running rolld's on this host: its projects aren't in this one's store.
+        // The open builders of projects with no service (buildx's container for a builder is
+        // `buildx_buildkit_<builder>0`), with their caches and networks. Never another rolld's
+        // on this host (its projects aren't in this one's store): one on its own network goes
+        // only when that network is this home's, one still on the shared network only when its
+        // proxy isn't another running rolld's there.
         let builders: std::collections::HashSet<String> = projects.iter().map(|p| open_builder_name(p)).collect();
         let theirs = open_builder_name("");
-        if let Some(others) = other_build_proxies(&open_build_key(&self.scratch)).await
-            && let Ok(listed) = docker(&["ps", "-a", "--filter", &format!("name=buildx_buildkit_{theirs}"), "--format", "{{.Names}}\t{{.CreatedAt}}"]).await
-        {
+        if let Ok(listed) = docker(&["ps", "-a", "--filter", &format!("name=buildx_buildkit_{theirs}"), "--format", "{{.Names}}\t{{.CreatedAt}}"]).await {
+            let others = other_build_proxies(&open_build_key(&self.scratch)).await;
             for line in listed.lines() {
                 let Some((name, created)) = line.split_once('\t') else { continue };
                 let Some(builder) = name.strip_prefix("buildx_buildkit_").and_then(|n| n.strip_suffix('0')) else { continue };
                 if !orphan_builder(builder, &theirs, &builders, created) {
                     continue;
                 }
-                let Ok(env) = docker(&["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", name]).await else { continue };
-                if env.lines().filter_map(|l| l.strip_prefix("HTTPS_PROXY=")).any(|p| others.contains(p.trim())) {
+                let Ok(found) = docker(&["inspect", "-f", "{{range $n, $_ := .NetworkSettings.Networks}}{{$n}} {{end}}\t{{range .Config.Env}}{{.}} {{end}}", name]).await else { continue };
+                let (networks, env) = found.split_once('\t').unwrap_or((&found, ""));
+                if networks.split_whitespace().any(|n| n == builder) {
+                    if !self.home_of(builder).await {
+                        continue;
+                    }
+                } else if !others.as_ref().is_some_and(|o| !env.split_whitespace().filter_map(|l| l.strip_prefix("HTTPS_PROXY=")).any(|p| o.contains(p))) {
                     continue;
                 }
                 let _ = docker(&["buildx", "rm", "-f", builder]).await;
             }
         }
+        // This home's builder networks of no project's, their builders gone (just above, or
+        // never made): one made in the last ten minutes may be a build's about to make its builder.
+        if let Ok(listed) = docker(&["network", "ls", "--filter", &format!("label={}", self.home_label), "--filter", &format!("name={theirs}"), "--format", "{{.Name}}\t{{.CreatedAt}}"]).await {
+            for line in listed.lines() {
+                let Some((name, created)) = line.split_once('\t') else { continue };
+                if name.starts_with(&theirs) && !builders.contains(name) && !made_within(created, chrono::Duration::minutes(10)) {
+                    let _one = BUILD_NETWORKS.lock().await;
+                    self.remove_network(name).await;
+                }
+            }
+        }
+        self.retire_shared_build_network().await;
         let ours: std::collections::HashSet<String> = projects.iter().map(|p| build_network_name(p)).collect();
         // The OCI layouts of builders of no project (this home's only), and those no build used
         // for a day (a build touches its own as it starts).
@@ -2376,26 +2447,72 @@ pub fn build_network_name(project: &str) -> String {
     format!("{}build-{}", super::PREFIX, project.strip_prefix("prj_").unwrap_or(project))
 }
 
-/// The node's build network: every build but a closed environment's runs on it, each project's
-/// on a builder of its own ([`open_builder_name`]). One network for all of them, a /22 of
-/// `ROLL_APPS_NETWORKS` ([`super::subnets::BUILDS`]: a running builder a project). Never a project's (no `-` after it,
-/// and no `project` label: the sweep of closed builds' networks never takes it).
-pub const OPEN_BUILD_NETWORK: &str = "roll-apps-build";
+/// The network every open build used to share, with every rolld's build proxy on the host: a
+/// step on it shared a layer 2 segment with every other project's builder. Retired: each
+/// builder has a network of its own ([`open_builder_name`]); the sweep removes this one once
+/// nothing is on it ([`Docker::retire_shared_build_network`]), and a builder still on it is made
+/// again on its own ([`isolated_builder`]).
+pub const SHARED_BUILD_NETWORK: &str = "roll-apps-build";
 
-/// A project's builder on [`OPEN_BUILD_NETWORK`] (its container is buildx's
-/// `buildx_buildkit_<name>0`, its cache the volume of that name with `_state`).
+/// A project's builder for every build but a closed environment's (its container is buildx's
+/// `buildx_buildkit_<name>0`, its cache the volume of that name with `_state`), and its network,
+/// which nothing else is on but this home's build relays ([`build_relay_on`]). Never a closed
+/// build's (`roll-apps-build-…`, which its sweep takes) nor previews' (`roll-previews-…`).
 pub fn open_builder_name(project: &str) -> String {
     format!("{}buildkit-{}", super::PREFIX, project.strip_prefix("prj_").unwrap_or(project))
 }
 
-/// The proxy of the builds on [`OPEN_BUILD_NETWORK`] of the runtime whose scratch directory is
-/// `scratch`. Every rolld on the host shares the network, so the proxy is named by where its
-/// socket is (this home's): two rollds on one host (a test's, a developer's) never take each
-/// other's relay.
+/// The proxy of the open builds of the runtime whose scratch directory is `scratch`, one for
+/// every builder of its home. Named by where its socket is (this home's), so two rollds on one
+/// host (a test's, a developer's) never take each other's relay.
 fn open_build_key(scratch: &std::path::Path) -> String {
     use roll_crypto::sha2::{Digest, Sha256};
     let home = Sha256::digest(scratch.with_file_name("egress").to_string_lossy().as_bytes());
-    format!("{OPEN_BUILD_NETWORK}-h{}", home.iter().take(5).map(|b| format!("{b:02x}")).collect::<String>())
+    format!("{SHARED_BUILD_NETWORK}-h{}", home.iter().take(5).map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// Builder networks and this home's build relays change one at a time in this process: a relay
+/// leaves its last network (and goes) only while no build is connecting it to another.
+static BUILD_NETWORKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// One of this home's build relays (`name`: its build proxy's, or the layer cache's), answering
+/// `alias:port` from the socket in `socket_dir`, on builder network `network` too: one container
+/// connected to every builder's network as the builder is made, and disconnected before a
+/// network goes ([`Docker::remove_network`]). Forwarding is off in it: on many builders'
+/// networks, it would otherwise route a step's packet (one sent to its address with `NET_RAW`)
+/// on to another project's builder. One made otherwise (labelled with another `shape`: an older
+/// rolld's) is made again. Its address on `network`.
+async fn build_relay_on(name: &str, network: &str, alias: &str, port: u16, socket_dir: &std::path::Path, home_label: &str) -> anyhow::Result<std::net::IpAddr> {
+    use roll_crypto::sha2::{Digest, Sha256};
+    let forwarding = ["--sysctl", "net.ipv4.ip_forward=0"].map(String::from);
+    let shape = Sha256::digest([&forwarding[..], &super::links::relay_args_as(name, "", alias, port, socket_dir, "egress")].concat().join("\0").as_bytes());
+    let shape = shape.iter().take(6).map(|b| format!("{b:02x}")).collect::<String>();
+    let mut args = super::links::relay_args_as(name, network, alias, port, socket_dir, "egress");
+    args.splice(1..1, [&forwarding[..], &["--label".into(), format!("{LABEL}.shape={shape}")]].concat());
+    let make = async || match docker(&labelled(&args, home_label)).await {
+        Err(e) if !e.to_string().contains("already in use") => Err(e),
+        _ => Ok(()),
+    };
+    match docker(&["inspect", "-f", &format!("{{{{index .Config.Labels \"{LABEL}.shape\"}}}} {{{{.State.Running}}}}"), name]).await {
+        Ok(s) if s.trim() == format!("{shape} true") => {}
+        // Stopped: started again, unless a network it was on has gone meanwhile.
+        Ok(s) if s.trim() == format!("{shape} false") && docker(&["start", name]).await.is_ok() => {}
+        Ok(_) => {
+            let _ = docker(&["rm", "-fv", name]).await;
+            make().await?;
+        }
+        Err(_) => make().await?,
+    }
+    let ip = async || docker(&["inspect", "-f", &format!("{{{{with index .NetworkSettings.Networks \"{network}\"}}}}{{{{.IPAddress}}}}{{{{end}}}}"), name]).await.ok().and_then(|ip| ip.trim().parse::<std::net::IpAddr>().ok());
+    if let Some(ip) = ip().await {
+        return Ok(ip);
+    }
+    if let Err(e) = docker(&["network", "connect", "--alias", alias, network, name]).await
+        && !e.to_string().contains("already exists")
+    {
+        return Err(e);
+    }
+    ip().await.ok_or_else(|| anyhow::anyhow!("the relay {name} has no address on {network}"))
 }
 
 /// What the name of that proxy's relay starts with (a test removes its own by it).
@@ -2403,11 +2520,11 @@ pub fn open_build_relay_prefix(scratch: &std::path::Path) -> String {
     super::egress::relay_name(&open_build_key(scratch), "")
 }
 
-/// Relays of [`OPEN_BUILD_NETWORK`]'s proxies whose socket directory is gone (a rolld home
+/// Relays of [`SHARED_BUILD_NETWORK`]'s proxies whose socket directory is gone (a rolld home
 /// deleted: a test's), but never `key`'s: each would hold a container on the network for good.
 async fn drop_dead_relays(key: &str) {
     let ours = super::egress::relay_name(key, "");
-    let Ok(on) = docker(&["ps", "-a", "--filter", &format!("network={OPEN_BUILD_NETWORK}"), "--filter", &format!("label={LABEL}.role=egress"), "--format", "{{.Names}}"]).await else { return };
+    let Ok(on) = docker(&["ps", "-a", "--filter", &format!("network={SHARED_BUILD_NETWORK}"), "--filter", &format!("label={LABEL}.role=egress"), "--format", "{{.Names}}"]).await else { return };
     for relay in on.lines().map(str::trim).filter(|r| r.starts_with(super::egress::NAME_PREFIX) && !r.starts_with(&ours)) {
         let Ok(src) = docker(&["inspect", "-f", "{{range .Mounts}}{{.Source}}{{end}}", relay]).await else { continue };
         // Gone for certain: a directory this process may not read (another rolld's) is no proof.
@@ -2418,11 +2535,11 @@ async fn drop_dead_relays(key: &str) {
 }
 
 /// The proxy addresses (`http://<ip>:3128`, as a builder's `HTTPS_PROXY` has them) of the relays
-/// running on [`OPEN_BUILD_NETWORK`] that aren't `key`'s: other rollds' on this host. None when
-/// the network can't be read.
+/// running on [`SHARED_BUILD_NETWORK`] that aren't `key`'s: other rollds' on this host (older
+/// ones, which still build there). None when the network can't be read.
 async fn other_build_proxies(key: &str) -> Option<std::collections::HashSet<String>> {
     let ours = super::egress::relay_name(key, "");
-    let on = docker(&["network", "inspect", "-f", "{{range .Containers}}{{.Name}}\t{{.IPv4Address}}{{println}}{{end}}", OPEN_BUILD_NETWORK]).await.ok()?;
+    let on = docker(&["network", "inspect", "-f", "{{range .Containers}}{{.Name}}\t{{.IPv4Address}}{{println}}{{end}}", SHARED_BUILD_NETWORK]).await.ok()?;
     let others = on.lines().filter_map(|l| l.split_once('\t')).filter(|(name, _)| name.starts_with(super::egress::NAME_PREFIX) && !name.starts_with(&ours));
     Some(others.filter_map(|(_, ip)| ip.split('/').next().filter(|ip| !ip.is_empty())).map(|ip| format!("http://{ip}:{}", super::egress::PORT)).collect())
 }
@@ -2450,8 +2567,9 @@ const LAYERS_SESSION: &str = "/run/roll-layers/credentials";
 static READY: std::sync::LazyLock<Mutex<HashMap<String, (String, String)>>> = std::sync::LazyLock::new(Default::default);
 
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
-/// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one for an older
-/// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes. With the
+/// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one on another
+/// network (the retired shared one), for an older proxy address, or made before its cache was
+/// bounded (no `env.ROLL_CACHE`), goes. With the
 /// layer cache (`layers`), its BuildKit reads the session from [`LAYERS_SESSION`] and nothing
 /// else of AWS's (no config file, no metadata endpoint), and dials `direct` (the cache's relay)
 /// itself, not through the proxy; a builder made without those is made again. Whether its
@@ -2460,7 +2578,8 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
     let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     let direct = layers.and_then(|l| l.direct.as_deref());
-    let checked = format!("{wanted}\n{bounded}\n{direct:?}\n{}", layers.is_some());
+    let net = format!("network={}", egress.network);
+    let checked = format!("{net}\n{wanted}\n{bounded}\n{direct:?}\n{}", layers.is_some());
     let container = format!("buildx_buildkit_{}0", egress.builder);
     // Checked before and still the same container, running: a builder removed (`buildx rm`) or
     // made again by anyone has another, or none.
@@ -2473,7 +2592,8 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
     }
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
-        if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy))
+        if info.contains(&format!("network=\"{}\"", egress.network))
+            && info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy))
             && info.contains(&format!("env.ROLL_CACHE=\"{BUILDER_CACHE}\""))
             && direct.is_none_or(|d| info.contains(&format!("env.NO_PROXY=\"{d}\"")))
             && (layers.is_none() || info.contains(&format!("env.AWS_SHARED_CREDENTIALS_FILE=\"{LAYERS_SESSION}\"")))
@@ -2492,7 +2612,6 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
     let config = tempfile::NamedTempFile::new().context("the builder's buildkitd.toml")?;
     std::fs::write(config.path(), buildkitd_config()).context("the builder's buildkitd.toml")?;
     let config_path = config.path().to_string_lossy().into_owned();
-    let net = format!("network={}", egress.network);
     let http = format!("env.HTTP_PROXY={}", egress.proxy);
     let image = format!("image={BUILDKIT_IMAGE}");
     let mut args = vec!["buildx", "create", "--name", &egress.builder, "--driver", "docker-container", "--driver-opt", &net, "--driver-opt", &wanted, "--driver-opt", &http, "--driver-opt", &bounded, "--driver-opt", &image, "--buildkitd-config", &config_path];

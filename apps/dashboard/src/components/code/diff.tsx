@@ -1,6 +1,6 @@
 import { Check, ChevronDown, Link2, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { markViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
+import { diffPrint, markViewed, mergeViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
 import { diffLines, fileLines, splitRows, toPatch, type Expansion, type Gap, type Line, type Side } from "@/lib/diff";
 import {
@@ -943,14 +943,20 @@ const QUIET_KEY = "roll.diff-hide-whitespace";
  * threads sit at their lines and `n`/`p` walk them. With `viewedScope` (a pull request's id), files
  * are marked Viewed in this browser, as on GitHub (`lib/diff-viewed.ts`).
  */
+/** Viewed marks kept with roll too (a signed-in person's, on a pull request's whole diff). */
+export type ViewedSync = { read: () => Promise<ViewedMap>; mark: (path: string, print: string | null) => Promise<unknown> };
+
 export function DiffViewer({
   files,
   review,
   viewedScope,
+  viewedSync,
   at,
   lineLinks = false,
   followLinks = true,
 }: {
+  /** The marks follow the person across browsers: read from roll and merged, each mark written there too. */
+  viewedSync?: ViewedSync;
   files: FileDiff[];
   review?: DiffReview;
   viewedScope?: string;
@@ -962,9 +968,29 @@ export function DiffViewer({
   followLinks?: boolean;
 }) {
   const [viewed, setViewed] = useState<ViewedMap>({});
+  const sync = useRef(viewedSync);
+  sync.current = viewedSync;
+  const syncing = !!viewedSync;
   useEffect(() => {
-    if (viewedScope) setViewed(readViewed(viewedScope));
-  }, [viewedScope]);
+    if (!viewedScope) return;
+    const here = readViewed(viewedScope);
+    setViewed(here);
+    if (!sync.current) return;
+    let alive = true;
+    sync.current.read().then(
+      (there) => {
+        if (!alive) return;
+        const { merged, up } = mergeViewed(viewedScope, here, there);
+        for (const [path, print] of Object.entries(up)) void sync.current?.mark(path, print).catch(() => {});
+        writeViewed(viewedScope, merged);
+        setViewed(merged);
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [viewedScope, syncing]);
   const markFile = (f: FileDiff, on: boolean) => {
     if (!viewedScope) return;
     setViewed((m) => {
@@ -972,6 +998,7 @@ export function DiffViewer({
       writeViewed(viewedScope, next);
       return next;
     });
+    void sync.current?.mark(f.path, on ? diffPrint(f) : null).catch(() => {});
   };
   const viewedCount = viewedScope ? files.filter((f) => viewedState(viewed, f) === "viewed").length : 0;
   // Every file at a glance, each a jump to it (GitHub's file tree, as a list): for diffs of a few files on.

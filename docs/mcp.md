@@ -244,6 +244,13 @@ anything but `1`, `true`, `0` or `false`, or the key spelled another way (`read_
 so a typo never means "not read-only". The connect panel has a checkbox
 for it, and it goes with toolsets (`?toolsets=postgres&readonly=1`).
 
+A call of a tool that isn't read-only names what made the connection read-only. When the
+connection asked, it says "<tool> isn't read-only, and this connection is (?readonly=1): connect
+without it to change things". When roll's policy holds every token's connection to reading
+(`mcp_read_only`, docs/permissions.md, "Policy"), reconnecting doesn't help, so it says "<tool>
+isn't read-only, and roll's policy holds every agent connection to reading (mcp_read_only): tell
+the user".
+
 ### Metadata only
 
 `/v1/mcp?metadata=1` (or `X-MCP-Metadata: true`) is read-only and leaves out every tool whose answer
@@ -778,7 +785,7 @@ into the list in the same transaction (on the whole family).
 - roll code's own MCP server (`/v1/code/mcp`) serves owner tokens (`rlc_…`), which aren't grants:
   it keeps the same two marks per token in control.db, set by the same rules for roll code's tools
   (a public repo's content doesn't set `private` there either), and refuses (`403 flow_guard`) what
-  the guard would ask about here, since it has no approvals to wait on; the refusal says to connect through `/v1/mcp` with a scoped token. The policy's
+  the guard would ask about here, since it has no approvals to wait on. The refusal tells the agent to tell the user what it read and what it was about to send (the user can do it themselves, or connect the agent through `/v1/mcp` with a scoped token and approve it), and when the hold ends. The policy's
   `flow_guard` (`off` turns it off) and `flow_guard_acts` decide there too (docs/code/mcp.md,
   "Flow guard").
 
@@ -4310,6 +4317,8 @@ previews and packages are listed once those products are on.
 | `previews_resolve_note` | A note from the preview page's feedback button marked dealt with (write). | `POST /v1/previews/{id}/notes/{note}/resolve` |
 | `previews_assign_note` | A preview note assigned to one of the project's members who can open its previews (mailed once), given a priority, or both; `clear` takes either off (write). | `PUT /v1/previews/{id}/notes/{note}/assignment` |
 | `previews_note_to_work` | A note from a preview page made a work item on its change's repo (a GitHub issue on a repo mirrored there, a guest's note excepted), once a note (write; the repo's code too). | `POST /v1/previews/{id}/notes/{note}/work` |
+| `previews_askable_bots` | The bots the token's person may ask about a preview: roll code's mention list for its change, or none with why (a fork's preview, no change, no write on the repo) (read). | `GET /v1/previews/{id}/ask` |
+| `previews_ask_bot` | A bot asked about a preview's note, or about a failed preview's error: the person's own comment on the change through roll code, mentioning the bot, with the note quoted (a team member's only) or the failure's last lines (masked) and links to what the preview serves (write; the repo's code too; a person's token only; never on a fork's preview). | `POST /v1/previews/{id}/ask` |
 | `previews_replay` | A preview's recent GETs asked again of it and of main's preview, in the background; `previews_get`'s `replay` has how each answered (write). | `POST /v1/previews/{id}/replay` |
 | `previews_screenshot` | A preview's page as an image the agent can look at (`diff`, `page`, `view`); accepting a visual change stays a person's (admin, no tool). | `GET /v1/previews/{id}/screenshot` |
 | `previews_fetch` | A preview's page read through roll as a visitor gets it, without a share link (Vercel's `web_fetch_vercel_url`): status, a few headers and the text, masked as its logs are, cut at 256 KiB (`path`, `service`, `head`); reveal, since a page can show copies of production's people. `review_preview` uses it on the pages a change touches. | `GET /v1/previews/{id}/fetch` |

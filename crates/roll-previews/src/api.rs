@@ -42,6 +42,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/notes/{note}/resolve", post(resolve_note))
         .route("/v1/previews/{id}/notes/{note}/assignment", axum::routing::put(assign_note))
         .route("/v1/previews/{id}/notes/{note}/work", post(note_work))
+        .route("/v1/previews/{id}/ask", get(askable).post(ask))
         .route("/v1/previews/{id}/notes/{note}/crop", get(note_crop))
         .route("/v1/previews/{id}/notes/{note}/screen", post(attach_screen))
         .route("/v1/previews/{id}/notes/{note}/requests", post(attach_requests))
@@ -249,6 +250,7 @@ impl IntoResponse for Error {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) => StatusCode::CONFLICT,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
+            Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(json!({ "error": self.to_string() }))).into_response()
@@ -1426,6 +1428,35 @@ async fn note_work(AxState(e): S, Path((id, note)): Path<(String, String)>, who:
         (None, None) => "operator".into(),
     };
     e.note_to_work(&id, &note, &by).await.map(Json)
+}
+
+/// `GET …/{id}/ask`: the bots the caller may ask about this preview (roll code's mention list for
+/// its change), each `{name, display_name, role, avatar, busy, hold?}`, or none with `why`: a
+/// caller who is nobody to comment as, a grant that doesn't write the repo's code, a preview of
+/// no change, a fork's.
+async fn askable(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions) -> crate::Result<Json<crate::engine::ask::Askable>> {
+    check_id(&id)?;
+    let row = e.store.row(&id)?;
+    let Some(axum::Extension(asker)) = who else { return Ok(Json(crate::engine::ask::Askable::nobody(roll_auth::person_only::COMMENTS))) };
+    if let Err(refused) = writes_code(&row, grant.as_ref().map(|axum::Extension(g)| g), &ext, "asking a bot comments on its change, which") {
+        return Ok(Json(crate::engine::ask::Askable::nobody(refused.to_string())));
+    }
+    e.askable(&id, &asker).await.map(Json)
+}
+
+/// `POST …/{id}/ask` `{bot, note?, text?, key?}`: the caller asks a bot about a note, or (no
+/// `note`) about the preview's failure, as their own comment on its change through roll code
+/// (docs/previews.md, "Ask a bot"). Only a person: a session or their own token, never the
+/// operator's or a token with nobody behind it. 201 `{comment, bot, session, turn, url?}`; 200
+/// for a `key` asked before.
+async fn ask(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Response> {
+    check_id(&id)?;
+    let ask: crate::engine::ask::Ask = body(&b)?;
+    let row = e.store.row(&id)?;
+    let Some(axum::Extension(asker)) = who else { return Err(Error::Forbidden(roll_auth::person_only::COMMENTS.into())) };
+    writes_code(&row, grant.as_ref().map(|axum::Extension(g)| g), &ext, "asking a bot comments on its change, which")?;
+    let asked = e.ask_bot(&id, &asker, &ask).await?;
+    Ok((if asked.again { StatusCode::OK } else { StatusCode::CREATED }, Json(asked)).into_response())
 }
 
 /// What writes roll code's repo of preview `row` from previews' routes (a work item, a review on
