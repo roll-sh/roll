@@ -452,7 +452,8 @@ async fn suspend_endpoint(State(c): State<AppState>, Path(id): Path<String>) -> 
 #[derive(Deserialize)]
 struct QueryBody {
     sql: String,
-    /// Run as a role that can only read (docs/permissions.md): Postgres refuses writes.
+    /// Run as a role that can only read, one statement in a read-only transaction
+    /// (docs/permissions.md): Postgres refuses writes.
     #[serde(default)]
     read_only: bool,
     /// Run as the endpoint's branch's own role (`app_connection_uri`'s), logged in as it: what
