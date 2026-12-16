@@ -1,0 +1,225 @@
+> CREATE TABLE a356_br (id int PRIMARY KEY, k int, a int, b text, c numeric(10,2), d date, pad text)
+-- CREATE TABLE
+
+> INSERT INTO a356_br SELECT i, i % 7, i * 3, 'b' || i, i / 4.0, date '2024-01-01' + i % 50, repeat('x', 40) FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> CREATE INDEX a356_br_k ON a356_br (k)
+-- CREATE INDEX
+
+> CREATE INDEX a356_br_a ON a356_br (a)
+-- CREATE INDEX
+
+> CREATE TABLE a356_bt (id int PRIMARY KEY, k int, big text, note text)
+-- CREATE TABLE
+
+> INSERT INTO a356_bt SELECT i, i % 5, (SELECT string_agg(md5((i * 1000 + j)::text), '') FROM generate_series(1, 300) j), 'n' || i FROM generate_series(1, 60) i
+-- INSERT 0 60
+
+> CREATE INDEX a356_bt_k ON a356_bt (k)
+-- CREATE INDEX
+
+> CREATE TABLE a356_bn (x int, label text)
+-- CREATE TABLE
+
+> INSERT INTO a356_bn VALUES (2, 'two'), (5, 'five')
+-- INSERT 0 2
+
+> ANALYZE a356_br
+-- ANALYZE
+
+> ANALYZE a356_bt
+-- ANALYZE
+
+> ANALYZE a356_bn
+-- ANALYZE
+
+> CHECKPOINT
+-- CHECKPOINT
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_indexscan = off
+-- SET
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(a), md5(string_agg(b || '/' || c || '/' || d, ',' ORDER BY id)) FROM a356_br WHERE k = 3
+QUERY PLAN:text
+Aggregate
+  ->  Sort
+        Sort Key: id
+        ->  Bitmap Heap Scan on a356_br
+              Recheck Cond: (k = 3)
+              ->  Bitmap Index Scan on a356_br_k
+                    Index Cond: (k = 3)
+-- EXPLAIN
+
+> SELECT count(*), sum(a), md5(string_agg(b || '/' || c || '/' || d, ',' ORDER BY id)) FROM a356_br WHERE k = 3
+count:int8 | sum:int8 | md5:text
+286 | 858429 | d9536f7859a1f59f866edc2f139cfaa2
+-- SELECT 1
+
+> SELECT id, b, c FROM a356_br WHERE k = 4 AND a < 400 ORDER BY id
+id:int4 | b:text | c:numeric
+4 | b4 | 1.00
+11 | b11 | 2.75
+18 | b18 | 4.50
+25 | b25 | 6.25
+32 | b32 | 8.00
+39 | b39 | 9.75
+46 | b46 | 11.50
+53 | b53 | 13.25
+60 | b60 | 15.00
+67 | b67 | 16.75
+74 | b74 | 18.50
+81 | b81 | 20.25
+88 | b88 | 22.00
+95 | b95 | 23.75
+102 | b102 | 25.50
+109 | b109 | 27.25
+116 | b116 | 29.00
+123 | b123 | 30.75
+130 | b130 | 32.50
+-- SELECT 19
+
+> SELECT k, count(*), min(b), max(c) FROM a356_br WHERE k = 6 GROUP BY k
+k:int4 | count:int8 | min:text | max:numeric
+6 | 285 | b1000 | 498.50
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(b || '/' || c, ',' ORDER BY id)) FROM a356_br WHERE k = 1 OR a = 300
+count:int8 | md5:text
+287 | 5d9e3294f6e02d7a4111b4d339a04ad9
+-- SELECT 1
+
+> SELECT count(*), sum(length(big)), md5(string_agg(md5(big) || note, ',' ORDER BY id)) FROM a356_bt WHERE k = 2
+count:int8 | sum:int8 | md5:text
+12 | 115200 | f12de1e6b97f2bfa6e24b73e5e14d93a
+-- SELECT 1
+
+> SELECT id, note, length(big) FROM a356_bt WHERE k = 3 ORDER BY id
+id:int4 | note:text | length:int4
+3 | n3 | 9600
+8 | n8 | 9600
+13 | n13 | 9600
+18 | n18 | 9600
+23 | n23 | 9600
+28 | n28 | 9600
+33 | n33 | 9600
+38 | n38 | 9600
+43 | n43 | 9600
+48 | n48 | 9600
+53 | n53 | 9600
+58 | n58 | 9600
+-- SELECT 12
+
+> BEGIN
+-- BEGIN
+
+> SELECT id, b FROM a356_br WHERE k = 4 AND a < 400 ORDER BY id FOR UPDATE
+id:int4 | b:text
+4 | b4
+11 | b11
+18 | b18
+25 | b25
+32 | b32
+39 | b39
+46 | b46
+53 | b53
+60 | b60
+67 | b67
+74 | b74
+81 | b81
+88 | b88
+95 | b95
+102 | b102
+109 | b109
+116 | b116
+123 | b123
+130 | b130
+-- SELECT 19
+
+> SELECT id, b FROM a356_br WHERE k = 5 AND a < 300 ORDER BY id FOR SHARE
+id:int4 | b:text
+5 | b5
+12 | b12
+19 | b19
+26 | b26
+33 | b33
+40 | b40
+47 | b47
+54 | b54
+61 | b61
+68 | b68
+75 | b75
+82 | b82
+89 | b89
+96 | b96
+-- SELECT 14
+
+> COMMIT
+-- COMMIT
+
+> WITH u AS (UPDATE a356_br SET a = a + 1 WHERE k = 1 RETURNING *) SELECT count(*), md5(string_agg(u::text, ',' ORDER BY id)) FROM u
+count:int8 | md5:text
+286 | c1989054f2cc41e7c9de9789d8687558
+-- SELECT 1
+
+> WITH u AS (DELETE FROM a356_br WHERE k = 2 AND id > 1900 RETURNING *) SELECT count(*), md5(string_agg(u::text, ',' ORDER BY id)) FROM u
+count:int8 | md5:text
+14 | 7181473f2a4560740096816c91b06e19
+-- SELECT 1
+
+> SET enable_seqscan = on
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT count(*), md5(string_agg(t::text, ',' ORDER BY id)) FROM a356_br t
+count:int8 | md5:text
+1986 | e3b8c10e8d3e69ca1852851f06b0b782
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = on
+-- SET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT n.label, count(*), sum(r.a), md5(string_agg(r.b || r.c, ',' ORDER BY r.id)) FROM a356_bn n JOIN a356_br r ON r.k = n.x GROUP BY n.label ORDER BY 1
+QUERY PLAN:text
+GroupAggregate
+  Group Key: n.label
+  ->  Sort
+        Sort Key: n.label, r.id
+        ->  Nested Loop
+              ->  Seq Scan on a356_bn n
+                    Disabled: true
+              ->  Bitmap Heap Scan on a356_br r
+                    Recheck Cond: (k = n.x)
+                    ->  Bitmap Index Scan on a356_br_k
+                          Index Cond: (k = n.x)
+-- EXPLAIN
+
+> SELECT n.label, count(*), sum(r.a), md5(string_agg(r.b || r.c, ',' ORDER BY r.id)) FROM a356_bn n JOIN a356_br r ON r.k = n.x GROUP BY n.label ORDER BY 1
+label:text | count:int8 | sum:int8 | md5:text
+five | 286 | 860145 | b73f34e4c4bc9ac7b63961ab020d3ae0
+two | 272 | 775608 | 55aa95a97fea04af8427321473724766
+-- SELECT 2
+
+> RESET ALL
+-- RESET
+
+> DROP TABLE a356_br, a356_bt, a356_bn
+-- DROP TABLE
+
