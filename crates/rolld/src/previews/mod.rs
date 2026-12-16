@@ -188,6 +188,9 @@ mod team_access_tests {
         assert!(opens(m(Role::Developer, Some(&["preview"]))));
         assert!(opens(m(Role::Admin, None)) && opens(m(Role::Owner, None)));
         assert!(!super::opens_team_previews(&m(Role::Owner, None), "prj_b"), "another project");
+        // Whose visit wakes a preview asleep for a spent budget: who can write it.
+        let writes = |ms: Vec<Membership>| super::writes_previews(&ms, "prj_a");
+        assert!(!writes(m(Role::Viewer, None)) && writes(m(Role::Developer, None)) && writes(m(Role::Admin, None)) && !super::writes_previews(&m(Role::Owner, None), "prj_b"));
     }
 
     /// A tenant's `@ops-alice` reaches nobody who isn't the project's: roll's admin with no role in
