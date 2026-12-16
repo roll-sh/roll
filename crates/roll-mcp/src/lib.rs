@@ -2945,7 +2945,7 @@ fn refused(called: &Called<'_>, status: StatusCode, body: Value) -> Value {
             _ => format!("{msg}: the token isn't valid any more (reconnect)"),
         },
         // A person's own call in their signed-in session: the page where they make it goes in the
-        // text (the gate's answer has it only in `url`; roll code's and secrets' have it in both).
+        // text (the gate's answer has it only in `url`; roll code's and secrets' have it in the text).
         StatusCode::FORBIDDEN if code == "needs_session" => match body["url"].as_str().filter(|u| !msg.contains(u)) {
             Some(url) => format!("not allowed: {msg}: {url}. Tell the user; it's theirs to do there"),
             None => format!("not allowed: {msg}. Tell the user; it's theirs to do there"),
