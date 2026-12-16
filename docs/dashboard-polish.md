@@ -2723,7 +2723,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   the change's `…/comments/{cid}/reactions/{emoji}` takes its threads' comments too, and its
   reactions list holds theirs with the rest; on the page each thread comment has the reaction bar.
 
-## A pull request's issue by number (#ISSUE)
+## A pull request's issue by number (#2872)
 
 - A pull request's linked issue reads as GitHub's does: `#12` and its title, a link to it, done or
   open by its mark (`LinkedIssue`, read by its id), on both pages; its id until it's read.
