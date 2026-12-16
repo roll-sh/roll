@@ -225,6 +225,40 @@ pub struct Identity {
     /// enables it again (`PATCH …/identities/{id}`).
     pub disabled_at: Option<i64>,
     pub disabled_why: Option<String>,
+    /// The CAs (ids) its logins sign CSRs under (`access::sign_rule`), in its environments,
+    /// beside what its `actions` allow (none: it signs and reads or writes no value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_cas: Option<Vec<String>>,
+}
+
+impl Identity {
+    /// The rules its logins get: a gateway's; or its environments, folders and actions, and
+    /// signing under its CAs in those environments (`sign_cas`).
+    pub(crate) fn rules(&self, project: &str) -> roll_auth::scope::Scope {
+        if let Some(g) = &self.gateway {
+            return roll_auth::scope::Scope(vec![crate::gateways::rule(g)]);
+        }
+        let values = (!self.actions.is_empty()).then(|| crate::access::rule(project, self.environments.clone(), self.paths.clone(), &self.actions));
+        let signs = self.sign_cas.as_deref().map(|cas| crate::access::sign_rule(project, self.environments.clone(), cas));
+        roll_auth::scope::Scope(values.into_iter().chain(signs).collect())
+    }
+}
+
+/// An identity's environments, folders and actions, checked as [`crate::caller::scope`] does, and,
+/// with `sign_cas`, `write` where it signs (its maker holds it, as for linking the CA there). A
+/// signer may have no actions of its own, and then no folders.
+fn identity_scope(project: &str, name: &str, environments: Option<Vec<String>>, paths: Option<Vec<String>>, actions: Vec<Action>, signs: bool, caller: &Caller) -> Result<crate::caller::Scoped> {
+    if !signs {
+        return crate::caller::scope(project, name, environments, paths, actions, caller);
+    }
+    let (environments, _, _) = crate::caller::scope(project, name, environments, None, vec![Action::Write], caller)?;
+    if actions.is_empty() {
+        if paths.is_some() {
+            return Err(bad("an identity that only signs (sign_cas, no actions) has no folders"));
+        }
+        return Ok((environments, None, vec![]));
+    }
+    crate::caller::scope(project, name, environments, paths, actions, caller)
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,6 +300,11 @@ pub struct NewIdentity {
     /// environments, folders or actions.
     #[serde(default)]
     pub gateway: Option<String>,
+    /// Its logins also sign CSRs under these CAs (1–10 ids, `ca_…`, of the project's), in its
+    /// environments, with no `write` on values: a login kept for certificates (the local agent's
+    /// `--cert`, the injector's `cert.NAME`). With no actions, that's all it does (and no folders).
+    #[serde(default)]
+    pub sign_cas: Option<Vec<String>>,
 }
 
 /// What a login gets: the token (shown once) and when it ends.
@@ -301,7 +340,7 @@ pub(crate) fn refused_now(i: &Identity) -> Option<(String, String)> {
     Some((what, why))
 }
 
-const COLUMNS: &str = "id, project_id, name, issuer, audience, subject, claims, environments, paths, actions, ttl_minutes, created_at, created_by, last_used_at, last_subject, allowed_ips, jwks, kind, gateway, disabled_at, disabled_why";
+const COLUMNS: &str = "id, project_id, name, issuer, audience, subject, claims, environments, paths, actions, ttl_minutes, created_at, created_by, last_used_at, last_subject, allowed_ips, jwks, kind, gateway, disabled_at, disabled_why, sign_cas";
 
 /// An identity, its project, and its pinned keys.
 fn identity_row(r: &code_sql::Row<'_>) -> code_sql::Result<(Identity, String, Option<String>)> {
@@ -341,6 +380,7 @@ fn identity_row(r: &code_sql::Row<'_>) -> code_sql::Result<(Identity, String, Op
             gateway: r.get(18)?,
             disabled_at: r.get(19)?,
             disabled_why: r.get(20)?,
+            sign_cas: r.get::<_, Option<String>>(21)?.map(|s| from_json(&s)),
         },
         r.get(1)?,
         jwks,
@@ -419,16 +459,17 @@ impl Secrets {
         };
         let (issuer, audience, subject, jwks, pinned_keys) = self.admit_identity(project, n.kind, issuer, audience, subject, &n.claims, n.jwks, ttl)?;
         let gateway = self.check_gateway(project, n.gateway)?;
+        let sign_cas = self.check_sign_cas(project, n.sign_cas)?;
         let (environments, paths, actions) = match &gateway {
             // Its rule is the gateway's own (gateways::rule), whatever the identity's scope says.
-            Some(_) if n.environments.is_some() || n.paths.is_some() || !n.actions.is_empty() => return Err(bad("an identity that logs a gateway in has no environments, paths or actions")),
+            Some(_) if n.environments.is_some() || n.paths.is_some() || !n.actions.is_empty() || sign_cas.is_some() => return Err(bad("an identity that logs a gateway in has no environments, paths, actions or sign_cas")),
             Some(_) => (None, None, vec![]),
-            None => crate::caller::scope(project, n.environments, n.paths, n.actions, caller)?,
+            None => identity_scope(project, &name, n.environments, n.paths, n.actions, sign_cas.is_some(), caller)?,
         };
         self.project(project)?;
         let now = self.db.now_ms()?;
         let kind = n.kind;
-        let i = Identity { id: names::new_id("idn", 12), name, kind, arn: (kind == IdentityKind::Aws).then(|| subject.clone()), server_id: None, issuer, audience, subject, claims: n.claims, environments, paths, actions, ttl_minutes: ttl, created_at: now, created_by: self.maker_of(caller)?, last_used_at: None, last_subject: None, allowed_ips: crate::caller::allowed(n.allowed_ips)?, pinned_keys, gateway, disabled_at: None, disabled_why: None };
+        let i = Identity { id: names::new_id("idn", 12), name, kind, arn: (kind == IdentityKind::Aws).then(|| subject.clone()), server_id: None, issuer, audience, subject, claims: n.claims, environments, paths, actions, ttl_minutes: ttl, created_at: now, created_by: self.maker_of(caller)?, last_used_at: None, last_subject: None, allowed_ips: crate::caller::allowed(n.allowed_ips)?, pinned_keys, gateway, disabled_at: None, disabled_why: None, sign_cas };
         self.db.write(|c| {
             let count: i64 = c.query_row("SELECT COUNT(*) FROM identities WHERE project_id = ?", [project], |r| r.get(0))?;
             if count >= IDENTITIES_MAX {
@@ -441,8 +482,8 @@ impl Secrets {
             }
             let kind = i.kind.stored();
             c.execute(
-                &format!("INSERT INTO identities ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL)"),
-                params![i.id, project, i.name, i.issuer, i.audience, i.subject, json(&i.claims), i.environments.as_ref().map(json), i.paths.as_ref().map(json), json(&i.actions), i.ttl_minutes, now, i.created_by, i.allowed_ips.as_ref().map(json), jwks, kind, i.gateway],
+                &format!("INSERT INTO identities ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?)"),
+                params![i.id, project, i.name, i.issuer, i.audience, i.subject, json(&i.claims), i.environments.as_ref().map(json), i.paths.as_ref().map(json), json(&i.actions), i.ttl_minutes, now, i.created_by, i.allowed_ips.as_ref().map(json), jwks, kind, i.gateway, i.sign_cas.as_ref().map(json)],
             )?;
             let keys = i.pinned_keys.map(|n| format!(", {n} pinned key{}", if n == 1 { "" } else { "s" })).unwrap_or_default();
             let what = match i.kind {
@@ -595,7 +636,10 @@ impl Secrets {
             let (i, _, jwks) = found.ok_or_else(|| Error::NotFound(format!("no identity {id}")))?;
             self.admit_identity(project, i.kind, i.issuer, i.audience, i.subject, &i.claims, jwks, i.ttl_minutes).map_err(|e| bad(format!("{} can't be enabled: {e}; make it again", i.name)))?;
             if i.created_by.is_empty() && i.gateway.is_none() {
-                crate::caller::scope(project, i.environments, i.paths, i.actions, caller)?;
+                identity_scope(project, &i.name, i.environments, i.paths, i.actions, i.sign_cas.is_some(), caller)?;
+            } else if i.gateway.is_none() {
+                // Enabled again, it reveals as its maker once more: lasting access, as making it.
+                crate::caller::identity_lasting(project, &i.name, &i.environments, &i.paths, &i.actions, caller)?;
             }
         }
         let now = self.db.now_ms()?;
@@ -798,11 +842,12 @@ impl Secrets {
         let workloads = self.workloads.clone().ok_or_else(|| Error::NotFound("workload identities aren't on this server".into()))?;
         // A roll-access workload token: the identity's scope, its addresses, owned by whoever made
         // the identity (roll-access refuses one whose owner can't sign in any more).
-        let rule = match &i.gateway {
-            Some(g) if self.gateway_project(g)?.as_deref() != Some(project.as_str()) => return Err(denied()),
-            Some(g) => crate::gateways::rule(g),
-            None => crate::access::rule(&project, i.environments.clone(), i.paths.clone(), &i.actions),
-        };
+        if let Some(g) = &i.gateway
+            && self.gateway_project(g)?.as_deref() != Some(project.as_str())
+        {
+            return Err(denied());
+        }
+        let rules = i.rules(&project);
         // Owned by the person behind whoever made it (a person's token is that person).
         let owner = match self.maker(&i.created_by)? {
             crate::caller::Origin::Person(user) => Some(user),
@@ -810,8 +855,8 @@ impl Secrets {
             crate::caller::Origin::Gone => return Err(denied()),
         };
         let m = match &via {
-            Some(v) => workloads.mint_via(&i.name, rule, i.allowed_ips.clone(), i.ttl_minutes as u32, owner.as_deref(), v)?,
-            None => workloads.mint(&i.name, rule, i.allowed_ips.clone(), i.ttl_minutes as u32, owner.as_deref())?,
+            Some(v) => workloads.mint_via(&i.name, rules, i.allowed_ips.clone(), i.ttl_minutes as u32, owner.as_deref(), v)?,
+            None => workloads.mint(&i.name, rules, i.allowed_ips.clone(), i.ttl_minutes as u32, owner.as_deref())?,
         };
         let mut caller = Caller::acting(format!("identity:{}", i.id), std::sync::Arc::new(crate::access::Everything));
         caller.ip = ip;
@@ -1155,11 +1200,8 @@ impl Secrets {
         if i.disabled_at.is_some() || project != at.project {
             return false;
         }
-        let rule = match &i.gateway {
-            Some(g) => crate::gateways::rule(g),
-            None => crate::access::rule(&project, i.environments.clone(), i.paths.clone(), &i.actions),
-        };
-        let grant = roll_auth::Grant { id: format!("identity:{id}").into(), name: i.name.as_str().into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(vec![rule])), user: None, ask_otherwise: false, consented: false };
+        let rules = i.rules(&project);
+        let grant = roll_auth::Grant { id: format!("identity:{id}").into(), name: i.name.as_str().into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(rules), user: None, ask_otherwise: false, consented: false };
         crate::access::Grants::allows(&crate::access::GrantGrants(grant, self.protected()), action, at)
     }
 }
@@ -1180,6 +1222,10 @@ fn identity_needs<'a>(i: &'a Identity, project: &'a str) -> Vec<(Action, Scope<'
                 out.push((*a, Scope { project, env: *env, path: *path, whole: env.is_none(), key: None, by_key: false }));
             }
         }
+    }
+    // Signing under its CAs: `write` where it signs, as making it asked.
+    if i.sign_cas.is_some() {
+        out.extend(envs.iter().map(|env| (Action::Write, Scope { project, env: *env, path: None, whole: env.is_none(), key: None, by_key: false })));
     }
     out
 }

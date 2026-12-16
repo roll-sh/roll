@@ -9,7 +9,7 @@ import { TeammateHead } from "./chat-together";
 import { errorText } from "./app-ui";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
-import { afterManage } from "@/lib/bots-team";
+import { afterManage, putTeamAnswer } from "@/lib/bots-team";
 
 /**
  * A bot's request answered in place, the one way everywhere it shows (Needs you, the session, the
@@ -47,6 +47,7 @@ export interface Answering {
 /** A reply from the chat box and one from a card both clear Needs you once accepted. */
 export async function submitAnswer(owner: string, r: BotRequest, body: RequestAnswer) {
   const saved = await viewerBots.answer(owner, r.id, body);
+  putTeamAnswer(saved);
   dropInboxItem(r.id);
   if (r.manage && body.option === "approve") void afterManage(owner, r.manage);
   return saved;

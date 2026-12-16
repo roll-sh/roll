@@ -4,6 +4,32 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-16 20:10 CET.** The eighty-fifth review is done (#2848 to #2864, read together), and every finding from it is fixed on main. It found two highs, both ways around approved reveals: through roll apps, and through registrations that read as their maker. Since #2849:
+- #2857: the local agent keeps certificates on disk (`--cert CA:NAMES=DIR`, renewed before they end, `--once`), and the injector has an init-only mode (`mode: init`, `cert.NAME`).
+- #2864: approved reveals. A protected environment can make each reveal a person makes there wait on another person's approval: one call within an hour. Machines never wait.
+- #2877: `reveal-requests` got its help heading. #2864 had left main's roll-cli unit test red, so `cargo test -p roll-cli --bins` now runs before landing any CLI command.
+- #2881: agent templates read more folders (`with folder "ENV" "/path"`), each read by the agent's own login. A CA that lists environments signs for a login that can write one of them.
+- #2885, the 85th's fixes for the agent:
+  - a certificate, its key and chain change as one set (a `..data` symlink swap), so a full disk or a crash leaves the previous set whole;
+  - renewal is timed from the certificate's own dates, with a 30 s floor and wall-clock checks after a suspend;
+  - init-mode certificates need a lifetime;
+  - privileged or ptrace-capable ephemeral containers are refused in injected pods.
+- #2892, the 85th's fixes for approved reveals (SECURITY):
+  - High: roll apps' reveals kept neither the gate nor step-up. Both are asked now, and one approval covers an apps answer.
+  - High: syncs, bound references, gateways, key hosts, shares and identity rules read as their maker and never met the gate. Each now needs a lasting-access approval bound to exactly that registration, and a look approval never pays for one.
+  - Medium: an approval is used only by the credential that asked, the narrowest first. Turning the protection off asks a recent sign-in and mails approvers. A gated person can't promote out of a gated environment.
+  - Low: an approval is spent last, a move's source is gated, regions forward gated entries home, covering rows are read once per call, and the dashboard offers "Ask to reveal".
+  - roll apps' approval error is boxed: unboxed, it overflowed a deploy test's stack.
+- #2898 (the 85th's M5): a rule can name one CA (`index: "ca:<id>"`, `write`) and sign under it while writing nothing. Identities take `sign_cas`, and the CLI takes `--sign-ca`.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. ACME `device-attest-01` for Apple and Android fleets (M): in progress.
+3. Read-your-writes across regions (S–M), and serving through a home outage (L, after phase 3).
+4. EST through a trusted TLS-terminating proxy, then SCEP and CMP for Intune and Jamf fleets (L).
+5. Lasting-access approvals in the dashboard: listing the registrations that read a gated environment as people, so an approver can review the ones made before the protection was turned on (S–M).
+6. The eighty-sixth review (cold, read only): #2857 onward, with approved reveals end to end.
+
 **State, 2026-12-16 02:30 CET.** The eighty-fourth review is done (#2789 to #2833, read together), and every finding from it is fixed on main (#2848). It found nothing high. Since #2821:
 - #2829: EST bindings are one-time codes by default.
   - A batch of up to 1000 is made in one call, and delivered by the CLI (`--out`, 0600) or a dashboard download, never displayed.

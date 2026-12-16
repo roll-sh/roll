@@ -424,11 +424,46 @@ pub(crate) fn substitute(s: &str, p: &Principal, id: &Identity) -> String {
 
 /// [`substitute`] into a DLS query's JSON text: each value escaped as JSON string content, so a
 /// value (an attribute a linked cluster sent, a user name) stays a string and never adds query.
+///
+/// `${user.roles}` and `${user.securityRoles}` outside a JSON string are a list's items, as
+/// OpenSearch Security writes them (`{"terms": {"tenant": [${user.roles}]}}`, checked on
+/// 3.9.0): each role a quoted, escaped string of its own, comma separated, so a role is one
+/// value and never more of the query. Inside a string they stay one string's content.
 fn substitute_json(s: &str, p: &Principal, id: &Identity) -> String {
+    let listed = |roles: &[String]| roles.iter().map(|r| Value::from(r.as_str()).to_json()).collect::<Vec<_>>().join(",");
+    let s = &outside_strings(s, &[("${user.roles}", listed(&id.backend_roles)), ("${user.securityRoles}", listed(&p.roles))]);
     substitute_with(s, p, id, |v| {
         let quoted = Value::from(v).to_json();
         quoted.strip_prefix('"').and_then(|q| q.strip_suffix('"')).unwrap_or(&quoted).to_string()
     })
+}
+
+/// `s` (JSON text) with each `(variable, replacement)` put in where the variable stands
+/// outside a JSON string; inside one it is left as it is.
+fn outside_strings(s: &str, vars: &[(&str, String)]) -> String {
+    if !vars.iter().any(|(var, _)| s.contains(var)) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let (mut in_string, mut escaped, mut i) = (false, false, 0);
+    while i < s.len() {
+        let rest = &s[i..];
+        if !in_string && let Some((var, with)) = vars.iter().find(|(var, _)| rest.starts_with(var)) {
+            out.push_str(with);
+            i += var.len();
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or_default();
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            _ => {}
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 fn substitute_with(s: &str, p: &Principal, id: &Identity, value: impl Fn(&str) -> String) -> String {

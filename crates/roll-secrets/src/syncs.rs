@@ -413,6 +413,14 @@ CREATE TABLE IF NOT EXISTS sync_tombstones (
 CREATE INDEX IF NOT EXISTS sync_tombstones_at ON sync_tombstones (deleted_at);
 ";
 
+/// A sync as lasting access to what it pushes (docs/secrets.md, "Approved reveals"): its kind,
+/// folder, keys and where it pushes them, with no credential in it.
+fn sync_lasting(t: &dyn SyncTarget, environment: &str, path: &str, keys: &Option<Vec<String>>, target: &Json) -> crate::reveal_requests::Lasting {
+    let mut shown = target.clone();
+    mask_target(&mut shown);
+    crate::reveal_requests::Lasting::new("sync", t.kind(), environment, [path.to_string()], keys.clone(), t.place(&shown))
+}
+
 /// A tombstone's place: the kind, the sync's environment and folder, and exactly where its target
 /// writes ([`SyncTarget::place`], from the target with its URLs by host only).
 fn tomb_place(t: &dyn SyncTarget, environment: &str, path: &str, target: &Json) -> String {
@@ -926,8 +934,8 @@ impl Secrets {
             _ => {}
         }
         let at = Scope::at(project, &n.environment, &path);
-        caller.need(self.sync_needs(&n.kind), &at)?;
-        caller.need_registration(&at, "choosing where a sync pushes values as you")?;
+        // Lasting access, which a look approval never pays for: asked once the definition is known.
+        caller.need_ungated(self.sync_needs(&n.kind), &at)?;
         self.project(project)?;
         if !n.target.is_object() || json(&n.target).len() > TARGET_MAX {
             return Err(Error::BadRequest(format!("target is a JSON object of at most {TARGET_MAX} bytes")));
@@ -987,6 +995,7 @@ impl Secrets {
         if let Some(pair) = folded_pair(&*target, &rendered) {
             return Err(collision(&*target, pair));
         }
+        caller.need_lasting(&at, "choosing where a sync pushes values as you", sync_lasting(&*target, &n.environment, &path, &keys, &n.target))?;
         // A product's own syncs aren't a project's choice: roll secrets' policy covers the rest.
         Ok(Definition { path, keys, prefix, template, stored_cloud_key: target.stored_cloud_key(&n.target) })
     }
@@ -1104,7 +1113,7 @@ impl Secrets {
         let r = self.sync_row(project, id)?;
         let scope = Scope::at(project, &r.info.environment, &r.info.path);
         if !caller.allows(Action::Admin, &scope) {
-            caller.need(self.sync_needs(&r.info.kind), &scope)?;
+            caller.need_ungated(self.sync_needs(&r.info.kind), &scope)?;
         }
         let certificate = self.syncs.get(&r.info.kind).is_ok_and(|t| t.certificate());
         if remove && !certificate {
@@ -1210,10 +1219,14 @@ impl Secrets {
         if !change.paused && r.info.paused_why.is_some() {
             caller.need(Action::Admin, &scope)?;
         } else if !caller.allows(Action::Admin, &scope) {
-            caller.need(self.sync_needs(&r.info.kind), &scope)?;
+            caller.need_ungated(self.sync_needs(&r.info.kind), &scope)?;
         }
         if !change.paused {
-            caller.need_registration(&scope, "resuming a sync that pushes values as its maker")?;
+            let l = self.syncs.get(&r.info.kind).map(|t| sync_lasting(&**t, &r.info.environment, &r.info.path, &r.info.keys, &r.info.target));
+            match l {
+                Ok(l) => caller.need_lasting(&scope, "resuming a sync that pushes values as its maker", l)?,
+                Err(_) => caller.need_registration(&scope, "resuming a sync that pushes values as its maker")?,
+            }
         }
         // One restored from a backup has no maker: whoever resumes it (an admin, as it's paused
         // with a reason) becomes it (backup.rs).
@@ -1251,7 +1264,7 @@ impl Secrets {
         self.project(project)?;
         let r = self.sync_row(project, id)?;
         let scope = Scope::at(project, &r.info.environment, &r.info.path);
-        caller.need(self.sync_needs(&r.info.kind), &scope)?;
+        caller.need_ungated(self.sync_needs(&r.info.kind), &scope)?;
         caller.need_registration(&scope, "forcing a push of a sync that pushes values as its maker")?;
         if r.info.paused_at.is_some() {
             return Err(Error::Conflict("paused", format!("sync {id} is paused: resume it first")));
@@ -1300,7 +1313,7 @@ impl Secrets {
         let Definition { path, keys, prefix, template, stored_cloud_key } = self.checked_sync(project, &n, caller, false)?;
         // It pushes what its maker may reveal: the editor, who must be able to.
         if target.values() {
-            caller.need(Action::Reveal, &Scope::at(project, &n.environment, &path))?;
+            caller.need_ungated(Action::Reveal, &Scope::at(project, &n.environment, &path))?;
         }
         let by = self.maker_of(caller)?;
         let dek = self.project(project)?;

@@ -2612,6 +2612,9 @@ impl ForApps {
 fn for_apps(e: Error) -> anyhow::Error {
     match e {
         Error::StepUpRequired(why) => apps_control::integrations::StepUp(why).into(),
+        // A person whose reveals wait on another person's approval: told to ask, as roll secrets says.
+        Error::RevealApprovalRequired(why) => apps_control::integrations::Approval { code: "reveal_approval_required", why, lasting: None }.into(),
+        Error::LastingApprovalRequired(why, l) => apps_control::integrations::Approval { code: "lasting_approval_required", why, lasting: serde_json::to_value(&*l).ok() }.into(),
         e => anyhow::anyhow!("{e}"),
     }
 }
@@ -3316,35 +3319,41 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// resolve for them, and every `roll://` reference's key in its own folder; a shell's ask
     /// counts sensitive values too. Roll secrets asking their session to confirm it's them is a
     /// [`apps_control::integrations::StepUp`], never a no: they have the rights.
-    async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, ask: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
-        // A step-up passes through; any other refusal is a no.
+    async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, asks: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
+        // A step-up, or an approval to wait on, passes through; any other refusal is a no.
         let refused = |e: Error| match e {
-            Error::StepUpRequired(_) => Err(for_apps(e)),
+            Error::StepUpRequired(_) | Error::RevealApprovalRequired(_) => Err(for_apps(e)),
             _ => Ok(false),
         };
         let Some((secrets, _)) = self.0.get().cloned() else { return Ok(false) };
+        // One caller for the whole request: its approved reveal, used by its first read, covers
+        // the rest of the answer.
         let caller = match secrets.caller_of(who.operator, who.user, who.grant) {
             Ok(c) => c,
             Err(e) => return refused(e),
         };
-        let mut folders: Vec<(String, String, Vec<String>)> = Vec::new();
-        let [root, own] = service_paths(service);
-        if !ask.keys.is_empty() {
-            folders.push((env.to_string(), root, ask.keys.to_vec()));
-        }
-        if !ask.folder_keys.is_empty() {
-            folders.push((env.to_string(), own, ask.folder_keys.to_vec()));
-        }
-        for r in ask.refs {
-            match roll_secrets::Reference::parse(r) {
-                Ok(Some(r)) if r.project.is_none() => folders.push((r.env, r.path, vec![r.key])),
-                _ => return Ok(false),
+        // (consumer, env, folder, keys, sensitive)
+        let mut folders: Vec<(String, String, String, Vec<String>, bool)> = Vec::new();
+        for (service, ask) in asks {
+            let consumer = format!("app:{service}");
+            let [root, own] = service_paths(service);
+            if !ask.keys.is_empty() {
+                folders.push((consumer.clone(), env.to_string(), root, ask.keys.to_vec(), ask.sensitive));
+            }
+            if !ask.folder_keys.is_empty() {
+                folders.push((consumer.clone(), env.to_string(), own, ask.folder_keys.to_vec(), ask.sensitive));
+            }
+            for r in ask.refs {
+                match roll_secrets::Reference::parse(r) {
+                    Ok(Some(r)) if r.project.is_none() => folders.push((consumer.clone(), r.env, r.path, vec![r.key], ask.sensitive)),
+                    _ => return Ok(false),
+                }
             }
         }
-        let (project, consumer, sensitive) = (project.to_string(), format!("app:{service}"), ask.sensitive);
+        let project = project.to_string();
         tokio::task::spawn_blocking(move || {
-            for (env, path, keys) in &folders {
-                match secrets.values_seen_by(&project, env, path, &consumer, sensitive, &caller) {
+            for (consumer, env, path, keys, sensitive) in &folders {
+                match secrets.values_seen_by(&project, env, path, consumer, *sensitive, &caller) {
                     Ok(v) if keys.iter().all(|k| v.values.contains_key(k) && !v.problems.iter().any(|p| &p.key == k)) => {}
                     Ok(_) => return Ok(false),
                     Err(e) => return refused(e),
@@ -3418,6 +3427,8 @@ impl roll_mcp::gateway::SecretRefs for ForMcp {
             roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
             // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
             roll_secrets::Refusal::Failed(e @ Error::StepUpRequired(_)) => A::ReauthRequired(e.to_string()),
+            // Lasting access where approved reveals are asked: another person approves it first.
+            roll_secrets::Refusal::Failed(e @ (Error::LastingApprovalRequired(..) | Error::RevealApprovalRequired(_))) => A::Forbidden(e.to_string()),
             roll_secrets::Refusal::Failed(e) => A::Internal(e.to_string()),
             e => A::BadRequest(e.to_string()),
         })?;
@@ -3474,7 +3485,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         tokio::task::spawn_blocking(move || {
             let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
             let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| match e {
-                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_)) => Refused::Forbidden(e.to_string()),
+                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_) | Error::LastingApprovalRequired(..)) => Refused::Forbidden(e.to_string()),
                 e => Refused::Invalid(e.to_string()),
             })?;
             Ok(maker.to_string())
@@ -3592,8 +3603,7 @@ fn store_refusal(e: Error) -> search_control::secret_refs::Refused {
 pub struct Workloads(pub Arc<roll_access::Access>);
 
 impl roll_secrets::Workloads for Workloads {
-    fn mint(&self, name: &str, rule: roll_auth::scope::Rule, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
-        let within = roll_auth::scope::Scope(vec![rule]);
+    fn mint(&self, name: &str, within: roll_auth::scope::Scope, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
         let new = roll_access::store::NewGrant { name: name.chars().take(64).collect(), rules: within.clone(), expires_at: None, ip_allow: ip_allow.unwrap_or_default(), rate_per_minute: None, ask_otherwise: false, ..Default::default() };
         let (access, owner) = (self.0.clone(), owner.map(str::to_string));
         // Logins run on the store's blocking threads (`blocking` in roll-secrets' api.rs), inside
@@ -3748,8 +3758,7 @@ impl roll_secrets::Workloads for Workloads {
         }
     }
 
-    fn mint_via(&self, name: &str, rule: roll_auth::scope::Rule, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>, via: &str) -> roll_secrets::Result<roll_secrets::Minted> {
-        let within = roll_auth::scope::Scope(vec![rule]);
+    fn mint_via(&self, name: &str, within: roll_auth::scope::Scope, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>, via: &str) -> roll_secrets::Result<roll_secrets::Minted> {
         let new = roll_access::store::NewGrant { name: name.chars().take(64).collect(), rules: within.clone(), expires_at: None, ip_allow: ip_allow.unwrap_or_default(), rate_per_minute: None, ask_otherwise: false, ..Default::default() };
         let (access, owner, via) = (self.0.clone(), owner.map(str::to_string), via.to_string());
         match tokio::runtime::Handle::current().block_on(async move { access.mint_workload_via(new, &within, minutes, owner.as_deref(), Some(&via)).await }) {
@@ -4233,7 +4242,7 @@ fn for_code(e: Error) -> code_control::Error {
     match e {
         Error::BadRequest(m) => C::Invalid(m),
         Error::Unauthorized(_) => C::Unauthorized,
-        Error::Forbidden(m) | Error::MakerUnreachable(m) | Error::NeedsSession(m) | Error::StepUpRequired(m) | Error::RevealApprovalRequired(m) => C::Forbidden(m),
+        Error::Forbidden(m) | Error::MakerUnreachable(m) | Error::NeedsSession(m) | Error::StepUpRequired(m) | Error::RevealApprovalRequired(m) | Error::LastingApprovalRequired(m, _) => C::Forbidden(m),
         // "no environment staging" reads "environment staging not found".
         Error::NotFound(m) => C::NotFound(m.strip_prefix("no ").map(str::to_string).unwrap_or(m)),
         Error::Conflict("no_project", m) => C::Unprocessable(m),
@@ -4740,10 +4749,10 @@ mod tests {
         let operator = apps_control::integrations::Asker { operator: true, user: None, grant: None };
         let keys = ["DB_URL".to_string()];
         let ask = apps_control::integrations::Reveal { keys: &keys, folder_keys: &[], refs: &[], sensitive: false };
-        assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await.unwrap());
+        assert!(apps.may_reveal(operator, &project, "production", &[("svc_web", ask)]).await.unwrap());
         let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
         let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
-        assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", "svc_web", ask).await.unwrap());
+        assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", &[("svc_web", ask)]).await.unwrap());
         // The read is the service's in the audit log.
         let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &roll_secrets::Caller::operator()).unwrap();
         assert!(audit.iter().any(|a| a.actor == "app:svc_web"), "{audit:?}");

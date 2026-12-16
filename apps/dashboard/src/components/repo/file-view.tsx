@@ -264,7 +264,7 @@ export function FileView({
           </div>
           {rawLink}
         </div>
-        <NotebookView notebook={view.notebook} tokens={view.tokens} />
+        <NotebookView notebook={view.notebook} tokens={view.tokens} html={view.html} />
       </>,
     );
   }

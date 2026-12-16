@@ -864,12 +864,12 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   (`cert.pem`, `key.pem`, `chain.pem`), its key made in the pod, the certificate renewed before it
   ends (`--cert`, ["A local agent"](#a-local-agent)). Three files of the pod's 32, eight
   certificates at most; a `NAME` another file has is denied. The names are checked against the
-  CA's policy by roll, so a name outside it stops the agent at start, naming it. Signing takes
-  `write` on the whole project ([Certificates](#certificates)), so the identity the pod names needs
-  a rule with `write` and every environment, which also lets the pod write the project's values
-  (["A local agent"](#a-local-agent) says how to keep that narrow: a pod of its own, or a sidecar
-  you write, for the certificates). Needs an agent image with `--cert` (this release's
-  or later).
+  CA's policy by roll, so a name outside it stops the agent at start, naming it. Give the identity
+  the pod names the CA (`roll secrets identities add … --for-env production --action read --action
+  reveal --sign-ca mesh`, ["A login kept for certificates"](#certificates)): every pod gets a login
+  that signs under that CA and reads its values, and writes no value. Not `write`: it would let
+  every pod with the annotation overwrite the environment's values. Needs an agent image with
+  `--cert` (this release's or later).
 - **Init mode** (`mode: init`), as Vault's `agent-pre-populate-only`, for jobs and batch pods that
   read their files once: the agent is a plain init container (no `restartPolicy: Always`, no probe),
   the first one, running `roll secrets agent --once` with the pod's `write`, templates and
@@ -1128,18 +1128,15 @@ to install. An app moves between it and the Lambda extension unchanged:
   issues before it answers. `--on-render` runs after a renewal (never after the first issue into an
   empty directory) with `ROLL_RENDERED` naming the three. Eight at most, each counting as three files toward the
   32 of `--write` and `--render`; each needs a directory no other flag writes in.
-  **Who may sign.** `…/sign` asks what linking the CA asks, of the agent's own login: `write` on
-  the whole project (a certificate for `api.svc.internal` is good wherever that name is served),
-  or, for a CA that lists `environments` (`roll secrets cas add … --environment production`),
-  `write` on the agent's own environment (`-e`), which it signs for, when the CA lists it (one the
-  CA doesn't list stops the agent at start, naming the CA's). Give the CA the environment its
-  services run in, and the agent an identity whose rule is `write` on that one environment (`roll
-  secrets identities add … --for-env production --action read --action reveal --action write`, the
-  `read` for finding the CA by its name): it signs, and writes no other environment's values. Without `environments` on the
-  CA, that takes `write` on every environment, which also lets the login write every environment's
-  values; where that's too much, run a second agent for the certificates alone as an identity of
-  its own (no `--for-env`, `--action read --action write`: nothing revealed), beside the one that
-  reads values as a narrower one.
+  **Who may sign.** Give the agent's identity the CA (`--sign-ca`, ["A login kept for
+  certificates"](#certificates)): `roll secrets identities add … --for-env production --action
+  read --action reveal --sign-ca mesh` reads production's values and signs under `mesh`, and writes
+  no value anywhere. That's the login to use: `…/sign` also takes what linking the CA takes
+  (`write` on the whole project, or, for a CA that lists `environments`, `write` on the agent's own
+  environment, `-e`, when the CA lists it), but `write` also writes that environment's values. The
+  agent signs for its own environment (`-e`): one the CA lists, if it lists any (one it doesn't
+  stops the agent at start, naming the CA's). A login that only signs can't list the CAs: name the
+  CA by its `ca_…` id in `--cert` (`roll secrets cas ls` prints it).
 - **Once** (`--once`), for a Kubernetes init container ([the injector's init
   mode](#a-kubernetes-injector)), a job or a batch run: the agent writes every `--write`, `--render`
   and `--cert` file from one read, says so, and exits 0; anything it can't write (roll's refusal, a
@@ -4968,10 +4965,11 @@ TLS certificates for services (mTLS between them), with no CA to run.
   who may links the key again.
   Certificates are for servers and clients both (`serverAuth`, `clientAuth`; the key only signs),
   with a random 128-bit serial.
-- `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?, environment?}` (`write` on the project;
-  or, for a CA that lists `environments`, `write` on the one of them `environment` names, as
-  linking it there: one it doesn't list is a 400, and a CA that lists none takes the project's
-  whatever `environment` says; audited with the environment; `roll secrets cas sign NAME req.csr
+- `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?, environment?}` (`write` on the CA, a
+  rule naming it, below; or `write` on the project; or, for a CA that lists `environments`,
+  `write` on the one of them `environment` names, as linking it there: one it doesn't list is a
+  400, and a CA that lists none takes the project's whatever `environment` says; audited with the
+  environment and the CA's name and id; `roll secrets cas sign NAME req.csr
   [--days N] [--chain] [--environment E]`) signs a CSR, for a device or a service mesh that keeps
   its own private key. The request's signature is checked, then only its public key and its
   subjectAltName names (DNS names and IP addresses, each within the policy; the subject's CN isn't
@@ -4983,6 +4981,21 @@ TLS certificates for services (mTLS between them), with no CA to run.
   certificate on a machine or in a pod, made, written and renewed before it ends, use the local
   agent's `--cert` (["A local agent"](#a-local-agent)) or the injector's `cert.NAME` (["A
   Kubernetes injector"](#a-kubernetes-injector)): it calls this route with a key it makes itself.
+- **A login kept for certificates** signs under its CA and does nothing else, as Vault's
+  `pki/issue/<role>` policy or a cert-manager Issuer: a rule naming the CA as a part of the
+  project, `{product: "secrets", resources: [{id: "<project>", index: "ca:<id>"}], actions:
+  {write: "allow"}}` (`ca:*` every CA of the project, a few as `ca:a,ca:b`; docs/permissions.md,
+  "Secrets' CAs"). `write` on a CA reaches only `…/cas/{id}/sign` (its other routes stay the
+  project's), never a value, an encryption key or another CA, and no encryption key's rule (`*`,
+  `pay*`) reaches a CA. It signs in the rule's environments (none: any), for an `environment` the
+  CA lists if it lists any, and with none named only if the rule has no environments. Make one as
+  an identity (`POST …/identities {…, sign_cas: ["ca_…"]}`, `roll secrets identities add …
+  --sign-ca mesh`: 1–10 of the project's CAs by id, the CLI takes names; its logins get this rule
+  in the identity's environments beside the rule of its `actions`, if it has any, and with none
+  it has no folders), or a token (`roll secrets tokens create … --sign-ca mesh`, `POST
+  /v1/access/tokens` with the rule). Its maker needs `write` where it signs, and keeps needing it
+  (`maker_reaches`). An `ask` rule asks for each signing, and the approval names the CA
+  (`prj_…/ca:<id>`).
 - Every certificate a CA signs is listed until it expires (`GET …/cas/{id}/certificates`: serial,
   names, `csr`, `link` or `acme`, its end, who asked, when it was revoked; `roll secrets cas certs NAME`).
   `…/cas/{id}/revoke {serial, reason?}` (`write`, audited; `roll secrets cas revoke NAME SERIAL
@@ -6136,7 +6149,9 @@ roll completions bash|zsh|fish|powershell
   - **A refused token ends it.** A 401 (the token revoked, suspended or unknown), or a 403 saying
     it was revoked or expired, from a poll, a read or a lease's renewal stops the command (its
     group) and roll exits non-zero, saying the token was refused: the process it fed doesn't
-    outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
+    outlive it. So does a 403 `reveal_approval_required`: where a person's reveals wait on another
+    person's approval ("Approved reveals"), an approval pays for one read, so a person's watch there
+    stops at the first change after it, and says so when it starts. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
     trying. `roll secrets render --watch` does the same, its file left as it was.
   - **Dynamic credentials end with what used them.** Each lease is renewed at two thirds of the
     life it has left, and a renewal that got no answer, a 429 or a 5xx is tried again with a
@@ -8986,8 +9001,8 @@ that follow from it:
   never a key; `roll_auth::scope::keys_only`, from the gate and from `Caller::need`).
   `Scope::key` and `Scope::by_key` carry it to `Grants::allows`;
   `access::reaches` asks it per key, and `Grants::limits_keys` skips that for every other caller.
-  `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys are another
-  thing: `{id, index}`, below.)
+  `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys and CAs are another
+  thing: `{id, index}`, below and in [Certificates](#certificates).)
 - **Fingerprints** are shown only to a caller who may reveal the value: a reader or a writer could
   otherwise test guesses against values it can't read (write a guess to a key it may write, and
   compare). It is one rule, decided key by key (a rule limited to some keys shows theirs alone),
@@ -10031,12 +10046,38 @@ person in front of writes and of tokens; without this, a person whose role may r
 reads any key there alone.
 
 - **What waits:** every reveal there (a value, a folder's values, a version's, a TOTP code, a
-  resolve, a diff, a change request's values, a promote or rollback that reads it, a share made from
-  it, a sync made to push it, a workload identity's rules that reveal there), and every value that
-  lives there and reaches a reveal elsewhere (an import, an ephemeral environment's base, a
-  reference, another project's share): it's asked where the value lives. A backup, or a rule over
-  every environment, of a project with such an environment is refused outright (no request covers a
-  whole project): the deployment's operator token makes those, or the rule names the environments.
+  resolve, a diff, a change request's values and the value a move carries from its source, a
+  promote or rollback that reads it, a share made from it, and what roll apps shows of a service's
+  values: `…/variables/values`, a shell, a job's output), and every value that lives there and
+  reaches a reveal elsewhere (an import, an ephemeral environment's base, a reference, another
+  project's share): it's asked where the value lives. A backup of a project with such an
+  environment is refused outright (no request covers a whole project): the deployment's operator
+  token makes those.
+- **Lasting access waits on its own kind of approval.** A registration that reads the environment
+  as its maker later is lasting access, which **a look approval never pays for**: a sync made,
+  edited or resumed (whatever its kind), a `roll://` reference bound for a product (roll apps, roll
+  MCP's gateway…), a workload identity's rule that reveals there (made, enabled again, or brought
+  back by a restore; the rule's own folders are what's asked), hosts a key is bound to, a folder
+  shared with another project, and a gateway (in each environment that asks). It answers 403
+  `lasting_approval_required`, carrying the registration as `lasting: {registration, name,
+  environment, paths, keys?, to}` (names and places, never a credential). The person opens a
+  **lasting** request with it as it is: `POST …/reveal-requests {"kind": "lasting", "lasting": …,
+  reason}` (`roll secrets -e production reveal-requests open --lasting '<it>' --reason …`, or the
+  dashboard). The approver sees what it is in roll's words (`what`: "a github sync pushes
+  production:/ to acme/web until it's removed", "workload identity ci may read, reveal
+  production:/api until it's removed"), made from the definition, not from anything the person
+  wrote. The approval is bound to that definition by a digest computed the same way when it's
+  opened and when the registration is made again: one approval pays for exactly that registration,
+  once, within the hour. A look approval never stands in for it, nor it for a look. A rule over
+  every environment needs one in each environment that asks. Registrations made before the
+  protection was turned on **keep running**: turning it on revokes nothing (its audit row counts
+  them: "reveal approval on (3 registrations made before it keep running)"); remove the ones you
+  don't want.
+- **Copies out of it.** A person whose reveals wait there can't promote its values into an
+  environment that doesn't ask (403): they'd read them there alone. Into another environment that
+  asks, the promote uses an approval as any reveal does; its plan (`dry_run`) shows
+  fingerprints only, so it asks that one covers it and uses none. The deployment's operator token
+  still promotes anywhere.
 - **Who waits:** a person, through their session (a member's, or an admin account's), or a token of
   theirs (`rlt_…` they made, `roll login`'s connection): their token acts as them, as step-up's
   maker rules count it. **Never a machine**, which can't wait on anyone: roll's runtimes (roll apps'
@@ -10053,10 +10094,13 @@ reads any key there alone.
      It names a folder (`/` by default) and its keys, or with no `keys` every key in the folder and
      the folders under it (what a folder's values, `roll run`, need). Only what they may reveal
      already: an approval never widens their access (403 otherwise). At most 10 waiting per person
-     and environment; each waits a day, then it's `expired`.
+     and environment; each waits a day, then it's `expired`. It's bound to the credential that
+     asked: one asked from a session is used only by that person's sessions, one asked by a token
+     only by that token (`by` says which).
   2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
      or with none named its admins and owners; never the requester; names and the reason, never a
-     value). One of them approves or denies it: `POST …/reveal-requests/{id}/approve|deny {note?}`
+     value; the mail names who asked, through which token if one). One of them approves or denies
+     it: `POST …/reveal-requests/{id}/approve|deny {note?}`
      (`roll secrets -e production reveal-requests approve ID`), an admin of its folder on their standing role
      (an elevation never decides for others) named by the environment's approvers or a folder
      policy covering it, from their own signed-in session or the operator's token (403
@@ -10065,13 +10109,24 @@ reads any key there alone.
   3. The person's next call that reveals what it names **uses it up**: the call's reveal checks
      and every value it hands out count it, and the next call needs a new approval. An approval
      waits an hour for that call, then it's `expired`. Once is the safer choice: a window would let
-     a request for one look become an afternoon's reading.
+     a request for one look become an afternoon's reading. It's used last, once the call has
+     values to hand out: a call refused for anything else (429 over the read quota, a sensitive
+     key, a missing one) leaves it unused, and so does a check that hands nothing out (a 304, a
+     delta read with nothing new). Where several cover one reveal, the narrowest goes first (named
+     keys before a folder, a deeper folder before a shallower one), and one this call already used
+     before any. roll apps asks once per request, so one approval covers its whole answer
+     (`…/variables/values` reads the service's folder, the environment's root and what its
+     references reach). In a read region using one is a write, so the request is served at home.
+     `roll run --watch` says at start that it stops at the next change: each read needs its own
+     approval.
   4. Every step is an audit row: `reveal_request.open`, `reveal_request.approve` or `.deny`, and
      `reveal_request.use` beside the reveal's own row; key names only, never a value or a reason.
 - **Turning it on or off** is part of the protection: what setting the protection takes (a standing
   admin's signed-in session, or the operator), audited as `environment.policy` ("reveal approval
-  on" or "off"). Turning it off, or unprotecting while it's on, also asks a recent sign-in where
-  step-up is asked ("Step-up"). Unprotecting ends it; a restore brings it back with the protection.
+  on" or "off"). Turning it off, or unprotecting while it's on, always asks a recent sign-in (403
+  `step_up_required` for a stale session, whether or not step-up is on there), and the
+  environment's approvers are mailed at once, through the same queue as requests' mails.
+  Unprotecting ends it; a restore brings it back with the protection.
   `Environment.reveal_approval` says whether it's asked there now.
 - Why per environment and not per key: an environment's protection is already where who-decides
   lives (approvers, bypass, step-up), and it's set only by a standing admin's own session. A key's
@@ -10577,7 +10632,8 @@ Bodies are JSON and every error is `{"error": string, "code"?: string}`. A signe
 hasn't confirmed it's them lately gets 403 `step_up_required` from any route below that reveals,
 backs up, bypasses, purges or deletes where an environment asks for it ("Step-up"), and a person
 whose reveal waits on an approval gets 403 `reveal_approval_required` from any route below that
-reveals there ("Approved reveals"). Paths below are under
+reveals there, and 403 `lasting_approval_required` (with `lasting`, the registration to ask for)
+from one that registers lasting access there ("Approved reveals"). Paths below are under
 `/v1/secrets/projects/{project}`. `{env}` is an environment slug, `{key}` a secret key, and the folder
 is the `path` query parameter (default `/`). `{project}` is a workspace project id; a project that
 isn't in the workspace is 404.
@@ -10658,7 +10714,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used` or `expired`) ("Approved reveals") |
-| `POST /environments/{env}/reveal-requests` | `{path?, keys?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `keys` 1–100, absent for every key in the folder and under it; `reason` 1–500 characters; its approvers mailed) |
+| `POST /environments/{env}/reveal-requests` | `{kind?, path?, keys?, lasting?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `kind` `look` (default: `path`, `keys` 1–100, absent for every key in the folder and under it) or `lasting` (`lasting` as a `lasting_approval_required` answer gave it, in this environment; no `path` or `keys`); `reason` 1–500 characters; its approvers mailed) |
 | `GET /environments/{env}/reveal-requests/{id}` | | `RevealRequest` (its person, or an admin of its folder; 404 to anyone else) |
 | `POST /environments/{env}/reveal-requests/{id}/approve` | `{note?}` | `RevealRequest` (an approver of the environment's changes who's an admin of its folder on their standing role, from their signed-in session or the operator: 403 `needs_session` for a token or a call through roll MCP, 403 for its own person; 409 unless it's `open`) |
 | `POST /environments/{env}/reveal-requests/{id}/deny` | `{note?}` | `RevealRequest` (as `…/approve`) |
@@ -10799,7 +10855,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/crl/{id}` | | the CA's CRL, DER (`application/pkix-crl`) or `?format=pem`; `?g=<generation>`: signed by that key of a root renewed with a new key (the first key's without it); no token |
 | `POST /v1/secrets/ocsp/{id}` | an OCSP request (DER) | an OCSP response (`application/ocsp-response`); no token |
 | `GET /v1/secrets/ocsp/{id}/{request}` | | the same, the request base64 and URL-encoded (RFC 6960 A.1); no token |
-| `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write`, audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, or a pending CA |
+| `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?, environment?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write` on the CA, `index: "ca:<id>"`, or as linking it; audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, an environment the CA doesn't list, or a pending CA |
 | `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
 | `PATCH /cas/{id}/acme` | `{pre_authorize}` | the same (`admin`, audited) |
 | `POST /cas/{id}/acme/eab` | `{label?, names?, days?}` | 201 `AcmeBinding` with `key_id`, `hmac_key` (base64url, this answer only) and `directory` (`admin`, audited) |
@@ -10876,7 +10932,8 @@ type Environment = {
   branches?: Branch[]; // an ephemeral one's branched resources (absent: none)
   step_up: boolean; reveal_approval: boolean; // a session's recent sign-in asked ("Step-up"); people's reveals wait on an approval ("Approved reveals")
 };
-type RevealRequest = { id: string; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; reason: string; by: string; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
+type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway"; name: string; environment: string; paths: string[]; keys?: string[]; to: string }; // what a lasting approval is for; never a credential
+type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
 type Branch = { kind: string; parent: string }; // a resource a preview branched: links to it aren't followed
 type Linked = { name: string; kind: string; ref: string }; // a linked key and what it links (Values.links)
 type Followed = { name: string; kind: string; parent: string; field: string }; // a key left out for roll previews to set from its branch
@@ -10965,9 +11022,9 @@ type Lease = { id: string; environment: string; path: string; key: string; kind:
 type Hosts = { hosts: string[]; header?: string; query?: string; untrusted?: boolean }; // untrusted: a sensitive key's placeholder also for readers that couldn't read it; header: "Authorization: Bearer {}"; query: a parameter name; not both. Secret has hosts? when bound
 type Placeholder = { key: string; id: string; hosts: string[]; expires_at: number };
 type PlaceholderRecord = { id: string; environment: string; path: string; key: string; consumer: string; issued_by: string; maker: string | null; issued_at: number; expires_at: number; revoked_at: number | null };
-type Identity = { id: string; name: string; kind: "oidc" | "aws"; arn?: string; server_id?: string; issuer: string; audience: string; subject: string; claims: Record<string, string>; environments: string[] | null; paths: string[] | null; actions: Action[]; ttl_minutes: number; created_at: number; created_by: string; last_used_at: number | null; last_subject: string | null; allowed_ips: string[] | null; pinned_keys?: number; gateway?: string }; // gateway: it logs that gateway in (no environments, paths or actions)
+type Identity = { id: string; name: string; kind: "oidc" | "aws"; arn?: string; server_id?: string; issuer: string; audience: string; subject: string; claims: Record<string, string>; environments: string[] | null; paths: string[] | null; actions: Action[]; ttl_minutes: number; created_at: number; created_by: string; last_used_at: number | null; last_subject: string | null; allowed_ips: string[] | null; pinned_keys?: number; gateway?: string; sign_cas?: string[] }; // gateway: it logs that gateway in (no environments, paths or actions); sign_cas: its logins also sign under these CAs (Certificates, "A login kept for certificates")
 type Gateway = { id: string; name: string; token_id?: string; created_at: number; created_by: string; status: { online: boolean; node?: string; version?: string; allow: string[]; connected_at?: number; last_seen_at?: number } };
-type NewIdentity = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; ttl_minutes?: number; allowed_ips?: string[]; gateway?: string } & ({ kind?: "oidc"; issuer: string; audience: string; subject: string; claims?: Record<string, string>; jwks?: string } | { kind: "aws"; arn: string }); // claims: a name or a JSON pointer ("/realm_access/roles") → a value or a * pattern (workload identities, "Claims")
+type NewIdentity = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; ttl_minutes?: number; allowed_ips?: string[]; gateway?: string; sign_cas?: string[] } & ({ kind?: "oidc"; issuer: string; audience: string; subject: string; claims?: Record<string, string>; jwks?: string } | { kind: "aws"; arn: string }); // claims: a name or a JSON pointer ("/realm_access/roles") → a value or a * pattern (workload identities, "Claims")
 type Token = { id: string; name: string; environments: string[] | null; paths: string[] | null; actions: Action[]; expires_at: number | null; created_at: number; created_by: string; last_used_at: number | null; prefix: string; allowed_ips: string[] | null };
 type NewToken = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; expires_at?: number; ttl_days?: number; allowed_ips?: string[] };
 type Action = "read" | "reveal" | "write" | "delete" | "admin";
