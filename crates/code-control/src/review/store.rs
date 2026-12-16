@@ -530,7 +530,8 @@ impl Db {
 
     pub fn threads(&self, change_id: &str) -> Result<Vec<Thread>> {
         let rows = self.sql().query(&format!("SELECT {THREAD_COLS} FROM review_threads WHERE change_id = ? ORDER BY rowid"), [change_id], thread_row)?;
-        rows.into_iter().map(|t| self.with_comments(t)).collect()
+        // A thread whose comments were all deleted is gone from the change.
+        Ok(rows.into_iter().map(|t| self.with_comments(t)).collect::<Result<Vec<_>>>()?.into_iter().filter(|t| !t.comments.is_empty()).collect())
     }
 
     pub fn count_unresolved(&self, change_id: &str) -> Result<u64> {
