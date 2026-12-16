@@ -2301,6 +2301,7 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 | a pull request's revisions and Since your review: each push's diff from the head before it, a shift-click range, the base moving between them said, tree to tree | `src/components/code/changes.test.tsx` (`CodeChange: since your review`) |
 | a pull request's timeline: pushes and reviews interleaved with the comments by time, a push's changes a click away | `src/components/code/changes.test.tsx` (`CodeChange: the conversation's timeline`) |
 | a link to a folded line: the file's size asked first, then read once and shown whole, the line highlighted | `src/components/code/diff.test.tsx` (`DiffViewer: a link to a folded line`) |
+| Load diff: a file the server didn't diff is diffed from both sides read in the browser, once asked | `src/components/code/diff.test.tsx` (`DiffViewer: Load diff`) |
 | notebooks: cells, what they printed (colour codes out, progress lines as left), checked base64 pictures, HTML outputs dropped for their text, non-notebooks shown as source | `src/lib/notebook.test.ts` |
 | a video or a sound is played from its raw address, never downloaded to be shown | `src/lib/repo-read-blob.test.ts` |
 | a branch with a slash in a pasted GitHub address: the splits tried, the branch a segment longer each time | `src/lib/slash-rev.test.ts` |
