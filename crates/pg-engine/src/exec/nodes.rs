@@ -6919,6 +6919,8 @@ impl HashedSetOp {
         let mut groups: Vec<Option<(Row, usize, usize)>> = self.groups.into_iter().map(Some).collect();
         let mut out = Vec::new();
         for g in order.order(self.nbuckets) {
+            // (The table's order names each group once.)
+            debug_assert!(groups[g].is_some(), "a group ordered twice");
             let Some((row, l, r)) = groups[g].take() else { continue };
             let n = match (kind, all) {
                 (SetOpKind::Intersect, false) => usize::from(l > 0 && r > 0),
