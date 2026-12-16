@@ -64,7 +64,7 @@ function superseded(chat: BotRow["chat"], s: SessionView | ChatSummary): boolean
   const order = readOrder(chat, s);
   if (order < 0) return false;
   if (!live(chat.display)) return true;
-  if (order > 0 && s.display === "needs_you" && chat.display !== "needs_you") return true;
+  if (order > 0 && (s.display === "needs_you") !== (chat.display === "needs_you")) return true;
   // A report can leave a question or approval open after its turn has finished.
   return chat.active === false && ("turns" in s ? !!activeTurn(s.turns) : s.active === true);
 }
@@ -84,6 +84,10 @@ function withSummary(bot: BotRow, chat: BotRow["chat"], sessions: readonly Sessi
   const counted = previous?.active ?? (previous !== null && (STATES[previous.display].busy || sessions.some((s) => s.id === chat.id && activeTurn(s.turns))));
   const active = chat.active ?? (live(chat.display) && (counted || STATES[chat.display].busy));
   const busy = Math.max(0, bot.busy + Number(active) - Number(counted));
+  if (counted && !active && !busy) {
+    const display = STATES[bot.display].busy || bot.waiting ? "done" : bot.display;
+    return { ...bot, chat, busy, display, waiting: null };
+  }
   return { ...bot, chat, busy };
 }
 
@@ -97,8 +101,13 @@ export function mergeBot(shown: BotRow | null | undefined, next: BotRow): BotRow
     const beforeFirst = shown.chat.as_of != null && next.as_of != null && shown.chat.as_of > next.as_of;
     return beforeFirst ? withSummary(next, shown.chat) : next;
   }
-  // The owner can get a second copy of the same count without the private summary.
-  if (next.chat === undefined) return next.as_of != null && next.as_of === shown.as_of ? shown : { ...next, chat: shown.chat };
+  // The owner's second copy of the count lacks the private summary. Keep its adjusted
+  // activity, but still accept changes to the bot itself (including a stop).
+  if (next.chat === undefined) {
+    if (next.as_of == null || next.as_of !== shown.as_of) return { ...next, chat: shown.chat };
+    const merged = { ...next, chat: shown.chat, busy: shown.busy, display: shown.display, waiting: shown.waiting };
+    return newer(shown, merged) ? merged : shown;
+  }
   return readOrder(shown.chat, next.chat) > 0 || superseded(shown.chat, next.chat) ? withSummary(next, shown.chat) : next;
 }
 
@@ -396,7 +405,11 @@ export function teamRow(bot: BotRow, sessions: readonly SessionView[], asks: rea
     const soon = at != null && at > now && at - now <= 3600;
     return { ...base, kind: "held", state: "blocked", line: "On hold", tone: "muted", until: soon ? at : null };
   }
-  if (busy > 0) return { ...base, kind: "working", state: bot.display === "working" ? "working" : "thinking", line: "Working", tone: "accent" };
+  // The private summary can arrive before the full session. A waiting turn contributes
+  // to the count, but its last tool call is no longer running.
+  const waiting = bot.chat?.active && bot.chat.display === "needs_you" && !order.some((s) => s.id === bot.chat?.id);
+  if (busy > (waiting ? 1 : 0)) return { ...base, kind: "working", state: bot.display === "working" ? "working" : "thinking", line: "Working", tone: "accent" };
+  if (waiting) return { ...base, kind: "held", state: "needs_you", line: "Waits for an answer", tone: "muted" };
   if (bot.display === "failed") return { ...base, kind: "idle", state: "failed", line: "Its last work failed", tone: "danger" };
   if (bot.display === "stopped") return { ...base, kind: "idle", state: "stopped", line: "Stopped", tone: "muted" };
   return { ...base, kind: "idle", state: undefined, line: null, tone: "muted" };

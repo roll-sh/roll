@@ -85,6 +85,14 @@ it("opens the right bot from its sandbox and follows its activity without drawin
   act(() => {
     resetInbox({ status: "ready" });
     applyTeamEvent({ type: "bot_session", session: active });
+    applyTeamEvent({ type: "bot", bot: {
+      ...rev, display: "thinking", as_of: 1200,
+      chat: { id: active.id, active: true, display: "needs_you", as_of: 1200, updated_at: T0, unread: 0, last: null },
+    } });
+  });
+  expect(home().getByText("Waiting for a reply")).toBeInTheDocument();
+  expect(screen.queryByText("1 running")).toBeNull();
+  act(() => {
     applyTeamEvent({ type: "bot_session", session: {
       ...active, display: "needs_you", waiting_for: "ada", as_of: 1500,
       turns: [turn({ state: "done", ended_at: T0 + 17, reason: "needs_input" })],

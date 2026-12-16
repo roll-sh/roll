@@ -193,6 +193,9 @@ describe("the sidebar's bots", () => {
     expect(rowOf("Rev")).toHaveTextContent("Thinking");
     act(() => applyTeamEvent({ type: "bot_session", session: { ...resumed, as_of: 5000, display: "done", summary: { ...summary, as_of: 5000 }, turns: [turn({ id: "btn_3", seq: 3, state: "done" })] } }));
     expect(rowOf("Rev")).toHaveTextContent("Working");
+    // The owner's copy can omit chat. A stop in that same millisecond still applies.
+    act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { as_of: 3500, chat: undefined, estop: true }) }));
+    expect(rowOf("Rev")).toHaveTextContent("Stopped");
   });
 
   it("catches up on reconnect and keeps independent work through a late roster read", async () => {
