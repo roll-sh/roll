@@ -1898,6 +1898,27 @@ impl Node {
             }
             Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "sealing secrets stored in the clear failed"),
         }
+        // Keys that API keys made before that was refused, and that may be wider than their
+        // maker (a key with a role query made itself one without), stop working.
+        match Box::pin(search_es::xpack::security::api_keys::invalidate_made_by_narrowed_keys(&cluster)).await {
+            Ok(ids) => {
+                for key_id in &ids {
+                    tracing::info!(cluster = spec.name, key_id, "invalidated an API key that an API key with descriptors of its own may have made: it was limited by its owner's roles alone");
+                }
+            }
+            Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "invalidating the API keys that narrowed API keys made failed"),
+        }
+        // Once per cluster: the fields a writer under a document restriction may have typed
+        // while #2838's keyword exception was live are marked, and a restriction that names one
+        // reads nothing until its operator puts the field's mapping again (docs/search/dls-invariant.md).
+        match Box::pin(search_es::xpack::security::invariant::seed_typed_by_restricted(&cluster)).await {
+            Ok(marked) => {
+                for (index_uuid, field) in &marked {
+                    tracing::info!(cluster = spec.name, index_uuid, field, "a document restriction that names this field reads nothing until the field's mapping is put again: a writer under a restriction may have given it its type");
+                }
+            }
+            Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "marking the fields a restricted writer may have typed failed"),
+        }
         Box::pin(search_es::xpack::entsearch::sync::adopt_existing(&cluster)).await.map_err(|e| anyhow::anyhow!("pausing the connectors from before roll ran syncs: {}", e.reason()))?;
         let fixups_ms = ms(t);
         let t = Instant::now();

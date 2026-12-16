@@ -577,6 +577,7 @@ fn finish_create(
         system: names::is_system_index(name),
         recovery_source: None,
         rollover_info: Default::default(),
+        typed_by_restricted: Default::default(),
         dialect: st.dialect,
     };
     st.metadata.indices.insert(name.to_string(), Arc::new(idx));
@@ -834,10 +835,17 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 mode.validate_mapping(&merged, &idx.settings, st.metadata.data_stream_of(&idx.name).is_some())?;
                 crate::meta::index_sort::validate_mapping_in(idx.dialect, &idx.settings, &merged, &idx.name)?;
                 warnings.extend(mctx.warnings.borrow().iter().cloned());
-                if merged != *idx.mapping {
+                // A field this body names has its type stated now, by a caller the invariant
+                // let make a mapping update: it is no longer what a restricted writer typed.
+                let stated = crate::xpack::security::invariant::stated(&body);
+                let typed: std::collections::BTreeSet<String> = idx.typed_by_restricted.iter().filter(|p| !crate::xpack::security::invariant::states(&stated, p)).cloned().collect();
+                if merged != *idx.mapping || typed != idx.typed_by_restricted {
                     let mut ni = (**idx).clone();
-                    ni.mapping = Arc::new(merged);
-                    ni.mapping_version += 1;
+                    if merged != *idx.mapping {
+                        ni.mapping = Arc::new(merged);
+                        ni.mapping_version += 1;
+                    }
+                    ni.typed_by_restricted = typed;
                     ni.version += 1;
                     updated.push(ni);
                 }

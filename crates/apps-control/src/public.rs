@@ -2527,7 +2527,10 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         }
     {
         let mut copy = Request::builder().method(req.method().clone()).uri(req.uri().clone());
-        for (k, v) in req.headers() {
+        // Never its visitor's session or credential: the target is another environment, on its own
+        // bar (review 30, finding 5). Only production itself could keep them, and a mirror is never
+        // to itself.
+        for (k, v) in req.headers().iter().filter(|(k, _)| *k != header::COOKIE && *k != header::AUTHORIZATION) {
             copy = copy.header(k, v);
         }
         copy = copy.header(MIRROR, "1");

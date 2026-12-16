@@ -47,7 +47,8 @@ fn too_large(what: &str, max: usize) -> Error {
 
 // ── instructions ──
 
-fn instructions_json(code: &Code, bot_id: &str) -> Result<Value> {
+fn instructions_json(code: &Code, bot: &BotRow) -> Result<Value> {
+    let bot_id = bot.id.as_str();
     let rows: Vec<(i64, String, i64)> =
         code.db.sql().query("SELECT rev, edited_by, created_at FROM bot_instructions WHERE bot_id = ? ORDER BY rev DESC LIMIT ?", params![bot_id, REVISIONS], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -55,6 +56,7 @@ fn instructions_json(code: &Code, bot_id: &str) -> Result<Value> {
     let text: String = code.db.sql().query_row("SELECT text FROM bot_instructions WHERE bot_id = ? ORDER BY rev DESC LIMIT 1", [bot_id], |r| r.get(0)).optional()?.unwrap_or_default();
     let name = |by: &str| code.owner_name_of(by);
     let (rev, by, at) = rows.first().cloned().unwrap_or((0, String::new(), 0));
+    let text = super::prompt::current_instructions(bot, rev, text);
     Ok(json!({
         "rev": rev, "text": text, "edited_by": if by.is_empty() { String::new() } else { name(&by) }, "created_at": at,
         "revisions": rows.iter().map(|(rev, by, at)| json!({ "rev": rev, "edited_by": name(by), "created_at": at })).collect::<Vec<_>>(),
@@ -65,7 +67,7 @@ fn instructions_json(code: &Code, bot_id: &str) -> Result<Value> {
 async fn instructions(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Value>> {
     let o = member_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
-    Ok(Json(instructions_json(&code, &b.id)?))
+    Ok(Json(instructions_json(&code, &b)?))
 }
 
 /// `GET …/bots/{handle}/instructions/{rev}` (→ `InstructionsRevision`).
@@ -118,7 +120,7 @@ async fn set_instructions(State(code): S, caller: Caller, Path((owner, handle)):
         }
         Ok(())
     })?;
-    Ok(Json(instructions_json(&code, &bot.id)?))
+    Ok(Json(instructions_json(&code, &bot)?))
 }
 
 // ── memory ──

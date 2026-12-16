@@ -92,6 +92,11 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{E}/requests/{{id}}/apply"), post(apply_request))
         .route(&format!("{E}/requests/{{id}}/close"), post(close_request))
         .route(&format!("{E}/requests/{{id}}/reopen"), post(reopen_request))
+        // Approved reveals (docs/secrets.md, "Approved reveals").
+        .route(&format!("{E}/reveal-requests"), get(reveal_requests).post(open_reveal_request))
+        .route(&format!("{E}/reveal-requests/{{id}}"), get(reveal_request))
+        .route(&format!("{E}/reveal-requests/{{id}}/approve"), post(approve_reveal_request))
+        .route(&format!("{E}/reveal-requests/{{id}}/deny"), post(deny_reveal_request))
         .route(&format!("{P}/links"), get(links))
         .route(&format!("{P}/leases"), get(leases))
         .route(&format!("{P}/leases/{{id}}"), axum::routing::delete(revoke_lease))
@@ -238,6 +243,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::MakerUnreachable(_) => (StatusCode::FORBIDDEN, Some("maker_unreachable")),
         Error::NeedsSession(_) => (StatusCode::FORBIDDEN, Some("needs_session")),
         Error::StepUpRequired(_) => (StatusCode::FORBIDDEN, Some("step_up_required")),
+        Error::RevealApprovalRequired(_) => (StatusCode::FORBIDDEN, Some("reveal_approval_required")),
         Error::NotFound(_) => (StatusCode::NOT_FOUND, None),
         Error::Gone(_) => (StatusCode::GONE, Some("gone")),
         Error::Conflict(code, _) => (StatusCode::CONFLICT, Some(*code)),
@@ -1330,6 +1336,29 @@ async fn request_values(State(s): S, Who(c): Who, Path((project, env, id)): Path
         None => None,
     };
     Ok(secret_response(ok(blocking(s, move |s| s.request_values(&project, &env, &id, only.as_ref().map(|(p, k)| (p.as_str(), k.as_str())), &c)).await?)))
+}
+
+async fn reveal_requests(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.reveal_requests(&project, &env, q.get("state").map(String::as_str), &c)).await?))
+}
+
+async fn open_reveal_request(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let n: crate::reveal_requests::NewRevealRequest = body(&b)?;
+    Ok(created(blocking(s, move |s| s.open_reveal_request(&project, &env, n, &c)).await?))
+}
+
+async fn reveal_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.reveal_request(&project, &env, &id, &c)).await?))
+}
+
+async fn approve_reveal_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
+    let d: crate::reveal_requests::Decision = if b.is_empty() { Default::default() } else { body(&b)? };
+    Ok(ok(blocking(s, move |s| s.decide_reveal_request(&project, &env, &id, true, d, &c)).await?))
+}
+
+async fn deny_reveal_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
+    let d: crate::reveal_requests::Decision = if b.is_empty() { Default::default() } else { body(&b)? };
+    Ok(ok(blocking(s, move |s| s.decide_reveal_request(&project, &env, &id, false, d, &c)).await?))
 }
 
 async fn review(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {

@@ -22,8 +22,8 @@ import { readOwnerContext } from "./owner-context";
  * New bot (docs/code/bots.md §10.2): a small popup, one decision at a time. The face, large and
  * alive, changing as the person chooses; a name (the handle follows it, made unique, shown small
  * and editable on a click); a face from a row with a shuffle for more; a colour; and its role, one
- * row of small cards (an engineer unless they pick another; a manager leads other bots and writes
- * no code). Create makes it with everything else defaulted (`newBotDraft`), closes into the sidebar
+ * row of small cards (an engineer unless they pick another; a manager can also lead other
+ * bots). Create makes it with everything else defaulted (`newBotDraft`), closes into the sidebar
  * and opens the new bot's chat, where it says hello. It's made where the viewer is: the org of the
  * page they're on, else the sidebar's.
  */

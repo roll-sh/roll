@@ -5204,10 +5204,19 @@ impl Store {
         self.write(|c| {
             // Its keys left every folder before the unlink (`Apps::unlink_from_folders`).
             c.execute("DELETE FROM link_keys WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref])?;
-            match c.execute("DELETE FROM links WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref])? {
-                0 => Err(Error::NotFound(format!("service {service} has no {} link {ref:?}", kind.as_str()))),
-                _ => Ok(()),
+            if c.execute("DELETE FROM links WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref])? == 0 {
+                return Err(Error::NotFound(format!("service {service} has no {} link {ref:?}", kind.as_str())));
             }
+            // A Postgres' saved queries, their links, versions and kept results, and everyone's
+            // history on it go with it: linking it again starts empty (review 30).
+            if kind == LinkKind::Postgres {
+                let source = format!("pg:{ref}");
+                c.execute("DELETE FROM query_links WHERE saved IN (SELECT id FROM saved_queries WHERE service = ? AND source = ?)", [service, source.as_str()])?;
+                for t in ["query_results", "saved_query_versions", "saved_queries", "query_history"] {
+                    c.execute(&format!("DELETE FROM {t} WHERE service = ? AND source = ?"), [service, source.as_str()])?;
+                }
+            }
+            Ok(())
         })
     }
 

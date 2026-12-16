@@ -60,7 +60,7 @@ export function ProfileBody({ bot: b, ctx, viewer, onChanged, open: first = null
         {g("memory", "Memory", "What it remembers", <MemoryList owner={b.owner} handle={b.handle} />)}
         {g("model", "Model", `${modelLabel(b, ctx?.options?.homes)}${b.effort ? `, ${b.effort}` : ""} · ${b.home.label}`, <ModelForm bot={b} ctx={ctx} onSave={patch} />)}
         {g("pays", "Who pays", decision?.kind === "run" ? upper(runsOn(decision.credential, null).replace(/^runs on /, "")) : "Nothing yet", ctx ? <RunsOnForm bot={b} ctx={ctx} onSave={patch} /> : <Rows n={3} />)}
-        {g("access", "Access", access.status === "ready" ? accessLine(access.data) : "…", <AccessForm bot={b} repos={ctx?.options?.repos ?? null} cur={access} />)}
+        {g("access", "Access", access.status === "ready" ? accessLine(access.data) : "…", <AccessForm bot={b} ctx={ctx} cur={access} />)}
         {g("schedules", "Routines", routines.status === "ready" ? routinesLine(routines.data ?? []) : "…", <Schedules bot={b} manage={!!ctx?.options?.manage} bare />)}
         {g("team", "Team", teamLine(b), <TeamForm bot={b} manage={!!ctx?.options?.manage} onChanged={onChanged} />)}
         {g("activity", "Activity", "Who changed what", <AuditLog owner={b.owner} handle={b.handle} />)}
@@ -342,7 +342,7 @@ function AdvancedForm({ bot: b, ctx, viewer, onSave, onChanged }: { bot: BotRow;
           <Switch checked={b.visibility === "public"} disabled={busy || !admin} onChange={(on) => void act(() => onSave({ visibility: on ? "public" : "members" }))} aria-label="Anyone can see it" />
         </Line>
       )}
-      <Line title="Manager" hint={`Plans a goal, hands the pieces to other bots and checks them. Writes no code.${admin ? "" : ` ${b.owner}'s admins change it.`}`}>
+      <Line title="Manager" hint={`Leads goals and delegates to other bots. Can also write code in your chat where it has write access.${admin ? "" : ` ${b.owner}'s admins change it.`}`}>
         <Switch checked={b.can_lead} disabled={busy || !admin} onChange={(on) => void act(() => onSave({ can_lead: on }))} aria-label="Manager" />
       </Line>
       <Line title="Emergency stop" hint={b.estop ? "On. It takes no work until it's turned off." : "Ends its work at once and takes no more."}>
@@ -532,13 +532,18 @@ function RunsOnForm({ bot: b, ctx, onSave }: { bot: BotRow; ctx: OwnerContext; o
 }
 
 /** Which repositories it works in and how, each switch applied as it's flipped. */
-function AccessForm({ bot: b, repos, cur }: { bot: BotRow; repos: { repo: string; level: "read" | "write" }[] | null; cur: ReturnType<typeof useLoad<BotAccess[]>> }) {
+function AccessForm({ bot: b, ctx, cur }: { bot: BotRow; ctx: OwnerContext | null; cur: ReturnType<typeof useLoad<BotAccess[]>> }) {
   const s = useSave();
   if (cur.status === "loading") return <Rows n={2} />;
   if (cur.status === "error") return <Failed what="its access" error={cur.error} onRetry={() => void cur.reload()} />;
   if (cur.status === "absent" || !cur.data) return <p className="text-[13px] text-muted">Not readable on this roll yet.</p>;
   const rows = cur.data;
-  const all = [...new Set([...(repos ?? []).map((r) => r.repo), ...rows.map((r) => r.repo)])].sort();
+  const admin = ctx?.options?.manage;
+  const repos = ctx?.options?.repos ?? [];
+  const configured = new Map(rows.map((r) => [r.repo, r]));
+  const available = new Map(repos.map((r) => [r.repo, r]));
+  const all = [...new Set([...available.keys(), ...configured.keys()])].sort();
+  const changes = repos.filter((r) => configured.get(r.repo)?.level !== r.level);
   const put = (next: BotAccess[]) => {
     const was = rows;
     cur.set(next);
@@ -553,16 +558,36 @@ function AccessForm({ bot: b, repos, cur }: { bot: BotRow; repos: { repo: string
   };
   return (
     <div className="space-y-2">
-      <p className="text-[12.5px] text-subtle">It never does more than the person who asks it can.</p>
+      <p className="text-[12.5px] leading-relaxed text-muted">
+        In chat, @{b.handle} can write on its own branches wherever both of you have write access. A person reviews and lands the changes.
+        {admin && " It can inspect your sandboxes and ask you to approve changes."}
+      </p>
+      {admin && changes.length > 0 && (
+        <button
+          type="button"
+          className={ghost}
+          disabled={s.busy}
+          onClick={async () => {
+            const count = changes.length === 1 ? changes[0]!.repo : `${changes.length} repositories`;
+            if (await confirmAction(`Give @${b.handle} your current read or write access to ${count}?`, { action: "Apply access" })) {
+              const next = new Map(configured);
+              for (const r of changes) next.set(r.repo, r);
+              put([...next.values()]);
+            }
+          }}
+        >
+          Match my repo access
+        </button>
+      )}
       <ul className={`${sheet} divide-y divide-line overflow-hidden`}>
         {all.map((repo) => {
-          const row = rows.find((r) => r.repo === repo);
-          const max = repos?.find((r) => r.repo === repo)?.level ?? row?.level ?? "read";
+          const row = configured.get(repo);
+          const max = available.get(repo)?.level ?? row?.level ?? "read";
           return (
             <li key={repo} className="flex items-center gap-3 px-3 py-2.5">
-              <Switch checked={!!row} onChange={(on) => put(on ? [...rows, { repo, level: "read" }] : rows.filter((x) => x.repo !== repo))} aria-label={`@${b.handle} on ${repo}`} />
+              <Switch checked={!!row} disabled={s.busy || !admin} onChange={(on) => put(on ? [...rows, { repo, level: "read" }] : rows.filter((x) => x.repo !== repo))} aria-label={`@${b.handle} on ${repo}`} />
               <span className={`min-w-0 flex-1 truncate font-mono text-[12.5px] ${row ? "" : "text-subtle"}`}>{repo}</span>
-              <LevelToggle value={row?.level ?? "read"} max={max} disabled={!row} onChange={(level) => put(rows.map((x) => (x.repo === repo ? { ...x, level } : x)))} label={`Read or write on ${repo}`} />
+              <LevelToggle value={row?.level ?? "read"} max={max} disabled={!row || s.busy || !admin} onChange={(level) => put(rows.map((x) => (x.repo === repo ? { ...x, level } : x)))} label={`Read or write on ${repo}`} />
             </li>
           );
         })}
