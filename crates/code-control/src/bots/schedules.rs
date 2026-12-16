@@ -445,6 +445,7 @@ impl Code {
             asked_by: None,
             principal: &s.made_by,
             attended: false,
+            direct: false,
             origin: "schedule",
             message: &s.message,
             model: bot.model.clone(),

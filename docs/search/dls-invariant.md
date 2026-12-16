@@ -449,7 +449,13 @@ query changes what the query reads and reads every document.
   Refusing it would stop every log shipper on an index a `query_string` role reaches, and
   such a caller reads nothing by itself: to widen a restriction it needs a second identity
   that reads under one. A restricted user's own key is not one: its owner's roles restrict
-  it, whatever its descriptor grants (tested). The twin, by reading: a reindex, a transform
+  it, whatever its descriptor grants (tested). **A key's own key was one**: a key made by
+  an API key was limited by its owner's roles alone, never by its maker's descriptors, so a
+  key narrowed to a role query made itself a key that read every document and typed fields
+  unrecorded (review 4 of #2796, H1; open since API keys could make keys). An API key now
+  makes no key that grants anything (400, as on Elasticsearch 9.5.5), and the keys made
+  that way before are invalidated when their cluster is next loaded, unless they can be
+  told harmless (`api_keys::invalidate_made_by_narrowed_keys`). The twin, by reading: a reindex, a transform
   or a restore run by an operator carries a restricted writer's types from an index where
   no restriction names the field into one where a restriction does (a clone keeps the
   record; the others make a new mapping from documents).

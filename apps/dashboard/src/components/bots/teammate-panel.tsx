@@ -4,6 +4,7 @@ import { useInbox } from "@/lib/bots-inbox";
 import { closeTeammate, expandTeammate, setPanelPane, type PanelView } from "@/lib/bots-panel";
 import { NeedsYouList } from "./needs-you";
 import { TeammateBot } from "./teammate";
+import { TeammateResize } from "./teammate-resize";
 
 /**
  * What the teammate panel shows (docs/code/bots.md §10.2), in its frame (`TeammateHost`): one bot
@@ -17,6 +18,7 @@ export function TeammatePanel({ view }: { view: PanelView }) {
   const key = view.kind === "inbox" ? "inbox" : `${view.owner}/${view.handle}`.toLowerCase();
   return (
     <LucideProvider strokeWidth={1.5}>
+      <TeammateResize />
       <div key={key} className="bot-arrive flex min-h-0 flex-1 flex-col">
         {view.kind === "inbox" ? (
           <Inbox />

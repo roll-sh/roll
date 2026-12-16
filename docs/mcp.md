@@ -64,6 +64,14 @@ results kept to its repos by the gate), each with an id and its roll URL; `fetch
 withholds it. `?tools=search,fetch` gives a connection just those two (`?tools=search` alone is
 search mode).
 
+`code_get_bot_access` reads a bot's repository grants, limited by the caller's own reach for bot
+tokens. `agents_list_sandboxes` and `agents_get_sandbox_usage` show inventory, rates and usage.
+`agents_create_sandbox` requires a size and accepts an optional name. `agents_start_sandbox`, `agents_stop_sandbox`,
+`agents_update_sandbox` and `agents_delete_sandbox` target a sandbox ID. Updating changes the
+image and discards running processes or a sleep checkpoint. Deleting also discards the disk.
+The access gate applies to every call. In a bot's direct chat a change requires the signed-in
+admin's approval on the specific card. See [the tool list](code/mcp.md).
+
 ## Connect
 
 Use the API's address: `https://api.roll.sh/v1/mcp` on roll cloud, or `http://127.0.0.1:7070/v1/mcp`
@@ -3725,7 +3733,7 @@ previews and packages are listed once those products are on.
 | `postgres_reset_branch` | A branch back to its parent's current state, in place (Neon's reset from parent). | `POST /v1/projects/{id}/branches/{branch}/reset` |
 | `postgres_get_endpoint` | An endpoint's compute state and limits. | `GET /v1/endpoints/{id}` |
 | `postgres_update_endpoint` | An endpoint's autoscaling limits and suspend timeout. | `PATCH /v1/endpoints/{id}` |
-| `postgres_query` | Run read-only SQL on an endpoint: it runs in a read-only transaction, so writes fail. Returns columns and rows. | `POST /v1/endpoints/{endpoint}/query` |
+| `postgres_query` | Run read-only SQL on an endpoint, one statement a call: it runs in a read-only transaction that is always rolled back, so writes fail. Returns columns and rows. | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_execute` | Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint; without `admin` on the endpoint, as a role that owns the database's objects, never the superuser (decision 6). With `admin`, as the superuser on a self-hosted rolld, and as the branch's own role on roll's hosted fleet, where tenants never hold the superuser ([permissions.md](permissions.md), "Postgres SQL"). | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_describe_schema` | Every table's columns and types on an endpoint (read-only). | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_explain` | A statement's plan as JSON, without running it (Neon's explain). | `POST /v1/endpoints/{id}/query` (read-only, `EXPLAIN (FORMAT JSON)`) |

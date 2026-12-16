@@ -49,3 +49,12 @@ it("its author edits a comment and deletes one, asked first; others see neither"
   render(<ThreadCard thread={thread({ id: "thr_theirs" })} actions={{ ...actions, may: () => ({ edit: false, remove: false }) }} />);
   expect(screen.getAllByRole("button", { name: "Edit this comment" })).toHaveLength(1);
 });
+
+it("a comment on the lines takes reactions, as the conversation's do", async () => {
+  const toggle = vi.fn();
+  const t = thread({ id: "thr_react" });
+  const reactions = { of: (c?: string) => (c === t.comments[0].id ? [{ emoji: "+1" as const, count: 1, mine: false, people: ["bo"] }] : []), toggle, can: true };
+  render(<ThreadCard thread={t} actions={{ writer: true, open: true, busy: null, reply: vi.fn(), setResolved: vi.fn(), apply: vi.fn(), reactions }} />);
+  await userEvent.click(screen.getByRole("button", { name: /: 1$/ }));
+  expect(toggle).toHaveBeenCalledWith("+1", t.comments[0].id);
+});

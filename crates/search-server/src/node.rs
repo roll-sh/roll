@@ -1898,6 +1898,16 @@ impl Node {
             }
             Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "sealing secrets stored in the clear failed"),
         }
+        // Keys that API keys made before that was refused, and that may be wider than their
+        // maker (a key with a role query made itself one without), stop working.
+        match Box::pin(search_es::xpack::security::api_keys::invalidate_made_by_narrowed_keys(&cluster)).await {
+            Ok(ids) => {
+                for key_id in &ids {
+                    tracing::info!(cluster = spec.name, key_id, "invalidated an API key that an API key with descriptors of its own may have made: it was limited by its owner's roles alone");
+                }
+            }
+            Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "invalidating the API keys that narrowed API keys made failed"),
+        }
         // Once per cluster: the fields a writer under a document restriction may have typed
         // while #2838's keyword exception was live are marked, and a restriction that names one
         // reads nothing until its operator puts the field's mapping again (docs/search/dls-invariant.md).

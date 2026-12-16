@@ -293,7 +293,7 @@ pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
     let (busy, display) = bot_activity(code, &b.id)?;
     let last_activity: Option<i64> = code.db.sql().query_row("SELECT MAX(updated_at) FROM bot_sessions WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
     Ok(json!({
-        "id": b.id, "owner": code.owner_name_of(&b.owner_id), "handle": b.handle, "display_name": b.display_name, "role": b.role,
+        "id": b.id, "owner": code.owner_name_of(&b.owner_id), "handle": b.handle, "display_name": b.display_name, "role": super::prompt::current_role(b),
         "avatar": avatar_json(&b.avatar), "visibility": b.visibility, "state": b.state, "estop": b.estop, "can_lead": b.can_lead,
         "personal": b.personal(), "owner_user": b.owner_user.as_deref().map(|u| code.owner_name_of(u)),
         "provider": b.provider, "model": b.model, "effort": b.effort, "credential": b.credential, "endpoint_id": b.endpoint_id,
@@ -397,7 +397,7 @@ fn public_stats(code: &Code, caller: &Caller, bot_id: &str) -> Result<Value> {
 pub(crate) fn public_bot_json(code: &Code, caller: &Caller, b: &BotRow) -> Result<Value> {
     let (_, display) = bot_activity(code, &b.id)?;
     Ok(json!({
-        "id": b.id, "owner": code.owner_name_of(&b.owner_id), "handle": b.handle, "display_name": b.display_name, "role": b.role,
+        "id": b.id, "owner": code.owner_name_of(&b.owner_id), "handle": b.handle, "display_name": b.display_name, "role": super::prompt::current_role(b),
         "avatar": avatar_json(&b.avatar), "can_lead": b.can_lead, "personal": b.personal(), "made_by": code.owner_name_of(&b.created_by),
         "provider": b.provider, "model": b.model, "home": public_home(code, b), "display": display,
         "stats": public_stats(code, caller, &b.id)?, "created_at": b.created_at,
@@ -989,13 +989,26 @@ fn access_input(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Ve
     Ok(out)
 }
 
-fn access_json(code: &Code, bot_id: &str) -> Result<Vec<Value>> {
+fn access_json(code: &Code, caller: &Caller, bot_id: &str) -> Result<Vec<Value>> {
     let rows: Vec<(String, String)> = code.db.sql().query(
         "SELECT a.repo_id, a.level FROM bot_access a JOIN repos r ON r.id = a.repo_id WHERE a.bot_id = ? ORDER BY r.name",
         [bot_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(rows.into_iter().filter_map(|(id, lvl)| code.db.repo_by_id(&id).ok().flatten().map(|r| json!({ "repo": r.full_name(), "level": lvl }))).collect())
+    let mut access = Vec::new();
+    for (id, lvl) in rows {
+        // A bot sees only the intersection with its own turn's rights. A settings
+        // read by the person still gets the complete configured list.
+        let Some(mut permission) = level(&lvl) else { continue };
+        if let Some(me) = caller.bot() {
+            let Some(cap) = me.repos.get(&id) else { continue };
+            permission = permission.min(*cap);
+        }
+        if let Some(r) = code.db.repo_by_id(&id)? {
+            access.push(json!({ "repo": r.full_name(), "level": level_name(permission) }));
+        }
+    }
+    Ok(access)
 }
 
 fn write_access(c: &code_sql::Conn<'_>, bot_id: &str, rows: &[(String, &'static str)], by: &str) -> code_sql::Result<()> {
@@ -1386,7 +1399,7 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
 async fn access(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Vec<Value>>> {
     let o = member_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
-    Ok(Json(access_json(&code, &b.id)?))
+    Ok(Json(access_json(&code, &caller, &b.id)?))
 }
 
 pub(crate) async fn set_access(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(v): Body) -> Result<(StatusCode, Json<Value>)> {
@@ -1411,7 +1424,7 @@ pub(crate) async fn set_access(State(code): S, caller: Caller, Path((owner, hand
         audit(c, &o.id, Some(&b.id), &actor, "access", &json!({ "repos": rows.iter().map(|(r, l)| json!({ "repo": r, "level": l })).collect::<Vec<_>>() }))?;
         Ok::<_, Error>(())
     })?;
-    Ok((StatusCode::OK, Json(json!(access_json(&code, &b.id)?))))
+    Ok((StatusCode::OK, Json(json!(access_json(&code, &caller, &b.id)?))))
 }
 
 #[derive(Deserialize)]

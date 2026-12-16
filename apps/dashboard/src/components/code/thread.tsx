@@ -1,6 +1,7 @@
 import { HorizonMark } from "@roll/brand";
 import { AtSign, Check, ChevronRight, CornerDownRight, Pencil, Trash2, Wand2 } from "lucide-react";
 import { confirmAction } from "@/components/confirm-dialog";
+import { ReactionBar, type Reactions } from "@/components/bots/reactions";
 import { useEffect, useRef, useState } from "react";
 import { useDraft } from "@/lib/drafts";
 import type { Reviewer, ReviewComment, ReviewSource, Thread } from "@/lib/code-api";
@@ -31,6 +32,8 @@ export interface ThreadActions {
   /** Which of a comment's own changes the viewer may make: its author edits and deletes it, the
    *  repo's admins delete it (roll's own comments only: a host's are changed there). */
   may?: (comment: ReviewComment) => { edit: boolean; remove: boolean };
+  /** Reactions on the comments (GitHub's), the pull request's. */
+  reactions?: Reactions;
   /** Resolve to `undefined` when they failed. */
   edit?: (thread: string, comment: string, body: string) => Promise<unknown>;
   remove?: (thread: string, comment: string) => Promise<unknown>;
@@ -210,6 +213,7 @@ function CommentView({
           </p>
         )}
         {editing === null && <Markdown source={body} />}
+        {editing === null && actions?.reactions && <ReactionBar reactions={actions.reactions} comment={comment.id} />}
         {comment.suggestion != null && (
           <div className="space-y-2">
             <SuggestionView original={original} suggestion={comment.suggestion} />
