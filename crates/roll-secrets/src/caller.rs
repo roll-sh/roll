@@ -11,7 +11,10 @@ use std::sync::Arc;
 /// folders, and never more than `caller` has.
 pub(crate) type Scoped = (Option<Vec<String>>, Option<Vec<String>>, Vec<Action>);
 
-pub(crate) fn scope(project: &str, environments: Option<Vec<String>>, paths: Option<Vec<String>>, actions: Vec<Action>, caller: &Caller) -> Result<Scoped> {
+/// A rule for workload identity `name`, checked: at least one action, real slugs and folders, never
+/// more than `caller` has; and a rule that reveals where approved reveals are asked needs lasting
+/// access for exactly it ([`identity_lasting`]).
+pub(crate) fn scope(project: &str, name: &str, environments: Option<Vec<String>>, paths: Option<Vec<String>>, actions: Vec<Action>, caller: &Caller) -> Result<Scoped> {
     if actions.is_empty() {
         return Err(Error::BadRequest("at least one action".into()));
     }
@@ -28,19 +31,30 @@ pub(crate) fn scope(project: &str, environments: Option<Vec<String>>, paths: Opt
         match &environments {
             Some(envs) => {
                 for e in envs {
-                    caller.need(*a, &Scope::env(project, e))?;
+                    caller.need_ungated(*a, &Scope::env(project, e))?;
                 }
             }
-            None => {
-                caller.need(*a, &Scope::project(project))?;
-                // A rule over every environment reveals in those that ask for approved reveals too.
-                if let (Action::Reveal, Some(g)) = (a, caller.reveal_gate()) {
-                    g.pass(caller, &Scope::whole(project))?;
-                }
-            }
+            None => caller.need_ungated(*a, &Scope::project(project))?,
         }
     }
+    identity_lasting(project, name, &environments, &paths, &actions, caller)?;
     Ok((environments, paths, actions))
+}
+
+/// A workload identity's rule that reveals is lasting access ([`Caller::need_lasting`]): in each
+/// environment it names (none: every one) that asks for approved reveals, it needs an approval for
+/// exactly this rule, its folders and actions included. A look approval never pays for it.
+pub(crate) fn identity_lasting(project: &str, name: &str, environments: &Option<Vec<String>>, paths: &Option<Vec<String>>, actions: &[Action], caller: &Caller) -> Result<()> {
+    if !actions.contains(&Action::Reveal) {
+        return Ok(());
+    }
+    let to = actions.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ");
+    let l = crate::reveal_requests::Lasting::new("identity", name, "", paths.clone().unwrap_or_else(|| vec!["/".into()]), None, to);
+    let what = "giving a workload identity reveal";
+    match environments {
+        Some(envs) => envs.iter().try_for_each(|e| caller.need_lasting(&Scope::env(project, e), what, l.clone())),
+        None => caller.need_lasting(&Scope::project(project), what, l),
+    }
 }
 
 /// Client addresses checked and written as CIDRs (an address alone is its /32 or /128); at most 20.
@@ -104,7 +118,7 @@ impl Secrets {
             if g.kind == roll_auth::GrantKind::Session {
                 let fresh_until = user.map_or(0, |u| u.fresh_until);
                 let user = g.user.as_deref().or(user.map(|u| u.user.as_str())).unwrap_or_default();
-                return Ok(Caller::person(user, grants).with_step_up(fresh_until, self.needs_step_up()).with_reveal_gate(self.reveal_gate(user)));
+                return Ok(Caller::person(user, grants).with_step_up(fresh_until, self.needs_step_up()).with_reveal_gate(self.reveal_gate(user, user)));
             }
             // A workload token an identity's login got is that identity in the audit log, and
             // reads as one: never past a freeze, whatever its rules.
@@ -119,7 +133,7 @@ impl Secrets {
                 None => {
                     let token = Caller::token(&g.id, grants).of_person(g.user.as_deref()).signed_in_by(g.user.as_deref().filter(|_| g.consented));
                     match g.user.as_deref().filter(|u| crate::access::is_person(u)) {
-                        Some(person) => token.with_reveal_gate(self.reveal_gate(person)),
+                        Some(person) => token.with_reveal_gate(self.reveal_gate(person, &format!("token:{}", g.id))),
                         None => token,
                     }
                 }
@@ -130,7 +144,7 @@ impl Secrets {
         // token would be, but what it makes is theirs (`Caller::maker`): it acts only while they're
         // still an admin or a member who may.
         if let Some(u) = user {
-            return Ok(self.person_caller(&u.user, u.admin)?.with_step_up(u.fresh_until, self.needs_step_up()).with_reveal_gate(self.reveal_gate(&u.user)));
+            return Ok(self.person_caller(&u.user, u.admin)?.with_step_up(u.fresh_until, self.needs_step_up()).with_reveal_gate(self.reveal_gate(&u.user, &u.user)));
         }
         if self.open || operator {
             return Ok(Caller::operator());

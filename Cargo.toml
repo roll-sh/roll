@@ -264,9 +264,11 @@ toml = "1"
 http-body-util = "0.1"
 ignore = "0.4"
 http-body = "1"
-comrak = { version = "0.56", default-features = false }
+comrak = { version = "0.56", default-features = false, features = ["shortcodes"] }
 entities = "1.0.1"
 ammonia = "4"
+# TeX math in markdown (`$…$`) to MathML, which browsers draw themselves.
+pulldown-latex = "0.8"
 cssparser = { version = "0.38", default-features = false }
 # roll storage (S3-compatible object storage).
 quick-xml = "0.41"
