@@ -552,6 +552,7 @@ func TestInjectorInitModeWritesTheFilesOnceBeforeTheApp(t *testing.T) {
 		{func(ann map[string]any) {
 			delete(ann, "secrets.roll.sh/write")
 			delete(ann, "secrets.roll.sh/cert.tls")
+			delete(ann, "secrets.roll.sh/cert-lifetime")
 		}, "name them with"},
 		{func(ann map[string]any) { ann["secrets.roll.sh/mode"] = "daemon" }, "sidecar or init"},
 		{func(ann map[string]any) { ann["secrets.roll.sh/template.tls"] = "{{ .A }}" }, "/run/roll/tls is named twice"},

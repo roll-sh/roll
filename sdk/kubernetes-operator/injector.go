@@ -187,12 +187,12 @@ type want struct {
 	certs        []namedCert
 	certLifetime string // cert-lifetime, as given
 	init         bool   // mode: init
-	fileGroup  *int64
-	containers []string
-	runAsUser  *int64
-	port       int
-	image      string
-	resources  map[string]string
+	fileGroup    *int64
+	containers   []string
+	runAsUser    *int64
+	port         int
+	image        string
+	resources    map[string]string
 }
 
 // namedTemplate is a template.NAME or template-configmap.NAME annotation: its file's name in
