@@ -2033,7 +2033,10 @@ fn update_counts() {
 /// scan (`dense_bitmap_scan`), is counted as it begins, as PostgreSQL 18.6's bitmap index scan
 /// counts at its first fetch (_bt_first): never fetched (a hash join's outer side over an empty
 /// inner side) it counts nothing, fetched once. An SP-GiST bitmap index scan with constant keys
-/// counts as its plan starts (spgrescan, from ExecInitBitmapIndexScan), fetched or not.
+/// counts as its plan starts (spgrescan, from ExecInitBitmapIndexScan), fetched or not. One
+/// whose key runs something (an InitPlan calling nextval()) takes no dense read, whose
+/// decision would evaluate the key as it opens: never fetched, the InitPlan doesn't run (the
+/// sequence not called), as 18.6 evaluates run-time keys at the first fetch; fetched, once.
 #[test]
 fn bitmap_scans_past_the_model_count_as_they_begin() {
     let dir = tempfile::tempdir().unwrap();
@@ -2073,6 +2076,17 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {spg}")).join("\n");
         assert!(plan.contains("Bitmap Index Scan on bd_t"), "{plan}");
         assert_eq!(scans(&mut s, spg), r#"[Text("bd_t=1,bd_v=0")]"#, "SP-GiST, never fetched");
+        run(&mut s, "CREATE SEQUENCE bseq");
+        let seq = |s: &mut Session| rows(s, "SELECT last_value || ',' || is_called FROM bseq").concat();
+        let rk = "SELECT count(*) FROM bd a JOIN be e ON e.k = a.k WHERE a.v < (SELECT nextval('bseq')::int * 100)";
+        let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {rk}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan on bd"), "{plan}");
+        // (The counter is the process's, shared with tests running alongside: the sequence says
+        // whether the key ran.)
+        assert_eq!(rows(&mut s, rk).concat(), "[Int8(0)]");
+        assert_eq!(seq(&mut s), r#"[Text("1,false")]"#, "a never fetched scan's InitPlan ran");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM bd WHERE v < (SELECT nextval('bseq')::int * 100)").concat(), "[Int8(2000)]");
+        assert_eq!(seq(&mut s), r#"[Text("1,true")]"#, "fetched, its InitPlan runs once");
     });
 }
 
