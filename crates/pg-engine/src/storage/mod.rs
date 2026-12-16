@@ -488,6 +488,10 @@ fn part_ends(w: &SstWriter, part: &[u8], uk: &[u8]) -> bool {
     !sst::short_eq(part, next) && (w.approx_size() >= PART_MIN || (key_table(part) == 0) != (key_table(next) == 0))
 }
 
+/// Linked runs moved from L0 to L1 as they were (`Store::place_linked`), for tests.
+#[doc(hidden)]
+pub static LINKED_PLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn mvcc_key(user: &[u8], ts: u64) -> Vec<u8> {
     let mut k = Vec::with_capacity(user.len() + 8);
     k.extend_from_slice(user);
@@ -2652,6 +2656,71 @@ impl Store {
         Ok(())
     }
 
+    /// Linked runs a commit left in L0 go to L1 as they are once they stand alone there
+    /// (`alone_at_bottom`), before compaction picks its inputs: a REINDEX's or a TRUNCATE and
+    /// load's run, whose range a deletion's older files still held at its commit, or one
+    /// whose commit found `bg` busy. The files range deletions cover go first
+    /// (`collect_ranges`: once no snapshot is older than their markers), so a rebuilt index's
+    /// old file goes unread and its new run isn't merged with it; the run is moved by a
+    /// manifest edit, nothing written. Only a newer source can meet its range after the look
+    /// (L1 changes under `bg` alone, which this holds), which is the order levels keep.
+    pub fn place_linked(self: &Arc<Self>) -> Result<()> {
+        let linked_in_l0 = |v: &Arc<View>| v.l0.iter().any(|s| s.meta.commit_ts.is_some());
+        if !self.view.with(linked_in_l0) {
+            return Ok(());
+        }
+        self.collect_ranges()?;
+        let _g = self.bg.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let view = self.view();
+        let mut moving: Vec<Arc<SstReader>> = Vec::new();
+        for s in view.l0.iter().filter(|s| s.meta.commit_ts.is_some()) {
+            // (Each against the whole view: two runs of one range meet each other and stay.)
+            if self.alone_at_bottom(&view, std::slice::from_ref(s), 0)? {
+                moving.push(s.clone());
+            }
+        }
+        if moving.is_empty() {
+            return Ok(());
+        }
+        let ids: std::collections::HashSet<u64> = moving.iter().map(|s| s.meta.id).collect();
+        {
+            let mut m = self.manifest.lock();
+            let mut next = m.clone();
+            next.l0.retain(|x| !ids.contains(&x.id));
+            for f in &moving {
+                let at = next.l1.partition_point(|x| x.last_key < f.meta.first_key);
+                next.l1.insert(at, f.meta.clone());
+            }
+            next.next_id = self.next_id.load(Ordering::Relaxed);
+            write_manifest(&self.dir, &next).map_err(|u| u.error)?;
+            *m = next;
+            let mut v = self.view.write();
+            let mut l1 = v.l1.clone();
+            for f in &moving {
+                let at = l1.partition_point(|x| x.meta.last_key < f.meta.first_key);
+                l1.insert(at, f.clone());
+            }
+            debug_assert!(
+                l1.windows(2).all(|w| user_key(&w[0].meta.last_key) < user_key(&w[1].meta.first_key)),
+                "a linked run placed in L1 overlaps another L1 file"
+            );
+            *v = Arc::new(View {
+                mem: v.mem.clone(),
+                imm: v.imm.clone(),
+                l0: v.l0.iter().filter(|x| !ids.contains(&x.meta.id)).cloned().collect(),
+                l1,
+                rdels: v.rdels.clone(),
+            });
+        }
+        self.linked_bottom.store(true, Ordering::Release);
+        LINKED_PLACED.fetch_add(moving.len() as u64, Ordering::Relaxed);
+        tracing::debug!(dir = %self.dir.display(), runs = moving.len(), "placed linked runs in L1");
+        Ok(())
+    }
+
     /// Whether `files[i]`, a commit's linked run, can go to L1 as it is: meeting the store's compression
     /// policy, not much bigger than compaction's files, and no other source of `view` nor other file
     /// of the commit holds a key in its range (so every older version of its keys, none,
@@ -2669,7 +2738,7 @@ impl Store {
             Frozen::Mem(_) => None,
         });
         if files.iter().enumerate().any(|(j, g)| j != i && meets(g))
-            || frozen.chain(&view.l0).chain(&view.l1).any(|s| meets(s))
+            || frozen.chain(&view.l0).chain(&view.l1).any(|s| s.meta.id != f.meta.id && meets(s))
         {
             return Ok(false);
         }
@@ -2863,6 +2932,7 @@ impl Store {
                     }
                     let r = this
                         .flush_all()
+                        .and_then(|_| this.place_linked())
                         .and_then(|_| this.maybe_compact())
                         .and_then(|_| this.collect_ranges());
                     this.bg_running.store(false, Ordering::Release);
