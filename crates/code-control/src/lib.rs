@@ -580,6 +580,9 @@ pub struct Code {
     pub(crate) summaries: Arc<reads::Summaries>,
     pub(crate) last_changes: Cache<(String, ChangesetId, String), Arc<HashMap<String, Value>>>,
     pub(crate) readmes: Cache<(String, ChangesetId, String), Option<(String, String)>>,
+    /// Notebooks' rendered cells (`Code::notebook`), as `readmes` (their own: a README's key and
+    /// a notebook's never meet).
+    pub(crate) notebooks: Cache<(String, ChangesetId, String), Option<(String, String)>>,
     pub(crate) blames: Cache<(String, ChangesetId, String), Arc<Value>>,
     /// Where two changesets' histories meet (`Code::merge_base_with`): ids never change, and the
     /// walk's limits are the config's. Review status, the push scan and the secrets check ask
@@ -767,6 +770,7 @@ impl Code {
             summaries: Default::default(),
             last_changes: Cache::new(4096),
             readmes: Cache::new(1024),
+            notebooks: Cache::new(64),
             blames: Cache::new(512),
             merge_bases: Cache::new(4096),
             compare_lines: Cache::new(1024),

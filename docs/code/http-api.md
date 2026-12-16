@@ -577,10 +577,11 @@ GET  /v1/code/changes/{id} → Change (404 when missing)
 GET  /v1/code/changes/{id}/revisions?before= → ChangeRevision[]    newest first, 100 at most; before: numbered below it (the next page). Each push (or revise) is one
 GET  /v1/code/changes/{id}/events?after= → ChangeEvent[]    oldest first, 200 at most; after: a `seq` (the next page). What happened to it
      besides its pushes and comments (the dashboard's timeline): its title, draft and labels as they change (by `PATCH`),
-     the merge queue (`enqueue`, `DELETE …/enqueue`), closing and reopening
+     the merge queue (however it was queued: `enqueue`, `land` on a queue repo, a revert; and taken out: `DELETE
+     …/enqueue`, the queue ejecting it with `data.reason`, marked draft or closed), closing and reopening; 200 a page
 ChangeEvent = {seq, kind /* labeled | unlabeled | renamed | draft | ready | queued | dequeued | closed | reopened */, at,
                by?: string /* who did it by hand, by their name now; absent for an agent, the queue, a host */,
-               data /* {label} | {from, to} | {lane} | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
+               data /* {label} | {from, to} | {lane} | {reason} (the queue took it out) | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
 ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
                   summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */,
                   by?: {name, agent} /* who pushed it: a person by their roll code name, `agent` when their agent did; absent on the first revision, the server's own and older ones */}

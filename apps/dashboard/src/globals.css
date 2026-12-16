@@ -995,6 +995,72 @@ body {
 .bot-transcript .markdown table :is(code, a) {
   overflow-wrap: anywhere;
 }
+/* Math (MathML from roll's renderer, pulldown-latex's markup): its tables' alignment and rules,
+   from pulldown-latex's styles.css (MIT), without its fonts. */
+.markdown math[display="block"] {
+  margin: 0.75em 0;
+  overflow-x: auto;
+}
+.markdown mtable {
+  border-color: currentColor;
+  border-spacing: 0;
+  border-collapse: collapse;
+}
+.markdown mtd {
+  padding-left: 0;
+  padding-right: 0;
+}
+.markdown mtable.menv-alignlike > mtr > mtd:nth-child(odd),
+.markdown mtable.menv-cells-right > mtr > mtd,
+.markdown mtable.menv-multline > mtr > mtd:last-child,
+.markdown mtd.cell-right {
+  text-align: right;
+}
+.markdown mtable.menv-alignlike > mtr > mtd:nth-child(even),
+.markdown mtable.menv-cells-left > mtr > mtd,
+.markdown mtable.menv-multline > mtr > mtd:first-child,
+.markdown mtd.cell-left {
+  text-align: left;
+}
+.markdown mtable.menv-align > mtr > mtd:nth-child(2n + 3) {
+  padding-left: 1em;
+}
+.markdown mtable.menv-cases > mtr > mtd:first-child {
+  padding-right: 1em;
+}
+.markdown mtable.menv-arraylike > mtr > mtd {
+  padding-left: 0.4em;
+  padding-right: 0.4em;
+}
+.markdown mtable.menv-matrix > mtr > mtd:first-child {
+  padding-left: 0;
+}
+.markdown mtable.menv-matrix > mtr > mtd:last-child {
+  padding-right: 0;
+}
+.markdown mtd.menv-left-solid {
+  border-left: 0.06em solid;
+}
+.markdown mtd.menv-right-solid {
+  border-right: 0.06em solid;
+}
+.markdown mtd.menv-left-dashed {
+  border-left: 0.06em dashed;
+}
+.markdown mtd.menv-right-dashed {
+  border-right: 0.06em dashed;
+}
+.markdown mtr.menv-hline {
+  border-top: 0.06em solid;
+}
+.markdown mtr.menv-hdashline {
+  border-top: 0.06em dashed;
+}
+.markdown mtd.menv-border-only:empty {
+  width: 0.1em;
+  padding: 0;
+  margin: 0;
+}
 .markdown img {
   max-width: 100%;
   border-radius: 8px;

@@ -1112,7 +1112,8 @@ export interface ChangeHistoryEvent {
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
-  data: { label?: string; from?: string; to?: string; lane?: string };
+  /** `reason`: why the queue took it out (a failed check, a conflict). */
+  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string };
   outside?: boolean;
 }
 

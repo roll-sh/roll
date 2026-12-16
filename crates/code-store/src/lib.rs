@@ -38,7 +38,7 @@ pub use meet::Meeting;
 pub use lander::{CommitFault, Conflict, ConflictKind, ConflictPath, Expect, LAND_LOG_RETENTION_MS, LandError, Landed, RefMoved};
 pub use model::{Changeset, FileChange, Mode, Signature};
 pub use path::RepoPath;
-pub use read::{Added, ChangesetInfo, DirEntry, EntryKind, FileContent, FileDiff, FileStatus, LogPage, LogQuery, RefInfo, RepoStats};
+pub use read::{Added, LOG_SCAN, ChangesetInfo, DirEntry, EntryKind, FileContent, FileDiff, FileStatus, LogPage, LogQuery, RefInfo, RepoStats};
 
 use bytes::Bytes;
 use code_sql::{Db, OptionalExtension, Target, params};

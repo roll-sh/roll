@@ -105,6 +105,8 @@ pub struct LogQuery {
     /// from there (the same bytes and kind deleted in that changeset; `git log --follow`'s exact
     /// renames).
     pub follow: bool,
+    /// Read at most this many changesets (0: `LOG_SCAN`, which is also the most).
+    pub scan: usize,
 }
 
 /// A page of history: the changesets that match, and where the next page starts (the last one
@@ -116,6 +118,8 @@ pub struct LogPage {
     pub next: Option<ChangesetId>,
     /// With `follow`: the path where the next page goes on (another name once a rename was followed).
     pub next_path: Option<String>,
+    /// The changesets this page read (matching or not).
+    pub scanned: usize,
     /// With `follow`: the page stopped where the file was added with no file of the same bytes
     /// deleted beside it; these are the deleted files it may have been renamed from with edits
     /// (bytes compared by [`Store::similar_source`], which reads blobs). The page's last item is
@@ -150,7 +154,7 @@ pub struct RepoStats {
 }
 
 /// Changesets scanned per log call when filtering by path.
-const LOG_SCAN: usize = 20_000;
+pub const LOG_SCAN: usize = 20_000;
 /** Past this many deletes in one changeset, a followed file's rename is looked for among the same name only. */
 const RENAME_CANDIDATES: usize = 2_000;
 /// Deleted files compared by their bytes when a followed file's rename had edits (git's
@@ -334,7 +338,7 @@ impl Store {
             if added.is_some() {
                 break;
             }
-            if out.len() >= limit || scanned >= LOG_SCAN {
+            if out.len() >= limit || scanned >= if q.scan == 0 { LOG_SCAN } else { q.scan.min(LOG_SCAN) } {
                 break;
             }
             scanned += 1;
@@ -369,7 +373,7 @@ impl Store {
         }
         // Where the next page starts: none once the history ran out.
         let next = cur.and(last);
-        Ok(LogPage { items: out, paths: if q.follow { paths } else { Vec::new() }, next_path: next.and(path).filter(|_| q.follow), next, added: added.filter(|_| next.is_some()) })
+        Ok(LogPage { items: out, paths: if q.follow { paths } else { Vec::new() }, next_path: next.and(path).filter(|_| q.follow), next, added: added.filter(|_| next.is_some()), scanned })
     }
 
     /// The file `path` was renamed from in changeset `m`: when `m` adds `path` (its first parent

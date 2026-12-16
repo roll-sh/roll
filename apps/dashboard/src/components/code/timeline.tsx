@@ -87,7 +87,17 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
       draft: [<CircleDashed key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "marked this as a draft"],
       ready: [<Eye key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "marked this as ready for review"],
       queued: [<ListOrdered key="i" className={`${icon} text-accent`} strokeWidth={1.5} />, <>added this to the merge queue{h.data.lane === "urgent" ? " (urgent)" : ""}</>],
-      dequeued: [<ListOrdered key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "removed this from the merge queue"],
+      dequeued: [
+        <ListOrdered key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />,
+        <>
+          removed this from the merge queue
+          {h.data.reason ? (
+            <>
+              : <span className="text-fg">{h.data.reason}</span>
+            </>
+          ) : null}
+        </>,
+      ],
       closed: [<GitPullRequestClosed key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "closed this"],
       reopened: [<GitPullRequest key="i" className={`${icon} text-ok`} strokeWidth={1.5} />, "reopened this"],
     };
