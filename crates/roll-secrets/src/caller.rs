@@ -31,7 +31,13 @@ pub(crate) fn scope(project: &str, environments: Option<Vec<String>>, paths: Opt
                     caller.need(*a, &Scope::env(project, e))?;
                 }
             }
-            None => caller.need(*a, &Scope::project(project))?,
+            None => {
+                caller.need(*a, &Scope::project(project))?;
+                // A rule over every environment reveals in those that ask for approved reveals too.
+                if let (Action::Reveal, Some(g)) = (a, caller.reveal_gate()) {
+                    g.pass(caller, &Scope::whole(project))?;
+                }
+            }
         }
     }
     Ok((environments, paths, actions))
@@ -98,7 +104,7 @@ impl Secrets {
             if g.kind == roll_auth::GrantKind::Session {
                 let fresh_until = user.map_or(0, |u| u.fresh_until);
                 let user = g.user.as_deref().or(user.map(|u| u.user.as_str())).unwrap_or_default();
-                return Ok(Caller::person(user, grants).with_step_up(fresh_until, self.needs_step_up()));
+                return Ok(Caller::person(user, grants).with_step_up(fresh_until, self.needs_step_up()).with_reveal_gate(self.reveal_gate(user)));
             }
             // A workload token an identity's login got is that identity in the audit log, and
             // reads as one: never past a freeze, whatever its rules.
@@ -108,7 +114,15 @@ impl Secrets {
                 // code they approved) is them for personal values too. A token they made
                 // (`rlt_…`), a machine client's, or an app their company's identity provider
                 // signed in for them is theirs, but never a person: nobody consented to it.
-                None => Caller::token(&g.id, grants).of_person(g.user.as_deref()).signed_in_by(g.user.as_deref().filter(|_| g.consented)),
+                // A person's own token (one they made, `roll login`'s connection) reveals as they
+                // do: where reveals wait on an approval, theirs does.
+                None => {
+                    let token = Caller::token(&g.id, grants).of_person(g.user.as_deref()).signed_in_by(g.user.as_deref().filter(|_| g.consented));
+                    match g.user.as_deref().filter(|u| crate::access::is_person(u)) {
+                        Some(person) => token.with_reveal_gate(self.reveal_gate(person)),
+                        None => token,
+                    }
+                }
             });
         }
         // A signed-in person without a grant beside them (an in-process call on their behalf): their
@@ -116,7 +130,7 @@ impl Secrets {
         // token would be, but what it makes is theirs (`Caller::maker`): it acts only while they're
         // still an admin or a member who may.
         if let Some(u) = user {
-            return Ok(self.person_caller(&u.user, u.admin)?.with_step_up(u.fresh_until, self.needs_step_up()));
+            return Ok(self.person_caller(&u.user, u.admin)?.with_step_up(u.fresh_until, self.needs_step_up()).with_reveal_gate(self.reveal_gate(&u.user)));
         }
         if self.open || operator {
             return Ok(Caller::operator());
