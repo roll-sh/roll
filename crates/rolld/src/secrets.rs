@@ -3315,17 +3315,19 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// folders the asker may not reveal (production's, a protected environment's). Every key must
     /// resolve for them, and every `roll://` reference's key in its own folder; a shell's ask
     /// counts sensitive values too. Roll secrets asking their session to confirm it's them is a
-    /// [`apps_control::integrations::StepUp`], never a no: they have the rights.
+    /// [`apps_control::integrations::StepUp`], never a no: they have the rights. So is its asking
+    /// another person to approve the reveal first ([`apps_control::integrations::RevealApproval`]).
     async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, ask: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
-        // A step-up passes through; any other refusal is a no.
-        let refused = |e: Error| match e {
+        // A step-up and an approved reveal to ask for pass through; any other refusal is a no.
+        let refused = |e: Error, env: &str| match e {
             Error::StepUpRequired(_) => Err(for_apps(e)),
+            Error::RevealApprovalRequired(why) => Err(apps_control::integrations::RevealApproval { env: env.to_string(), why }.into()),
             _ => Ok(false),
         };
         let Some((secrets, _)) = self.0.get().cloned() else { return Ok(false) };
         let caller = match secrets.caller_of(who.operator, who.user, who.grant) {
             Ok(c) => c,
-            Err(e) => return refused(e),
+            Err(e) => return refused(e, env),
         };
         let mut folders: Vec<(String, String, Vec<String>)> = Vec::new();
         let [root, own] = service_paths(service);
@@ -3345,9 +3347,18 @@ impl apps_control::integrations::SecretSource for ForApps {
         tokio::task::spawn_blocking(move || {
             for (env, path, keys) in &folders {
                 match secrets.values_seen_by(&project, env, path, &consumer, sensitive, &caller) {
-                    Ok(v) if keys.iter().all(|k| v.values.contains_key(k) && !v.problems.iter().any(|p| &p.key == k)) => {}
-                    Ok(_) => return Ok(false),
-                    Err(e) => return refused(e),
+                    Ok(v) => {
+                        // Left out for want of an approved reveal: the person may ask for one
+                        // (roll secrets' words say how).
+                        if let Some(k) = keys.iter().find(|k| v.approval.contains(k)) {
+                            let why = v.problems.iter().find(|p| &p.key == k).map(|p| p.problem.clone()).unwrap_or_default();
+                            return refused(Error::RevealApprovalRequired(why), env);
+                        }
+                        if !keys.iter().all(|k| v.values.contains_key(k) && !v.problems.iter().any(|p| &p.key == k)) {
+                            return Ok(false);
+                        }
+                    }
+                    Err(e) => return refused(e, env),
                 }
             }
             Ok(true)

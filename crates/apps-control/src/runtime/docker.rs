@@ -1541,6 +1541,10 @@ impl Runtime for Docker {
         let labels = [format!("{LABEL}={}", spec.service), format!("{LABEL}.env={}", spec.env), format!("{LABEL}.role=peer"), format!("{LABEL}.peer={digest}"), self.home_label.clone()];
         let (addrs, routes, mtu) = (format!("ADDRS={}", spec.addresses.join(" ")), format!("ROUTES={}", spec.routes.join(" ")), format!("MTU={}", spec.mtu.map(|m| m.to_string()).unwrap_or_default()));
         let mut args: Vec<&str> = vec!["create", "--name", &spec.name, "--network", &spec.network];
+        // On the environment's network and the tunnel (and a closed one's way out): forwarding off,
+        // so the tunnel reaches only the forwarders' ports, never the network behind them.
+        let forwarding = no_forwarding();
+        args.extend(forwarding.iter().map(String::as_str));
         for (alias, _, _) in &spec.forwards {
             args.extend(["--network-alias", alias]);
         }
@@ -2484,7 +2488,7 @@ static BUILD_NETWORKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// rolld's) is made again. Its address on `network`.
 async fn build_relay_on(name: &str, network: &str, alias: &str, port: u16, socket_dir: &std::path::Path, home_label: &str) -> anyhow::Result<std::net::IpAddr> {
     use roll_crypto::sha2::{Digest, Sha256};
-    let forwarding = ["--sysctl", "net.ipv4.ip_forward=0"].map(String::from);
+    let forwarding = no_forwarding();
     let shape = Sha256::digest([&forwarding[..], &super::links::relay_args_as(name, "", alias, port, socket_dir, "egress")].concat().join("\0").as_bytes());
     let shape = shape.iter().take(6).map(|b| format!("{b:02x}")).collect::<String>();
     let mut args = super::links::relay_args_as(name, network, alias, port, socket_dir, "egress");
@@ -2513,6 +2517,20 @@ async fn build_relay_on(name: &str, network: &str, alias: &str, port: u16, socke
         return Err(e);
     }
     ip().await.ok_or_else(|| anyhow::anyhow!("the relay {name} has no address on {network}"))
+}
+
+/// What a container on more than one network is made with so it's never a router between them
+/// (the build relay, an environment's private-network peer; review 31, findings 4 and 5): a
+/// container starts with the host's IPv4 forwarding, and a step or a tunnel that frames a packet to
+/// it for another of its networks would be passed on. Both only ever answer as themselves (a proxy,
+/// `socat`'s forwarders). IPv6's too where this host has IPv6 (the sysctl isn't there without it,
+/// and Docker would refuse the container); roll previews' egress proxy is made the same way.
+pub fn no_forwarding() -> Vec<String> {
+    let mut args = vec!["--sysctl".to_string(), "net.ipv4.ip_forward=0".to_string()];
+    if std::path::Path::new("/proc/sys/net/ipv6/conf/all/forwarding").exists() {
+        args.extend(["--sysctl".to_string(), "net.ipv6.conf.all.forwarding=0".to_string()]);
+    }
+    args
 }
 
 /// What the name of that proxy's relay starts with (a test removes its own by it).

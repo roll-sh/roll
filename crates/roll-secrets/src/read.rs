@@ -213,6 +213,11 @@ pub struct Values {
     /// asked for them: roll's egress proxy swaps each for the value, for those hosts only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub placeholders: Vec<crate::placeholders::Placeholder>,
+    /// Keys left out because where they live asks another person to approve each reveal and no
+    /// approved request covers them (their `problems` say how to ask): another product showing
+    /// them to a person (roll apps' shell) answers `reveal_approval_required` as roll secrets does.
+    #[serde(skip)]
+    pub approval: Vec<String>,
 }
 
 /// The changed keys a delta read answers one by one ([`Secrets::view_key`]); past it, the folder is
@@ -1460,6 +1465,7 @@ impl Secrets {
         let mut sensitive = vec![];
         // Set, but not in this answer (withheld, or dynamic under `dynamic=false`): not missing.
         let mut left_out = vec![];
+        let mut approval = vec![];
         let mut followed = vec![];
         let bound = match how {
             Bound::Values => HashMap::new(),
@@ -1504,6 +1510,7 @@ impl Secrets {
             if let Some(p) = r.approval_needed(e) {
                 problems.push(Problem { key: e.row.key.clone(), problem: p });
                 left_out.push(e.row.key.clone());
+                approval.push(e.row.key.clone());
                 continue;
             }
             let (v, problem) = r.entry(e);
@@ -1553,7 +1560,7 @@ impl Secrets {
         let links: Vec<Linked> = entries.iter().filter(ours).filter_map(|e| e.row.link.as_ref().map(|l| Linked::of(&e.row.key, l))).collect();
         let linked = links.iter().map(|l| l.name.clone()).collect();
         let plain = entries.iter().filter(ours).filter(|e| names::plain(&e.row.tags) || e.row.link.as_ref().is_some_and(|l| self.plain_field(l))).map(|e| e.row.key.clone()).collect();
-        Ok(Values { values, problems, leases, lease_ends, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders })
+        Ok(Values { values, problems, leases, lease_ends, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders, approval })
     }
 
     /// A folder's own values as they were after change `seq` (or at time `at`): what was stored
@@ -1626,7 +1633,7 @@ impl Secrets {
         }
         let keys: Vec<String> = values.keys().cloned().collect();
         self.audit_read(project, caller, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} as of change #{seq}", crate::write::plural(keys.len(), "value")))?;
-        Ok((seq, Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![] }))
+        Ok((seq, Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![], approval: vec![] }))
     }
 
     /// What moves when the project's values may have: its change counter and its resources'
@@ -2086,7 +2093,7 @@ impl Secrets {
             let sensitive = stamps.keys.iter().filter(|k| k.flags & TAINTED != 0 && answered(k)).map(|k| k.key.to_string()).collect();
             let links: Vec<Linked> = stamps.keys.iter().filter_map(|k| k.link.as_ref().map(|l| Linked { name: k.key.to_string(), kind: l.0.to_string(), r#ref: l.1.to_string() })).collect();
             let linked = links.iter().map(|l| l.name.clone()).collect();
-            let v = Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: named(DYNAMIC), withheld, sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![] };
+            let v = Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: named(DYNAMIC), withheld, sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![], approval: vec![] };
             Delta { delta: true, digest: d.digest.clone(), basis: basis.clone(), removed, stamps: sent, values: v }
         };
         // The stamp the caller holds for a key, if it's the key's now.

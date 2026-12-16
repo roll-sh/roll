@@ -34,7 +34,7 @@ impl IntoResponse for Error {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) => StatusCode::FORBIDDEN,
+            Error::Forbidden(_) | Error::StepUpRequired(_) | Error::RevealApprovalRequired { .. } | Error::NotAPerson(_) => StatusCode::FORBIDDEN,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::TooSoon(..) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -47,6 +47,10 @@ impl IntoResponse for Error {
         match &self {
             Error::Refused(code, _) => body["code"] = json!(code.as_str()),
             Error::StepUpRequired(_) => body["code"] = json!("step_up_required"),
+            Error::RevealApprovalRequired { link, .. } => {
+                body["code"] = json!("reveal_approval_required");
+                body["link"] = json!(link);
+            }
             Error::NotAPerson(_) => body["code"] = json!(roll_auth::person_only::CODE),
             _ => {}
         }
@@ -1390,6 +1394,12 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     if let Some(what) = lowered_gate(&put, &before) {
         need_fresh_on(&ext, &env, what)?;
     }
+    if env == crate::model::PRODUCTION
+        && !before.is_null()
+        && let Some(what) = chooses_production_code(&put, &before)
+    {
+        check_production_code(&apps, &ext, &id, what).await?;
+    }
     // A new environment starting with another's values reveals them, as `copy_from` does.
     if let Some(from) = put.get("variables_from").and_then(Value::as_str).filter(|f| *f != env && before.is_null()) {
         need_fresh_on(&ext, from, "copying production's variables")?;
@@ -2075,6 +2085,25 @@ fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     None
 }
 
+/// What in a `PUT` of production chooses the code it runs, or its visitors' browsers run (review
+/// 31, findings 2 and 3), from what it was (`before`, as answered): the branch it follows changed
+/// (its head is what a plain deploy builds), or a snippet added or changed (HTML in every page it
+/// answers; removing one isn't asked). Each asks what changing its code asks.
+fn chooses_production_code(put: &Value, before: &Value) -> Option<&'static str> {
+    if let Some(b) = put.get("branch")
+        && b != before.get("branch").unwrap_or(&Value::Null)
+    {
+        return Some("changing the branch production follows");
+    }
+    if let Some(s) = put.get("snippets") {
+        let old = before.get("snippets").and_then(Value::as_array).cloned().unwrap_or_default();
+        if s.as_array().is_some_and(|new| new.iter().any(|n| !old.contains(n))) {
+            return Some("changing production's snippets");
+        }
+    }
+    None
+}
+
 /// The person who opens a stream (a shell, an exec, a tunnel): a signed-in user, or the person
 /// whose own token it is. What they hold open ends when they're cut off ([`crate::cut_off`]).
 fn opener(ext: &Extensions) -> Option<String> {
@@ -2314,6 +2343,13 @@ async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
         }
         apps.check_secret_reveal(&id, from, asker(&ext)).await?;
     }
+    // Into production, another environment's image runs with production's values: never a
+    // preview's or an untrusted one's, and otherwise what any change of production's code asks
+    // (review 31, finding 1). Always, landed code too: a build's revision can be an upload's claim.
+    if env == crate::model::PRODUCTION && !from.is_empty() && from != env {
+        apps.check_promote_source(&id, from).await?;
+        check_production_code(&apps, &ext, &id, "promoting another environment's image into production").await?;
+    }
     let d = apps.promote(&id, &env, o, actor(&ext)).await?;
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
@@ -2521,6 +2557,13 @@ async fn env_diff(State(apps): S, Path((id, env)): Path<(String, String)>, Query
 
 async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let mut change = body(&b)?;
+    // Any write of production's variables chooses what its code runs as (`NODE_OPTIONS`,
+    // `LD_PRELOAD`, `JAVA_TOOL_OPTIONS` steer the runtime itself): what changing production's code
+    // asks, from a person or a token (review 31, finding 2; roll secrets asks step-up of a write
+    // into a step-up environment too, #2806). Other environments' are as they were.
+    if env == crate::model::PRODUCTION {
+        check_production_code(&apps, &ext, &id, "changing production's variables").await?;
+    }
     // Another environment's values copied (`copy_from`, `copy`: names): set here as given there.
     if let Some(from) = change.get("copy_from").cloned() {
         let Value::String(from) = from else { return Err(Error::BadRequest("copy_from is another environment's name".into())) };

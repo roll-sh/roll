@@ -172,6 +172,12 @@ pub enum Error {
     /// asked for what step-up guards (`api::need_fresh`), as roll secrets answers it.
     #[error("{0}")]
     StepUpRequired(String),
+    /// 403 `reveal_approval_required`, as roll secrets answers it: what's shown comes from an
+    /// environment that asks another person to approve each reveal, and no approved request covers
+    /// it. `link` is where the person opens one (the environment's requests in the dashboard), in
+    /// its words too for whatever can't wait on it (a shell, a job's output in the CLI).
+    #[error("{why} (in the dashboard: {link})")]
+    RevealApprovalRequired { why: String, link: String },
     /// 403 `not_a_person` (`roll_auth::person_only`): a person's own call from a caller that's no
     /// one (the operator's token, a project's), as rolld's gate answers it first for a grant.
     #[error("{0}")]
@@ -409,6 +415,13 @@ pub fn unbound_ref_notice(until: i64, now: i64) -> String {
         true => format!("re-save this reference to keep it working: it was set before roll apps bound references to who chose them, and it reads as the service only until {day}"),
         false => format!("re-save this reference: it was set before roll apps bound references to who chose them, and it's refused since {day}"),
     }
+}
+
+/// Where a person asks for an approved reveal in `env` of `project`: its requests in the
+/// dashboard's secrets (`reveal_approval_required`'s `link`).
+pub fn reveal_request_link(project: &str, env: &str) -> String {
+    let q = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    format!("/dashboard/projects/{}/secrets?env={}&tab=requests", q(project), q(env))
 }
 
 /// The ownership key of a service.
@@ -5249,7 +5262,10 @@ impl Apps {
     /// and each other service's folder keys its references read, as that service. 403
     /// `step_up_required` when roll secrets asks `who` to confirm it's them first.
     async fn may_reveal_shown(self: &Arc<Self>, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, shown: &Shown, sensitive: bool) -> Result<bool> {
-        let asked = |e| integrations::StepUp::or(e, |e| Error::Unavailable(format!("roll secrets: {e}")));
+        let asked = |e: anyhow::Error| match integrations::RevealApproval::of(&e) {
+            Some(a) => Error::RevealApprovalRequired { why: a.why.clone(), link: reveal_request_link(project, &a.env) },
+            None => integrations::StepUp::or(e, |e| Error::Unavailable(format!("roll secrets: {e}"))),
+        };
         let own = !shown.keys.is_empty() || !shown.folder.is_empty() || !shown.refs.is_empty();
         if own && !self.deps.secrets.may_reveal(who, project, env, service, shown.reveal(sensitive)).await.map_err(asked)? {
             return Ok(false);

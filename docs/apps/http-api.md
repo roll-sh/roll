@@ -67,16 +67,26 @@ person's session that hasn't signed in or confirmed it's them in the last two ho
   environment, a `PUT` of it that lowers a gate (fewer `approvals`, a `freeze` lifted or changed,
   any `access`, `wait_for_ci` off, `egress` opened, a `mirror` or `split` set, moved or widened),
   `POST …/hook`, `…/config/rotate` and `…/template/rotate`, a `…/volume/backups/{bid}/restore` of
-  production's backup (`from` production, or none into production), a `PATCH
-  /v1/apps/services/{id}` that changes the code production runs, and a production deploy of a
-  `revision` other than its branch's head (README, "Permissions and MCP": these two also need
-  `reveal` on production, a 403 `forbidden` without it); streams ask before the upgrade;
+  production's backup (`from` production, or none into production), and what changes the code
+  production runs (README, "Permissions and MCP": these also need `reveal` on production, a 403
+  `forbidden` without it): a `PATCH /v1/apps/services/{id}` that changes it, a production deploy
+  of a `revision` other than its branch's head, a `POST …/production/promote` (from a `pv-`,
+  ephemeral or untrusted environment it's a 400), a `PUT` of production that changes its `branch`
+  or adds or changes one of its `snippets`, and any `PATCH …/production/variables`; streams ask
+  before the upgrade;
 - anywhere: `POST …/template/queries/{q}/links`, a `PATCH …/template/queries/{q} {query}` or a
   version's `…/restore` of a query with live links, `POST …/links/{kind}/{ref}/rotate`,
   `DELETE /v1/apps/services/{id}` and `POST …/transfer`.
 
 Confirm (`GET /v1/accounts/me/reauth` says how), then ask again; tokens and the operator never
 get it.
+
+And roll secrets' approved reveals, answered the same way too: 403 `reveal_approval_required`
+where what a reveal shows (`…/variables/values`, a shell, an exec, `…/files`, a job's output)
+comes from an environment that asks another person to approve each reveal, and no approved
+request of the caller's covers it. `error` is roll secrets' words (how to ask), and `link` the
+dashboard's page to ask on (`/dashboard/projects/{project}/secrets?env={env}&tab=requests`). Ask,
+then once it's approved, ask again: an approval is good for one reveal, within an hour.
 
 ## Routes and actions
 

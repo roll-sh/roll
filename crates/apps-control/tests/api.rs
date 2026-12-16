@@ -2371,13 +2371,20 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     }
     // Nor copied out into another environment, run with in a job, or opened by its firewall.
     let envs = format!("/v1/apps/services/{id}/environments");
+    assert_eq!(call(&w.api, "PUT", &format!("{envs}/staging"), Some(json!({}))).await.0, StatusCode::OK);
     for (method, uri, body) in [
         ("PATCH", format!("{envs}/staging/variables"), json!({ "copy_from": "production", "copy": ["API_KEY"] })),
         ("PUT", format!("{envs}/tmp"), json!({ "variables_from": "production" })),
         ("POST", format!("{prod}/jobs"), json!({ "command": "env" })),
         ("PUT", prod.clone(), json!({ "firewall": [{ "action": "allow", "ips": ["203.0.113.0/24"] }] })),
-        // Nor its code changed, to run with its values at the next redeploy (review 30).
+        // Nor its code changed, to run with its values at the next redeploy (review 30): nor by
+        // a promote, the branch it follows, a variable that steers its runtime, or a snippet in
+        // every page (review 31).
         ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
+        ("POST", format!("{prod}/promote"), json!({ "from": "staging" })),
+        ("PUT", prod.clone(), json!({ "branch": "feature" })),
+        ("PATCH", format!("{prod}/variables"), json!({ "set": { "NODE_OPTIONS": "--import=./x.mjs" } })),
+        ("PUT", prod.clone(), json!({ "snippets": [{ "at": "head", "html": "<script src=//x.example></script>" }] })),
     ] {
         let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body)).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
@@ -10605,9 +10612,13 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
         async fn digest_as(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
             Ok(format!("v{}", STAGING.load(Ordering::SeqCst)))
         }
-        // Revealing staging's (a step-up environment) asks the session to confirm it's them.
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, ask: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
-            match ask.refs.iter().any(|r| r.starts_with("roll://staging/")) {
+        // Revealing staging's (a step-up environment) asks the session to confirm it's them, or
+        // (`APPROVAL`) another person to approve it first; the operator is never asked.
+        async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, ask: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            if APPROVAL.load(Ordering::SeqCst) {
+                return Err(apps_control::integrations::RevealApproval { env: "staging".into(), why: "revealing API in staging needs another person's approval first".into() }.into());
+            }
+            match !who.operator && ask.refs.iter().any(|r| r.starts_with("roll://staging/")) {
                 true => Err(apps_control::integrations::StepUp("confirm it's you first: revealing staging's".into()).into()),
                 false => Ok(true),
             }
@@ -10615,12 +10626,23 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     }
     // The version of staging's folder the bound reference reads.
     static STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static APPROVAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Refs)).await;
     let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let base = format!("/v1/apps/services/{id}/environments/production");
     let vars_path = format!("{base}/variables");
-    let set = |vars: Value| call(&w.api, "PATCH", &vars_path, Some(json!({ "set": vars })));
+    // As the operator: a write of production's variables asks what changing its code asks, roll
+    // secrets' reveal rule there too (review 31, finding 2).
+    let set = |vars: Value| {
+        let mut r = Request::builder().method("PATCH").uri(&vars_path).header("content-type", "application/json").body(Body::from(json!({ "set": vars }).to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
     assert_eq!(set(json!({"X": "roll://staging/KEY"})).await.0, StatusCode::FORBIDDEN, "another environment's its setter may not reveal");
     // roll secrets' step-up reaches the person as roll apps' own, so they're asked to confirm.
     let (st, stale) = set(json!({"X": "roll://staging/STEP"})).await;
@@ -10644,6 +10666,11 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     // Reading what reveals them (files, a shell) is asked the same step-up, never "you may not".
     let (st, stale) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
     assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
+    // Nor where roll secrets asks another person to approve the reveal first: where to ask.
+    APPROVAL.store(true, Ordering::SeqCst);
+    let (st, wait) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
+    APPROVAL.store(false, Ordering::SeqCst);
+    assert!(st == StatusCode::FORBIDDEN && wait["code"] == "reveal_approval_required" && wait["link"].as_str().is_some_and(|l| l.ends_with("/secrets?env=staging&tab=requests")), "{wait}");
     // A rollback across a changed reference puts its maker back with it (roll's own, asking as
     // nobody): read as them again, never as the service, and nothing to re-save.
     let d1 = d["id"].as_str().unwrap().to_string();

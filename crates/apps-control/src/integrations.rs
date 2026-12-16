@@ -243,6 +243,24 @@ impl StepUp {
     }
 }
 
+/// [`SecretSource::may_reveal`]'s error when roll secrets asks another person to approve `who`'s
+/// reveal in `env` first (its approved reveals, docs/secrets.md): roll apps answers its own
+/// [`crate::Error::RevealApprovalRequired`] for it, with where to ask, never a plain no. `why` is
+/// roll secrets' own words, which name no value.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub struct RevealApproval {
+    pub env: String,
+    pub why: String,
+}
+
+impl RevealApproval {
+    /// The [`RevealApproval`] in `e`, if one is.
+    pub fn of(e: &anyhow::Error) -> Option<&RevealApproval> {
+        e.chain().find_map(|c| c.downcast_ref::<RevealApproval>())
+    }
+}
+
 /// Project secrets per environment: roll secrets (feature/roll-secrets, docs/secrets.md).
 /// Methods that act as a person (`who`: a write into a folder, a rotation, binding or using a
 /// reference) fail with a [`StepUp`] where roll secrets asks their session to confirm it's them.
@@ -280,7 +298,8 @@ pub trait SecretSource: Send + Sync {
     /// (the environment's base, imports and references only as far as they may reveal; a token's
     /// scope; protected environments), and so does each `roll://` reference. `…/variables/values`,
     /// a shell and a job's output answer only then, never in part. No: the safe default. A
-    /// [`StepUp`] when roll secrets asks `who`'s session to confirm it's them first.
+    /// [`StepUp`] when roll secrets asks `who`'s session to confirm it's them first, a
+    /// [`RevealApproval`] when it asks another person to approve the reveal first.
     async fn may_reveal(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _ask: Reveal<'_>) -> anyhow::Result<bool> {
         Ok(false)
     }
