@@ -2115,6 +2115,29 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## A linked run left in L0 goes to L1 as it was (2026-12-16, agent 351)
+
+HANDOFF "A linked run left in L0 goes to L1 as it was once it stands alone there" has what it is.
+`bench/reindex2.sh`: reindex.sh's table (300,000 rows, a primary key, an int and a text index), each
+statement three times inside a perf stat window that runs until the server has been quiet 3 s, so its
+flushes and compactions count. Plus a reload: TRUNCATE rl, then INSERT 300,000 rows in a later
+transaction. B/N/N/B, six runs an arm. b54 = origin `4167fd893d`, n103 = `db2d6864ff` (the install as
+handed in on `bede26ab03`; nothing between touches storage or REINDEX). M user instructions; pg is 18.6.
+
+| cell | b54, every run | n103, every run | mean b54 -> n103 | 18.6 |
+|---|---|---|---|---:|
+| REINDEX INDEX ri_k | 1,820 2,533 1,798 1,836 2,530 1,822 | 1,817 1,830 1,815 1,852 1,824 1,849 | 2,057 -> 1,831 (-11%) | 956 |
+| REINDEX INDEX ri_t | 2,910 5,300 2,920 2,893 5,299 2,897 | 2,908 2,896 2,909 2,898 2,905 2,904 | 3,870 -> 2,903 (-25%) | 1,130 |
+| REINDEX TABLE ri | 12,079 12,101 12,113 12,114 12,098 12,117 | 6,619 6,574 6,582 6,590 6,588 6,603 | 12,104 -> 6,593 (-46%) | 2,739 |
+| TRUNCATE, reload | 12,215 9,972 12,199 12,217 9,969 12,215 | 9,971 9,972 9,972 9,966 9,964 9,964 | 11,465 -> 9,968 (-13%) | 5,691 |
+
+Every second single-index REINDEX in b54 pays a compaction of the runs before it (the L0 trigger). n103
+pays none: the runs went to L1 as they were. All the cells' runs: 175,965 -> 127,771 M (-27%). Foreign
+load 2.6 to 3.6.
+
+TPC-B 32 (`bench/tpcb.sh`, instructions a transaction): b54 274,342 / 274,864, n103 273,177 / 274,279:
+level. The 22 (tpch01, G): b54 11.1431 / 11.1470, n103 11.1547 / 11.1568 (+0.10%), hashes equal.
+
 ## REINDEX builds each index again (2026-12-16, agent 351)
 
 HANDOFF "REINDEX builds each index again from its table's rows, a valid one too" has what it is.
@@ -7244,6 +7267,64 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## An index scan's run-time keys are evaluated at its first read (candidate 4) (2026-12-16, agent 360)
+
+HANDOFF "An index scan's run-time keys are evaluated at its first read" has what it means. Plain dist builds:
+**c41b** = `b144de8c15`, **c41n** = + this (`cand/a360-29`'s code, replayed onto `d34066d91b` unchanged).
+
+### Point reads: agent 361's `pi-bsel` (6 x c41b / c41n / c41n / c41b, two sets)
+
+| | runs | mean |
+|---|---|---:|
+| c41b | 53.762 / 51.495 / 52.732 / 52.888 / 52.208 / 52.151 / 55.150 / 54.201 / 54.525 / 53.722 / 53.570 / 52.172 | 53.215 |
+| c41n | 53.359 / 52.223 / 52.882 / 53.890 / 52.232 / 53.727 / 54.431 / 52.699 / 55.501 / 54.258 / 53.529 / 53.917 | 53.554 (+0.64%) |
+
+The first set read +0.98%, the second +0.31%: the cell's 4% spread. What a point select runs more: `deferred_keys`
+twice (`open_scan`, `open_scan_as`: one constant's walk each) and `Begin::bind`'s test in `ScanNode::begin`.
+
+### An InitPlan-keyed range read (`pi/pi-brng.sql`: 2,000 x `aid BETWEEN (SELECT n + (random() * 0)::int) AND (...)`, 100 rows; 2 x b/n/n/b)
+
+| | runs | mean |
+|---|---|---:|
+| c41b | 982.206 / 980.936 / 977.491 / 977.345 | 979.5 |
+| c41n | 978.580 / 976.888 / 976.703 / 977.912 | 977.5 (-0.20%) |
+
+### Code size (`nm -S`, c41b -> c41n)
+
+`ScanNode::next_stored` 29,440 -> 25,335 (3b's begin block to `begin_am`, 4,103, cold); `ScanNode::emit` 15,760
+both; `ScanNode::begin` 23,695 -> 24,400; `open_scan_as` 11,370 -> 12,261; `bind_keys` 827 (cold).
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c41b -> c41n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9128 -> 5.9128 (-0.00%) | 2 / 2 |
+| q02 | 1.5334 -> 1.5332 (-0.01%) | 2 / 2 |
+| q03 | 3.2207 -> 3.2202 (-0.02%) | 2 / 2 |
+| q04 | 0.9189 -> 0.9190 (+0.01%) | 2 / 2 |
+| q05 | 1.7801 -> 1.7801 (-0.00%) | 2 / 2 |
+| q06 | 2.6922 -> 2.6920 (-0.01%) | 2 / 2 |
+| q07 | 2.1668 -> 2.1666 (-0.01%) | 2 / 2 |
+| q08 | 0.9969 -> 0.9970 (+0.01%) | 2 / 2 |
+| q09 | 6.7839 -> 6.7818 (-0.03%) | 2 / 2 |
+| q10 | 4.2176 -> 4.2201 (+0.06%) | 2 / 2 |
+| q11 | 0.4756 -> 0.4765 (+0.19%) | 2 / 2 |
+| q12 | 5.7026 -> 5.7005 (-0.04%) | 2 / 2 |
+| q13 | 3.5200 -> 3.5365 (+0.47%) | 2 / 2 |
+| q14 | 0.9673 -> 0.9668 (-0.05%) | 2 / 2 |
+| q15 | 1.0539 -> 1.0540 (+0.00%) | 2 / 2 |
+| q16 | 1.9655 -> 1.9654 (-0.01%) | 2 / 2 |
+| q17 | 1.3192 -> 1.3182 (-0.08%) | 2 / 2 |
+| q18 | 13.8554 -> 13.8625 (+0.05%) | 2 / 2 |
+| q19 | 0.3583 -> 0.3582 (-0.02%) | 2 / 2 |
+| q20 | 0.5371 -> 0.5368 (-0.05%) | 2 / 2 |
+| q21 | 4.6768 -> 4.6765 (-0.01%) | 2 / 2 |
+| q22 | 0.4455 -> 0.4455 (+0.01%) | 2 / 2 |
+| sum | 65.100 -> 65.120 (+0.03%) | |
+
+q13 (+0.47%) is within its spread.
+
 
 ## An extension AM's index scan begins at its first read (B2, candidate 3b) (2026-12-16, agent 360)
 
