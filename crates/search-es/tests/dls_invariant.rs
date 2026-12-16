@@ -973,6 +973,16 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
         ("a terms' field with a number among its literals", BARE, r#"{"terms":{"owner":["a",5]}}"#, r#"{"owner":"a"}"#, true),
         ("a term's field another clause names too", BARE, r#"{"bool":{"filter":[{"term":{"owner":"a"}},{"prefix":{"owner":"a"}}]}}"#, r#"{"owner":"a"}"#, true),
         ("a term's field under a template with a section", BARE, r#"{"template":{"source":"{\"bool\":{\"filter\":[{{#_user.metadata.x}}{\"term\":{\"level\":\"a\"}}{{/_user.metadata.x}}]}}"}}"#, r#"{"other":"x"}"#, true),
+        // Strings the index maps differently say no one type, and a mapping that copies its
+        // values elsewhere is more than the field.
+        ("a terms' field whose strings the index maps differently", BARE, r#"{"terms":{"day":["x","2026-01-01"]}}"#, r#"{"day":"x"}"#, true),
+        (
+            "a string term's field the index's dynamic template copies elsewhere",
+            r#"{"mappings":{"dynamic_templates":[{"s":{"match_mapping_type":"string","mapping":{"type":"keyword","copy_to":"all"}}}]}}"#,
+            r#"{"term":{"owner":"a"}}"#,
+            r#"{"owner":"a"}"#,
+            true,
+        ),
         // A pass-through object's leaf could answer the name later: a field at the root
         // would answer it first, for good.
         (
@@ -1100,6 +1110,11 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
     set_up(&c, &[("DELETE", "/_security/api_key", &format!(r#"{{"ids":["{id}"]}}"#))]).await;
     let (s, v) = call(&c, "POST", "/wt-dz/_doc", r#"{"key_level":"1"}"#, Some("wtdz")).await;
     assert_eq!(s, 201, "the same field once the key is invalidated: {}", v.to_json());
+    // And a key that has expired.
+    set_up(&c, &[("POST", "/_security/api_key", r#"{"name":"wt-dz-gone","expiration":"1ms","role_descriptors":{"k":{"indices":[{"names":["wt-dz"],"privileges":["read"],"query":{"range":{"gone_level":{"lte":5}}}}]}}}"#)]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let (s, v) = call(&c, "POST", "/wt-dz/_doc", r#"{"gone_level":"1"}"#, Some("wtdz")).await;
+    assert_eq!(s, 201, "a field only an expired key's descriptor names: {}", v.to_json());
 }
 
 /// The one field of a restriction a writer under it may map: a name restrictions use only as
