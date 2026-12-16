@@ -582,10 +582,20 @@ struct Env {
 }
 
 async fn env() -> Env {
+    env_with(true).await
+}
+
+/// `caches`: whether the preview template says its `fetch` image knows a repo's package cache
+/// (a stack not updated since says nothing).
+async fn env_with(caches: bool) -> Env {
     let fake = Fake(Arc::default());
     fake.template("roll-check", "/workspace", "check", "placeholder");
     fake.template("roll-preview", "/app", "preview", "placeholder");
     fake.template("roll-sandbox", "/roll", "sandbox", "roll-agent-sandbox:1");
+    if !caches {
+        let mut ecs = fake.0.lock();
+        ecs.defs.get_mut("roll-preview").unwrap()["containerDefinitions"][0]["dockerLabels"].as_object_mut().unwrap().remove(code_preview::fargate::FETCH_CACHES_LABEL);
+    }
     let preview = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let preview_port = preview.local_addr().unwrap().port();
     fake.0.lock().preview = Some(Arc::new(preview));
@@ -1196,6 +1206,17 @@ async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
     e.fargate.drop_cache(&code_preview::Cache { name: String::new(), repo: "acme/web".into(), save: false }).await;
     assert_eq!(caches().await, Vec::<String>::new());
     assert_eq!(e.store.keys("code/runs/").await, Vec::<String>::new());
+
+    // A template whose `fetch` image doesn't say it knows caches (a stack from before them): the
+    // build is kept as it always was, and nothing in its task or its bundle speaks of a cache
+    // (that image would refuse both).
+    let old = env_with(false).await;
+    let (code, out, kept) = build_and_keep(&old, &cached_build("acme/web", true, "echo \"cache: ${npm_config_cache:-none}\""), "cs_1").await;
+    assert_eq!((code, out.as_str()), (0, "cache: none"));
+    kept.unwrap();
+    let run = old.fake.calls("RunTask").pop().unwrap();
+    assert!(!run.to_string().contains("--cache"), "{run}");
+    assert_eq!((old.store.keys("code/builds/repo.caches/").await.len(), old.store.keys("code/builds/").await.len()), (0, 1));
 }
 
 /// A build of code from outside the repo (a fork's, which a writer approved to run) starts with
