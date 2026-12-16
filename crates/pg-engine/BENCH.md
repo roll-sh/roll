@@ -2115,6 +2115,29 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## A linked run left in L0 goes to L1 as it was (2026-12-16, agent 351)
+
+HANDOFF "A linked run left in L0 goes to L1 as it was once it stands alone there" has what it is.
+`bench/reindex2.sh`: reindex.sh's table (300,000 rows, a primary key, an int and a text index), each
+statement three times inside a perf stat window that runs until the server has been quiet 3 s, so its
+flushes and compactions count. Plus a reload: TRUNCATE rl, then INSERT 300,000 rows in a later
+transaction. B/N/N/B, six runs an arm. b54 = origin `4167fd893d`, n103 = `db2d6864ff` (the install as
+handed in on `bede26ab03`; nothing between touches storage or REINDEX). M user instructions; pg is 18.6.
+
+| cell | b54, every run | n103, every run | mean b54 -> n103 | 18.6 |
+|---|---|---|---|---:|
+| REINDEX INDEX ri_k | 1,820 2,533 1,798 1,836 2,530 1,822 | 1,817 1,830 1,815 1,852 1,824 1,849 | 2,057 -> 1,831 (-11%) | 956 |
+| REINDEX INDEX ri_t | 2,910 5,300 2,920 2,893 5,299 2,897 | 2,908 2,896 2,909 2,898 2,905 2,904 | 3,870 -> 2,903 (-25%) | 1,130 |
+| REINDEX TABLE ri | 12,079 12,101 12,113 12,114 12,098 12,117 | 6,619 6,574 6,582 6,590 6,588 6,603 | 12,104 -> 6,593 (-46%) | 2,739 |
+| TRUNCATE, reload | 12,215 9,972 12,199 12,217 9,969 12,215 | 9,971 9,972 9,972 9,966 9,964 9,964 | 11,465 -> 9,968 (-13%) | 5,691 |
+
+Every second single-index REINDEX in b54 pays a compaction of the runs before it (the L0 trigger). n103
+pays none: the runs went to L1 as they were. All the cells' runs: 175,965 -> 127,771 M (-27%). Foreign
+load 2.6 to 3.6.
+
+TPC-B 32 (`bench/tpcb.sh`, instructions a transaction): b54 274,342 / 274,864, n103 273,177 / 274,279:
+level. The 22 (tpch01, G): b54 11.1431 / 11.1470, n103 11.1547 / 11.1568 (+0.10%), hashes equal.
+
 ## REINDEX builds each index again (2026-12-16, agent 351)
 
 HANDOFF "REINDEX builds each index again from its table's rows, a valid one too" has what it is.

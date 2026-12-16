@@ -11212,6 +11212,57 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## A linked run left in L0 goes to L1 as it was once it stands alone there (agent 351)
+
+A commit's linked run (a spilled build's or load's sorted run, `Store::link_run`) goes to L1 at the
+commit when no other source holds a key in its range (`alone_at_bottom`). Otherwise it goes to L0, and
+compaction later merges it with whatever it met. A REINDEX met its index's own old files: it clears the
+index's range with a range deletion and writes the entries again under the same id, so the run went to
+L0 and the flush thread rewrote it against the old L1 file. That was 5.5 G of REINDEX TABLE's 11.6 G
+(cand/a351-54's profile). A TRUNCATE followed by a load in a later transaction is the same shape.
+
+Now the background pass places such runs (`Store::place_linked`, between `flush_all` and
+`maybe_compact`, when L0 holds a linked run):
+1. The files range deletions cover go first (`collect_ranges`, unchanged: whole files, once no
+   snapshot is older than the deletion's commit).
+2. Each L0 linked run that `alone_at_bottom` accepts against the current view moves to L1 by a
+   manifest edit, unwritten, its file id kept.
+
+`alone_at_bottom` no longer counts a file as meeting itself. Nothing new is kept: a crash before the
+move leaves the run in L0 and the marker in the view, and the next pass does the same. Only a newer
+source can meet the run's range after the look (L1 changes under `bg`, which the pass holds), which is
+the order levels keep. A debug assert checks that L1 still doesn't overlap after a move. The design note
+is `~/.cache/a351/share/reindex-direct-ingest-design.md` (approved; its first form, a REINDEX-only
+pending record, was dropped for this). cand/a351-56, agent 352 reviewing.
+
+**Tests:** `storage_linked_gc` `a_rebuilt_range_goes_to_l1_unwritten_once_no_snapshot_needs_the_old`,
+with and without a crash before the move:
+- an old L1 file, then one commit with a range deletion and a linked run of the same range (a REINDEX's
+  shape);
+- with a reader pinned before the commit, nothing moves and that reader reads the old values;
+- after the pin is dropped, a scan held open across the move reads all 2,000 rows new; the run is in L1
+  with its id kept and the old file gone;
+- a later write in the range compacts as before, and a reopen reads the same.
+
+Mutants: collect before the horizon (fails the pinned check); move a run another source meets (fails the
+L1-overlap assert). The probe `bench/riprobe.sh` + `mfdump.py` shows the REINDEX cell's three runs, one
+an index, each covering exactly its index's one L1 file.
+
+**What it gives** (BENCH "A linked run left in L0 goes to L1 as it was"), user instructions with each
+statement's background work counted, averages of six:
+- REINDEX INDEX int -11%, text -25%;
+- REINDEX TABLE -46% (12.10 -> 6.59 G: 4.42x 18.6's -> 2.41x);
+- TRUNCATE then a reload in a later transaction -13%;
+- TPC-B 32 level;
+- the 22 +0.10% (11.1431 / 11.1470 -> 11.1547 / 11.1568, hashes equal), the one cost.
+
+On the 22: TPC-H's COPY loads now stay in their linked runs' blocks where compaction used to rewrite
+them. That's the likely cause, not profiled. The pass itself runs only when L0 holds a linked run.
+
+**Lines replaced** (for the push guard): `storage/mod.rs` `alone_at_bottom`'s `frozen.chain(&view.l0)
+.chain(&view.l1).any(...)` (agent 169, 2026-11-08, `4dffb03de6`); the background loop's chain gains a
+step.
+
 ## REINDEX: a valid index's CONCURRENTLY copy left INVALID on a failed build; the TOAST index's model laid out again (agent 351)
 
 Two follow-ups of cand/a351-54, cand/a351-55.
