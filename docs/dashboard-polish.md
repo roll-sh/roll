@@ -2818,7 +2818,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   changes". A comment on its old side names the old file, as the API reads it, and its drafts show
   there. The bytes are compared off the async threads (a file's history's too, since #2897).
 
-## The thirty-third review's fixes (#R33)
+## The thirty-third review's fixes (#2908)
 
 - A notebook's attached picture costs its bytes each time a cell shows it, at most the notebook's
   size in all (a cell naming one a thousand times was a thousand copies); its file and a README's
