@@ -51,11 +51,20 @@ pub struct DeviceAttest {
     /// Android keys in StrongBox only (a TEE's are refused).
     #[serde(default)]
     pub require_strongbox: bool,
+    /// Accounts without an External Account Binding (Apple's MDM ACME payload sends none), which
+    /// order only devices on the CA's inventory: only with `apple` or `android`.
+    #[serde(default)]
+    pub no_binding: bool,
 }
 
 impl DeviceAttest {
     pub(crate) fn on(&self) -> bool {
         self.apple || self.android
+    }
+
+    /// Accounts without a binding are taken (for the inventory's devices).
+    pub(crate) fn without_binding(&self) -> bool {
+        self.no_binding && self.on()
     }
 
     pub(crate) fn takes(&self, format: &str) -> bool {
@@ -79,7 +88,11 @@ impl DeviceAttest {
         if self.android {
             on.push(if self.require_strongbox { "Android (StrongBox)" } else { "Android (TEE or StrongBox)" });
         }
-        if on.is_empty() { "off".into() } else { on.join(", ") }
+        if on.is_empty() {
+            return "off".into();
+        }
+        let binding = if self.no_binding { "; accounts without a binding for devices on the inventory" } else { "" };
+        format!("{}{binding}", on.join(", "))
     }
 }
 
