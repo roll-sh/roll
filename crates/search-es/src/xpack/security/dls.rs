@@ -133,6 +133,21 @@ impl FieldFilter {
         self.masks.iter().flatten().find(|r| privileges::glob(super::opensearch::mask_field(r), path)).map(String::as_str)
     }
 
+    /// Whether an object left with nothing under it stays in `_source`. OpenSearch Security
+    /// keeps one its role doesn't exclude by its own name: `~flat.*` answers `"flat": {}`
+    /// (checked on OpenSearch 3.9.0). Elasticsearch drops it.
+    fn keeps_emptied(&self, path: &str) -> bool {
+        self.sets.iter().flatten().all(|e| e.raw != privileges::Raw::Prefix) && self.allows(path)
+    }
+
+    /// Whether the root of the OpenSearch `flat_object` field at `path` is searchable: it is
+    /// searched through its sub-fields `._value` and `._valueAndPath`, so an exclusion of what
+    /// is under the field (`~flat.*`) hides the root from queries too (OpenSearch 3.9.0
+    /// finds nothing).
+    pub fn searchable_flat_object(&self, path: &str) -> bool {
+        self.searchable(path) && self.searchable(&format!("{path}._value"))
+    }
+
     /// Whether some field under the object at `path` may be visible.
     fn may_allow_under(&self, path: &str) -> bool {
         let probe = format!("{path}.");
@@ -219,7 +234,7 @@ impl FieldFilter {
                     return None;
                 }
                 let inner = self.filter_map(m, path);
-                (!inner.is_empty()).then_some(Value::Obj(inner))
+                (!inner.is_empty() || self.keeps_emptied(path)).then_some(Value::Obj(inner))
             }
             Value::Arr(a) => {
                 let kept: Vec<Value> = a.into_iter().filter_map(|x| self.filter_value(x, path)).collect();

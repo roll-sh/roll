@@ -46,7 +46,7 @@
       ],
       "status": 200,
       "response": {
-        "took": 34,
+        "took": 32,
         "errors": false,
         "items": [
           {
@@ -169,7 +169,7 @@
       "note": "OpenSearch scores a DLS query as a +1.0 clause; roll applies it as a filter (docs/search/compatibility.md)",
       "status": 200,
       "response": {
-        "took": 35,
+        "took": 48,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -258,7 +258,7 @@
       ],
       "status": 200,
       "response": {
-        "took": 4,
+        "took": 6,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -365,7 +365,7 @@
       "note": "OpenSearch scores a DLS query as a +1.0 clause; roll applies it as a filter (docs/search/compatibility.md)",
       "status": 200,
       "response": {
-        "took": 7,
+        "took": 8,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -450,7 +450,7 @@
       ],
       "status": 200,
       "response": {
-        "took": 20,
+        "took": 26,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -605,7 +605,7 @@
       "note": "a plain read role alone: every document, every field",
       "status": 200,
       "response": {
-        "took": 5,
+        "took": 6,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -839,7 +839,7 @@
       "note": "an fls role beside roles with none: its fields only",
       "status": 200,
       "response": {
-        "took": 5,
+        "took": 7,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -931,7 +931,7 @@
       "note": "a masking role beside roles with none: masked",
       "status": 200,
       "response": {
-        "took": 6,
+        "took": 4,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -1039,7 +1039,7 @@
       "note": "${user.roles} outside a string is a list of the user's backend roles, each a string",
       "status": 200,
       "response": {
-        "took": 17,
+        "took": 15,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -1125,7 +1125,7 @@
       ],
       "status": 200,
       "response": {
-        "took": 25,
+        "took": 28,
         "errors": false,
         "items": [
           {
@@ -1274,7 +1274,7 @@
       "note": "significant_text reads source_fields from the source its reader may see: an excluded field gives no term",
       "status": 200,
       "response": {
-        "took": 25,
+        "took": 24,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -1327,7 +1327,7 @@
       "note": "and a masked field gives its hashes, never its values",
       "status": 200,
       "response": {
-        "took": 15,
+        "took": 13,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -1396,7 +1396,7 @@
       "note": "top_hits under nested: the nested source without its excluded leaf, its masked leaf hashed",
       "status": 200,
       "response": {
-        "took": 23,
+        "took": 25,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -1512,6 +1512,15 @@
             }
           }
         }
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true,
+        "shards_acknowledged": true,
+        "index": "esm-obj"
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
       }
     },
     {
@@ -1522,12 +1531,47 @@
       },
       "mask": [
         "took"
-      ]
+      ],
+      "status": 200,
+      "response": {
+        "took": 96,
+        "errors": false,
+        "items": [
+          {
+            "index": {
+              "_index": "esm-obj",
+              "_id": "o1",
+              "_version": 1,
+              "result": "created",
+              "forced_refresh": true,
+              "_shards": {
+                "total": 2,
+                "successful": 1,
+                "failed": 0
+              },
+              "_seq_no": 0,
+              "_primary_term": 1,
+              "status": 201
+            }
+          }
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "PUT /_plugins/_security/api/internalusers/esm-u5",
       "body": {
         "password": "Esm-pass-1234!"
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-u5' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
       }
     },
     {
@@ -1555,6 +1599,14 @@
             ]
           }
         ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-o' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
       }
     },
     {
@@ -1563,6 +1615,14 @@
         "users": [
           "esm-u5"
         ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-o' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
       }
     },
     {
@@ -1570,7 +1630,22 @@
       "headers": {
         "Authorization": "Basic ZXNtLXU1OkVzbS1wYXNzLTEyMzQh"
       },
-      "note": "an exclusion of an object hides everything under it, and an excluded field whose source value is an object (a geo point, a shape, a range, a completion) is gone from _source"
+      "note": "an exclusion of an object hides everything under it, and an excluded field whose source value is an object (a geo point, a shape, a range, a completion) is gone from _source",
+      "status": 200,
+      "response": {
+        "_index": "esm-obj",
+        "_id": "o1",
+        "_version": 1,
+        "_seq_no": 0,
+        "_primary_term": 1,
+        "found": true,
+        "_source": {
+          "name": "n1"
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "GET /esm-obj/_search",
@@ -1585,7 +1660,43 @@
       "mask": [
         "took"
       ],
-      "note": "fields: nothing under an excluded object, no sub-field of an excluded field"
+      "note": "fields: nothing under an excluded object, no sub-field of an excluded field",
+      "status": 200,
+      "response": {
+        "took": 11,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 1,
+            "relation": "eq"
+          },
+          "max_score": 1.0,
+          "hits": [
+            {
+              "_index": "esm-obj",
+              "_id": "o1",
+              "_score": 1.0,
+              "_source": {
+                "name": "n1"
+              },
+              "fields": {
+                "name": [
+                  "n1"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "GET /esm-obj/_search",
@@ -1603,7 +1714,40 @@
       "mask": [
         "took"
       ],
-      "note": "docvalue_fields of an excluded object's leaves"
+      "note": "docvalue_fields of an excluded object's leaves",
+      "status": 200,
+      "response": {
+        "took": 6,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 1,
+            "relation": "eq"
+          },
+          "max_score": 1.0,
+          "hits": [
+            {
+              "_index": "esm-obj",
+              "_id": "o1",
+              "_score": 1.0,
+              "fields": {
+                "name": [
+                  "n1"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "GET /esm-obj/_search",
@@ -1620,7 +1764,29 @@
       "mask": [
         "took"
       ],
-      "note": "a term query on a leaf under an excluded object"
+      "note": "a term query on a leaf under an excluded object",
+      "status": 200,
+      "response": {
+        "took": 20,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 0,
+            "relation": "eq"
+          },
+          "max_score": null,
+          "hits": []
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "GET /esm-obj/_search",
@@ -1637,7 +1803,29 @@
       "mask": [
         "took"
       ],
-      "note": "query_string with no field"
+      "note": "query_string with no field",
+      "status": 200,
+      "response": {
+        "took": 46,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 0,
+            "relation": "eq"
+          },
+          "max_score": null,
+          "hits": []
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "GET /esm-obj/_search",
@@ -1654,7 +1842,29 @@
       "mask": [
         "took"
       ],
-      "note": "exists on the excluded object"
+      "note": "exists on the excluded object",
+      "status": 200,
+      "response": {
+        "took": 6,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 0,
+            "relation": "eq"
+          },
+          "max_score": null,
+          "hits": []
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "GET /esm-obj/_search",
@@ -1671,7 +1881,29 @@
       "mask": [
         "took"
       ],
-      "note": "a sub-field of an excluded field"
+      "note": "a sub-field of an excluded field",
+      "status": 200,
+      "response": {
+        "took": 5,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 0,
+            "relation": "eq"
+          },
+          "max_score": null,
+          "hits": []
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "GET /esm-obj/_search",
@@ -1706,12 +1938,70 @@
       "mask": [
         "took"
       ],
-      "note": "aggregations on what an exclusion hides"
+      "note": "aggregations on what an exclusion hides",
+      "status": 200,
+      "response": {
+        "took": 13,
+        "timed_out": false,
+        "terminated_early": true,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 1,
+            "relation": "eq"
+          },
+          "max_score": null,
+          "hits": []
+        },
+        "aggregations": {
+          "s": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": []
+          },
+          "c": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": []
+          },
+          "k": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": []
+          },
+          "n": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": [
+              {
+                "key": "n1",
+                "doc_count": 1
+              }
+            ]
+          }
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "PUT /_plugins/_security/api/internalusers/esm-u6",
       "body": {
         "password": "Esm-pass-1234!"
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-u6' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
       }
     },
     {
@@ -1730,10 +2020,19 @@
             ],
             "fls": [
               "~flat.*",
-              "~addr.s*"
+              "~addr.s*",
+              "~loc.*"
             ]
           }
         ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-o2' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
       }
     },
     {
@@ -1742,6 +2041,14 @@
         "users": [
           "esm-u6"
         ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-o2' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
       }
     },
     {
@@ -1749,7 +2056,48 @@
       "headers": {
         "Authorization": "Basic ZXNtLXU2OkVzbS1wYXNzLTEyMzQh"
       },
-      "note": "an exclusion by pattern under an object: the matching leaves alone"
+      "note": "an exclusion by pattern under an object: the matching leaves alone",
+      "status": 200,
+      "response": {
+        "_index": "esm-obj",
+        "_id": "o1",
+        "_version": 1,
+        "_seq_no": 0,
+        "_primary_term": 1,
+        "found": true,
+        "_source": {
+          "name": "n1",
+          "addr": {
+            "city": "canarycity"
+          },
+          "loc": {
+            "lat": 1.5,
+            "lon": 2.5
+          },
+          "shape": {
+            "type": "point",
+            "coordinates": [
+              2.5,
+              1.5
+            ]
+          },
+          "rng": {
+            "gte": 1,
+            "lte": 5
+          },
+          "sugg": {
+            "input": [
+              "canaryapple"
+            ],
+            "weight": 3
+          },
+          "flat": {},
+          "t": "canarytext"
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "GET /esm-obj/_search",
@@ -1766,7 +2114,29 @@
       "mask": [
         "took"
       ],
-      "note": "a flat_object's root under an exclusion of what is under it (~flat.*): its root is searched through sub-fields the pattern matches"
+      "note": "a flat_object's root under an exclusion of what is under it (~flat.*): its root is searched through sub-fields the pattern matches",
+      "status": 200,
+      "response": {
+        "took": 3,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 0,
+            "relation": "eq"
+          },
+          "max_score": null,
+          "hits": []
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     },
     {
       "req": "GET /esm-obj/_search",
@@ -1783,7 +2153,64 @@
       "mask": [
         "took"
       ],
-      "note": "and a leaf the pattern doesn't match is searched"
+      "note": "and a leaf the pattern doesn't match is searched",
+      "status": 200,
+      "response": {
+        "took": 3,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 1,
+            "relation": "eq"
+          },
+          "max_score": 1.0,
+          "hits": [
+            {
+              "_index": "esm-obj",
+              "_id": "o1",
+              "_score": 1.0,
+              "_source": {
+                "name": "n1",
+                "addr": {
+                  "city": "canarycity"
+                },
+                "loc": {
+                  "lat": 1.5,
+                  "lon": 2.5
+                },
+                "shape": {
+                  "type": "point",
+                  "coordinates": [
+                    2.5,
+                    1.5
+                  ]
+                },
+                "rng": {
+                  "gte": 1,
+                  "lte": 5
+                },
+                "sugg": {
+                  "input": [
+                    "canaryapple"
+                  ],
+                  "weight": 3
+                },
+                "flat": {},
+                "t": "canarytext"
+              }
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
     }
   ],
   "node_settings": {

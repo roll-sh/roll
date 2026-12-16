@@ -1708,6 +1708,19 @@ async fn a_roles_names_and_fields_are_elasticsearchs_patterns() {
         assert!(s == 200 && !text.contains("hidden-") && !text.contains("a12"), "{m} {u}: {s} {text}");
         assert!(u.contains('*') || text.contains(r#""keep":"k""#) && text.contains("shown"), "{m} {u}: {text}");
     }
+    // An exception is a field's own path, as on 9.5.5: `except: ["o"]` names no leaf, so
+    // what is under the object stays readable and searchable. (An OpenSearch role's `~o`
+    // hides everything under it: `os_security_dls.json`.)
+    set_up(&c, &[
+        ("PUT", "/_security/role/exact", r#"{"indices":[{"names":["a1"],"privileges":["read"],"field_security":{"grant":["*"],"except":["o"]}}]}"#),
+        ("PUT", "/_security/user/exact", r#"{"password":"exact-password-1","roles":["exact"]}"#),
+    ])
+    .await;
+    for (m, u, b) in [("GET", "/a1/_doc/1", ""), ("POST", "/a1/_search", r#"{"query":{"term":{"o.s1.keyword":"hidden-three"}}}"#)] {
+        let (s, v) = call(&c, m, u, b, Some("exact")).await;
+        let text = v.to_json();
+        assert!(s == 200 && text.contains("hidden-three") && text.contains("shown"), "an exception on an object's name, {m} {u}: {s} {text}");
+    }
     let (s, v) = call(&c, "GET", "/a12/_doc/1", "", Some("one")).await;
     assert_eq!(s, 403, "`a?` is one character: {}", v.to_json());
     let (s, v) = call(&c, "GET", "/a1/_doc/1", "", Some("anchored")).await;
