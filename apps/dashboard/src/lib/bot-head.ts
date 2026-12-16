@@ -244,7 +244,7 @@ export class Head implements Mover {
   private gesture: { g: Gesture; at: number } | null = null;
   /** A change waiting for the loop's gesture to finish. */
   private pending: { b: Behaviour; at: number } | null = null;
-  private blink = { at: 0, next: Infinity };
+  private blink = { at: -Infinity, next: Infinity };
   private glance = { at: -Infinity, dir: 0, next: Infinity };
   private joined = false;
   private seen = false;
@@ -289,7 +289,9 @@ export class Head implements Mover {
     const g = gestureOf(from, to);
     this.gesture = g ? { g, at: now } : null;
     this.blink.next = this.nextBlink(now);
+    this.glance.at = -Infinity;
     this.glance.next = this.nextGlance(now);
+    if (this.attending() !== "none" && pointer) pointerMoved = true;
   }
 
   /** Joins or leaves the ticker as the spec asks, and wakes it. */
@@ -373,7 +375,8 @@ export class Head implements Mover {
       const w = Math.min(1, gs / 0.15) * (1 - Math.max(0, (gs - 1) / 0.3));
       p = { ...p, eyeX: p.eyeX + this.glance.dir * 0.7 * w, eyeY: p.eyeY - 0.1 * w, turn: p.turn + this.glance.dir * 0.16 * w };
     }
-    return attend(p, this.pull, b);
+    // A stationary pointer from before the turn mustn't pin a working bot's gaze.
+    return this.attending() === "none" ? p : attend(p, this.pull, b);
   }
 
   frame(now: number, dt: number): boolean {

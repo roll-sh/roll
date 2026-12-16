@@ -125,16 +125,39 @@ impl Apps {
                 return Err(e);
             }
         };
-        let mut rows: Vec<Vec<Value>> = read.rows.into_iter().map(|r| r.into_iter().map(|v| v.map_or(Value::Null, Value::String)).collect()).collect();
+        // Roll Postgres counts a cell's bytes as they are; as JSON a control character is six
+        // (`\u0001`): the rows that fit `bytes` as they're answered (review 30, finding 4).
+        let (fit, total) = (escaped_fit(&read.rows, bytes), read.rows.len());
+        let mut rows: Vec<Vec<Value>> = read.rows.into_iter().take(fit).map(|r| r.into_iter().map(|v| v.map_or(Value::Null, Value::String)).collect()).collect();
         let cut = match () {
             _ if rows.len() > limit => Some(Cut::Rows),
-            _ if read.cut => Some(Cut::Bytes),
+            _ if read.cut || fit < total => Some(Cut::Bytes),
             _ => None,
         };
         rows.truncate(limit);
         self.audit("template.queried", service, env, actor, audited(json!({ "template": POSTGRES, "rows": rows.len(), "cut": cut, "failed": false }))).await;
         Ok(Answer { template: POSTGRES, columns: read.columns, rows, cut, limit, took_ms: began.elapsed().as_millis() as u64 })
     }
+}
+
+/// How many of `rows` fit in `bytes` as JSON writes them: a cell escaped (a quote or a backslash
+/// two bytes, a control character up to six), quoted and with its comma; a null and its comma
+/// five; a row's brackets two.
+fn escaped_fit(rows: &[Vec<Option<String>>], bytes: usize) -> usize {
+    let cell = |c: &Option<String>| match c {
+        None => 5,
+        Some(s) => 3 + s.chars().map(|ch| match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        }).sum::<usize>(),
+    };
+    let mut used = 0usize;
+    rows.iter().take_while(|r| {
+        used += 2 + r.iter().map(cell).sum::<usize>();
+        used <= bytes
+    })
+    .count()
 }
 
 /// A Postgres query's own checks: not empty, at most [`MAX_QUERY`]. The SQL is never parsed.
@@ -149,15 +172,24 @@ fn pg_checked(query: &str) -> Result<()> {
 }
 
 
+/// Postgres downloads and link reads at once on this node (review 30, finding 4): each holds up
+/// to [`STREAM_BYTES`] of rows whole, so past these a 429 says to come back.
+pub const PG_DOWNLOADS: usize = 2;
+static PG_DOWNLOADING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PG_DOWNLOADS);
+
 impl Apps {
     /// [`Apps::pg_query`] as a download: at most `limit` rows ([`STREAM_ROWS`]) and
-    /// [`STREAM_BYTES`] of their cells. roll Postgres' route answers a read whole, so it's answered
-    /// whole too ([`Download::Whole`]: its cut in `X-Roll-Cut` and the CSV's last line).
+    /// [`STREAM_BYTES`] of their cells, [`PG_DOWNLOADS`] at once on a node. roll Postgres' route
+    /// answers a read whole, so it's answered whole too ([`Download::Whole`]: its cut in
+    /// `X-Roll-Cut` and the CSV's last line).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn pg_download(self: &Arc<Self>, service: &str, env: &str, r: &str, query: &str, limit: usize, who: &Acting, actor: Option<String>, more: Vec<(&'static str, Value)>) -> Result<Download> {
         if !(1..=STREAM_ROWS).contains(&limit) {
             return Err(Error::BadRequest(format!("limit is 1–{STREAM_ROWS} for a download")));
         }
+        let Ok(_slot) = PG_DOWNLOADING.try_acquire() else {
+            return Err(Error::TooSoon(5, format!("{PG_DOWNLOADS} Postgres downloads already run on this node: try again in a few seconds")));
+        };
         Ok(Download::Whole(self.pg_query(service, env, r, query, limit, STREAM_BYTES, who, actor, &more).await?))
     }
 }

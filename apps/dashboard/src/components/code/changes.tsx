@@ -51,6 +51,8 @@ import {
   useRepoEvents,
 } from "./shared";
 import { RepoConversation } from "@/components/bots/comments";
+import { LinkedIssue } from "./linked-issue";
+import { useReactions } from "@/components/bots/reactions";
 import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
 
 /** `o` without `k`. */
@@ -238,6 +240,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     return mine && mine.head !== head ? mine : null;
   }, [review.reviews, me, head]);
   const [since, setSince] = useState(false);
+  // Reactions on the threads' comments (the conversation reads its own).
+  const lineReactions = useReactions("change", change?.id ?? "", info?.auth.caller.kind === "owner");
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
   const [pick, setPick, pickWaiting] = usePick(change?.id);
   const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
@@ -323,6 +327,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             const own = cm.source === "roll" && cm.author.kind === "user" && !!me && cm.author.name === me;
             return { edit: own, remove: cm.source === "roll" && (own || canManageRepo(info, r)) };
           },
+          reactions: lineReactions,
           edit: (t, cm, body) => run(`edit-${cm}`, () => codeApi.editThreadComment(t, cm, body)),
           remove: (t, cm) => run(`delete-${cm}`, () => codeApi.deleteThreadComment(t, cm)),
         };
@@ -743,7 +748,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         ["Base", <span className="font-mono text-[12px]">{shortId(c.base)}</span>],
                         ["Head", <span className="font-mono text-[12px]">{shortId(c.head)}</span>],
                         ["Revision", c.revision],
-                        ...(c.work_item ? [["Issue", <span className="font-mono text-[12px]">{c.work_item}</span>] as const] : []),
+                        ...(c.work_item ? [["Issue", <LinkedIssue id={c.work_item} repo={c.repo} />] as const] : []),
                         ["Opened", ago(c.created_at)],
                         ["Updated", ago(c.updated_at)],
                       ] as const
