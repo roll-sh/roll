@@ -11226,16 +11226,22 @@ renumbering reads it again: a REINDEX CONCURRENTLY of a valid index reads the ta
 **The TOAST index.** Roll keeps out-of-line values under their ids (`storage::toast`), so a TOAST index
 has no entries to build. But its modelled size stayed the bloated one after a REINDEX: 196,608 bytes
 where 18.6's rebuilt index has 40,960. Now `sizing::toast_index_rebuilt` lays the model out again from
-the TOAST table's chunks an index build takes (`Heap::build_takes`: every tuple but a DEAD one). It runs
-from REINDEX TABLE (and CONCURRENTLY) and from a REINDEX that names the TOAST table or its index.
+every version the TOAST heap holds that an index build takes (`Heap::build_scan`: every normal tuple but
+a DEAD one), by its chunk key. It doesn't walk `Toast::rows`: an UPDATE that replaces a value leaves the
+old value out of it while its chunks are still DELETE_IN_PROGRESS or RECENTLY_DEAD, which 18.6's build
+takes (agent 352's review). It runs from REINDEX TABLE (and CONCURRENTLY) and from a REINDEX that names
+the TOAST table or its index.
 
 **Tests:** golden `a351_reindex_rebuild` (18.6):
 - an expression index whose function is redefined to divide by zero for one row, then REINDEX INDEX
   CONCURRENTLY: the error and `a351r_cx_ccnew` INVALID;
 - an EXTERNAL column with nine rows in ten deleted, REINDEX TABLE, more deleted, REINDEX TABLE
-  CONCURRENTLY: the TOAST index's size after each (40,960, then 32,768) and the values read back.
+  CONCURRENTLY: the TOAST index's size after each (40,960, then 32,768) and the values read back;
+- an UPDATE replacing nine values in ten, then REINDEX TABLE in its transaction: 360,448 bytes, both
+  values' chunks (the walk of `Toast::rows` gave 196,608); ROLLBACK, and the values read back.
 
-Mutants: the check skipped for a valid index; the TOAST model not replaced. Each fails it.
+Mutants: the check skipped for a valid index; the TOAST model not replaced; `Toast::rows` walked
+(filtered to the versions a build takes). Each fails it.
 
 **Left:** 18.6's REINDEX TABLE CONCURRENTLY commits every index's copy before building any, so one
 failed build leaves an INVALID copy of each. Roll leaves the failing index's copy only, as its INVALID
@@ -11273,7 +11279,10 @@ btree model's key sort 0.6 G, decoding the rows); now the connection and the par
 take 6.3 G (the same layout, from the build's own pass, and the entries put as sorted runs), and the
 flush thread 5.5 G: the 900,000 new entries compressed into L0, the old ones' range deletion applied,
 a compaction. Against 18.6: 2.19x / 3.50x / 4.22x its instructions (origin was 1.94x / 2.09x / 2.07x
-writing nothing), 1.66x / 2.12x / 1.55x its time.
+writing nothing), 1.66x / 2.12x / 1.55x its time. REINDEX CONCURRENTLY of a valid index reads the table
+twice since cand/a351-55 (its copy's build checked first, then built after the renumbering): about two
+builds' work where 18.6 does one; building the copy once, committed INVALID if it fails, is on the
+coordinator's list as mine.
 
 **Left:**
 - The TOAST table's index: roll keeps out-of-line values under their ids (`storage::toast`), so there are
