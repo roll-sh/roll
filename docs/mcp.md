@@ -244,6 +244,13 @@ anything but `1`, `true`, `0` or `false`, or the key spelled another way (`read_
 so a typo never means "not read-only". The connect panel has a checkbox
 for it, and it goes with toolsets (`?toolsets=postgres&readonly=1`).
 
+A call of a tool that isn't read-only names what made the connection read-only. When the
+connection asked, it says "<tool> isn't read-only, and this connection is (?readonly=1): connect
+without it to change things". When roll's policy holds every token's connection to reading
+(`mcp_read_only`, docs/permissions.md, "Policy"), reconnecting doesn't help, so it says "<tool>
+isn't read-only, and roll's policy holds every agent connection to reading (mcp_read_only): tell
+the user".
+
 ### Metadata only
 
 `/v1/mcp?metadata=1` (or `X-MCP-Metadata: true`) is read-only and leaves out every tool whose answer
@@ -778,7 +785,7 @@ into the list in the same transaction (on the whole family).
 - roll code's own MCP server (`/v1/code/mcp`) serves owner tokens (`rlc_…`), which aren't grants:
   it keeps the same two marks per token in control.db, set by the same rules for roll code's tools
   (a public repo's content doesn't set `private` there either), and refuses (`403 flow_guard`) what
-  the guard would ask about here, since it has no approvals to wait on; the refusal says to connect through `/v1/mcp` with a scoped token. The policy's
+  the guard would ask about here, since it has no approvals to wait on. The refusal tells the agent to tell the user what it read and what it was about to send (the user can do it themselves, or connect the agent through `/v1/mcp` with a scoped token and approve it), and when the hold ends. The policy's
   `flow_guard` (`off` turns it off) and `flow_guard_acts` decide there too (docs/code/mcp.md,
   "Flow guard").
 

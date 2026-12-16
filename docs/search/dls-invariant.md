@@ -324,7 +324,12 @@ new index may carry an alias the state before already has, read the same.
   the templates alone make it again as it was (one it made bare, say). The same for an
   index that goes with its data stream: a mapping put on a stream reaches its indices and
   never its template. An index that goes while its stream stays (retention) is made again
-  by nobody.
+  by nobody. **A restore over a closed
+  index is a delete of the one it replaces** (the name stays and the index is another): it
+  is asked by the same rule, beside what a new index is asked. Closing is anyone's, so a
+  caller refused the delete closed the operator's index and restored a bare one over it,
+  and the operator's stated types, its `dynamic`, its pipelines and its aliases were gone
+  (review 5 of #2796, H1).
 - **Where an index's lifecycle stands.** A policy's next steps run as its owner, or (ISM) as
   the cluster, so whoever moves the step chooses what they do: a move to a delete phase is
   a delete. ILM's step and ISM's policy and `change_policy` of an index are its

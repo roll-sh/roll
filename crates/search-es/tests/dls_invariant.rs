@@ -1552,6 +1552,75 @@ async fn the_record_holds_against_a_writers_own_key_a_parents_template_and_a_scr
     }
 }
 
+/// A restore over a closed index replaces it: a delete of the one that was there, by a
+/// delete's rule. A caller refused the delete closed the operator's index (closing is
+/// anyone's) and restored a bare index over it, and the operator's mapping was gone (review
+/// 5 of #2796, H1).
+#[tokio::test]
+async fn a_restore_over_a_closed_index_is_a_delete_of_the_index_it_replaces() {
+    let mut cfg = search_es::ClusterConfig::new("inv-sx");
+    cfg.unsealed_secrets = true;
+    cfg.node_settings.push(("path.repo".into(), "/repo".into()));
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    const NOT_TOP: &str = r#"{"bool":{"must_not":{"term":{"cls":"top secret"}}}}"#;
+    // The operator states `cls` as a keyword by hand: the term compares whole values.
+    const CLS: &str = r#"{"mappings":{"properties":{"cls":{"type":"keyword"},"note":{"type":"keyword"}}}}"#;
+    set_up(&c, &[
+        ("PUT", "/_security/role/sxq", &format!(r#"{{"cluster":["all"],"indices":[{{"names":["sx*"],"privileges":["all"],"query":{NOT_TOP}}}]}}"#)),
+        ("PUT", "/_security/user/sxq", r#"{"password":"sxq-password-1","roles":["sxq"]}"#),
+        ("PUT", "/_security/role/sxr", &format!(r#"{{"indices":[{{"names":["sx*"],"privileges":["read"],"query":{NOT_TOP}}}]}}"#)),
+        ("PUT", "/_security/user/sxr", r#"{"password":"sxr-password-1","roles":["sxr"]}"#),
+        ("PUT", "/_security/role/sxo", r#"{"cluster":["all"],"indices":[{"names":["sx*"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/user/sxo", r#"{"password":"sxo-password-1","roles":["sxo"]}"#),
+        ("PUT", "/sx-1", CLS),
+        ("PUT", "/sx-op", CLS),
+        ("PUT", "/sx-plain", "{}"),
+        ("PUT", "/sx-1/_doc/open?refresh=true", r#"{"cls":"public","note":"open"}"#),
+        ("PUT", "/sx-1/_doc/sec?refresh=true", r#"{"cls":"top secret","note":"sec"}"#),
+        ("PUT", "/_snapshot/r1", r#"{"type":"fs","settings":{"location":"loc1"}}"#),
+    ])
+    .await;
+    let reader = |index: &'static str| {
+        let c = &c;
+        async move {
+            let (s, v) = call(c, "POST", &format!("/{index}/_search"), MATCH_ALL, Some("sxr")).await;
+            let t = v.to_json();
+            let saw: Vec<&str> = ["open", "sec"].into_iter().filter(|n| t.contains(&format!(r#""note":"{n}""#))).collect();
+            format!("{s} {}", saw.join(","))
+        }
+    };
+    let over = |index: &'static str, user: &'static str| {
+        let c = &c;
+        async move { call(c, "POST", "/_snapshot/r1/b/_restore?wait_for_completion=true", &format!(r#"{{"indices":"sx-bare","rename_pattern":"sx-bare","rename_replacement":"{index}"}}"#), Some(user)).await }
+    };
+    assert_eq!(reader("sx-1").await, "200 open", "the reader before");
+    // The caller under the restriction may not delete the operator's index.
+    let r = call(&c, "DELETE", "/sx-1", "", Some("sxq")).await;
+    assert!(refused(&r), "the delete: {} {}", r.0, r.1.to_json());
+    // It makes a bare index, snapshots it, closes the operator's index, and restores over it.
+    let (s, v) = call(&c, "PUT", "/sx-bare", "", Some("sxq")).await;
+    assert_eq!(s, 200, "a bare index: {}", v.to_json());
+    let (s, v) = call(&c, "PUT", "/_snapshot/r1/b?wait_for_completion=true", r#"{"indices":"sx-bare","include_global_state":false}"#, Some("sxq")).await;
+    assert_eq!(s, 200, "a snapshot of it: {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/sx-1/_close", "", Some("sxq")).await;
+    assert_eq!(s, 200, "closing is anyone's: {}", v.to_json());
+    let before = (fingerprint(&c, "sx-1"), c.state().metadata.indices["sx-1"].uuid.clone());
+    let r = over("sx-1", "sxq").await;
+    assert!(refused(&r) && r.1.to_json().contains("replaces an index"), "a restore over the operator's closed index: {} {}", r.0, r.1.to_json());
+    assert_eq!((fingerprint(&c, "sx-1"), c.state().metadata.indices["sx-1"].uuid.clone()), before, "the refused restore replaced nothing");
+    set_up(&c, &[("POST", "/sx-1/_open", "")]).await;
+    assert_eq!(reader("sx-1").await, "200 open", "the reader after");
+    // Over a closed index its templates alone make again as it was, the same restore goes
+    // through, as that index's delete does.
+    set_up(&c, &[("POST", "/sx-plain/_close", "")]).await;
+    let (s, v) = over("sx-plain", "sxq").await;
+    assert_eq!(s, 200, "a restore over a closed index the templates make again: {}", v.to_json());
+    // And the operator restores over what it likes.
+    set_up(&c, &[("POST", "/sx-op/_close", "")]).await;
+    let (s, v) = over("sx-op", "sxo").await;
+    assert_eq!(s, 200, "the operator's restore over its own closed index: {}", v.to_json());
+}
+
 fn sources() -> Vec<(String, String)> {
     fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
         for e in std::fs::read_dir(dir).unwrap() {
