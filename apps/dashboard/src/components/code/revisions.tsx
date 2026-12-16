@@ -101,7 +101,12 @@ export function RevisionMenu({
                         {rebased(revisions, r) && <span className="text-subtle" title="Its base moved: what the default branch changed is in this revision's diff"> · rebased</span>}
                       </span>
                       {/* Its head's message (GitHub's commits list). */}
-                      {r.summary && <span className="block truncate text-[11.5px] text-subtle">{r.summary}</span>}
+                      {(r.summary || r.by) && (
+                        <span className="block truncate text-[11.5px] text-subtle">
+                          {r.by && `${r.by.agent ? `${r.by.name}'s agent` : r.by.name}${r.summary ? ": " : ""}`}
+                          {r.summary}
+                        </span>
+                      )}
                     </span>
                     <span className="font-mono text-[11px] text-subtle">{shortId(r.head)}</span>
                     <span className="w-14 text-right text-[11px] text-subtle tabular-nums">{ago(r.created_at)}</span>
