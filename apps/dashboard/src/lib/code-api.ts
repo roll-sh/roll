@@ -1160,6 +1160,8 @@ export interface Change {
   preview: Preview | null;
   /** The changeset it landed as, once landed. */
   landed_as: string | null;
+  /** When it landed or was closed (absent while open, and on changes that ended before it was kept). */
+  ended_at?: number;
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;
@@ -2306,6 +2308,8 @@ export function createCodeApi(
     setCiRunnerFallback: (repo: string, fallback: boolean) => call<RepoRunners>("PATCH", `${rp(repo)}/ci/runners`, { fallback }),
     audit: (repo: string) => call<AuditEntry[]>("GET", `${rp(repo)}/audit`),
     closeChange: (id: string) => call<Change>("POST", `${ch(id)}/close`),
+    /** A closed change open again (writers; 409 when its branch has another open change). */
+    reopenChange: (id: string) => call<Change>("POST", `${ch(id)}/reopen`),
     reportCheck: (id: string, check: { name: string; status: CheckStatus; url?: string; summary?: string }) =>
       call<Change>("POST", `${ch(id)}/checks`, check),
     createPreview: (id: string) => call<Change>("POST", `${ch(id)}/preview`),

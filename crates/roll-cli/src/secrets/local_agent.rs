@@ -157,6 +157,20 @@ const RETRY: Duration = Duration::from_secs(5);
 /// [`READ_TIMEOUT`], so a hung roll still gets the app an answer.
 const FALLBACK_WAIT: Duration = Duration::from_secs(10);
 
+/// On Linux the agent is made non-dumpable before anything else: a process of the same user (an
+/// `--on-render` command, an app beside it) can't read its `/proc/<pid>/environ` or memory, where
+/// its login's token and the values it holds are, nor attach to it. A command it starts is
+/// dumpable again from its `exec`. Elsewhere there's no such file: macOS has no `/proc`, and on
+/// Windows a process's memory is the same user's to read as on any other process of theirs (run
+/// the command as another user there).
+fn no_dumps() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: PR_SET_DUMPABLE takes an integer and touches nothing of ours.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        eprintln!("roll secrets agent: couldn't make this process non-dumpable: {}", std::io::Error::last_os_error());
+    }
+}
+
 pub async fn run(api: &Api, args: &super::AtArgs, a: LocalAgent) -> anyhow::Result<()> {
     if a.health {
         return probe(a.port).await;
@@ -229,6 +243,7 @@ type Manager<'a> = Option<&'a super::service::Scm>;
 type Manager<'a> = Option<&'a std::convert::Infallible>;
 
 async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>) -> anyhow::Result<()> {
+    no_dumps();
     let access = Access::from(a.file_group, a.file_mode.as_deref())?;
     // Read once, before anything else: a template that doesn't parse stops the agent at start.
     let outputs = outputs(&a)?;

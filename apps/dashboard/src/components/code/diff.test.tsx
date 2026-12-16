@@ -199,12 +199,15 @@ describe("DiffViewer: a link to a folded line", () => {
   it("shows every line of the file to open at an unchanged line the diff folds away", async () => {
     const text = Array.from({ length: 15 }, (_, i) => (i === 10 ? "ELEVEN" : `l${i + 1}`)).join("\n") + "\n";
     const blob = vi.spyOn(codeApi, "blob").mockResolvedValue({ bytes: new TextEncoder().encode(text), changeset: "cs_head" });
+    // Asked how big it is first: only a file small enough is read for one line.
+    const head = vi.spyOn(codeApi, "blobHead").mockResolvedValue({ size: text.length, changeset: "cs_head" });
     window.history.replaceState(null, "", `#diff-${encodeURIComponent(fileDiff().path)}:R3`);
     render(<DiffViewer lineLinks files={[fileDiff({ patch: "@@ -10,3 +10,3 @@\n l10\n-eleven\n+ELEVEN\n l12" })]} at={{ repo: "acme/web", rev: "cs_head" }} />);
     expect(await screen.findByText("l3")).toBeInTheDocument();
     expect(row("l3").className).toContain("bg-accent/10");
     expect(blob).toHaveBeenCalledTimes(1);
     blob.mockRestore();
+    head.mockRestore();
     window.history.replaceState(null, "", "#");
   });
 });

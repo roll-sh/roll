@@ -35,6 +35,7 @@ pub mod dls;
 pub mod invariant;
 pub mod jwt;
 pub mod mapping;
+pub mod named;
 pub mod opensearch;
 pub mod patterns;
 pub mod privileges;

@@ -204,6 +204,11 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   return { ...base, view: { kind: "code", info, text, tokens: lit?.tokens ?? null, outline: lit?.outline ?? [] } };
 }
 
+/** Whether `rev` names a branch, tag or changeset here: one history entry asked for (a cheap probe). */
+export async function readRevisionExists(code: CodeApi, repo: string, rev: string): Promise<boolean> {
+  return (await orNull(code.log(repo, { rev, limit: 1 }))) !== null;
+}
+
 export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {
   // A path's history follows its renames (`path` is where this page starts: the cursor's name).
   const page = await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined }));

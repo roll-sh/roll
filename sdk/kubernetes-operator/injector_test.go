@@ -390,7 +390,8 @@ func TestInjectorSharesFilesThroughTheGroupWhenContainersRunAsDifferentUsers(t *
 // Several templates: template.NAME and template-configmap.NAME each render to /run/roll/NAME
 // beside the pod's own template, through one projected volume the sidecar alone mounts (the
 // annotations' as downward API files, a ConfigMap's keys together), each named once on the agent's
-// command line. A file named twice, a bad name, an empty template and more than 32 are refused.
+// command line. A file named twice, a bad name, an empty template and more than 32 files (write's
+// too) are refused.
 func TestInjectorRendersSeveralTemplates(t *testing.T) {
 	in := &injector{cfg: testInjector}
 	load := func(edit func(ann map[string]any)) (map[string]any, admissionResponse) {
@@ -435,9 +436,16 @@ func TestInjectorRendersSeveralTemplates(t *testing.T) {
 	}
 
 	many := func(ann map[string]any) {
-		for i := 0; i < maxTemplates; i++ {
+		for i := 0; i < maxFiles; i++ {
 			ann[fmt.Sprintf("secrets.roll.sh/template.f%d", i)] = "{{ .A }}"
 		}
+	}
+	// write's file counts too: 32 named templates beside it are 33 files.
+	manyAndWrite := func(ann map[string]any) {
+		delete(ann, "secrets.roll.sh/template-configmap")
+		delete(ann, "secrets.roll.sh/template-output")
+		ann["secrets.roll.sh/write"] = "dotenv"
+		many(ann)
 	}
 	for _, c := range []struct {
 		edit func(ann map[string]any)
@@ -451,7 +459,8 @@ func TestInjectorRendersSeveralTemplates(t *testing.T) {
 		{func(ann map[string]any) { ann["secrets.roll.sh/template.agent-token"] = "{{ .A }}" }, "not agent-token"},
 		{func(ann map[string]any) { ann["secrets.roll.sh/template.x"] = "" }, "1 byte to 16 KiB"},
 		{func(ann map[string]any) { ann["secrets.roll.sh/template-configmap.x"] = "no-key" }, "NAME/KEY"},
-		{many, "33 templates: 32 at most"},
+		{many, "33 files for the agent to write"},
+		{manyAndWrite, "33 files for the agent to write"},
 	} {
 		if _, res := load(c.edit); res.Allowed || res.Patch != nil || !strings.Contains(res.Result.Message, c.says) {
 			t.Fatalf("wanted a refusal saying %q: %+v", c.says, res)

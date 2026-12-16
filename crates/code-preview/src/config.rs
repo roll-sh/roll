@@ -11,7 +11,8 @@
 //!
 //! [preview]
 //! image = "node:22"
-//! build = "pnpm i && pnpm build" # once per revision, kept as an image (optional)
+//! build = "npm ci && npm run build" # once per revision, kept and started from (optional)
+//! build_keeps = "tree"   # the build writes only inside the repo's tree (optional)
 //! run = "pnpm start --port $PORT"
 //! port = 3000
 //! health = "/healthz"    # ready only once this answers 2xx/3xx (optional)
@@ -143,6 +144,11 @@ pub struct PreviewSpec {
     /// Run once per revision before `run` (install, build), its result kept as an image a start
     /// runs `run` from (docs/previews.md, "Services"). None: `run` does everything at each start.
     pub build: Option<String>,
+    /// `build_keeps = "tree"`: the repo says its `build` writes only inside the repo's tree
+    /// (nothing installed in the image's own directories), so the tree is all a start needs of
+    /// it. A runtime that keeps only the tree (Fargate) keeps a build only then; one that keeps
+    /// the whole filesystem (Docker) doesn't read it.
+    pub build_in_tree: bool,
     pub run: String,
     pub port: u16,
     /// A path the service answers 2xx/3xx on once it works: a preview is ready only then.
@@ -172,7 +178,7 @@ pub struct PreviewSpec {
 }
 
 impl PreviewSpec {
-    /// `build` then `run` in one command, for a start that keeps no image (Fargate, roll code's
+    /// `build` then `run` in one command, for a start that keeps no build (Fargate without them, roll code's
     /// own previews): `run` alone without `build`.
     pub fn build_then_run(&self) -> String {
         build_then_run(self.build.as_deref(), &self.run)
@@ -347,6 +353,7 @@ struct RawPreview {
     dir: Option<String>,
     image: Option<String>,
     build: Option<String>,
+    build_keeps: Option<String>,
     run: Option<String>,
     port: Option<u16>,
     health: Option<String>,
@@ -378,6 +385,7 @@ impl RawPreview {
             || self.dir.is_some()
             || self.image.is_some()
             || self.build.is_some()
+            || self.build_keeps.is_some()
             || self.run.is_some()
             || self.port.is_some()
             || self.health.is_some()
@@ -550,6 +558,12 @@ fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
         name: p.name,
         dir: p.dir.map(|d| d.trim_end_matches('/').to_string()),
         image: image(at, img)?,
+        build_in_tree: match (p.build_keeps.as_deref(), p.build.is_some()) {
+            (None, _) => false,
+            (Some("tree"), true) => true,
+            (Some("tree"), false) => return Err(format!("{FILE} {at}: build_keeps says what build leaves, and there's no build")),
+            (Some(other), _) => return Err(format!("{FILE} {at}: build_keeps is \"tree\" (the build writes only inside the repo's tree), not {other:?}")),
+        },
         build: p.build.map(|b| command(at, "build", b)).transpose()?,
         run: run(at, cmd)?,
         port,
@@ -705,6 +719,13 @@ mod tests {
         assert!(!super::step_ok(&Step::Choose("#size".into(), 0)) && !super::step_ok(&Step::Choose("#size".into(), 501)), "options count from 1, 500 at most");
         assert_eq!(p.watch, ["web/**", "package.json"]);
         assert_eq!(p.build_then_run(), "{ pnpm i && pnpm build\n} && { pnpm start --port $PORT\n}", "a start that keeps no image builds first");
+        // `build_keeps = "tree"` is the repo's word that its build stays in its tree: only that
+        // value, and only beside a build.
+        assert!(!p.build_in_tree);
+        let keeps = |keys: &str| RollToml::parse(&format!("[preview]\nimage = \"node:22\"\nrun = \"npm start\"\nport = 3000\n{keys}")).map(|t| t.preview.unwrap().build_in_tree);
+        assert_eq!(keeps("build = \"npm ci\"\nbuild_keeps = \"tree\"\n"), Ok(true));
+        assert!(keeps("build = \"npm ci\"\nbuild_keeps = \"image\"\n").unwrap_err().contains("build_keeps is \"tree\""));
+        assert!(keeps("build_keeps = \"tree\"\n").unwrap_err().contains("there's no build"));
         assert!(super::watch_pattern_ok("web/**") && !super::watch_pattern_ok("!web/**") && !super::watch_pattern_ok(""));
     }
 

@@ -2495,7 +2495,12 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   whatever its URL asks (the operator's own connection isn't held). `mcp_require_grant` takes agents only as
   grants: the admin token, an admin's session and an open daemon get a 401 with OAuth's challenge at
   `/v1/mcp` (as Stripe's MCP server refuses full-access keys from 2027-01-11), so no agent connects
-  past these controls. A quiet call (a completion, `roll_find`'s lookups, an MCP Events
+  past these controls. The four hold roll code's own `/v1/code/mcp` too (docs/code/mcp.md, "The
+  deployment's policy"), read as `/v1/mcp` reads them: its owner tokens, bots' tokens and review
+  apps are held to lockdown and to reading as tokens are, what `agents_ask` covers is refused
+  (`403 agents_ask`, since that server has no approvals to wait on), and under `mcp_require_grant`
+  every caller there gets a 401 saying to connect to `/v1/mcp`, bots' turns included. The
+  operator's own token is held there only by `mcp_require_grant`, as at `/v1/mcp`. A quiet call (a completion, `roll_find`'s lookups, an MCP Events
   webhook delivery reading for its grant) that `agents_ask` covers is refused, nobody asked; only
   the credential guard's scan, whose answer reaches nobody, isn't held. `oauth_clients` lists the
   OAuth clients that may connect (empty: any): a host (`claude.ai`, `*.example.com`), an exact

@@ -81,9 +81,8 @@ describe("CodeLines: the blame gutter", () => {
     ]);
     expect(links[1]).toHaveAttribute("title", "Tune gamma\ngrace · cs_bbbbbbbbbbbb");
     expect(links[2]).toHaveAccessibleName("Blame before cs_bbbbbbbbbbbb");
-    // The message's `#12` leads to that pull request, the rest of it to the changeset.
-    expect(within(cells[1]).getByRole("link", { name: "#12" })).toHaveAttribute("href", "/acme/web/changes/12");
-    expect(within(cells[1]).getByRole("link", { name: "Start (" })).toHaveAttribute("href", "/acme/web/changeset/cs_aaaaaaaaaaaaaaaa");
+    // The message's `#12` leads to that pull request; the rest is text (the run's first line links its changeset).
+    expect(within(cells[1]).getAllByRole("link").map((a) => [a.textContent, a.getAttribute("href")])).toEqual([["#12", "/acme/web/changes/12"]]);
     // Runs alternate bands and get a divider (but not above the first line).
     expect(cells.map((td) => td.hasAttribute("data-band"))).toEqual([false, false, true, false, false, true]);
     expect(cells.map((td) => td.hasAttribute("data-run"))).toEqual([false, false, true, true, false, true]);

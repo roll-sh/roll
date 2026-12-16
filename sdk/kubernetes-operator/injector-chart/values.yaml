@@ -48,6 +48,14 @@ certManager:
   #  name: my-ca
   #  kind: ClusterIssuer
 
+# A ValidatingAdmissionPolicy refusing an ephemeral container (kubectl debug) that mounts the
+# agent's volumes or targets its container. Off by default: whoever may update
+# pods/ephemeralcontainers in a namespace can otherwise read what the agent serves there, as with
+# pods/exec (docs/secrets.md, "A Kubernetes injector"). Needs Kubernetes 1.30 or later, as the
+# injector does.
+ephemeralContainersPolicy:
+  enabled: false
+
 replicas: 1
 
 serviceAccount:

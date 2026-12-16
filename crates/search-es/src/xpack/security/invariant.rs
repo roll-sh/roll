@@ -26,6 +26,10 @@
 //! and `query_string` reach fields their text doesn't spell, and every earlier rule that
 //! listed what a restriction reads missed a path. A caller under a restriction changes none
 //! of it.
+//!
+//! The one place the names are asked for is the one exception ([`document_adds_fields`]): a
+//! field a restriction names doesn't get its type from a writer under a restriction
+//! ([`super::named`], whose list is closed: what it can't read names every field).
 
 use super::Principal;
 use super::dls::ReadSecurity;
@@ -60,7 +64,9 @@ tokio::task_local! {
 /// ([`crate::write::apply_dynamic_update`]). It is the one change of a mapping a caller under
 /// a restriction makes, and only as far as [`only_adds`] goes: the document adds fields, as
 /// the operator's mapping lets documents (`dynamic`, its dynamic templates), nothing that was
-/// mapped changes, and every name reads the field it read. Elasticsearch's own pattern for
+/// mapped changes, every name reads the field it read, and no field a restriction that
+/// reaches the index names is among them (but as the one type its literals say:
+/// [`pinned`]). Elasticsearch's own pattern for
 /// a shared index (a `set_security_user` pipeline, a role query on the field it sets) has its
 /// readers' first documents map the index. Any other update gets the whole rule: a route
 /// that forgot to say it is a document's is refused, never let through.
@@ -288,7 +294,7 @@ fn index_moved(a: &IndexMeta, b: &IndexMeta, adds_only: &dyn Fn(&IndexMeta, &Ind
         dialect: _,
     } = a;
     if !Arc::ptr_eq(mapping, &b.mapping) && **mapping != *b.mapping && !adds_only(a, b) {
-        return Some("changes the mapping (a document may add fields, where the mapping is dynamic; it changes no field that is mapped and no field a name reads)".into());
+        return Some(format!("{MAPPING} (a document may add fields, where the mapping is dynamic; it changes no field that is mapped and no field a name reads)"));
     }
     if let Some(k) = setting_moved(settings, &b.settings) {
         return Some(format!("sets [{k}]"));
@@ -688,8 +694,21 @@ fn made_alone(prev: &ClusterState, next: &ClusterState, made: &IndexMeta) -> Opt
 ///   doesn't go to a new leaf of a higher priority, no new runtime field takes a name an
 ///   indexed field answered to, and no indexed field appears under a runtime field's name.
 ///   Asked of the field tables the two mappings make, as a query resolves names.
-fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexMeta) -> EsResult<bool> {
+/// - **No field a restriction reaching the index names gets its type from the document**
+///   ([`super::named`]): what each such name reaches (the field it reads, by its own path, a
+///   field alias, a pass-through leaf's bare name or a `flattened` key; the leaves, aliases
+///   and runtime fields under it or that its pattern matches) is the same before and after.
+///   The first value of a field picks its type, and the type decides what the restriction
+///   compares: `text` where it says a number, a runtime `long` where it says a word, another
+///   pass-through object's leaf under a bare name. One case passes: a name every restriction
+///   uses only as a string of a `term` or `terms`, mapped as a plain `keyword` at its own
+///   path ([`pinned`]). A restriction this can't list the names of (`query_string`, a
+///   script) names every field.
+///
+/// `None` when it is; else what it does, in words for the refusal.
+fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexMeta, callers: &[ReadSecurity]) -> EsResult<Option<String>> {
     use crate::mapping::{Mapper, MapperRef, Mapping, ObjectMapper};
+    const CHANGES: &str = "changes the mapping (a document may add fields, where the mapping is dynamic; it changes no field that is mapped and no field a name reads)";
     let (before, after) = (&was.mapping, &now.mapping);
     let bare = |m: &Mapping| {
         let mut m = m.clone();
@@ -698,7 +717,7 @@ fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexM
         m
     };
     if bare(before) != bare(after) {
-        return Ok(false);
+        return Ok(Some(CHANGES.into()));
     }
     fn kept(before: &ObjectMapper, after: &ObjectMapper) -> bool {
         before.children.iter().all(|(k, was)| match (was, after.children.get(k)) {
@@ -716,14 +735,14 @@ fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexM
         })
     }
     if !kept(&before.root, &after.root) || !before.runtime.iter().all(|(k, rf)| after.runtime.get(k) == Some(rf)) {
-        return Ok(false);
+        return Ok(Some(CHANGES.into()));
     }
     let copies_into_mapped = after.field_paths().into_iter().any(|(path, m)| match m {
         MapperRef::Field(f) if before.lookup(&path).is_none() => f.copy_to.iter().any(|t| matches!(before.lookup(t), Some(MapperRef::Field(_)))),
         _ => false,
     });
     if copies_into_mapped {
-        return Ok(false);
+        return Ok(Some(CHANGES.into()));
     }
     let table = |idx: &IndexMeta| -> EsResult<crate::engine::fields::FieldTable> {
         let analysis = Arc::new(cluster.index_analysis(st, idx)?);
@@ -733,7 +752,7 @@ fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexM
     let reads = |t: &crate::engine::fields::FieldTable, n: &str| t.get(n).map(|f| f.name.clone()).or_else(|| t.keyed(n).map(|f| f.name.clone()));
     // Every name a field answered to.
     if t0.fields.keys().chain(t0.aliases.keys()).any(|n| reads(&t0, n) != reads(&t1, n)) {
-        return Ok(false);
+        return Ok(Some(CHANGES.into()));
     }
     // A runtime field's name, old or new (a composite's sub-fields too): the same indexed
     // field under it as before, or none.
@@ -746,7 +765,105 @@ fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexM
             })
             .collect()
     };
-    Ok(runtime_names(after).iter().all(|n| reads(&t0, n) == reads(&t1, n) && (before.runtime_answers(n) || reads(&t0, n).is_none())))
+    let (runtime0, runtime1) = (runtime_names(before), runtime_names(after));
+    if !runtime1.iter().all(|n| reads(&t0, n) == reads(&t1, n) && (before.runtime_answers(n) || reads(&t0, n).is_none())) {
+        return Ok(Some(CHANGES.into()));
+    }
+    // What the restrictions reaching the index name.
+    let named = super::named::reaching(cluster, st, was, callers);
+    if let Some(what) = &named.every {
+        return Ok(Some(format!(
+            "adds fields to the mapping, and a document restriction that reaches the index holds {what}, whose fields can't be listed: under it a document maps a field only for a writer that reads every document of the index"
+        )));
+    }
+    // What a name reaches in a mapping: the field it reads, and every field, alias, object
+    // and runtime field under it or that it matches as a pattern.
+    let reached = |t: &crate::engine::fields::FieldTable, runtime: &[String], name: &str| -> std::collections::BTreeSet<String> {
+        let under = format!("{name}.");
+        let pattern = name.contains('*');
+        let hit = |k: &str| k == name || k.starts_with(&under) || (pattern && crate::xcontent::filter::glob_match(name, k));
+        let mut out: std::collections::BTreeSet<String> = t.fields.keys().chain(t.aliases.keys()).chain(t.objects.keys()).filter(|k| hit(k)).cloned().collect();
+        out.extend(runtime.iter().filter(|k| hit(k)).map(|k| format!("runtime {k}")));
+        out.extend(reads(t, name).map(|f| format!("reads {f}")));
+        out
+    };
+    let ctx = now.mapping_ctx();
+    for (name, string_term) in &named.names {
+        let (r0, r1) = (reached(&t0, &runtime0, name), reached(&t1, &runtime1, name));
+        if r0 == r1 {
+            continue;
+        }
+        // Its one type: nothing answered to the name, and now a plain `keyword` at its own
+        // path does, alone.
+        let as_its_literals_say = *string_term
+            && r0.is_empty()
+            && pins(&ctx)
+            && matches!(after.lookup(name), Some(MapperRef::Field(f)) if plain_keyword(f, &ctx))
+            && r1 == std::collections::BTreeSet::from([name.clone(), format!("reads {name}")]);
+        if !as_its_literals_say {
+            let new = r1.difference(&r0).next().cloned().unwrap_or_else(|| name.clone());
+            return Ok(Some(format!(
+                "maps [{}], and a document restriction that reaches the index names [{name}]: a field a restriction names gets its type from a caller that reads every document of the index (a name restrictions use only as a string of a term or terms query is mapped as a plain keyword by anyone)",
+                new.strip_prefix("runtime ").or(new.strip_prefix("reads ")).unwrap_or(&new)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a field the index maps as a plain `keyword` keeps every value: no index-wide
+/// `ignore_above` (a logs index has one), under which a long value is dropped and a `term`
+/// for it finds nothing.
+fn pins(ctx: &crate::mapping::MappingCtx) -> bool {
+    ctx.ignore_above == i32::MAX as i64
+}
+
+/// A `keyword` with no parameter, multi-field or `copy_to`: every value is one term, whole.
+fn plain_keyword(f: &crate::mapping::FieldMapper, ctx: &crate::mapping::MappingCtx) -> bool {
+    f.ty == "keyword" && f.to_value(ctx, false) == crate::obj! { "type" => "keyword" }
+}
+
+/// A document's dynamic mapping update as its writer may make it
+/// ([`crate::write::apply_dynamic_update`]). For a writer under a document restriction on
+/// the index, a new field that restrictions reaching the index name **only as a string of a
+/// `term` or `terms`** is mapped as a plain `keyword`, whatever its first value would have
+/// made it (`text` with a `keyword` sub-field, a `long`): the literal says the type, so the
+/// field has it whoever writes first, and every later value is compared whole. That is
+/// Elasticsearch's shared index (a `set_security_user` pipeline, a role query on the field it
+/// sets, the readers' own first documents), with one difference: the field is a `keyword`
+/// where Elasticsearch maps `text`. Every other field a restriction names is refused by
+/// [`only_adds`], which checks this one too. For any other writer the update is returned as
+/// it is.
+pub fn pinned(cluster: &Cluster, st: &Arc<ClusterState>, idx: &IndexMeta, mut update: crate::mapping::Mapping) -> crate::mapping::Mapping {
+    use crate::mapping::{FieldMapper, Mapper, ObjectMapper};
+    let Some(chain) = CALLERS.try_with(Arc::clone).ok().filter(|c| !c.is_empty()) else { return update };
+    let callers: Vec<ReadSecurity> = chain.iter().filter_map(|l| ReadSecurity::of_principal(cluster, st.clone(), &l.principal, &l.action)).collect();
+    let reach = super::named::reach(st, idx);
+    let ctx = idx.mapping_ctx();
+    if !callers.iter().any(|c| restricted_on(c, &reach)) || !pins(&ctx) {
+        return update;
+    }
+    let named = super::named::reaching(cluster, st, idx, &callers);
+    let Some(def) = crate::mapping::types::lookup("keyword").filter(|_| named.every.is_none()) else { return update };
+    let keyword: crate::json::Map = [("type".to_string(), crate::json::Value::from("keyword"))].into_iter().collect();
+    fn walk(o: &mut ObjectMapper, prefix: &str, pin: &dyn Fn(&str, &str) -> Option<FieldMapper>) {
+        for (k, child) in o.children.iter_mut() {
+            let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+            match child {
+                Mapper::Object(inner) => crate::stack::maybe_grow(|| walk(inner, &path, pin)),
+                Mapper::Field(_) => {
+                    if let Some(f) = pin(&path, k) {
+                        *child = Mapper::Field(f);
+                    }
+                }
+                Mapper::Alias(_) => {}
+            }
+        }
+    }
+    walk(&mut update.root, "", &|path, name| {
+        (named.names.get(path) == Some(&true) && idx.mapping.lookup(path).is_none()).then(|| FieldMapper::parse(name, def, &keyword, &ctx, false).ok()).flatten()
+    });
+    update
 }
 
 /// Whether `caller` reads an index reached by one of `names` under a document restriction:
@@ -765,13 +882,25 @@ pub fn check(cluster: &Cluster, prev: &Arc<ClusterState>, next: &ClusterState) -
     let known = std::cell::OnceCell::new();
     let callers = || -> &Vec<ReadSecurity> { known.get_or_init(|| chain.iter().filter_map(|l| ReadSecurity::of_principal(cluster, prev.clone(), &l.principal, &l.action)).collect()) };
     let document = DOCUMENT.try_with(|_| ()).is_ok();
+    // Why a document's added fields were refused, for the refusal's words.
+    let why = std::cell::RefCell::new(None::<String>);
     let moves = Moves::between(
         prev,
         next,
         &|names| callers().iter().any(|c| restricted_on(c, names)),
         &|made| made_alone(prev, next, made),
         // A failure to tell is a refusal.
-        &|was, now| document && only_adds(cluster, prev, was, now).unwrap_or(false),
+        &|was, now| {
+            document
+                && match only_adds(cluster, prev, was, now, callers()) {
+                    Ok(None) => true,
+                    Ok(Some(what)) => {
+                        *why.borrow_mut() = Some(what);
+                        false
+                    }
+                    Err(_) => false,
+                }
+        },
     );
     if moves.is_empty() {
         return Ok(());
@@ -797,11 +926,14 @@ pub fn check(cluster: &Cluster, prev: &Arc<ClusterState>, next: &ClusterState) -
     match moves.indices.iter().find(|(names, _)| callers.iter().any(|c| restricted_on(c, names))) {
         Some((names, what)) => Err(EsError::security(
             403,
-            format!("this request {what} on [{}], whose documents a caller it is made for reads under a document restriction (a role's query, a filtered alias): {RULE}", names.first().map(String::as_str).unwrap_or_default()),
+            format!("this request {} on [{}], whose documents a caller it is made for reads under a document restriction (a role's query, a filtered alias): {RULE}", why.borrow().as_deref().filter(|_| what.starts_with(MAPPING)).unwrap_or(what), names.first().map(String::as_str).unwrap_or_default()),
         )),
         None => Ok(()),
     }
 }
+
+/// How the refusal of a mapping change starts ([`index_moved`]).
+const MAPPING: &str = "changes the mapping";
 
 const RULE: &str = "what a restriction can read (a mapping, a setting its queries or its documents' indexing read, an alias, a template, a pipeline) is changed only by a caller that reads every document of the index";
 
