@@ -161,7 +161,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `queue_status` | the merge queue | `GET /repos/{r}/queue` |
 | `enqueue_change`, `dequeue_change` | put a change in the merge queue (a lane; blocked is an outcome, as with `land`), or take it out | `POST`/`DELETE /changes/{id}/enqueue` |
 | `set_change_lane` | move a queued change to the other lane, keeping its place in time | `PATCH /changes/{id}/enqueue` |
-| `close_change` | close a change without landing it (it can't be reopened: `destructiveHint`) | `POST /changes/{id}/close` |
+| `close_change` | close a change without landing it (a person reopens it from its page: `destructiveHint`) | `POST /changes/{id}/close` |
 | `report_check` | a check's result on a change, from CI outside roll | `POST /changes/{id}/checks` |
 | `set_commit_status` | a commit status on a revision (GitHub's statuses) | `POST /repos/{r}/statuses/{rev}` |
 | `get_commit_statuses` | a revision's combined state and each context's latest status | `GET /repos/{r}/statuses/{rev}` |
