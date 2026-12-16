@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from "@tanstack/react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +15,7 @@ vi.mock("@/lib/bots-team", async (orig) => ({ ...(await orig()), useTeamFollow: 
 const { Link } = await import("@/components/link");
 const { PanelLinks, panelViewOf, resetTeammatePanel, teammatePanel, useHostsPanel } = await import("@/lib/bots-panel");
 const { TeammateHost } = await import("./teammate-host");
+const { TeammateResize } = await import("./teammate-resize");
 
 /** A page in its frame, as `AppShell` hosts the panel (each page mounts a frame of its own). */
 function Page({ name }: { name: string }) {
@@ -46,6 +47,31 @@ function app(at: string) {
 beforeEach(() => resetTeammatePanel());
 
 describe("the teammate panel", () => {
+  it("remembers a drag across closing, also resizes from the keyboard and resets", () => {
+    const first = render(<TeammateResize />);
+    const grip = () => screen.getByRole("separator", { name: "Resize teammate panel" });
+    const value = () => Number(grip().getAttribute("aria-valuenow"));
+    const initial = value();
+    grip().setPointerCapture = vi.fn();
+    fireEvent.pointerDown(grip(), { pointerId: 1, clientX: 500, button: 0 });
+    fireEvent.pointerMove(grip(), { pointerId: 1, clientX: 440 });
+    fireEvent.pointerUp(grip(), { pointerId: 1, clientX: 440 });
+    expect(value()).toBe(initial + 60);
+    fireEvent.pointerDown(grip(), { pointerId: 2, clientX: 440, button: 0 });
+    fireEvent.pointerMove(grip(), { pointerId: 2, clientX: 600 });
+    fireEvent.pointerCancel(grip(), { pointerId: 2 });
+    expect(value()).toBe(initial + 60);
+    first.unmount();
+    render(<TeammateResize />);
+    expect(value()).toBe(initial + 60);
+    fireEvent.keyDown(grip(), { key: "ArrowRight" });
+    expect(value()).toBeLessThan(initial + 60);
+    fireEvent.keyDown(grip(), { key: "End" });
+    expect(value()).toBe(Number(grip().getAttribute("aria-valuemax")));
+    fireEvent.doubleClick(grip());
+    expect(value()).toBe(initial);
+  });
+
   it("opens on a bot from a link without leaving the page, and stays open on it across pages", async () => {
     const router = app("/a");
     await userEvent.click(await screen.findByRole("link", { name: "Rev" }));

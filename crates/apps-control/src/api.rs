@@ -34,7 +34,7 @@ impl IntoResponse for Error {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Error::Forbidden(_) | Error::StepUpRequired(_) => StatusCode::FORBIDDEN,
+            Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) => StatusCode::FORBIDDEN,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::TooSoon(..) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -47,6 +47,7 @@ impl IntoResponse for Error {
         match &self {
             Error::Refused(code, _) => body["code"] = json!(code.as_str()),
             Error::StepUpRequired(_) => body["code"] = json!("step_up_required"),
+            Error::NotAPerson(_) => body["code"] = json!(roll_auth::person_only::CODE),
             _ => {}
         }
         let mut r = (status, Json(body)).into_response();
@@ -703,7 +704,9 @@ async fn get_service(State(apps): S, Path(id): Path<String>) -> R {
 async fn patch_service(State(apps): S, Path(id): Path<String>, ext: Extensions, b: Bytes) -> R {
     let b = body(&b)?;
     crate::mcp_env::may_make(&ext, b["name"].as_str().unwrap_or_default())?;
-    let s = apps.patch_service(&id, b, actor(&ext)).await?;
+    let reveals = |on: &roll_auth::scope::Resource| may(&ext, on, roll_auth::scope::Action::Reveal);
+    let gate = crate::ProductionCode { fresh: need_fresh(&ext, "changing the code production runs"), reveals: &reveals, who: asker(&ext) };
+    let s = apps.patch_service(&id, b, actor(&ext), gate).await?;
     apps.settings_changed();
     ok(s)
 }
@@ -889,9 +892,10 @@ fn download_stale(d: crate::template_stream::Download, f: crate::template_data::
 }
 
 /// Whose history `…/template/history` is: the signed-in person, or the one whose own token it is,
-/// never a name in the request (an admin reads only their own). Anyone else keeps none: 400.
+/// never a name in the request (an admin reads only their own). Anyone else keeps none: 403
+/// `not_a_person`, as rolld's gate answers a grant with no person first (the catalogue's row).
 fn history_person(ext: &Extensions) -> Result<String, Error> {
-    opener(ext).ok_or_else(|| Error::BadRequest("no person: …/template/history is a person's own recent queries (sign in, or use your own token); a token of no one's keeps none".into()))
+    opener(ext).ok_or(Error::NotAPerson(roll_auth::person_only::QUERY_HISTORY))
 }
 
 /// `GET …/template/history`: the caller's own last runs in the environment, newest first, with
@@ -1460,17 +1464,26 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     // Code from outside the service's own source (a tree or an image uploaded, an image the caller
     // names) runs with the environment's values, as an exec's command does: asked the same. The
-    // repo's own revisions and the service's own image are a plain deploy.
-    let outside = match ct {
-        c if c.starts_with("application/gzip") || c.starts_with("application/x-gzip") || c.starts_with("application/x-docker-image") => true,
-        _ => match serde_json::from_slice::<Value>(&b).ok().and_then(|v| v.get("image").and_then(Value::as_str).map(str::to_string)) {
+    // service's own image, and the head of the branch the environment follows, are a plain deploy.
+    let archive = ct.starts_with("application/gzip") || ct.starts_with("application/x-gzip") || ct.starts_with("application/x-docker-image");
+    let json = if archive { None } else { serde_json::from_slice::<Value>(&b).ok() };
+    let outside = archive
+        || match json.as_ref().and_then(|v| v.get("image")).and_then(Value::as_str) {
             Some(img) => !matches!(apps.service(&id).await?.source, crate::model::Source::Image { image } if image == img),
             None => false,
-        },
-    };
+        };
     if outside {
         need_fresh_on(&ext, &env, "deploying code from outside the service's source into production")?;
         apps.check_secret_reveal_if_there(&id, &env, asker(&ext)).await?;
+    }
+    // On production, another revision than the head of its branch (any other branch, tag or
+    // commit) never went through what lands there: changing the code production runs (review 30,
+    // finding 1).
+    if env == crate::model::PRODUCTION
+        && let Some(rev) = json.as_ref().and_then(|v| v.get("revision")).and_then(Value::as_str).filter(|r| !r.is_empty())
+        && !apps.is_branch_head(&id, &env, rev).await
+    {
+        check_production_code(&apps, &ext, &id, "deploying another revision than its branch's head into production").await?;
     }
     let moved = apps.move_variables(&id, &env, asker(&ext), actor.clone(), true).await?;
     let key = match headers.get("idempotency-key") {
@@ -1983,6 +1996,14 @@ fn need_fresh(ext: &Extensions, what: &str) -> Result<(), Error> {
     }
 }
 
+/// [`Apps::check_production_code`] for this request: a fresh session, `reveal` on production too
+/// (`Grant::allows`), and roll secrets' reveal rule there.
+async fn check_production_code(apps: &Arc<Apps>, ext: &Extensions, id: &str, what: &str) -> Result<(), Error> {
+    let project = apps.service(id).await?.project;
+    let reveals = |on: &roll_auth::scope::Resource| may(ext, on, roll_auth::scope::Action::Reveal);
+    apps.check_production_code(&project, id, crate::ProductionCode { fresh: need_fresh(ext, what), reveals: &reveals, who: asker(ext) }).await
+}
+
 /// [`need_fresh`] where `env` is production: whatever reads its values or opens a way into it (a
 /// shell, an exec, its files, a tunnel, a sandbox, a job's output, its image, its registry login,
 /// a restore of its backup), mints a credential for it (a deploy hook, a rotation), deletes it or
@@ -1995,7 +2016,8 @@ fn need_fresh_on(ext: &Extensions, env: &str, what: &str) -> Result<(), Error> {
 /// answered): fewer approvals, a freeze lifted or changed, its visitors' access changed at all (a
 /// new token, password, sign-in or bypass secret is a new way in; `null` none), its address
 /// allowlist widened or its firewall changed but for deny rules added, deploys no longer waiting
-/// for CI, or egress opened. A stale session does none of these on production. (`untrusted` is a
+/// for CI, egress opened, or its visitors mirrored or split to another environment (set, moved, or
+/// a larger share). A stale session does none of these on production. (`untrusted` is a
 /// `pv-` environment's and the operator's only, so never production's.)
 fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
@@ -2031,6 +2053,20 @@ fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     }
     if put.get("wait_for_ci") == Some(&Value::Bool(false)) && before.get("wait_for_ci") == Some(&Value::Bool(true)) {
         return Some("letting production deploy without waiting for CI");
+    }
+    // Its visitors' requests sent to another environment (review 30, finding 5): set, moved to
+    // another target, or a larger share. Fewer or none isn't asked.
+    let widened = |k: &str| {
+        put.get(k).filter(|p| !p.is_null()).is_some_and(|p| {
+            let old = before.get(k).filter(|o| !o.is_null());
+            old.is_none_or(|o| o["environment"] != p["environment"] || n(p.get("percent")) > n(o.get("percent")))
+        })
+    };
+    if widened("mirror") {
+        return Some("mirroring production's visitors to another environment");
+    }
+    if widened("split") {
+        return Some("splitting production's visitors to another environment");
     }
     let closed = |v: Option<&Value>| v.and_then(|e| e.get("mode")).and_then(Value::as_str) == Some("roll");
     if put.get("egress").is_some() && closed(before.get("egress")) && !closed(put.get("egress")) {
@@ -2267,7 +2303,17 @@ async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, 
 async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
     let o = with_override(body(&b)?, &headers)?;
     // Production's image (what its build baked in) elsewhere, as exporting it is.
-    need_fresh_on(&ext, o.get("from").and_then(Value::as_str).unwrap_or(""), "promoting production's image")?;
+    let from = o.get("from").and_then(Value::as_str).unwrap_or("");
+    need_fresh_on(&ext, from, "promoting production's image")?;
+    // Its image is `from`'s to reveal (review 30, finding 2): the second environment inside the
+    // request, as rolld's gate would decide it, and roll secrets' reveal rule there. Asked of
+    // every promote, staging → production too: an image holds what its build baked in.
+    if !from.is_empty() && from != env {
+        if !apps.allowed_on(&id, from, |on| may(&ext, on, roll_auth::scope::Action::Reveal)).await? {
+            return Err(Error::Forbidden(format!("promoting copies {from}'s image here, and what its build baked in: it needs reveal on {from}")));
+        }
+        apps.check_secret_reveal(&id, from, asker(&ext)).await?;
+    }
     let d = apps.promote(&id, &env, o, actor(&ext)).await?;
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
@@ -2509,7 +2555,7 @@ async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)
     // Names only: a value never reaches the trail.
     let set: Vec<String> = change["set"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     let entry = Audit::service("variables", &id, &env, actor(&ext), json!({ "set": set, "unset": change["unset"], "seal": change["seal"] }));
-    let deploys = apps.deploys_with(&id, &env, |on| may(&ext, on, roll_auth::scope::Action::Deploy)).await?;
+    let deploys = apps.allowed_on(&id, &env, |on| may(&ext, on, roll_auth::scope::Action::Deploy)).await?;
     let v = apps.audit_change(entry, apps.change_variables(&id, &env, change.clone(), Some(asker(&ext)), deploys)).await?;
     apps.settings_changed();
     ok(v)

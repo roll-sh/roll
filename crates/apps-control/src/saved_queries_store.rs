@@ -23,7 +23,7 @@ fn result_aad(service: &str, env: &str, saved: &str, link: &str, source: &str) -
     format!("query-result:{service}/{env}/{saved}/{link}{}", aad_suffix(source))
 }
 
-const LINK_COLUMNS: &str = "id, saved, created_at, expires_at, created_by, reads, last_read_at, max_age, stale_from";
+const LINK_COLUMNS: &str = "id, saved, created_at, expires_at, created_by, reads, last_read_at, max_age, stale_from, stopped_at, stopped_reason, stopped_told_at";
 
 fn link_row_at(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<QueryLink> {
     Ok(QueryLink {
@@ -36,6 +36,9 @@ fn link_row_at(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<QueryLink> 
         last_read_at: r.get(at + 6)?,
         max_age: r.get(at + 7)?,
         stale_from: r.get(at + 8)?,
+        stopped_at: r.get(at + 9)?,
+        stopped_reason: r.get(at + 10)?,
+        stopped_told_at: r.get(at + 11)?,
     })
 }
 
@@ -202,7 +205,7 @@ impl Store {
             )?;
             Ok(())
         })?;
-        Ok(QueryLink { id, saved: saved.into(), created_at: now, expires_at, created_by: by.map(str::to_string), reads: 0, last_read_at: None, max_age, stale_from: None })
+        Ok(QueryLink { id, saved: saved.into(), created_at: now, expires_at, created_by: by.map(str::to_string), reads: 0, last_read_at: None, max_age, stale_from: None, stopped_at: None, stopped_reason: None, stopped_told_at: None })
     }
 
     /// A saved query's links that haven't expired, newest first.
@@ -244,6 +247,35 @@ impl Store {
     pub fn query_link_read(&self, id: &str, stale_from: Option<i64>) -> Result<()> {
         let now = self.now()?;
         self.execute("UPDATE query_links SET reads = reads + 1, last_read_at = ?, stale_from = ? WHERE id = ?", params![now, stale_from, id])?;
+        Ok(())
+    }
+
+    /// Link `id` of `service` stopped reading for its maker (`reason`, [`crate::template_saved::Stopped`]):
+    /// marked so since the first time, and, when its maker wasn't told in the last `every`
+    /// milliseconds, a `data.link_stopped` event for the project's notification targets in the
+    /// same write, `data` with the saved query's name. Whether it told them.
+    pub fn query_link_stopped(&self, service: &str, env: &str, id: &str, reason: &str, every: i64, mut data: serde_json::Value) -> Result<bool> {
+        let now = self.now()?;
+        self.write(|c| {
+            let told = c.execute(
+                "UPDATE query_links SET stopped_at = COALESCE(stopped_at, ?), stopped_reason = ?, stopped_told_at = ? WHERE service = ? AND id = ? AND (stopped_told_at IS NULL OR stopped_told_at <= ?)",
+                params![now, reason, now, service, id, now - every],
+            )? > 0;
+            if !told {
+                c.execute("UPDATE query_links SET stopped_at = COALESCE(stopped_at, ?), stopped_reason = ? WHERE service = ? AND id = ?", params![now, reason, service, id])?;
+                return Ok::<_, Error>(false);
+            }
+            let name: Option<String> = c.query_row("SELECT q.name FROM saved_queries q JOIN query_links l ON l.service = q.service AND l.env = q.env AND l.saved = q.id WHERE l.service = ? AND l.id = ?", [service, id], |r| r.get(0)).optional()?;
+            data["name"] = serde_json::json!(name);
+            insert_event(c, now, "data.link_stopped", service, env, None, &data)?;
+            Ok(true)
+        })
+    }
+
+    /// Link `id` of `service` reads for its maker again: no longer stopped (when they were told
+    /// stays, so a maker whose rights come and go hears it once a day at most).
+    pub fn query_link_reads_again(&self, service: &str, id: &str) -> Result<()> {
+        self.execute("UPDATE query_links SET stopped_at = NULL, stopped_reason = NULL WHERE service = ? AND id = ? AND stopped_at IS NOT NULL", [service, id])?;
         Ok(())
     }
 

@@ -297,16 +297,15 @@ async fn chat_past_its_limits_is_refused() {
     let reader = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("r:reader-pass-1"));
     assert_eq!(call_with(&c, Some(&reader), "POST", "/_roll/chat/tight/_answer", ask).await.0, 200);
     refused(Some(&reader), "tight").await;
-    // Its keys pay from the same turns, a key one of its keys made too (whose realm reads
-    // `_es_api_key`).
-    let mint = async |auth: &str| {
-        let (s, v, _, _) = call_with(&c, Some(auth), "POST", "/_security/api_key", r#"{"name":"k"}"#).await;
-        assert_eq!(s, 200, "{v:?}");
-        format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap())
-    };
-    let key = mint(&reader).await;
-    let derived = mint(&key).await;
-    refused(Some(&derived), "tight").await;
+    // Its keys pay from the same turns. A key makes no key (400, as on Elasticsearch), so
+    // there is no key of a key to pay from them until keys made by keys carry their makers'
+    // limits (review 4 of #2796, H1).
+    let (s, v, _, _) = call_with(&c, Some(&reader), "POST", "/_security/api_key", r#"{"name":"k"}"#).await;
+    assert_eq!(s, 200, "{v:?}");
+    let key = format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap());
+    refused(Some(&key), "tight").await;
+    let (s, v, _, _) = call_with(&c, Some(&key), "POST", "/_security/api_key", r#"{"name":"k"}"#).await;
+    assert!(s == 400 && format!("{v:?}").contains("creating derived api keys"), "a key making a key: {s} {v:?}");
 
     // Every profile has a day of tokens: 1M by default, or what it says.
     let (_, v, _) = call(&c, "GET", "/_roll/chat/help", "").await;

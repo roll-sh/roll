@@ -709,6 +709,12 @@ async fn command(
     Body(b): Body,
 ) -> Result<Response> {
     let o = drivable(&code, &caller, &owner)?;
+    // The wire's default for a person is full_access. Give agent callers a usable
+    // default while keeping explicit requests subject to the same policy below.
+    let mut b = b;
+    if caller.agent().is_some() && b["command"]["type"] == "thread.create" && b["command"].get("runtime_mode").is_none() {
+        b["command"]["runtime_mode"] = json!("auto_edit");
+    }
     let mut req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
     if req.id.trim().is_empty() || req.id.len() > 128 {
         return Err(Error::Invalid("id must be 1 to 128 characters".into()));

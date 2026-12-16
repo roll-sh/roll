@@ -45,8 +45,18 @@ export function useFollowEnd(end: RefObject<HTMLElement | null>, change: unknown
       last = m.top;
     };
     target.addEventListener("scroll", on, { passive: true });
-    return () => target.removeEventListener("scroll", on);
-  }, [end]);
+    // Narrowing the chat reflows old messages. Keep the latest one in sight only for
+    // readers already at the bottom, without interrupting a smooth scroll on each token.
+    const root = box.current;
+    const size = new ResizeObserver(() => {
+      if (root && pinned.current) root.scrollTop = root.scrollHeight;
+    });
+    if (start && root) size.observe(root);
+    return () => {
+      target.removeEventListener("scroll", on);
+      size.disconnect();
+    };
+  }, [end, start]);
   useLayoutEffect(() => {
     if (hold) pinned.current = false;
   }, [hold]);

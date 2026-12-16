@@ -74,11 +74,19 @@ fn target(code: &Code, caller: &Caller, kind: &'static str, id: &str, cid: Optio
     match cid {
         None => Ok(Target { repo, kind, id: sid }),
         Some(cid) => {
-            let found: Vec<i64> = code.db.sql().query(
+            let mut found: Vec<i64> = code.db.sql().query(
                 "SELECT 1 FROM comments WHERE id = ? AND subject_kind = ? AND subject_id = ? AND tracking = 0",
                 params![cid, kind, sid],
                 |r| r.get(0),
             )?;
+            // A pull request's comments on its lines (its threads') are its comments too.
+            if found.is_empty() && kind == "change" {
+                found = code.db.sql().query(
+                    "SELECT 1 FROM review_comments rc JOIN review_threads t ON t.id = rc.thread_id WHERE rc.id = ? AND t.change_id = ? AND rc.deleted = 0",
+                    params![cid, sid],
+                    |r| r.get(0),
+                )?;
+            }
             if found.is_empty() {
                 return Err(Error::NotFound(format!("comment {cid}")));
             }
@@ -143,8 +151,19 @@ fn list(code: &Code, caller: &Caller, kind: &'static str, id: &str) -> Result<Js
         params![kind, sid],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    // And on its threads' comments (a pull request's comments on its lines).
+    let on_lines: Vec<(String, String, String)> = if kind == "change" {
+        code.db.sql().query(
+            "SELECT r.subject_id, r.emoji, r.owner_id FROM reactions r JOIN review_comments rc ON rc.id = r.subject_id \
+             JOIN review_threads t ON t.id = rc.thread_id WHERE r.subject_kind = 'comment' AND t.change_id = ? ORDER BY r.at, r.owner_id",
+            [&sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+    } else {
+        Vec::new()
+    };
     let mut per: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (cid, emoji, owner) in on_comments {
+    for (cid, emoji, owner) in on_comments.into_iter().chain(on_lines) {
         per.entry(cid).or_default().push((emoji, owner));
     }
     let mut names = HashMap::new();
