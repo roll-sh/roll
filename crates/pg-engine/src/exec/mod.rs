@@ -904,17 +904,23 @@ pub struct InstrNode {
     /// This loop: rows so far and seconds spent.
     rows: u64,
     spent: f64,
+    /// Whether this loop has called it: a loop is counted at the node's first call in it, as
+    /// PostgreSQL's InstrStartNode / InstrEndLoop count one only for a node called, so a node
+    /// opened and never read (a hash join's outer side over an empty inner side, a Limit 0's
+    /// input, an InitPlan never needed) shows "never executed". (Every rescan here opens the
+    /// node again: `Node::rescan` isn't forwarded, so a wrap is a loop's start.)
+    called: bool,
 }
 
 impl InstrNode {
     pub fn wrap(inner: BoxNode, key: usize, instr: Rc<Instr>) -> BoxNode {
-        instr.update(key, |s| s.loops += 1);
         Box::new(InstrNode {
             inner,
             key,
             instr,
             rows: 0,
             spent: 0.0,
+            called: false,
         })
     }
 }
@@ -962,7 +968,9 @@ impl Node for InstrNode {
             self.rows += 1;
         }
         let (spent, has) = (self.spent, r.is_some());
+        let loop_start = !std::mem::replace(&mut self.called, true);
         self.instr.update(self.key, |s| {
+            s.loops += loop_start as u64;
             s.total += t;
             if first {
                 s.startup += spent;
