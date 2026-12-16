@@ -2200,6 +2200,19 @@ impl<'a> ExecCtx<'a> {
     }
 }
 
+thread_local! {
+    /// The rows `collect` has returned on this thread: plans run to their end with every row
+    /// held.
+    static COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Testing: how many rows `collect` has held and returned on this thread (a node that reads
+/// an input as it comes adds none).
+#[doc(hidden)]
+pub fn rows_collected_for_test() -> usize {
+    COLLECTED.with(|n| n.get())
+}
+
 /// Run a plan to completion (as a statement of its own when none runs in `ctx`).
 pub fn collect(plan: &Arc<Plan>, ctx: &ExecCtx, limit: Option<usize>) -> Result<Vec<Row>> {
     let run = || ctx.statement(|| {
@@ -2215,6 +2228,7 @@ pub fn collect(plan: &Arc<Plan>, ctx: &ExecCtx, limit: Option<usize>) -> Result<
                 break;
             }
         }
+        COLLECTED.with(|n| n.set(n.get() + out.len()));
         Ok(out)
     });
     // A materialized SQL-function call ends its executor before returning its value.
