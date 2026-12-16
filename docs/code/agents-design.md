@@ -123,6 +123,10 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
 - **Machine cards:** the system line and a sandbox's month are `data-detail`; providers show at
   most three chips and a mono "+N" chip (any needing a login always shows); then the folded
   projects line and, when an agent can't run there, the setup panel.
+- **A bot's sandbox** puts its face, name, bot chip, activity and Chat link first. Keep
+  questions, plans, prompts and command arguments in the chat. The machine name and power
+  state sit above the rates and usage. Idle sleep closes the face's eyes. The toolbar still
+  has the machine's actions.
 - **Tools:** `HoverActions` is a floating glass toolbar over the card's top-right corner. It
   appears on hover and on focus; on a touch screen on the card that was tapped (or is open), counter-
   scaled by the canvas's `--zoom` so it stays a finger's size (about 36px). It takes no room in the card, so names never

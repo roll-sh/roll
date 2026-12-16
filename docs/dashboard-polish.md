@@ -2736,6 +2736,34 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   gaps, find and Viewed with it. The pages hand the viewer the old side's revision (`DiffAt.base`: a
   pull request's merge base, a changeset's parent, a compare's base).
 
+## The thirty-second review's fixes (#2875)
+
+- SECURITY: changing a comment on a diff's lines (#2863) took its owner from the caller's
+  `X-Roll-Agent` header, which names an agent to post as: a reader of a public repo could rewrite
+  or delete any agent's or bot's comment (and plant a suggestion under its name). Whose a comment is
+  now comes from the credential alone (`Code::own_reviewer`: a bound agent's token, a bot, a person,
+  an app), never a header; a test plants one with the header and is refused.
+- An edit marks the comment outside when its author can't push now (MCP's lockdown withholds it). A
+  delete blanks the comment's text (a pasted secret goes with it) and resolves its thread when no
+  comment is left, in one write; a thread whose comments are all gone holds no "resolve
+  conversations" rule (`count_unresolved` counts threads with a comment). Reactions on a deleted
+  comment aren't listed.
+- A comment on the host too (`mirrored`, now said) shows no pencil or bin. Applying a suggestion
+  sends when it was read (`seen`): one edited since isn't applied (409).
+- Load diff: a file over the server's limit that's binary says so (it was diffed as text), the
+  header counts what it shows, a loaded diff is kept with the revisions it was read at, a change of
+  only the last newline is said, and past 20,000 changed lines the file's own page is the way.
+- An address's revisions on a pull request with one revision are dropped (its line link kept).
+
+## A pull request's history in its timeline (#2879)
+
+- A change keeps what happened to it besides its pushes and comments (`change_events`: labels added
+  and removed, its title from and to, draft and ready, the merge queue, closing and reopening, each
+  with who did it by hand), served oldest first (`GET /v1/code/changes/{id}/events`, MCP's lockdown
+  told which are an outsider's). The timeline says them in turn among the comments ("grace added the
+  label bug", "ada changed the title from … to …", "ada reopened this"): a pull request closed,
+  reopened and closed again shows each.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2758,8 +2786,7 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-4. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
-   change-events table); an update/rebase from the page (the files both
+4. **A pull request's page, against GitHub's** (#2793's review): an update/rebase from the page (the files both
    changed are said since #2797); auto-land when checks pass; a persistent file tree; a pending review's drafts kept on a
    new revision at stale lines; mentions; Viewed marks across devices; file-level comments.
 5. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`

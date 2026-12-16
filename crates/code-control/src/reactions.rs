@@ -155,7 +155,7 @@ fn list(code: &Code, caller: &Caller, kind: &'static str, id: &str) -> Result<Js
     let on_lines: Vec<(String, String, String)> = if kind == "change" {
         code.db.sql().query(
             "SELECT r.subject_id, r.emoji, r.owner_id FROM reactions r JOIN review_comments rc ON rc.id = r.subject_id \
-             JOIN review_threads t ON t.id = rc.thread_id WHERE r.subject_kind = 'comment' AND t.change_id = ? ORDER BY r.at, r.owner_id",
+             JOIN review_threads t ON t.id = rc.thread_id WHERE r.subject_kind = 'comment' AND t.change_id = ? AND rc.deleted = 0 ORDER BY r.at, r.owner_id",
             [&sid],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?

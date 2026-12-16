@@ -1104,6 +1104,17 @@ export interface PreviewEnvironment {
   page_a11y?: { issues: { kind: string; count: number; first: string | null; impact?: "minor" | "moderate" | "serious" | "critical" | null; help?: string | null }[]; lang: boolean; title: boolean; seo?: string[] };
 }
 
+/** Something that happened to a change besides its pushes and comments (`…/events`). */
+export interface ChangeHistoryEvent {
+  seq: number;
+  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened";
+  at: number;
+  /** Who did it by hand, by name (absent for an agent, the queue, a host). */
+  by?: string;
+  data: { label?: string; from?: string; to?: string; lane?: string };
+  outside?: boolean;
+}
+
 /** A change's revision: what a push (or `revise`) made its head, on which base. */
 export interface ChangeRevision {
   /** From 1. */
@@ -1350,6 +1361,8 @@ export interface ReviewComment {
   suggestion: string | null;
   /** On comments roll wrote for a finding; null otherwise (and on older servers, absent). */
   finding?: CommentFinding | null;
+  /** On the pull request's host too (posted there, or from there): changed there. */
+  mirrored?: boolean;
   source: ReviewSource;
   /** Its author can't push to the repo (MCP's lockdown withholds it). */
   outside?: boolean;
@@ -2323,6 +2336,8 @@ export function createCodeApi(
     storeUnstored: (id: string, fingerprint: string, body: { key?: string; environment?: string; path?: string }) =>
       call<UnstoredStored>("POST", `${ch(id)}/unstored/${enc(fingerprint)}/store`, body),
 
+    /** What happened to it besides its pushes and comments, oldest first, 200 a page (`after`: a seq). */
+    changeEvents: (id: string, after?: number) => call<ChangeHistoryEvent[]>("GET", `${ch(id)}/events${after ? `?after=${after}` : ""}`),
     /** Each push's head and base, newest first, 100 a page (`before`: the next page). */
     revisions: (id: string, before?: number) => call<ChangeRevision[]>("GET", `${ch(id)}/revisions${before ? `?before=${before}` : ""}`),
     reviews: (id: string) => call<Review[]>("GET", `${ch(id)}/reviews`),
@@ -2342,8 +2357,9 @@ export function createCodeApi(
     resolveThread: (thread: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/resolve`),
     unresolveThread: (thread: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/unresolve`),
     /** Applies a comment's suggestion (default: the latest) as a new revision of the change. */
-    applySuggestion: (thread: string, comment?: string) =>
-      call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment } : {}),
+    /** `seen`: the comment's `updated_at` as read (edited since: 409, nothing applied). */
+    applySuggestion: (thread: string, comment?: string, seen?: number) =>
+      call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment, ...(seen ? { seen } : {}) } : {}),
     /** Several threads' suggestions as one revision (GitHub's "Add suggestion to batch"). */
     applySuggestions: (change: string, threads: { thread: string; comment?: string }[]) =>
       call<{ change: Change; threads: Thread[] }>("POST", `${ch(change)}/suggestions/apply`, { threads }),

@@ -1,7 +1,7 @@
 import { Check, ChevronDown } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { codeApi, type ChangeRevision, type Compare } from "@/lib/code-api";
+import { codeApi, type ChangeHistoryEvent, type ChangeRevision, type Compare } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { pickLabel, pickRevision, rebased, revisionSpan, type RevisionPick } from "@/lib/revisions";
 import { useDismiss, walkArrows } from "../menu-keys";
@@ -300,7 +300,7 @@ export function readPick(search: string): RevisionPick | null {
  * Read again for each pull request (`key`, its id) and as the address moves: a link to another
  * revision of this one shows it.
  */
-export function usePick(key: string | undefined): [RevisionPick | null, (p: RevisionPick | null) => void, boolean] {
+export function usePick(key: string | undefined, revision?: number): [RevisionPick | null, (p: RevisionPick | null) => void, boolean] {
   const [pick, setState] = useState<RevisionPick | null>(null);
   // An address's pick until it's applied (the first render has no window on the server): the
   // whole diff shown meanwhile doesn't follow the address's line link, which is the pick's.
@@ -313,15 +313,44 @@ export function usePick(key: string | undefined): [RevisionPick | null, (p: Revi
     setState(readPick(window.location.search));
     setWaiting(false);
   }, [key, search]);
-  const setPick = useCallback((p: RevisionPick | null) => {
+  // `keepLine`: the address's line link stays (a pick dropped as impossible, not another view chosen).
+  const write = useCallback((p: RevisionPick | null, keepLine: boolean) => {
     setState(p);
     const u = new URL(window.location.href);
     if (p) u.searchParams.set(PARAM, p.from === p.to ? `${p.from}` : `${p.from}-${p.to}`);
     else u.searchParams.delete(PARAM);
     // A line link was the view it was made in: another view doesn't take it.
-    if (u.search !== window.location.search && u.hash.startsWith("#diff-")) u.hash = "";
+    if (!keepLine && u.search !== window.location.search && u.hash.startsWith("#diff-")) u.hash = "";
     // Only a new address: the same one again is a reload to the router.
     if (u.href !== window.location.href) window.history.replaceState(window.history.state, "", `${u.pathname}${u.search}${u.hash}`);
   }, []);
+  const setPick = useCallback((p: RevisionPick | null) => write(p, false), [write]);
+  // One revision has no other to pick (no menu reads them): an address's pick is dropped, and the
+  // line link it held follows the whole diff.
+  useEffect(() => {
+    if (pick && revision !== undefined && revision < 2) write(null, true);
+  }, [pick, revision, write]);
   return [pick, setPick, waiting];
 }
+
+/**
+ * What happened to a change besides its pushes and comments (its timeline's labels, title, draft,
+ * queue, closing and reopening), read again as it's updated (`updated`, its `updated_at`).
+ * Unread: none (the timeline still has its pushes and reviews).
+ */
+export function useChangeHistory(changeId: string | undefined, updated: number | undefined): ChangeHistoryEvent[] {
+  const [read, setRead] = useState<{ id: string; list: ChangeHistoryEvent[] } | null>(null);
+  useEffect(() => {
+    if (!changeId) return;
+    let alive = true;
+    codeApi.changeEvents(changeId).then(
+      (list) => alive && setRead({ id: changeId, list }),
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [changeId, updated]);
+  return read && read.id === changeId ? read.list : NONE;
+}
+const NONE: ChangeHistoryEvent[] = [];

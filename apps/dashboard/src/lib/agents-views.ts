@@ -18,6 +18,7 @@ import { isRunning, MAX_CANVAS, type Thread } from "./agents-api";
 import { keyOf, sharedProjectEdges, type Graph, type GraphNode } from "./agents-graph";
 import { DIRECTIONS, parseOrder, withOrder, type Direction, type Order } from "./agents-layout";
 import { waitingOnYou, type AgentsData } from "./agents-store";
+import type { TeamRow } from "./bots-team";
 
 export type StatusFilter = "running" | "waiting" | "error" | "recent";
 export const STATUS_FILTERS: readonly StatusFilter[] = ["running", "waiting", "error", "recent"];
@@ -36,7 +37,7 @@ export interface ViewFilter {
   projects?: string[];
   status?: StatusFilter[];
   providers?: string[];
-  /** Matched, case-insensitively, against a thread's title, its project's name and its machine's name. */
+  /** Matched against thread titles, project and machine names and sandbox bots' names and handles. */
   text?: string;
 }
 
@@ -521,7 +522,7 @@ export function resizePin(doc: CanvasDoc, view: string, kind: PinKind, id: strin
 export const isEmptyFilter = (f: ViewFilter) => !f.machines?.length && !f.roles?.length && !f.tags?.length && !f.projects?.length && !threadFiltered(f);
 
 /** Whether a machine is one the filter's machines, roles and tags pick. */
-function machinePicked(data: AgentsData, f: ViewFilter, machine: string): boolean {
+function machinePicked(data: Pick<AgentsData, "machines">, f: ViewFilter, machine: string): boolean {
   if (f.machines?.length && !f.machines.includes(machine)) return false;
   if (!f.roles?.length && !f.tags?.length) return true;
   const a = data.machines.get(machine)?.value.appearance;
@@ -533,6 +534,42 @@ function machinePicked(data: AgentsData, f: ViewFilter, machine: string): boolea
 const threadFiltered = (f: ViewFilter) => !!(f.status?.length || f.providers?.length || f.text?.trim());
 
 const DAY = 24 * 60 * 60 * 1000;
+
+export type SandboxBots = ReadonlyMap<string, readonly TeamRow[]>;
+
+function botStatusMatches(row: TeamRow, status: StatusFilter, now: number): boolean {
+  switch (status) {
+    case "running":
+      return row.kind === "working";
+    case "waiting":
+      return row.kind === "asks";
+    case "error":
+      return row.state === "failed";
+    case "recent":
+      return row.bot.last_activity !== null && now - row.bot.last_activity * 1000 < DAY;
+  }
+}
+
+/** Several bots can share a sandbox. Keep only the matching shortcuts on its card.
+ * The list, board and project-only canvas have no machine cards to show bots on. */
+export function botsInView(data: Pick<AgentsData, "machines">, bots: SandboxBots, f: ViewFilter, display: Display, now: number) {
+  const byMachine = new Map<string, readonly TeamRow[]>();
+  let count = 0;
+  if (layoutOf(display) !== "canvas" || display.group === "project" || f.projects?.length) return { byMachine, count };
+  const q = f.text?.trim().toLowerCase();
+  for (const [id, rows] of bots) {
+    if (!machinePicked(data, f, id)) continue;
+    const matches = rows.filter((row) => {
+      const { bot } = row;
+      if (f.status?.length && !f.status.some((s) => botStatusMatches(row, s, now))) return false;
+      if (f.providers?.length && !f.providers.includes(bot.provider)) return false;
+      return !q || [bot.display_name, `@${bot.handle}`, data.machines.get(id)?.value.name].some((s) => s?.toLowerCase().includes(q));
+    });
+    if (matches.length) byMachine.set(id, matches.length === rows.length ? rows : matches);
+    count += matches.length;
+  }
+  return { byMachine, count };
+}
 
 function statusMatches(data: AgentsData, t: Thread, s: StatusFilter, now: number): boolean {
   switch (s) {
@@ -589,7 +626,7 @@ export function pinOf(view: Pick<ViewLike, "pins">, key: string): Pin | undefine
  * terminal card's place. Cards are only ever children in the tree, so the layout keeps them
  * apart.
  */
-export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "filter" | "pins">, now: number): Graph {
+export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "filter" | "pins">, now: number, botHomes: Iterable<string> = []): Graph {
   const f = view.filter;
   const pins = view.pins.filter((p) => graph.nodes.has(p.kind === "terminal" ? keyOf.terminal(p.id) : keyOf.thread(p.id)));
   if (isEmptyFilter(f) && pins.length === 0) return graph;
@@ -601,6 +638,7 @@ export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "
   if (isEmptyFilter(f)) for (const k of graph.nodes.keys()) keep.add(k);
   else {
     const byThread = threadFiltered(f);
+    for (const id of botHomes) withAncestors(keyOf.machine(id));
     for (const n of graph.nodes.values()) {
       if (n.kind === "thread") {
         const r = data.threads.get(n.id);

@@ -1485,6 +1485,7 @@ mod points;
 mod replay;
 mod seeds;
 pub use points::MAX_POINTS;
+pub use seeds::{SeedBaseCheck, SeedBaseRepo, SeedBaseStop};
 pub mod shell;
 pub mod traces;
 pub use masks::ErrorMasks;

@@ -20,7 +20,7 @@ import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
 import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, primary } from "../ui";
 import { DiffViewer, type DiffReview } from "./diff";
-import { DiffParts, showRevision, Truncated, usePart, usePick, useRevisions } from "./revisions";
+import { DiffParts, showRevision, Truncated, useChangeHistory, usePart, usePick, useRevisions } from "./revisions";
 import { timelineItems } from "./timeline";
 import { changeEvents } from "@/lib/change-timeline";
 import { pickLabel, revisionSpan } from "@/lib/revisions";
@@ -243,7 +243,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   // Reactions on the threads' comments (the conversation reads its own).
   const lineReactions = useReactions("change", change?.id ?? "", info?.auth.caller.kind === "owner");
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
-  const [pick, setPick, pickWaiting] = usePick(change?.id);
+  const [pick, setPick, pickWaiting] = usePick(change?.id, change?.revision);
   const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
   // Another pull request (the same page, a link followed) starts on all its changes.
   const changeKey = change?.id;
@@ -263,9 +263,10 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const { diff: partDiff, error: partError } = usePart(repoName, span?.from, span?.to);
   // The conversation's pushes, reviews and ending, by the fields they read (the change is read again often).
   const [state, landedAs, updatedAt, endedAt, endedBy] = [change?.state, change?.landed_as ?? null, change?.updated_at ?? 0, change?.ended_at, change?.ended_by];
+  const history = useChangeHistory(change?.id, change?.updated_at);
   const events = useMemo(
-    () => (state ? timelineItems(changeEvents({ state, landed_as: landedAs, updated_at: updatedAt, ended_at: endedAt, ended_by: endedBy }, revisions, review.reviews), repoName ?? "", (n) => showRevision(setPick, n)) : undefined),
-    [state, landedAs, updatedAt, endedAt, endedBy, revisions, review.reviews, repoName],
+    () => (state ? timelineItems(changeEvents({ state, landed_as: landedAs, updated_at: updatedAt, ended_at: endedAt, ended_by: endedBy }, revisions, review.reviews, history), repoName ?? "", (n) => showRevision(setPick, n)) : undefined),
+    [state, landedAs, updatedAt, endedAt, endedBy, revisions, review.reviews, repoName, history],
   );
   // A part's threads, when it ends at the head: its files' new side only (their lines are the
   // head's), kept the same array while nothing changes (the diff re-reads what it's handed).
@@ -316,7 +317,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
           busy,
           reply: (t, body) => run(`reply-${t}`, () => codeApi.reply(t, body)),
           setResolved: (t, resolved) => run(`resolve-${t}`, () => (resolved ? codeApi.resolveThread(t) : codeApi.unresolveThread(t))),
-          apply: (t, comment) => run(`apply-${comment}`, () => codeApi.applySuggestion(t, comment)),
+          apply: (t, comment, seen) => run(`apply-${comment}`, () => codeApi.applySuggestion(t, comment, seen)),
           // One suggestion per thread: picking another of the same thread replaces it.
           batch: { picked: batch, toggle: (t, comment) => setBatch((b) => (b[t] === comment ? omit(b, t) : { ...b, [t]: comment })) },
           replying,
@@ -324,8 +325,10 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
           // Their author edits and deletes their own; the repo's admins delete anyone's. roll's own
           // comments only: a host's are changed on the host.
           may: (cm) => {
-            const own = cm.source === "roll" && cm.author.kind === "user" && !!me && cm.author.name === me;
-            return { edit: own, remove: cm.source === "roll" && (own || canManageRepo(info, r)) };
+            // A comment on the host too (mirrored) is changed there.
+            const ours = cm.source === "roll" && !cm.mirrored;
+            const own = ours && cm.author.kind === "user" && !!me && cm.author.name === me;
+            return { edit: own, remove: ours && (own || canManageRepo(info, r)) };
           },
           reactions: lineReactions,
           edit: (t, cm, body) => run(`edit-${cm}`, () => codeApi.editThreadComment(t, cm, body)),
