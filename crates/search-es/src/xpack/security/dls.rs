@@ -243,7 +243,11 @@ impl FieldEntry {
     /// guess. An OpenSearch role's patterns are `*` alone.
     fn shows(&self, path: &str) -> bool {
         if self.raw != privileges::Raw::Prefix {
-            return self.grant.iter().any(|p| privileges::glob(p, path)) && !self.except.iter().any(|p| privileges::glob(p, path));
+            // OpenSearch Security: an exclusion that matches an object hides everything under
+            // it (`~addr` hides `addr.street`), and so the parts of a value that is an object
+            // in the source (`~loc` hides `loc.lat`). Checked on OpenSearch 3.9.0.
+            let above = || std::iter::successors(Some(path), |p| p.rfind('.').map(|i| &p[..i]));
+            return self.grant.iter().any(|p| privileges::glob(p, path)) && !self.except.iter().any(|p| above().any(|a| privileges::glob(p, a)));
         }
         self.grant.iter().any(|p| super::patterns::field(p, path)) && !self.except.iter().any(|p| super::patterns::field(p, path) || !super::patterns::field_is_valid(p))
     }
