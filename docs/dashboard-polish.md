@@ -2764,7 +2764,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   label bug", "ada changed the title from … to …", "ada reopened this"): a pull request closed,
   reopened and closed again shows each.
 
-## Viewed marks follow a person (#VIEWED)
+## Viewed marks follow a person (#2884)
 
 - A signed-in person's Viewed marks on a pull request's diff are kept with roll as well as in the
   browser (`viewed_files`, `GET`/`PUT`/`DELETE /v1/code/changes/{id}/viewed`, each file by its path
