@@ -103,6 +103,11 @@ async fn tags_branches_and_merge_commits() {
     r.git(&w, &["push", "-q", "origin", ":topic"]);
     let c = r.a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(c["state"], "closed");
+    // Its branch gone, it isn't reopened (it'd have no branch to follow).
+    let reopen = format!("/v1/code/changes/{}/reopen", c["id"].as_str().unwrap());
+    let (s, v) = r.a.req("POST", &reopen, None, None).await;
+    assert_eq!(s, axum::http::StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("is gone"), "{v}");
 
     // Push the branch again: a new change. Land it, push more: another new change.
     r.git(&w, &["push", "-q", "origin", "topic"]);
@@ -110,6 +115,10 @@ async fn tags_branches_and_merge_commits() {
     assert_eq!(open.as_array().unwrap().len(), 1);
     let second = open[0]["id"].as_str().unwrap().to_string();
     assert_ne!(second, c["id"].as_str().unwrap());
+    // Nor while another change has the branch's pushes.
+    let (s, v) = r.a.req("POST", &reopen, None, None).await;
+    assert_eq!(s, axum::http::StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("is open for topic"), "{v}");
     r.a.ok("POST", &format!("/v1/code/changes/{second}/land"), None).await;
     r.commit(&w, "topic.txt", "t2\n", "More topic work");
     r.git(&w, &["push", "-q", "origin", "topic"]);

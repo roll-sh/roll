@@ -1219,8 +1219,8 @@ async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) ->
 
 async fn reopen_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
     let (_, c) = code.writable_change(&caller, &id)?;
-    let by = crate::inbox::person(&code, &caller)?;
-    Ok(Json(code.reopen_change(&c, by.as_deref())?))
+    Code::refuse_agent_reopen(&caller)?;
+    Ok(Json(code.reopen_change(&c)?))
 }
 
 async fn report_check(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
