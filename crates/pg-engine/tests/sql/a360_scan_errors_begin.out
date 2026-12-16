@@ -151,6 +151,45 @@ Aggregate (actual rows=1.00 loops=1)
         Index Searches: 1
 -- EXPLAIN
 
+> CREATE TABLE a360_se_b (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_se_b SELECT i, i FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> VACUUM ANALYZE a360_se_b
+-- VACUUM
+
+> SET enable_nestloop = on
+-- SET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_material = off
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_se_b b JOIN a360_se_a a ON a.v = b.k
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Nested Loop (actual rows=8258.00 loops=1)
+        ->  Seq Scan on a360_se_b b (actual rows=40.00 loops=1)
+              Disabled: true
+        ->  Index Only Scan using a360_se_a_v on a360_se_a a (actual rows=206.45 loops=40)
+              Index Cond: (v = b.k)
+              Heap Fetches: 0
+              Index Searches: 40
+-- EXPLAIN
+
+> RESET enable_material
+-- RESET
+
+> RESET enable_hashjoin
+-- RESET
+
+> DROP TABLE a360_se_b
+-- DROP TABLE
+
 > RESET enable_seqscan
 -- RESET
 
