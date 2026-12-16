@@ -183,7 +183,8 @@ impl Writer {
         let now = Instant::now();
         let empty = BTreeMap::new();
         for o in &mut self.outputs {
-            if let Some(i) = o.reads().find(|i| matches!(got[*i], Got::Refused(_))) {
+            let refused_at = o.reads().find(|i| matches!(got[*i], Got::Refused(_)));
+            if let Some(i) = refused_at {
                 let (f, file) = (&self.folders[i], o.file.display().to_string());
                 let Got::Refused(e) = &got[i] else { unreachable!() };
                 match std::fs::remove_file(&o.file) {

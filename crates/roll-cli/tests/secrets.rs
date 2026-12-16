@@ -1523,10 +1523,10 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
     // reads any; a change to the other folder is followed and rewrites the file. A folder the
     // login can't read (staging, for a token of production's) stops the agent at start, naming it.
     ok(&s.api, &[], &["secrets", "-p", "shop", "-e", "production", "--path", "/db", "set", "DATABASE_URL=fake-db-one"], None).await;
-    std::fs::write(&template, "url={{ with folder \"production\" \"/db\" }}{{ .DATABASE_URL | shell }}{{ end }}\ngreeting={{ .GREETING }}\n").unwrap();
+    std::fs::write(&template, "url={{ with folder \"production\" \"/db\" }}{{ .DATABASE_URL | shell }}{{ end }}\nquote={{ .QUOTE | json }}\n").unwrap();
     let both = s._dir.path().join("run").join("both.conf");
     let f = local_agent(&s, &[("ROLL_TOKEN", &token)], &["--write", both.to_str().unwrap(), "--template", template.to_str().unwrap()]).await;
-    assert_eq!(std::fs::read_to_string(&both).unwrap(), "url='fake-db-one'\ngreeting=fake-hello\n");
+    assert_eq!(std::fs::read_to_string(&both).unwrap(), "url='fake-db-one'\nquote=\"fake it's\"\n");
     ok(&s.api, &[], &["secrets", "-p", "shop", "-e", "production", "--path", "/db", "set", "DATABASE_URL=fake-db-two"], None).await;
     let started = std::time::Instant::now();
     while !std::fs::read_to_string(&both).unwrap_or_default().contains("fake-db-two") {
