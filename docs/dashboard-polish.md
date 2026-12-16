@@ -2708,7 +2708,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   first), and refuses a name a folder has.
 - The timeline's hover times say UTC.
 
-## A diff comment is edited and deleted (#EDITCM)
+## A diff comment is edited and deleted (#2863)
 
 - A comment on a diff's lines is edited by its author and deleted by its author or the repo's
   admins (GitHub's), as a conversation's comments are: `PATCH`/`DELETE
