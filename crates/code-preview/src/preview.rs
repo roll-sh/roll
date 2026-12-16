@@ -369,6 +369,7 @@ impl Previews {
             network: None,
             hardened: false,
             keep: false,
+            own_image: false,
         };
         {
             let tree = code.checkout(&repo.id, &head).await?;
@@ -480,6 +481,7 @@ impl Previews {
 
 fn load_spec(dir: &Path) -> Result<PreviewSpec, String> {
     match RollToml::load(dir)? {
+        Some(RollToml { preview: Some(p), .. }) if p.dockerfile.is_some() => Err("roll.toml's [preview] dockerfile is built in a project's previews (roll previews); this preview runs an image".into()),
         Some(RollToml { preview: Some(p), .. }) => Ok(p),
         Some(t) if !t.services.is_empty() => Err("roll.toml's [[preview.services]] run in a project's previews (roll previews); this preview runs one [preview]".into()),
         _ => Err("roll.toml has no [preview] section".into()),

@@ -113,6 +113,8 @@ export interface Bot {
 /** The caller's one chat with a bot, as its row in the sidebar says it. */
 export interface ChatSummary {
   id: string;
+  /** Whether this chat has an unfinished turn. A question can remain open after it ends. */
+  active?: boolean;
   display: DisplayState;
   updated_at: number;
   /** ms: when the server read this record. Of two, the later read is the newer (`updated_at` is in seconds and a step or a report doesn't move it). */
@@ -794,8 +796,8 @@ export interface WorkLog {
   /** When the mirror last saw it do something. */
   activity_at: number | null;
 }
-/** `GET …/sessions/{id}` as the dashboard reads it. */
-export type SessionView = Session;
+/** A whole session from a read or event. Only the viewer's chat carries its private summary. */
+export type SessionView = Session & { summary?: ChatSummary | null };
 
 /** The mention list's row (`GET /v1/code/repos/{owner}/{repo}/mentionable`). */
 export type MentionOption = Mentionable;

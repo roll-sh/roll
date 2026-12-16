@@ -34,7 +34,7 @@ impl IntoResponse for Error {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) => StatusCode::FORBIDDEN,
+            Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) | Error::ApprovalRequired(..) => StatusCode::FORBIDDEN,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::TooSoon(..) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -48,6 +48,12 @@ impl IntoResponse for Error {
             Error::Refused(code, _) => body["code"] = json!(code.as_str()),
             Error::StepUpRequired(_) => body["code"] = json!("step_up_required"),
             Error::NotAPerson(_) => body["code"] = json!(roll_auth::person_only::CODE),
+            Error::ApprovalRequired(a) => {
+                body["code"] = json!(a.code);
+                if let Some(l) = &a.lasting {
+                    body["lasting"] = l.clone();
+                }
+            }
             _ => {}
         }
         let mut r = (status, Json(body)).into_response();

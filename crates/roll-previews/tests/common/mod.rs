@@ -60,6 +60,8 @@ pub struct FakeCode {
     pub build: Mutex<Option<String>>,
     /// Whether the repo says its build stays in its tree (`build_keeps = "tree"`).
     pub build_in_tree: Mutex<bool>,
+    /// The `dockerfile` every service says it has (in place of an image and commands).
+    pub dockerfile: Mutex<Option<String>>,
     /// The page states every service's `roll.toml` names (`[[preview.states]]`).
     pub repo_states: Mutex<Vec<roll_previews::settings::StateRule>>,
     /// What every roll apps service's `[app.previews.screenshots]` says, and the roots it was read at.
@@ -169,7 +171,9 @@ impl Source for FakeCode {
             return Ok(Vec::new());
         }
         let name = repo.rsplit('/').next().unwrap().to_string();
-        Ok(vec![ServiceSpec { name, dir: None, image: "node:22".into(), build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), run: "node app.js".into(), port: 3000, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
+        let dockerfile = self.dockerfile.lock().clone();
+        let (image, run) = if dockerfile.is_some() { (String::new(), String::new()) } else { ("node:22".to_string(), "node app.js".to_string()) };
+        Ok(vec![ServiceSpec { name, dir: None, image, dockerfile, build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), run, port: 3000, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
     }
     async fn report(&self, p: &Preview, _s: &Settings) {
         self.reports.lock().push(p.clone());

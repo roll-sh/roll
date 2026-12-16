@@ -35,6 +35,7 @@ code-github.workspace = true
 code-chat.workspace = true
 code-store.workspace = true
 comrak.workspace = true
+pulldown-latex.workspace = true
 croner.workspace = true
 diffy.workspace = true
 futures.workspace = true

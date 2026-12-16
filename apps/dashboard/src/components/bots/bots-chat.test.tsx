@@ -1,10 +1,10 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotRow, Chat } from "@/lib/bots-api";
 import { logOf, request, session, step, T0, turn } from "@/test/bots";
 import { forgetDrafts } from "@/lib/drafts";
-import { chatChanged } from "@/lib/bots-team";
+import { applyTeamEvent, chatChanged, putTeamChat, resetTeam, teamRow, useTeam } from "@/lib/bots-team";
 import { useBotStream } from "@/lib/bots-live";
 
 const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn(), say: vi.fn(), answer: vi.fn() }));
@@ -56,7 +56,10 @@ beforeEach(() => {
   changed.mockReset();
   visibility("visible");
 });
-afterEach(() => visibility("visible"));
+afterEach(() => {
+  visibility("visible");
+  resetTeam();
+});
 
 describe("a bot's one chat", () => {
   it("applies a sandbox decision on its card and keeps the result through a late read without sending another message", async () => {
@@ -105,6 +108,13 @@ describe("replying to a bot's question", () => {
   const pending = { ...chat(), turns: [first], requests: [question], fresh: [] };
 
   it("keeps the answer that arrived over the stream while the chat was opening", async () => {
+    const waiting: Chat = {
+      ...pending, display: "needs_you", waiting_for: "ada", as_of: 1000,
+      summary: { ...summary, active: true, display: "needs_you", as_of: 1000, last: null },
+    };
+    resetTeam({ status: "ready", owners: ["ada", "acme"], bots: [{ ...rev, busy: 1, display: "thinking", as_of: 1000, chat: waiting.summary }] });
+    putTeamChat(rev.id, waiting);
+    const team = renderHook(useTeam).result;
     const opening = Promise.withResolvers<Chat>();
     bots.chat.mockReturnValue(opening.promise);
     show(true);
@@ -113,14 +123,22 @@ describe("replying to a bot's question", () => {
       type: "bot_session",
       session: {
         ...pending, id: first.session, as_of: 2000,
+        summary: { ...summary, active: false, as_of: 2000, last: { ...summary.last, text: "Here is the plan." } },
         requests: [{ ...question, state: "answered", answer: { option: null, text: "Offline search" } }],
         turns: [{ ...first, state: "done", ended_at: T0 + 60, reply: "Here is the plan." }],
       },
     }, "ada"));
-    await act(async () => opening.resolve({ ...pending, as_of: 1000 }));
+    await act(async () => opening.resolve(waiting));
+    // The count from the wait can arrive even later, once the session has left the roster.
+    act(() => applyTeamEvent({ type: "bot", bot: {
+      ...rev, busy: 1, display: "thinking", as_of: 1500, chat: { ...waiting.summary!, as_of: 1500 },
+    } }));
     expect(screen.getByText("Here is the plan.")).toBeInTheDocument();
     expect(screen.getAllByText("Offline search")).toHaveLength(1);
     expect(screen.getByRole("textbox", { name: "Message Rev" })).toBeEnabled();
+    const row = teamRow(team.current.bots[0], team.current.sessions[rev.id] ?? [], [], T0 + 60, false, "ada");
+    expect(row.kind).toBe("idle");
+    expect(row.chat?.last?.text).toBe("Here is the plan.");
   });
 
   it.each([{ option: null, text: "Offline search" }, { option: "search", text: null }])("keeps a draft when a question arrives mid-send and confirms a lost acknowledgment from the chat ($option)", async (answer) => {

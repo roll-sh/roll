@@ -59,9 +59,13 @@ const HOSTS = (() => {
     return [];
   }
 })();
+// A node's image builds' proxy (`ANY=1`; docs/previews.md, "A repo's own Dockerfile"): any host,
+// still only at its public addresses and on ports 443 and 80.
+const ANY = process.env.ANY === "1";
 const allowed = (host, port) => {
   const h = String(host || "").toLowerCase().replace(/\.$/, "");
   if (port !== 443 && port !== 80) return false;
+  if (ANY) return h.length > 0;
   return HOSTS.some((p) => (p.startsWith("*.") ? h.endsWith(p.slice(1)) && h.length > p.length - 1 : h === p));
 };
 // Hosts a key the preview holds a placeholder for is bound to (`INTERCEPT`, its interception CA's;
