@@ -405,7 +405,7 @@ fn identifier(v: &Json) -> Acme<(String, String)> {
             if assigner.is_some() {
                 return Err(Problem::new("rejectedIdentifier", 400, "roll attests no assigner: order the device's identifier alone"));
             }
-            if device.len() > attest::IDENTIFIER_MAX || device.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if device.chars().count() > attest::IDENTIFIER_MAX || device.chars().any(|c| c.is_control() || c.is_whitespace()) {
                 return Err(Problem::new("rejectedIdentifier", 400, format!("a device's identifier is up to {} printable characters, no spaces", attest::IDENTIFIER_MAX)));
             }
             Ok((kind.into(), device.into()))
