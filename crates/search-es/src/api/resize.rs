@@ -255,6 +255,8 @@ fn resize(st: &mut ClusterState, kind: ResizeType, source: &str, target: &str, r
         system: src.system,
         recovery_source: None,
         rollover_info: Default::default(),
+        // The copy has the source's mapping, so it has what a restricted writer typed of it.
+        typed_by_restricted: src.typed_by_restricted.clone(),
         dialect: src.dialect,
     };
     crate::meta::shard_limit::check_putting(st, target, &idx.settings)?;

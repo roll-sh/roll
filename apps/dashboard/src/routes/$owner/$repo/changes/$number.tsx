@@ -149,7 +149,7 @@ function ChangeView() {
                   <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the revisions…" /></div>
                 )
               ) : (
-                <DiffViewer lineLinks followLinks={!pickWaiting} files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head }} />
+                <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head }} />
               )}
               <Truncated diff={span ? part.diff : diff} />
             </div>

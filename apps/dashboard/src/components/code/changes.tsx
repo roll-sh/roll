@@ -589,7 +589,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label={pick ? `Loading ${pickLabel(pick)}…` : "Loading what changed since your review…"} /></div>
                         )
                       ) : (
-                        <DiffViewer lineLinks followLinks={!pickWaiting} files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
+                        <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
                       )}
                       <Truncated diff={span ? partDiff : diff} />
                     </>
@@ -746,8 +746,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     ))}
                   </dl>
                 </Part>
-                {/* Closed: a writer opens it again (GitHub's Reopen). */}
-                {c.state === "closed" && writer && (
+                {/* Closed: a writer opens it again (GitHub's Reopen); a host's pull request reopens on the host. */}
+                {c.state === "closed" && writer && !c.github_pr && !c.origin && (
                   <div className="px-4 py-3.5">
                     <button onClick={() => run("reopen", () => codeApi.reopenChange(c.id))} disabled={busy !== null} className={btn}>
                       {busy === "reopen" ? <span className="shimmer">Reopening…</span> : "Reopen pull request"}

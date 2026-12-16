@@ -74,6 +74,9 @@ pub struct Runtime {
     pub enrich: enrich::Tables,
     /// The file realm's roles (`roll.security.file_roles`), parsed on first use.
     pub file_roles: std::sync::OnceLock<security::FileRoles>,
+    /// The index entries with a query of the roles and API keys, as last read
+    /// ([`security::named::Sources`]).
+    pub restriction_sources: parking_lot::Mutex<Option<std::sync::Arc<security::named::Sources>>>,
     /// ES|QL usage counters (`_xpack/usage` `esql`).
     pub esql_telemetry: esql::telemetry::Telemetry,
     /// Transforms running a trigger right now.
