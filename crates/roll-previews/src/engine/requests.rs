@@ -1119,14 +1119,14 @@ impl Engine {
         Some(format!("previews' bypass secret of project {project}"))
     }
 
-    /// Every live preview of `project` asked to converge again (its rules or its bypass secret
-    /// changed): a settled one converges on nothing by itself. [`Engine::kick`] after it.
     /// What runs `project`'s code here can keep of its rules ([`crate::ports::Apps::can`]): what
     /// a save of its rules is checked against.
     pub async fn can(&self, project: &str) -> Result<crate::ports::Can> {
         self.apps.can(project).await.map_err(|e| Error::Internal(format!("reading what this server's runtime can keep: {e:#}")))
     }
 
+    /// Every live preview of `project` asked to converge again (its rules or its bypass secret
+    /// changed): a settled one converges on nothing by itself. [`Engine::kick`] after it.
     pub fn reconverge(&self, project: &str) -> Result<()> {
         // And discovers it first, as a change of its rules needs (a change they now match, or no
         // longer do; previews turned off).
