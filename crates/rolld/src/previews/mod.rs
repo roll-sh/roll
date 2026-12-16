@@ -289,6 +289,7 @@ pub fn start(
     }
     let domain = args.code_preview_domain.trim_matches('.').to_ascii_lowercase();
     let source = roll_previews::code::CodeSource::new(code.code.clone());
+    source.builds_images(code.isolation.builds_images());
     let runtime = roll_previews::runtime::Runtime::new(
         roll_previews::runtime::RuntimeConfig {
             domain: domain.clone(),
@@ -304,6 +305,11 @@ pub fn start(
             intercept_private: intercept_private(),
             // Kept builds (`[preview] build`) on this node, in GiB: the oldest go past it.
             images_max_bytes: std::env::var("ROLL_PREVIEWS_IMAGES_MAX_GB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20).min(10_000) << 30,
+            // A repo's own Dockerfile (`[preview] dockerfile`): its builds' directory, and what
+            // each project's image builder may use.
+            builds_dir: Some(home.join("previews").join("builds")),
+            builder_memory_mb: std::env::var("ROLL_PREVIEWS_BUILDER_MEMORY_MB").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4096).clamp(512, 64 << 10),
+            builder_cpus: std::env::var("ROLL_PREVIEWS_BUILDER_CPUS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|c| (0.25..=64.0).contains(c)).unwrap_or(2.0),
             ..Default::default()
         },
         code.isolation.clone(),

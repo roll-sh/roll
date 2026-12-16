@@ -397,9 +397,12 @@ impl Secrets {
     pub fn set_hosts(&self, project: &str, slug: &str, path: &str, key: &str, hosts: Hosts, caller: &Caller) -> Result<Hosts> {
         let path = names::path(path)?;
         caller.need(Action::Admin, &Scope::at(project, slug, &path).key(key))?;
-        caller.need_registration(&Scope::at(project, slug, &path), "binding a key to hosts its value is sent to as you")?;
         let dek = self.project(project)?;
         let hosts = hosts.checked()?;
+        // Lasting access where approved reveals are asked: an approval for exactly these hosts.
+        let to = hosts.hosts.join(", ");
+        let l = crate::reveal_requests::Lasting::new("hosts", key, slug, [path.clone()], Some(vec![key.to_string()]), to);
+        caller.need_lasting(&Scope::at(project, slug, &path), "binding a key to hosts its value is sent to as you", l)?;
         let now = self.db.now_ms()?;
         let held = self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;

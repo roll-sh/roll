@@ -660,14 +660,26 @@ impl Secrets {
                 None => None,
             };
             let from_version = source.as_ref().map(|s| s.version);
-            let proposed = match (&o.value, &o.moved_from, &source) {
-                _ if hidden => None,
-                (Some(b), _, _) => Some(dek.open(&request_aad(id, n), &STANDARD.decode(b).map_err(|_| Error::Internal("a pending value isn't base64".into()))?)?),
-                (None, Some(from), Some(s))
-                    if caller.allows(Action::Reveal, &Scope::at(project, slug, from).key(&o.key))
+            // Where the source lives asks for approved reveals: shown only under one, used last.
+            let source_shown = match (&o.moved_from, &source) {
+                (Some(from), Some(s))
+                    if !hidden
+                        && o.value.is_none()
+                        && caller.allows(Action::Reveal, &Scope::at(project, slug, from).key(&o.key))
                         && (caller.runtime || !crate::names::sensitive(&s.tags))
                         && s.link.as_ref().is_none_or(|l| l.mode == crate::Mode::Managed) =>
                 {
+                    match caller.reveal_gate() {
+                        Some(g) => g.passes(caller, project, slug, from, &o.key)?,
+                        None => true,
+                    }
+                }
+                _ => false,
+            };
+            let proposed = match (&o.value, &o.moved_from, &source) {
+                _ if hidden => None,
+                (Some(b), _, _) => Some(dek.open(&request_aad(id, n), &STANDARD.decode(b).map_err(|_| Error::Internal("a pending value isn't base64".into()))?)?),
+                (None, Some(_), Some(s)) if source_shown => {
                     s.value.as_ref().map(|ct| dek.open(&crate::crypto::value_aad(project, &s.id, s.version), ct)).transpose()?
                 }
                 _ => None,
@@ -1186,9 +1198,11 @@ impl Secrets {
             if claimed != 1 {
                 continue;
             }
-            // A reveal request (reveal_requests.rs) waits on its approvers the same way.
-            if id.starts_with("rvr_") {
+            // A reveal request (reveal_requests.rs) waits on its approvers the same way, and its
+            // approvers hear at once when approved reveals end.
+            if id.starts_with("rvr_") || id.starts_with("rvo:") {
                 let mail = match self.mail_reader(&user) {
+                    Ok(Some(reader)) if id.starts_with("rvo:") => self.reveal_approval_off_mail(&id, &env_id, &project, &reader),
                     Ok(Some(reader)) => self.reveal_request_mail(&id, &env_id, &project, &reader),
                     Ok(None) => Ok(None),
                     Err(e) => Err(e),
