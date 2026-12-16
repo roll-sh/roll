@@ -524,6 +524,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            checks: Check[], preview: Preview | null,
            landed_as: string | null, conflict: {paths, head} | null,
            ended_at?: number /* when it landed or was closed (set once as it ends, absent while open and on changes that ended before it was kept) */,
+           ended_by?: string /* who closed or landed it by hand, by their name now (absent for an agent, the queue, the server) */,
            queue: QueueInfo | null /* its latest time in the merge queue */,
            blockers: Blocker[] /* why it can't be queued or land right now; [] when it can */,
            notices?: Blocker[] /* what it should know but needn't block on: secret_missing (it reads an environment variable a roll secrets environment doesn't set), secret_unstored (a credential roll secrets doesn't hold, unless roll.toml makes it a blocker); absent when none */,
