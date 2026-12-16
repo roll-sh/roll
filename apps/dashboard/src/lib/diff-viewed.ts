@@ -71,3 +71,55 @@ export function mergeViewed(scope: string, here: ViewedMap, there: ViewedMap): {
   const up = Object.fromEntries(Object.entries(here).filter(([path]) => !(path in there)));
   return { merged: { ...here, ...there }, up };
 }
+
+const PENDING = (scope: string) => `roll.viewed.pending.${scope}`;
+
+/** Marks this browser made that roll hasn't taken yet (path → its fingerprint, or null: taken
+ *  off): they win over roll's when the page meets it again, and go to it again. */
+export type ViewedPending = Record<string, string | null>;
+
+export function readPending(scope: string): ViewedPending {
+  try {
+    const raw = localStorage.getItem(PENDING(scope));
+    return raw ? (JSON.parse(raw) as ViewedPending) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePending(scope: string, pending: ViewedPending) {
+  try {
+    if (Object.keys(pending).length) localStorage.setItem(PENDING(scope), JSON.stringify(pending));
+    else localStorage.removeItem(PENDING(scope));
+  } catch {
+    // Without storage a mark that didn't reach roll lasts as long as the page.
+  }
+}
+
+/** `map` with what roll hasn't taken yet laid over it. */
+export function overPending(map: ViewedMap, pending: ViewedPending): ViewedMap {
+  const out = { ...map };
+  for (const [path, print] of Object.entries(pending)) {
+    if (print === null) delete out[path];
+    else out[path] = print;
+  }
+  return out;
+}
+
+/**
+ * Send one mark to roll, kept as pending until roll took it (a failed send stays and goes again
+ * next time the page meets roll; a newer mark of the same file replaces it).
+ */
+export function sendMark(scope: string, mark: (path: string, print: string | null) => Promise<unknown>, path: string, print: string | null) {
+  writePending(scope, { ...readPending(scope), [path]: print });
+  mark(path, print).then(
+    () => {
+      const now = readPending(scope);
+      if (path in now && now[path] === print) {
+        delete now[path];
+        writePending(scope, now);
+      }
+    },
+    () => {},
+  );
+}

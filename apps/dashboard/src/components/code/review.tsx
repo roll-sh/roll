@@ -38,6 +38,7 @@ import { btn, input, primary } from "../ui";
 import { AiReviewHeader } from "./ai";
 import { Markdown } from "./markdown";
 import { Ago, ReviewerAvatar, ReviewerName, SuggestionView } from "./thread";
+import { ReviewTextarea } from "./review-text";
 
 const toneCls: Record<Tone, string> = { ok: "text-ok", danger: "text-danger", accent: "text-accent", muted: "text-muted" };
 
@@ -491,9 +492,9 @@ function MarkdownField({
           {value.trim() ? <Markdown source={value} /> : <p className="text-[12px] text-subtle">Nothing to preview.</p>}
         </div>
       ) : (
-        <textarea
+        <ReviewTextarea
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onValue={onChange}
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && onSubmitKey) {
               e.preventDefault();

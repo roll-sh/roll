@@ -491,7 +491,8 @@ impl FieldTable {
     /// which also filter `_source`.
     pub fn restricted(self: &Arc<Self>, f: &crate::xpack::security::dls::FieldFilter) -> FieldTable {
         let base = self.base.clone().unwrap_or_else(|| self.clone());
-        FieldTable { source_filter: Some(Arc::new(f.clone())), base: Some(base), ..self.filtered(|n| f.searchable(n)) }
+        let flat_object = |n: &str| self.fields.get(n).is_some_and(|i| i.ty == "flat_object");
+        FieldTable { source_filter: Some(Arc::new(f.clone())), base: Some(base), ..self.filtered(|n| if flat_object(n) { f.searchable_flat_object(n) } else { f.searchable(n) }) }
     }
 
     /// A document's `_source` as this table's reader may see it.

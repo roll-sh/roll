@@ -485,10 +485,23 @@ impl LinkProvider for Provider {
 /// A leaf certificate's parameters: `names`, `minutes` long (never past the CA's own end), and
 /// only this CA's usages.
 fn leaf(ca_end: time::OffsetDateTime, names: &[String], minutes: u64, urls: Option<(String, String)>) -> Result<rcgen::CertificateParams> {
+    let params = rcgen::CertificateParams::new(names.to_vec()).map_err(|e| Error::BadRequest(format!("a certificate's names: {e}")))?;
+    Ok(leaf_of(params, ca_end, &names[0], minutes, urls))
+}
+
+/// A device's certificate (ACME's device-attest-01, acme/attest.rs): its permanent identifier as
+/// the subject's CN and in subjectAltName (RFC 4043), for client authentication only.
+fn device_leaf(ca_end: time::OffsetDateTime, identifier: &str, minutes: u64, urls: Option<(String, String)>) -> rcgen::CertificateParams {
+    let mut params = leaf_of(rcgen::CertificateParams::default(), ca_end, identifier, minutes, urls);
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    params.custom_extensions.push(rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 17], crate::acme::attest::permanent_identifier_san(identifier)));
+    params
+}
+
+fn leaf_of(mut params: rcgen::CertificateParams, ca_end: time::OffsetDateTime, cn: &str, minutes: u64, urls: Option<(String, String)>) -> rcgen::CertificateParams {
     let now = time::OffsetDateTime::now_utc();
-    let mut params = rcgen::CertificateParams::new(names.to_vec()).map_err(|e| Error::BadRequest(format!("a certificate's names: {e}")))?;
     params.distinguished_name = rcgen::DistinguishedName::new();
-    params.distinguished_name.push(rcgen::DnType::CommonName, names[0].clone());
+    params.distinguished_name.push(rcgen::DnType::CommonName, cn.to_string());
     params.not_before = now - time::Duration::minutes(1);
     params.not_after = (now + time::Duration::minutes(minutes as i64)).min(ca_end);
     params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial()));
@@ -500,7 +513,7 @@ fn leaf(ca_end: time::OffsetDateTime, names: &[String], minutes: u64, urls: Opti
         params.crl_distribution_points = vec![rcgen::CrlDistributionPoint { uris: vec![crl] }];
         params.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 1], crate::ocsp::aia(&ocsp))];
     }
-    Ok(params)
+    params
 }
 
 /// An intermediate's CSR (PEM): the subject, usages and name constraints a root's certificate
@@ -1348,6 +1361,24 @@ impl Secrets {
         })
     }
 
+    /// The CAs a signer identity names (`sign_cas`): 1–10 of this project's, by id, each once.
+    pub(crate) fn check_sign_cas(&self, project: &str, cas: Option<Vec<String>>) -> Result<Option<Vec<String>>> {
+        let Some(cas) = cas else { return Ok(None) };
+        let mut cas: Vec<String> = cas.into_iter().map(|c| c.trim().to_string()).collect();
+        cas.sort();
+        cas.dedup();
+        if cas.is_empty() || cas.len() > 10 || cas.iter().any(String::is_empty) {
+            return Err(Error::BadRequest("sign_cas names 1–10 of the project's CAs by id (ca_…)".into()));
+        }
+        for id in &cas {
+            let found = self.db.read(|c| c.query_row("SELECT 1 FROM cas WHERE id = ? AND project_id = ?", [id, project], |_| Ok(())).optional())?;
+            if found.is_none() {
+                return Err(Error::BadRequest(format!("{id} isn't one of this project's CAs (sign_cas names CAs by id: roll secrets cas ls)")));
+            }
+        }
+        Ok(Some(cas))
+    }
+
     /// Sign a CSR within the CA's policy: the request's own key, its names, this CA's usages and
     /// lifetime. Audited (the names and serial; a certificate is public).
     pub fn sign_csr(&self, project: &str, id: &str, req: Csr, caller: &Caller) -> Result<Signed> {
@@ -1362,34 +1393,40 @@ impl Secrets {
             (None, m) => m,
         };
         self.sign_read(project, id, csr, names, minutes, "csr", caller.did(), |c, signed, now| {
-            let summary = format!("{ca_name} signed a CSR for {} (serial {})", signed.names.join(", "), signed.serial);
+            // Which CA (by name and id, as a rule names it) and, in the row's environment, for where.
+            let summary = format!("{ca_name} ({id}) signed a CSR for {} (serial {})", signed.names.join(", "), signed.serial);
             audit::record(c, self.keys()?, project, caller, "ca.sign", req.environment.as_deref(), None, &[], &summary, now)
         })
     }
 
-    /// What `…/sign` asks, as linking the CA in an environment does (`link_needs`): `write` on
-    /// the whole project, or, for a CA that lists `environments`, `write` on the one of them the
-    /// request names (`environment`: an identity kept for certificates writes that environment's
-    /// values at most). A request naming an environment the CA doesn't list is refused; a CA that
-    /// lists none takes `write` on the project whatever the request names. rolld's gate decided
-    /// the request by that environment (the catalogue's row), and this asks again with the CA's
-    /// list, which only roll secrets knows. Whether the CA exists changes nothing a caller who may
-    /// not write sees: its refusal is the project's.
+    /// What `…/sign` asks ([`Grants::signs`](crate::access::Grants::signs)), as linking the CA in
+    /// an environment does (`link_needs`): `write` on the whole project, or, for a CA that lists
+    /// `environments`, `write` on the one of them the request names (`environment`); or a rule
+    /// naming the CA (`{id: "prj_…", index: "ca:<id>"}`), which signs under it and writes nothing:
+    /// what a login kept for certificates should hold. A request naming an environment the CA
+    /// doesn't list is refused; a CA that lists none takes `write` on the project (or its own rule)
+    /// whatever the request names. rolld's gate decided the request by that environment and the CA
+    /// (the catalogue's row), and this asks again with the CA's list, which only roll secrets
+    /// knows. Whether the CA exists changes nothing a caller who may not write sees: its refusal
+    /// is the project's.
     fn need_to_sign(&self, project: &str, id: &str, env: Option<&str>, caller: &Caller) -> Result<()> {
         let whole = Scope::project(project);
-        let Some(env) = env.filter(|_| !caller.allows(Action::Write, &whole)) else { return caller.need(Action::Write, &whole) };
         let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT name, policy FROM cas WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?))).optional()).ok().flatten();
         let Some((name, policy)) = row else { return caller.need(Action::Write, &whole) };
         let environments = serde_json::from_str::<Policy>(&policy).map(|p| p.environments).unwrap_or_default();
-        if environments.is_empty() {
+        if caller.grants.signs(project, env, id, &environments) {
+            return Ok(());
+        }
+        match env {
             // Listed nowhere: its names are every environment's, so the whole project's to sign.
-            return caller.need(Action::Write, &whole);
+            Some(env) if !environments.is_empty() => {
+                if caller.allows(Action::Write, &Scope::env(project, env)) || caller.grants.signs(project, None, id, &environments) {
+                    return Err(Error::BadRequest(format!("CA {name} signs for {} only: its admin adds {env} to its environments", environments.join(", "))));
+                }
+                caller.need(Action::Write, &Scope::env(project, env))
+            }
+            _ => caller.need(Action::Write, &whole),
         }
-        caller.need(Action::Write, &Scope::env(project, env))?;
-        if !environments.iter().any(|e| e == env) {
-            return Err(Error::BadRequest(format!("CA {name} signs for {} only: its admin adds {env} to its environments", environments.join(", "))));
-        }
-        Ok(())
     }
 
     /// Sign a CSR [`read_csr`] read for `names`, every one within the CA's policy, for `minutes`
@@ -1406,11 +1443,36 @@ impl Secrets {
         minutes: Option<u64>,
         source: &str,
         by: &str,
+        commit: impl FnMut(&code_sql::Conn<'_>, &Signed, i64) -> Result<()>,
+    ) -> Result<Signed> {
+        self.sign_for(project, id, csr.public_key, Subject::Names(names), minutes, source, by, commit)
+    }
+
+    /// Sign a device's key for its permanent identifier, which ACME's device-attest-01 proved
+    /// (acme/attest.rs): recorded as `permanent-identifier:<identifier>`, otherwise as
+    /// [`Secrets::sign_read`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sign_device(&self, project: &str, id: &str, public_key: rcgen::SubjectPublicKeyInfo, identifier: &str, source: &str, by: &str, commit: impl FnMut(&code_sql::Conn<'_>, &Signed, i64) -> Result<()>) -> Result<Signed> {
+        self.sign_for(project, id, public_key, Subject::Device(identifier), None, source, by, commit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_for(
+        &self,
+        project: &str,
+        id: &str,
+        public_key: impl rcgen::PublicKeyData,
+        subject: Subject<'_>,
+        minutes: Option<u64>,
+        source: &str,
+        by: &str,
         mut commit: impl FnMut(&code_sql::Conn<'_>, &Signed, i64) -> Result<()>,
     ) -> Result<Signed> {
         let ca_name: String = self.db.read(|c| c.query_row("SELECT name FROM cas WHERE id = ? AND project_id = ?", [id, project], |r| r.get(0)).optional())?.ok_or_else(|| Error::NotFound(format!("no CA {id}")))?;
         let ca = self.pki()?.open(id)?;
-        allowed(&names, &ca.policy)?;
+        if let Subject::Names(names) = &subject {
+            allowed(names, &ca.policy)?;
+        }
         let longest = ca.longest();
         let minutes = minutes.unwrap_or((30 * 24 * 60).min(longest));
         if !(5..=longest).contains(&minutes) {
@@ -1423,10 +1485,14 @@ impl Secrets {
         if live >= CSR_MAX {
             return Err(Error::Conflict("limit", format!("{ca_name} has {CSR_MAX} certificates from CSRs still valid: that's the most one CA keeps")));
         }
-        let params = leaf(ca.end, &names, minutes, ca_urls(&self.public_api, id, ca.generation))?;
+        let urls = ca_urls(&self.public_api, id, ca.generation);
+        let (params, names) = match subject {
+            Subject::Names(names) => (leaf(ca.end, &names, minutes, urls)?, names),
+            Subject::Device(identifier) => (device_leaf(ca.end, identifier, minutes, urls), vec![format!("permanent-identifier:{identifier}")]),
+        };
         let not_after = (params.not_after.unix_timestamp_nanos() / 1_000_000) as i64;
         let serial = hex(&serial_of(&params));
-        let cert = rcgen::CertificateSigningRequestParams { params, public_key: csr.public_key }.signed_by(&issuer).map_err(|e| Error::BadRequest(format!("signing the CSR: {e}")))?;
+        let cert = params.signed_by(&public_key, &issuer).map_err(|e| Error::BadRequest(format!("signing the CSR: {e}")))?;
         let signed = Signed { certificate: cert.pem(), ca: ca.certificate, ca_chain: ca.chain, serial, names, not_after };
         let now = self.db.now_ms()?;
         self.db.write(|c| {
@@ -1554,6 +1620,13 @@ impl Secrets {
     pub(crate) fn ca_refs(&self, project: &str) -> Result<Vec<(String, String)>> {
         self.db.read(|c| Ok(c.query("SELECT id, name FROM cas WHERE project_id = ? ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?)))?))
     }
+}
+
+/// What a certificate is for: names (DNS names, IP addresses) within the CA's policy, or a
+/// device's attested permanent identifier.
+enum Subject<'a> {
+    Names(Vec<String>),
+    Device(&'a str),
 }
 
 /// 2027-03-31 from unix ms.

@@ -518,6 +518,36 @@ async fn history_follows_a_renamed_file() {
     assert_eq!(at.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["main"]);
     let older = followed["items"][1]["id"].as_str().unwrap();
     assert_eq!(a.ok("GET", &format!("{p}/refs?at={older}"), None).await, serde_json::json!([]));
+    // A rename with edits (half its lines kept, git's similarity) is followed too; a file that
+    // shares less with the one deleted beside it starts its own history.
+    let lines = |n: std::ops::Range<u32>| n.map(|i| format!("line {i}\n")).collect::<String>();
+    for (message, files) in [
+        ("lib", json!({ "src/lib.rs": { "content": lines(0..10) }, "src/old.rs": { "content": lines(100..110) } })),
+        ("tweak", json!({ "src/lib.rs": { "content": lines(0..11) } })),
+        ("split", json!({
+            "src/lib.rs": { "delete": true }, "src/core.rs": { "content": format!("{}changed\n", lines(0..8)) },
+            "src/old.rs": { "delete": true }, "src/new.rs": { "content": lines(200..210) },
+        })),
+    ] {
+        a.ok("POST", &land, Some(json!({ "message": message, "files": files }))).await;
+    }
+    let core = a.ok("GET", &format!("{p}/log?path=src/core.rs&follow=1"), None).await;
+    let lib = Some("src/lib.rs".to_string());
+    assert_eq!(messages(&core)[..3], [("split".into(), None), ("tweak".into(), lib.clone()), ("lib".into(), lib)], "{core}");
+    // Its changeset shows it as one rename with its edits; the file sharing nothing is a delete and an add.
+    let split = core["items"][0]["id"].as_str().unwrap();
+    let files = a.ok("GET", &format!("{p}/changesets/{split}"), None).await["files"].clone();
+    let by = |path: &str| files.as_array().unwrap().iter().find(|f| f["path"] == path).cloned().unwrap_or_default();
+    let moved = by("src/core.rs");
+    assert_eq!((&moved["change"], &moved["old_path"], &moved["additions"], &moved["deletions"]), (&json!("renamed"), &json!("src/lib.rs"), &json!(1), &json!(3)), "{files}");
+    assert!(moved["patch"].as_str().unwrap().contains("+changed"), "{moved}");
+    assert_eq!((&by("src/new.rs")["change"], &by("src/old.rs")["change"], &by("src/lib.rs")), (&json!("added"), &json!("deleted"), &serde_json::Value::Null), "{files}");
+    let new = a.ok("GET", &format!("{p}/log?path=src/new.rs&follow=1"), None).await;
+    assert_eq!(messages(&new), [("split".to_string(), None)], "{new}");
+    // A page of one stops at the rename, its cursor under the old name.
+    let one = a.ok("GET", &format!("{p}/log?path=src/core.rs&follow=1&limit=1"), None).await;
+    assert_eq!((messages(&one).len(), &one["cursor_path"]), (1, &json!("src/lib.rs")), "{one}");
+
     // A pasted address's path: the refs it starts with at a slash, at any depth.
     a.ok("POST", &format!("{p}/releases"), Some(json!({ "tag": "rel/a/b/c/d/e" }))).await;
     let names = |v: serde_json::Value| v.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
@@ -608,6 +638,8 @@ async fn readme_is_rendered_and_sanitized() {
     assert!(html.contains("<math") && html.contains("<msup>"), "{html}");
     assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "{html}");
     assert!(html.contains("src=\"https://api.roll.sh/v1/code/repos/acme/docs/blob/main/nb/q.png\""), "{html}");
+    // The revision as it resolves: ` main` is `main` (one rendering, not one per spelling).
+    assert_eq!(a.ok("GET", &format!("{p}/notebook/%20main?path=nb/fit.ipynb"), None).await, v);
     let (s, _) = a.req("GET", &format!("{p}/notebook/main?path=lib.ts"), None, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 

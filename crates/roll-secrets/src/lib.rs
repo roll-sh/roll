@@ -947,6 +947,10 @@ impl Secrets {
         // The batch a one-time binding was made in (est.rs): bindings made one at a time have none.
         db.add_column("est_bindings", "batch", "TEXT")?;
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
+        // The device attestations a CA's ACME server takes, and what a device's attestation proved
+        // (acme/attest.rs).
+        db.add_column("cas", "acme_device_attest", "TEXT")?;
+        db.add_column("acme_authz", "attested", "TEXT")?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;
         // A leak's revocation held for an admin (public_certs.rs): why; the job doesn't send it.
@@ -1162,6 +1166,8 @@ impl Secrets {
         // When a machine chain's newest credential ends (identities.rs, `CHAINS_MAX` counts the chains
         // not past it); NULL until the sweeper reads it from roll-access.
         db.add_column("machine_chains", "live_until", "INTEGER")?;
+        // The CAs a login kept for certificates signs under, and nothing else (identities.rs, `sign_cas`).
+        db.add_column("identities", "sign_cas", "TEXT")?;
         if let (Some(directory), Ok(keys)) = (&opts.directory, &opts.keyring) {
             links.register(Arc::new(directories::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), directory: directory.clone() }));
         }

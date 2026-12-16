@@ -864,12 +864,12 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   (`cert.pem`, `key.pem`, `chain.pem`), its key made in the pod, the certificate renewed before it
   ends (`--cert`, ["A local agent"](#a-local-agent)). Three files of the pod's 32, eight
   certificates at most; a `NAME` another file has is denied. The names are checked against the
-  CA's policy by roll, so a name outside it stops the agent at start, naming it. Signing takes
-  `write` on the whole project ([Certificates](#certificates)), so the identity the pod names needs
-  a rule with `write` and every environment, which also lets the pod write the project's values
-  (["A local agent"](#a-local-agent) says how to keep that narrow: a pod of its own, or a sidecar
-  you write, for the certificates). Needs an agent image with `--cert` (this release's
-  or later).
+  CA's policy by roll, so a name outside it stops the agent at start, naming it. Give the identity
+  the pod names the CA (`roll secrets identities add … --for-env production --action read --action
+  reveal --sign-ca mesh`, ["A login kept for certificates"](#certificates)): every pod gets a login
+  that signs under that CA and reads its values, and writes no value. Not `write`: it would let
+  every pod with the annotation overwrite the environment's values. Needs an agent image with
+  `--cert` (this release's or later).
 - **Init mode** (`mode: init`), as Vault's `agent-pre-populate-only`, for jobs and batch pods that
   read their files once: the agent is a plain init container (no `restartPolicy: Always`, no probe),
   the first one, running `roll secrets agent --once` with the pod's `write`, templates and
@@ -1128,18 +1128,15 @@ to install. An app moves between it and the Lambda extension unchanged:
   issues before it answers. `--on-render` runs after a renewal (never after the first issue into an
   empty directory) with `ROLL_RENDERED` naming the three. Eight at most, each counting as three files toward the
   32 of `--write` and `--render`; each needs a directory no other flag writes in.
-  **Who may sign.** `…/sign` asks what linking the CA asks, of the agent's own login: `write` on
-  the whole project (a certificate for `api.svc.internal` is good wherever that name is served),
-  or, for a CA that lists `environments` (`roll secrets cas add … --environment production`),
-  `write` on the agent's own environment (`-e`), which it signs for, when the CA lists it (one the
-  CA doesn't list stops the agent at start, naming the CA's). Give the CA the environment its
-  services run in, and the agent an identity whose rule is `write` on that one environment (`roll
-  secrets identities add … --for-env production --action read --action reveal --action write`, the
-  `read` for finding the CA by its name): it signs, and writes no other environment's values. Without `environments` on the
-  CA, that takes `write` on every environment, which also lets the login write every environment's
-  values; where that's too much, run a second agent for the certificates alone as an identity of
-  its own (no `--for-env`, `--action read --action write`: nothing revealed), beside the one that
-  reads values as a narrower one.
+  **Who may sign.** Give the agent's identity the CA (`--sign-ca`, ["A login kept for
+  certificates"](#certificates)): `roll secrets identities add … --for-env production --action
+  read --action reveal --sign-ca mesh` reads production's values and signs under `mesh`, and writes
+  no value anywhere. That's the login to use: `…/sign` also takes what linking the CA takes
+  (`write` on the whole project, or, for a CA that lists `environments`, `write` on the agent's own
+  environment, `-e`, when the CA lists it), but `write` also writes that environment's values. The
+  agent signs for its own environment (`-e`): one the CA lists, if it lists any (one it doesn't
+  stops the agent at start, naming the CA's). A login that only signs can't list the CAs: name the
+  CA by its `ca_…` id in `--cert` (`roll secrets cas ls` prints it).
 - **Once** (`--once`), for a Kubernetes init container ([the injector's init
   mode](#a-kubernetes-injector)), a job or a batch run: the agent writes every `--write`, `--render`
   and `--cert` file from one read, says so, and exits 0; anything it can't write (roll's refusal, a
@@ -4968,10 +4965,11 @@ TLS certificates for services (mTLS between them), with no CA to run.
   who may links the key again.
   Certificates are for servers and clients both (`serverAuth`, `clientAuth`; the key only signs),
   with a random 128-bit serial.
-- `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?, environment?}` (`write` on the project;
-  or, for a CA that lists `environments`, `write` on the one of them `environment` names, as
-  linking it there: one it doesn't list is a 400, and a CA that lists none takes the project's
-  whatever `environment` says; audited with the environment; `roll secrets cas sign NAME req.csr
+- `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?, environment?}` (`write` on the CA, a
+  rule naming it, below; or `write` on the project; or, for a CA that lists `environments`,
+  `write` on the one of them `environment` names, as linking it there: one it doesn't list is a
+  400, and a CA that lists none takes the project's whatever `environment` says; audited with the
+  environment and the CA's name and id; `roll secrets cas sign NAME req.csr
   [--days N] [--chain] [--environment E]`) signs a CSR, for a device or a service mesh that keeps
   its own private key. The request's signature is checked, then only its public key and its
   subjectAltName names (DNS names and IP addresses, each within the policy; the subject's CN isn't
@@ -4983,6 +4981,21 @@ TLS certificates for services (mTLS between them), with no CA to run.
   certificate on a machine or in a pod, made, written and renewed before it ends, use the local
   agent's `--cert` (["A local agent"](#a-local-agent)) or the injector's `cert.NAME` (["A
   Kubernetes injector"](#a-kubernetes-injector)): it calls this route with a key it makes itself.
+- **A login kept for certificates** signs under its CA and does nothing else, as Vault's
+  `pki/issue/<role>` policy or a cert-manager Issuer: a rule naming the CA as a part of the
+  project, `{product: "secrets", resources: [{id: "<project>", index: "ca:<id>"}], actions:
+  {write: "allow"}}` (`ca:*` every CA of the project, a few as `ca:a,ca:b`; docs/permissions.md,
+  "Secrets' CAs"). `write` on a CA reaches only `…/cas/{id}/sign` (its other routes stay the
+  project's), never a value, an encryption key or another CA, and no encryption key's rule (`*`,
+  `pay*`) reaches a CA. It signs in the rule's environments (none: any), for an `environment` the
+  CA lists if it lists any, and with none named only if the rule has no environments. Make one as
+  an identity (`POST …/identities {…, sign_cas: ["ca_…"]}`, `roll secrets identities add …
+  --sign-ca mesh`: 1–10 of the project's CAs by id, the CLI takes names; its logins get this rule
+  in the identity's environments beside the rule of its `actions`, if it has any, and with none
+  it has no folders), or a token (`roll secrets tokens create … --sign-ca mesh`, `POST
+  /v1/access/tokens` with the rule). Its maker needs `write` where it signs, and keeps needing it
+  (`maker_reaches`). An `ask` rule asks for each signing, and the approval names the CA
+  (`prj_…/ca:<id>`).
 - Every certificate a CA signs is listed until it expires (`GET …/cas/{id}/certificates`: serial,
   names, `csr`, `link` or `acme`, its end, who asked, when it was revoked; `roll secrets cas certs NAME`).
   `…/cas/{id}/revoke {serial, reason?}` (`write`, audited; `roll secrets cas revoke NAME SERIAL
@@ -5241,6 +5254,63 @@ eab ls NAME`).
   problem documents (`urn:ietf:params:acme:error:*`) and never hold key material. State lives in the
   database: any node of a fleet answers any request; claiming a challenge or an order, using a nonce
   and issuing are each one write, and challenges are checked outside any transaction.
+- **Devices (`device-attest-01`).** A CA can also certify managed Apple and Android devices by
+  their permanent identifier (a serial number, UDID or IMEI), each certificate bound to a hardware
+  attestation of the key it carries, per draft-ietf-acme-device-attest-10. Off by default: an admin
+  of the CA's project turns formats on (`PATCH …/cas/{id}/acme {device_attest: {apple?, android?,
+  require_strongbox?}}`, the ACME panel's Devices checkboxes; audited as `ca.acme`), and only then
+  does the CA take a `permanent-identifier` order. EAB is required as for names; a binding with
+  `names` takes no device (give the MDM a binding of its own, without names). Pre-authorized names
+  never cover a device.
+  - **The order** names one `permanent-identifier` and nothing else, the device's identifier
+    exactly as the device reports it (no assigner: `ABC/1.2.3` is refused; up to 64 printable
+    characters). `hardware-module` isn't taken. Its authorization has one challenge,
+    `device-attest-01`, and is never reused: each order is attested afresh.
+  - **The answer** is `{attObj}`, a WebAuthn-style attestation object (CBOR, 64 KiB at most; read
+    by hand, bounded by its bytes: 6 certificates in `x5c`, 64 entries a container, nothing sized
+    from a length the client sent). Its `fmt` is `apple` or `android-key`, and the CA must take
+    that format:
+    - `apple` (Managed Device Attestation): `attStmt` is `{x5c}`, which must chain to Apple's
+      Enterprise Attestation Root CA, every certificate within its dates. Apple's servers certify
+      the Secure Enclave's key before the account's key is known, so the draft's token-alone
+      construction applies: the nonce extension (1.2.840.113635.100.8.11.1) must be SHA-256 of the
+      challenge's token. The serial number (…100.8.9.1) or the UDID (…100.8.9.2) must be the
+      order's identifier. Apple publishes no revocation list for these short-lived certificates.
+    - `android-key` (Key Attestation): `attStmt` is `{alg, sig, x5c}`, which must chain to one of
+      Google's hardware attestation roots, every certificate above the leaf within its dates (a
+      leaf's dates are the app's choice). The key description's `attestationChallenge` must be
+      SHA-256 of the key authorization (token.thumbprint, so the attestation is bound to the
+      account's key too), and `sig` the attested key's signature over the key authorization (`alg`
+      ES256, ES384 or RS256). The attestation and KeyMint security levels are a TEE or StrongBox
+      (StrongBox only with `require_strongbox`); the key was generated on the device (origin
+      `GENERATED`), signs, isn't every app's, and the root of trust says a locked bootloader and
+      verified boot. A hardware-enforced attestation ID must be the identifier: the serial, either
+      IMEI or the MEID (ID attestation, which a device owner's app can ask for). No certificate in
+      the chain may be on Google's revocation list
+      (`https://android.googleapis.com/attestation/status`), read through rolld's guarded client
+      (public HTTPS, no redirects, 4 MiB at most) at most hourly per node; while it can't be read
+      the last list is used for a day, and with none no Android attestation is taken. A server that
+      fetches nothing can't turn Android on.
+    A refused attestation makes the challenge `invalid` with `badAttestationStatement` and why (never
+    the attestation). The vendors' roots are pinned in roll's code
+    (`crates/roll-secrets/src/acme/roots/`, never fetched; a test checks their fingerprints):
+    | Root | SHA-256 | Source |
+    |---|---|---|
+    | Apple Enterprise Attestation Root CA (P-384, to 2047) | `ccf59ef8…49f05b` | apple.com/certificateauthority |
+    | Google hardware attestation root `f92009e853b6b045` (RSA 4096, 2022–2042) | `cedb1cb6…800dfc` | android.googleapis.com/attestation/root |
+    | Google Key Attestation CA1 (P-384, 2025–2035) | `6d9db4ce…a4bcc0` | android.googleapis.com/attestation/root |
+    Google's ML-DSA root (PQC Key Attestation CA1) isn't pinned: roll verifies no ML-DSA signature
+    yet, so a device chaining only to it is refused.
+  - **Finalize** takes a CSR signed by the attested key (`badCSR` for any other key, or for an RFC
+    4043 `PermanentIdentifier` in its subjectAltName that isn't the order's). Nothing else it asks
+    for is read (Apple's payload sends the profile's Subject and SubjectAltName): the certificate
+    names only what the device attested. The certificate's subject
+    is `CN=<identifier>`, its subjectAltName the `PermanentIdentifier`, for client authentication
+    only (802.1X, VPN, mTLS), for 30 days or the CA's `max_days`. It's listed as
+    `permanent-identifier:<identifier>` (`source: "acme"`), and the issuance is audited
+    (`ca.acme.issue`) with the identifier and the attestation's format (and Android's TEE or
+    StrongBox), never the attestation. A format the CA stopped taking since the device attested is
+    refused (`unauthorized`).
 - The routes are outside the gate (`/v1/secrets/acme` is public in rolld's auth rules, as the CRL is):
   `directory` (GET), `new-nonce` (HEAD, GET), and POSTs to `new-account`, `acct/{id}`,
   `acct/{id}/orders`, `new-order`, `order/{id}`, `order/{id}/finalize`, `authz/{id}`, `chall/{id}`,
@@ -5285,6 +5355,44 @@ lego --server https://api.roll.example/v1/secrets/acme/ca_example/directory --ea
 
 Clients that check revocation (and TLS to the directory) trust rolld's public address as any HTTPS
 client does; the certificates themselves chain to the CA's certificate (`roll secrets cas cert NAME`).
+
+Apple devices enrolled in an MDM (iOS and iPadOS 16+, macOS 14+ on Apple silicon or a T2 chip)
+attest with the MDM's ACME payload (`com.apple.security.acme`): the device orders its
+`ClientIdentifier` as the `permanent-identifier`, answers `device-attest-01` with Apple's
+attestation, and finalizes with a CSR of its Secure Enclave key.
+
+```xml
+<key>PayloadType</key>        <string>com.apple.security.acme</string>
+<key>DirectoryURL</key>       <string>https://api.roll.example/v1/secrets/acme/ca_example/directory</string>
+<key>ClientIdentifier</key>   <string>$SERIALNUMBER</string>  <!-- the MDM's variable: the order's permanent-identifier -->
+<key>KeyType</key>            <string>ECSECPrimeRandom</string>
+<key>KeySize</key>            <integer>384</integer>
+<key>HardwareBound</key>      <true/>
+<key>Attest</key>             <true/>
+<key>Subject</key>            <array><array><array><string>CN</string><string>device</string></array></array></array>
+<key>ExtendedKeyUsage</key>   <array><string>1.3.6.1.5.5.7.3.2</string></array>
+```
+
+The payload's `ClientIdentifier` must be the device's serial number (or its UDID), which is what
+the attestation carries. Other identity payloads (Wi-Fi, VPN) then reference the ACME payload's
+UUID. **Apple's payload has no External Account Binding**, and every account on a roll CA needs
+one: a device's own ACME client can't make an account here yet, so today the payload works only
+through a client or proxy that adds the binding. Accounts without a binding that may order only
+devices (with an inventory of the fleet's serials) are the open question in
+`docs/secrets-next.md`.
+
+Android devices have no built-in ACME client: the device owner's app (an EMM's agent) does what
+an Android client of device-attest-01 does:
+
+1. Create an ACME account with the binding (any ACME library), order
+   `{type: "permanent-identifier", value: Build.getSerial()}` (the serial; an IMEI works too).
+2. Generate the key in Android Keystore with `setAttestationChallenge(SHA-256(keyAuthorization))`,
+   `setDevicePropertiesAttestationIncluded(true)` (or `setAttestationIds` for the serial or IMEI,
+   on Android 12 and later), and `setIsStrongBoxBacked(true)` where the CA requires StrongBox.
+3. Sign the key authorization with the key (`SHA256withECDSA`), and post `{attObj}` to the
+   challenge: CBOR `{"fmt": "android-key", "attStmt": {"alg": -7, "sig": <signature>, "x5c":
+   [<the key's certificate chain, leaf first>]}, "authData": h''}`, base64url.
+4. Finalize with a CSR signed by the same key.
 
 ### EST
 Each CA is an EST server too (Enrollment over Secure Transport, RFC 7030), as step-ca's and EJBCA's
@@ -8988,8 +9096,8 @@ that follow from it:
   never a key; `roll_auth::scope::keys_only`, from the gate and from `Caller::need`).
   `Scope::key` and `Scope::by_key` carry it to `Grants::allows`;
   `access::reaches` asks it per key, and `Grants::limits_keys` skips that for every other caller.
-  `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys are another
-  thing: `{id, index}`, below.)
+  `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys and CAs are another
+  thing: `{id, index}`, below and in [Certificates](#certificates).)
 - **Fingerprints** are shown only to a caller who may reveal the value: a reader or a writer could
   otherwise test guesses against values it can't read (write a guess to a key it may write, and
   compare). It is one rule, decided key by key (a rule limited to some keys shows theirs alone),
@@ -10842,9 +10950,9 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/crl/{id}` | | the CA's CRL, DER (`application/pkix-crl`) or `?format=pem`; `?g=<generation>`: signed by that key of a root renewed with a new key (the first key's without it); no token |
 | `POST /v1/secrets/ocsp/{id}` | an OCSP request (DER) | an OCSP response (`application/ocsp-response`); no token |
 | `GET /v1/secrets/ocsp/{id}/{request}` | | the same, the request base64 and URL-encoded (RFC 6960 A.1); no token |
-| `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write`, audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, or a pending CA |
-| `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
-| `PATCH /cas/{id}/acme` | `{pre_authorize}` | the same (`admin`, audited) |
+| `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?, environment?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write` on the CA, `index: "ca:<id>"`, or as linking it; audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, an environment the CA doesn't list, or a pending CA |
+| `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, device_attest, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks; `device_attest` is `{apple, android, require_strongbox}`, all false by default); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
+| `PATCH /cas/{id}/acme` | `{pre_authorize?, device_attest?: {apple?, android?, require_strongbox?}}` (one or both) | the same (`admin`, audited); 400 for `require_strongbox` without `android`, or `android` on a server that fetches nothing |
 | `POST /cas/{id}/acme/eab` | `{label?, names?, days?}` | 201 `AcmeBinding` with `key_id`, `hmac_key` (base64url, this answer only) and `directory` (`admin`, audited) |
 | `DELETE /cas/{id}/acme/eab/{eab}` | | 204: its accounts stop at once (`admin`, audited) |
 | `GET /v1/secrets/acme/{ca}/directory` | | the directory (RFC 8555 §7.1.1), `externalAccountRequired: true`; no token ("ACME") |
@@ -10852,11 +10960,11 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/new-account` | JWS (`jwk`) of `{contact?, termsOfServiceAgreed?, onlyReturnExisting?, externalAccountBinding}` | 201 and `Location` (200 for the key's existing account); `externalAccountRequired` without a binding |
 | `POST /v1/secrets/acme/{ca}/acct/{id}` | JWS (`kid`): empty, `{contact}` or `{status: "deactivated"}` | the account |
 | `POST /v1/secrets/acme/{ca}/acct/{id}/orders` | JWS, empty | `{orders}`: its orders that haven't expired |
-| `POST /v1/secrets/acme/{ca}/new-order` | JWS of `{identifiers}` (`dns`, `ip`) | 201 order (a name the account proved reuses its valid authorization); `rejectedIdentifier` outside the CA's policy or the binding's names; `rateLimited` past 300 a day |
+| `POST /v1/secrets/acme/{ca}/new-order` | JWS of `{identifiers}` (`dns`, `ip`; or one `permanent-identifier`) | 201 order (a name the account proved reuses its valid authorization; a device's never does); `rejectedIdentifier` outside the CA's policy or the binding's names, or a device on a CA without device attestation, with a binding that has names, with an assigner or with another identifier; `unsupportedIdentifier` for `hardware-module`; `rateLimited` past 300 a day |
 | `POST /v1/secrets/acme/{ca}/order/{id}` | JWS, empty | the order: `pending`, `ready`, `processing`, `valid` (with `certificate`) or `invalid` |
-| `POST /v1/secrets/acme/{ca}/order/{id}/finalize` | JWS of `{csr}` | the order, `valid`; `orderNotReady`, `badCSR` (names other than the order's), `unauthorized` (a name the CA's policy or the binding no longer takes) |
+| `POST /v1/secrets/acme/{ca}/order/{id}/finalize` | JWS of `{csr}` | the order, `valid`; `orderNotReady`, `badCSR` (names other than the order's; a device's CSR with another key than the one it attested, or naming another permanent identifier; anything else a device's CSR asks for is ignored), `unauthorized` (a name the CA's policy or the binding no longer takes, or a device format the CA no longer takes) |
 | `POST /v1/secrets/acme/{ca}/authz/{id}` | JWS: empty or `{status: "deactivated"}` | the authorization and its challenges |
-| `POST /v1/secrets/acme/{ca}/chall/{id}` | JWS: empty, or `{}` to validate now | the challenge, `valid` or `invalid` with its `error` |
+| `POST /v1/secrets/acme/{ca}/chall/{id}` | JWS: empty, or `{}` to validate now (`device-attest-01`: `{attObj}`, the attestation object, base64url; `malformed` without it) | the challenge, `valid` or `invalid` with its `error` (`badAttestationStatement` for a refused attestation) |
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
@@ -11009,9 +11117,9 @@ type Lease = { id: string; environment: string; path: string; key: string; kind:
 type Hosts = { hosts: string[]; header?: string; query?: string; untrusted?: boolean }; // untrusted: a sensitive key's placeholder also for readers that couldn't read it; header: "Authorization: Bearer {}"; query: a parameter name; not both. Secret has hosts? when bound
 type Placeholder = { key: string; id: string; hosts: string[]; expires_at: number };
 type PlaceholderRecord = { id: string; environment: string; path: string; key: string; consumer: string; issued_by: string; maker: string | null; issued_at: number; expires_at: number; revoked_at: number | null };
-type Identity = { id: string; name: string; kind: "oidc" | "aws"; arn?: string; server_id?: string; issuer: string; audience: string; subject: string; claims: Record<string, string>; environments: string[] | null; paths: string[] | null; actions: Action[]; ttl_minutes: number; created_at: number; created_by: string; last_used_at: number | null; last_subject: string | null; allowed_ips: string[] | null; pinned_keys?: number; gateway?: string }; // gateway: it logs that gateway in (no environments, paths or actions)
+type Identity = { id: string; name: string; kind: "oidc" | "aws"; arn?: string; server_id?: string; issuer: string; audience: string; subject: string; claims: Record<string, string>; environments: string[] | null; paths: string[] | null; actions: Action[]; ttl_minutes: number; created_at: number; created_by: string; last_used_at: number | null; last_subject: string | null; allowed_ips: string[] | null; pinned_keys?: number; gateway?: string; sign_cas?: string[] }; // gateway: it logs that gateway in (no environments, paths or actions); sign_cas: its logins also sign under these CAs (Certificates, "A login kept for certificates")
 type Gateway = { id: string; name: string; token_id?: string; created_at: number; created_by: string; status: { online: boolean; node?: string; version?: string; allow: string[]; connected_at?: number; last_seen_at?: number } };
-type NewIdentity = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; ttl_minutes?: number; allowed_ips?: string[]; gateway?: string } & ({ kind?: "oidc"; issuer: string; audience: string; subject: string; claims?: Record<string, string>; jwks?: string } | { kind: "aws"; arn: string }); // claims: a name or a JSON pointer ("/realm_access/roles") → a value or a * pattern (workload identities, "Claims")
+type NewIdentity = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; ttl_minutes?: number; allowed_ips?: string[]; gateway?: string; sign_cas?: string[] } & ({ kind?: "oidc"; issuer: string; audience: string; subject: string; claims?: Record<string, string>; jwks?: string } | { kind: "aws"; arn: string }); // claims: a name or a JSON pointer ("/realm_access/roles") → a value or a * pattern (workload identities, "Claims")
 type Token = { id: string; name: string; environments: string[] | null; paths: string[] | null; actions: Action[]; expires_at: number | null; created_at: number; created_by: string; last_used_at: number | null; prefix: string; allowed_ips: string[] | null };
 type NewToken = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; expires_at?: number; ttl_days?: number; allowed_ips?: string[] };
 type Action = "read" | "reveal" | "write" | "delete" | "admin";

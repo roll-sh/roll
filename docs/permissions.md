@@ -506,7 +506,7 @@ type Hours = {
 
 type Selector =
   | { project: string }             // a workspace project: every resource in it, as it is now
-  | { id: string; index?: string }; // one resource, by its product's id; search, secrets and mcp: only some indices, encryption keys or tools
+  | { id: string; index?: string }; // one resource, by its product's id; search, secrets and mcp: only some indices, encryption keys and CAs (`ca:<id>`) or tools
 // A selector has exactly these fields: any other is refused, never dropped.
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"
@@ -1062,6 +1062,32 @@ key-limited token gets a 403 there), and roll secrets asks the grant about each 
 (`Grants::reaches_key`); with none reachable it's a 403. Creating a key stays the project's
 (`roll_auth::scope::sub_resources` lists the products that have such names: search, secrets and
 mcp; secrets' rows name `{name}` with `.index("name")`).
+
+### Secrets' CAs
+
+A rule can grant signing under some of a project's CAs and nothing else:
+`{id: "prj_1", index: "ca:ca_8f3e…,ca:ca_91d0…"}` (`ca:*` every CA of the project, `ca:<prefix>*`
+a pattern of ids), with `write`. Vault scopes this as `pki/issue/<role>`, cert-manager as an
+Issuer: a credential kept for certificates (the local agent's `--cert`, the Kubernetes injector's
+`cert.NAME`, which puts it in every pod) shouldn't be able to overwrite values.
+
+- **Why a part of the project, not a new action.** `…/cas/{id}/sign` is `write` on the project with
+  `ca:<id>` as its index (`.index_named("id", "ca:")`), as an encryption key's `sign` is `write` on
+  `{id, index: "<key>"}`. A rule naming a part reaches only requests naming one, so `write` on a
+  CA reaches signing under it and nothing else, while every rule that signs today (the project,
+  its environments, `*`) still does. A `sign` action implied by `write` was the other candidate and
+  was turned down: actions don't imply each other here, a new action changes every "all actions"
+  fixture and form, and it still couldn't name one CA without a part.
+- **A kind of its own.** Secrets' parts are encryption keys (`payments`, `pay-*`, `*`) and CAs
+  (`ca:<id>`). A key's name or pattern never reaches a CA, and a CA's entry never reaches a key, so
+  no existing rule for some encryption keys (`index: "*"`) gained a CA. The encryption key list
+  shows a CA-only rule nothing (a 403). `roll_auth::scope::ca_part` and `Valued::Kind` say so.
+- **The CA's environments still hold.** Roll secrets asks again (`Grants::signs`): a CA that lists
+  `environments` signs only for one of them (an `environment` it doesn't list is a 400), and a
+  rule limited to environments signs only for a request naming one. Only rules naming a CA count
+  as one here; a rule about the project or an environment decides as `write` does (#2881).
+- **Approvals and the audit.** An `ask` rule's approval names `prj_1/ca:<id>` and is remembered
+  as that CA alone; roll secrets' audit row names the CA (its name and id) and the environment.
 
 ### An MCP upstream's tools
 
