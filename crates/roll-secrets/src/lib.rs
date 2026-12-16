@@ -374,6 +374,13 @@ pub enum Error {
     /// (docs/secrets.md, "Approved reveals"). Opening a reveal request, and its approval, does it.
     #[error("{0}")]
     RevealApprovalRequired(String),
+    /// 403 `lasting_approval_required`: a person registering something that reads an environment
+    /// whose protection asks for approved reveals as them later (a sync, a bound reference, an
+    /// identity's rule, a key's hosts, a share, a gateway): it needs a `lasting` reveal request
+    /// for exactly that registration, approved (docs/secrets.md, "Approved reveals"). The answer
+    /// carries the registration (`lasting`) to open one with.
+    #[error("{0}")]
+    LastingApprovalRequired(String, Box<reveal_requests::Lasting>),
     #[error("{0}")]
     NotFound(String),
     /// 409 with a code: `conflict`, `approval_required`, `stale`, `last_environment`.
@@ -683,6 +690,11 @@ impl Secrets {
         // requests to reveal.
         db.add_column("environments", "reveal_approval", "INTEGER")?;
         db.ensure_schema(reveal_requests::SCHEMA)?;
+        // A lasting-access request (`kind = 'lasting'`; NULL: a look), the registration it's for
+        // and that definition's digest, which the registration must match when it's made.
+        db.add_column("reveal_requests", "kind", "TEXT")?;
+        db.add_column("reveal_requests", "lasting", "TEXT")?;
+        db.add_column("reveal_requests", "digest", "TEXT")?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;

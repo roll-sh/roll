@@ -518,6 +518,12 @@ async fn history_follows_a_renamed_file() {
     assert_eq!(at.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["main"]);
     let older = followed["items"][1]["id"].as_str().unwrap();
     assert_eq!(a.ok("GET", &format!("{p}/refs?at={older}"), None).await, serde_json::json!([]));
+    // A pasted address's path: the refs it starts with at a slash, at any depth.
+    a.ok("POST", &format!("{p}/releases"), Some(json!({ "tag": "rel/a/b/c/d/e" }))).await;
+    let names = |v: serde_json::Value| v.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(a.ok("GET", &format!("{p}/refs?within=rel/a/b/c/d/e/src/x.rs"), None).await), ["refs/tags/rel/a/b/c/d/e"]);
+    assert_eq!(names(a.ok("GET", &format!("{p}/refs?within=main/src"), None).await), ["main"]);
+    assert!(names(a.ok("GET", &format!("{p}/refs?within=rel/a/b/c/d/ex"), None).await).is_empty());
 }
 
 #[tokio::test]
@@ -586,6 +592,24 @@ async fn readme_is_rendered_and_sanitized() {
     // `.github/`'s comes before the root's, as on GitHub.
     a.ok("POST", &format!("{t}/land"), Some(json!({ "message": "m", "files": { "README.md": { "content": "root\n" }, ".github/README.md": { "content": "github\n" } } }))).await;
     assert_eq!(a.ok("GET", &format!("{t}/readme/main"), None).await["path"], ".github/README.md");
+
+    // A notebook's markdown cells, as a README's: their math, their pictures (attached or beside it).
+    let nb = json!({ "cells": [
+        { "cell_type": "markdown", "source": ["# Fit\n", "$y = x^2$ ![p](attachment:p.png) ![q](q.png)"],
+          "attachments": { "p.png": { "image/png": "iVBORw0K\nGgo=" } } },
+        "not a cell",
+        { "cell_type": "code", "source": "plot()", "outputs": [] },
+    ] });
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "nb", "files": { "nb/fit.ipynb": { "content": nb.to_string() } } }))).await;
+    let v = a.ok("GET", &format!("{p}/notebook/main?path=nb/fit.ipynb"), None).await;
+    let cells = v["cells"].as_array().unwrap();
+    assert_eq!((cells.len(), &cells[1]), (2, &serde_json::Value::Null), "{v}");
+    let html = cells[0].as_str().unwrap();
+    assert!(html.contains("<math") && html.contains("<msup>"), "{html}");
+    assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "{html}");
+    assert!(html.contains("src=\"https://api.roll.sh/v1/code/repos/acme/docs/blob/main/nb/q.png\""), "{html}");
+    let (s, _) = a.req("GET", &format!("{p}/notebook/main?path=lib.ts"), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     // Raw files are never served as HTML.
     a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "page", "files": { "x.html": { "content": "<script>1</script>" } } }))).await;

@@ -165,6 +165,7 @@ GET /v1/code/repos/{owner}/{repo}/mentionable
 GET /v1/code/repos/{owner}/{repo}/paths/{rev}
 GET /v1/code/repos/{owner}/{repo}/queue
 GET /v1/code/repos/{owner}/{repo}/readme/{rev}
+GET /v1/code/repos/{owner}/{repo}/notebook/{rev}
 GET /v1/code/repos/{owner}/{repo}/refs
 GET /v1/code/repos/{owner}/{repo}/releases
 POST /v1/code/repos/{owner}/{repo}/releases
@@ -229,6 +230,7 @@ POST /v1/previews/{id}/notes
 POST /v1/previews/{id}/notes/{note}/resolve
 PUT /v1/previews/{id}/notes/{note}/assignment
 POST /v1/previews/{id}/notes/{note}/work
+GET /v1/previews/{id}/ask
 GET /v1/previews/{id}/notes/{note}/crop
 POST /v1/previews/{id}/notes/{note}/screen
 POST /v1/previews/{id}/notes/{note}/requests
@@ -356,6 +358,9 @@ PATCH /v1/code/work/{id}/comments/{cid}
 GET /v1/code/changes/{id}/mute
 PUT /v1/code/changes/{id}/mute
 DELETE /v1/code/changes/{id}/mute
+GET /v1/code/changes/{id}/viewed
+PUT /v1/code/changes/{id}/viewed
+DELETE /v1/code/changes/{id}/viewed
 GET /v1/code/work/{id}/mute
 PUT /v1/code/work/{id}/mute
 DELETE /v1/code/work/{id}/mute

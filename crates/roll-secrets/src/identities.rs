@@ -247,18 +247,18 @@ impl Identity {
 /// An identity's environments, folders and actions, checked as [`crate::caller::scope`] does, and,
 /// with `sign_cas`, `write` where it signs (its maker holds it, as for linking the CA there). A
 /// signer may have no actions of its own, and then no folders.
-fn identity_scope(project: &str, environments: Option<Vec<String>>, paths: Option<Vec<String>>, actions: Vec<Action>, signs: bool, caller: &Caller) -> Result<crate::caller::Scoped> {
+fn identity_scope(project: &str, name: &str, environments: Option<Vec<String>>, paths: Option<Vec<String>>, actions: Vec<Action>, signs: bool, caller: &Caller) -> Result<crate::caller::Scoped> {
     if !signs {
-        return crate::caller::scope(project, environments, paths, actions, caller);
+        return crate::caller::scope(project, name, environments, paths, actions, caller);
     }
-    let (environments, _, _) = crate::caller::scope(project, environments, None, vec![Action::Write], caller)?;
+    let (environments, _, _) = crate::caller::scope(project, name, environments, None, vec![Action::Write], caller)?;
     if actions.is_empty() {
         if paths.is_some() {
             return Err(bad("an identity that only signs (sign_cas, no actions) has no folders"));
         }
         return Ok((environments, None, vec![]));
     }
-    crate::caller::scope(project, environments, paths, actions, caller)
+    crate::caller::scope(project, name, environments, paths, actions, caller)
 }
 
 #[derive(Debug, Deserialize)]
@@ -464,7 +464,7 @@ impl Secrets {
             // Its rule is the gateway's own (gateways::rule), whatever the identity's scope says.
             Some(_) if n.environments.is_some() || n.paths.is_some() || !n.actions.is_empty() || sign_cas.is_some() => return Err(bad("an identity that logs a gateway in has no environments, paths, actions or sign_cas")),
             Some(_) => (None, None, vec![]),
-            None => identity_scope(project, n.environments, n.paths, n.actions, sign_cas.is_some(), caller)?,
+            None => identity_scope(project, &name, n.environments, n.paths, n.actions, sign_cas.is_some(), caller)?,
         };
         self.project(project)?;
         let now = self.db.now_ms()?;
@@ -636,7 +636,10 @@ impl Secrets {
             let (i, _, jwks) = found.ok_or_else(|| Error::NotFound(format!("no identity {id}")))?;
             self.admit_identity(project, i.kind, i.issuer, i.audience, i.subject, &i.claims, jwks, i.ttl_minutes).map_err(|e| bad(format!("{} can't be enabled: {e}; make it again", i.name)))?;
             if i.created_by.is_empty() && i.gateway.is_none() {
-                identity_scope(project, i.environments, i.paths, i.actions, i.sign_cas.is_some(), caller)?;
+                identity_scope(project, &i.name, i.environments, i.paths, i.actions, i.sign_cas.is_some(), caller)?;
+            } else if i.gateway.is_none() {
+                // Enabled again, it reveals as its maker once more: lasting access, as making it.
+                crate::caller::identity_lasting(project, &i.name, &i.environments, &i.paths, &i.actions, caller)?;
             }
         }
         let now = self.db.now_ms()?;

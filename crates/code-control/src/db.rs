@@ -730,6 +730,7 @@ impl Db {
             crate::reads::SCHEMA,
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
+            crate::viewed::SCHEMA,
             crate::releases::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,

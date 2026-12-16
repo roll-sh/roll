@@ -847,11 +847,6 @@ impl Secrets {
         if !p.protected || p.step_up == Some(false) {
             caller.need_fresh(project, Some(slug), "unprotecting an environment or turning its step-up off")?;
         }
-        // Turning approved reveals off asks a recent sign-in wherever the protection asks for
-        // one, as unprotecting does; and anywhere, a standing admin's own session (above).
-        if p.reveal_approval == Some(false) {
-            caller.need_fresh(project, Some(slug), "turning approved reveals off")?;
-        }
         let ttl = p.approval_ttl_days.map(crate::folder_policy::approval_ttl).transpose()?;
         let bypass = p.bypass.map(|b| b.map(bypass_list).transpose()).transpose()?;
         if let Some(Some(u)) = &p.notify_url {
@@ -861,6 +856,8 @@ impl Secrets {
         let now = self.db.now_ms()?;
         // Whether the URL may hear a decoy was used: set by someone who sees decoys.
         let session = self.sees_decoys(project, caller);
+        // Who hears at once that approved reveals ended: the environment's approvers.
+        let st = self.standing(project, slug, None);
         let (out, narrowed) = self.db.write(|c| {
             let env = by_slug(c, project, slug)?;
             match &p.notify_url {
@@ -898,6 +895,16 @@ impl Secrets {
                 return Err(Error::BadRequest("reveal_approval is a protected environment's: protect it too (\"protected\": true)".into()));
             }
             let reveal_approval = p.protected && p.reveal_approval.unwrap_or(env.reveal_approval);
+            // Ending approved reveals (turned off, or unprotected while on) asks a recent sign-in
+            // wherever it is, step-up or not, and its approvers are mailed at once.
+            let ended = env.protected && env.reveal_approval && !reveal_approval;
+            if ended {
+                caller.need_fresh_at(if p.protected { "turning approved reveals off" } else { "unprotecting an environment that asks for approved reveals" }, &format!("in {slug}"))?;
+                let gates = crate::folder_policy::gates(c, &env, &["/"])?;
+                let who = caller.did().to_string();
+                let notice = crate::reveal_requests::notice_id(if p.protected { "off" } else { "unprotected" }, &who);
+                crate::requests::queue_mails(c, &env, &notice, 0, &crate::requests::mailed(&gates, &who, &st), now)?;
+            }
             c.execute(
                 "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ?, step_up = ?, reveal_approval = ? WHERE id = ?",
                 params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), step_up as i64, reveal_approval as i64, env.id],
@@ -910,6 +917,11 @@ impl Secrets {
             }
             if reveal_approval != env.reveal_approval {
                 summary.push_str(if reveal_approval { ", reveal approval on" } else { ", reveal approval off" });
+                // Turning it on revokes nothing: what reads here as its maker keeps running.
+                if reveal_approval {
+                    let n = lasting_registrations(c, &env)?;
+                    summary.push_str(&format!(" ({n} registration{} made before it keep running)", if n == 1 { "" } else { "s" }));
+                }
             } else if reveal_approval {
                 summary.push_str(", reveal approval");
             }
@@ -1364,4 +1376,22 @@ fn title(slug: &str) -> String {
     let s = slug.replace('-', " ");
     let mut cs = s.chars();
     cs.next().map(|f| f.to_uppercase().collect::<String>() + cs.as_str()).unwrap_or_default()
+}
+
+/// What reads `env` as its maker and was registered before approved reveals were turned on there
+/// (they keep running; docs/secrets.md, "Approved reveals"): its syncs, the workload identities
+/// whose rule reveals there, its keys bound to hosts, its folders shared with other projects, and
+/// the project's gateways. References other products bound are theirs to count.
+fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
+    let count = |sql: &str, arg: &str| c.query_row(sql, [arg], |r| r.get::<_, i64>(0));
+    let identities: Vec<(Option<String>, String)> = c.query("SELECT environments, actions FROM identities WHERE project_id = ? AND disabled_at IS NULL", [&env.project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let reveals = identities
+        .iter()
+        .filter(|(envs, actions)| from_json::<Vec<Action>>(actions).contains(&Action::Reveal) && envs.as_deref().is_none_or(|e| from_json::<Vec<String>>(e).contains(&env.slug)))
+        .count() as i64;
+    Ok(count("SELECT COUNT(*) FROM syncs WHERE env_id = ?", &env.id)?
+        + reveals
+        + count("SELECT COUNT(*) FROM key_hosts h JOIN secrets s ON s.id = h.secret_id WHERE s.env_id = ?", &env.id)?
+        + count("SELECT COUNT(DISTINCT path) FROM exports WHERE env_id = ?", &env.id)?
+        + count("SELECT COUNT(*) FROM gateways WHERE project_id = ?", &env.project_id)?)
 }

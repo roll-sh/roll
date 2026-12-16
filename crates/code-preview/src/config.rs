@@ -19,6 +19,11 @@
 //! postgres = "prj_…"     # roll Postgres project to branch
 //! redis = "rdb_…"        # roll Redis database to branch
 //!
+//! # or the repo's own Dockerfile (roll previews), built once per revision, instead of image and build:
+//! # [preview]
+//! # dockerfile = "Dockerfile"   # run is optional: the image's own command
+//! # port = 3000
+//!
 //! # or several services from one repo (roll previews), each in its own folder, instead:
 //! [[preview.services]]
 //! name = "web"
@@ -141,6 +146,12 @@ pub struct PreviewSpec {
     /// directory of the tree (no link on the way) where the tree is ([`dir_in`]). None: the root.
     pub dir: Option<String>,
     pub image: String,
+    /// The repo's own Dockerfile, relative to `dir` (the repo's root without one), built once per
+    /// revision into the image its starts run from, instead of `image` and `build`
+    /// (docs/previews.md, "A repo's own Dockerfile"). With it `image` is empty, and `run` may be:
+    /// the image's own command. Checked to be a plain relative path here, and a regular file of
+    /// the tree (no link on the way) where the tree is ([`dockerfile_in`]).
+    pub dockerfile: Option<String>,
     /// Run once per revision before `run` (install, build), its result kept as an image a start
     /// runs `run` from (docs/previews.md, "Services"). None: `run` does everything at each start.
     pub build: Option<String>,
@@ -227,6 +238,39 @@ pub fn dir_in(root: &Path, dir: &str) -> Result<std::path::PathBuf, String> {
         }
     }
     Ok(at)
+}
+
+/// The largest Dockerfile roll reads.
+pub const DOCKERFILE_MAX: u64 = 1 << 20;
+
+/// A service's `dockerfile` in the materialized tree at `root`: the file under `dir` (the root
+/// without one), every part of the way a real folder and the file a regular one, read with
+/// `symlink_metadata` as [`dir_in`] reads `dir`. A pushed tree is hostile: a link would make the
+/// build read a file outside its tree. Its path and its text; the error says which part.
+pub fn dockerfile_in(root: &Path, dir: Option<&str>, file: &str) -> Result<(std::path::PathBuf, String), String> {
+    if !dir_ok(file) {
+        return Err(format!("dockerfile {file:?} isn't a file inside the repo"));
+    }
+    let mut at = match dir {
+        Some(d) => dir_in(root, d)?,
+        None => root.to_path_buf(),
+    };
+    let parts: Vec<&str> = file.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        at.push(part);
+        let shown = at.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_default();
+        let last = i + 1 == parts.len();
+        match std::fs::symlink_metadata(&at) {
+            Err(_) => return Err(format!("dockerfile {file:?}: {shown} isn't in the tree at this revision")),
+            Ok(m) if m.file_type().is_symlink() => return Err(format!("dockerfile {file:?}: {shown} is a link (a service's Dockerfile is a real file of the repo)")),
+            Ok(m) if last && !m.is_file() => return Err(format!("dockerfile {file:?}: {shown} isn't a file")),
+            Ok(m) if last && m.len() > DOCKERFILE_MAX => return Err(format!("dockerfile {file:?}: {shown} is larger than {} KiB", DOCKERFILE_MAX >> 10)),
+            Ok(m) if !last && !m.is_dir() => return Err(format!("dockerfile {file:?}: {shown} isn't a folder")),
+            Ok(_) => {}
+        }
+    }
+    let text = std::fs::read_to_string(&at).map_err(|_| format!("dockerfile {file:?} isn't UTF-8 text"))?;
+    Ok((at, text))
 }
 
 /// `build` then `run` (only when `build` succeeds) as one `sh -c` command, each on lines of its
@@ -352,6 +396,7 @@ struct RawPreview {
     name: Option<String>,
     dir: Option<String>,
     image: Option<String>,
+    dockerfile: Option<String>,
     build: Option<String>,
     build_keeps: Option<String>,
     run: Option<String>,
@@ -384,6 +429,7 @@ impl RawPreview {
         self.name.is_some()
             || self.dir.is_some()
             || self.image.is_some()
+            || self.dockerfile.is_some()
             || self.build.is_some()
             || self.build_keeps.is_some()
             || self.run.is_some()
@@ -531,8 +577,24 @@ impl RollToml {
 
 /// A service's keys (`[preview]`, or one of `[[preview.services]]`, `at`) checked.
 fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
-    let (Some(img), Some(cmd), Some(port)) = (p.image, p.run, p.port) else {
-        return Err(format!("{FILE} {at}: image, run and port are required"));
+    // The repo's own Dockerfile instead of an image to run `build` and `run` in: one or the other.
+    let (img, cmd, port) = match (&p.dockerfile, p.image, p.run, p.port) {
+        (Some(_), Some(_), ..) => {
+            return Err(format!("{FILE} {at}: dockerfile and image are one or the other (dockerfile builds the service's image from the repo's own Dockerfile; image names one to run build and run in)"));
+        }
+        (Some(_), None, ..) if p.build.is_some() || p.build_keeps.is_some() => {
+            return Err(format!("{FILE} {at}: build and build_keeps go with image (a Dockerfile's own steps are its build)"));
+        }
+        (Some(_), None, _, None) => return Err(format!("{FILE} {at}: port is required (the port the Dockerfile's app listens on)")),
+        (Some(d), None, cmd, Some(port)) => {
+            if !dir_ok(d) {
+                return Err(format!("{FILE} {at}: dockerfile is a file inside the service's folder (Dockerfile, docker/web.Dockerfile): no leading /, no . or .., of A-Za-z0-9._-"));
+            }
+            // No `run`: the image's own command.
+            (String::new(), cmd.map(|c| run(at, c)).transpose()?.unwrap_or_default(), port)
+        }
+        (None, Some(img), Some(cmd), Some(port)) => (image(at, img)?, run(at, cmd)?, port),
+        (None, ..) => return Err(format!("{FILE} {at}: image, run and port are required (or dockerfile and port, for the repo's own Dockerfile)")),
     };
     if port == 0 {
         return Err(format!("{FILE} {at}: port must be 1-65535"));
@@ -557,7 +619,8 @@ fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
     Ok(PreviewSpec {
         name: p.name,
         dir: p.dir.map(|d| d.trim_end_matches('/').to_string()),
-        image: image(at, img)?,
+        image: img,
+        dockerfile: p.dockerfile,
         build_in_tree: match (p.build_keeps.as_deref(), p.build.is_some()) {
             (None, _) => false,
             (Some("tree"), true) => true,
@@ -565,7 +628,7 @@ fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
             (Some(other), _) => return Err(format!("{FILE} {at}: build_keeps is \"tree\" (the build writes only inside the repo's tree), not {other:?}")),
         },
         build: p.build.map(|b| command(at, "build", b)).transpose()?,
-        run: run(at, cmd)?,
+        run: cmd,
         port,
         health: match p.health {
             Some(h) if h.starts_with('/') && h.len() <= 200 && !h.contains(|c: char| c.is_control() || c.is_whitespace()) => Some(h),
@@ -596,8 +659,22 @@ fn valid_id(id: &str, prefix: &str) -> bool {
     id.len() <= 64 && id.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+/// Whether `image` names one of roll's own images on a node rather than a tenant's: a bare name
+/// (no registry, no namespace: the shape of a Docker Hub official image) starting with `roll-`,
+/// which is how roll names what it builds and keeps there (`roll-previews-build-…`, another
+/// preview's kept build; `roll-apps-…`). No registry serves such a name.
+pub fn rolls_own_image(image: &str) -> bool {
+    let name = image.trim().to_ascii_lowercase();
+    let name = ["docker.io/", "index.docker.io/", "registry-1.docker.io/"].iter().find_map(|r| name.strip_prefix(r)).unwrap_or(&name);
+    let name = name.strip_prefix("library/").unwrap_or(name);
+    !name.contains('/') && name.starts_with("roll-")
+}
+
 fn image(at: &str, image: String) -> Result<String, String> {
     let image = image.trim().to_string();
+    if rolls_own_image(&image) {
+        return Err(format!("{FILE} {at}: image {image:?} is one of roll's own names on a node (roll-…), never an image to run"));
+    }
     // An image reference: registry/name:tag@digest. No whitespace, and never an option.
     if image.is_empty()
         || image.len() > 255
@@ -746,6 +823,42 @@ mod tests {
         let t = RollToml::parse(&format!("{}{}", service("web"), service("api"))).unwrap();
         let read: Vec<(Option<&str>, Option<&str>)> = t.preview_services().iter().map(|p| (p.name.as_deref(), p.dir.as_deref())).collect();
         assert_eq!(read, [(Some("web"), Some("apps/web")), (Some("api"), Some("apps/api"))]);
+    }
+
+    /// `dockerfile` is the repo's own Dockerfile instead of `image` and `build`: with either it's a
+    /// config error that says which, as a path out of the service's folder and a missing `port`
+    /// are; alone it reads as a service with no image, whose `run` is optional. In the tree the
+    /// file is a real one: a link on the way (out of the tree or not) is refused, naming it.
+    #[test]
+    fn dockerfile_with_image_or_build_is_a_config_error() {
+        let with = |keys: &str| RollToml::parse(&format!("[preview]\ndockerfile = \"Dockerfile\"\n{keys}")).map(|t| t.preview.unwrap());
+        assert!(with("image = \"node:22\"\nport = 3000\n").unwrap_err().contains("dockerfile and image are one or the other"));
+        assert!(with("build = \"npm ci\"\nport = 3000\n").unwrap_err().contains("build and build_keeps go with image"));
+        // Another preview's kept build on the node is never an `image` either.
+        let kept = RollToml::parse("[preview]\nimage = \"roll-previews-build-pv1-web:cs1\"\nrun = \"x\"\nport = 3000\n").unwrap_err();
+        assert!(kept.contains("one of roll's own names"), "{kept}");
+        assert!(rolls_own_image("docker.io/library/roll-apps-web:d1") && !rolls_own_image("ghcr.io/acme/roll-web:1") && !rolls_own_image("node:22"));
+        assert!(with("run = \"node app.js\"\n").unwrap_err().contains("port is required"));
+        for out in ["../Dockerfile", "/etc/passwd", "a//b", "./Dockerfile"] {
+            let e = RollToml::parse(&format!("[preview]\ndockerfile = \"{out}\"\nport = 3000\n")).unwrap_err();
+            assert!(e.contains("dockerfile is a file inside the service's folder"), "{out}: {e}");
+        }
+        let p = with("port = 3000\n").unwrap();
+        assert_eq!((p.dockerfile.as_deref(), p.image.as_str(), p.run.as_str(), p.build.as_deref()), (Some("Dockerfile"), "", "", None), "the image's own command");
+        assert_eq!(with("port = 3000\nrun = \"node app.js\"\n").unwrap().run, "node app.js");
+        assert!(RollToml::parse("[preview]\nport = 3000\n").unwrap_err().contains("image, run and port are required"), "neither is still an error");
+
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tree.path().join("apps/web/docker")).unwrap();
+        std::fs::write(tree.path().join("apps/web/docker/web.Dockerfile"), "FROM busybox:1.37\n").unwrap();
+        let (at, text) = dockerfile_in(tree.path(), Some("apps/web"), "docker/web.Dockerfile").unwrap();
+        assert_eq!((at, text.as_str()), (tree.path().join("apps/web/docker/web.Dockerfile"), "FROM busybox:1.37\n"));
+        assert!(dockerfile_in(tree.path(), Some("apps/web"), "Dockerfile").unwrap_err().contains("apps/web/Dockerfile isn't in the tree"));
+        assert!(dockerfile_in(tree.path(), Some("apps/web"), "docker").unwrap_err().contains("apps/web/docker isn't a file"));
+        std::os::unix::fs::symlink("/etc/hostname", tree.path().join("apps/web/Dockerfile")).unwrap();
+        std::os::unix::fs::symlink("docker", tree.path().join("apps/web/linked")).unwrap();
+        assert!(dockerfile_in(tree.path(), Some("apps/web"), "Dockerfile").unwrap_err().contains("apps/web/Dockerfile is a link"));
+        assert!(dockerfile_in(tree.path(), Some("apps/web"), "linked/web.Dockerfile").unwrap_err().contains("apps/web/linked is a link"));
     }
 
     #[test]

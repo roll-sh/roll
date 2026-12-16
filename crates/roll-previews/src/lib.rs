@@ -29,6 +29,7 @@ pub mod flows;
 /// The intercepting egress step (`roll-intercept`), as previews names it.
 pub use roll_intercept as intercept;
 pub mod glob;
+pub mod image_builder;
 pub mod ports;
 pub mod recording;
 pub mod mail;
@@ -63,6 +64,9 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     Forbidden(String),
+    /// Too many at once (roll code's comments a minute, when a person asks a bot): a 429.
+    #[error("{0}")]
+    TooMany(String),
     #[error("previews database: {0}")]
     Db(#[from] code_sql::Error),
     #[error("{0}")]

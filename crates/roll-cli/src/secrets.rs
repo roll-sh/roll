@@ -1411,9 +1411,15 @@ pub enum RevealRequests {
         state: Option<String>,
     },
     /// Ask to reveal these keys of the folder (`--path`), or with none every key in it and under it
-    /// (what `roll run` reads). Good for one reveal, within an hour of its approval.
+    /// (what `roll run` reads). Good for one reveal, within an hour of its approval. With
+    /// `--lasting`: lasting access for one registration (a sync, a bound reference, an identity's
+    /// rule…), good for making exactly that one, once.
     Open {
+        #[arg(conflicts_with = "lasting")]
         keys: Vec<String>,
+        /// The `lasting` of a `lasting_approval_required` answer, as JSON, as it was given.
+        #[arg(long, value_name = "JSON")]
+        lasting: Option<String>,
         /// Why, for whoever approves it.
         #[arg(long)]
         reason: String,
@@ -4142,14 +4148,16 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                         return print(&v);
                     }
                     for r in v.as_array().into_iter().flatten() {
-                        let keys: Vec<&str> = r["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                        let what = if keys.is_empty() { format!("{} (every key)", s(&r["path"])) } else { format!("{} {}", s(&r["path"]), keys.join(",")) };
                         let mark = if r["may_decide"] == true { "  waiting on you" } else { "" };
-                        println!("{}  {:<8} {:<14} {}  {}  {}{mark}", s(&r["id"]), s(&r["state"]), s(&r["person"]), ago(r["created_at"].as_i64().unwrap_or(0)), what, s(&r["reason"]));
+                        println!("{}  {:<8} {:<14} {}  {}  {}{mark}", s(&r["id"]), s(&r["state"]), s(&r["by"]), ago(r["created_at"].as_i64().unwrap_or(0)), s(&r["what"]), s(&r["reason"]));
                     }
                     return Ok(());
                 }
-                RevealRequests::Open { keys, reason } => {
+                RevealRequests::Open { lasting: Some(l), reason, .. } => {
+                    let l: Value = serde_json::from_str(&l).context("--lasting is the JSON a lasting_approval_required answer gave (its `lasting`)")?;
+                    (Method::POST, format!("{env}/reveal-requests"), json!({ "kind": "lasting", "lasting": l, "reason": reason }))
+                }
+                RevealRequests::Open { keys, reason, lasting: None } => {
                     let keys = (!keys.is_empty()).then_some(keys);
                     (Method::POST, format!("{env}/reveal-requests"), json!({ "path": c.at.path, "keys": keys, "reason": reason }))
                 }
@@ -4162,7 +4170,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             match s(&v["state"]).as_str() {
                 "open" => println!("{} is waiting on another person's approval (a day at most); reveal once it's approved", s(&v["id"])),
-                "approved" => println!("{} is approved: {} may reveal it once, within an hour", s(&v["id"]), s(&v["person"])),
+                "approved" if v["kind"] == "lasting" => println!("{} is approved: {} may make it once, within an hour ({})", s(&v["id"]), s(&v["by"]), s(&v["what"])),
+                "approved" => println!("{} is approved: {} may reveal it once, within an hour", s(&v["id"]), s(&v["by"])),
                 state => println!("{} is {state}", s(&v["id"])),
             }
         }
@@ -8931,6 +8940,17 @@ pub async fn run_command(api: &Api, r: Run) -> anyhow::Result<()> {
     // Never in an outage either: a repo can't route a protected environment's values to its code.
     refuse_protected(api, &project, &at).await?;
     let c = Client { project, api, at: at.clone() };
+    // Where a person's reveals wait on another person's approval, one approval is one read: a
+    // watch reads again at every change, so say plainly it stops after its first.
+    if r.watch
+        && let Ok(e) = api.get(&c.env(&at.env)).await
+        && e["reveal_approval"] == true
+    {
+        eprintln!(
+            "roll: {} asks another person to approve each reveal a person makes there: if you're one (your sign-in or a token of yours), --watch reads once, then stops at the next change (each read needs its own approval; docs/secrets.md, \"Approved reveals\")",
+            at.env
+        );
+    }
     let mut held = None;
     let (env, leases, follow) = run_env(&c, &at, &r, &mut held).await?;
     let streams = crate::mask::Streams::choose(r.mask, r.no_mask);
@@ -9289,9 +9309,10 @@ fn secs(d: std::time::Duration) -> String {
 fn refused_ends_watch(e: &anyhow::Error) -> anyhow::Result<()> {
     let refusal = e.chain().filter_map(|c| c.downcast_ref::<crate::ApiStatus>()).find(|s| {
         let said = format!("{} {}", s.code.as_deref().unwrap_or_default(), s.message).to_lowercase();
-        s.status == reqwest::StatusCode::UNAUTHORIZED || (s.status == reqwest::StatusCode::FORBIDDEN && (said.contains("revoked") || said.contains("expired")))
+        s.status == reqwest::StatusCode::UNAUTHORIZED || (s.status == reqwest::StatusCode::FORBIDDEN && (said.contains("revoked") || said.contains("expired") || said.contains("reveal_approval_required")))
     });
     match refusal {
+        Some(s) if s.code.as_deref() == Some("reveal_approval_required") => Err(anyhow::anyhow!("the next read needs another person's approval ({}): a watch stops after the read its approval covered", s.message)),
         Some(s) => Err(anyhow::anyhow!("roll's token was refused ({}: {}): it can't follow changes any more", s.status.as_u16(), s.message)),
         None => Ok(()),
     }

@@ -47,6 +47,24 @@ fn branch_push(data: &serde_json::Value) -> Option<(String, String)> {
 /// so), whose repo's projects are discovered, and a work item, which only its notes follow.
 const WAKES: [&str; 3] = ["change", "push", "work"];
 
+/// roll code's refusal of an ask as previews answers it: the same status and words (a person who
+/// can't write the change's repo is its 403, a bot they can't ask its 404, too many comments a
+/// minute its 429).
+fn code_refusal(e: code_control::Error) -> crate::Error {
+    use code_control::Error as E;
+    match e {
+        E::NotFound(_) => crate::Error::NotFound(e.to_string()),
+        E::Invalid(m) | E::Unprocessable(m) => crate::Error::BadRequest(m),
+        E::Conflict(m) => crate::Error::Conflict(m),
+        E::Forbidden(m) => crate::Error::Forbidden(m),
+        E::Unauthorized => crate::Error::Forbidden(roll_auth::person_only::COMMENTS.into()),
+        E::Coded(429, _, m) => crate::Error::TooMany(m),
+        E::Coded(413, _, m) => crate::Error::BadRequest(m),
+        E::Coded(403, _, m) => crate::Error::Forbidden(m),
+        other => crate::Error::Internal(other.to_string()),
+    }
+}
+
 pub struct CodeSource {
     code: Arc<Code>,
     nudge: broadcast::Sender<()>,
@@ -60,6 +78,10 @@ pub struct CodeSource {
     /// Who last pushed each branch since the engine last asked, by (repo id, branch)
     /// ([`crate::ports::ReposChanged::pushes`]).
     pushes: Arc<Mutex<HashMap<(String, String), String>>>,
+    /// Whether this deployment's previews build a repo's own Dockerfile
+    /// ([`code_preview::Isolation::builds_images`]): a repo that has one is suggested
+    /// `dockerfile` only then.
+    builds_images: std::sync::atomic::AtomicBool,
 }
 
 /// Name each message's repo for the engine's next pass and nudge it; one that went unheard
@@ -154,7 +176,12 @@ impl CodeSource {
                 }
             }
         });
-        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed, repos_changed, pushes })
+        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed, repos_changed, pushes, builds_images: Default::default() })
+    }
+
+    /// Whether the runtime these previews run on builds images, for what's suggested.
+    pub fn builds_images(&self, yes: bool) {
+        self.builds_images.store(yes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The repo a project's canvas (or a preview's record) names, renamed since or not: the canvas
@@ -458,6 +485,7 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
         name,
         dir: p.dir.clone(),
         image: p.image.clone(),
+        dockerfile: p.dockerfile.clone(),
         build: p.build.clone(),
         build_in_tree: p.build_in_tree,
         run: p.run.clone(),
@@ -565,8 +593,8 @@ impl Source for CodeSource {
         // A leased work tree, only read (`DirTree` follows no link and leaves no root), and let go
         // once read.
         let tree = self.code.checkout(&r.id, &cs).await?;
-        let (repo, base) = (repo.to_string(), cs.to_string());
-        Ok(Some(tokio::task::spawn_blocking(move || crate::suggest::for_tree(&repo, &base, &apps_build::DirTree::new(tree.path()))).await?))
+        let (repo, base, images) = (repo.to_string(), cs.to_string(), self.builds_images.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(Some(tokio::task::spawn_blocking(move || crate::suggest::for_tree(&repo, &base, &apps_build::DirTree::new(tree.path()), images)).await?))
     }
 
     async fn screenshots(&self, repo: &str, revision: &str, root: &str) -> anyhow::Result<Option<code_preview::config::Screenshots>> {
@@ -657,6 +685,29 @@ impl Source for CodeSource {
         let origin = code_control::review::Origin { outside, ..code_control::review::Origin::ROLL };
         let review = self.code.submit_review(&r, &c, &code_control::review::Reviewer::user(by), &input, &origin).await?;
         Ok(Some(review.id))
+    }
+
+    async fn askable_bots(&self, change: &str, asker: &roll_auth::SignedIn) -> crate::Result<Vec<crate::ports::AskableBot>> {
+        let rows = self.code.askable_bots(asker, change).map_err(code_refusal)?;
+        Ok(rows
+            .into_iter()
+            .map(|b| crate::ports::AskableBot {
+                name: b["name"].as_str().unwrap_or_default().to_string(),
+                owner: b["owner"].as_str().unwrap_or_default().to_string(),
+                display_name: b["display_name"].as_str().unwrap_or_default().to_string(),
+                role: b["role"].as_str().unwrap_or_default().to_string(),
+                avatar: b["avatar"].clone(),
+                busy: b["busy"].as_u64().unwrap_or(0),
+                hold: b["hold"].as_str().map(str::to_string),
+            })
+            .collect())
+    }
+
+    async fn ask_bot(&self, change: &str, asker: &roll_auth::SignedIn, bot: &str, text: &str, key: Option<&str>) -> crate::Result<crate::ports::BotAsked> {
+        let asked = self.code.ask_bot_on_change(asker, change, bot, text, key).await.map_err(code_refusal)?;
+        // The change's page, where its conversation (the bot's answer) is.
+        let url = self.code.db.change(change).ok().flatten().and_then(|c| Some(format!("{}/changes/{}", self.code.web_url(&self.code.db.repo_by_id(&c.repo_id).ok()??), c.number)));
+        Ok(crate::ports::BotAsked { comment: asked.comment, bot: asked.bot, session: asked.session, turn: asked.turn, url, again: asked.again })
     }
 
     async fn work_item(&self, change: &str, title: &str, body: &str, labels: &[&str], outside: bool) -> anyhow::Result<Option<(u64, String)>> {
@@ -810,6 +861,31 @@ impl Trees for CodeSource {
             code_preview::config::dir_in(tree.path(), d).map_err(anyhow::Error::msg)?;
         }
         iso.prepare(job, tree.path()).await
+    }
+
+    async fn context(&self, repo: &str, revision: &str, dir: Option<&str>, dockerfile: &str, into: &std::path::Path, max_bytes: u64) -> anyhow::Result<String> {
+        let r = self.repo(repo)?;
+        let cs = self.code.store.resolve_or_404(&r.id, revision)?;
+        // A pooled work tree, leased only while the build's own copy is made.
+        let tree = self.code.checkout(&r.id, &cs).await?;
+        let (root, into, dir, file) = (tree.path().to_path_buf(), into.to_path_buf(), dir.map(str::to_string), dockerfile.to_string());
+        tokio::task::spawn_blocking(move || {
+            // The Dockerfile and its folder, real ones of this tree (a pushed tree is hostile: no
+            // link out of it), before anything is copied; then nothing the build reads by name
+            // from its context is a link either.
+            let (_, text) = code_preview::config::dockerfile_in(&root, dir.as_deref(), &file).map_err(anyhow::Error::msg)?;
+            let from = dir.as_deref().map_or(root.clone(), |d| root.join(d));
+            for ignore in [".dockerignore".to_string(), format!("{file}.dockerignore")] {
+                anyhow::ensure!(!std::fs::symlink_metadata(from.join(&ignore)).is_ok_and(|m| m.file_type().is_symlink()), "{ignore} is a link (a real file of the repo, or none)");
+            }
+            // A context past its bound is the repo's to fix (said as it is); any other error is roll's.
+            code_preview::docker::copy_context(&from, &into, max_bytes).map_err(|e| match e.get_ref().and_then(|i| i.downcast_ref::<code_preview::docker::ContextTooLarge>()) {
+                Some(why) => anyhow::anyhow!("{why}"),
+                None => anyhow::anyhow!("copying the build's context: {e}"),
+            })?;
+            Ok(text)
+        })
+        .await?
     }
 
     async fn run(&self, iso: &Arc<dyn Isolation>, spec: &code_preview::config::CheckSpec, repo: &str, revision: &str, env: &[(String, String)], network: Option<code_preview::isolation::Network>, watch: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {

@@ -3905,7 +3905,7 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
             let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { folder: false, binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
             Ok(vec![var("PG_URL", "postgres://app:pw@db.roll.test:5432/main", "postgres", "main"), var("BUCKET_URL", "s3://assets", "bucket", "assets")])
         }
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
             Ok(true)
         }
     }
@@ -8555,7 +8555,7 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
             let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { folder: false, binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
             Ok(vec![var("DATABASE_URL", "postgres://app:pw@127.0.0.1:55432/main", "postgres", "main"), var("REDIS_URL", "redis://default:pw@127.0.0.1:6380", "redis", "cache")])
         }
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
             Ok(true)
         }
     }
@@ -9643,7 +9643,8 @@ async fn a_closed_environments_build_gets_no_secret_values() {
     }
     assert!(live.template().unwrap().spec.vars.iter().any(|(k, _)| k == "SESSION_KEY"), "its instances still get it");
     let nets = w.fake.build_networks.lock().clone();
-    assert_eq!((nets.first(), nets.last()), (Some(&Some("roll-apps-build".to_string())), Some(&Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))))), "{nets:?}");
+    let p = w.project.strip_prefix("prj_").unwrap_or(&w.project);
+    assert_eq!((nets.first(), nets.last()), (Some(&Some(format!("roll-apps-buildkit-{p}"))), Some(&Some(format!("roll-apps-build-{p}")))), "{nets:?}");
     // Open again and no longer runtime-only: the next build has it.
     assert_eq!(call(&w.api, "PUT", &env, Some(json!({"egress": null}))).await.0, StatusCode::OK);
     assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"runtime_only": {"SESSION_KEY": false}}))).await.0, StatusCode::OK);
@@ -10605,8 +10606,8 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
             Ok(format!("v{}", STAGING.load(Ordering::SeqCst)))
         }
         // Revealing staging's (a step-up environment) asks the session to confirm it's them.
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, ask: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
-            match ask.refs.iter().any(|r| r.starts_with("roll://staging/")) {
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, asks: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
+            match asks.iter().any(|(_, ask)| ask.refs.iter().any(|r| r.starts_with("roll://staging/"))) {
                 true => Err(apps_control::integrations::StepUp("confirm it's you first: revealing staging's".into()).into()),
                 false => Ok(true),
             }
@@ -11027,7 +11028,7 @@ async fn secret_values_are_revealed_only_as_roll_secrets_allows() {
                 apps_control::integrations::SecretVar { folder: false, binding: None, name: "SIGNING_KEY".into(), value: "only-for-runtimes".into(), link: None, sensitive: true, plain: false },
             ])
         }
-        async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+        async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
             Ok(who.operator)
         }
         async fn ensure(&self, _: &str, env: &str) -> anyhow::Result<()> {
@@ -12869,7 +12870,7 @@ async fn a_private_git_url_fetches_with_its_login() {
             Ok(TOKEN.lock().clone())
         }
         // Whoever moves its source may reveal production's (changing what it runs asks).
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
             Ok(true)
         }
     }

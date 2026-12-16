@@ -188,7 +188,9 @@ impl Secrets {
     /// (`ext`) as `POST /v1/access/tokens` would: it's theirs, listed and revoked with their tokens.
     pub fn add_gateway(&self, project: &str, n: NewGateway, caller: &Caller, ext: &axum::http::Extensions) -> Result<MadeGateway> {
         caller.need(Action::Admin, &Scope::project(project))?;
-        caller.need_registration(&Scope::project(project), "adding a gateway that relays the project's credentials as you")?;
+        // Lasting access to every environment that asks for approved reveals, each its own approval.
+        let l = crate::reveal_requests::Lasting::new("gateway", n.name.clone(), "", ["/".to_string()], None, n.name.clone());
+        caller.need_lasting(&Scope::project(project), "adding a gateway that relays the project's credentials as you", l)?;
         if n.name.is_empty() || n.name.len() > 64 || !n.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
             return Err(Error::BadRequest("a gateway's name is letters, digits, - and _ (64 at most)".into()));
         }

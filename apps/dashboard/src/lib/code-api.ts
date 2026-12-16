@@ -2224,6 +2224,8 @@ export function createCodeApi(
 
     /** `at`: only the refs at these changesets (200 at most). */
     refs: (repo: string, at?: string[]) => call<Ref[]>("GET", `${rp(repo)}/refs${at ? qs({ at: at.join(",") }) : ""}`),
+    /** The refs a path starts with at a `/` (which branch a pasted `feature/login/src` names). */
+    refsWithin: (repo: string, path: string) => call<Ref[]>("GET", `${rp(repo)}/refs${qs({ within: path })}`),
     /** `fold`: each folder holding only a folder says the run past it (`fold`), as the file table shows it. */
     tree: (repo: string, rev: string, path = "", fold = false) => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}${fold ? "?fold=1" : ""}`),
     /** Raw file bytes; fetch it directly or link to it. */
@@ -2248,6 +2250,9 @@ export function createCodeApi(
     },
     readme: (repo: string, rev: string, path?: string) =>
       call<Readme>("GET", `${rp(repo)}/readme/${enc(rev)}${qs({ path })}`),
+    /** A notebook's markdown cells rendered (math, pictures), one per cell shown; null for the others. */
+    notebook: (repo: string, rev: string, path: string) =>
+      call<{ path: string; cells: (string | null)[] }>("GET", `${rp(repo)}/notebook/${enc(rev)}${qs({ path })}`),
     paths: (repo: string, rev: string) => call<Paths>("GET", `${rp(repo)}/paths/${enc(rev)}`),
     /** `author`: the author's name or email holds it; `q`: the message holds it; `since`/`until`: unix
      *  seconds. A page short of `limit` with a cursor stopped at the API's read cap (20,000). */
@@ -2336,6 +2341,10 @@ export function createCodeApi(
     storeUnstored: (id: string, fingerprint: string, body: { key?: string; environment?: string; path?: string }) =>
       call<UnstoredStored>("POST", `${ch(id)}/unstored/${enc(fingerprint)}/store`, body),
 
+    /** A person's Viewed marks on a pull request's files ({path: the fingerprint it was viewed at}). */
+    viewed: (id: string) => call<Record<string, string>>("GET", `${ch(id)}/viewed`),
+    markViewed: (id: string, path: string, print: string) => call<unknown>("PUT", `${ch(id)}/viewed`, { path, print }),
+    unmarkViewed: (id: string, path: string) => call<unknown>("DELETE", `${ch(id)}/viewed${qs({ path })}`),
     /** What happened to it besides its pushes and comments, oldest first, 200 a page (`after`: a seq). */
     changeEvents: (id: string, after?: number) => call<ChangeHistoryEvent[]>("GET", `${ch(id)}/events${after ? `?after=${after}` : ""}`),
     /** Each push's head and base, newest first, 100 a page (`before`: the next page). */

@@ -154,6 +154,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/tree/{rev}/{*path}"), get(tree))
         .route(&repo("/blob/{rev}/{*path}"), get(blob))
         .route(&repo("/readme/{rev}"), get(readme))
+        .route(&repo("/notebook/{rev}"), get(notebook))
         .route(&repo("/blame/{rev}/{*path}"), get(blame))
         .route(&repo("/leaks"), get(scan_leaks))
         .route(&repo("/webhooks"), get(list_webhooks).post(create_webhook))
@@ -220,6 +221,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::inbox::routes())
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
+        .merge(crate::viewed::routes())
         .merge(crate::releases::routes())
         .merge(crate::archive::routes())
         // Writes carry file contents (base64 for binary): room for a file of MAX_WRITE_FILE.
@@ -621,6 +623,9 @@ async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, Strin
 struct RefsQuery {
     /// Only the refs at these changesets (comma-separated, 200 at most): a history page's marks.
     at: Option<String>,
+    /// Only the refs whose name is this path or a prefix of it at a `/` (a pasted address's
+    /// `feature/login/src/a.ts`: which branch or tag it starts with).
+    within: Option<String>,
 }
 
 async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<RefsQuery>) -> Result<Json<Vec<Value>>> {
@@ -629,9 +634,19 @@ async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String,
     if at.as_ref().is_some_and(|a| a.len() > 200) {
         return Err(Error::Invalid("at names 200 changesets at most".into()));
     }
+    let within: Option<std::collections::HashSet<String>> = q.within.as_deref().map(|w| {
+        let segs: Vec<&str> = w.split('/').filter(|s| !s.is_empty()).take(256).collect();
+        (1..=segs.len()).flat_map(|k| {
+            let p = segs[..k].join("/");
+            [format!("refs/tags/{p}"), p]
+        }).collect()
+    });
     let mut all = code.refs_view(&r)?;
     if let Some(at) = at {
         all.retain(|v| v["changeset"].as_str().is_some_and(|c| at.contains(c)));
+    }
+    if let Some(within) = within {
+        all.retain(|v| v["name"].as_str().is_some_and(|n| within.contains(n)));
     }
     Ok(Json(all))
 }
@@ -873,6 +888,17 @@ async fn readme(
 ) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     Ok(Json(code.readme(&r, &rev, q.path.as_deref()).await?))
+}
+
+async fn notebook(
+    State(code): S,
+    caller: Caller,
+    Path((owner, repo, rev)): Path<(String, String, String)>,
+    Q(q): Q<PathQuery>,
+) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let path = q.path.filter(|p| !p.trim_matches('/').is_empty()).ok_or_else(|| Error::Invalid("path names the notebook".into()))?;
+    Ok(Json(code.notebook(&r, &rev, &path).await?))
 }
 
 async fn paths(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {

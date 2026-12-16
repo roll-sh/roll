@@ -83,8 +83,8 @@ pub(crate) struct Marks {
     private: Option<(i64, String)>,
 }
 
-fn live(m: &Option<(i64, String)>, now: i64) -> Option<&str> {
-    m.as_ref().filter(|(at, _)| now - at < WINDOW_MS).map(|(_, what)| what.as_str())
+fn live(m: &Option<(i64, String)>, now: i64) -> Option<(&str, i64)> {
+    m.as_ref().filter(|(at, _)| now - at < WINDOW_MS).map(|(at, what)| (what.as_str(), at + WINDOW_MS))
 }
 
 /// Why a call is refused: roll-access's `flow::why`, word for word (rolld's tests keep them equal).
@@ -102,9 +102,13 @@ pub fn why_held(untrusted: &str, call: &str) -> String {
     format!("this token read outside text ({untrusted}) in the last hour, and this call {call}: words an agent just read never become a bot's standing orders")
 }
 
-/// The refusal's message.
-pub(crate) fn refusal(why: &str) -> String {
-    format!("refused by roll's flow guard: {why}. roll code's MCP server has no approvals to wait on: connect through /v1/mcp with a scoped token, where a person can approve it")
+/// The refusal's message: what the agent tells its person, and when the hold ends (`until`, unix
+/// ms: the mark that ends it first, an hour after the read that set it).
+pub(crate) fn refusal(why: &str, until: i64) -> String {
+    let until = chrono::DateTime::from_timestamp_millis(until).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
+    format!(
+        "refused by roll's flow guard: {why}. roll code's MCP server has no approvals to wait on. Tell the user what you read and what you were about to send; they can do it themselves, or connect you through /v1/mcp with a scoped token, where they can approve it. The hold ends an hour after the read ({until})"
+    )
 }
 
 /// One tool call's guard: the caller's token and its marks as the call started.
@@ -195,11 +199,11 @@ impl<'a> Guard<'a> {
         crate::mcp_policy::policy(self.code)
     }
 
-    /// Why a request the call makes is refused, if it is.
-    pub(crate) fn held(&self, method: &Method, path: &str, body: Option<&Value>) -> Option<String> {
+    /// Why a request the call makes is refused, if it is, and until when (unix ms).
+    pub(crate) fn held(&self, method: &Method, path: &str, body: Option<&Value>) -> Option<(String, i64)> {
         let path = path.split('?').next().unwrap_or(path);
         let now = crate::db::now_ms();
-        let untrusted = live(&self.marks.untrusted, now)?;
+        let (untrusted, untrusted_until) = live(&self.marks.untrusted, now)?;
         let policy = self.policy();
         if !policy.on() {
             return None;
@@ -210,7 +214,7 @@ impl<'a> Guard<'a> {
             _ => Action::Write,
         });
         let repo = || repo_of(self.code, path);
-        if let Some(private) = live(&self.marks.private, now) {
+        if let Some((private, private_until)) = live(&self.marks.private, now) {
             let call = if self.egress {
                 Some(format!("{}, a tool that reaches outside roll", self.tool))
             } else if let Some(what) = publishes(method, path, body) {
@@ -221,17 +225,17 @@ impl<'a> Guard<'a> {
                 None
             };
             if let Some(call) = call {
-                return Some(why(untrusted, private, &call));
+                return Some((why(untrusted, private, &call), untrusted_until.min(private_until)));
             }
         }
         if let Some(what) = held_route(method, path) {
-            return Some(why_held(untrusted, &format!("{what} ({})", self.tool)));
+            return Some((why_held(untrusted, &format!("{what} ({})", self.tool)), untrusted_until));
         }
         if !policy.holds(action) {
             return None;
         }
         let on = repo().map(|r| format!(" on {}", r.full_name())).unwrap_or_default();
-        Some(why_acts(untrusted, &format!("needs {action} ({}{on})", self.tool)))
+        Some((why_acts(untrusted, &format!("needs {action} ({}{on})", self.tool)), untrusted_until))
     }
 
     /// Set the marks the call's answer sets (docs/mcp.md, "Flow guard": roll-mcp's `mark_flow`

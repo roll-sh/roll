@@ -912,6 +912,14 @@ impl Caller {
         Caller { principal, frozen: false, session: false, client_of: None, login: None, step_up: None, reveal_gate: None, ..self }
     }
 
+    /// [`Caller::acting_as`] for what another product shows the person in their own request (roll
+    /// apps' reveal of a service's values): the reads are theirs, so their session's step-up and
+    /// their approved reveals still ask.
+    pub(crate) fn shown_as(self, principal: String) -> Caller {
+        let (step_up, reveal_gate) = (self.step_up.clone(), self.reveal_gate.clone());
+        Caller { step_up, reveal_gate, ..self.acting_as(principal) }
+    }
+
     /// This caller as a person's session that proved who it is until `fresh_until` (ms;
     /// `roll_auth::SignedIn::fresh_until`), with `needs` saying where that's asked.
     pub(crate) fn with_step_up(mut self, fresh_until: i64, needs: NeedsStepUp) -> Caller {
@@ -982,8 +990,14 @@ impl Caller {
     /// [`Caller::need_fresh`] wherever step-up is asked for now, for what loosens it everywhere
     /// (roll secrets' policy's `step_up_protected` turned off).
     pub(crate) fn need_fresh_now(&self, what: &str) -> crate::Result<()> {
+        self.need_fresh_at(what, "on this server")
+    }
+
+    /// [`Caller::need_fresh`] whether or not step-up is asked anywhere, for what loosens a guard
+    /// against people's own sessions (approved reveals turned off): `place` is said.
+    pub(crate) fn need_fresh_at(&self, what: &str, place: &str) -> crate::Result<()> {
         match &self.step_up {
-            Some(s) if s.fresh_until <= code_sql::now_ms() => Err(step_up_required(what, "on this server")),
+            Some(s) if s.fresh_until <= code_sql::now_ms() => Err(step_up_required(what, place)),
             _ => Ok(()),
         }
     }
@@ -1120,13 +1134,54 @@ impl Caller {
     /// ([`Caller::reveal_gate`]): every route that hands out values, and every rule a caller
     /// writes for a token or an identity that would reveal there, comes through here.
     pub fn need(&self, action: Action, at: &Scope<'_>) -> crate::Result<()> {
+        self.need_gated(action, at, Some(crate::reveal_requests::Spend::Use))
+    }
+
+    /// [`Caller::need`] that only asks that an approved reveal covers it, using none: for a call
+    /// whose own refusals (a quota, a sensitive key, a missing one) come before it hands values
+    /// out, which then uses it ([`Caller::spend_reveal`], or the resolver per value); and for a
+    /// plan that shows fingerprints, never a value.
+    pub(crate) fn need_unspent(&self, action: Action, at: &Scope<'_>) -> crate::Result<()> {
+        self.need_gated(action, at, Some(crate::reveal_requests::Spend::Ask))
+    }
+
+    /// [`Caller::need`] without approved reveals: for a registration, which asks for lasting
+    /// access instead ([`Caller::need_lasting`]); a look approval never pays for one.
+    pub(crate) fn need_ungated(&self, action: Action, at: &Scope<'_>) -> crate::Result<()> {
+        self.need_gated(action, at, None)
+    }
+
+    /// Use the approved reveal that covers `at` now, after [`Caller::need_unspent`] and the call's
+    /// other refusals: the last check before its values are handed out.
+    pub(crate) fn spend_reveal(&self, at: &Scope<'_>) -> crate::Result<()> {
+        match &self.reveal_gate {
+            Some(g) => g.pass(self, at, crate::reveal_requests::Spend::Use),
+            None => Ok(()),
+        }
+    }
+
+    /// Asked of every registration that reads an environment as its maker later (a sync made,
+    /// edited or resumed; a reference bound; an identity's rule; hosts set; a share added; a
+    /// gateway): a stale session where step-up is asked ([`Caller::need_fresh`], `what` said), and,
+    /// where the environment asks for approved reveals, a `lasting` approval of the person's for
+    /// exactly `l` (docs/secrets.md, "Approved reveals"), never a look's. `at.env` `None`: every
+    /// environment of the project that asks, each its own approval.
+    pub(crate) fn need_lasting(&self, at: &Scope<'_>, what: &str, l: crate::reveal_requests::Lasting) -> crate::Result<()> {
+        self.need_fresh(at.project, at.env, what)?;
+        match &self.reveal_gate {
+            Some(g) => g.lasting(self, at.project, &crate::reveal_requests::Lasting { environment: at.env.unwrap_or_default().to_string(), ..l }),
+            None => Ok(()),
+        }
+    }
+
+    fn need_gated(&self, action: Action, at: &Scope<'_>, spend: Option<crate::reveal_requests::Spend>) -> crate::Result<()> {
         if self.allows(action, at) {
             if action == Action::Reveal {
                 self.need_fresh(at.project, at.env, "revealing values")?;
                 // Where the environment asks for approved reveals, a person's needs one first,
                 // used by this call (docs/secrets.md, "Approved reveals").
-                if let Some(g) = &self.reveal_gate {
-                    g.pass(self, at)?;
+                if let (Some(g), Some(spend)) = (&self.reveal_gate, spend) {
+                    g.pass(self, at, spend)?;
                 }
             }
             return Ok(());

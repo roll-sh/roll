@@ -1004,7 +1004,11 @@ behind the `Apps` trait:
      `x-roll-preview-key` to get through a private preview's gate to another (Safety, "Its own
      services"); `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
      `ROLL_DEPLOYMENT`, the push, which a request names to reach it again (skew protection).
-- **Shared images and caches.** Images are pulled once per node. Each repo has one package cache
+- **Shared images and caches.** Images are pulled once per node, with none of the node's
+  registry logins: a service's (or a check's) `image` runs once this daemon pulled it with no
+  login, so a copy that's only on the node (an image a login of the node's once pulled, another
+  preview's kept build) is never one a tenant's `image` runs, and one of roll's own names there
+  (`roll-…`) is refused outright. Each repo has one package cache
   (on Docker a volume at `/roll-cache`), shared by every preview of the repo's own code. npm,
   pnpm, yarn, bun, pip, uv, cargo and go are pointed into it, so the second preview installs from
   what the first downloaded. The cache goes with the repo's last preview. It saves downloads;
@@ -1054,8 +1058,9 @@ skew_protection = true       # a page loaded before a push keeps reaching that p
 pages = ["/pricing"]         # more pages for its screenshots; hide = [".clock"]; [[preview.states]]
 ```
 
-`image`, `run` and `port` are required; `build` and `run` are shell commands (`sh -c`, 8 KiB at
-most).
+`image`, `run` and `port` are required (or `dockerfile` and `port`, for a repo that builds from
+its own Dockerfile: "A repo's own Dockerfile" below); `build` and `run` are shell commands
+(`sh -c`, 8 KiB at most).
 
 **Several services from one repo** (Vercel's root directory per project, Render's blueprints,
 Railway's services of one repo). A monorepo's web and api both run with `[[preview.services]]`,
@@ -1086,7 +1091,7 @@ port = 8000
 health = "/healthz"
 ```
 
-- **The keys.** Each service takes `[preview]`'s keys (`image`, `build`, `build_keeps`, `run`, `port`,
+- **The keys.** Each service takes `[preview]`'s keys (`image`, `dockerfile`, `build`, `build_keeps`, `run`, `port`,
   `health`, `watch`, `memory`, `cpus`, `env`, `skew_protection`, `pages`, `hide`,
   `[[preview.services.states]]`) plus `name` and `dir`. `postgres`, `redis` and `auto` stay
   `[preview]`'s: they're roll code's own single-container previews', which run one `[preview]`
@@ -1307,7 +1312,151 @@ runtime runs it once per preview, service and revision, and keeps the result:
 - **Runtimes that keep no build** (Fargate without both of the above) build at every start, as
   before (`build`, then `run`), said once in the preview's activity ("web builds each start:
   this runtime keeps no build"). So do roll code's own single-container previews. A roll apps
-  service builds through roll apps, once per deploy.
+  service builds through roll apps, once per deploy. A `dockerfile` service has no such start:
+  where no image can be built (Fargate), it doesn't start and says so ("A repo's own
+  Dockerfile", "On the fleet").
+
+**A repo's own Dockerfile** (Render and Railway build a repo's Dockerfile as its service). A
+service that builds from one names it instead of an image and commands, and gets a preview without
+roll apps:
+
+```toml
+[preview]
+dockerfile = "Dockerfile"    # the repo's own, built once per revision
+port = 8080                  # where its app listens (its EXPOSE)
+health = "/healthz"
+# run = "node server.js"     # optional: the image's own ENTRYPOINT and CMD without it
+```
+
+- **The key.** `dockerfile` is a file of the repo, relative to the service's `dir` (the repo's
+  root for `[preview]` and for a service without one), written as `dir` is (`Dockerfile`,
+  `docker/web.Dockerfile`: never absolute, no `.` or `..`, each part of `A-Za-z0-9._-`). It takes
+  the place of `image`, `build` and `build_keeps`. `dockerfile` with `image` ("dockerfile and image
+  are one or the other…"), with `build` or `build_keeps` ("build and build_keeps go with image…")
+  or without `port` is a `roll.toml` error, said as any is. `run` is optional: without it the
+  image's own `ENTRYPOINT` and `CMD` start the service; with it, `sh -c <run>` does, in the image's
+  own working directory (the image needs a shell then). Every other key is as for any service,
+  and a start gets the environment any start gets (`PORT` is the service's `port`).
+- **The context** is the service's folder: `dir`, or the whole tree without one. A monorepo's
+  Dockerfile that copies from the root is `dockerfile = "apps/web/Dockerfile"` with no `dir`; one
+  that builds in its own folder is `dir = "apps/web"` with `dockerfile = "Dockerfile"`. It's
+  copied, never bind-mounted: the work tree is leased only while roll copies that folder into a
+  directory of the build's own (links as links, never followed), and the build reads the copy.
+  The copy is made under rolld's home (`<home>/previews/builds/work`, emptied when the daemon
+  starts, never the system's temporary directory) and holds at most 2 GiB of files in at most
+  1,000,000 entries: past either the start fails saying so ("its build context is larger than
+  2048 MiB"). `.dockerignore` applies as Docker reads it, and so does the Dockerfile's own
+  (`<dockerfile>.dockerignore`, beside it); neither shrinks what roll copies.
+- **A pushed tree is hostile.** Before anything is copied, every part of `dir` and of
+  `dockerfile` is read with `symlink_metadata` in the leased work tree: a part that is a link (out
+  of the tree or not), a folder where the file should be, a file over 1 MiB or one that isn't
+  there fails the service's start saying which (`dockerfile "Dockerfile": apps/web/Dockerfile is
+  a link…`), and so does a `.dockerignore` that is a link.
+- **What a Dockerfile may not do** (`image_builder::dockerfile_ok`), each refused before
+  anything is built, the start's error naming it:
+  - **A `# syntax=` line**, any: a frontend is an image BuildKit fetches and runs to read the
+    file, and an older one reads it differently from roll (no heredocs), so roll's reading of
+    the file would miss what's built. A preview's Dockerfile is built with the builder's own.
+    The same for the two other ways BuildKit takes a frontend from the file: a `#!` first line
+    (BuildKit drops it, then reads what follows), and JSON where the instructions start, after
+    comments or not (`{"syntax": "…"}`).
+  - **`ONBUILD`**: its instruction runs in whatever builds on the stage, unread by roll. The
+    word can't appear in the file outside a comment, however it's split over continued lines
+    (so `FROM node:onbuild` is refused too).
+  - **What BuildKit would fetch itself**, as roll apps refuses it (`apps_build::check_fetches`,
+    `check_base`): an `ADD` of a URL, a base on a registry at a private address.
+  - **A base that is one of roll's own images on the node** (`roll-previews-build-…`, another
+    preview's kept build; `config::rolls_own_image`: a bare name starting with `roll-`). The same
+    name is refused as a service's or a check's `image`.
+- **The build** runs once per preview, service and revision, concurrent starts of a revision
+  waiting for one build, as with `build`. It never runs on the Docker daemon's own BuildKit:
+  that one fetches from the host's network, shares its layers and cache mounts between every
+  build on the node, and holds its steps to no limit.
+  - **A builder of its project's own** (`image_builder`: `docker buildx`'s `docker-container`
+    driver, BuildKit in a container, as roll apps' builds have, its image named by digest: it
+    runs privileged): one for the project's own code and another for code from outside its repos
+    (a fork's), made for the build and removed after it, its cache kept in its volume for the
+    next. A fork's build never runs on the builder the project's own code uses, whatever its
+    Dockerfile or its base images do.
+  - **Its network** is the builder's own, made and removed with it: `--internal`, with no
+    address of the host's on it, and nothing else on it but the node's egress proxy (a build's
+    steps run in their builder's network with `NET_RAW`, so no other project's builder, and not
+    the same project's other one, shares a segment with them). The isolated gateway is Docker
+    28's: after making the network roll reads it back, and one that got a gateway (an older
+    Docker ignores the option) is removed and the build refused, saying Docker 28 is needed. The
+    proxy is roll previews' own for any host at its public addresses, on ports 443 and 80
+    (`egress.js` with `ANY=1`, the proxy a preview's listed hosts go through; made again when
+    `egress.js` or what it's made with changed). It's on every builder's network and on
+    Docker's default one, so it's made with IP forwarding off (`net.ipv4.ip_forward=0`, and
+    IPv6's where the host has it): a step with `NET_RAW` can address a packet to it for
+    anywhere, and it routes none on, to the host or to another builder's network ("Egress"). BuildKit's own fetches (base images, a base image's `ONBUILD ADD`) and
+    its steps go through it, the steps by the proxy variables every package manager reads:
+    nothing reaches this host, a private network or the cloud's metadata service. In a project
+    whose previews' code has no route out (`egress: "roll"`, or a fork's under `egress_forks`)
+    the steps get no network at all (`--network none`), not even the proxy; base images are
+    still pulled.
+  - **Its limits.** A builder, its steps with it, has 4 GiB of memory, 2 CPUs
+    (`ROLL_PREVIEWS_BUILDER_MEMORY_MB`, `ROLL_PREVIEWS_BUILDER_CPUS`) and 4,096 processes, and
+    its cache 5 GB, which it's brought back under after every build (`buildx prune`, before
+    the builder goes: BuildKit collects by itself only as a builder starts). A build starts only
+    with 16 GiB free where Docker keeps its images and where contexts are copied ("this node has
+    9 GiB free…"), and is watched while it runs (`Builders::guard`): it's stopped once the free
+    space there is under 8 GiB, or once it has added 16 GiB to its builder's volume (measured
+    every 10 s; twice what its image may be), saying which.
+    It has `build_timeout` (an hour), and a stop (a sleep, a new push) stops it at once. One
+    image build runs per project at a time; another of the same project waits before anything
+    is copied, saying so in its output, and isn't billed for the wait.
+  - **No secret, no login.** No build argument comes from the preview's environment (none of
+    its variables, data URLs or secrets: read them at run time), there's no `--secret` and no
+    SSH agent, and no entitlement is given. The Docker CLI runs with none of rolld's own
+    environment and under a configuration with no registry login
+    (`<home>/previews/builds/docker`), so a login of the node's (an ECR login, a credential
+    helper) never pulls a tenant's base.
+  - **Its bases come from their registries**: the builder holds none of the node's images, so
+    another preview's kept build is never a base, whatever a `FROM $ARG` resolves to.
+  - **Its layers and cache mounts are its repo's own.** Within a builder each repo's are kept
+    apart as roll apps keeps a service's (`apps_build::isolate_caches`: every cache mount's `id`
+    under a namespace, every stage's `RUN` steps keyed by `ROLL_LAYERS`, the one build argument,
+    its value in the CLI's environment and never on its command line). The namespace is an HMAC
+    of the project, the repo and (for a fork) the preview under a secret of the node's
+    (`<home>/previews/builds/cache.key`, 0600, made once): nothing made of ids a Dockerfile, or
+    a base image's `ONBUILD`, could name. A repo's previews share them, so a second preview
+    builds from the first's layers; a fork's preview has its own.
+  - **Its image's size.** The image is loaded under a name of the build's own and gets its kept
+    name only once it's whole and within 8 GiB (never more than
+    `ROLL_PREVIEWS_IMAGES_MAX_GB`): a build stopped in between leaves nothing a start would run
+    (the sweep removes it, never one a build of this daemon's is still loading), and a larger
+    image fails the start saying its size.
+  - **Its output** (`docker buildx build`'s plain progress) is the preview's `build:<service>`
+    job at the head the start was at, followed while it runs, then kept and masked as a build's
+    is, and its time counts as a job's at the service's `memory`, from when its project's slot
+    was its. A build that fails fails the start with its exit code and its last 30 lines.
+  - **What's left on a node**: each project's two builders' caches (a volume each, at most 5 GB,
+    not counted in `ROLL_PREVIEWS_IMAGES_MAX_GB`), removed once the project has no preview left;
+    the node's proxy; and the builders and networks a daemon that stopped mid-build left,
+    removed by their names when it starts.
+- **The image** is kept as a build's is: the same name
+  (`roll-previews-build-<preview>-<service>:<revision>`), labels and home, so "Eviction" above
+  holds for it unchanged (it goes with its pushes, its service, its preview and from a node the
+  preview left, and past the cap). Its labels are given on the command line, over whatever the
+  Dockerfile or its bases say. It counts whole against the cap: a committed build counts what it
+  adds to its base image, and which of a built image's layers another image shares isn't known.
+- **Starts** run from that image with no tree copied in, in the image's own working directory,
+  without the repo's package cache mounted (its variables would point an image's tools away from
+  what the image installed).
+- **A fork's Dockerfile** builds under the rule its start has. The build is part of the start,
+  and a start of code from outside the repo is refused until a writer approves that head
+  (`approve-run`), checked again at every start: nothing of an unapproved head is built.
+- **On the fleet** (Fargate) there's no build: Fargate runs images and can't build one. The
+  service doesn't start, its error and the preview's activity (once) saying why, with what to do
+  ("web doesn't start: this runtime runs images and can't build one from a Dockerfile (roll.toml:
+  image, build and run instead, or a roll apps service)"). It never falls back to another way of
+  starting. roll code's own single-container previews refuse a `dockerfile` the same way.
+  `a_dockerfile_is_built_once_per_revision_and_starts_run_from_its_image`,
+  `where_no_image_can_be_built_a_dockerfile_service_says_so_and_doesnt_start`,
+  `a_dockerfile_that_reaches_past_its_own_build_is_refused_saying_why`,
+  `dockerfile_with_image_or_build_is_a_config_error`,
+  `a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image`.
 
 ### A repo without `[preview]`
 
@@ -1350,8 +1499,12 @@ has a URL. roll does the same for `roll.toml` services, without writing anything
   (`apps/*` would rebuild every app on every app's push). A service writes them from its `dir`
   (`watch = ["**", "/pnpm-lock.yaml", "/packages/ui/**"]`). A list longer than a service may
   have (50) is left out, so every push rebuilds it rather than one keeping a stale build. A repo that builds from
-  its own Dockerfile gets none (a `[preview]` runs an image, it doesn't build one: a roll apps
-  service does), nor does one whose `roll.toml` doesn't parse. Every suggestion is parsed as
+  its own Dockerfile (roll apps' detector puts a root `Dockerfile` before every framework) is
+  suggested `dockerfile = "Dockerfile"` with the port it `EXPOSE`s (roll apps' reading of it,
+  else `$PORT`'s default) and `health = "/"`, started by the image's own command; a folder's is
+  a `[[preview.services]]` entry with its `dir` ("A repo's own Dockerfile"). Only where the
+  runtime builds images: on the fleet it gets none, its why saying a roll apps service builds
+  it. Nor does a repo whose `roll.toml` doesn't parse. Every suggestion is parsed as
   `roll.toml` would be with it added, so it never suggests a file a preview would refuse.
 - **`GET /v1/previews/projects/{project}/suggest`** answers it per repo, with why (or why
   nothing), and the head it read (`base`); roll MCP's `previews_suggest` maps onto it. It's read
@@ -1662,7 +1815,14 @@ start, so nothing listens on the network with an old list; the activity names at
 hosts per preview and counts the rest (before 2026-11-16 it was connected to: `169.254.169.254.nip.io`
 listed would have reached the metadata service).
 Each pass, what it refused is said in the preview's activity, each host once. Code that ignores
-the variables still can't get out, because the network has no route. A sidecar rather than a
+the variables still can't get out, because the network has no route. The proxy itself is on two
+networks (the preview's and Docker's default one), and a container starts with IP forwarding on,
+so it's made with forwarding off (`--sysctl net.ipv4.ip_forward=0`, and
+`net.ipv6.conf.all.forwarding=0` where the host has IPv6): a service's code has `NET_RAW` and
+can address a packet to the proxy for anywhere, and the proxy routes none of them on to Docker's
+default network or the host. One made before this is made again at its preview's next start (what
+it's made with is part of the label it's compared by). The image builds' proxy is made the same
+way ("A repo's own Dockerfile"). A sidecar rather than a
 listener on the host, because containers can't always reach the host (they can't on ai-server:
 its firewall), while container to container always works. Changing the list restarts the
 services, and the proxy goes with the preview's last service. Live: github.com reached through
@@ -5674,6 +5834,77 @@ service's: "Notes on every preview", below).
   each row tagged with why; `previews_list` (`for`) in roll MCP.
   `for_me_lists_what_waits_on_you_across_your_projects`,
   `a_review_request_in_roll_code_waits_on_its_reviewer`.
+- **Ask a bot**. On a note's
+  thread, and on a failed preview's error, a person picks a bot and says what they want; roll
+  posts it as their comment on the preview's change, mentioning the bot, and the bot answers
+  there. `GET /v1/previews/{id}/ask` lists who can be asked, `POST /v1/previews/{id}/ask`
+  `{bot, note?, text?, key?}` asks (no `note`: about the preview's failure, 409 unless it's
+  `failed`).
+  - **roll code decides everything about the bot.** The comment goes through roll code's own
+    conversation path, as the person (`Code::ask_bot_on_change`, which calls the route's own
+    `post`): the mention acknowledges in the comment's write, opens or steers the bot's session
+    on the change and writes its `bot_inbox` row, exactly as one typed on the change does
+    (docs/code/bots.md §5.2). Previews starts, steers and authorises nothing, reads no event to
+    do it, and keeps no record of the ask but a line in the preview's activity and a reply under
+    the note ("Asked rev (a bot) about this note"). The bot then acts at the least of its own
+    access, the asker's rights and its person's, pushes only to `bot/<handle>/…` or this change,
+    and its work waits for a person's approval, all roll code's.
+  - **Who may be asked** is roll code's mention list for the change's repo
+    (`GET /v1/code/repos/{owner}/{repo}/mentionable`, the bots only): the bots this person's
+    mention summons there now (`comments::summoner`), read on every call. Naming any other bot is
+    a 404, the same for one that doesn't exist, so the route tells nobody which bots there are.
+  - **Who may ask**: a person who can write the change's repo now (roll code's rule for whose
+    mention summons a bot; 403 otherwise, and their list is empty). A person means their session
+    or their own token, as roll code's comments take either; the operator and a token with
+    nobody behind it are refused with roll code's own answer (`not_a_person`; rolld's gate
+    refuses the token first). An agent's token (`agent:<name>`) never asks on someone's behalf:
+    it's roll code's own credential, which rolld's gate doesn't take on previews' routes at all,
+    and a bot's turn has roll code's MCP only. A token must write the repo's code as well as the
+    preview (`writes_code`, as a note's work item).
+  - **What the bot is given.** A bot reads its asker's comment as its asker's words, not as
+    data (docs/code/bots.md §7.1), and its turn's credential opens no route of previews'. So the
+    comment is all of its context, and roll chooses what goes in it:
+    - the person's own words (`text`, 2,000 characters; a default sentence when they give none);
+    - a note left by someone on the team: its words quoted (1,500 characters, what can hide
+      instructions removed as roll code removes it from an outsider's text), with its page, its
+      element and who left it as code. A quote and code name nobody: roll code reads no mention
+      in either, so a note that says `@lint` summons no second bot;
+    - a note from outside the team (a share link's guest, a reader who can't push): nothing of
+      it, not its words, its page or its author's name. The comment says a note from outside the
+      team is meant and links to it; the person's own `text` is required (400 without);
+    - a failed preview: the last 20 lines of the error the preview shows (300 characters each),
+      as a code block that says it's the preview's own output;
+    - links to what the preview already serves, never copies: the note's thread in the dashboard
+      (its crop and session replay are there), its crop and its replay where it has them, and
+      the preview's logs. They're for the people reading the change, and for a bot only where
+      its own rights open them.
+
+    What roll takes from the preview (a note's words and place, a failure's lines) is masked as
+    the preview's logs are (`Engine::mask_text`: its secrets, variables and branches'
+    credentials), and an ask whose masks can't be read fails rather than say it unmasked. The
+    links are roll's own ids and stay whole (a preview's id is among what its logs hide, so a
+    mask over them would only break them). What the comment holds is what the asker reads
+    themselves: the note is a review on their change, and the error and the logs are the
+    preview's read routes.
+  - **A fork's preview asks no bot** (403, and its list is empty with why). Everything such a
+    preview shows and prints (its pages, its logs, its error, a replay of its pages) is what code
+    from outside the repo wrote, and the comment would hand it to a bot as the words of a person
+    who may summon it, with rights to push to the change. Masking doesn't help: the risk is what
+    the text says, not what it leaks. Refusing is the safer of the two answers, and it costs
+    little: the person can still mention the bot on the change itself, where roll code treats a
+    fork's change as outside (the turn is marked untrusted) and nothing of the preview's goes
+    along.
+  - **Bounds.** One comment an ask, at most roll code's ten a minute per person on a change
+    (429). The same `key` again answers the comment it made then (200), so a second click posts
+    nothing. A preview of no change (a branch's, main's) has no change to ask on: 409.
+
+  The dashboard has "Ask a bot" on a note's thread and under a failed preview's error
+  (`components/workspace/preview-ask-bot.tsx`): the bots with their faces and the "bot" chip,
+  what a turn of each would wait on, a line for the person's words, and what roll will add.
+  `previews_askable_bots` and `previews_ask_bot` in roll MCP, for an agent working with a
+  person's own token.
+  `asking_a_bot_from_a_note_posts_the_comment_that_wakes_it`,
+  `only_a_person_who_writes_the_change_asks_a_bot`, `a_forks_preview_asks_no_bot`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -5848,6 +6079,8 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the preview's |
 | `PUT /v1/previews/{id}/notes/{note}/assignment` | `{assignee?: string \| null, priority?: "urgent" \| "high" \| "medium" \| "low" \| null}` (one at least; 400 with neither, or for another field) | `{assignee, priority}` as they read now (`null`: none): `assignee` a roll handle of one of the project's members whose own role opens its previews (400 for anyone else, the same whether the handle names nobody or someone who isn't the project's), `null` for nobody; `priority` `null` for none; a field not given stays as it is. A new assignee is mailed once ("Notes assigned, with a priority"). 404 for a note that isn't the preview's, 409 for a resolved one. Write on the preview (kept by previews: nothing is said on its change) |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 409 on a preview of no change; 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the preview's |
+| `GET /v1/previews/{id}/ask` | | `{bots: [{name, owner, display_name, role, avatar, busy, hold?}], why?}`: the bots the caller may ask about this preview, roll code's mention list for its change (`name` as a comment writes it: `rev`, or `ada/rev` for a person's own; `busy`: what it's working on now; `hold`: why a turn of it would wait). None, with `why`, for a caller who is nobody to comment as (the operator, a token with no person behind it), a token that doesn't write the repo's code, a preview of no change, a fork's preview, and someone who can't write the change's repo ("Ask a bot"). Read |
+| `POST /v1/previews/{id}/ask` | `{bot, note?, text?, key?}`: `bot` a `name` from the list; `note` a note's id (without it, the preview's failure); `text` the caller's own words (2,000 characters; required for a note from outside the team); `key` 1 to 200 characters | 201 `{comment, bot, session, turn, url?}`: the caller's comment on the change (`cmt_…`) that asks the bot, the bot's session and turn there, and the change's page; 200 with the same for a `key` asked before. 403 for anyone but a person (`not_a_person` from the gate for a token with nobody behind it), for a person who can't write the change's repo, for a token that doesn't write its code, and on a fork's preview; 404 for a bot they can't ask there and for a note that isn't open on the preview; 409 on a preview of no change, and without `note` on one that hasn't failed; 400 for a `text` or `key` too long, an unknown field, or an outsider's note with no `text`; 429 past roll code's comments a minute. Write on the preview, and on the repo's code |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
 | `GET /v1/previews/{id}/mail/{mail}` | | One caught message as sent, as `text/plain` (never rendered) |
 | `GET /v1/previews/{id}/connect` | | `{branches: [{kind, parent, vars}]}`: each data branch's connection as its services get it, the branch's own credentials (a Postgres branch's role, never the parent's or a superuser's), read from the products each time; 409 while it's being deleted |
@@ -7509,20 +7742,23 @@ assigned to you or mentioning you, across your projects ("Notes assigned, with a
 dashboard's preview rules, and `GET …/seed-base` saying, when it's saved, what would stop it (a
 resource that can't take a base or isn't branched in full, masks with no masked base, `data_at`,
 a default branch with no head) and what its key leaves out, never that a preview will use it
-("Seeded once, branched many", In the settings).
+("Seeded once, branched many", In the settings). Then ask a bot: on a note or a failed preview, a
+person asks one of the bots their mention summons on the change, as their own comment through roll
+code, with the note quoted or the failure's last lines masked and links to its crop, replay and
+logs; never on a fork's preview ("Ask a bot"). Then a repo's own
+Dockerfile: `[preview] dockerfile` is built once per preview, service and revision into the kept
+image its starts run from, under a build's rules (no secret, its context a copy, a fork's only
+once approved, on a BuildKit of its project's own with no way to this host), refused on Fargate
+saying why, and suggested for a repo that has one ("`[preview]`", "A repo's own Dockerfile").
 
-1. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
-   rules, so a repo that builds from a Dockerfile gets a preview without roll apps.
-2. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
+1. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-3. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
-   through roll code's comment, with the note's crop, replay and logs as its context.
-4. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+2. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-5. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+3. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-6. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+4. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

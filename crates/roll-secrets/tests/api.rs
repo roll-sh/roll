@@ -10993,6 +10993,62 @@ async fn a_reveal_where_the_environment_asks_waits_on_another_persons_approval_a
     assert!(!audit.to_string().contains("fake-db-url"), "{audit}");
 }
 
+/// Lasting access (docs/secrets.md, "Approved reveals"): where production asks for approved
+/// reveals, a person's sync that pushes it and a workload identity's rule that reveals there are
+/// 403 `lasting_approval_required`, carrying the registration. A look approval never pays for
+/// them (and isn't used by trying); an approval for exactly that registration does, once, and
+/// never for another.
+#[tokio::test]
+async fn lasting_access_waits_on_an_approval_for_exactly_that_registration() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let sync = json!({ "environment": "production", "kind": "fake-store", "target": { "name": "ci" } });
+    let identity = json!({ "name": "racks", "kind": "machine", "environments": ["production"], "paths": ["/api"], "actions": ["read", "reveal"] });
+    let refused = |(s, v): (StatusCode, Value)| {
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+        v["lasting"].clone()
+    };
+    let requests = "/environments/production/reveal-requests";
+    let api = &api;
+    let approved = |body: Value| async move {
+        let (s, r) = api.as_member("ada", Method::POST, requests, Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        let id = r["id"].as_str().unwrap().to_string();
+        let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{id}/approve"), None).await;
+        assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("approved")), "{v}");
+        id
+    };
+
+    let for_sync = refused(api.as_member("ada", Method::POST, "/syncs", Some(sync.clone())).await);
+    assert_eq!((for_sync["registration"].as_str(), for_sync["paths"].clone()), (Some("sync"), json!(["/"])), "{for_sync}");
+    let for_identity = refused(api.as_member("ada", Method::POST, "/identities", Some(identity.clone())).await);
+    assert_eq!(for_identity["paths"], json!(["/api"]), "the rule's own folders: {for_identity}");
+
+    // A look at every key pays for neither, and stays unused.
+    let look = approved(json!({ "reason": "checking the database" })).await;
+    refused(api.as_member("ada", Method::POST, "/syncs", Some(sync.clone())).await);
+    refused(api.as_member("ada", Method::POST, "/identities", Some(identity.clone())).await);
+    assert_eq!(api.as_member("ada", Method::GET, &format!("{requests}/{look}"), None).await.1["state"], "approved");
+
+    // Lasting access for exactly that sync: the identity still waits; the sync is made, once.
+    let lasting = approved(json!({ "kind": "lasting", "lasting": for_sync, "reason": "pushing production to CI" })).await;
+    let (_, shown) = api.as_member("bob", Method::GET, &format!("{requests}/{lasting}"), None).await;
+    assert_eq!((shown["kind"].as_str(), shown["what"].as_str().is_some_and(|w| w.contains("sync pushes production:/"))), (Some("lasting"), true), "{shown}");
+    refused(api.as_member("ada", Method::POST, "/identities", Some(identity.clone())).await);
+    refused(api.as_member("ada", Method::POST, "/syncs", Some(json!({ "environment": "production", "kind": "fake-store", "target": { "name": "ci-2" } }))).await);
+    let (s, made) = api.as_member("ada", Method::POST, "/syncs", Some(sync.clone())).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    refused(api.as_member("ada", Method::POST, "/syncs", Some(sync)).await);
+
+    approved(json!({ "kind": "lasting", "lasting": for_identity, "reason": "the racks read the API's keys" })).await;
+    let (s, made) = api.as_member("ada", Method::POST, "/identities", Some(identity)).await;
+    assert!(s.is_success(), "{made}");
+    assert_eq!(api.as_member("ada", Method::GET, &format!("{requests}/{look}"), None).await.1["state"], "approved", "a look is never used by lasting access");
+}
+
 /// A restore comes back within roll secrets' policy: a sync of a kind it rules out isn't restored,
 /// and `leaks.rotate` and `breakglass` come back at their floors.
 #[tokio::test]
