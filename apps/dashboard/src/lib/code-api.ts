@@ -1115,6 +1115,8 @@ export interface ChangeRevision {
   summary?: string;
   /** A fork's pull request (MCP's lockdown withholds `summary`). */
   outside?: boolean;
+  /** Who pushed it (a person, or their agent); absent on the first revision and on older ones. */
+  by?: { name: string; agent: boolean };
 }
 
 export interface Change {
@@ -1162,6 +1164,8 @@ export interface Change {
   landed_as: string | null;
   /** When it landed or was closed (absent while open, and on changes that ended before it was kept). */
   ended_at?: number;
+  /** Who closed or landed it by hand, by name (absent for an agent, the queue or the server). */
+  ended_by?: string;
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;

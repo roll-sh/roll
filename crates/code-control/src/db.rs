@@ -288,10 +288,13 @@ fn held_by_old_name(c: &Conn<'_>, owner_id: &str, name_lower: &str, id: &str) ->
 /// or closes, kept when it's written again in the state it ended in (the old row's values on the
 /// right), cleared when it opens again.
 const ENDED: &str = "ended_at = CASE WHEN ? IN ('landed', 'closed') THEN CASE WHEN state = ? AND ended_at IS NOT NULL THEN ended_at ELSE ? END ELSE NULL END";
+/// `ended_by` beside it (three parameters: the new state twice, who): kept with `ended_at`.
+const ENDED_BY: &str = "ended_by = CASE WHEN ? IN ('landed', 'closed') THEN CASE WHEN state = ? AND ended_at IS NOT NULL THEN ended_by ELSE ? END ELSE NULL END";
 
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
-                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at";
+                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
+                           (SELECT name FROM owners WHERE owners.id = changes.ended_by)";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -328,6 +331,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         preview_hold: r.get::<_, Option<String>>(23)?.and_then(|s| serde_json::from_str(&s).ok()),
         github_author: r.get(24)?,
         ended_at: r.get(27)?,
+        ended_by: r.get(28)?,
         queue: None,
         blockers: Vec::new(),
         notices: Vec::new(),
@@ -660,6 +664,11 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "host_author", "TEXT"),
     // When it landed or was closed (the timeline's last line): set once as it ends, cleared on reopen.
     ("changes", "ended_at", "INTEGER"),
+    // Who ended it (the person who closed or landed it, an owner id; none for an agent, the queue
+    // or the server): the timeline's "ada closed this".
+    ("changes", "ended_by", "TEXT"),
+    // Who pushed a revision (a `Credit` as stored): the timeline's "ada pushed revision 3".
+    ("change_revisions", "pushed_by", "TEXT"),
 ];
 
 /// An owner token as a request resolves it.
@@ -1360,9 +1369,9 @@ impl Db {
     /// A change's revisions, newest first: `limit` of them, below `before` when given.
     pub fn change_revisions(&self, id: &str, before: Option<i64>, limit: i64) -> Result<Vec<ChangeRevision>> {
         Ok(self.sql.query(
-            "SELECT revision, base, head, created_at FROM change_revisions WHERE change_id = ? AND revision < ? ORDER BY revision DESC LIMIT ?",
+            "SELECT revision, base, head, created_at, pushed_by FROM change_revisions WHERE change_id = ? AND revision < ? ORDER BY revision DESC LIMIT ?",
             params![id, before.unwrap_or(i64::MAX), limit],
-            |r| Ok(ChangeRevision { revision: r.get(0)?, base: r.get(1)?, head: r.get(2)?, created_at: r.get(3)?, summary: String::new(), outside: false }),
+            |r| Ok(ChangeRevision { revision: r.get(0)?, base: r.get(1)?, head: r.get(2)?, created_at: r.get(3)?, summary: String::new(), outside: false, by: None, pushed_by: r.get(4)? }),
         )?)
     }
 
@@ -1370,7 +1379,8 @@ impl Db {
         Ok(self.sql.query("SELECT id FROM changes WHERE work_item = ? ORDER BY number", [work_id], |r| r.get(0))?)
     }
 
-    pub fn revise_change(&self, id: &str, base: &str, head: &str) -> Result<()> {
+    /// `by`: who pushed it, a `Credit` as stored.
+    pub fn revise_change(&self, id: &str, base: &str, head: &str, by: Option<&str>) -> Result<()> {
         self.write(|c| {
             let t = now();
             let rev: i64 = c.query_row(
@@ -1379,7 +1389,7 @@ impl Db {
                 params![base, head, t, id],
                 |r| r.get(0),
             )?;
-            c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, ?, ?, ?, ?)", params![id, rev, base, head, t])?;
+            c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at, pushed_by) VALUES (?, ?, ?, ?, ?, ?)", params![id, rev, base, head, t, by])?;
             // Checks belong to a revision: a new one starts without results.
             c.execute("DELETE FROM checks WHERE change_id = ?", [id])?;
             c.execute("DELETE FROM check_reports WHERE change_id = ?", [id])?;
@@ -1389,10 +1399,39 @@ impl Db {
 
     pub fn set_change_state(&self, id: &str, state: ChangeState, landed_as: Option<&str>, conflict: Option<&ConflictInfo>) -> Result<()> {
         self.sql.execute(
-            &format!("UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ?, {ENDED} WHERE id = ?"),
-            params![state.as_str(), landed_as, conflict.map(json), now(), state.as_str(), state.as_str(), now(), id],
+            &format!("UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ?, {ENDED}, {ENDED_BY} WHERE id = ?"),
+            params![state.as_str(), landed_as, conflict.map(json), now(), state.as_str(), state.as_str(), now(), state.as_str(), state.as_str(), None::<String>, id],
         )?;
         Ok(())
+    }
+
+    /// Open a closed change again, in one write with what decides it: still closed, and no other
+    /// open change for its branch (a push between would have opened one). `Err(why)` when it can't.
+    pub fn reopen_change(&self, id: &str) -> Result<std::result::Result<crate::webhooks::Promises, String>> {
+        self.write(|c| {
+            let row: Option<(String, String, Option<String>)> =
+                c.query_row("SELECT state, repo_id, branch FROM changes WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let Some((state, repo, branch)) = row else { return Ok(Err("it's gone".to_string())) };
+            if state != "closed" {
+                return Ok(Err(format!("it's {state}, not closed")));
+            }
+            if let Some(b) = &branch {
+                let other: Option<i64> = c
+                    .query_row(
+                        "SELECT number FROM changes WHERE repo_id = ? AND branch = ? AND id <> ? AND state NOT IN ('landed', 'closed') LIMIT 1",
+                        params![repo, b, id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(n) = other {
+                    return Ok(Err(format!("#{n} is open for {b}: it has the branch's pushes now")));
+                }
+            }
+            c.execute("UPDATE changes SET state = 'open', updated_at = ?, ended_at = NULL, ended_by = NULL WHERE id = ?", params![now(), id])?;
+            let mut p = crate::webhooks::Promises::default();
+            p.promise(c, &repo, "change", id, None)?;
+            Ok(Ok(p))
+        })
     }
 
     /// [`Db::set_change_state`], promising the change's `change` event to the repo's webhooks in
@@ -1405,8 +1444,8 @@ impl Db {
             let was: Option<String> = c.query_row("SELECT state FROM changes WHERE id = ?", [id], |r| r.get(0)).optional()?;
             let repo: Option<String> = c
                 .query_row(
-                    &format!("UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ?, {ENDED} WHERE id = ? RETURNING repo_id"),
-                    params![state.as_str(), landed_as, conflict, now(), state.as_str(), state.as_str(), now(), id],
+                    &format!("UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ?, {ENDED}, {ENDED_BY} WHERE id = ? RETURNING repo_id"),
+                    params![state.as_str(), landed_as, conflict, now(), state.as_str(), state.as_str(), now(), state.as_str(), state.as_str(), by, id],
                     |r| r.get(0),
                 )
                 .optional()?;

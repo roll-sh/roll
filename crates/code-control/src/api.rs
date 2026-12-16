@@ -1146,6 +1146,11 @@ async fn change_revisions(State(code): S, caller: Caller, Path(id): Path<String>
             let read = code.resolve_rev(&r, &v.head).ok().and_then(|id| code.store.info(&r.id, &id).ok().flatten());
             v.summary = read.map(|i| i.summary).unwrap_or_default();
             v.outside = c.outside;
+            // Who pushed it, by their name now (a credit names an owner by id).
+            v.by = v.pushed_by.as_deref().and_then(crate::profile::Credit::parse).and_then(|p| {
+                let o = code.db.owner_by_id(&p.owner_id).ok().flatten()?;
+                Some(RevisionBy { name: o.name, agent: p.agent })
+            });
         }
         revs
     })
@@ -1214,8 +1219,8 @@ async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) ->
 
 async fn reopen_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
     let (_, c) = code.writable_change(&caller, &id)?;
-    let by = crate::inbox::person(&code, &caller)?;
-    Ok(Json(code.reopen_change(&c, by.as_deref())?))
+    Code::refuse_agent_reopen(&caller)?;
+    Ok(Json(code.reopen_change(&c)?))
 }
 
 async fn report_check(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {

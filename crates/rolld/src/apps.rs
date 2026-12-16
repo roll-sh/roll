@@ -603,6 +603,23 @@ impl RollResources {
         .await
     }
 
+    /// The primary endpoint of a Postgres link's branch (the environment's own, else the main
+    /// one), from roll postgres' own records and only among the linked project's: nothing wakes.
+    async fn pg_endpoint(&self, r#ref: &str, branch: Option<&str>) -> anyhow::Result<String> {
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let (r, b) = (r#ref.to_string(), branch.map(str::to_string));
+        blocking(move || {
+            let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
+            let b = match b {
+                Some(b) => b,
+                None => c.store.branches(&project.id)?.into_iter().find(|b| b.parent_id.is_none()).ok_or_else(|| anyhow::anyhow!("{r} has no main branch"))?.id,
+            };
+            let ep = c.store.endpoints(&project.id)?.into_iter().find(|e| e.branch_id == b && e.is_primary()).ok_or_else(|| anyhow::anyhow!("its branch has no endpoint"))?;
+            Ok(ep.id)
+        })
+        .await
+    }
+
     /// A followed copy's target: the project's main endpoint and its server's major version.
     /// None: the project, its main branch or its endpoint is gone.
     async fn follow_target(&self, r#ref: &str) -> anyhow::Result<Option<(Arc<pg_control::Control>, String, u32)>> {
@@ -1047,6 +1064,47 @@ impl Resources for RollResources {
         access.acting_may(&acting, agent, "POST", &path, Some(&body)).await
     }
 
+    /// roll Postgres' own query route with `read_only`, as `who` through rolld's gate (as their own
+    /// request: `read` on the endpoint), bounded: never roll's superuser, never SQL of roll's own.
+    async fn pg_read(&self, who: &apps_control::integrations::Acting, r#ref: &str, branch: Option<&str>, sql: &str, rows: usize, bytes: usize) -> apps_control::Result<apps_control::integrations::PgRows> {
+        use apps_control::Error as E;
+        let ep = self.pg_endpoint(r#ref, branch).await.map_err(|e| E::Conflict(format!("the linked Postgres can't be read: {e:#}")))?;
+        let path = format!("/v1/endpoints/{ep}/query");
+        let ms = apps_control::template_data::TIMEOUT.as_millis() as u64;
+        let body = serde_json::json!({ "sql": sql, "read_only": true, "bound": { "rows": rows, "bytes": bytes, "ms": ms } });
+        let tool = ("apps_template_query", serde_json::json!({ "endpoint": ep, "read_only": true }));
+        let (status, answer) = self.products.post_as(&path, body, who, tool).await.map_err(|e| E::Conflict(format!("the linked Postgres didn't answer: {e}")))?;
+        let why = || answer["error"].as_str().unwrap_or("no reason given").to_string();
+        match status.as_u16() {
+            200 => {}
+            400 => return Err(E::BadRequest(why())),
+            401 | 403 => return Err(E::Forbidden(why())),
+            404 => return Err(E::NotFound(why())),
+            429 => return Err(E::TooSoon(1, why())),
+            s => return Err(E::Conflict(format!("the linked Postgres didn't answer ({s}): {}", why()))),
+        }
+        let last = answer["results"].as_array().and_then(|r| r.iter().rev().find(|r| r["columns"].as_array().is_some_and(|c| !c.is_empty()))).cloned().unwrap_or_default();
+        let columns = last["columns"].as_array().into_iter().flatten().map(|c| c.as_str().unwrap_or_default().to_string()).collect();
+        let rows = last["rows"].as_array().into_iter().flatten().map(|r| r.as_array().into_iter().flatten().map(|v| v.as_str().map(str::to_string)).collect()).collect();
+        Ok(apps_control::integrations::PgRows { columns, rows, cut: answer["cut"] == true })
+    }
+
+    /// roll-access decides it as it would `who`'s own `read_only` request to the branch's query
+    /// route (`read` on the endpoint), now.
+    async fn pg_may_read(&self, who: &apps_control::integrations::Acting, r#ref: &str, branch: Option<&str>) -> bool {
+        use apps_control::integrations::Acting as A;
+        let Ok(ep) = self.pg_endpoint(r#ref, branch).await else { return false };
+        let (acting, agent) = match who {
+            A::Operator => return true,
+            A::Person(u) => (u.clone(), false),
+            A::Grant(g) => (g.clone(), false),
+            A::Agent(g) => (g.clone(), true),
+        };
+        let Some(access) = self.access.get().cloned() else { return false };
+        let body = serde_json::json!({ "sql": "", "read_only": true });
+        access.acting_may(&acting, agent, "POST", &format!("/v1/endpoints/{ep}/query"), Some(&body)).await
+    }
+
     /// The product's own restore route, as `who` through rolld's gate: Postgres keeps what the
     /// branch held as a branch named `backup`, Redis as an archive to branch from
     /// (`<database>.<backup>`). Asked again with the same name, each keeps the first.
@@ -1056,7 +1114,10 @@ impl Resources for RollResources {
     async fn rewind(&self, who: &apps_control::integrations::Acting, p: &RestorePoint, backup: &str) -> anyhow::Result<String> {
         let (path, body) = restore_call(p, Some(backup))?;
         let (products, who) = (self.products.clone(), who.clone());
-        let call = tokio::spawn(async move { products.post_as(&path, body, &who).await });
+        let call = tokio::spawn(async move {
+            let tool = ("apps_rollback", serde_json::json!({ "restore": path }));
+            products.post_as(&path, body, &who, tool).await
+        });
         let (status, answer) = match tokio::time::timeout(REWIND_WITHIN, call).await {
             Ok(Ok(answered)) => answered.map_err(|e| anyhow::anyhow!("{e}"))?,
             Ok(Err(e)) => anyhow::bail!("its restore call stopped: {e}"),

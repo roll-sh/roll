@@ -13,45 +13,63 @@
 //! later, a script, `query_string` and everything else that reaches fields its text doesn't
 //! spell stop a restricted writer from adding any field, never let one through.
 //!
-//! What reaches an index: every role's query, every API key's (its own descriptors and its
-//! owner's), OpenSearch Security's `dls`, whose index names match the index (or its data
-//! stream, or an alias of either), the filters of its aliases, and whatever restricts the
+//! What reaches an index: every role's query and OpenSearch Security's `dls`, whose index
+//! names match the index (or its data stream, or an alias of either); an API key's
+//! descriptors where the key reads at all (it is live, and its owner's roles read the index:
+//! a key's descriptors are cut down to its owner's rights, so one that names `*` and reads
+//! nothing restricts nobody); the filters of the index's aliases; and whatever restricts the
 //! callers of the request. Not here: a restriction that isn't in the cluster's state and isn't
 //! a caller's (a derived key's narrowing, the roles a linked cluster sends with a request).
+//!
+//! The records are read once for each state of the roles and keys ([`Sources`]), not once a
+//! write: a cluster has thousands of API keys.
 
 use super::dls::ReadSecurity;
-use super::privileges::{self, Raw};
+use super::privileges::{self, Permission, Raw};
 use crate::cluster::Cluster;
 use crate::json::Value;
 use crate::meta::{ClusterState, IndexMeta};
 use crate::query::Query;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// What the restrictions reaching one index name.
 #[derive(Debug, Default)]
 pub struct Named {
     /// Why some restriction's fields can't be listed: it names every field of the index.
     pub every: Option<String>,
-    /// Each name (a field's, an object's path, a pattern) with whether every restriction that
-    /// names it does so only as a string of a `term` or `terms`: the one use whose literal
-    /// says the field's type ([`super::invariant::pinned`]).
-    pub names: BTreeMap<String, bool>,
+    /// Each name (a field's, an object's path, a pattern) with the strings every restriction
+    /// that names it compares it to in a `term` or `terms`, the one use whose literal says
+    /// how the index would map the field ([`super::invariant::typed_by_its_literals`]).
+    /// `None`: some restriction names it another way.
+    pub names: BTreeMap<String, Option<BTreeSet<String>>>,
 }
 
 impl Named {
-    fn name(&mut self, field: &str, string_term: bool) {
+    fn name(&mut self, field: &str, literals: Option<BTreeSet<String>>) {
         // A name a template or a substitution makes isn't known here.
         if field.is_empty() || field.contains("{{") || field.contains("${") {
             self.every.get_or_insert_with(|| "a field name that is made when the query is rendered".into());
             return;
         }
-        let only = self.names.entry(field.to_string()).or_insert(string_term);
-        *only &= string_term;
+        match self.names.entry(field.to_string()) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(literals);
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => match (e.get_mut(), literals) {
+                (Some(known), Some(more)) => known.extend(more),
+                (known, _) => *known = None,
+            },
+        }
     }
 
     /// Adds what `q` names.
     pub fn add(&mut self, q: &Query) {
-        let strings = |values: &[Value]| !values.is_empty() && values.iter().all(|v| matches!(v, Value::Str(_)));
+        // The strings of a `term` or `terms`, when every value is one.
+        let strings = |values: &[Value]| -> Option<BTreeSet<String>> {
+            let all: Option<BTreeSet<String>> = values.iter().map(|v| v.as_str().map(str::to_string)).collect();
+            all.filter(|s| !s.is_empty())
+        };
         match q {
             // `_id` only, and nothing.
             Query::MatchAll(_) | Query::MatchNone(_) | Query::Ids(_) => {}
@@ -60,21 +78,21 @@ impl Named {
             Query::ConstantScore(c) => crate::stack::maybe_grow(|| self.add(&c.filter)),
             Query::DisMax(d) => d.queries.iter().for_each(|c| crate::stack::maybe_grow(|| self.add(c))),
             Query::Nested(n) => {
-                self.name(&n.path, false);
+                self.name(&n.path, None);
                 crate::stack::maybe_grow(|| self.add(&n.query));
             }
-            Query::Term(t) => self.name(&t.field, !t.case_insensitive && strings(std::slice::from_ref(&t.value))),
-            Query::Terms(t) => self.name(&t.field, t.lookup.is_none() && !t.bitmap && t.values.as_deref().is_some_and(strings)),
-            Query::Range(r) => self.name(&r.field, false),
-            Query::Exists(e) => self.name(&e.field, false),
-            Query::Prefix(p) => self.name(&p.field, false),
-            Query::Wildcard(w) => self.name(&w.field, false),
-            Query::Regexp(r) => self.name(&r.field, false),
-            Query::Fuzzy(f) => self.name(&f.field, false),
-            Query::Match(m) => self.name(&m.field, false),
-            Query::MatchPhrase(m) => self.name(&m.field, false),
-            Query::MatchPhrasePrefix(m) => self.name(&m.field, false),
-            Query::MatchBoolPrefix(m) => self.name(&m.field, false),
+            Query::Term(t) => self.name(&t.field, strings(std::slice::from_ref(&t.value)).filter(|_| !t.case_insensitive)),
+            Query::Terms(t) => self.name(&t.field, t.values.as_deref().and_then(strings).filter(|_| t.lookup.is_none() && !t.bitmap)),
+            Query::Range(r) => self.name(&r.field, None),
+            Query::Exists(e) => self.name(&e.field, None),
+            Query::Prefix(p) => self.name(&p.field, None),
+            Query::Wildcard(w) => self.name(&w.field, None),
+            Query::Regexp(r) => self.name(&r.field, None),
+            Query::Fuzzy(f) => self.name(&f.field, None),
+            Query::Match(m) => self.name(&m.field, None),
+            Query::MatchPhrase(m) => self.name(&m.field, None),
+            Query::MatchPhrasePrefix(m) => self.name(&m.field, None),
+            Query::MatchBoolPrefix(m) => self.name(&m.field, None),
             // Every other kind, by name: a script, `query_string`, a list of patterns, a join.
             // No `_` arm: a kind added to the parser doesn't compile until it is placed.
             other @ (Query::FunctionScore(_)
@@ -198,20 +216,89 @@ impl Named {
         if self.every.is_none() {
             self.every = other.every;
         }
-        for (n, string_term) in other.names {
-            let only = self.names.entry(n).or_insert(string_term);
-            *only &= string_term;
+        for (n, literals) in other.names {
+            self.name(&n, literals);
         }
     }
+}
 
-    /// Adds the queries of every index entry found anywhere in `v` whose names reach one of
-    /// `reach`: a role descriptor's `indices` entry (`names`, `query`) or an OpenSearch
-    /// role's (`index_patterns`, `dls`), at any depth, so a descriptor is found wherever its
-    /// record keeps it (a role, an API key's `role_descriptors` and `limited_by`). A record
-    /// that happens to hold such a pair elsewhere adds names, never removes one.
-    fn add_entries(&mut self, cluster: &Cluster, v: &Value, reach: &[String], depth: usize) {
+/// One index entry with a query, as a record keeps it: a role descriptor's (`names`,
+/// `query`) or an OpenSearch role's (`index_patterns`, `dls`).
+struct Source {
+    patterns: Vec<String>,
+    raw: Raw,
+    query: Value,
+    /// The API key whose record holds it (`None`: a role's).
+    key: Option<Arc<Key>>,
+}
+
+/// What decides where an API key's descriptors count.
+struct Key {
+    /// Its owner's roles when it was made: a key reads no index these don't.
+    limited: Vec<Permission>,
+    /// A cross-cluster key has no owner's roles: its `access` is all it has.
+    cross: bool,
+    expiration: Option<i64>,
+}
+
+/// Every [`Source`] of the cluster's roles and API keys, read once for each state of them:
+/// the families are held, and compared by identity (a family that changes is a new one).
+pub struct Sources {
+    families: [Option<Arc<crate::xpack::store::Family>>; 3],
+    list: Vec<Source>,
+    /// A record that couldn't be read through: every index's restrictions name every field.
+    unread: Option<String>,
+}
+
+impl Sources {
+    /// The sources of `st`, from the cluster's cache when the roles and keys are the ones it
+    /// was read from.
+    fn of(cluster: &Cluster, st: &ClusterState) -> Arc<Sources> {
+        let os_roles = super::opensearch::Kind::Roles.family();
+        let families = [super::users::ROLES, super::api_keys::KEYS, os_roles].map(|f| st.metadata.xpack.family_shared(f));
+        let same = |a: &Option<Arc<crate::xpack::store::Family>>, b: &Option<Arc<crate::xpack::store::Family>>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let mut kept = cluster.xpack.restriction_sources.lock();
+        if let Some(s) = kept.as_ref().filter(|s| s.families.iter().zip(&families).all(|(a, b)| same(a, b))) {
+            return s.clone();
+        }
+        let mut out = Sources { families, list: Vec::new(), unread: None };
+        for (_, role) in st.metadata.xpack.iter(super::users::ROLES) {
+            out.collect(role, &None, 0);
+        }
+        for role in super::file_roles(cluster).values() {
+            out.collect(role, &None, 0);
+        }
+        for (_, role) in super::opensearch::entries(st, super::opensearch::Kind::Roles) {
+            out.collect(&role, &None, 0);
+        }
+        for (_, key) in st.metadata.xpack.iter(super::api_keys::KEYS) {
+            // An invalidated key reads nothing; its record stays until it is removed.
+            if key.get("invalidated").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let reads = Key {
+                limited: super::permissions_of_descriptors(key.get("limited_by").unwrap_or(&Value::Null)),
+                cross: key.get("type").and_then(Value::as_str) == Some("cross_cluster"),
+                expiration: key.get("expiration").and_then(Value::as_i64),
+            };
+            out.collect(key, &Some(Arc::new(reads)), 0);
+        }
+        let out = Arc::new(out);
+        *kept = Some(out.clone());
+        out
+    }
+
+    /// Collects every index entry with a query found anywhere in `v`, at any depth, so a
+    /// descriptor is found wherever its record keeps it (a role, an API key's
+    /// `role_descriptors` and `limited_by`). A record that happens to hold such a pair
+    /// elsewhere adds names, never removes one.
+    fn collect(&mut self, v: &Value, key: &Option<Arc<Key>>, depth: usize) {
         if depth > 64 {
-            self.every.get_or_insert_with(|| "a record nested too deep to read".into());
+            self.unread.get_or_insert_with(|| "a record nested too deep to read".into());
             return;
         }
         match v {
@@ -225,15 +312,26 @@ impl Named {
                         Value::Arr(a) => a.iter().map(Value::to_es_string).collect(),
                         other => vec![other.to_es_string()],
                     };
-                    // A name with a substitution is the user's to fill in.
-                    if patterns.iter().any(|p| p.contains("${") || reach.iter().any(|r| privileges::index_pattern_matches(p, r, raw))) {
-                        self.add_role_query(cluster, query);
-                    }
+                    self.list.push(Source { patterns, raw, query: query.clone(), key: key.clone() });
                 }
-                m.values().for_each(|c| self.add_entries(cluster, c, reach, depth + 1));
+                m.values().for_each(|c| self.collect(c, key, depth + 1));
             }
-            Value::Arr(a) => a.iter().for_each(|c| self.add_entries(cluster, c, reach, depth + 1)),
+            Value::Arr(a) => a.iter().for_each(|c| self.collect(c, key, depth + 1)),
             _ => {}
+        }
+    }
+}
+
+impl Source {
+    /// Whether it restricts some reader of an index reached by `reach`: its names reach the
+    /// index, and (an API key's) the key is live and reads the index by its owner's roles.
+    fn reaches(&self, reach: &[String], now_ms: i64) -> bool {
+        // A name with a substitution is the user's to fill in.
+        let named = |name: &String| self.patterns.iter().any(|p| p.contains("${") || privileges::index_pattern_matches(p, name, self.raw));
+        match &self.key {
+            None => reach.iter().any(named),
+            Some(key) if key.expiration.is_some_and(|t| t <= now_ms) => false,
+            Some(key) => reach.iter().any(|n| named(n) && (key.cross || super::RESTRICTED_READS.iter().any(|a| key.limited.iter().any(|p| p.allows_index(a, n, false))))),
         }
     }
 }
@@ -256,14 +354,11 @@ pub fn reaching(cluster: &Cluster, st: &ClusterState, idx: &IndexMeta, callers: 
     let md = &st.metadata;
     let reach = reach(st, idx);
     let mut named = Named::default();
-    for (_, role) in md.xpack.iter(super::users::ROLES).chain(md.xpack.iter(super::api_keys::KEYS)) {
-        named.add_entries(cluster, role, &reach, 0);
-    }
-    for role in super::file_roles(cluster).values() {
-        named.add_entries(cluster, role, &reach, 0);
-    }
-    for (_, role) in super::opensearch::entries(st, super::opensearch::Kind::Roles) {
-        named.add_entries(cluster, &role, &reach, 0);
+    let sources = Sources::of(cluster, st);
+    named.every = sources.unread.clone();
+    let now_ms = crate::time::now_millis();
+    for source in sources.list.iter().filter(|s| s.reaches(&reach, now_ms)) {
+        named.add_role_query(cluster, &source.query);
     }
     // The filters of the aliases the index is read through.
     for filter in idx.aliases.values().filter_map(|a| a.filter.as_ref()) {
@@ -300,14 +395,16 @@ mod tests {
 
     #[test]
     fn a_string_term_alone_says_its_fields_type() {
-        let n = named(r#"{"bool":{"filter":[{"term":{"a":"x"}},{"terms":{"b":["x","y"]}},{"term":{"c":5}},{"terms":{"d":["x",1]}}],"must_not":[{"range":{"e":{"lte":"5"}}},{"exists":{"field":"obj"}}]}}"#);
+        let lits = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>());
+        let n = named(r#"{"bool":{"filter":[{"term":{"a":"x"}},{"terms":{"b":["x","y"]}},{"term":{"c":5}},{"terms":{"d":["x",1]}}],"must_not":[{"range":{"e":{"lte":"5"}}},{"exists":{"field":"obj"}},{"term":{"a":"z"}}]}}"#);
         assert!(n.every.is_none());
-        assert_eq!(n.names, BTreeMap::from([("a".into(), true), ("b".into(), true), ("c".into(), false), ("d".into(), false), ("e".into(), false), ("obj".into(), false)]));
-        // Named another way as well: no longer a string term alone.
-        let n = named(r#"{"bool":{"filter":[{"term":{"a":"x"}},{"prefix":{"a":"x"}}]}}"#);
-        assert_eq!(n.names, BTreeMap::from([("a".into(), false)]));
+        assert_eq!(n.names, BTreeMap::from([("a".into(), lits(&["x", "z"])), ("b".into(), lits(&["x", "y"])), ("c".into(), None), ("d".into(), None), ("e".into(), None), ("obj".into(), None)]));
+        // Named another way as well: no longer a string term alone, whichever comes first.
+        for q in [r#"{"bool":{"filter":[{"term":{"a":"x"}},{"prefix":{"a":"x"}}]}}"#, r#"{"bool":{"filter":[{"prefix":{"a":"x"}},{"term":{"a":"x"}}]}}"#] {
+            assert_eq!(named(q).names, BTreeMap::from([("a".into(), None)]), "{q}");
+        }
         let n = named(r#"{"nested":{"path":"p","query":{"term":{"p.a":{"value":"x","case_insensitive":true}}}}}"#);
-        assert_eq!(n.names, BTreeMap::from([("p".into(), false), ("p.a".into(), false)]));
+        assert_eq!(n.names, BTreeMap::from([("p".into(), None), ("p.a".into(), None)]));
     }
 
     #[test]

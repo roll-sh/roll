@@ -758,6 +758,8 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   | `template-output` | the rendered file's name in `/run/roll` (default `secrets`) |
   | `template.NAME` | one more template, inline, rendered to `/run/roll/NAME` (16 KiB at most; below) |
   | `template-configmap.NAME` | one more template from a ConfigMap in the pod's namespace (`NAME/KEY`), rendered to `/run/roll/NAME` |
+  | `cert.NAME` | a certificate from one of the project's CAs, `CA:NAMES` (the CA's name or `ca_…` id, then DNS names or IP addresses, comma-separated), in `/run/roll/NAME/` (below) |
+  | `mode` | `sidecar` (the default) or `init`: the files written once before the app starts, and nothing running after (below) |
   | `file-group` | the group (a GID) the agent's files are shared through when its containers run as different users (else the pod's `fsGroup`, only with a `containers` list; below) |
   | `containers` | which containers get the agent (default every one, init containers too) |
   | `run-as-user` | the sidecar's user, when the pod's `securityContext` names none |
@@ -852,6 +854,31 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   `secrets.json` too), a `NAME` that isn't a file name, and `agent-token` are denied. Named
   templates need an agent image with `--render` (this release's or later): an older `image`
   annotation's agent stops at start saying it doesn't know the flag.
+- **A certificate** (`cert.NAME: CA:NAMES`, `mesh:web.shop.svc.internal,10.0.0.5`), for a pod that
+  serves or presents mTLS without cert-manager: the agent keeps one in `/run/roll/NAME/`
+  (`cert.pem`, `key.pem`, `chain.pem`), its key made in the pod, the certificate renewed before it
+  ends (`--cert`, ["A local agent"](#a-local-agent)). Three files of the pod's 32, eight
+  certificates at most; a `NAME` another file has is denied. The names are checked against the
+  CA's policy by roll, so a name outside it stops the agent at start, naming it. Signing takes
+  `write` on the whole project ([Certificates](#certificates)), so the identity the pod names needs
+  a rule with `write` and every environment, which also lets the pod write the project's values
+  (["A local agent"](#a-local-agent) says how to keep that narrow: a pod of its own, or a sidecar
+  you write, for the certificates). Needs an agent image with `--cert` (this release's
+  or later).
+- **Init mode** (`mode: init`), as Vault's `agent-pre-populate-only`, for jobs and batch pods that
+  read their files once: the agent is a plain init container (no `restartPolicy: Always`, no probe),
+  the first one, running `roll secrets agent --once` with the pod's `write`, templates and
+  certificates. It writes every file and exits 0, and the app's containers (its init containers
+  too) start after; any file it can't write (roll refuses, a key doesn't resolve, no answer) exits
+  non-zero, so the pod doesn't start without its files (the kubelet retries it as any init
+  container). Nothing listens and there's no request token: the containers mount the memory volume
+  read-only and get only `ROLL_SECRETS_FILE` (with `write` or `template`), never `ROLL_AGENT_URL` or
+  `ROLL_AGENT_TOKEN_FILE`; `port` and `prefetch` are denied, and so is a pod with no file. **Nothing
+  is kept up to date**: a change to the folder after the pod started isn't followed, a certificate
+  isn't renewed (it lives its lifetime: ask for one longer than the job), and a dynamic credential's
+  lease isn't renewed (it ends at its TTL, while the job may still use it). A pod that runs longer
+  than its values stay right wants the sidecar. It needs no native sidecars, so it works on any
+  cluster the chart installs on.
 - **No command after a render.** The injector sets no `--on-render`, and no annotation asks for
   one. A command runs in the agent's container, whose image (distroless, `roll` alone) has nothing
   else to run, and it can't reach the app's processes: telling one to reload needs
@@ -894,7 +921,8 @@ of different users sharing through the pod's `fsGroup` with a `containers` list 
 with a ConfigMap's template; the unlisted container untouched), denied with only the `fsGroup`,
 served through an annotation's group, and denied with no group, an inline template, several
 templates (inline and from a ConfigMap, beside the pod's own and beside `write`, and the files
-named twice, bad names and too many denied), and the TLS bootstrap against a fake API server. The steps: [The
+named twice, bad names and too many denied), init mode (the exact patch, with a certificate; a
+port, a prefetch, no file and a bad certificate denied; a 1.28 cluster taking it), and the TLS bootstrap against a fake API server. The steps: [The
 injector](secrets/platforms.md#the-injector).
 ## AWS Lambda
 `sdk/lambda-extension` is a layer, as AWS's Parameters and Secrets Lambda Extension: it answers a
@@ -944,7 +972,10 @@ to install. An app moves between it and the Lambda extension unchanged:
   logging in again, a 403 or a 404, never degraded, so a revoked login doesn't go on answering from
   its fallback), `unresolved` (a key in one doesn't resolve), `unavailable` (no answer from roll and
   nothing to answer from), `writing` (`--write`'s file isn't written yet), `asking` (still asking
-  roll after 4 s: the check goes on, and the next probe gets what it read). With no `--prefetch`
+  roll after 4 s: the check goes on, and the next probe gets what it read), `writing` too until
+  every `--cert` certificate is written, and `expired` once one has ended and renewing it fails (a
+  renewal that fails while the certificate on disk is valid is `degraded`, `renewing a --cert
+  certificate fails; the one on disk is still valid`). With no `--prefetch`
   and no `--write`, it can't know which folders will be asked for, so it's ready while its login
   works, `degraded` while roll was unreachable at its last ask, or, when the login itself gets no
   answer, while a `--fallback` file holds folders; `login` otherwise. One check runs at a time, and
@@ -1042,6 +1073,45 @@ to install. An app moves between it and the Lambda extension unchanged:
   found with `PATHEXT` as `roll run` finds it (`reload.cmd`), but `kill` and signals don't exist
   (run a program that tells the app, or `cmd /c …` for a batch line); `ROLL_RENDERED` is separated
   by `;`; and a command that outlives its 30 s is ended alone, not what it started.
+- **A certificate** (`--cert CA:NAMES=DIR`, repeatable), as Vault Agent's `pkiCert` templates and
+  `step ca renew --daemon` keep one, for mTLS without cert-manager or a cron job: the agent makes an
+  ECDSA P-256 key on the machine (it never leaves it, and is never logged), sends a CSR for `NAMES`
+  (DNS names or IP addresses, comma-separated) to the CA's [`…/sign`](#certificates) as its own
+  login, and writes `DIR/cert.pem` (the certificate), `DIR/key.pem` (the key, PKCS#8) and
+  `DIR/chain.pem` (the CA's chain, `ca_chain`: the issuing CA up to the root, a client's trust
+  bundle and what a server presents after its own), each a new file renamed over the old, 0600 or
+  as `--file-group` and `--file-mode` say (on Windows, this user's and the Administrators' only, as
+  the token file). `CA` is the CA's name (finding it reads the project's CAs, so the login needs
+  `read` too) or its `ca_…` id. The certificate lives the CA's default (30 days, or its `max_days`
+  if shorter) or `--cert-lifetime` (`24h`; 5 minutes to the CA's longest). Everything else is the
+  CA's: the names must fit its policy, which roll checks, and usages and the rest are its own. Each
+  is issued before the agent answers, so `/health` is ready once every one is written; roll's
+  refusal at start (no such CA, a name outside its policy, a login without `write`) stops the agent
+  naming the flag, and no answer from roll leaves it to retry. It's renewed at two thirds of its
+  life with a **new key** (a key lives no longer than its certificate); a failed renewal leaves the
+  files as they were and is tried again after 5 s, doubling to 5 minutes, while `/health` says
+  `degraded`, then 503 `expired` once the certificate ends. The three are replaced one after
+  another (the chain, the key, then the certificate), so a server that reloads on `--on-render`,
+  which runs after a renewal (never after the first issue into an empty directory) with
+  `ROLL_RENDERED` naming the three, never sees them apart; one that watches the files itself should
+  load the pair again if they don't match. Eight at most, each counting as three files toward the
+  32 of `--write` and `--render`; each needs a directory no other flag writes in.
+  **Who may sign.** `…/sign` takes `write` on the whole project (a certificate for
+  `api.svc.internal` is good wherever that name is served), and the agent's login is what it asks
+  as; the route isn't widened for the agent. For a workload identity that's a rule with `write` and
+  every environment (`roll secrets identities add …` with no `--for-env`, and `--action read
+  --action reveal --action write`), which also lets that login write the project's values. Where
+  that's too much, run a second agent for the certificates alone, as an identity of its own (no
+  `--for-env`, `--action read --action write`: nothing revealed), beside the one that reads values
+  as a narrower one.
+- **Once** (`--once`), for a Kubernetes init container ([the injector's init
+  mode](#a-kubernetes-injector)), a job or a batch run: the agent writes every `--write`, `--render`
+  and `--cert` file from one read, says so, and exits 0; anything it can't write (roll's refusal, a
+  key that doesn't resolve, a template naming a key the folder hasn't got, no answer from roll)
+  exits 1, naming why, and a refused read writes nothing. It listens on no port and makes no token
+  file, and nothing is kept up to date after it exits: no change followed, no certificate renewed,
+  no lease renewed (a dynamic credential in a file ends at its TTL). Not with `--prefetch`,
+  `--fallback`, `--token-file`, `--on-render` or `--health`.
 - **Sharing with a group** (Unix). The token file the agent makes and `--write`'s file are 0600,
   for the agent's user. `--file-group GID` makes them the group's too, `0640` (`--file-mode`:
   `0600`, `0640`, `0400` or `0440`; never writable by another, never readable by everyone), for
@@ -4870,7 +4940,10 @@ TLS certificates for services (mTLS between them), with no CA to run.
   minutes to `max_days`) and everything else are the CA's own, whatever the CSR asks (being a CA
   itself, signing code). The CSR's key must match its signature (a P-384 key signed with SHA-384,
   not SHA-256). It answers `{certificate, ca, ca_chain, serial, names, not_after}`. Checked with
-  OpenSSL's CSRs (P-256 and RSA): `openssl verify -x509_strict` passes against the CA.
+  OpenSSL's CSRs (P-256 and RSA): `openssl verify -x509_strict` passes against the CA. To keep a
+  certificate on a machine or in a pod, made, written and renewed before it ends, use the local
+  agent's `--cert` (["A local agent"](#a-local-agent)) or the injector's `cert.NAME` (["A
+  Kubernetes injector"](#a-kubernetes-injector)): it calls this route with a key it makes itself.
 - Every certificate a CA signs is listed until it expires (`GET …/cas/{id}/certificates`: serial,
   names, `csr`, `link` or `acme`, its end, who asked, when it was revoked; `roll secrets cas certs NAME`).
   `…/cas/{id}/revoke {serial, reason?}` (`write`, audited; `roll secrets cas revoke NAME SERIAL

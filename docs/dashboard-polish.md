@@ -2679,6 +2679,35 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Decided: a raw file's range is cut from the whole file, as read and cached: blobs are stored as one
   compressed object each, so a range read would read it all anyway.
 
+## Who pushed each revision (#2851)
+
+- A revision keeps who pushed it (`change_revisions.pushed_by`, the pusher's credit: a git push's
+  person, or the API caller's), and the revisions route names them (`by: {name, agent}`): the
+  timeline reads "ada pushed revision 3" ("ada's agent" for her agent), and the revisions menu names
+  them beside each message. The first revision is the author's (the pull request's), and the
+  server's own pushes (a mirror's, applied suggestions as the server) name nobody.
+
+## Who ended a pull request (#2853)
+
+- A change keeps who closed or landed it by hand (`ended_by`, the person's owner id beside
+  `ended_at`; none for an agent, the queue or the server), read as their name now: the timeline
+  reads "ada closed this" and "ada landed it as cs_…".
+
+## The thirty-first review's fixes (#2856)
+
+- Reopening (#2843) is checked in the write that does it (still closed, no other open change for its
+  branch: a push between can't leave two), refuses a host's pull request (the next sync would close
+  it again: reopen it on the host; the button doesn't show there), a branch that's gone or has moved
+  on since it closed (it'd reopen at a head the branch no longer has), and a bot's or an agent's
+  token (`403 person_reopen`: a closed pull request may be one a person turned down). Closing a
+  closed change returns it as it is (who closed it, and when, stay). MCP's docs and the queue's
+  blocker no longer say a pull request can't be reopened, or that revising reopens one.
+- A shared `?revisions=N#diff-…` isn't followed by the whole diff while the revisions are read; a
+  pick older than the first hundred reads older ones before it's dropped.
+- The editor's rename writes, checks and goes to its target by name (an all-digit name sorted
+  first), and refuses a name a folder has.
+- The timeline's hover times say UTC.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2688,8 +2717,7 @@ Ranked by what a person notices first. The top item is in progress.
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
 2. **The thirtieth review's rest** (#2816-#2835): a
-   pick of a revision older than the first hundred is cleared rather than read; the timeline has no
-   actor on pushes or closes (revisions keep none); notebooks over 2 MB read "too large", and markdown cells lack images and math;
+   pick of a revision older than the first hundred is cleared rather than read;  notebooks over 2 MB read "too large", and markdown cells lack images and math;
    blame shows no message on a one-line run; a slash branch past four segments isn't found.
 3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:

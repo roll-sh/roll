@@ -148,7 +148,17 @@ NAME/KEY` that file is a template rendered (`{{ .DATABASE_URL | yaml }}`; filter
 `shell`, `dotenv`, `base64`; `{{ range . }}{{ .Key }}={{ .Value | shell }}{{ end }}` over every key),
 at `/run/roll/<secrets.roll.sh/template-output>`. More templates, `secrets.roll.sh/template.NAME`
 (inline) or `secrets.roll.sh/template-configmap.NAME`, each render to `/run/roll/NAME` (32 files a pod at most,
-`write`'s or `template`'s included; a pod with more is denied).
+`write`'s or `template`'s included; a pod with more is denied). `secrets.roll.sh/cert.NAME: CA:NAMES`
+(`mesh:web.shop.svc.internal`) keeps a certificate from one of the project's CAs in
+`/run/roll/NAME/` (`cert.pem`, `key.pem`, `chain.pem`; three of the 32), its key made in the pod and
+the certificate renewed before it ends; the identity's rule needs `write` on the whole project
+(docs/secrets.md, "A local agent").
+
+`secrets.roll.sh/mode: init` (Vault's `agent-pre-populate-only`, for jobs and batch pods) adds the
+agent as a plain init container instead (`roll secrets agent --once`): it writes the files once,
+exits, and the app starts after; if a file can't be written the pod doesn't start. Nothing listens
+(no `ROLL_AGENT_URL`, no token) and nothing is kept up to date: no change followed, no certificate
+renewed, no lease renewed. It needs no native sidecars.
 The injector runs no command after a render: an annotation can't run one in the app's container,
 and signalling the app would need `shareProcessNamespace`, which shows each container's processes,
 environment and files to the others (docs/secrets.md, "A Kubernetes injector"); have the app watch
