@@ -27,6 +27,8 @@ export type Environment = {
   bypass?: string[];
   /** A signed-in person's session needs a recent sign-in here (step-up): to reveal, back up, bypass, purge or delete. Its protection says so, or roll secrets' policy does for every protected environment; never on an unprotected one. */
   step_up: boolean;
+  /** Each reveal a person makes here waits on another person's approval (a reveal request); never on an unprotected one. */
+  reveal_approval: boolean;
   created_at: number;
   secrets: number;
   /** Keys unchanged for longer are flagged stale (insights); null: never. */
@@ -316,6 +318,34 @@ export type ChangeRequest = {
   /** What applying it did instead: a leak's rotation whose key was already on another credential says `already rotated (…)` and issued nothing. */
   outcome?: string;
 };
+
+/** A person's request to reveal in an environment whose protection asks for approved reveals (docs/secrets.md, "Approved reveals"): names, never a value. */
+export type RevealRequestState = "open" | "approved" | "denied" | "used" | "expired";
+export type RevealRequest = {
+  id: string;
+  environment: string;
+  path: string;
+  /** Absent: every key in the folder and the folders under it. */
+  keys?: string[];
+  reason: string;
+  /** Who asked, as the audit log names them. */
+  by: string;
+  /** The person (`usr_…`) whose next reveal uses it. */
+  person: string;
+  state: RevealRequestState;
+  created_at: number;
+  /** Open: until a decision (a day). Approved: until its one use (an hour). */
+  expires_at: number;
+  decided_by?: string;
+  decided_at?: number;
+  note?: string;
+  used_at?: number;
+  /** The caller asked for it: they never decide it. */
+  yours: boolean;
+  /** The caller may approve or deny it now. */
+  may_decide: boolean;
+};
+export type NewRevealRequest = { path?: string; keys?: string[]; reason: string };
 /** Something that stops working when an environment goes: a value elsewhere in the project that references it (`key`), or a folder here or in another project (`project`) that imports from it. Names only. */
 /** What stops working when an environment goes: a key referencing it, a folder importing it, a roll apps service or agents sandbox reading it, a sync of it, or an identity or token whose scope names it.
  * `name`: the service, sandbox, identity or token's, or a sync's `kind target` (an identity's or token's, and its `id`, only for a project admin). */

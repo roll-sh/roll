@@ -1405,6 +1405,35 @@ impl Db {
         Ok(())
     }
 
+    /// Open a closed change again, in one write with what decides it: still closed, and no other
+    /// open change for its branch (a push between would have opened one). `Err(why)` when it can't.
+    pub fn reopen_change(&self, id: &str) -> Result<std::result::Result<crate::webhooks::Promises, String>> {
+        self.write(|c| {
+            let row: Option<(String, String, Option<String>)> =
+                c.query_row("SELECT state, repo_id, branch FROM changes WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let Some((state, repo, branch)) = row else { return Ok(Err("it's gone".to_string())) };
+            if state != "closed" {
+                return Ok(Err(format!("it's {state}, not closed")));
+            }
+            if let Some(b) = &branch {
+                let other: Option<i64> = c
+                    .query_row(
+                        "SELECT number FROM changes WHERE repo_id = ? AND branch = ? AND id <> ? AND state NOT IN ('landed', 'closed') LIMIT 1",
+                        params![repo, b, id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(n) = other {
+                    return Ok(Err(format!("#{n} is open for {b}: it has the branch's pushes now")));
+                }
+            }
+            c.execute("UPDATE changes SET state = 'open', updated_at = ?, ended_at = NULL, ended_by = NULL WHERE id = ?", params![now(), id])?;
+            let mut p = crate::webhooks::Promises::default();
+            p.promise(c, &repo, "change", id, None)?;
+            Ok(Ok(p))
+        })
+    }
+
     /// [`Db::set_change_state`], promising the change's `change` event to the repo's webhooks in
     /// the same transaction (see [`crate::webhooks::Promises`]).
     /// `by`: the person who did it (closing, landing by hand), who isn't told of it in their inbox.

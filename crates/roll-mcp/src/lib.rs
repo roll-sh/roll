@@ -2099,13 +2099,13 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         from = AnswerFrom::Upstream(o);
         (run_upstream(ctx, o, &args, ext, via).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
     } else {
-        let set = ctx.m.sets.iter().find(|s| s.tools().iter().any(|t| t["name"] == name))?;
+        let (set, read_only) = ctx.m.sets.iter().find_map(|s| s.tools().into_iter().find(|t| t["name"] == name).map(|t| (s, t["annotations"]["readOnlyHint"] == true)))?;
         let headers = forward_headers(&ctx.headers, &args);
         ctx.sent();
         let mut result = set.call(ctx.m.api.clone(), headers, ext, name.to_string(), args.clone()).await;
         // The set says when every repo its answer read was public (roll_auth::mcp::PUBLIC_READ):
         // for the flow guard only, so it never leaves roll.
-        from = AnswerFrom::Fronted { public: public_read(&mut result) };
+        from = AnswerFrom::Fronted { read_only, public: public_read(&mut result) };
         // The gate's refusal of a fronted tool's request reads as roll's own tools' do: an approval
         // to wait on (`approval_pending`, a `retry` with `approval`), or where to widen the token.
         if result["isError"] == true && result["structuredContent"]["http_status"] == 403 {
@@ -2237,9 +2237,9 @@ async fn operator_audit(ctx: &Arc<Ctx>, row: Option<String>, name: &str, route: 
 enum AnswerFrom<'a> {
     Roll(&'a tools::Tool),
     Upstream(&'a gateway::Offered),
-    /// A fronted set's (roll code's): its definition says what it reads, and `public` that what
-    /// this call read was public (roll code's repos: [`public_read`]).
-    Fronted { public: bool },
+    /// A fronted set's (roll code's): its definition says whether it's read-only, and `public`
+    /// that what this call read was public (roll code's repos: [`public_read`]).
+    Fronted { read_only: bool, public: bool },
 }
 
 /// Take the fronted set's word that what a call read was public out of its answer
@@ -2289,8 +2289,9 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
     let private = match from {
         AnswerFrom::Roll(t) => t.private(),
         AnswerFrom::Upstream(o) => o.private,
-        // A public repo's content was anyone's to read already: it can't leak.
-        AnswerFrom::Fronted { public } => tools::reads_data(name) && !public,
+        // What a read-only tool read is private unless the set showed it public: a private repo's
+        // issue as much as its files. A public repo's was anyone's to read already: it can't leak.
+        AnswerFrom::Fronted { read_only, public } => read_only && !public,
     };
     // An upstream's answer the gateway found sensitive data in is private data, whoever may call
     // the upstream (docs/mcp.md, "Sensitive data in the gateway"): the flow guard decides from there.
@@ -2852,7 +2853,11 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
         // pretty-printed answer's tokens (and leaves more under the cut); a list of objects as a
         // table, which names its columns once (an SQL answer's text and structure within a row budget).
         Some(v) => {
-            let outside = lockdown::holds_outside(&v);
+            // On the condition the answer marks the grant untrusted on (`mark_flow`): an outside
+            // record, or one of the tool's `outside` fields (a search's queries, an apps event's
+            // fields) holding something.
+            let fields = tools::all().iter().find(|t| t.name == tool).map_or(&[][..], |t| t.outside);
+            let outside = lockdown::holds_outside(&v) || (!fields.is_empty() && has_field(&v, fields));
             let (text, structured) = text::answer(tool, v, narrowing);
             (fenced(text, outside), structured)
         }

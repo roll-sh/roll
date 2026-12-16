@@ -119,10 +119,21 @@ pub struct IndexMeta {
     /// When the index was rolled over, per rollover target (alias or data stream name):
     /// `IndexMetadata.rolloverInfos`.
     pub rollover_info: BTreeMap<String, RolloverInfo>,
+    /// Paths of the fields (and runtime fields) whose mapper a document of a caller under a
+    /// document restriction added, by its own value
+    /// ([`crate::xpack::security::invariant`], docs/search/dls-invariant.md): a restriction
+    /// that names one matches nothing until a caller that reads every document states the
+    /// field's type (a mapping update that names it). Kept with the index, and copied to an
+    /// index made from its mapping (a clone, a shrink, a split).
+    pub typed_by_restricted: std::collections::BTreeSet<String>,
     /// The dialect of the cluster the index lives in (not persisted): which field types and
     /// mapping parameters its mapping may use.
     pub dialect: crate::cluster::Dialect,
 }
+
+/// The key [`IndexMeta::typed_by_restricted`] is stored under (roll's own: Elasticsearch has
+/// no such record).
+const TYPED_BY_RESTRICTED: &str = "roll_typed_by_restricted";
 
 /// One rollover of an index (`RolloverInfo`): the conditions that were met (`max_age` =>
 /// `"1d"`, …; none for an unconditional rollover) and when.
@@ -190,6 +201,9 @@ impl IndexMeta {
         if let (false, Value::Obj(m)) = (self.rollover_info.is_empty(), &mut v) {
             m.insert("rollover_info".into(), self.rollover_info_value());
         }
+        if let (false, Value::Obj(m)) = (self.typed_by_restricted.is_empty(), &mut v) {
+            m.insert(TYPED_BY_RESTRICTED.into(), Value::Arr(self.typed_by_restricted.iter().map(|p| Value::from(p.clone())).collect()));
+        }
         v
     }
 
@@ -248,6 +262,7 @@ impl IndexMeta {
                         .collect()
                 })
                 .unwrap_or_default(),
+            typed_by_restricted: v.get(TYPED_BY_RESTRICTED).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
             dialect,
         })
     }

@@ -7,6 +7,7 @@ import { Dialog } from "../agents/ui/dialog";
 import { Segmented } from "../agents/ui/toggle-group";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Teach, useLoad } from "./ui";
+import { RevealRequests } from "./reveal-requests";
 import { MaskedCompare, type Revealed, type Shown } from "./value-compare";
 
 /** A write a protected environment refused, kept so it can become a change request. */
@@ -129,6 +130,7 @@ export function RequestsPanel({ env, focus, onChanged }: { env: Environment; foc
   };
   return (
     <div className="space-y-3 px-3 pt-3 pb-8">
+      {env.reveal_approval && <RevealRequests env={env} />}
       <div className="flex items-center gap-2">
         <Segmented
           label="Requests"

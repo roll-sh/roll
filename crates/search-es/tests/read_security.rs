@@ -820,8 +820,10 @@ async fn call_with(c: &Cluster, method: &str, uri: &str, body: &str, headers: &[
 /// A write maps a `passthrough` object's new leaf whose bare name is a runtime field's, as
 /// Elasticsearch does (`fixtures/rest/passthrough_runtime_name.json`): the leaf is searched by
 /// its full path, and the bare name stays the runtime field's, so a restriction on the runtime
-/// field reads what it read. The reader's own write says `yes` in the leaf of a document the
-/// runtime field says `no` of (a document may add a field that takes no name: `dls_invariant.rs`).
+/// field reads what it read. The operator's write says `yes` in the leaf of a document the
+/// runtime field says `no` of. The reader's own such write is refused: its restriction names
+/// a runtime field with a script, which reads fields the name doesn't spell, so under it a
+/// writer maps no field (`dls_invariant.rs`).
 #[tokio::test]
 async fn a_passthrough_leaf_under_a_runtime_fields_name_leaves_the_name_its() {
     let c = Cluster::in_memory("rs").await;
@@ -835,7 +837,9 @@ async fn a_passthrough_leaf_under_a_runtime_fields_name_leaves_the_name_its() {
     .await;
     reads_only_a("before", call(&c, "POST", "/pw/_search", MATCH_ALL, Some("pw")).await);
     let (s, v) = call(&c, "PUT", "/pw/_doc/w?refresh=true", r#"{"tenant":"a","note":"w-only","attrs":{"hidden":"yes"}}"#, Some("pw")).await;
-    assert!(s < 300, "the reader's own write: {s} {}", v.to_json());
+    assert!(s == 403 && v.to_json().contains("document restriction"), "the reader's own write, under a restriction on a scripted runtime field: {s} {}", v.to_json());
+    let (s, v) = call(&c, "PUT", "/pw/_doc/w?refresh=true", r#"{"tenant":"a","note":"w-only","attrs":{"hidden":"yes"}}"#, None).await;
+    assert!(s < 300, "the operator's write: {s} {}", v.to_json());
     // The leaf is mapped, and searched by its full path.
     let (s, v) = call(&c, "GET", "/pw/_mapping", "", None).await;
     assert!(s == 200 && v.pointer(&["pw", "mappings", "properties", "attrs", "properties", "hidden"]).is_some(), "the leaf is mapped: {s} {}", v.to_json());
@@ -849,9 +853,9 @@ async fn a_passthrough_leaf_under_a_runtime_fields_name_leaves_the_name_its() {
     // The bare name is the runtime field's, for whoever asks.
     assert_eq!(seen(call(&c, "POST", "/pw/_search", &by("hidden", "yes"), None).await), ["b-only"], "the bare name, yes");
     assert_eq!(seen(call(&c, "POST", "/pw/_search", &by("hidden", "no"), None).await), ["a-only", "w-only"], "the bare name, no");
-    // So the reader's restriction reads the runtime field: its own write shows, and the
+    // So the reader's restriction reads the runtime field: the new document shows, and the
     // hidden tenant's document doesn't, by a search, a count and a get.
-    assert_eq!(seen(call(&c, "POST", "/pw/_search", MATCH_ALL, Some("pw")).await), ["a-only", "w-only"], "the reader after its write");
+    assert_eq!(seen(call(&c, "POST", "/pw/_search", MATCH_ALL, Some("pw")).await), ["a-only", "w-only"], "the reader after the write");
     let (s, v) = call(&c, "POST", "/pw/_count", MATCH_ALL, Some("pw")).await;
     assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(2), "the reader's count: {s} {}", v.to_json());
     assert_eq!(call(&c, "GET", "/pw/_doc/b", "", Some("pw")).await.0, 404, "the hidden document by id");

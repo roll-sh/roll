@@ -2423,8 +2423,13 @@ Checked against Elasticsearch 9.5.5 (captures in
       whatever the document's own value is; not when the restriction names a sub-field
       (`owner.keyword`), and not for a root field on an index with a pass-through object,
       where the document is refused. An API key's descriptors count on an index only where
-      the key reads it (a live key whose owner's roles read the index). A writer that reads
-      every document maps every field as before;
+      the key reads it (a live key whose owner's roles read the index). **Every other field
+      a restricted writer's document maps is on record with the index, and a restriction
+      that names one later** (a role made after, an alias added after) **reads nothing of
+      the index until a caller under no restriction puts that field's mapping**; on
+      Elasticsearch it reads the field as the writer typed it (checked on 9.5.5: a
+      `range level lte "5"` role made after reads 10 and 40 on the writer's `text`). A
+      caller under no restriction maps every field as before, a write-only one too;
     - **a setting a query or a document's indexing reads**: every index setting but the
       operational ones (replicas, allocation, refresh, translog, merge, blocks, slow logs),
       so `index.query.*`, `index.analysis.*`, `index.mapping.*`, the pipelines, the mode and
