@@ -1100,7 +1100,7 @@ impl Fargate {
             roll_fetch::handoff::answered_cache(&line).map_err(|r| anyhow!("{}", r.why().replace(&url, "…").replace(token, "…")))
         };
         let saved = match tokio::time::timeout(self.cfg.url_expiry, asked).await {
-            Ok(Ok(Kept::Saved(bytes))) => self.s3.head(&key).await.map(|m| Kept::Saved(bytes.max(m.size))).context("the cache isn't in the bucket"),
+            Ok(Ok(Kept::Saved(bytes))) => self.s3.head(&key).await.map(|_| Kept::Saved(bytes)).context("the cache isn't in the bucket"),
             Ok(kept) => kept,
             Err(_) => Err(anyhow!("it wasn't uploaded within {}s", self.cfg.url_expiry.as_secs())),
         };
