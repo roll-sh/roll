@@ -2062,6 +2062,29 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## The bpchar merge heap's trims found once a key, measured and dropped (2026-12-15, agent 351)
+
+HANDOFF "The bpchar merge heap's trims found once a key, measured and dropped" has what it was. Plain dist
+builds, same day, B/N/N/B; M user instructions a statement (`bench/sortcell.sh`), the median of ten, each
+arm's range beside it. b50 = origin `9e9a171aa9`, n99 = `c435dd20f5` (the first build); b51 = origin
+`5ea65d8960`, n100 = `8174366f11` (the second: no memmove, `cmp_bp` inlined).
+
+| cell | b50 | n99 | | b51 | n100 | |
+|---|---:|---:|---:|---:|---:|---:|
+| bpchar ORDER BY u, id, on tape | 957.54 | 974.08 | **+1.73%** | 957.54 [957.50, 957.58] | 959.05 [959.03, 959.07] | **+0.16%** |
+| text ORDER BY t, id, on tape | 911.96 | 910.53 | -0.16% | 911.96 [911.93, 911.96] | 910.53 [910.52, 910.54] | -0.16% |
+| text ORDER BY t, id, in memory | 628.94 | 628.95 | level | 628.95 | 628.94 | level |
+| text window / DISTINCT | 27.30 / 783.54 | 27.31 / 783.46 | level | 27.31 / 783.54 | 27.32 / 783.47 | level |
+| char(10) ORDER BY in memory / GROUP BY | 664.46 / 911.30 | 664.46 / 911.55 | level | 664.46 / 911.25 | 664.47 / 910.78 | level |
+| bpchar DISTINCT (sorted) | 1,063.50 | 1,063.59 | level | 1,064.09 | 1,063.88 | level |
+| int DISTINCT (sorted) | 509.19 | 509.03 | level | 509.18 | 509.03 | level |
+| int GROUP BY (hashed) | 378.52 | 379.57 | +0.28% | 379.05 [376.55, 389.11] | 381.38 [378.07, 763.56] | +0.61% |
+
+The 22 (tpch01, G): b50 11.1498 / 11.1564, n99 11.1508 / 11.1609; b51 11.1495 / 11.1370, n100 11.1471 /
+11.1479; hashes equal: level. The hashed GROUP BY doesn't reach the merge; its arms' ranges are wider than
+the difference (one run of n100 at 763.56 M), not followed further for a change that is dropped. The text
+tape's -0.16% is the same in both builds, where only `replace_top`'s bpchar branch left the plain loop.
+
 ## DISTINCT under a nondeterministic collation (2026-12-15, agent 351)
 
 HANDOFF "DISTINCT under a nondeterministic collation: a Distinct comparing under it, over its index" has
@@ -2091,6 +2114,39 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 | `SELECT c ... GROUP BY c` | 3,360.1 (Group over a Sort) | 2,373.8 (Group over the IOS) | -29.35% |
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
+
+## A commit takes the shards whose estimates changed, alone (2026-12-15, agent 351)
+
+HANDOFF "Tables past the model: a commit takes the shards whose estimates changed, alone" has what it is.
+Plain dist builds, same day, B/N/N/B; b52 = origin `4ac15dc251`, n101 = `959c717512` (the code of
+`be3056f9ff`). No batch train during any run; `foreign` is the machine's other load (bench/lib.sh).
+
+**TPC-B 32** (`bench/tpcb.sh`: 160,000 warmed, then counted under enable_seqscan=off; user instructions
+a transaction):
+
+| run | b52 | n101 | n101 | b52 |
+|---|---:|---:|---:|---:|
+| instructions | 279,939 | 273,349 | 283,086 | 278,169 |
+| foreign | 2.84 | 1.95 | 3.26 | 2.90 |
+
+Means 279,054 / 278,218: -0.30%, within the runs' spread: level.
+
+**The mixed cell** (`bench/mixed.sh`, agent 362's: TPC-B 32 for 60 s beside a loop summing a placed
+table of 100,000 rows past the model), B/N/N/B twice:
+
+| run | arm | tps | p50 / p99 ms | TPC-B threads' instructions a txn | loop passes | foreign |
+|---:|---|---:|---|---:|---:|---:|
+| 1 | b52 | 1,906 | 11.23 / 90.14 | 283,287 | 1,881 | 2.30 |
+| 2 | n101 | 2,626 | 7.64 / 73.28 | 289,970 | 2,830 | 1.67 |
+| 3 | n101 | 4,256 | 5.36 / 34.79 | 283,526 | 3,562 | 0.82 |
+| 4 | b52 | 2,564 | 9.10 / 57.94 | 277,533 | 2,447 | 1.65 |
+| 5 | b52 | 2,451 | 9.62 / 59.64 | 290,083 | 2,459 | 1.72 |
+| 6 | n101 | 3,702 | 6.41 / 38.08 | 279,885 | 2,963 | 1.22 |
+| 7 | n101 | 3,708 | 6.22 / 40.81 | 278,197 | 3,143 | 1.31 |
+| 8 | b52 | 3,521 | 6.42 / 45.51 | 279,877 | 2,929 | 1.19 |
+
+Instructions: means 282,695 / 282,895, +0.07%: level. Throughput follows the foreign load; at like load
+n101 was ahead (runs 4 / 2: +2.4%; runs 8 / 6: +5.1%), not claimed as a win.
 
 ## An update's page from its line pointers as left, past the model (2026-12-15, agent 351)
 
@@ -2143,7 +2199,8 @@ The 22 (tpch01, G): b45 11.1293 / 11.1223, n93 11.1221 / 11.1277, hashes equal: 
 three statements): fastsort's encoding +11 M (`encode_bpchar`: the padding trimmed once a value, what
 correct order needs); the sort's own code +25 M against libc's memcmp -29 M (the keys shorter): net
 level; about +6 M in `order_bpchar`'s setup against `sort_rows_bounded`'s; the rest small. **bpchar on
-tape +1.81%:** the merge heap trims both values each comparison (`cmp_bpchar`): HANDOFF's Next.
+tape +1.81%:** the merge heap trims both values each comparison (`cmp_bpchar`): trimming once a key was
+tried and dropped, "The bpchar merge heap's trims found once a key, measured and dropped".
 
 **The way there** (each a dist build against b45, text ORDER BY on tape): +1.00% with the bpchar flag
 a parameter of every comparison (`compare_as` and fastsort's `encode`: the merge's comparison lost
@@ -5849,6 +5906,29 @@ TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): u
 - The 10-row range-sum cell (`crng`, `k BETWEEN …::char(12) AND …::char(12)`) didn't finish in 2,400 s on either arm.
   It isn't timed here; why a char(12) range by key is that slow is to look at (both arms alike).
 
+## bpchar ranges bound an index of trimmed keys; a cast's typmod in `same_as`: the plain dist pair (2026-12-15, agent 352)
+
+HANDOFF "bpchar ranges bound an index of trimmed keys; a cast's typmod in `Expr::same_as`" has what changed. Plain dist
+builds (`tools/dist.sh`): **b131** = origin `839ce10118`, **n131** = cand/a352-35's code on it (`1a09bc5ca1`). Lane A,
+`l2prof.sh` with counts only (user instructions of the server's cgroup), B N N B:
+
+| cell | b131 | n131 |
+|---|---|---|
+| point selects (`pgbench -S`, scale 8, 8 clients, 200,000) | 6.570 / 6.497 G | 6.509 / 6.505 G |
+| char(12) primary key, 200,000 point selects (`cpsel`) | 37.106 / 37.124 G | 37.128 / 37.087 G |
+| char(12) primary key, 200,000 10-row range sums (`crng`) | didn't finish in 2,400 s (cand/a352-34's pair) | 9,285 / 9,229 G (844 / 808 s) |
+
+- A 10-row range now reads 10 index entries (`idx_tup_read`, custom and generic plans; it read 400,000): its scan takes
+  0.1-1 ms, as on a text key.
+- What `crng` still spends is planning: a bound outside the column's histogram has the planner read the column's actual
+  end (get_actual_variable_range, `exec::scan::column_end`), and `column_end_by_index`'s types have no bpchar, so it
+  reads every row of the table (480-880 ms a plan; the generic plan's too). Under pgbench a statement averaged 35 ms on
+  char(12) against 0.65 ms on text, with the same plans and reads. Left in HANDOFF.
+
+TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): user instructions a transaction 306,301 /
+308,478 → 310,345 / 311,223, inside TPC-B's spread (b131 is cand/a352-34's n130 code, which measured 312,446 / 311,066).
+TPC-H SF1's 22 (lane C, hashes equal): 65.126 / 65.093 G → 65.095 / 65.101 G; peak anon+shmem 1,594-1,610 MB both.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
@@ -7014,6 +7094,51 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## A scan's keys are evaluated at its first read (B2, candidate 3a) (2026-12-15, agent 360)
+
+HANDOFF "A scan's keys are evaluated at its first read" has what it means. Plain dist builds: **c38b** = origin
+`5ea65d8960`, **c38n** = + this (`cand/a360-27`'s code, replayed onto `c99bf8a052` unchanged).
+
+### Point reads: agent 361's `pi-bsel` (3 x c38b / c38n / c38n / c38b)
+
+| | runs | mean |
+|---|---|---:|
+| c38b | 53.406 / 53.502 / 51.906 / 55.450 / 52.762 / 53.950 | 53.496 |
+| c38n | 53.030 / 53.349 / 52.427 / 53.918 / 53.273 / 53.167 | 53.194 (-0.56%) |
+
+Level: the cell's 4% spread. `ScanNode::begin`, which a point select runs, is 224 bytes larger (the Bound branch's
+`ctx.searched`); nothing else on its path changed size.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c38b -> c38n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9127 -> 5.9128 (+0.00%) | 2 / 2 |
+| q02 | 1.5332 -> 1.5333 (+0.00%) | 2 / 2 |
+| q03 | 3.2204 -> 3.2204 (+0.00%) | 2 / 2 |
+| q04 | 0.9188 -> 0.9189 (+0.02%) | 2 / 2 |
+| q05 | 1.7798 -> 1.7796 (-0.01%) | 2 / 2 |
+| q06 | 2.6920 -> 2.6920 (-0.00%) | 2 / 2 |
+| q07 | 2.1666 -> 2.1667 (+0.00%) | 2 / 2 |
+| q08 | 0.9971 -> 0.9974 (+0.03%) | 2 / 2 |
+| q09 | 6.7829 -> 6.7830 (+0.00%) | 2 / 2 |
+| q10 | 4.2165 -> 4.2154 (-0.03%) | 2 / 2 |
+| q11 | 0.4775 -> 0.4771 (-0.10%) | 2 / 2 |
+| q12 | 5.7009 -> 5.7009 (+0.00%) | 2 / 2 |
+| q13 | 3.5072 -> 3.5192 (+0.34%) | 2 / 2 |
+| q14 | 0.9667 -> 0.9672 (+0.06%) | 2 / 2 |
+| q15 | 1.0540 -> 1.0541 (+0.01%) | 2 / 2 |
+| q16 | 1.9648 -> 1.9658 (+0.05%) | 2 / 2 |
+| q17 | 1.3183 -> 1.3180 (-0.02%) | 2 / 2 |
+| q18 | 13.8562 -> 13.8628 (+0.05%) | 2 / 2 |
+| q19 | 0.3582 -> 0.3587 (+0.12%) | 2 / 2 |
+| q20 | 0.5366 -> 0.5369 (+0.06%) | 2 / 2 |
+| q21 | 4.6738 -> 4.6763 (+0.05%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4454 (+0.02%) | 2 / 2 |
+| sum | 65.080 -> 65.102 (+0.03%) | |
+
+q13 (+0.34%) is within its spread (-0.39% in 3-SSI's pair, +0.39% in candidate 2's).
 
 ## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (2026-12-15, agent 360)
 

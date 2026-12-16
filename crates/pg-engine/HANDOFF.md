@@ -11041,6 +11041,34 @@ two B/N/N/B pairs. The bulk script is level except update_half +0.5% and delete_
 
 **Lines replaced:** none (no code lands).
 
+## The bpchar merge heap's trims found once a key, measured and dropped (agent 351)
+
+**Dropped** (2026-12-15, measured on origin `9e9a171aa9` and `5ea65d8960`; approved by the coordinator as
+the tape follow-up of cand/a351-48; the patch is `~/.cache/a351/patches/a351-tape-trim-once-8174366f11.patch`,
+branch `a351-52-code`).
+
+- What it was: the external merge's heap kept, beside its entries, each bpchar key's value's length without
+  trailing spaces (`Merge::lens`, one `u32` a key an entry, moved with the entries), found once as a row
+  entered the heap; an out-of-line `replace_top_bp` chosen once a row in `next_entry` compared by those
+  lengths (`cmp_bp`), and `replace_top` went back to the plain `cmp` loop it was before cand/a351-48 (its
+  source identical to `8856aa7c28`'s). Both mutants failed a351_bpchar_ties' trailing-space tape md5: the
+  lengths not moved with the entries, and the lengths of the untrimmed value.
+- What it gave (BENCH "The bpchar merge heap's trims found once a key"): bpchar ORDER BY on tape +1.73% in
+  the first build, +0.16% in the second, both with no overlap between the arms: a loss, not the 1.81% back.
+  - The first build: `replace_top_bp` called memmove at every heap level (`copy_within` of a length known
+    only at run time) and memcpy once a row, and `cmp_bp` wasn't inlined: a call a comparison.
+  - The second: one key's length moved by a load and a store, the entering row's lengths in a spare slot
+    past the heap's, `cmp_bp` inlined. Still +0.16%: what a row pays to have its lengths found, stored and
+    moved, and the slices' bounds checks, is more than the trims it saves. The cell's values are 'k' and a
+    number with 0 to 2 trailing spaces, so `bpchar_trim` stops after a byte or three.
+- The same lesson as 352's "Dropped: the memtable's keys compared by two words": a cheap per-comparison
+  cost beats bookkeeping kept to avoid it. **Left** (not measured): keys with long padding (a wide char(n)
+  sorted on tape) trim more per comparison and might come out ahead; the patch applies to `5ea65d8960`.
+
+**Lines replaced** (for the push guard): HANDOFF "An unbounded bpchar sorts, partitions and dedups without
+its trailing spaces"' **Next:** paragraph and BENCH "bpchar without its trailing spaces in sorts"' pointer
+to it (2026-12-14, `db918d17c7`, agent 351): now this section.
+
 ## DISTINCT under a nondeterministic collation: a Distinct comparing under it, over its index (agent 351)
 
 `cand/a351-49`: one code commit and this section. BENCH "DISTINCT under a nondeterministic collation"
@@ -11170,9 +11198,8 @@ trimming; fastsort's encoding without it: each fails the golden.
   values (bpchar, numeric, a nondeterministic collation) survives follows PostgreSQL's run
   formation (216 kB of runs against roll's 235 kB on the golden's table), not the comparison.
 
-**Next:** the merge heap's trimming once a key (the tape cell's +1.81%): runs carrying each bpchar
-key's trimmed length, or merging on fastsort's encoded keys. Queued after item 3 (pages past the
-model) and item 2 (nondeterministic DISTINCT).
+**Next, tried:** the merge heap's trimming once a key (the tape cell's +1.81%): measured and dropped,
+"The bpchar merge heap's trims found once a key, measured and dropped".
 
 **Lines replaced** (for the push guard):
 - `exec/nodes.rs`: `compare_values`' `None => a.cmp_total(b)` and its signature line (2026-10-20,
@@ -11184,6 +11211,33 @@ model) and item 2 (nondeterministic DISTINCT).
   2026-12-06, `8f7bb01e2e`);
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
+
+## Tables past the model: a commit takes the shards whose estimates changed, alone (agent 351)
+
+`Models::est_dirty` was one flag. A commit that found it set write-locked each of the relfiles shards in
+turn (`estkeep::take`) to look for a changed estimate, among them a shard another session's statement
+held: a heap-order scan ranking a placed table's rows holds its table's (`ScanNode::est_displaced`), so
+TPC-B's commits waited behind an analytic pass over a table past the model (agent 362's mixed cell,
+`bench/mixed.sh`). Now `est_dirty` is a bit per shard: `estkeep::note(db, table)` / `note_shard`, set
+where an estimate is touched (`touched` is given the table); `take` swaps the mask and locks the shards
+it names alone; a shard whose table's relfilenode isn't committed yet sets its own bit again for the
+next commit. No record changes. cand/a351-53, a cleanup (the coordinator: it lands if level everywhere).
+
+**Tests:** big_tables `change_records_of_two_tables_in_one_commit` (two tables whose estimates are in
+different shards, written in one transaction: a change record of each). Mutant: `note` always setting
+shard 0's bit fails it. Gates on `be3056f9ff` (origin `4ac15dc251`): check, clippy, big_tables, the crash
+suites (crash_random with powerloss, crash_async_commit, crash_ctids, crash_bulk), golden /
+heap_order_scan / pk_clustered / models_kept, the verify-checked kept_plans, golden, crash_ctids,
+change records after a crash and random crashes.
+
+**Measured** (BENCH "A commit takes the shards whose estimates changed, alone"; no batch train during
+any run, foreign load recorded): user instructions level, TPC-B 32 -0.30% (one N run at foreign 3.26)
+and the mixed cell's TPC-B threads +0.07%. The mixed cell's tps follows foreign load (0.8 to 2.3 across
+its runs); at like load N was ahead (+2.4% at 1.65 / 1.67, +5.1% at 1.19 / 1.22): not claimed.
+
+**Lines replaced** (for the push guard): `exec/sizing.rs` `Models::est_dirty` (its doc and type) and
+`dropped`'s `estkeep::note(db)`; `exec/sizing/estkeep.rs` `touched`, `note`, `gone`'s call, and `take`'s
+flag test and its loop over every shard with `again` (2026-11-16, `1b9f54d64c`).
 
 ## Tables past the model: an update's page enters the pages record as the fill left it (agent 351)
 
@@ -30396,6 +30450,70 @@ Reviews: agent 351 (semantics), 356 (keys.rs, scan.rs), 361 (binder, paths.rs), 
   spaces (`collation::for_type`, `bpchar` false there), where record equality ignores them (agent 361).
 - A user-issued REINDEX of a valid index doesn't rebuild it (above).
 
+## bpchar ranges bound an index of trimmed keys; a cast's typmod in `Expr::same_as` (agent 352)
+
+A 10-row range over a char(12) primary key (`k BETWEEN 'c…'::char(12) AND 'c…'::char(12)`) read all 400,000 index
+entries (`idx_tup_read`): 110-230 ms with a custom plan, 1.2 s with a generic one. text and varchar read 10. The cause:
+`binder::optimize::probe_ok` has no bpchar case, so `paths::fill_bounds` never made a bpchar range an index bound, and
+the index scan walked the whole key with the range as its filter. Gating that fix found a wrong result on origin in
+expression-index matching, which is fixed first, in its own commit. cand/a352-35.
+
+**A cast's typmod in `same_as`** (the first commit). `Expr`'s Debug text printed a cast as `(e)::typname`, without its
+typmod. `Expr::same_as` falls back to that text whenever `same_shape` can't decide, so `t::char(8)` was the same
+expression as `t::bpchar`:
+- An index on `(t::char(8))`, whose keys are cut to 8 characters, answered `t::bpchar = '<13 characters>'`: 0 rows
+  where 18.6 returns 1 (18.6 plans a Seq Scan). Ranges with bounds longer than 8 missed rows the same way. Any typmod
+  matches alike by that text (a `numeric(10,2)` key against `n::numeric =`).
+- Now a Cast or Relabel to a type with a typmod prints `(e)::typname(m)`, as PostgreSQL's equal() compares
+  resulttypmod. That holds at every depth (`lower(t::char(8))` too), which a `same_shape` arm alone wouldn't give.
+- Where the text goes: it is only ever compared in memory, between two strings made the same way (litplan's
+  generic-vs-planned check, the binder's aggregate and target-list dedupe, nodetree, the search grid's fingerprint).
+  Catalog index and statistics expressions are stored as SQL text and bound again, so nothing on disk changes meaning.
+  postgres_fdw's deparse has its own Cast arms; its `{e:?}` fallback prints columns as `#N`, never valid SQL either way.
+- GROUP BY (`binder::select::post_agg_with`): PostgreSQL's length coercion is its own node over the conversion, so
+  `SELECT t::varchar(5) … GROUP BY t::varchar` is grouped there; roll binds one Cast. Such a cast (typmod ≥ 0, another
+  base) is now grouped when its conversion without the typmod is a key, and the typmod applies to the key's value
+  (`(id * 1000003)::varchar(5)` under `GROUP BY (id * 1000003)::varchar` gives 5 digits). Before, the text match let it
+  through as the key itself. `t::varchar … GROUP BY t::varchar(5)` and `n::numeric(10,2) … GROUP BY n::numeric(10,3)`
+  error, as in 18.6.
+- Golden: `a352_cast_typmod_keys`. Mutant: `typmodoff` (Debug without the typmod) fails it.
+
+**bpchar ranges** (the second commit). `paths::bpchar_range_ok`: a bpchar value bounds a range of a bpchar key when
+the key is keyed without its trailing spaces (index key format 4, `KeyColl::bpchar`), so its entries are in
+bpcharcmp's order and the bound is keyed the same way (`IndexBounds::colls`). Not a `bpchar_pattern_ops` key, whose
+family doesn't hold the ordinary operators. `eq_probe_ok`'s comment points there. The 10-row range now reads 10
+entries, as 18.6 does.
+- Golden `a352_bpchar_ranges` (agent 361's cases): BETWEEN, `>=`/`<`, `>`/`<=`, reversed and empty ranges, an ICU
+  column, text and varchar bounds, the 10-row char(12) primary key's `idx_tup_read` before and after (10, as 18.6),
+  an index-only range on an unbounded bpchar (its stored spellings come from the rows), a `bpchar_pattern_ops` index
+  (a filter, as 18.6), two columns and a DESC NULLS LAST key, both collation refusals, an expression key
+  `(t::char(8))` and a hash index on `(t::bpchar)`.
+- Mutants: `rangeoff` (no bpchar range) fails. The pattern_ops exclusion is two guards in series:
+  `paths.rs`'s `ops_ok` arm (a pattern_ops btree key takes only `=` and the `~…~` operators) and
+  `bpchar_range_ok`'s `!ii.pattern_ops(col)`. `patternarm` (the `ops_ok` arm off) and `patternboth` (both off) fail;
+  `nopattern` (only `bpchar_range_ok`'s off) survives, since `ops_ok` refuses first. The second guard is kept: it is
+  where the rule is written down.
+- `nobpchar` (`bpchar_range_ok` without `KeyColl.bpchar`) survives too: under format 4 every bpchar key an index scan
+  can reach has a `KeyColl` with `bpchar` set (`key_colls`, expression keys included; hash indexes take no ranges).
+  The keys without it are legacy ones (`Catalog::bpchar_legacy_keys`), on indexes the upgrade left INVALID, which
+  aren't planned. The clause keeps the rule local should that change.
+
+**Left.**
+- 18.6 counts 1-2 more `idx_tup_read` than roll per multi-row bpchar range scan (6 against 4 on
+  `c BETWEEN 'ab' AND 'ab!'`), and more `idx_scan` (3 against 1 on `a352r_e`). Likely 18.6's planner reading the index
+  ends for its estimates (`get_actual_variable_range`), which `pg_stat` counts; roll's planner doesn't read indexes.
+  Rows and plans match; the golden checks only counts that don't depend on that. Unowned.
+- `Expr::Const` still prints without a typmod. A folded `'x'::char(8)` differs by its padded value and a numeric by its
+  scale, so it hasn't mattered.
+- A char(12) range statement still costs its plan about 0.5 s when a bound falls outside the column's histogram: the
+  planner reads the column's actual end (`paths::endpoint` → `exec::scan::column_end`), and `column_end_by_index` takes
+  no bpchar, so it reads every row (BENCH "… the plain dist pair (2026-12-15, agent 352)"). Next: bpchar in
+  `column_end_by_index` (cand/a352-36).
+
+Reviews: agent 361 (paths.rs and the binder: the range hunks, the typmod change, the GROUP BY cases), the coordinator.
+Gated on `1a09bc5ca1` (origin `839ce10118`: the whole golden suite, the mutants, QC_CHECKED, the typmod commit alone);
+replayed onto `c99bf8a052` with the same code, the whole golden suite again there.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
@@ -32510,6 +32628,71 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## A scan's keys are evaluated at its first read (B2, candidate 3a) (agent 360)
+
+BENCH "A scan's keys are evaluated at its first read" has the tables. Measured on origin `5ea65d8960` (3-SSI landed),
+replayed onto `c99bf8a052` unchanged (`git range-diff`: `=`), handed in as `cand/a360-27`. Agent 356's file
+(`exec/scan.rs`).
+
+**What was wrong.** PostgreSQL 18.6 evaluates a scan's run-time keys and TID list at its first fetch: ExecIndexScan's
+ExecReScan of its run-time keys, MultiExecBitmapIndexScan's, TidNext's TidListEval. roll evaluated them as the scan
+opened (`ranges`, `tid_keys`, WHERE CURRENT OF's cursor). So a key that fails (a sub-select dividing by zero) failed the
+statement even when the scan was never fetched, for example as a hash join's outer side over an empty inner side. 18.6
+returns the count there. And EXPLAIN ANALYZE's Index Searches was counted at open, so a never-executed index scan showed
+1 where 18.6 shows 0.
+
+**The change** (`exec/scan.rs`).
+
+- `open_ranges` evaluates the keys. When it fails, `open_scan` returns a `FailOnRead` node holding the error, which the
+  scan's first `next` raises. A scan never read raises nothing. The same goes for `tid_keys` (TidListEval's error) and
+  `gist_point_scan`.
+- A dense bitmap scan's deciding read that fails (a bound's error, a read's, a cancel) returns `FailOnRead` too: the
+  error is the scan's at its first read, where the bitmap's index scans (candidate 1's `BitmapRun`) would raise it as
+  they begin, and the pass isn't run again (agent 356's review). `bitmap_at_init` reads the whole index range when its
+  bounds fail.
+- Index searches (`skipcount::count`) are worked out at open as before, and counted (`ctx.searched`) where the scan
+  begins: `ScanNode::begin`'s Bound branch, `Run::Index { searches }` and `Run::Searched`. An extension AM's are still
+  counted at open with its scan count (candidate 3b).
+- B1's decisions still read bounds at open. `searches` is a field of `Run::Index` and `SearchedRun`, both behind
+  `Keys::Pending`'s box: `ScanNode`'s fields are unchanged. In the dist build only `begin` (+224 bytes), `bitmap_at_init` (+477), `open_scan` (+26), `keyed_scan` and `knn_scan` change, plus
+  `FailOnRead`; `emit` is unchanged.
+
+**Still at open, by design.** An uncorrelated InitPlan that a scan's key reads runs when its value is first needed,
+which in roll is as the scan opens. Its error goes to `FailOnRead`, so it still comes at the first read as in 18.6; only
+the InitPlan's own work is early. A TID scan's TID list is evaluated at open, its error kept for the first read.
+
+**Measured.** Point selects (pi-bsel, 3 x b/n/n/b) 53.50 -> 53.19 K user instructions (-0.56%, the cell's 4% spread);
+the 22 65.080 -> 65.102 G (+0.03%, hashes equal).
+
+**Correctness.**
+
+- *Golden* `a360_scan_errors_begin`, recorded from PostgreSQL 18.6. For an index scan's run-time key, a bitmap index
+  scan's and a TID scan's TID list, each a sub-select dividing by zero: never fetched under an empty-inner hash join
+  (nested loops and merge joins off) the count is 0; fetched, `division by zero`. Then EXPLAIN ANALYZE of a
+  never-executed index scan (its scan line and Index Searches: 0) and of the same scan executed. And EXPLAIN ANALYZE
+  of an index scan rescanned in place under a nested loop of 40 outer rows: its searches counted at each rescan, their
+  total shown (agent 356's review).
+- Mutants, each failing it: m38-1 raises the key error at open (the index scan's never-fetched case errors); m38-2
+  returns the TID error at open; m38-3 counts a range scan's searches at open (Index Searches: 1 on the never-executed
+  scan). On the nested loop m38-3 still shows 40: under EXPLAIN ANALYZE `rescan_index` doesn't rescan in place
+  (`ctx.instrumented()`, and never an index-only scan), so each loop opens the scan again and is counted there, and
+  `ctx.searched` records nothing unless instrumented. Counted once per open or at each begin can't differ where it
+  shows; the row pins the total.
+- The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
+  `QC_CHECKED=1` on this head: see the hand-in.
+
+**Open, found on the way.** EXPLAIN ANALYZE of a node that is opened and never read: roll shows `(actual rows=0.00
+loops=1)` where 18.6 shows `(never executed)`. `InstrNode::wrap` counts a loop as it wraps the node, where 18.6 counts
+one when the node is first called in that loop (InstrStartNode / InstrEndLoop). It shows wherever a node isn't read
+(a hash join's outer side over an empty inner side, a Limit 0's input), not only in scans. The golden reads the
+never-executed scan's Index Searches through `a360_se_searches` (its lines without the run's figures) for now.
+
+**Open (agent 356's review, after 3b).** A run-time key's sub-select or volatile call still runs as the scan opens,
+when roll evaluates its keys (`open_ranges`), even for a scan never read; 18.6 evaluates run-time keys in the first
+ExecReScan and never runs them for such a scan. 3a moved only the error. Doing the work late needs B1's decisions that
+read bounds at open (`Bound`: the ranges, kills, an index-only scan's entries, a skip scan) to be made without the key's
+value, or at the first read.
 
 ## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (agent 360)
 

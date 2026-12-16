@@ -1225,6 +1225,31 @@ fn change_records_case(fold: Option<usize>) {
     assert_eq!(crashed[n], r#"[Text("m 0 0 0 0, t 0 0 0 0")]"#, "pg_stat after a crash");
 }
 
+/// One transaction writing two tables too big to model whose estimates are in different
+/// shards (`sizing::Models::of`): its commit writes a change record of each (`estkeep::take`
+/// takes every shard whose bit is set, and only those).
+#[test]
+fn change_records_of_two_tables_in_one_commit() {
+    with_max_versions(2000, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE ka (id int NOT NULL, v int) WITH (autovacuum_enabled = off);
+             CREATE TABLE kb (id int NOT NULL, v int) WITH (autovacuum_enabled = off);
+             INSERT INTO ka SELECT g, g FROM generate_series(1, 6000) g;
+             INSERT INTO kb SELECT g, g FROM generate_series(1, 6000) g");
+        let (a, b) = (table_oid(&mut s, "ka"), table_oid(&mut s, "kb"));
+        assert_ne!(a % 64, b % 64, "the tables' estimates in one shard");
+        let written = |s: &Session| (estkeep::kept_records(&s.state.db, a).1, estkeep::kept_records(&s.state.db, b).1);
+        let before = written(&s);
+        assert!(before.0.is_some() && before.1.is_some(), "{before:?}");
+        run(&mut s, "BEGIN; UPDATE ka SET v = v + 1 WHERE id % 10 = 0; UPDATE kb SET v = v + 1 WHERE id % 10 = 0; COMMIT");
+        assert_eq!(written(&s), (before.0.map(|n| n + 1), before.1.map(|n| n + 1)), "a change record of each");
+        drop(s);
+        eng.shutdown();
+    });
+}
+
 /// `change_records_restored_after_a_crash`'s crash: the history committed, then `kill -9`.
 #[test]
 fn change_records_crash_child() {

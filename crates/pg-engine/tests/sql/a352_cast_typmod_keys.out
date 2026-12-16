@@ -1,0 +1,109 @@
+> SET enable_seqscan = off
+-- SET
+
+> CREATE TABLE a352c_e (id int, t text, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO a352c_e VALUES (1, 'e10', 1.004), (2, 'e10xxxxxxxxxx', 1.006), (3, 'e10xxxxx', 1), (4, 'e11', 2), (5, 'e10xxxxxb', 1.01)
+-- INSERT 0 5
+
+> CREATE INDEX a352c_e_x ON a352c_e ((t::char(8)))
+-- CREATE INDEX
+
+> CREATE INDEX a352c_e_n ON a352c_e ((n::numeric(10,2)))
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352c_e
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352c_e WHERE t::bpchar = 'e10xxxxxxxxxx'
+QUERY PLAN:text
+Seq Scan on a352c_e
+  Disabled: true
+  Filter: ((t)::bpchar = 'e10xxxxxxxxxx'::bpchar)
+-- EXPLAIN
+
+> SELECT id FROM a352c_e WHERE t::bpchar = 'e10xxxxxxxxxx'
+id:int4
+2
+-- SELECT 1
+
+> SELECT id FROM a352c_e WHERE t::bpchar BETWEEN 'e10xxxxxa0' AND 'e10xxxxxzz' ORDER BY id
+id:int4
+2
+5
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352c_e WHERE t::char(8) = 'e10xxxxx'
+QUERY PLAN:text
+Index Scan using a352c_e_x on a352c_e
+  Index Cond: ((t)::character(8) = 'e10xxxxx'::bpchar)
+-- EXPLAIN
+
+> SELECT id FROM a352c_e WHERE t::char(8) = 'e10xxxxx' ORDER BY id
+id:int4
+2
+3
+5
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a352c_e WHERE n::numeric = 1.006
+QUERY PLAN:text
+Seq Scan on a352c_e
+  Disabled: true
+  Filter: (n = 1.006)
+-- EXPLAIN
+
+> SELECT id FROM a352c_e WHERE n::numeric = 1.006
+id:int4
+2
+-- SELECT 1
+
+> SELECT id FROM a352c_e WHERE n::numeric(10,2) = 1.01 ORDER BY id
+id:int4
+2
+5
+-- SELECT 2
+
+> RESET enable_seqscan
+-- RESET
+
+> SELECT t::varchar FROM a352c_e GROUP BY t::varchar(5)
+ERROR 42803: column "a352c_e.t" must appear in the GROUP BY clause or be used in an aggregate function (at 8)
+
+> SELECT n::numeric(10,2) FROM a352c_e GROUP BY n::numeric(10,3)
+ERROR 42803: column "a352c_e.n" must appear in the GROUP BY clause or be used in an aggregate function (at 8)
+
+> SELECT t::varchar(5) AS v FROM a352c_e GROUP BY t::varchar ORDER BY v
+v:varchar
+e10
+e10xx
+e10xx
+e10xx
+e11
+-- SELECT 5
+
+> SELECT t::char(4) AS v FROM a352c_e GROUP BY t::varchar ORDER BY v
+ERROR 42803: column "a352c_e.t" must appear in the GROUP BY clause or be used in an aggregate function (at 8)
+
+> SELECT (id * 1000003)::varchar(5) AS v, count(*) FROM a352c_e GROUP BY (id * 1000003)::varchar ORDER BY v
+v:varchar | count:int8
+10000 | 1
+20000 | 1
+30000 | 1
+40000 | 1
+50000 | 1
+-- SELECT 5
+
+> SELECT (id / 3.0::float8)::numeric(10,2) AS v FROM a352c_e GROUP BY (id / 3.0::float8)::numeric ORDER BY v
+v:numeric
+0.33
+0.67
+1.00
+1.33
+1.67
+-- SELECT 5
+
+> DROP TABLE a352c_e
+-- DROP TABLE
+

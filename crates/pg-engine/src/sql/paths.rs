@@ -4407,7 +4407,7 @@ fn fill_bounds(ii: &IndexInfo, quals: &[IClause], from: usize, b: &mut IndexBoun
                 }
                 continue;
             }
-            if !usable(v) || !probe_ok(&kt, &v.ty()) {
+            if !usable(v) || !(probe_ok(&kt, &v.ty()) || bpchar_range_ok(ii, col, &kt, &v.ty())) {
                 continue;
             }
             match *op {
@@ -8376,6 +8376,19 @@ fn collation_matches(ii: &IndexInfo, col: usize, ops: &[&Expr]) -> bool {
 fn index_collation(ii: &IndexInfo, col: usize) -> Option<&str> {
     let derived = ii.key_colls.get(col)?.as_deref()?;
     Some(ii.ix.columns.get(col).and_then(|c| c.collation.as_deref()).unwrap_or(derived))
+}
+
+/// Whether a bpchar value bounds a range of a bpchar key: when the key is keyed without its
+/// trailing spaces (index key format 4, `KeyColl::bpchar`), so its entries are in bpcharcmp's
+/// order and equal values share one key; the bound is keyed so too (`IndexBounds::colls`).
+/// (Keys with their spaces, padded or not, aren't in that order below the space character, and
+/// an unconstrained bpchar's equal values differ in them: `eq_probe_ok`.) Not a
+/// `bpchar_pattern_ops` key: the ordinary operators aren't in its family, so PostgreSQL doesn't
+/// bound one with them (a filter over the rows).
+fn bpchar_range_ok(ii: &IndexInfo, col: usize, kt: &DataType, vt: &DataType) -> bool {
+    matches!((kt, vt), (DataType::Bpchar(_), DataType::Bpchar(_)))
+        && !ii.pattern_ops(col)
+        && ii.kcolls.get(col).and_then(Option::as_ref).is_some_and(|k| k.bpchar)
 }
 
 /// An index key's collation as far as its order goes: none for a bpchar key without its

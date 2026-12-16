@@ -92,6 +92,15 @@ EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) 
 SELECT count(*) FROM (SELECT b FROM a361s_p UNION SELECT b FROM a361s_p WHERE id > 1 UNION SELECT b FROM a361s_p WHERE id > 2) s;
 SELECT b, octet_length(b) FROM (SELECT b FROM a361s_p UNION SELECT b FROM a361s_p WHERE id > 1 UNION SELECT b FROM a361s_p WHERE id > 2) s ORDER BY 1;
 SELECT count(*) FROM (SELECT b FROM a361s_p WHERE id > 1 UNION (SELECT b FROM a361s_p UNION SELECT b FROM a361s_p WHERE id > 2)) s;
+-- Past work_mem the form's Sorts go to disk as the plan's do (the arms are read into them a row at a time).
+SET work_mem = '64kB';
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1;
+SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT c, n FROM a361s_big UNION SELECT c, n FROM a361s_big2 ORDER BY 1;
+SELECT count(*), sum(octet_length(c)), sum(length(n::text)) FROM (SELECT c, n FROM a361s_big UNION SELECT c, n FROM a361s_big2 ORDER BY 1) s;
+SELECT count(*), sum(length(u::text)) FROM (SELECT id + n AS u FROM a361s_big UNION SELECT id + n FROM a361s_big2 ORDER BY 1) s;
+SELECT count(*), sum(a), sum(b) FROM (SELECT id AS a, id % 7 AS b FROM a361s_big UNION SELECT id + 1000, id % 6 FROM a361s_big2 ORDER BY 1) s;
+RESET work_mem;
 -- Planned sorted alone.
 SET enable_hashagg = off;
 EXPLAIN (COSTS OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2;

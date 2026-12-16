@@ -980,6 +980,70 @@ count:int8
 4
 -- SELECT 1
 
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1
+QUERY PLAN:text
+Unique (actual rows=9.00 loops=1)
+  ->  Merge Append (actual rows=5000.00 loops=1)
+        Sort Key: a361s_big.n
+        ->  Sort (actual rows=2000.00 loops=1)
+              Sort Key: a361s_big.n
+              Sort Method: quicksort  Memory: 49kB
+              ->  Seq Scan on a361s_big (actual rows=2000.00 loops=1)
+        ->  Sort (actual rows=3000.00 loops=1)
+              Sort Key: a361s_big2.n
+              Sort Method: external merge  Disk: 40kB
+              ->  Seq Scan on a361s_big2 (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1
+n:numeric
+1.000
+2.00
+3.0
+4.00
+5.0
+6.0
+7.00
+8.000
+9.00
+-- SELECT 9
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT c, n FROM a361s_big UNION SELECT c, n FROM a361s_big2 ORDER BY 1
+QUERY PLAN:text
+Unique (actual rows=117.00 loops=1)
+  ->  Merge Append (actual rows=5000.00 loops=1)
+        Sort Key: a361s_big.c, a361s_big.n
+        ->  Sort (actual rows=2000.00 loops=1)
+              Sort Key: a361s_big.c, a361s_big.n
+              Sort Method: external merge  Disk: 48kB
+              ->  Seq Scan on a361s_big (actual rows=2000.00 loops=1)
+        ->  Sort (actual rows=3000.00 loops=1)
+              Sort Key: a361s_big2.c, a361s_big2.n
+              Sort Method: external merge  Disk: 64kB
+              ->  Seq Scan on a361s_big2 (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> SELECT count(*), sum(octet_length(c)), sum(length(n::text)) FROM (SELECT c, n FROM a361s_big UNION SELECT c, n FROM a361s_big2 ORDER BY 1) s
+count:int8 | sum:int8 | sum:int8
+117 | 468 | 466
+-- SELECT 1
+
+> SELECT count(*), sum(length(u::text)) FROM (SELECT id + n AS u FROM a361s_big UNION SELECT id + n FROM a361s_big2 ORDER BY 1) s
+count:int8 | sum:int8
+3001 | 19857
+-- SELECT 1
+
+> SELECT count(*), sum(a), sum(b) FROM (SELECT id AS a, id % 7 AS b FROM a361s_big UNION SELECT id + 1000, id % 6 FROM a361s_big2 ORDER BY 1) s
+count:int8 | sum:int8 | sum:int8
+4862 | 9295431 | 13155
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
 > SET enable_hashagg = off
 -- SET
 

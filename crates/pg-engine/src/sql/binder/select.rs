@@ -7662,6 +7662,18 @@ fn post_agg_with(
     {
         return Ok(Expr::Col(k, e.ty()));
     }
+    // (A conversion to a type with a typmod is Postgres's length coercion over the conversion
+    // without one, `t::varchar(5)` varchar(t::varchar, 5): grouped where that is a key.)
+    if let Expr::Cast(x, from, to, how) = &e
+        && to.typmod() >= 0
+        && !from.same_base(to)
+    {
+        let bare = to.without_typmod();
+        let under = Expr::Relabel(x.clone(), bare.clone());
+        if let Some(k) = groups.iter().position(|g| keyed(g) && g.same_as(&under)) {
+            return Ok(Expr::Cast(Box::new(Expr::Col(k, bare.clone())), bare, to.clone(), *how));
+        }
+    }
     match e {
         Expr::Agg(j, t) => Ok(Expr::Col(ng + j, t)),
         // (Without grouping sets every key is grouped in the one set: 0. A GroupingFunc

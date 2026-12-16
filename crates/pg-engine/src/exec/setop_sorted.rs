@@ -99,59 +99,156 @@ impl Order {
 
 /// A non-ALL UNION's rows in its sorted form: `arms`' rows (each arm's as it returns them)
 /// sorted whole, or (`merged`) each arm sorted and the arms merged; the first row of each run
-/// of equal rows (`norms`: how the columns' values are equal).
+/// of equal rows (`norms`: how the columns' values are equal), given out as they are read off
+/// the Sorts.
 pub(super) fn union(
     arms: &[Arc<Plan>],
     merged: bool,
-    order: &Order,
-    norms: &[Option<KeyNorm>],
+    order: Order,
+    norms: Vec<Option<KeyNorm>>,
     counted: Option<&Counted>,
     ctx: &ExecCtx,
-) -> Result<Vec<Row>> {
+) -> Result<Rows> {
     // (No group with rows that differ: the groups' rows in the columns' order are the form's
     // output. Under EXPLAIN ANALYZE the form itself runs: its Sorts' figures are theirs.)
-    let arms = match read(arms, norms, counted.is_some(), ctx)? {
-        Read::Groups(groups) => return order.sorted(groups, None, ctx),
-        Read::Arms(arms) => arms,
-    };
-    if let Some(c) = counted {
-        let total: usize = arms.iter().map(Vec::len).sum();
-        ctx.count(c.at, |s| {
-            s.loops += 1;
-            s.rows += total as u64;
-        });
-    }
-    let sorted = if merged && arms.len() > 1 {
-        let mut each = Vec::with_capacity(arms.len());
-        for (i, a) in arms.into_iter().enumerate() {
-            each.push(order.sorted(a, counted.and_then(|c| c.arms.get(i).copied()), ctx)?);
+    let streams = match read(arms, &norms, Sorts::new(&order, merged && arms.len() > 1, arms.len(), counted), ctx)? {
+        Read::Groups(groups) => {
+            let mut groups = groups.into_iter();
+            return sorted(order, &mut || Ok(groups.next()), ctx);
         }
-        merge_by(each, &mut |a, b| {
+        Read::Sorted(streams) => streams,
+    };
+    Ok(Rows { merge: Merge::new(streams.len()), streams, order, norms, prev: None, unique: true })
+}
+
+/// Rows no two of which are equal (a UNION's, hashed), in the sorted form's order: through one
+/// Sort, as the plan's sorts them.
+pub(super) fn sorted(order: Order, next: &mut dyn FnMut() -> Result<Option<Row>>, ctx: &ExecCtx) -> Result<Rows> {
+    let mut sorts = Sorts::new(&order, false, 1, None);
+    while let Some(r) = next()? {
+        sorts.put(0, r, ctx)?;
+    }
+    let streams = sorts.finish(ctx)?;
+    Ok(Rows { merge: Merge::new(streams.len()), streams, order, norms: Vec::new(), prev: None, unique: false })
+}
+
+/// A sorted UNION's rows, read off its Sorts as they are asked for.
+pub(super) struct Rows {
+    streams: Vec<super::extsort::Sorted>,
+    merge: Merge<Row>,
+    order: Order,
+    norms: Vec<Option<KeyNorm>>,
+    /// The last row given out, as equality sees it.
+    prev: Option<Vec<Value>>,
+    /// The Unique's work is to do: the first of each run of equal rows.
+    unique: bool,
+}
+
+impl Rows {
+    pub(super) fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let Rows { streams, merge, order, norms, prev, unique } = self;
+        loop {
+            let Some(r) = merge.next(&mut |arm| streams[arm].next(ctx), &mut |a, b| order.cmp(a, b, ctx))? else {
+                return Ok(None);
+            };
+            if !*unique {
+                return Ok(Some(r));
+            }
             ctx.check()?;
-            order.cmp(a, b, ctx)
-        })?
-    } else {
-        order.sorted(arms.into_iter().flatten().collect(), counted.map(|c| c.at), ctx)?
-    };
-    let mut out = Vec::new();
-    let mut prev: Option<Vec<Value>> = None;
-    for r in sorted {
-        ctx.check()?;
-        let k = group_key(&r, norms);
-        if prev.as_ref() != Some(&k) {
-            prev = Some(k);
-            out.push(r);
+            let k = group_key(&r, norms);
+            if prev.as_ref() != Some(&k) {
+                *prev = Some(k);
+                return Ok(Some(r));
+            }
         }
     }
-    Ok(out)
+}
+
+/// The Sorts of a UNION's sorted form, fed a row at a time as the arms are read: one for all
+/// the arms' rows, or (`merged`) one an arm, each PostgreSQL's tuplesort as the plan's Sort
+/// runs it (`ExtSort`: its quicksort within work_mem, runs on disk past it), so the form holds
+/// what those Sorts hold and no row besides.
+struct Sorts<'a> {
+    order: &'a Order,
+    merged: bool,
+    counted: Option<&'a Counted>,
+    slots: Vec<Slot>,
+    rows: u64,
+}
+
+enum Slot {
+    Empty,
+    Sort(Box<super::extsort::ExtSort>),
+    /// Rows of another width than the types say, or of a type not known: held, and sorted by
+    /// the quicksort itself.
+    Rows(Vec<Row>),
+}
+
+impl<'a> Sorts<'a> {
+    fn new(order: &'a Order, merged: bool, arms: usize, counted: Option<&'a Counted>) -> Sorts<'a> {
+        Sorts { order, merged, counted, slots: (0..if merged { arms } else { 1 }).map(|_| Slot::Empty).collect(), rows: 0 }
+    }
+
+    fn put(&mut self, arm: usize, r: Row, ctx: &ExecCtx) -> Result<()> {
+        self.rows += 1;
+        let slot = &mut self.slots[if self.merged { arm } else { 0 }];
+        if let Slot::Empty = slot {
+            let o = self.order;
+            *slot = if r.len() == o.types.len() && !o.types.contains(&DataType::Unknown) {
+                let keys: Vec<SortKey> = o.keys.iter().map(|k| k.1.clone()).collect();
+                Slot::Sort(Box::new(super::extsort::ExtSort::new(&keys, o.types.clone(), None, None, false, ctx)))
+            } else {
+                Slot::Rows(Vec::new())
+            };
+        }
+        match slot {
+            Slot::Sort(s) => s.put(r, None, ctx),
+            Slot::Rows(rows) => {
+                rows.push(r);
+                Ok(())
+            }
+            Slot::Empty => unreachable!("made above"),
+        }
+    }
+
+    /// The Sorts' rows, each in order; EXPLAIN ANALYZE's figures noted (the rows the Sort over
+    /// the arms, or their Merge Append, reads; each Sort's method and memory or disk).
+    fn finish(self, ctx: &ExecCtx) -> Result<Vec<super::extsort::Sorted>> {
+        if let Some(c) = self.counted {
+            ctx.count(c.at, |s| {
+                s.loops += 1;
+                s.rows += self.rows;
+            });
+        }
+        let mut out = Vec::with_capacity(self.slots.len());
+        for (i, slot) in self.slots.into_iter().enumerate() {
+            out.push(match slot {
+                Slot::Empty => super::extsort::Sorted::default(),
+                Slot::Rows(rows) => super::extsort::Sorted::Mem(self.order.sorted(rows, None, ctx)?.into_iter()),
+                Slot::Sort(s) => {
+                    let (rows, method, kb) = s.finish(ctx)?;
+                    let key = match (self.counted, self.merged) {
+                        (Some(c), true) => c.arms.get(i).copied(),
+                        (Some(c), false) => Some(c.at),
+                        (None, _) => None,
+                    };
+                    if let Some(key) = key {
+                        ctx.count(key, |s| s.sort = Some((method, kb)));
+                    }
+                    rows
+                }
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// A UNION's arms, read.
 enum Read {
     /// No group holds two rows that differ: one row of each group.
     Groups(Vec<Row>),
-    /// Each arm's rows, as it returned them.
-    Arms(Vec<Vec<Row>>),
+    /// The form's Sorts, each one's rows in order.
+    Sorted(Vec<super::extsort::Sorted>),
 }
 
 /// The arms' rows, each arm read as it comes. While no group holds two rows that differ, a row
@@ -159,19 +256,18 @@ enum Read {
 /// that can be seen), and that way to the end the groups' first rows are all there is to sort.
 /// At the first row that differs from its group's, or when the rows turn out mostly distinct
 /// (looked at every 4,096 rows: sorting them all then costs no more than the table), the rows
-/// so far are made again from their groups' and the rest are kept as they come: the form's own
-/// order decides which row of a group is kept. `whole`: kept as they come from the start.
-fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], whole: bool, ctx: &ExecCtx) -> Result<Read> {
+/// so far go into the form's Sorts, made again from their groups', and the rest as they come:
+/// the form's own order decides which row of a group is kept. Under EXPLAIN ANALYZE
+/// (`sorts.counted`) every row goes into the Sorts from the start.
+fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &ExecCtx) -> Result<Read> {
     let plain = norms.iter().all(Option::is_none);
     let mut groups: super::fasthash::HashMap<Vec<Value>, u32> = Default::default();
     let mut firsts: Vec<Row> = Vec::new();
     let mut numbers: Vec<Vec<u32>> = Vec::with_capacity(arms.len());
-    let mut rows: Vec<Vec<Row>> = Vec::with_capacity(arms.len());
-    let mut numbered = !whole;
+    let mut numbered = sorts.counted.is_none();
     let mut seen = 0usize;
-    for a in arms {
+    for (arm, a) in arms.iter().enumerate() {
         numbers.push(Vec::new());
-        rows.push(Vec::new());
         super::for_rows(a, ctx, |node| {
             while let Some(r) = node.next(ctx)? {
                 if numbered {
@@ -200,16 +296,20 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], whole: bool, ctx: &ExecCt
                         }
                     }
                     numbered = false;
-                    for (kept, arm) in numbers.iter_mut().zip(rows.iter_mut()) {
-                        *arm = std::mem::take(kept).into_iter().map(|g| firsts[g as usize].clone()).collect();
+                    groups = Default::default();
+                    for (before, kept) in numbers.iter_mut().enumerate() {
+                        for g in std::mem::take(kept) {
+                            sorts.put(before, firsts[g as usize].clone(), ctx)?;
+                        }
                     }
+                    firsts = Vec::new();
                 }
-                rows.last_mut().expect("an arm").push(r);
+                sorts.put(arm, r, ctx)?;
             }
             Ok(())
         })?;
     }
-    Ok(if numbered { Read::Groups(firsts) } else { Read::Arms(rows) })
+    Ok(if numbered { Read::Groups(firsts) } else { Read::Sorted(sorts.finish(ctx)?) })
 }
 
 /// Whether two values the set operation finds equal (two rows of one group) are the same value
@@ -283,79 +383,91 @@ pub(super) fn nonunion(
     Ok(out)
 }
 
-type Arm<T> = std::iter::Peekable<std::vec::IntoIter<T>>;
-
-/// Arms each in `cmp`'s order, merged: a binary heap of the arms by their next rows; the
-/// root's row is given out, its arm steps on, and the arm sinks only below one whose next row
-/// is strictly before its own (so of rows that tie, the arm already at the root goes first).
-fn merge_by<T>(arms: Vec<Vec<T>>, cmp: &mut dyn FnMut(&T, &T) -> Result<Ordering>) -> Result<Vec<T>> {
-    let total: usize = arms.iter().map(Vec::len).sum();
-    let mut next: Vec<Arm<T>> = arms.into_iter().map(|a| a.into_iter().peekable()).collect();
-    // (The arms with a row, in their order, then made a heap from the last parent up.)
-    let mut heap: Vec<usize> = (0..next.len()).filter(|&i| next[i].peek().is_some()).collect();
-    for i in (0..heap.len() / 2).rev() {
-        sink(&mut heap, i, &mut next, cmp)?;
-    }
-    let mut out = Vec::with_capacity(total);
-    while let Some(&arm) = heap.first() {
-        out.extend(next[arm].next());
-        if next[arm].peek().is_none() {
-            // (Its last row: the heap's last arm takes the root.)
-            let last = heap.pop().expect("a root");
-            if heap.is_empty() {
-                break;
-            }
-            heap[0] = last;
-        }
-        sink(&mut heap, 0, &mut next, cmp)?;
-    }
-    Ok(out)
+/// Arms each in order, merged: a binary heap of the arms by their next rows; the root's row is
+/// given out, its arm steps on, and the arm sinks only below one whose next row is strictly
+/// before its own (so of rows that tie, the arm already at the root goes first).
+struct Merge<T> {
+    /// Each arm's next row, once started.
+    head: Vec<Option<T>>,
+    heap: Vec<usize>,
+    started: bool,
 }
 
-/// The arm at `i` down to its place: under the child that goes first (the right one only when
-/// strictly before the left), while that child is strictly before it.
-fn sink<T>(heap: &mut [usize], mut i: usize, next: &mut [Arm<T>], cmp: &mut dyn FnMut(&T, &T) -> Result<Ordering>) -> Result<()> {
-    let mut before = |a: usize, b: usize, next: &mut [Arm<T>]| -> Result<bool> {
-        if a == b {
-            return Ok(false);
+type Pull<'a, T> = &'a mut dyn FnMut(usize) -> Result<Option<T>>;
+type Cmp<'a, T> = &'a mut dyn FnMut(&T, &T) -> Result<Ordering>;
+
+impl<T> Merge<T> {
+    fn new(arms: usize) -> Merge<T> {
+        Merge { head: (0..arms).map(|_| None).collect(), heap: Vec::new(), started: false }
+    }
+
+    /// The next row of the merge; `pull`: an arm's next row, `cmp`: the order.
+    fn next(&mut self, pull: Pull<T>, cmp: Cmp<T>) -> Result<Option<T>> {
+        if !self.started {
+            self.started = true;
+            for (i, h) in self.head.iter_mut().enumerate() {
+                *h = pull(i)?;
+            }
+            // (The arms with a row, in their order, then made a heap from the last parent up.)
+            self.heap = (0..self.head.len()).filter(|&i| self.head[i].is_some()).collect();
+            for i in (0..self.heap.len() / 2).rev() {
+                self.sink(i, cmp)?;
+            }
         }
-        let (x, y) = if a < b {
-            let (lo, hi) = next.split_at_mut(b);
-            (lo[a].peek(), hi[0].peek())
-        } else {
-            let (lo, hi) = next.split_at_mut(a);
-            (hi[0].peek(), lo[b].peek())
+        let Some(&arm) = self.heap.first() else { return Ok(None) };
+        let out = self.head[arm].take();
+        self.head[arm] = pull(arm)?;
+        if self.head[arm].is_none() {
+            // (Its last row: the heap's last arm takes the root.)
+            let last = self.heap.pop().expect("a root");
+            if self.heap.is_empty() {
+                return Ok(out);
+            }
+            self.heap[0] = last;
+        }
+        self.sink(0, cmp)?;
+        Ok(out)
+    }
+
+    /// The arm at `i` down to its place: under the child that goes first (the right one only
+    /// when strictly before the left), while that child is strictly before it.
+    fn sink(&mut self, mut i: usize, cmp: Cmp<T>) -> Result<()> {
+        let head = &self.head;
+        let mut before = |a: usize, b: usize| -> Result<bool> {
+            match (&head[a], &head[b]) {
+                (Some(x), Some(y)) if a != b => Ok(cmp(x, y)? == Ordering::Less),
+                _ => Ok(false),
+            }
         };
-        match (x, y) {
-            (Some(x), Some(y)) => Ok(cmp(x, y)? == Ordering::Less),
-            _ => Ok(false),
+        loop {
+            let left = 2 * i + 1;
+            if left >= self.heap.len() {
+                return Ok(());
+            }
+            let right = left + 1;
+            let child = if right < self.heap.len() && before(self.heap[right], self.heap[left])? { right } else { left };
+            if !before(self.heap[child], self.heap[i])? {
+                return Ok(());
+            }
+            self.heap.swap(i, child);
+            i = child;
         }
-    };
-    loop {
-        let left = 2 * i + 1;
-        if left >= heap.len() {
-            return Ok(());
-        }
-        let right = left + 1;
-        let child = if right < heap.len() && before(heap[right], heap[left], next)? { right } else { left };
-        if !before(heap[child], heap[i], next)? {
-            return Ok(());
-        }
-        heap.swap(i, child);
-        i = child;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::merge_by;
+    use super::Merge;
 
     /// The first row of each run of equal numbers of the arms merged.
     fn firsts(arms: &[&[(i32, char)]]) -> Vec<(i32, char)> {
-        let merged = merge_by(arms.iter().map(|a| a.to_vec()).collect(), &mut |a: &(i32, char), b: &(i32, char)| Ok(a.0.cmp(&b.0)));
-        let Ok(merged) = merged else { panic!("the comparison never fails") };
+        let mut next: Vec<std::vec::IntoIter<(i32, char)>> = arms.iter().map(|a| a.to_vec().into_iter()).collect();
+        let mut merge = Merge::new(next.len());
         let mut out: Vec<(i32, char)> = Vec::new();
-        for r in merged {
+        loop {
+            let r = merge.next(&mut |arm| Ok(next[arm].next()), &mut |a: &(i32, char), b: &(i32, char)| Ok(a.0.cmp(&b.0)));
+            let Ok(r) = r else { panic!("the comparison never fails") };
+            let Some(r) = r else { break };
             if out.last().is_none_or(|p| p.0 != r.0) {
                 out.push(r);
             }
