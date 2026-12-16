@@ -1760,7 +1760,8 @@ async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() 
 
     // L2. An alias of a hidden field has no capabilities and is no column.
     let (s, v) = call(&c, "GET", "/fr6/_field_caps?fields=pub_alias,pub_n,rt_pub,tag", "", X).await;
-    let fields: Vec<String> = v.get("fields").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let mut fields: Vec<String> = v.get("fields").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    fields.sort();
     assert!(s == 200 && fields == ["rt_pub", "tag"], "field caps under an exception: {s} {}", v.to_json());
     for (what, uri, body) in [
         ("ES|QL", "/_query", r#"{"query":"FROM fr6 | KEEP pub_alias"}"#),
