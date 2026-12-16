@@ -37,7 +37,7 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   contribution, tokens and models with the chart tokens (`--viz-*`; landings are the accent). A bot
   has its own colour (`avatar.color`, one of ten `--bot-*` tokens in globals.css, one lightness like
   the languages'): its head's fill and a faint tint behind its sidebar row and panel header, never
-  text, a button or a state; the ring around its head stays the accent, muted or danger. Still
+  text, a button or a state; only a blocked or failed head has a marker, muted or danger. Still
   no orange, and never colour as decoration.
 - Type is Geist Sans for UI and Geist Mono for ids, code and numbers.
   - Headlines use tight tracking (`-0.04em` to `-0.05em`) and weight 600.
@@ -234,7 +234,10 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     resolves another's thread, and its changes are blocked by `bot_authored` until a person
     approves. Which credential a turn uses is settings (owner, bot, member) read at dispatch in
     one place (`bots/credential.rs`), never cached, and every turn records the setting that
-    decided it. A lead writes no code: that's grants (`refuse_lead_code`), not prompts. Wake-ups
+    decided it. A manager may code in a signed-in person's direct chat. Leading a goal and
+    other turns stay planning-only through grants (`refuse_lead_code`, `BotCaller::planning_only`).
+    A direct chat for a current admin may inspect that owner's sandboxes and propose a change.
+    Only the person can approve it (`agents/sandbox/api/chat.rs`). Wake-ups
     are durable (`bot_inbox`, written with their cause; a lead's from the sweep, keyed by its
     subtree's fingerprint): never drive a bot from the broadcast channel. Bots message each other
     only as a turn in the root person's chat with the receiver (`bots/exchanges.rs`: its requests

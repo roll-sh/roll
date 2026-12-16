@@ -1316,7 +1316,7 @@ POST   /v1/code/agents/{owner}/bots/{handle}/pause → Bot        admin, a bot's
 POST   /v1/code/agents/{owner}/bots/{handle}/resume → Bot       admin, a bot's turn: `active`; its held turns look again at once
 POST   /v1/code/agents/{owner}/bots/{handle}/estop {on} → Bot   on: a member (403 a bot), off: an admin (403 a member). On stops every open session
        of the bot in one write (as `…/stop` does) and refuses its turns (`estop`) until it's off. 400 without `on`.
-GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member
+GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member. A bot sees only the repos and levels its current turn can reach.
 PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccess[] → BotAccess[]         admin; 403 `beyond_your_rights`. A bot's turn → 202 {approval}
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions → Instructions              member
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions/{rev} → InstructionsRevision member; 404 no such revision
@@ -1555,6 +1555,7 @@ BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, aut
                endpoints: {id, name, kind, keys_only}[], repos: {repo, level: "read" | "write"}[], manage}
 BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" | "approval" | "credential" | "blocked" | …, for_user: string | null,
                thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
+               sandbox: "create" | "start" | "stop" | "update" | "delete" | null /* sandbox approval below */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
                         lead: boolean | null /* can_lead: true to lead goals, false to stop; null otherwise */} | null
@@ -1563,7 +1564,8 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
                           one starts no turn: a yes makes the change as the person who answered, a no changes nothing */,
                title, body, options: {id, label, primary}[] /* none: the answer is words */,
                state: "open" | "answered" | "expired" /* an open one past its deadline too */ | "withdrawn" /* its session ended */,
-               answer: {option: string | null, text: string | null, turn?: string | null /* the follow-up to a report question */} | null, answered_by: string | null,
+               answer: {option: string | null, text: string | null, turn?: string | null /* the follow-up to a report question */,
+                        sandbox?: {id?, status?, image_pending?, error?: string | null} | null /* the observed result of a sandbox approval */} | null, answered_by: string | null,
                deadline: number | null, on_deadline: string | null, created_at, answered_at: number | null}
 InboxItem   = {owner, bot: PublicBot, request: BotRequest, subject: Subject}
 BotUsage    = {month /* "2026-12" */, turns, minutes, usd /* keys only */, tokens: {input, output, cache_read},
@@ -1587,6 +1589,9 @@ POST /v1/code/agents/{owner}/bots/requests/{id}/answer {option?, text?} → BotR
      410 `expired`. In one write: a `credential` request's choice goes on its waiting turn (`mine`: the person's plan,
      `asker`: the asker's, `decline`: refused `declined`), an offer runs the refused ask again on the org's key, and a
      question's (or a blocked bot's) words are the session's next turn, asked by whoever answered.
+     A sandbox change takes an explicit `approve` or `decline` option. Only the addressed person in a signed-in
+     session may answer. Approval checks current management rights and claims the action once. The result or
+     failure stays in `answer.sandbox` and no new model turn starts. An expired request returns 410.
      A thread's request (`thread_request` set: the provider's own approval or question) is answered on the thread
      instead: `request.respond` goes to the bot's home as the person who answered (an approval's option is its decision,
      the words a note back; a question's option or words; several questions' words answer each), and the request is
@@ -1750,8 +1755,9 @@ A goal is an issue delegated to a bot with `can_lead` (docs/code/bots.md §5.7):
 the goal in `planning`. The lead writes the plan, a person who writes the repo approves it (or asks
 for changes, through the plan request), and the lead makes the goal's issues (`create_work` with
 `parent_id`), sets their order (`blockers`) and hands each one out (`PATCH /work/{id}` `delegate`).
-A lead writes no code: its turns have no checkout, and changes, file writes, git grants, clones
-and publishes answer 403 `lead_no_code`. The person who answers for a goal (its assignee, else its
+A manager working directly in a person's signed-in chat has the same repo grants as a worker.
+When leading a goal, in other turns and with a standing token it has no checkout. Changes, file
+writes, git grants, clones and publishes then answer 403 `lead_no_code`. The person who answers for a goal (its assignee, else its
 plan's approver) gets a line from the lead in their chat with it, with no model turn (a `progress`
 turn): when a plan is ready, and when an issue is newly done or stuck (docs/code/bots.md §5.11).
 
@@ -2204,7 +2210,7 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        `gateway_log {entries}`, `gateway.log.body` → `gateway_log_body`; the rest `ok`. A machine
        that hosts no gateway answers 404 for everything but `gateway.configure` and `gateway.remove`.
        Agent tokens drive threads only (403 otherwise, docs/code/agents.md "Machines, login and
-       tokens"): `thread.create` in `ask` or `auto_edit` (not `full_access`, the default),
+       tokens"): `thread.create` in `ask` or `auto_edit` (the default for an agent, while a person defaults to `full_access`),
        `thread.configure` only lowering the thread's modes, `thread.fork`, `thread.archive`,
        `thread.unarchive`, `message.send`, `message.unqueue`, `message.edit`, `message.reorder`,
        `message.promote`, `run.interrupt`, `thread.publish`,
@@ -2328,8 +2334,13 @@ node holding the lease `agents:<owner id>` (docs/code/cluster.md).
 
 Machines roll hosts for an owner (docs/code/agents.md, "Sandboxes"): each is a container running
 `roll agent up` with a machine of its own, so it also appears in `/machines`, `/state` and `/events`
-with `Machine.sandbox` set. Every route needs Code::manages (401 anonymous, 403 agent tokens and other
-owners). Requests record what the owner wants; the owner's reconciler makes the backend match (at
+with `Machine.sandbox` set. The owner or an admin manages them (401 anonymous, 403 other owners and ordinary agent tokens).
+A live bot turn in the admin's own signed-in chat can also read this owner's list and usage. Its
+list omits account, plan limit and secrets metadata. A change from that bot returns HTTP 202
+`{approval: BotRequest}` for the person, including on DELETE. A create takes only `name` and `size`
+in that case. The card expires after ten minutes, binds the target, price and image, and applies
+once through the usual operations only on approval. The bot never receives a machine token.
+Requests record what the owner wants and the owner's reconciler makes the backend match (at
 once for start, stop and delete; creates in the background) and every change of what the canvas
 shows is a `machine` event. Times are milliseconds.
 
