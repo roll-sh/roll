@@ -154,7 +154,9 @@ fields). **A restriction that names one matches nothing**, by the same rule as b
 **until a caller under no restriction states the field's type**: a mapping update whose
 body names the field (`PUT <index>/_mapping` with the field as it is does). The same body by
 a caller under a restriction is refused: taking a path off the record is part of the
-fingerprint.
+fingerprint. Every change of the record moves the index's mapping version, a mapping
+update that only takes paths off it too, so a follower, which copies the mapping and the
+record when its leader's mapping version moved, follows the record both ways.
 
 - **What stays off it**: a field mapped as a restriction's literal says, when the
   restrictions no caller under one writes say it by themselves: the roles and the alias
@@ -202,7 +204,9 @@ path, so an operator sees why reads went empty: putting the field's mapping agai
 It runs once per cluster (a marker in the state), so it never undoes that. A seed that fails
 writes no marker, so it runs again at the cluster's next load, and the node logs the failure
 at warn each time. An index restored from a snapshot taken before the seed ran comes back
-without its marks: the restore seeds it by the same conditions, in its own update.
+without its marks: the restore seeds it by the same conditions, in its own update. A
+restore under another name asks for the restricted writer under the name the index had in
+the snapshot too: the writers' role names that one.
 
 - **A known false positive:** an operator's own explicit plain `keyword` (a create body, a
   mapping update) on an index that has restricted writers and whose mapping changed since.
@@ -487,10 +491,27 @@ query changes what the query reads and reads every document.
   makes is now limited as its maker is: what limited every one of its makers (their own
   descriptors with their queries, a derived maker's narrowing) is kept on the new key
   (`limited_by_makers`), each one more set every permission must pass, and the maker's id is
-  on record (`roll_made_by`). Keys made that way before get their one possible maker's
-  limits when their cluster is next loaded, or are invalidated where which key made them
-  can't be told (`api_keys::settle_keys_made_by_keys`). Elasticsearch refuses a key that
-  makes a key (400). The twin, by reading: a reindex, a transform
+  on record (`roll_made_by`). **A key lives no longer than the keys that made it**
+  (review 5, M1): with a maker, at any remove, invalidated, expired or gone, the key no
+  longer authenticates (401), makes no key, runs no stored job (a watch fails, naming the
+  maker) and its descriptors no longer count as a restriction reaching an index
+  (`api_keys::maker_problem`, asked on every request; a browser key's derived keys ask it
+  of their parent too). And a key's key is its person's own:
+  their `owner=true` listing and invalidation reach it (`roll_payer_realm`). An update of a
+  maker's descriptors is not carried to the keys it made: what limited the maker when it
+  made them stays on their record, a snapshot as a key's `limited_by` is. Keys made by a
+  key before the id was recorded are settled when their cluster is next loaded
+  (`api_keys::settle_keys_made_by_keys`), and creation times play no part in it (two
+  nodes' clocks decided which key came first: review 5, L1): a key that grants nothing, or
+  whose person's other keys all pass on no limit, is kept as it is; one whose person has
+  exactly one other key gets that key's limits and its id; any other is invalidated, a key
+  with no realm of its person on record among them. The keys the first settlement (#2871)
+  left with no limit are settled once more by this rule
+  (`api_keys::resettle_keys_made_by_keys`: once per cluster, behind a note in the state,
+  each key it changes in the node's log by its id): that one asked the records' clocks. A
+  person who made a narrowed key since loses the keys of theirs it had left unlimited:
+  which key made them can't be told now.
+  Elasticsearch refuses a key that makes a key (400). The twin, by reading: a reindex, a transform
   or a restore run by an operator carries a restricted writer's types from an index where
   no restriction names the field into one where a restriction does (a copy of the mapping
   keeps the record; these make a new mapping from documents).

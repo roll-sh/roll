@@ -306,7 +306,7 @@ GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
      429 with `Retry-After` past 8 being built on a node or the caller's stream slots (each download takes one, as an
      event stream does); a client that takes nothing for 30 s ends its download
-GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown (alerts too: div.markdown-alert; math as MathML), sanitized (classes only markdown-alert* and a code block's language-*), relative links rewritten to roll.sh; no path: .github/'s README, else the root's, else docs/'s (GitHub's order) */}
+GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown (alerts too: div.markdown-alert; math as MathML; `:emoji:` shortcodes as emoji), sanitized (classes only markdown-alert* and a code block's language-*), relative links rewritten to roll.sh; no path: .github/'s README, else the root's, else docs/'s (GitHub's order) */}
 GET /notebook/{rev}?path= → {path, cells: [string | null]}
      a Jupyter notebook's markdown cells rendered as a README is (math as MathML, `$…$`, `$$…$$` and ```math,
      as GitHub writes it; pictures beside it and attached ones, `attachment:` as checked base64 `data:` images):
@@ -314,8 +314,10 @@ GET /notebook/{rev}?path= → {path, cells: [string | null]}
      400 without a path, 404 for a file that isn't a notebook or is over 10 MB
 GET /log?rev=&path=&author=&q=&since=&until=&follow=&limit=&cursor= → {items: (ChangesetSummary & {path?})[], cursor: string | null, cursor_path?}
      follow=1 (path a file): past the changeset that added it, the file it was renamed from (the same bytes and kind
-     deleted there, git log --follow's exact renames); an item where it had another name has path, and cursor_path is
-     the name the next page goes on with (send it as path with the cursor).
+     deleted there, else, a regular file, the one deleted there sharing the most of its lines when that's at least
+     half of the larger, git log --follow's similarity: of 8 at most, the same name first, then extension, each 1 MB
+     at most and not binary); an item where it had another name has path, and cursor_path is the name the next page
+     goes on with (send it as path with the cursor). A page follows 4 renames with edits at most (its cursor goes on).
      author: the author's name or email holds it; q: the message holds it (any case); since/until: authored at or
      after / before (unix seconds). A page reads at most 20,000 changesets: cursor is where the next one starts whenever
      history goes on, so a page shorter than limit with a cursor stopped there (the filters matched nothing more in it).

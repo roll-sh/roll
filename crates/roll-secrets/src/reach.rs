@@ -272,10 +272,10 @@ type ReadBy = BTreeMap<String, (i64, usize, Vec<(String, String)>, Option<std::c
 
 const ACTIONS: [Action; 4] = [Action::Read, Action::Reveal, Action::Write, Action::Admin];
 
-/// What a scope (a token's, an identity's) may do at `slug:path`.
-fn here(project: &str, environments: &Option<Vec<String>>, paths: &Option<Vec<String>>, actions: &[Action], slug: &str, path: &str) -> Vec<Action> {
-    // As roll-access would judge the same rule (an identity's login gets exactly this one).
-    let g = roll_auth::Grant { id: "".into(), name: "".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(vec![crate::access::rule(project, environments.clone(), paths.clone(), actions)])), user: None, ask_otherwise: false, consented: false };
+/// What rules (an identity's) may do at `slug:path`.
+fn here(project: &str, rules: roll_auth::scope::Scope, slug: &str, path: &str) -> Vec<Action> {
+    // As roll-access would judge the same rules (an identity's login gets exactly these).
+    let g = roll_auth::Grant { id: "".into(), name: "".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(rules), user: None, ask_otherwise: false, consented: false };
     granted(&g, project, slug, path)
 }
 
@@ -332,7 +332,7 @@ impl Secrets {
             // The project's own rows, and their logins carry one rule naming this project
             // (`access::rule`): always confined, so any of its admins cuts them off.
             .filter_map(|i| {
-                let actions = here(project, &i.environments, &i.paths, &i.actions, slug, &path);
+                let actions = here(project, i.rules(project), slug, &path);
                 (!actions.is_empty()).then_some(Holder { id: i.id, name: format!("{} ({} {})", i.name, i.issuer, i.subject), actions, expires_at: None, last_used_at: i.last_used_at, created_by: i.created_by, disabled_at: i.disabled_at, skipped: None })
             })
             .collect();

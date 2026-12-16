@@ -65,6 +65,9 @@ fn check<'a>(name: &str, keys: Option<&'a crate::xpack::store::Family>, value: &
     {
         return Err(super::unauthorized_credentials("API key: api key is expired"));
     }
+    if let Some(why) = maker_problem(keys, k, crate::time::now_millis()) {
+        return Err(super::unauthorized_credentials(format!("API key: api key [{id}] can no longer act: {why}")));
+    }
     let hash = k.get("hash").and_then(Value::as_str).unwrap_or_default();
     if !super::verify_secret(secret, hash) {
         return Err(super::unauthorized_credentials(format!("API key: invalid credentials for API key [{id}]")));
@@ -76,6 +79,30 @@ fn check<'a>(name: &str, keys: Option<&'a crate::xpack::store::Family>, value: &
         return Err(super::unauthorized(format!("authentication expected API key type of [rest], but API key [{id}] has type [{ty}]")));
     }
     Ok((id.to_string(), k))
+}
+
+/// Why a key an API key made ([`MADE_BY`]) can no longer act: a key that made it, at any
+/// remove, is gone, invalidated or expired. Revoking a key revokes what it made, as revoking
+/// a derived key's parent does ([`super::derived`]): a leaked key that may make keys would
+/// otherwise leave live keys behind its rotation, which its owner couldn't see (review 5 of
+/// #2796, M1). `None`: it may, or no key made it. Asked wherever a key acts: when it
+/// authenticates ([`check`], a linked cluster's too), when a job stored as it runs
+/// ([`crate::xpack::internal::principal_problem`]), and where its descriptors count as a
+/// restriction ([`super::named`]).
+pub(crate) fn maker_problem(keys: Option<&crate::xpack::store::Family>, k: &Value, now_ms: i64) -> Option<String> {
+    let mut maker = k.get(MADE_BY).and_then(Value::as_str);
+    for _ in 0..64 {
+        let id = maker?;
+        let Some(m) = keys.and_then(|f| f.get(id)) else { return Some(format!("the API key that made it [{id}] no longer exists")) };
+        if m.get("invalidated").and_then(Value::as_bool) == Some(true) {
+            return Some(format!("the API key that made it [{id}] has been invalidated"));
+        }
+        if m.get("expiration").and_then(Value::as_i64).is_some_and(|exp| exp <= now_ms) {
+            return Some(format!("the API key that made it [{id}] has expired"));
+        }
+        maker = m.get(MADE_BY).and_then(Value::as_str);
+    }
+    Some("it was made through too many API keys".into())
 }
 
 /// What verifies a cluster's own REST API keys while it sleeps (an Elasticsearch-flavor
@@ -144,6 +171,7 @@ pub fn authenticate_link(cluster: &Cluster, value: &str, access: &str) -> EsResu
     let Some(k) = st.metadata.xpack.get(KEYS, id) else { return Err(refused()) };
     if k.get("invalidated").and_then(Value::as_bool) == Some(true)
         || k.get("expiration").and_then(Value::as_i64).is_some_and(|exp| exp <= crate::time::now_millis())
+        || maker_problem(st.metadata.xpack.family(KEYS), k, crate::time::now_millis()).is_some()
         || !super::verify_secret(secret, k.get("hash").and_then(Value::as_str).unwrap_or_default())
     {
         return Err(refused());
@@ -285,8 +313,8 @@ fn grants_any_privileges(descriptors: &Value) -> bool {
     descriptors.as_object().is_none_or(|m| m.is_empty() || m.values().any(grants))
 }
 
-/// What [`settle_keys_made_by_keys`] did: the ids of the keys it gave their makers' limits,
-/// and of those it invalidated.
+/// What [`settle_keys_made_by_keys`] or [`resettle_keys_made_by_keys`] did: the ids of the
+/// keys it gave their makers' limits, and of those it invalidated.
 #[derive(Debug, Default, PartialEq)]
 pub struct Settled {
     pub rebuilt: Vec<String>,
@@ -297,92 +325,135 @@ pub struct Settled {
 /// cluster is loaded: live keys whose realm reads `_es_api_key` and that have no such field.
 /// They were limited by their owner's roles alone. Their records don't say which key made
 /// them, and key records are never removed, so the possible makers of one are all on
-/// record: the same person's keys (the same user, of the same realm), made no later. Oldest
-/// first, a key gets
+/// record: the same person's other keys (the same user, of the same realm). **Not by when
+/// each was made**: `creation` is the clock of the node that took the request, and a
+/// cluster moves between nodes, so a maker can read later than what it made. A key gets
 ///
-/// - no limit, when its own descriptors grant nothing, or every possible maker had none (no
-///   descriptors of its own and no makers' limits): it was no wider than any of them;
-/// - its one possible maker's limits, when there is exactly one: that one made it
-///   ([`MADE_BY`] is set too);
+/// - no limit, when its own descriptors grant nothing, or no other key of its person has a
+///   limit to pass on (a key with makers' limits on record, or descriptors of its own; for
+///   another key still to settle, its descriptors): nothing that made it had one;
+/// - its one possible maker's limits, when its person has exactly one other key and that
+///   one's limits are on record ([`MADE_BY`] is set too);
 ///
-/// and is **invalidated** otherwise: several possible makers of which one had limits (which
-/// one made it isn't known), none on record, or a maker that itself couldn't be settled.
+/// and is **invalidated** otherwise: several other keys of which one had limits (which one
+/// made it isn't known), none on record, or a key from before [`PAYER_REALM`] (whose keys
+/// its person's are isn't known either).
 pub async fn settle_keys_made_by_keys(cluster: &Cluster) -> EsResult<Settled> {
-    /// A settled key's makers' limits, and its maker's id where one key made it.
-    type Limits = (Vec<Value>, Option<String>);
-    /// What to write on each unsettled key of `st`: its [`Limits`], or `None` to invalidate it.
-    fn found(st: &crate::meta::ClusterState) -> Vec<(String, Option<Limits>)> {
-        let text = |k: &Value, f: &str| k.get(f).and_then(Value::as_str).unwrap_or_default().to_string();
-        let made_by_key = |k: &Value| k.get("realm").and_then(Value::as_str) == Some("_es_api_key");
-        let unsettled = |k: &Value| made_by_key(k) && k.get(MAKERS).is_none() && k.get("invalidated").and_then(Value::as_bool) != Some(true);
-        // The person a key acts for: its own realm, or the one carried from its maker.
-        let person = |k: &Value| (text(k, "username"), k.get(PAYER_REALM).or_else(|| k.get("realm")).and_then(Value::as_str).unwrap_or_default().to_string());
-        let created = |k: &Value| k.get("creation").and_then(Value::as_i64).unwrap_or(i64::MAX);
-        let mut keys: Vec<(&String, &Value)> = st.metadata.xpack.iter(KEYS).collect();
-        keys.sort_by_key(|(id, k)| (created(k), (*id).clone()));
-        // What limits a key that each key makes (its makers' limits and its own descriptors),
-        // `None` where that isn't known: a key made by a key that this couldn't settle.
-        let mut limits: std::collections::HashMap<&String, Option<Vec<Value>>> = std::collections::HashMap::new();
-        let mut out = Vec::new();
-        for (id, k) in &keys {
-            let own = Some(k.get("role_descriptors").cloned().unwrap_or(Value::Null)).filter(|d| d.as_object().is_some_and(|m| !m.is_empty()));
-            let carried: Option<Vec<Value>> = match (made_by_key(k), k.get(MAKERS).and_then(Value::as_array)) {
-                (false, _) => Some(Vec::new()),
-                (true, Some(makers)) => Some(makers.clone()),
-                (true, None) => {
-                    let makers: Vec<&(&String, &Value)> = keys.iter().filter(|(mid, m)| mid != id && person(m) == person(k) && created(m) <= created(k)).collect();
-                    let of = |m: &(&String, &Value)| limits.get(m.0).cloned().flatten();
-                    let harmless = !grants_any_privileges(k.get("role_descriptors").unwrap_or(&Value::Null)) || (!makers.is_empty() && makers.iter().all(|m| of(m).is_some_and(|l| l.is_empty())));
-                    let settled = if harmless {
-                        Some((Vec::new(), None))
-                    } else if let [one] = makers.as_slice() {
-                        of(one).map(|l| (l, Some(one.0.clone())))
-                    } else {
-                        None
-                    };
-                    if unsettled(k) {
-                        out.push(((*id).clone(), settled.clone()));
-                    }
-                    // An invalidated key made by a key, with no field: what it carried isn't known.
-                    settled.filter(|_| unsettled(k)).map(|(l, _)| l)
-                }
-            };
-            limits.insert(id, carried.map(|mut l| {
-                l.extend(own);
-                l
-            }));
-        }
-        out
+    if settlements(&cluster.state(), false).is_empty() {
+        return Ok(Settled::default());
     }
-    if found(&cluster.state()).is_empty() {
+    let now = crate::time::now_millis();
+    cluster.update(move |st| Ok(settle(st, settlements(st, false), now))).await
+}
+
+/// The cluster's note that [`resettle_keys_made_by_keys`] ran: an x-pack family and a name
+/// in it (the family of the invariant's own notes, which no caller writes).
+pub const RESETTLED: (&str, &str) = (super::invariant::SEED.0, "keys_resettled");
+
+/// Settles once more, by the rule above, the keys an earlier settlement left with no limit:
+/// live keys whose realm reads `_es_api_key`, with an empty [`MAKERS`] and no [`MADE_BY`].
+/// That settlement took a key's possible makers to be its person's keys made no later, by
+/// their records' `creation`, so a key whose narrowed maker's node ran behind was left
+/// unlimited. Once per cluster ([`RESETTLED`]): a key this leaves as it is stays so, whatever
+/// keys its person makes after.
+pub async fn resettle_keys_made_by_keys(cluster: &Cluster) -> EsResult<Settled> {
+    let ran = |st: &crate::meta::ClusterState| st.metadata.xpack.get(RESETTLED.0, RESETTLED.1).is_some();
+    if ran(&cluster.state()) {
         return Ok(Settled::default());
     }
     let now = crate::time::now_millis();
     cluster
         .update(move |st| {
-            let todo = found(st);
-            let keys = store::family_mut(st, KEYS);
-            let mut done = Settled::default();
-            for (id, settled) in todo {
-                let Some(Value::Obj(m)) = keys.get_mut(&id) else { continue };
-                match settled {
-                    Some((makers, by)) => {
-                        m.insert(MAKERS.into(), Value::Arr(makers));
-                        if let Some(by) = by {
-                            m.insert(MADE_BY.into(), by.into());
-                        }
-                        done.rebuilt.push(id);
-                    }
-                    None => {
-                        m.insert("invalidated".into(), true.into());
-                        m.insert("invalidation".into(), now.into());
-                        done.invalidated.push(id);
-                    }
-                }
+            if ran(st) {
+                return Ok(Settled::default());
             }
+            let done = settle(st, settlements(st, true), now);
+            store::family_mut(st, RESETTLED.0).insert(RESETTLED.1.to_string(), obj! { "at" => now, "rebuilt" => done.rebuilt.len() as i64, "invalidated" => done.invalidated.len() as i64 });
             Ok(done)
         })
         .await
+}
+
+/// A settled key's makers' limits, and its maker's id where one key made it.
+type Limits = (Vec<Value>, Option<String>);
+
+/// What to write on each key of `st` to settle: its [`Limits`], or `None` to invalidate it.
+/// The keys to settle are the ones with no [`MAKERS`]; with `again`, the ones an earlier
+/// settlement left with no limit, less those this one leaves so too.
+fn settlements(st: &crate::meta::ClusterState, again: bool) -> Vec<(String, Option<Limits>)> {
+    let text = |k: &Value, f: &str| k.get(f).and_then(Value::as_str).unwrap_or_default().to_string();
+    let made_by_key = |k: &Value| k.get("realm").and_then(Value::as_str) == Some("_es_api_key");
+    let unsettled = |k: &Value| {
+        made_by_key(k)
+            && k.get("invalidated").and_then(Value::as_bool) != Some(true)
+            && match k.get(MAKERS) {
+                None => !again,
+                Some(makers) => again && makers.as_array().is_some_and(|m| m.is_empty()) && k.get(MADE_BY).is_none(),
+            }
+    };
+    // The person a key acts for: its own realm, or the one carried from its maker.
+    let person = |k: &Value| (text(k, "username"), k.get(PAYER_REALM).or_else(|| k.get("realm")).and_then(Value::as_str).unwrap_or_default().to_string());
+    let keys: Vec<(&String, &Value)> = st.metadata.xpack.iter(KEYS).collect();
+    let own = |k: &Value| Some(k.get("role_descriptors").cloned().unwrap_or(Value::Null)).filter(|d| d.as_object().is_some_and(|m| !m.is_empty()));
+    // What a key passes on to a key it makes: its makers' limits, then its own
+    // descriptors. `None` for a key made by a key with no limits on record: what it
+    // carried isn't known, only what it would add.
+    let passes_on = |k: &Value| -> Option<Vec<Value>> {
+        let mut carried = match (made_by_key(k), k.get(MAKERS).and_then(Value::as_array)) {
+            (false, _) => Vec::new(),
+            (true, Some(makers)) => makers.clone(),
+            (true, None) => return None,
+        };
+        carried.extend(own(k));
+        Some(carried)
+    };
+    let mut out = Vec::new();
+    for (id, k) in keys.iter().filter(|(_, k)| unsettled(k)) {
+        // A key older than `PAYER_REALM`, or made in such a key's line: its person's
+        // realm isn't on record, so neither are its person's other keys.
+        let whose = Some(person(k)).filter(|(_, realm)| realm != "_es_api_key");
+        let others: Vec<&(&String, &Value)> = keys.iter().filter(|(mid, m)| mid != id && whose.as_ref() == Some(&person(m))).collect();
+        // Nothing among its person's keys has a limit: whichever made it had none, and
+        // so had whichever made that one.
+        let nothing_to_pass = !others.is_empty() && others.iter().all(|(_, m)| passes_on(m).map_or_else(|| own(m).is_none(), |l| l.is_empty()));
+        let settled = if !grants_any_privileges(k.get("role_descriptors").unwrap_or(&Value::Null)) || nothing_to_pass {
+            Some((Vec::new(), None))
+        } else if let [one] = others.as_slice() {
+            passes_on(one.1).map(|l| (l, Some(one.0.clone())))
+        } else {
+            None
+        };
+        // Settled again and still with no limit: nothing to write.
+        if again && matches!(&settled, Some((limits, None)) if limits.is_empty()) {
+            continue;
+        }
+        out.push(((*id).clone(), settled));
+    }
+    out
+}
+
+/// Writes [`settlements`] on the keys of `st`.
+fn settle(st: &mut crate::meta::ClusterState, todo: Vec<(String, Option<Limits>)>, now: i64) -> Settled {
+    let keys = store::family_mut(st, KEYS);
+    let mut done = Settled::default();
+    for (id, settled) in todo {
+        let Some(Value::Obj(m)) = keys.get_mut(&id) else { continue };
+        match settled {
+            Some((makers, by)) => {
+                m.insert(MAKERS.into(), Value::Arr(makers));
+                if let Some(by) = by {
+                    m.insert(MADE_BY.into(), by.into());
+                }
+                done.rebuilt.push(id);
+            }
+            None => {
+                m.insert("invalidated".into(), true.into());
+                m.insert("invalidation".into(), now.into());
+                done.invalidated.push(id);
+            }
+        }
+    }
+    done
 }
 
 async fn store_key(ctx: &Ctx<'_>, owner: &Principal, k: NewKey) -> EsResult<Reply> {
@@ -686,7 +757,16 @@ fn manages_all(ctx: &Ctx) -> bool {
 fn owned_by(k: &Value, p: &Principal) -> bool {
     match &p.kind {
         AuthKind::ApiKey(a) => k.get("id").and_then(Value::as_str) == Some(a.id.as_str()),
-        _ => k.get("username").and_then(Value::as_str) == Some(p.username.as_str()) && k.get("realm").and_then(Value::as_str) == Some(&*p.realm_name),
+        // A person's own: made by them, or by a key of theirs (its realm reads `_es_api_key`;
+        // the person's is kept beside it, [`PAYER_REALM`]). So `owner=true` lists a key's
+        // key, and its person invalidates it.
+        _ => {
+            let realm = match k.get("realm").and_then(Value::as_str) {
+                Some("_es_api_key") => k.get(PAYER_REALM).and_then(Value::as_str),
+                other => other,
+            };
+            k.get("username").and_then(Value::as_str) == Some(p.username.as_str()) && realm == Some(&*p.realm_name)
+        }
     }
 }
 
