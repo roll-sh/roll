@@ -154,6 +154,37 @@ min:int4 | max:int4 | count:int8
 10 | 10 | 20
 -- SELECT 1
 
+> CREATE FUNCTION a351r_g(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE a351r_c (a int)
+-- CREATE TABLE
+
+> INSERT INTO a351r_c SELECT g FROM generate_series(1, 100) g
+-- INSERT 0 100
+
+> CREATE INDEX a351r_cx ON a351r_c (a351r_g(a))
+-- CREATE INDEX
+
+> CREATE OR REPLACE FUNCTION a351r_g(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN 100 / ($1 - 50); END$$
+-- CREATE FUNCTION
+
+> REINDEX INDEX CONCURRENTLY a351r_cx
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function a351r_g(integer) line 1 at RETURN
+
+> SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'a351r_c'::regclass ORDER BY 1
+relname:name | indisvalid:bool
+a351r_cx | t
+a351r_cx_ccnew | f
+-- SELECT 2
+
+> DROP TABLE a351r_c
+-- DROP TABLE
+
+> DROP FUNCTION a351r_g(int)
+-- DROP FUNCTION
+
 > RESET enable_seqscan
 -- RESET
 

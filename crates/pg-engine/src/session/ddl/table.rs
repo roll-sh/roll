@@ -9711,14 +9711,14 @@ impl Ddl<'_, '_> {
                     .collect();
                 let in_place = !concurrently || t.temporary;
                 for &i in &indexes {
-                    let Some(ix) = self.cat.indexes.get(&i).filter(|x| !x.valid || in_place).cloned() else {
+                    let Some(ix) = self.cat.indexes.get(&i).cloned() else {
                         continue;
                     };
                     let ix = (*ix).clone();
                     let was_valid = ix.valid;
-                    if concurrently && !was_valid {
+                    if concurrently && (!was_valid || !in_place) {
                         // (The copy it builds is committed first: left INVALID when its
-                        // build fails.)
+                        // build fails. A valid index's too, built as its copy below.)
                         let copy_name = self.cat.choose_name(t.schema, &Catalog::object_name(&ix.name, &[], "ccnew"));
                         if let Some(e) = self.index_build_error(&t, &Index {
                             name: copy_name.clone(),
@@ -9741,6 +9741,9 @@ impl Ddl<'_, '_> {
                             self.ctx.sess.commit_on_error.set(true);
                             return Err(e);
                         }
+                    }
+                    if was_valid && !in_place {
+                        continue;
                     }
                     // (One the index key format 4 upgrade left on the bpchar keys before is built
                     // on the new ones: it fails as the upgrade's rebuild did while the rows

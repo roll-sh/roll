@@ -43,6 +43,17 @@ SELECT min(a), max(a), count(*) FROM a351rs.t WHERE a351r_f(a) = 50;
 CREATE OR REPLACE FUNCTION a351r_f(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1 * 7; END$$;
 REINDEX INDEX CONCURRENTLY a351rs.a351rs_fx;
 SELECT min(a), max(a), count(*) FROM a351rs.t WHERE a351r_f(a) = 70;
+-- CONCURRENTLY, a valid index whose build fails leaves its copy behind, INVALID, as an
+-- INVALID one's does.
+CREATE FUNCTION a351r_g(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1; END$$;
+CREATE TABLE a351r_c (a int);
+INSERT INTO a351r_c SELECT g FROM generate_series(1, 100) g;
+CREATE INDEX a351r_cx ON a351r_c (a351r_g(a));
+CREATE OR REPLACE FUNCTION a351r_g(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN 100 / ($1 - 50); END$$;
+REINDEX INDEX CONCURRENTLY a351r_cx;
+SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'a351r_c'::regclass ORDER BY 1;
+DROP TABLE a351r_c;
+DROP FUNCTION a351r_g(int);
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 DROP SCHEMA a351rs CASCADE;
