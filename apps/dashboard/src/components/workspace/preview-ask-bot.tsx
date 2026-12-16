@@ -6,7 +6,7 @@ import { useDismiss } from "../menu-keys";
 import { previewsApi, type Askable, type BotAsked } from "@/lib/previews-api";
 import { errorText } from "./previews-common";
 
-const TRIGGER = "h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40";
+const TRIGGER = "h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] whitespace-nowrap text-fg hover:bg-fg/[0.05] disabled:opacity-40";
 
 /** What roll adds to the person's words, said before they ask. */
 function carries(note: string | undefined, outside: boolean): string {

@@ -1703,7 +1703,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   }, [change, review]);
   if (error) return <p className="text-[11.5px] text-danger">{error}</p>;
   if (state === "done") return <p className="text-[11.5px] text-subtle">This note is resolved: the page no longer lists it.</p>;
-  const button = "h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40";
+  const button = "h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] whitespace-nowrap text-fg hover:bg-fg/[0.05] disabled:opacity-40";
   return (
     <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[11.5px] inset-shadow-highlight">
       <p className="text-muted">A note on the preview's page</p>
@@ -1742,7 +1742,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         rows={2}
         className="mt-2 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[11.5px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60"
       />
-      <div className="mt-1.5 flex justify-end gap-1.5">
+      <div className="mt-1.5 flex flex-wrap justify-end gap-1.5">
         <button
           type="button"
           disabled={state === "busy" || note === null || !reply.trim()}
