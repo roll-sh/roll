@@ -220,6 +220,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::inbox::routes())
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
+        .merge(crate::viewed::routes())
         .merge(crate::releases::routes())
         .merge(crate::archive::routes())
         // Writes carry file contents (base64 for binary): room for a file of MAX_WRITE_FILE.

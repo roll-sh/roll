@@ -2336,6 +2336,10 @@ export function createCodeApi(
     storeUnstored: (id: string, fingerprint: string, body: { key?: string; environment?: string; path?: string }) =>
       call<UnstoredStored>("POST", `${ch(id)}/unstored/${enc(fingerprint)}/store`, body),
 
+    /** A person's Viewed marks on a pull request's files ({path: the fingerprint it was viewed at}). */
+    viewed: (id: string) => call<Record<string, string>>("GET", `${ch(id)}/viewed`),
+    markViewed: (id: string, path: string, print: string) => call<unknown>("PUT", `${ch(id)}/viewed`, { path, print }),
+    unmarkViewed: (id: string, path: string) => call<unknown>("DELETE", `${ch(id)}/viewed${qs({ path })}`),
     /** What happened to it besides its pushes and comments, oldest first, 200 a page (`after`: a seq). */
     changeEvents: (id: string, after?: number) => call<ChangeHistoryEvent[]>("GET", `${ch(id)}/events${after ? `?after=${after}` : ""}`),
     /** Each push's head and base, newest first, 100 a page (`before`: the next page). */
