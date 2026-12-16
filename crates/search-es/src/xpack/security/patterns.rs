@@ -116,9 +116,14 @@ fn compile(pattern: &str) -> Result<Dfa, Unreadable> {
 }
 
 /// One kept regular expression: compiled once, by whoever asks first, while the others wait.
-#[derive(Default)]
 struct Slot {
+    /// The automaton, once it is compiled. Set under the cache's lock, in the same hold that
+    /// counts it ([`Cache::keep`]): an entry of the cache never holds bytes the cache hasn't
+    /// counted.
     dfa: OnceLock<Option<Dfa>>,
+    /// Held by whoever compiles it: the others wait here rather than compile it too. Taken
+    /// before the cache's lock, never under it.
+    compiling: parking_lot::Mutex<()>,
     /// The tick it was last asked for.
     used: AtomicU64,
     /// What the cache counts for it (its key, and its automaton once that is compiled):
@@ -128,12 +133,23 @@ struct Slot {
 
 impl Slot {
     /// The automaton; `None`: the pattern matches nothing (not a regular expression, or past
-    /// the bounds).
+    /// the bounds), or isn't compiled yet.
     fn dfa(&self) -> Option<&Dfa> {
         self.dfa.get().and_then(Option::as_ref)
     }
 }
 
+/// The most one entry holds: its key, and the automaton of the largest table with a byte a
+/// state for each of `accept` and `always` (a state is four bytes of table at least). Less
+/// than the cache may hold, so dropping every other entry always brings it within its bounds:
+/// that is what lets [`Cache::evict`] keep them whatever it is asked to keep.
+const MAX_ENTRY_BYTES: usize = MAX_PATTERN_BYTES + 64 + BUDGET.table_bytes + BUDGET.table_bytes / 2;
+const _: () = assert!(MAX_ENTRY_BYTES <= CACHE_BYTES);
+
+/// The kept regular expressions. **Whenever its lock isn't held**, it holds at most
+/// [`CACHE_ENTRIES`] entries and [`CACHE_BYTES`] bytes, and `bytes` is exactly what its
+/// entries hold: every change (an entry added, an automaton set) is made, counted and evicted
+/// for in one hold of the lock, and nothing changes what an entry holds outside it.
 #[derive(Default)]
 struct Cache {
     map: HashMap<String, Arc<Slot>>,
@@ -147,7 +163,8 @@ impl Cache {
         self.bytes += bytes;
     }
 
-    /// Drops the entries used longest ago until the cache is within its bounds; never `keep`.
+    /// Drops the entries used longest ago until the cache is within its bounds; never `keep`,
+    /// which fits on its own ([`MAX_ENTRY_BYTES`]).
     fn evict(&mut self, keep: &Arc<Slot>) {
         while self.map.len() > CACHE_ENTRIES || self.bytes > CACHE_BYTES {
             let oldest = self.map.iter().filter(|(_, s)| !Arc::ptr_eq(s, keep)).min_by_key(|(_, s)| s.used.load(Ordering::Relaxed)).map(|(k, _)| k.clone());
@@ -157,6 +174,29 @@ impl Cache {
             }
         }
     }
+
+    /// The entry of `pattern`, added (asked for at `tick`) if it has none. The entry it makes
+    /// one too many is dropped before the lock is let go.
+    fn entry(&mut self, pattern: &str, tick: u64) -> Arc<Slot> {
+        if let Some(slot) = self.map.get(pattern) {
+            return slot.clone();
+        }
+        let slot = Arc::new(Slot { dfa: OnceLock::new(), compiling: parking_lot::Mutex::new(()), used: AtomicU64::new(tick), counted: AtomicUsize::new(0) });
+        self.count(&slot, pattern.len() + 64);
+        self.map.insert(pattern.to_string(), slot.clone());
+        self.evict(&slot);
+        slot
+    }
+
+    /// Gives `slot` its automaton and, while it is still the entry of `pattern` (it may have
+    /// been dropped while it compiled), counts it and makes room for it.
+    fn keep(&mut self, pattern: &str, slot: &Arc<Slot>, dfa: Option<Dfa>) {
+        let bytes = dfa.as_ref().map_or(0, Dfa::heap_bytes);
+        if slot.dfa.set(dfa).is_ok() && self.map.get(pattern).is_some_and(|kept| Arc::ptr_eq(kept, slot)) {
+            self.count(slot, bytes);
+            self.evict(slot);
+        }
+    }
 }
 
 static CACHE: LazyLock<parking_lot::RwLock<Cache>> = LazyLock::new(Default::default);
@@ -164,35 +204,22 @@ static TICK: AtomicU64 = AtomicU64::new(0);
 
 /// The kept automaton of a role's regular expression `pattern` (which starts with `/` and is
 /// no longer than [`MAX_PATTERN_BYTES`]). Compiled once: a second asker of a pattern being
-/// compiled waits for it rather than compile it too.
+/// compiled waits for it rather than compile it too. The compile runs outside the cache's
+/// lock; its result enters the cache under it ([`Cache::keep`]).
 fn regexp_of(pattern: &str) -> Arc<Slot> {
     let tick = TICK.fetch_add(1, Ordering::Relaxed);
     let kept = CACHE.read().map.get(pattern).cloned();
-    let slot = kept.unwrap_or_else(|| {
-        let mut c = CACHE.write();
-        if let Some(slot) = c.map.get(pattern) {
-            return slot.clone();
+    let slot = kept.unwrap_or_else(|| CACHE.write().entry(pattern, tick));
+    slot.used.fetch_max(tick, Ordering::Relaxed);
+    if slot.dfa.get().is_none() {
+        let _compiling = slot.compiling.lock();
+        // Unless whoever held it compiled it meanwhile.
+        if slot.dfa.get().is_none() {
+            #[cfg(test)]
+            tests::note_compile(pattern);
+            let dfa = compile(pattern).ok();
+            CACHE.write().keep(pattern, &slot, dfa);
         }
-        let slot = Arc::new(Slot::default());
-        c.count(&slot, pattern.len() + 64);
-        c.map.insert(pattern.to_string(), slot.clone());
-        slot
-    });
-    slot.used.store(tick, Ordering::Relaxed);
-    let mut compiled = false;
-    slot.dfa.get_or_init(|| {
-        compiled = true;
-        #[cfg(test)]
-        tests::note_compile(pattern);
-        compile(pattern).ok()
-    });
-    if compiled {
-        let mut c = CACHE.write();
-        // Unless it was dropped while it compiled: what it holds now counts.
-        if c.map.get(pattern).is_some_and(|kept| Arc::ptr_eq(kept, &slot)) {
-            c.count(&slot, slot.dfa().map_or(0, Dfa::heap_bytes));
-        }
-        c.evict(&slot);
     }
     slot
 }
@@ -583,9 +610,11 @@ mod tests {
         std::thread::Builder::new().stack_size(2 << 20).spawn(f).unwrap().join().unwrap()
     }
 
-    /// The kept automata stay within their bounds, whatever is asked: the ones used longest
-    /// ago go, one at a time, and a pattern still in use is never compiled twice. Sixteen
-    /// askers of one cold pattern compile it once.
+    /// The kept automata are within their bounds whenever the cache is looked at, whatever is
+    /// asked and whoever else is asking (every other test of this binary shares the cache, and
+    /// eight threads here add to it while it is looked at): the ones used longest ago go, one
+    /// at a time, and a pattern still in use is never compiled twice. What the cache counts is
+    /// exactly what its entries hold. Sixteen askers of one cold pattern compile it once.
     #[test]
     fn kept_regular_expressions_are_bounded() {
         let busy = "/busy-(a|b){1,40}c.*/";
@@ -595,19 +624,40 @@ mod tests {
             if i % 100 == 0 {
                 assert!(index_name(busy, "busy-bac"));
             }
-            let c = CACHE.read();
-            assert!(c.map.len() <= CACHE_ENTRIES && c.bytes <= CACHE_BYTES, "{} entries, {} bytes", c.map.len(), c.bytes);
+            within_bounds();
         }
+        let others: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..400 {
+                        assert!(index_name(&format!("/t{t}-{i}(a{{200}}|b)*/"), &format!("t{t}-{i}b")));
+                    }
+                })
+            })
+            .collect();
+        while !others.iter().all(|t| t.is_finished()) {
+            within_bounds();
+        }
+        others.into_iter().for_each(|t| t.join().unwrap());
+        within_bounds();
         assert_eq!(compiles(busy), 1, "a pattern in use was dropped for patterns asked once");
         assert!(compiles("/n0.*/") == 1 && !CACHE.read().map.contains_key("/n0.*/"));
         let cold = "/cold-(a{300}|b{300})*c/";
         let askers: Vec<_> = (0..16).map(|_| std::thread::spawn(move || index_name(cold, "cold-c"))).collect();
         assert!(askers.into_iter().all(|t| t.join().unwrap()));
         assert_eq!(compiles(cold), 1);
-        // The bytes counted are those of the entries kept.
+        within_bounds();
+        assert!(CACHE.read().map.get(cold).is_some_and(|s| s.counted.load(Ordering::Relaxed) > cold.len() + 64));
+    }
+
+    /// The cache as anyone finds it: within its bounds, and counting exactly what its entries
+    /// hold.
+    fn within_bounds() {
         let c = CACHE.read();
-        assert_eq!(c.bytes, c.map.values().map(|s| s.counted.load(Ordering::Relaxed)).sum::<usize>());
-        assert!(c.map.get(cold).is_some_and(|s| s.counted.load(Ordering::Relaxed) > cold.len() + 64));
+        assert!(c.map.len() <= CACHE_ENTRIES && c.bytes <= CACHE_BYTES, "{} entries, {} bytes", c.map.len(), c.bytes);
+        let held: usize = c.map.iter().map(|(k, s)| k.len() + 64 + s.dfa().map_or(0, Dfa::heap_bytes)).sum();
+        let counted: usize = c.map.values().map(|s| s.counted.load(Ordering::Relaxed)).sum();
+        assert_eq!((c.bytes, c.bytes), (held, counted), "the bytes counted, against those held and those of the entries");
     }
 
     /// A pattern past a bound is refused when a role or a key is put, and one stored anyway
