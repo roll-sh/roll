@@ -7857,48 +7857,48 @@ after a growing wait when it exits, a task of its own on the fleet, and listed w
 
 1. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-3. **A rule this runtime can't keep is refused, not ignored**: `visual_review: "required"`,
+2. **A rule this runtime can't keep is refused, not ignored**: `visual_review: "required"`,
    `egress: "roll"` and a fork's Roll-only egress on a runtime that can't keep them (Fargate today)
    are refused when they're saved and when a preview starts, saying why, and nothing is held for a
    review that can't run. One capability answer from the isolation, read by the settings, the
    runtime and the landing rules.
-4. **Checks on the fleet**: screenshots, the visual review, accessibility, flows, `try` and note
+3. **Checks on the fleet**: screenshots, the visual review, accessibility, flows, `try` and note
    crops for a preview on roll.sh, from a browser task of its own beside the services', reaching
    them through roll's proxy with the preview's key (Chromatic and Argos run each push in their own
    cloud).
-5. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+4. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-6. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
+5. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
    only way out is roll's proxy and the endpoints for images and bundles, so `egress: "roll"` and
    approved forks run on roll.sh (the stack's change is the operator's).
-7. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
+6. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
    branch from an outside provider's branch API (Neon's, by the project's own key in roll secrets),
    as Vercel's previews do through its integration; masks refused there, said so.
-8. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
+7. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-9. **Pull requests into another branch**: a pull request whose base isn't the default branch becomes
+8. **Pull requests into another branch**: a pull request whose base isn't the default branch becomes
    a change with its base branch kept, gets its preview and comment, and compares with that branch's
    preview (stacks, release branches); landing rules stay the default branch's.
-10. **Sign in with Google in a preview**: one stable callback host per project, registered once with
+9. **Sign in with Google in a preview**: one stable callback host per project, registered once with
     the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
     only, never a fork's.
-11. **A sign-off from the people you name**: a project (or a change) names who signs off, each
+10. **A sign-off from the people you name**: a project (or a change) names who signs off, each
     accepts the preview as a whole from the toolbar, and `roll/sign-off` passes once all have
     (Chromatic's UI Review), through `Code::blockers`.
-12. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
+11. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
     preview runs once its head is ready, with `ROLL_PREVIEW_URL` and the preview's key (trusted
     changes only), and reports as any check, with no CI workflow and bypass to set up.
-13. **The page a change is about**: `@roll preview open /checkout`, or a line in the description,
+12. **The page a change is about**: `@roll preview open /checkout`, or a line in the description,
     sets where the comment's link lands and which page is taken first (Netlify's `@netlify /path`).
-14. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
+13. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
     repo's service at that change's head here, for writers of both repos, never a fork's head
     (Signadot's route groups).
-15. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+14. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-16. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+15. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
