@@ -5509,6 +5509,10 @@ async fn only_the_last_three_heads_output_is_kept() {
     assert_eq!(lines, ["seed output"]);
 }
 
+/// A Dockerfile [`Builder`] built into an image: the build, the Dockerfile it was given, its build
+/// arguments' names, and whether its steps had no network.
+type ImageBuilt = (code_preview::BuildRef, String, Vec<String>, bool);
+
 /// A fake isolation that keeps builds (`[preview] build`): what each container ran, and the
 /// builds kept. A build exits with `build_exit`; a started service answers at `at`.
 struct Builder {
@@ -5517,9 +5521,8 @@ struct Builder {
     /// Containers made from a kept build: (the build, command).
     created: parking_lot::Mutex<Vec<(code_preview::BuildRef, String)>>,
     images: parking_lot::Mutex<Vec<code_preview::KeptBuild>>,
-    /// Dockerfiles built into an image: (the build, the Dockerfile it was given, its build
-    /// arguments' names, whether its steps had no network).
-    image_builds: parking_lot::Mutex<Vec<(code_preview::BuildRef, String, Vec<String>, bool)>>,
+    /// Dockerfiles built into an image.
+    image_builds: parking_lot::Mutex<Vec<ImageBuilt>>,
     /// Containers made to run a Dockerfile's image (its own command and directory).
     own_images: parking_lot::Mutex<Vec<String>>,
     /// Keeps only the working directory's files and builds no image, as Fargate does (else an
