@@ -203,7 +203,13 @@ mod tests {
             T::Bytea => Value::Bytea(Arc::from(vec![i as u8; [0usize, 3, 126, 127, 300][(i % 5) as usize]])),
             // (A bpchar's string as stored: padded to its width or over it.)
             T::Bpchar(_) => Value::Text(Arc::from(["ab    ", "abcdef", "é     ", "", "abcdefghij"][(i % 5) as usize])),
-            _ => Value::Text(Arc::from("é".repeat([0usize, 1, 62, 63, 64, 500][(i % 6) as usize]).as_str())),
+            _ => {
+                // (Of 126, 127 and 128 bytes: the last string of a one-byte header and the
+                // first two of four.)
+                let n = [0usize, 1, 126, 127, 128, 500][(i % 6) as usize];
+                let s = if i.is_multiple_of(4) && n >= 2 { format!("é{}", "x".repeat(n - 2)) } else { "x".repeat(n) };
+                Value::Text(Arc::from(s.as_str()))
+            }
         }
     }
 
@@ -268,6 +274,13 @@ mod tests {
             let mut long = data.clone();
             long.push(0);
             assert!(measure(&long, &ts, &text, None, ctx, &mut cols).is_none(), "bytes after the last value");
+            // (A count other than the columns', the bytes those columns' exactly: only the
+            // count says it isn't a row of them.)
+            let two = crate::storage::row::encode_row(&[Value::Int4(7), Value::Text(Arc::from("abc"))]);
+            let mut miscounted = two.clone();
+            miscounted[0] = 3;
+            assert!(measure(&two, &ts[..2], &text, None, ctx, &mut cols).is_some());
+            assert!(measure(&miscounted, &ts[..2], &text, None, ctx, &mut cols).is_none(), "a count of three over two columns' bytes");
             for (other, ty) in [(Value::Bytea(Arc::from(&b"xyz"[..])), T::Bytea), (Value::numeric(crate::types::numeric::Numeric::from_i64(5)), T::NUMERIC)] {
                 let ts = [T::Int4, ty, T::Int2];
                 let data = crate::storage::row::encode_row(&[Value::Int4(1), other.clone(), Value::Int2(3)]);
@@ -373,5 +386,34 @@ mod tests {
             }
         }
         assert!(n > 2000, "{n}");
+        // (A value narrower than its key's type, an int4 or an int2 under an int8 key, an
+        // int2 under an int4: its sign carried to the key's width, as `Packer::key` carries
+        // it. Under a key of its own width a sign extended or not is the same bits. And a
+        // value wider than its key's type: no key, either way.)
+        use super::super::fastsort::Packer;
+        let narrower = [
+            (T::Int8, vec![Value::Int4(-5), Value::Int4(7), Value::Int4(i32::MIN), Value::Int2(-3), Value::Int2(9)]),
+            (T::Int4, vec![Value::Int2(-3), Value::Int2(i16::MAX), Value::Int2(i16::MIN)]),
+        ];
+        for (ty, vals) in narrower {
+            let ts = [ty.clone(), T::Int4];
+            let text = text_cols(&ts);
+            for desc in [false, true] {
+                let p = Packer::of(&[key(0, &ty, desc, desc)]).unwrap();
+                for v in &vals {
+                    let row = vec![v.clone(), Value::Int4(1)];
+                    let data = crate::storage::row::encode_row(&row);
+                    assert!(measure(&data, &ts, &text, None, ctx, &mut cols).is_some());
+                    assert!(p.key(&row).is_some(), "{v:?} under {ty:?}");
+                    assert_eq!(p.key_stored(&data, &cols), p.key(&row), "{v:?} under {ty:?}, desc {desc}");
+                }
+            }
+        }
+        let ts = [T::Int4, T::Int4];
+        let p = Packer::of(&[key(0, &T::Int4, false, false)]).unwrap();
+        let row = vec![Value::Int8(1 << 40), Value::Int4(1)];
+        let data = crate::storage::row::encode_row(&row);
+        assert!(measure(&data, &ts, &text_cols(&ts), None, ctx, &mut cols).is_some());
+        assert_eq!((p.key_stored(&data, &cols), p.key(&row)), (None, None), "an int8 under an int4 key");
     }
 }

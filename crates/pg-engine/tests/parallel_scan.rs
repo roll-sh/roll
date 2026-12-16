@@ -2332,9 +2332,11 @@ fn stored_sort_body() {
         "SELECT * FROM st WHERE id > 5 ORDER BY r, id",
         "SELECT * FROM st ORDER BY r, id LIMIT 10",
         "SELECT id, r FROM st ORDER BY r, id",
-        // (One column unread: too few for the rows to be held narrowed, and the scan's rows
-        // have it NULL.)
+        // (One column unread, `sm`, by a list that gives the keys out and by one that
+        // doesn't. Neither reaches the scan's own rule for an unread column, `parscan::stores`:
+        // with that rule gone both are sorts of values still. Its unit test holds it.)
         "SELECT id, k, r, f, d, ts, ok, t FROM st ORDER BY r, id",
+        "SELECT id, k, f, d, ts, ok, t FROM st ORDER BY r, id",
     ] {
         assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
     }

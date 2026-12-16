@@ -5335,6 +5335,43 @@ mod tests {
         assert_eq!(b.ends.len(), 2);
     }
 
+    /// `stores`: a scan hands its rows on as stored when it reads every column of the table
+    /// and does nothing to a row. A mask that leaves a column out, or one of fewer columns
+    /// than the table has, turns it away: its reader counts the row without the column, and
+    /// a stored row holds the column's bytes.
+    #[test]
+    fn storedrow_scans_hand_on_whole_rows_only() {
+        let d = |need: Option<&[bool]>| Decode {
+            need: need.map(Arc::from),
+            late: None,
+            need_raw: None,
+            missing: vec![None; 3],
+            types: vec![crate::types::DataType::Int4; 3],
+            with_key: false,
+            filter: None,
+            filtered: false,
+            spec: None,
+            stages: Vec::new(),
+            ios: None,
+            extra: Vec::new(),
+            drop: Vec::new(),
+            raw: Vec::new(),
+            topk: None,
+            toast: None,
+            vplan: Default::default(),
+            keyed: None,
+            ahead: None,
+            proj: None,
+        };
+        assert!(stores(&d(None)));
+        assert!(stores(&d(Some(&[true, true, true]))));
+        assert!(!stores(&d(Some(&[true, false, true]))), "a column unread");
+        assert!(!stores(&d(Some(&[true, true]))), "a mask of fewer columns than the table's");
+        assert!(!stores(&Decode { with_key: true, ..d(None) }));
+        assert!(!stores(&Decode { filtered: true, ..d(None) }));
+        assert!(!stores(&Decode { proj: Some(Box::from([0u32, 1])), ..d(None) }));
+    }
+
     #[test]
     fn first_key_pruning_preserves_two_key_tuplesort() {
         use crate::exec::pgsort::{Bounded, Cmp, tuplesort};
