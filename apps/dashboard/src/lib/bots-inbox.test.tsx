@@ -64,6 +64,8 @@ describe("Needs you from the stream", () => {
       await pending;
     });
     expect(view.result.current.items.map((i) => i.request.id)).toEqual(["brq_3"]);
+    // Each session update repeats its closed requests. They mustn't restart the read.
+    expect(inbox).toHaveBeenCalledOnce();
     view.unmount();
   });
 });

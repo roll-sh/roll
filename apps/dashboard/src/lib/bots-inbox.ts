@@ -27,6 +27,7 @@ let users = 0;
 let timer: ReturnType<typeof setInterval> | undefined;
 let reading: Promise<void> | null = null;
 let again = false;
+const closedDuringRead = new Set<string>();
 
 /** A refresh requested during a read needs a newer snapshot. Coalesce those into one more read. */
 export function refreshInbox(): Promise<void> {
@@ -41,18 +42,22 @@ async function readInbox() {
     try {
       const { viewerBots } = await import("./bots-api");
       const items = await viewerBots.inbox();
-      if (!again) set(items === null ? { status: "absent", items: [], error: null } : { status: "ready", items: oldestFirst(items), error: null });
+      if (again) continue;
+      if (items === null) set({ status: "absent", items: [], error: null });
+      else set({ status: "ready", items: oldestFirst(items.filter((i) => !closedDuringRead.has(i.request.id))), error: null });
     } catch (e) {
       if (!again) set({ status: state.status === "ready" ? "ready" : "error", error: e instanceof Error ? e.message : String(e) });
     }
   } while (again);
+  closedDuringRead.clear();
   reading = null;
 }
 
 /** Take an answered item out at once (the page's collapse), before the next read says so. */
 export function dropInboxItem(request: string) {
-  // It can be in a pending read even if we haven't shown it yet.
-  if (reading) again = true;
+  // Session updates repeat closed requests. Filter them out of an in-flight read
+  // without starting another read for each update.
+  if (reading) closedDuringRead.add(request);
   const items = state.items.filter((i) => i.request.id !== request);
   if (items.length !== state.items.length) set({ items });
 }
