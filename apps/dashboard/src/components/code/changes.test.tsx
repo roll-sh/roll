@@ -127,6 +127,20 @@ describe("CodeChange: a pending review", () => {
 
 });
 
+describe("CodeChange: a closed pull request", () => {
+  it("a writer reopens it (GitHub's Reopen)", async () => {
+    api.change.mockResolvedValue(change({ state: "closed", ended_at: T0 }));
+    api.reopenChange.mockResolvedValue(change({ state: "open" }));
+    render(
+      <MarkStateProvider>
+        <CodeChange fullName="acme/web" id="7" />
+      </MarkStateProvider>,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Reopen pull request" }));
+    expect(api.reopenChange).toHaveBeenCalledWith("chg_1");
+  });
+});
+
 describe("CodeChange: landing and the merge queue", () => {
   const queued = (over: Partial<NonNullable<Change["queue"]>> = {}): NonNullable<Change["queue"]> => ({
     id: "qe_1",
