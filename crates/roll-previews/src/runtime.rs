@@ -4487,6 +4487,20 @@ fn note_crops<'a>(asked: &[&str], said: &str, pngs: impl Iterator<Item = &'a str
 }
 
 pub(crate) const EGRESS_JS: &str = include_str!("egress.js");
+
+/// What an egress proxy's container is made with so it's never a router: it sits on two networks
+/// (the closed one it serves and Docker's default one, its way out), and a container starts with
+/// IP forwarding on, so the kernel in it would pass packets from one to the other. Code on the
+/// closed network has `NET_RAW` and can address a packet to the proxy for anywhere: with
+/// forwarding off the proxy only ever answers as itself, on its port. IPv6's is set where this
+/// host has IPv6 (the sysctl isn't there without it, and Docker would refuse the container).
+pub(crate) fn no_forwarding() -> Vec<String> {
+    let mut args = vec!["--sysctl".to_string(), "net.ipv4.ip_forward=0".to_string()];
+    if std::path::Path::new("/proc/sys/net/ipv6/conf/all/forwarding").exists() {
+        args.extend(["--sysctl".to_string(), "net.ipv6.conf.all.forwarding=0".to_string()]);
+    }
+    args
+}
 /// The egress proxy's name on a preview's network.
 const EGRESS_ALIAS: &str = "roll-egress";
 
@@ -4609,7 +4623,10 @@ impl Runtime {
         let _turn = turn.lock().await;
         // Under the turn: two starts at once make one socket and one listener.
         let intercept = self.intercepting(preview).await?;
-        let list = serde_json::to_string(&(&hosts, intercept.as_ref().map(|(_, c, _)| c)))?;
+        // What it's made with is part of what it is: a proxy made before forwarding was turned
+        // off in it is made again.
+        let sysctls = no_forwarding();
+        let list = serde_json::to_string(&(&hosts, intercept.as_ref().map(|(_, c, _)| c), &sysctls))?;
         let digest = format!("{:016x}", list.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)));
         let name = egress_name(preview);
         let running = code_preview::docker::docker(&["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"sh.roll.egress\"}}", &name]).await.ok();
@@ -4623,6 +4640,7 @@ impl Runtime {
             args.extend(["--label".into(), l]);
         }
         args.extend(["--cap-drop".into(), "ALL".into(), "--security-opt".into(), "no-new-privileges".into(), "--read-only".into(), "--tmpfs".into(), "/tmp:rw,size=16m".into()]);
+        args.extend(sysctls);
         args.extend(code_preview::docker::limits(128, 0.25));
         // Hosts a placeholder's key is bound to go to rolld's socket: mounted, and the proxy runs as
         // the socket's owner (it can't reach it as a root with no capabilities otherwise).

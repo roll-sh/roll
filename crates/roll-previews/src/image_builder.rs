@@ -251,11 +251,15 @@ impl Builders {
     }
 
     /// The node's proxy (any host, at its public addresses only), on Docker's default network,
-    /// its way out: made again when it isn't running or isn't this `egress.js`.
+    /// its way out, with IP forwarding off in it: made again when it isn't running, isn't this
+    /// `egress.js` or wasn't made with these sysctls.
     async fn proxy(&self) -> anyhow::Result<String> {
         use roll_crypto::sha2::{Digest as _, Sha256};
         let name = self.proxy_name()?;
-        let version = format!("any-{}", hex::encode(&Sha256::digest(crate::runtime::EGRESS_JS.as_bytes())[..8]));
+        // On every builder's network and on Docker's default one: never a router between them
+        // ([`crate::runtime::no_forwarding`]). What it's made with is part of its version.
+        let sysctls = crate::runtime::no_forwarding();
+        let version = format!("any-{}", hex::encode(&Sha256::digest(format!("{}\n{}", crate::runtime::EGRESS_JS, sysctls.join(" ")).as_bytes())[..8]));
         let running = docker(&["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"sh.roll.egress\"}}", &name]).await.ok();
         if running.as_deref().map(str::trim) != Some(format!("true {version}").as_str()) {
             code_preview::docker::remove(&name).await;
@@ -265,6 +269,7 @@ impl Builders {
                 args.extend(["--label".into(), l]);
             }
             args.extend(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,size=16m"].map(String::from));
+            args.extend(sysctls);
             args.extend(code_preview::docker::limits(256, 0.5));
             args.extend(["--env".into(), "HOSTS=[]".into(), "--env".into(), "ANY=1".into(), "--env".into(), format!("ROLL_EGRESS_JS={}", crate::runtime::EGRESS_JS), self.cfg.proxy_image.clone(), "sh".into(), "-c".into(), r#"node -e "$ROLL_EGRESS_JS""#.into()]);
             let argv: Vec<&str> = args.iter().map(String::as_str).collect();

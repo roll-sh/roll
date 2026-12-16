@@ -1340,7 +1340,10 @@ health = "/healthz"
     Docker ignores the option) is removed and the build refused, saying Docker 28 is needed. The
     proxy is roll previews' own for any host at its public addresses, on ports 443 and 80
     (`egress.js` with `ANY=1`, the proxy a preview's listed hosts go through; made again when
-    `egress.js` changed). BuildKit's own fetches (base images, a base image's `ONBUILD ADD`) and
+    `egress.js` or what it's made with changed). It's on every builder's network and on
+    Docker's default one, so it's made with IP forwarding off (`net.ipv4.ip_forward=0`, and
+    IPv6's where the host has it): a step with `NET_RAW` can address a packet to it for
+    anywhere, and it routes none on, to the host or to another builder's network ("Egress"). BuildKit's own fetches (base images, a base image's `ONBUILD ADD`) and
     its steps go through it, the steps by the proxy variables every package manager reads:
     nothing reaches this host, a private network or the cloud's metadata service. In a project
     whose previews' code has no route out (`egress: "roll"`, or a fork's under `egress_forks`)
@@ -1766,7 +1769,14 @@ start, so nothing listens on the network with an old list; the activity names at
 hosts per preview and counts the rest (before 2026-11-16 it was connected to: `169.254.169.254.nip.io`
 listed would have reached the metadata service).
 Each pass, what it refused is said in the preview's activity, each host once. Code that ignores
-the variables still can't get out, because the network has no route. A sidecar rather than a
+the variables still can't get out, because the network has no route. The proxy itself is on two
+networks (the preview's and Docker's default one), and a container starts with IP forwarding on,
+so it's made with forwarding off (`--sysctl net.ipv4.ip_forward=0`, and
+`net.ipv6.conf.all.forwarding=0` where the host has IPv6): a service's code has `NET_RAW` and
+can address a packet to the proxy for anywhere, and the proxy routes none of them on to Docker's
+default network or the host. One made before this is made again at its preview's next start (what
+it's made with is part of the label it's compared by). The image builds' proxy is made the same
+way ("A repo's own Dockerfile"). A sidecar rather than a
 listener on the host, because containers can't always reach the host (they can't on ai-server:
 its firewall), while container to container always works. Changing the list restarts the
 services, and the proxy goes with the preview's last service. Live: github.com reached through

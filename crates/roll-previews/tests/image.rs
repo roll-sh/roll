@@ -89,6 +89,10 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
         let mut wanted = [container.as_str(), proxy_name.as_str()];
         wanted.sort_unstable();
         assert!(on.starts_with("true|") && !on.contains("Gateway") && there == wanted, "{on}");
+        // The proxy is on that network and on Docker's default one, and routes nothing between
+        // them: forwarding is off in it.
+        let sysctls = cli(&["inspect", "-f", "{{json .HostConfig.Sysctls}}", &proxy_name]).await.unwrap();
+        assert!(sysctls.contains("\"net.ipv4.ip_forward\":\"0\""), "{sysctls}");
         // This host as a container reaches it: Docker's default bridge's gateway.
         let host = cli(&["network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"]).await.unwrap();
 
