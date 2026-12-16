@@ -1247,6 +1247,15 @@ async fn answering_a_chat_question_continues_the_conversation() {
         let inbox = w.needs_you(1).await;
         let request = &inbox[0]["request"];
         assert_eq!(request["turn"], first);
+        if !with_repo {
+            let v = w
+                .chat_until("ana", "a finished question", |v| {
+                    v["turns"][0]["state"] == "done"
+                })
+                .await;
+            assert_eq!(v["summary"]["display"], "needs_you");
+            assert_eq!(v["summary"]["active"], false);
+        }
         let path = format!("/v1/code/agents/acme/bots/requests/{}/answer", request["id"].as_str().unwrap());
         let answer = json!({ "text": "Offline search for docs" });
         assert_eq!(w.as_person("bo", "POST", &path, Some(answer.clone())).await.0, StatusCode::NOT_FOUND);
@@ -1262,6 +1271,7 @@ async fn answering_a_chat_question_continues_the_conversation() {
         w.needs_you(0).await;
         let (_, v) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
         assert_eq!(v["turns"].as_array().unwrap().len(), 2, "an accepted answer must be a turn");
+        assert_eq!(v["summary"]["active"], true);
         let next = &v["turns"][1];
         assert_eq!(next["session"], chat);
         assert_eq!(next["asked_by"], "ana");
@@ -1301,6 +1311,7 @@ async fn answering_a_chat_question_continues_the_conversation() {
         home.finish("thr_bot1", 2, "completed");
         let v = w.chat_until("ana", "the plan", |v| v["turns"][1]["state"] == "done").await;
         assert_eq!(v["turns"][1]["reply"], "Here is the plan.");
+        assert_eq!(v["summary"]["active"], false);
     }
 }
 
@@ -1324,6 +1335,8 @@ async fn a_chat_streams_the_next_question_while_the_bot_still_waits() {
     };
     send(&home.out, &home.seq, vec![question("req_first", "Which feature?"), kept_private(thread_json(thread, "waiting", Some(run), 1), &home.private)]);
     let chat = w.chat_until("ana", "a question", |v| v["turns"][0]["state"] == "waiting" && v["requests"][0]["state"] == "open").await;
+    assert_eq!(chat["summary"]["display"], "needs_you");
+    assert_eq!(chat["summary"]["active"], true);
     // The question beat a regular message to the server. It mustn't be swallowed as a steer.
     let (s, conflict) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "Offline search", "key": "p2" }))).await;
     assert_eq!((s, conflict["code"].as_str()), (StatusCode::CONFLICT, Some("answer_required")));

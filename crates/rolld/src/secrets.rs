@@ -3603,8 +3603,7 @@ fn store_refusal(e: Error) -> search_control::secret_refs::Refused {
 pub struct Workloads(pub Arc<roll_access::Access>);
 
 impl roll_secrets::Workloads for Workloads {
-    fn mint(&self, name: &str, rule: roll_auth::scope::Rule, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
-        let within = roll_auth::scope::Scope(vec![rule]);
+    fn mint(&self, name: &str, within: roll_auth::scope::Scope, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
         let new = roll_access::store::NewGrant { name: name.chars().take(64).collect(), rules: within.clone(), expires_at: None, ip_allow: ip_allow.unwrap_or_default(), rate_per_minute: None, ask_otherwise: false, ..Default::default() };
         let (access, owner) = (self.0.clone(), owner.map(str::to_string));
         // Logins run on the store's blocking threads (`blocking` in roll-secrets' api.rs), inside
@@ -3759,8 +3758,7 @@ impl roll_secrets::Workloads for Workloads {
         }
     }
 
-    fn mint_via(&self, name: &str, rule: roll_auth::scope::Rule, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>, via: &str) -> roll_secrets::Result<roll_secrets::Minted> {
-        let within = roll_auth::scope::Scope(vec![rule]);
+    fn mint_via(&self, name: &str, within: roll_auth::scope::Scope, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>, via: &str) -> roll_secrets::Result<roll_secrets::Minted> {
         let new = roll_access::store::NewGrant { name: name.chars().take(64).collect(), rules: within.clone(), expires_at: None, ip_allow: ip_allow.unwrap_or_default(), rate_per_minute: None, ask_otherwise: false, ..Default::default() };
         let (access, owner, via) = (self.0.clone(), owner.map(str::to_string), via.to_string());
         match tokio::runtime::Handle::current().block_on(async move { access.mint_workload_via(new, &within, minutes, owner.as_deref(), Some(&via)).await }) {

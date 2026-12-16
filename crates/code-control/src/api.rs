@@ -922,7 +922,7 @@ struct LogQuery {
     /// Authored at or after / before (unix seconds).
     since: Option<i64>,
     until: Option<i64>,
-    /// `1`: a file's history goes on past its renames (exact ones).
+    /// `1`: a file's history goes on past its renames (with edits too: half its lines shared).
     follow: Option<String>,
 }
 
@@ -930,11 +930,7 @@ async fn log(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, 
     let r = code.readable(&caller, &owner, &repo)?;
     let follow = matches!(q.follow.as_deref(), Some("1" | "true"));
     let filter = code_store::LogQuery { author: q.author.clone(), text: q.q.clone(), since: q.since, until: q.until, follow, ..Default::default() };
-    // A filtered page can read 20,000 changesets (the store's synchronous reads): off the async threads.
-    let (c, row, rev, path, cursor) = (code.clone(), r.clone(), q.rev.clone(), q.path.clone(), q.cursor.clone());
-    let mut v = tokio::task::spawn_blocking(move || c.log_view(&row, rev.as_deref(), path.as_deref(), q.limit.unwrap_or(0), cursor.as_deref(), filter))
-        .await
-        .map_err(|e| Error::Internal(e.into()))??;
+    let mut v = code.log_view(&r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref(), filter).await?;
     // A fork's own changesets' messages are its author's (MCP's lockdown); landed ones aren't.
     code.mark_at(&r, q.rev.as_deref(), &mut v, &[], Some(("items", "id")));
     Ok(Json(v))
@@ -1206,11 +1202,6 @@ async fn enqueue(State(code): S, caller: Caller, Path(id): Path<String>, Body(b)
     Code::refuse_bot_land(&caller)?;
     let lane = lane(&b)?;
     let v = code.enqueue(&r, &c, lane, &caller).await?;
-    // Queued (not landed at once, nor already queued): a line on its timeline.
-    if v["status"] == "queued" && c.state != ChangeState::Queued {
-        let by = crate::inbox::person(&code, &caller)?;
-        code.db.add_change_events(&c.id, &[("queued", json!({ "lane": lane.as_str() }))], by.as_deref())?;
-    }
     Ok(landed_or_queued(v))
 }
 

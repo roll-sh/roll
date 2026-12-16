@@ -1162,6 +1162,8 @@ impl Secrets {
         // When a machine chain's newest credential ends (identities.rs, `CHAINS_MAX` counts the chains
         // not past it); NULL until the sweeper reads it from roll-access.
         db.add_column("machine_chains", "live_until", "INTEGER")?;
+        // The CAs a login kept for certificates signs under, and nothing else (identities.rs, `sign_cas`).
+        db.add_column("identities", "sign_cas", "TEXT")?;
         if let (Some(directory), Ok(keys)) = (&opts.directory, &opts.keyring) {
             links.register(Arc::new(directories::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), directory: directory.clone() }));
         }

@@ -1,6 +1,6 @@
 import { Check, ChevronDown, Link2, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { diffPrint, markViewed, mergeViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
+import { diffPrint, markViewed, mergeViewed, overPending, readPending, readViewed, sendMark, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
 import { diffLines, fileLines, splitRows, toPatch, type Expansion, type Gap, type Line, type Side } from "@/lib/diff";
 import {
@@ -233,14 +233,16 @@ function rowExtras(ctx: FileCtx, threads: Thread[], l: Line | null, side?: Threa
       />,
     );
   if (compose) {
-    for (const d of draftsOnRow(compose.pending, ctx.file.path, l, side)) {
+    for (const d of draftsOnRow(compose.pending, ctx.file.path, l, side, ctx.file.old_path)) {
       const original = (d.side ?? "new") === "new" ? newSideText(ctx.lines, d.start_line ?? d.line, d.line) : null;
       out.push(<Fragment key={d.id}>{compose.renderDraft(d, original)}</Fragment>);
     }
     if (compose.selection && endsSelection(compose.selection, ctx.file.path, l, side)) {
       const sel = compose.selection;
       const original = sel.side === "new" ? newSideText(ctx.lines, sel.start, sel.end) : null;
-      out.push(<Fragment key="composer">{compose.renderComposer(sel, original)}</Fragment>);
+      // A renamed file's old side is its old name's (where the API reads it).
+      const at = sel.side === "old" && ctx.file.old_path ? { ...sel, path: ctx.file.old_path } : sel;
+      out.push(<Fragment key="composer">{compose.renderComposer(at, original)}</Fragment>);
     }
   }
   return out;
@@ -250,7 +252,7 @@ function rowExtras(ctx: FileCtx, threads: Thread[], l: Line | null, side?: Threa
 function useForced(ctx: FileCtx, inline: Map<number, Thread[]> | undefined, rows: number, hasExtra: (i: number) => boolean, pin: number | null) {
   const compose = ctx.review?.compose;
   const path = ctx.file.path;
-  const busy = !!compose && (compose.selection?.path === path || compose.pending.comments.some((c) => c.path === path));
+  const busy = !!compose && (compose.selection?.path === path || compose.pending.comments.some((c) => c.path === path || (c.side === "old" && c.path === ctx.file.old_path)));
   const extra = useRef(hasExtra);
   extra.current = hasExtra;
   return useMemo(() => {
@@ -338,7 +340,7 @@ function Unified({ ctx, placement, findLine }: { ctx: FileCtx; placement: Placem
     ctx,
     placement?.inline,
     ctx.lines.length,
-    (i) => !!compose && (draftsOnRow(compose.pending, ctx.file.path, ctx.lines[i]).length > 0 || endsSelection(compose.selection, ctx.file.path, ctx.lines[i])),
+    (i) => !!compose && (draftsOnRow(compose.pending, ctx.file.path, ctx.lines[i], undefined, ctx.file.old_path).length > 0 || endsSelection(compose.selection, ctx.file.path, ctx.lines[i])),
     findLine,
   );
   const win = useRowWindow(forced);
@@ -479,7 +481,7 @@ function Split({ ctx, threads, findLine }: { ctx: FileCtx; threads: Thread[]; fi
     const [a, b] = rows[i];
     const p = ctx.file.path;
     return (
-      draftsOnRow(compose.pending, p, a, "old").length > 0 ||
+      draftsOnRow(compose.pending, p, a, "old", ctx.file.old_path).length > 0 ||
       draftsOnRow(compose.pending, p, b, "new").length > 0 ||
       endsSelection(compose.selection, p, a, "old") ||
       endsSelection(compose.selection, p, b, "new")
@@ -979,11 +981,15 @@ export function DiffViewer({
     let alive = true;
     sync.current.read().then(
       (there) => {
-        if (!alive) return;
+        if (!alive || !sync.current) return;
         const { merged, up } = mergeViewed(viewedScope, here, there);
-        for (const [path, print] of Object.entries(up)) void sync.current?.mark(path, print).catch(() => {});
-        writeViewed(viewedScope, merged);
-        setViewed(merged);
+        // What this browser marked that roll doesn't have yet (a send that failed, a click before
+        // roll answered) wins, and goes again.
+        const pending = readPending(viewedScope);
+        const shown = overPending(merged, pending);
+        for (const [path, print] of Object.entries({ ...up, ...pending })) sendMark(viewedScope, sync.current.mark, path, print);
+        writeViewed(viewedScope, shown);
+        setViewed(shown);
       },
       () => {},
     );
@@ -998,7 +1004,7 @@ export function DiffViewer({
       writeViewed(viewedScope, next);
       return next;
     });
-    void sync.current?.mark(f.path, on ? diffPrint(f) : null).catch(() => {});
+    if (sync.current) sendMark(viewedScope, sync.current.mark, f.path, on ? diffPrint(f) : null);
   };
   const viewedCount = viewedScope ? files.filter((f) => viewedState(viewed, f) === "viewed").length : 0;
   // Every file at a glance, each a jump to it (GitHub's file tree, as a list): for diffs of a few files on.

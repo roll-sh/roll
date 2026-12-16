@@ -254,6 +254,9 @@ impl code_preview::Isolation for Dirs {
     fn name(&self) -> &'static str {
         "fake"
     }
+    fn can(&self) -> code_preview::Can {
+        code_preview::Can::NOTHING
+    }
     async fn prepare(&self, job: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
         self.prepared.lock().push((job.name.clone(), job.run.clone(), job.env.clone()));
         Ok(())
@@ -5486,6 +5489,9 @@ async fn a_failed_starts_output_is_kept_masked_after_its_container_and_capped() 
         fn name(&self) -> &'static str {
             "fake"
         }
+        fn can(&self) -> code_preview::Can {
+            code_preview::Can::NOTHING
+        }
         async fn prepare(&self, _: &Job, _: &std::path::Path) -> anyhow::Result<()> {
             Ok(())
         }
@@ -5587,7 +5593,8 @@ async fn only_the_last_three_heads_output_is_kept() {
 type ImageBuilt = (code_preview::BuildRef, String, Vec<String>, bool);
 
 /// A fake isolation that keeps builds (`[preview] build`): what each container ran, and the
-/// builds kept. A build exits with `build_exit`; a started service answers at `at`.
+/// builds kept. A build exits with `build_exit`; a started service answers at `at`. What it can
+/// keep ([`code_preview::Can`]) is Docker's unless `tree_only` or `open_only` say Fargate's.
 struct Builder {
     /// Containers made with a tree copied in: (name, command).
     prepared: parking_lot::Mutex<Vec<(String, String)>>,
@@ -5609,6 +5616,8 @@ struct Builder {
     /// Keeps only the working directory's files and builds no image, as Fargate does (else an
     /// image, as Docker).
     tree_only: std::sync::atomic::AtomicBool,
+    /// Closes no network and runs no browser beside a job, as Fargate does.
+    open_only: std::sync::atomic::AtomicBool,
     /// A build that succeeds can't be kept, for what it left.
     unkeepable: std::sync::atomic::AtomicBool,
     build_exit: std::sync::atomic::AtomicI32,
@@ -5619,6 +5628,10 @@ struct Builder {
 impl code_preview::Isolation for Builder {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn can(&self) -> code_preview::Can {
+        let (tree, open) = (self.tree_only.load(Ordering::SeqCst), self.open_only.load(Ordering::SeqCst));
+        code_preview::Can { closed_egress: !open, browser: !open, images: !tree, builds: if tree { code_preview::Keeps::Tree } else { code_preview::Keeps::Image } }
     }
     async fn prepare(&self, job: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
         self.prepared.lock().push((job.name.clone(), job.run.clone()));
@@ -5660,9 +5673,6 @@ impl code_preview::Isolation for Builder {
     fn reach(&self, url: &str) -> String {
         url.to_string()
     }
-    fn keeps_builds(&self) -> code_preview::Keeps {
-        if self.tree_only.load(Ordering::SeqCst) { code_preview::Keeps::Tree } else { code_preview::Keeps::Image }
-    }
     async fn keep_build(&self, _: &str, of: &code_preview::BuildRef) -> anyhow::Result<()> {
         if self.unkeepable.load(Ordering::SeqCst) {
             return Err(code_preview::isolation::Unkeepable("the files are larger than 4096 MiB".into()).into());
@@ -5682,9 +5692,6 @@ impl code_preview::Isolation for Builder {
             self.own_images.lock().push(job.name.clone());
         }
         Ok(())
-    }
-    fn builds_images(&self) -> bool {
-        !self.tree_only.load(Ordering::SeqCst)
     }
     async fn build_image(&self, b: &code_preview::ImageBuild<'_>, tail: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
         tail.lock().push(b"#1 building\n");
@@ -5730,7 +5737,7 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
         }
     });
-    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), image_builds: Default::default(), own_images: Default::default(), dockerfile: Arc::new(parking_lot::Mutex::new("FROM node:22\nCOPY . .\nRUN --mount=type=cache,target=/root/.npm npm ci\nCMD [\"node\", \"app.js\"]\n".into())), job_caches: Default::default(), caches: Default::default(), dropped: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
+    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), image_builds: Default::default(), own_images: Default::default(), dockerfile: Arc::new(parking_lot::Mutex::new("FROM node:22\nCOPY . .\nRUN --mount=type=cache,target=/root/.npm npm ci\nCMD [\"node\", \"app.js\"]\n".into())), job_caches: Default::default(), caches: Default::default(), dropped: Default::default(), tree_only: Default::default(), open_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
     let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees(iso.dockerfile.clone())), e.engine.store.clone());
     rt.attach(&e.engine);
     (rt, iso)
@@ -6265,4 +6272,154 @@ async fn a_forks_preview_asks_no_bot() {
     let listed = a.askable(&a.ana).await;
     assert!(listed["bots"].as_array().unwrap().is_empty() && listed["why"].as_str().is_some_and(|w| w.contains("fork")), "{listed}");
     assert_eq!((a.comments().len(), a.woken()), (0, 0), "nothing posted, nobody woken");
+}
+
+/// `PUT …/settings` with `patch`: its status and what it answered.
+async fn save_rules(e: &Arc<roll_previews::Engine>, project: &str, patch: serde_json::Value) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let req = axum::http::Request::put(format!("/v1/previews/projects/{project}/settings")).header("content-type", "application/json").body(axum::body::Body::from(patch.to_string())).unwrap();
+    let resp = roll_previews::api::router(e.clone()).oneshot(req).await.unwrap();
+    (resp.status().as_u16(), serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap())
+}
+
+/// A rule the runtime can't keep is refused, never ignored (docs/previews.md, "What a runtime can
+/// keep"). Where the isolation closes no network, as Fargate: roll's runtime starts no service
+/// whose code is held to roll's products, whoever asks; saving `egress: "roll"` is a 400 that
+/// names the rule and why, and the rules stay as they were; a preview whose project saved it
+/// earlier doesn't start (nothing deployed, `failed` with the reason, said once in its activity,
+/// not retried into it); and under `egress_forks`' default an approved fork's preview doesn't
+/// start either, while the repo's own change beside it does, the save saying so.
+#[tokio::test]
+async fn closed_egress_is_refused_where_the_runtime_closes_no_network() {
+    use roll_previews::ports::Apps;
+    use roll_previews::settings::EgressRule;
+    let e = env(json!({ "enabled": true }));
+    let (rt, iso) = building(&e).await;
+    iso.open_only.store(true, Ordering::SeqCst);
+    let rules = |egress: EgressRule| roll_previews::Settings { egress, ..roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap() };
+    let said = |id: &str, what: &str| e.engine.store.activity(id).unwrap().into_iter().filter(|a| a.message.contains(what)).count();
+
+    // The runtime, whoever asks: the engine here still takes its backend to close networks, and
+    // deploys a service held to roll. Its container is never made.
+    e.engine.store.put_settings(&e.project, &rules(EgressRule::Roll)).unwrap();
+    e.code.open(change("chg_own", 7));
+    e.engine.pass().await.unwrap();
+    let own = e.engine.store.row_by_change("chg_own").unwrap().unwrap();
+    for _ in 0..2 {
+        let err = rt.wake(&own.id, "web").await.unwrap_err().to_string();
+        assert!(err.contains("can't close a preview's network"), "{err}");
+    }
+    assert!(iso.prepared.lock().is_empty() && iso.created.lock().is_empty(), "no container was made for it");
+    assert_eq!(said(&own.id, "web doesn't start: its code is held to roll's products"), 1, "said once");
+
+    // The engine reads what the runtime can keep: a preview saved that way doesn't start.
+    *e.apps.can.lock() = Some(rt.can(&e.project).await.unwrap());
+    e.code.open(change("chg_new", 8));
+    e.engine.reconverge(&e.project).unwrap();
+    e.engine.pass().await.unwrap();
+    e.engine.reconverge(&e.project).unwrap();
+    e.engine.pass().await.unwrap();
+    let new = e.engine.store.row_by_change("chg_new").unwrap().unwrap();
+    let why = new.error.clone().unwrap_or_default();
+    assert!(new.state == State::Failed && why.starts_with("not started: egress: \"roll\" can't be kept here") && why.contains("(fake) can't close a preview's network"), "{:?} {why}", new.state);
+    assert!(e.apps.deployed.lock().keys().all(|(p, _)| *p != new.id) && e.engine.store.services(&new.id).unwrap().is_empty(), "nothing of it was deployed");
+    assert_eq!((said(&new.id, "not started:"), new.attempts), (1, 0), "said once over two converges, and not retried into it");
+    let own = e.engine.store.row(&own.id).unwrap();
+    assert!(own.state == State::Failed && e.apps.slept.lock().contains(&(own.id.clone(), "web".to_string())), "what ran before is stopped: {:?}", own.state);
+
+    // Saving it is refused, naming the rule and why; what's saved doesn't change.
+    e.engine.store.put_settings(&e.project, &rules(EgressRule::Open)).unwrap();
+    let (status, body) = save_rules(&e.engine, &e.project, json!({ "egress": "roll" })).await;
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(status == 400 && error.starts_with("egress: \"roll\" can't be kept here: this server's runtime (fake) can't close a preview's network"), "{status} {body}");
+    assert_eq!(e.engine.store.settings(&e.project).unwrap().egress, EgressRule::Open);
+
+    // `egress_forks`' default: the repo's own change starts, an approved fork's doesn't, and a
+    // save says so (it isn't refused: every project has the default).
+    let (status, body) = save_rules(&e.engine, &e.project, json!({ "egress_forks": "roll" })).await;
+    assert!(status == 200 && body["warnings"][0].as_str().is_some_and(|w| w.starts_with("egress_forks: \"roll\" can't be kept here") && w.contains("An approved fork's preview doesn't start")), "{status} {body}");
+    e.code.open(ChangeInfo { trusted: false, approved: true, ..change("chg_fork", 9) });
+    e.engine.pass().await.unwrap();
+    let (fork, new) = (e.engine.store.row_by_change("chg_fork").unwrap().unwrap(), e.engine.store.row(&new.id).unwrap());
+    assert!(fork.state == State::Failed && fork.error.as_deref().is_some_and(|w| w.starts_with("not started: egress_forks: \"roll\" can't be kept here")), "{:?} {:?}", fork.state, fork.error);
+    assert!(e.apps.deployed.lock().keys().all(|(p, _)| *p != fork.id), "a fork's code never runs with the internet unasked");
+    assert!(new.state == State::Ready && e.apps.deployed.lock().contains_key(&(new.id.clone(), "web".to_string())), "the repo's own change runs: {:?} {:?}", new.state, new.error);
+
+    // Where the runtime closes a network the same rules save and start.
+    iso.open_only.store(false, Ordering::SeqCst);
+    *e.apps.can.lock() = Some(rt.can(&e.project).await.unwrap());
+    assert_eq!(save_rules(&e.engine, &e.project, json!({ "egress": "roll" })).await.0, 200);
+    e.engine.pass().await.unwrap();
+    let fork = e.engine.store.row(&fork.id).unwrap();
+    assert!(fork.state == State::Ready && fork.error.is_none() && e.apps.deployed.lock().contains_key(&(fork.id.clone(), "web".to_string())), "{:?} {:?}", fork.state, fork.error);
+}
+
+/// A `required` visual review holds no change where no browser runs beside a preview, as on
+/// Fargate: no screenshot could be taken, so the change would wait for good. roll code isn't told
+/// the rule (the project's other rules still hold), the preview's activity says why once and no
+/// screenshot is asked for, and saving the rule is a 400 naming it. Where a browser runs the same
+/// rule holds the change again: what runs the code decides, never the change. Real roll code in
+/// process.
+#[tokio::test]
+async fn a_required_visual_review_holds_nothing_where_no_browser_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let admin = code_control::Caller::Admin;
+    // A service to take a screenshot of, were there a browser.
+    let toml = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" }, "roll.toml": { "content": toml } } }), None).await.unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    // Saved before the rule was refused at save.
+    let rules = json!({ "enabled": true, "notes": "required", "visual_review": "required", "checks": { "screenshot": true } });
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let apps = Arc::new(FakeApps::default());
+    *apps.shot.lock() = Some(b"\x89PNG one".to_vec());
+    let no_browser = roll_previews::ports::Can::of("fargate", code_preview::Can::NOTHING);
+    *apps.can.lock() = Some(no_browser.clone());
+    let engine = roll_previews::Engine::new(config, store.clone(), ws.clone(), source.clone(), Vec::new(), apps.clone(), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source.clone());
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
+    for _ in 0..2 {
+        engine.pass().await.unwrap();
+        engine.tick().await.unwrap();
+    }
+    let p = store.rows(Some(&shop.id)).unwrap().into_iter().find(|r| r.change_id.as_deref() == Some(c.id.as_str())).expect("its preview");
+    assert_eq!((store.row(&p.id).unwrap().state, store.services(&p.id).unwrap().len()), (State::Ready, 1));
+    // Its screenshot run (off the pass) has said why it took nothing.
+    let said = || -> Vec<String> { store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.starts_with("no screenshots: this server's runtime (fargate) runs no browser beside a preview")).collect() };
+    let waited = std::time::Instant::now();
+    while said().is_empty() && waited.elapsed() < std::time::Duration::from_secs(20) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // The visual review holds nothing; the notes rule, which needs no browser, still does.
+    let body = json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe button is cut off" });
+    code.submit_review(&repo, &code.change_or_404(&c.id).unwrap(), &code_control::review::Reviewer::user("bob"), &body, &code_control::review::Origin::ROLL).await.unwrap();
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["notes"], "no review is asked for where none can run");
+    assert!(apps.shots.lock().is_empty(), "no screenshot is asked for");
+    let said = said();
+    assert!(said.len() == 1 && said[0].ends_with("visual_review: \"required\" holds no change here"), "said once: {said:?}");
+
+    // Saving it is refused, naming the rule and why.
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "notes": "required", "checks": { "screenshot": true } })).unwrap()).unwrap();
+    let (status, answer) = save_rules(&engine, &shop.id, json!({ "visual_review": "required" })).await;
+    assert!(status == 400 && answer["error"].as_str().is_some_and(|m| m.starts_with("visual_review: \"required\" can't be kept here: this server's runtime (fargate) runs no browser beside a preview")), "{status} {answer}");
+    assert_eq!(store.settings(&shop.id).unwrap().visual_review, roll_previews::settings::VisualReviewRule::Off);
+
+    // Where a browser runs, the rule saves and holds the change: nothing was let go of.
+    *apps.can.lock() = None;
+    assert_eq!(save_rules(&engine, &shop.id, json!({ "visual_review": "required" })).await.0, 200);
+    engine.pass().await.unwrap();
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes"], "where it can run it holds");
+    // And a runtime that can't be read lets go of nothing either.
+    *apps.can_fails.lock() = true;
+    engine.want(&shop.id);
+    engine.pass().await.unwrap();
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes"], "not read isn't a no");
 }
