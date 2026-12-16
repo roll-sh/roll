@@ -665,10 +665,12 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
     let keyed = match (&s.access, &s.current_of) {
         (Access::Bitmap(q, _), None) => {
             bitmap_at_init(&s.table, q, ctx)?;
-            // (An error deciding (a bound's) isn't raised here: the bitmap's index scans evaluate
-            // their bounds again as it begins, and raise it then.)
-            if let Ok(Some(node)) = dense_bitmap_scan(s, q, raw_need, ctx) {
-                return Ok(node);
+            // (An error deciding (a bound's, a read's, a cancel) is the scan's at its first read,
+            // `FailOnRead`, as the bitmap's index scans would raise it as it begins: not run again.)
+            match dense_bitmap_scan(s, q, raw_need, ctx) {
+                Ok(Some(node)) => return Ok(node),
+                Ok(None) => {}
+                Err(e) => return Ok(Box::new(FailOnRead(Some(e)))),
             }
             let stat = if super::pgstat::scan_counts(ctx) {
                 StatTarget::Fetched(s.table.oid)
