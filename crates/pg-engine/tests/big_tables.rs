@@ -2090,6 +2090,44 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
     });
 }
 
+/// An index scan of a table past the model whose key runs something (an InitPlan:
+/// `deferred_keys`) binds its keys at its first read, before deciding on parallel workers: a
+/// wide range (90% of the rows) reads with workers, a narrow one (20 rows) without, as the
+/// range-size check decides for a scan whose keys were bound as it opened (agent 356's review).
+#[test]
+fn deferred_keys_bind_before_the_parallel_decision() {
+    use pg_engine::exec::scan::PAR_INDEX_WORKERS;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(5000, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(
+            &mut s,
+            "CREATE TABLE pd (id int PRIMARY KEY, v int, t text) WITH (autovacuum_enabled = off);
+             INSERT INTO pd SELECT i, i % 1000, 'w' || i FROM generate_series(1, 20000) i;
+             CREATE INDEX pd_v ON pd (v);
+             CREATE TABLE pz (x int);
+             INSERT INTO pz VALUES (900), (3);
+             ANALYZE pd;
+             ANALYZE pz;
+             SET enable_seqscan = off;
+             SET enable_bitmapscan = off;
+             SET enable_indexonlyscan = off",
+        );
+        let workers = || PAR_INDEX_WORKERS.with(|c| c.get());
+        let wide = "SELECT count(*), sum(id) FROM pd WHERE v < (SELECT max(x) FROM pz)";
+        let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {wide}")).join("\n");
+        assert!(plan.contains("Index Scan using pd_v on pd"), "{plan}");
+        let before = workers();
+        assert_eq!(rows(&mut s, wide).concat(), "[Int8(18000), Int8(179111000)]");
+        assert!(workers() > before, "a wide range bound at its first read reads with workers");
+        let narrow = "SELECT count(*), sum(id) FROM pd WHERE v = (SELECT min(x) FROM pz)";
+        let before = workers();
+        assert_eq!(rows(&mut s, narrow).concat(), "[Int8(20), Int8(190060)]");
+        assert_eq!(workers(), before, "a narrow range bound at its first read takes no workers");
+    });
+}
+
 /// A GiST index scan reads through its search structure only where the structure keys its
 /// conditions, decided as it opens exactly as the search decides (`search::prepare`): a GiST
 /// box scan does (its structure made by a first run, current for the next), a GiST index with
