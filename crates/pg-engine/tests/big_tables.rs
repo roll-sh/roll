@@ -1225,6 +1225,31 @@ fn change_records_case(fold: Option<usize>) {
     assert_eq!(crashed[n], r#"[Text("m 0 0 0 0, t 0 0 0 0")]"#, "pg_stat after a crash");
 }
 
+/// A table created and grown past the model in a transaction still open when another
+/// session's commit takes the estimates: it is left for its own commit (not in the
+/// catalog that commit publishes), and that commit writes its records (`estkeep::take` sets
+/// its shard's bit again).
+#[test]
+fn an_estimate_left_by_one_commit_is_taken_by_its_own() {
+    with_max_versions(2000, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut a = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        let mut b = eng.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut b, "CREATE TABLE kb (id int NOT NULL, v int) WITH (autovacuum_enabled = off);
+             INSERT INTO kb SELECT g, g FROM generate_series(1, 6000) g");
+        run(&mut a, "BEGIN; CREATE TABLE ka (id int NOT NULL, v int) WITH (autovacuum_enabled = off);
+             INSERT INTO ka SELECT g, g FROM generate_series(1, 6000) g");
+        let ka = table_oid(&mut a, "ka");
+        run(&mut b, "UPDATE kb SET v = v + 1 WHERE id % 10 = 0");
+        assert_eq!(estkeep::kept_records(&b.state.db, ka).1, None, "taken before its table was committed");
+        run(&mut a, "COMMIT");
+        assert!(estkeep::kept_records(&a.state.db, ka).1.is_some(), "not taken by its own commit");
+        drop((a, b));
+        eng.shutdown();
+    });
+}
+
 /// One transaction writing two tables too big to model whose estimates are in different
 /// shards (`sizing::Models::of`): its commit writes a change record of each (`estkeep::take`
 /// takes every shard whose bit is set, and only those).
