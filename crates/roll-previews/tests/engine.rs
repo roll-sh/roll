@@ -82,7 +82,8 @@ async fn a_preview_with_no_services_says_so() {
 /// (`build`), started from that (`run`), and ready only once its root page answers. A pnpm
 /// monorepo with an app in each of two folders gets `[[preview.services]]`, one in each, each
 /// rebuilt by a push to the root's lockfile or a workspace package it uses, never by another
-/// app's. One whose `roll.toml` has a `[preview]` gets none.
+/// app's. One whose `roll.toml` has a `[preview]` gets none. One with its own Dockerfile gets
+/// `dockerfile` with the port it exposes, where the runtime builds images, and none elsewhere.
 #[tokio::test]
 async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let dir = tempfile::tempdir().unwrap();
@@ -99,6 +100,7 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
         ("web", json!({ "package.json": { "content": package } })),
         ("api", json!({ "package.json": { "content": package }, "roll.toml": { "content": configured } })),
         ("pn", json!({ "package.json": { "content": package }, "pnpm-lock.yaml": { "content": "lockfileVersion: '9.0'\n" } })),
+        ("img", json!({ "package.json": { "content": package }, "Dockerfile": { "content": "FROM node:22-slim\nCOPY . .\nEXPOSE 4000\nCMD [\"node\", \"server.js\"]\n" } })),
         ("mono", json!({
             "package.json": { "content": r#"{"name": "mono", "private": true}"# },
             "pnpm-workspace.yaml": { "content": "packages:\n  - apps/*\n  - packages/*\n" },
@@ -114,14 +116,23 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     }
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let shop = ws.create("", "shop", "", None).unwrap();
-    for repo in ["acme/web", "acme/api", "acme/pn", "acme/mono"] {
+    for repo in ["acme/web", "acme/api", "acme/pn", "acme/mono", "acme/img"] {
         ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, repo, 0.0, 0.0).unwrap();
     }
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
     let source = roll_previews::code::CodeSource::new(code.clone());
-    let engine = roll_previews::Engine::new(Default::default(), store, ws, source, Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let engine = roll_previews::Engine::new(Default::default(), store, ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
 
+    // A repo with its own Dockerfile: none where the runtime can't build an image, saying why;
+    // where it can, `dockerfile` with the port the file exposes, started by the image's command.
+    let img = |got: &serde_json::Value| got["repos"].as_array().unwrap().iter().find(|r| r["repo"] == "acme/img").cloned().unwrap();
+    let none = img(&engine.suggest(&shop.id).await.unwrap());
+    assert!(none["toml"].is_null() && none["why"].as_str().unwrap().contains("this runtime can't build"), "{none}");
+    source.builds_images(true);
     let got = engine.suggest(&shop.id).await.unwrap();
+    let toml = img(&got)["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the Dockerfile repo: {got}")).to_string();
+    let spec = code_preview::RollToml::parse(&toml).unwrap().preview.expect("a [preview] section");
+    assert_eq!((spec.dockerfile.as_deref(), spec.port, spec.run.as_str(), spec.health.as_deref()), (Some("Dockerfile"), 4000, "", Some("/")), "{toml}");
     let of = |repo: &str| got["repos"].as_array().unwrap().iter().find(|r| r["repo"] == repo).cloned().unwrap();
     let web = of("acme/web");
     let toml = web["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the Next.js repo: {web}"));

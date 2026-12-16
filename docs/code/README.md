@@ -194,9 +194,9 @@ redis = "rdb_…"        # roll Redis database to branch
     `ROLL_CHANGESET`.
   - A preview stops after ten minutes idle.
   - When its change lands or closes, the preview is deleted, along with its data branches.
-  - These previews run one `[preview]`. A monorepo's several services
-    (`[[preview.services]]`, each with its own `dir`) run in a project's previews
-    (docs/previews.md, "`[preview]`").
+  - These previews run one `[preview]`, from an image. A monorepo's several services
+    (`[[preview.services]]`, each with its own `dir`) and a repo's own Dockerfile
+    (`dockerfile`) run in a project's previews (docs/previews.md, "`[preview]`").
 
 ## GitHub
 
