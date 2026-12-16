@@ -377,10 +377,12 @@ fn write_set(dir: &Path, files: &[(&str, &[u8])], access: Access) -> anyhow::Res
     sync_dir(dir)?;
     for e in std::fs::read_dir(dir).with_context(|| fail("listing the files"))?.flatten() {
         let name = e.file_name();
-        if name != version_name && name.to_str().is_some_and(|n| n.starts_with(VERSION_PREFIX)) && e.file_type().is_ok_and(|t| t.is_dir()) {
-            if let Err(x) = std::fs::remove_dir_all(e.path()) {
-                eprintln!("roll secrets agent: removing an old set, {}: {x}", e.path().display());
-            }
+        if name != version_name
+            && name.to_str().is_some_and(|n| n.starts_with(VERSION_PREFIX))
+            && e.file_type().is_ok_and(|t| t.is_dir())
+            && let Err(x) = std::fs::remove_dir_all(e.path())
+        {
+            eprintln!("roll secrets agent: removing an old set, {}: {x}", e.path().display());
         }
     }
     Ok(())
