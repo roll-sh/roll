@@ -355,8 +355,8 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   files are kept the node sends the guard a second line on the same connection, with the same
   token and a presigned PUT for a new key (`roll_fetch::cache::save`: measured first, saved only
   when it grew and fits, one PUT with `If-None-Match: *`). A build of code from outside the repo
-  restores it and is never asked to save it: its guard gets no `--cache` flags, and no URL is
-  signed for it.
+  has no cache: its bundle names none, its `fetch` and its guard get no `--cache` flags, and no
+  URL is signed for it.
 - **Every task ends by itself.** A check's `guard` exits at its deadline (timeout + 11 minutes),
   which stops the task; a preview's `guard` is its proxy and exits once no byte has gone either
   way for the preview's idle time plus two minutes. So a node that dies mid-run leaves nothing

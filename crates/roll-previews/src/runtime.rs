@@ -284,15 +284,44 @@ pub const REQUESTS_KEPT: usize = 200;
 
 const BROWSERS_RETRY: Duration = Duration::from_secs(3600);
 
-/// A repo's cache volume.
+/// The first 16 hex digits of the SHA-256 of `parts`, each ended by a newline: what tells a
+/// cache volume's name apart from one whose readable part reads the same.
+fn name_digest(parts: &[&str]) -> String {
+    use roll_crypto::sha2::Digest as _;
+    let mut h = roll_crypto::sha2::Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update(b"\n");
+    }
+    hex::encode(&h.finalize()[..8])
+}
+
+/// A repo's cache volume: the repo's name as a label, to read, and a digest of its exact name,
+/// so two repos whose names read the same as labels (`acme/web`, `acme-web`) never share one.
 pub fn cache_name(repo: &str) -> String {
+    format!("roll-previews-cache-{}-{}", crate::label_part(repo, 40), name_digest(&[repo]))
+}
+
+/// What a repo's cache volume was named before its name held a digest: no job mounts it any
+/// more, and it goes when the repo's cache does.
+fn old_cache_name(repo: &str) -> String {
     format!("roll-previews-cache-{}", crate::label_part(repo, 40))
 }
 
-/// A repo's package cache as a job takes it. `save`: whether what the job leaves may become the
-/// repo's cache, which only a job of the repo's own code may ([`crate::ports::Target::untrusted`]).
-fn repo_cache(repo: &str, save: bool) -> Cache {
-    Cache { name: cache_name(repo), repo: repo.to_string(), save }
+/// The cache volume of one preview's own, for code from outside its repo: named for the repo and
+/// the preview, under a prefix no repo's volume has.
+pub fn own_cache_name(repo: &str, preview: &str) -> String {
+    format!("roll-previews-own-cache-{}-{}", crate::label_part(repo, 40), name_digest(&[repo, preview]))
+}
+
+/// The cache a preview's jobs take. The repo's own code shares the repo's package cache. Code
+/// from outside the repo ([`crate::ports::Target::untrusted`]) never touches that one, to read
+/// or to write: its preview has a cache of its own, empty at first and gone with the preview.
+fn job_cache(repo: &str, preview: &str, untrusted: bool) -> Cache {
+    match untrusted {
+        true => Cache { name: own_cache_name(repo, preview), repo: None },
+        false => Cache { name: cache_name(repo), repo: Some(repo.to_string()) },
+    }
 }
 
 /// The longest line [`Runtime::timed_lines`] keeps (bytes of its text; a stamp is ~31 more).
@@ -869,11 +898,9 @@ impl Runtime {
             // A service lives while it's visited: on Fargate it stops by itself a little after
             // `sleep_after` without a byte, if this node is gone and can't stop it.
             deadline: t.sleep_after + Duration::from_secs(120),
-            // Package caches shared by every preview of the repo: a second preview installs from
-            // what the first downloaded. A fork's preview installs from it too, and where a
-            // cache is saved from a job (the fleet) leaves nothing in it: what a fork's build
-            // put there is what the repo's own builds would install next.
-            cache: Some(repo_cache(&t.repo, !t.untrusted)),
+            // Package caches shared by every preview of the repo's own code: a second preview
+            // installs from what the first downloaded. A fork's preview has one of its own.
+            cache: Some(job_cache(&t.repo, preview, t.untrusted)),
             // The project limits what its previews' code reaches: the preview's own network.
             network: if t.egress == crate::settings::EgressRule::Roll && self.iso.name() == "docker" { Some(preview_network(preview, self.cfg.networks).await?) } else { None },
             hardened: false,
@@ -3445,11 +3472,20 @@ impl Apps for Runtime {
             }
             let _ = code_preview::docker::docker(&["network", "rm", &network_name(preview)]).await;
         }
-        // The repo's cache goes with its last preview service.
-        if let Ok(Some(svc)) = self.store.services(preview).map(|v| v.into_iter().find(|s| s.name == service))
-            && !self.store.repo_has_other_services(&svc.repo, preview).unwrap_or(true)
+        if let Ok(services) = self.store.services(preview)
+            && let Some(svc) = services.iter().find(|s| s.name == service)
         {
-            self.iso.drop_cache(&repo_cache(&svc.repo, false)).await;
+            // A cache of the preview's own (its code is, or was, from outside the repo) goes
+            // with the preview's last service of the repo.
+            if !services.iter().any(|s| s.name != service && s.repo == svc.repo) {
+                self.iso.drop_cache(&job_cache(&svc.repo, preview, true)).await;
+            }
+            // The repo's cache goes with its last preview service, and with it the volume it had
+            // under its name of before (nothing mounts that one any more).
+            if !self.store.repo_has_other_services(&svc.repo, preview).unwrap_or(true) {
+                self.iso.drop_cache(&job_cache(&svc.repo, preview, false)).await;
+                self.iso.drop_cache(&Cache { name: old_cache_name(&svc.repo), repo: None }).await;
+            }
         }
         Ok(())
     }

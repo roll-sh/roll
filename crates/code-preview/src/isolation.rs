@@ -138,20 +138,20 @@ pub struct KeptBuild {
     pub made_ms: u128,
 }
 
-/// A job's cache ([`Job::cache`]): a repo's package cache, shared by its previews.
+/// A job's cache ([`Job::cache`]): a repo's package cache, shared by the previews of the repo's
+/// own code, or one of a preview's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cache {
-    /// Its name where it's a volume of this node's (Docker).
+    /// Its name where it's a volume of this node's (Docker): one name, one volume.
     pub name: String,
-    /// The repo it's of, exactly: what it's kept by where every node and every project share
-    /// one store (Fargate), so that no two repos ever share one.
-    pub repo: String,
-    /// Whether what the job leaves in it may become the repo's cache: never for code from
-    /// outside the repo (a fork's), which would then choose what the repo's own builds install.
-    /// It's the caller's to say and the isolation's to hold to where a cache is saved (Fargate:
-    /// such a job reads the repo's cache and nothing of its is ever uploaded). A volume
-    /// (Docker) is mounted read-write in every job that has one.
-    pub save: bool,
+    /// The repo whose package cache it is, exactly: what it's kept by where every node and every
+    /// project share one store (Fargate), so that no two repos ever share one.
+    ///
+    /// None: it isn't the repo's. Code from outside the repo (a fork's) never touches the
+    /// repo's cache, to read (it can hold a private registry's packages) or to write (what it
+    /// left there is what the repo's own builds would install next): its preview has a cache of
+    /// its own where one is a volume, and none where caches are kept by repo.
+    pub repo: Option<String>,
 }
 
 /// A cache an isolation keeps outside its jobs ([`Isolation::caches`]).
@@ -284,8 +284,8 @@ pub trait Isolation: Send + Sync {
     /// one that can't be, for what it left, is an [`Unkeepable`].
     ///
     /// Where a cache is saved from a job (Fargate), this is when: after the build's files are
-    /// kept, only for a job whose [`Cache::save`] says so, and whatever becomes of the cache the
-    /// build is kept.
+    /// kept, only for a job with its repo's cache ([`Cache::repo`]), and whatever becomes of the
+    /// cache the build is kept.
     async fn keep_build(&self, _name: &str, _of: &BuildRef) -> anyhow::Result<()> {
         anyhow::bail!("{} keeps no build", self.name())
     }

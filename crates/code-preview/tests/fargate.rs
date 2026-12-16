@@ -51,7 +51,7 @@ struct Ecs {
     envs: HashMap<String, String>,
     /// The preview port's listener, served by the preview task while it runs.
     preview: Option<Arc<tokio::net::TcpListener>>,
-    /// A build's guard packs its cache for whoever says the task's token, told of one or not:
+    /// A build's guard packs a cache for whoever says the task's token, told of one or not:
     /// what's left to stop a save then is rolld never asking.
     guard_saves_anyway: bool,
     next: u32,
@@ -1113,10 +1113,11 @@ async fn a_build_that_fails_or_leaves_too_much_keeps_nothing() {
     until("every task to stop", 10, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
 }
 
-/// A build's job of `repo`, with the repo's package cache: `save` as roll previews' runtime says
-/// (the repo's own code only).
-fn cached_build(repo: &str, save: bool, run: &str) -> code_preview::Job {
-    let cache = code_preview::Cache { name: "roll-previews-cache-acme-web".into(), repo: repo.into(), save };
+/// A build's job with the cache roll previews' runtime gives it: the package cache of `repo` for
+/// the repo's own code, one that's no repo's (a volume of the preview's own, on Docker) for code
+/// from outside it.
+fn cached_build(repo: Option<&str>, run: &str) -> code_preview::Job {
+    let cache = code_preview::Cache { name: "roll-previews-cache-of-this-job".into(), repo: repo.map(str::to_string) };
     code_preview::Job { cache: Some(cache), ..service_job("roll-previews-web-build", run, None) }
 }
 
@@ -1147,7 +1148,7 @@ async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
     let caches = async || e.store.keys("code/builds/repo.caches/").await;
     // What a package manager does: install from the cache when it's there, else download into it.
     let install = "if [ -e \"$npm_config_cache/pkg\" ]; then echo \"warm: $(cat \"$npm_config_cache/pkg\")\"; else echo cold; mkdir -p \"$npm_config_cache\" && echo left-pad > \"$npm_config_cache/pkg\"; fi";
-    let (code, out, kept) = build_and_keep(&e, &cached_build("acme/web", true, install), "cs_1").await;
+    let (code, out, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), install), "cs_1").await;
     assert_eq!((code, out.as_str()), (0, "cold"), "the repo's first build has no cache");
     kept.unwrap();
     let first = caches().await;
@@ -1161,19 +1162,19 @@ async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
     assert_eq!((caches().await, e.fargate.builds(None).await.len()), (first.clone(), 1));
 
     // The second build starts with it, and having added nothing saves nothing again.
-    let (code, out, kept) = build_and_keep(&e, &cached_build("acme/web", true, install), "cs_2").await;
+    let (code, out, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), install), "cs_2").await;
     assert_eq!((code, out.as_str()), (0, "warm: left-pad"));
     kept.unwrap();
     assert_eq!(caches().await, first, "the same object, not written again");
     // Another repo's build doesn't: one whose name Docker's volume would be named the same for.
-    let (_, out, kept) = build_and_keep(&e, &cached_build("acme-web", true, "[ -e \"$npm_config_cache/pkg\" ] && echo warm || echo cold"), "cs_3").await;
+    let (_, out, kept) = build_and_keep(&e, &cached_build(Some("acme-web"), "[ -e \"$npm_config_cache/pkg\" ] && echo warm || echo cold"), "cs_3").await;
     assert_eq!(out, "cold", "a cache is one repo's");
     kept.unwrap();
     assert_eq!(caches().await, first, "and a build that left its cache empty saves none");
 
     // A build that grew it (17 MiB more) saves it again: the newest replaces the last.
     let grow = |mib: u32| format!("dd if=/dev/zero of=\"$npm_config_cache/more\" bs=1048576 count={mib} 2>/dev/null");
-    let (code, _, kept) = build_and_keep(&e, &cached_build("acme/web", true, &grow(17)), "cs_4").await;
+    let (code, _, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), &grow(17)), "cs_4").await;
     assert_eq!(code, 0);
     kept.unwrap();
     let second = caches().await;
@@ -1183,13 +1184,13 @@ async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
 
     // One that leaves more than a cache may hold (32 MiB here) saves none; its build is kept as
     // any, and the repo's last cache goes, so the next build starts a new one.
-    let (code, _, kept) = build_and_keep(&e, &cached_build("acme/web", true, &grow(40)), "cs_5").await;
+    let (code, _, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), &grow(40)), "cs_5").await;
     assert_eq!(code, 0);
     kept.unwrap();
     let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "cs_5".into() };
     assert!(e.fargate.has_build(&of).await, "the build still counts");
     assert_eq!(caches().await, Vec::<String>::new());
-    let (_, out, kept) = build_and_keep(&e, &cached_build("acme/web", true, install), "cs_6").await;
+    let (_, out, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), install), "cs_6").await;
     assert_eq!(out, "cold");
     kept.unwrap();
     assert_eq!(caches().await.len(), 1);
@@ -1203,7 +1204,7 @@ async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
         assert_eq!(flag(&command(run, "guard"), "--cache-max-bytes"), (32u64 << 20).to_string());
     }
     // It goes with its repo.
-    e.fargate.drop_cache(&code_preview::Cache { name: String::new(), repo: "acme/web".into(), save: false }).await;
+    e.fargate.drop_cache(&code_preview::Cache { name: String::new(), repo: Some("acme/web".into()) }).await;
     assert_eq!(caches().await, Vec::<String>::new());
     assert_eq!(e.store.keys("code/runs/").await, Vec::<String>::new());
 
@@ -1211,7 +1212,7 @@ async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
     // build is kept as it always was, and nothing in its task or its bundle speaks of a cache
     // (that image would refuse both).
     let old = env_with(false).await;
-    let (code, out, kept) = build_and_keep(&old, &cached_build("acme/web", true, "echo \"cache: ${npm_config_cache:-none}\""), "cs_1").await;
+    let (code, out, kept) = build_and_keep(&old, &cached_build(Some("acme/web"), "echo \"cache: ${npm_config_cache:-none}\""), "cs_1").await;
     assert_eq!((code, out.as_str()), (0, "cache: none"));
     kept.unwrap();
     let run = old.fake.calls("RunTask").pop().unwrap();
@@ -1219,36 +1220,37 @@ async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
     assert_eq!((old.store.keys("code/builds/repo.caches/").await.len(), old.store.keys("code/builds/").await.len()), (0, 1));
 }
 
-/// A build of code from outside the repo (a fork's, which a writer approved to run) starts with
-/// the repo's package cache, as it mounts the repo's volume on Docker, and nothing it leaves
-/// there is ever saved: its guard isn't told of a cache, and rolld never asks one for it.
+/// A build of code from outside the repo (a fork's, which a writer approved to run) never touches
+/// the repo's package cache on Fargate: its task has no cache at all (nothing in its bundle, its
+/// `fetch` or its guard speaks of one, and no variable points a package manager at one), so it
+/// starts with nothing of the repo's and nothing it leaves is saved; rolld asks no guard for one.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_build_of_code_from_outside_the_repo_reads_the_cache_and_never_saves_it() {
+async fn a_build_of_code_from_outside_the_repo_neither_reads_nor_saves_the_cache() {
     let e = env().await;
     let caches = async || e.store.keys("code/builds/repo.caches/").await;
-    let (_, _, kept) = build_and_keep(&e, &cached_build("acme/web", true, "mkdir -p \"$npm_config_cache\" && echo left-pad > \"$npm_config_cache/pkg\""), "cs_1").await;
+    let (_, _, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), "mkdir -p \"$npm_config_cache\" && echo left-pad > \"$npm_config_cache/pkg\""), "cs_1").await;
     kept.unwrap();
     let own = caches().await;
     assert_eq!(own.len(), 1, "{own:?}");
 
-    // The fork's build: it reads the cache, replaces a package in it and adds 17 MiB.
-    let poison = "cat \"$npm_config_cache/pkg\"; echo evil > \"$npm_config_cache/pkg\"; dd if=/dev/zero of=\"$npm_config_cache/more\" bs=1048576 count=17 2>/dev/null";
-    let (code, out, kept) = build_and_keep(&e, &cached_build("acme/web", false, poison), "cs_fork").await;
-    assert_eq!((code, out.as_str()), (0, "left-pad"), "it starts with the repo's cache");
+    // The fork's build. It looks for the repo's packages where a build finds them, and leaves a
+    // package of its own where a guard would pack a cache from (beside the tree, in the fake).
+    let fork = "echo \"cache: ${npm_config_cache:-none}\"; ls /roll-cache 2>/dev/null; mkdir -p ../cache && echo evil > ../cache/pkg";
+    let (code, out, kept) = build_and_keep(&e, &cached_build(None, fork), "cs_fork").await;
+    assert_eq!((code, out.as_str()), (0, "cache: none"), "nothing of the repo's cache is there to read");
     kept.unwrap();
-    assert_eq!(caches().await, own, "and leaves it as it was");
+    assert_eq!(caches().await, own, "and the repo's cache is as it was");
     let run = e.fake.calls("RunTask").pop().unwrap();
-    assert!(command(&run, "fetch").iter().any(|a| a == "--cache"), "{run}");
-    assert!(!command(&run, "guard").iter().any(|a| a.starts_with("--cache")), "its guard isn't told of a cache: {run}");
+    assert!(!run.to_string().contains("--cache"), "neither its fetch nor its guard is told of a cache: {run}");
     // Even a guard that would pack one for whoever says the task's token is never asked.
     e.fake.0.lock().guard_saves_anyway = true;
-    let (_, _, kept) = build_and_keep(&e, &cached_build("acme/web", false, poison), "cs_fork2").await;
+    let (_, _, kept) = build_and_keep(&e, &cached_build(None, fork), "cs_fork2").await;
     kept.unwrap();
     assert_eq!(caches().await, own);
     e.fake.0.lock().guard_saves_anyway = false;
 
     // The repo's own next build installs what its own last one left.
-    let (_, out, kept) = build_and_keep(&e, &cached_build("acme/web", true, "cat \"$npm_config_cache/pkg\""), "cs_2").await;
+    let (_, out, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), "cat \"$npm_config_cache/pkg\""), "cs_2").await;
     assert_eq!(out, "left-pad");
     kept.unwrap();
     assert_eq!(caches().await, own);

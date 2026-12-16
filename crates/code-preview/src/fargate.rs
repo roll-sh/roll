@@ -53,10 +53,9 @@
 //! - **Saved**: once the build's files are kept, this node sends the guard a second line on the
 //!   same connection, with the same token and a presigned PUT for a key of the cache's own.
 //!   The newest replaces the last.
-//! - **Only the repo's own code saves** ([`crate::isolation::Cache::save`]): the guard of a
-//!   build of code from outside the repo isn't told of a cache, and this node signs no URL and
-//!   sends no line for one. Such a build still starts with the repo's cache, as it mounts the
-//!   repo's volume on Docker.
+//! - **Only the repo's own code has it** ([`crate::isolation::Cache::repo`]): a build of code
+//!   from outside the repo gets no cache here. Nothing in its bundle or its task speaks of one,
+//!   and this node signs no URL and sends no line for one.
 //!
 //! The template says its `fetch` image knows how ([`FETCH_CACHES_LABEL`]), as it does of builds.
 
@@ -315,9 +314,9 @@ struct Prepared {
     keep: bool,
     /// The kept build its tree comes from (its object's key), instead of the bundle.
     files: Option<ObjPath>,
-    /// A build's task that has the repo's package cache: restored into it, and saved from it
-    /// only when [`Cache::save`] says so.
-    cache: Option<Cache>,
+    /// The repo whose package cache a build's task has: restored into it, and saved from it.
+    /// None for any other task, and for a build of code from outside the repo.
+    cache: Option<String>,
 }
 
 /// A task this node started for a job.
@@ -331,9 +330,8 @@ struct Started {
     /// A build's task ([`Prepared::keep`]): the token its guard obeys, and its process's exit
     /// code once it has one.
     build: Option<(String, Option<i32>)>,
-    /// The repo whose package cache its guard saves once the build is kept: none for a task
-    /// without one, and none for a build of code from outside the repo.
-    saves_cache: Option<String>,
+    /// The repo whose package cache its guard saves once the build is kept ([`Prepared::cache`]).
+    cache: Option<String>,
 }
 
 /// Which copy of a template a job runs from.
@@ -884,14 +882,12 @@ impl Fargate {
             _ => vec!["roll-fetch".into(), "deadline".into(), deadline],
         };
         let mut fetch = Self::fetch_command(&url, p.kind.workdir(), None);
-        if let Some(cache) = &p.cache {
+        // Only the task of a build of the repo's own code is told of a cache: any other's
+        // `fetch` restores none, and its guard has nothing to pack one with, whatever it's sent.
+        if p.cache.is_some() {
             fetch.extend(["--cache", CACHE_DIR, "--cache-mark", CACHE_MARK_PATH].map(String::from));
-            // Only the guard of a build of the repo's own code is told of the cache: any other
-            // has nothing to pack one with, whatever it's sent.
-            if cache.save {
-                guard.extend(["--cache", CACHE_DIR, "--cache-stage", CACHE_STAGE_PATH, "--cache-mark", CACHE_MARK_PATH, "--cache-max-bytes"].map(String::from));
-                guard.push(self.cfg.cache_max_bytes.to_string());
-            }
+            guard.extend(["--cache", CACHE_DIR, "--cache-stage", CACHE_STAGE_PATH, "--cache-mark", CACHE_MARK_PATH, "--cache-max-bytes"].map(String::from));
+            guard.push(self.cfg.cache_max_bytes.to_string());
         }
         let containers = vec![
             container_override(FETCH, fetch),
@@ -900,8 +896,7 @@ impl Fargate {
         ];
         let group = format!("roll-{}", p.kind.as_str());
         let arn = self.launch(Launch { name, group: &group, task_def: &p.task_def, spot, cpu: p.cpu, memory: p.memory, disk_gib: None, containers }).await?;
-        let saves_cache = p.cache.as_ref().filter(|c| c.save).map(|c| c.repo.clone());
-        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), saves_cache });
+        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), cache: p.cache.clone() });
         Ok(arn)
     }
 
@@ -1145,15 +1140,15 @@ impl Isolation for Fargate {
         // A build is kept only from a preview's own task, and only where builds are kept.
         let keep = job.keep && job.kind == Kind::Preview && self.keeps_builds() == Keeps::Tree;
         let (template, task_def, cpu, memory) = self.sized(job, if keep { Variant::Build } else { Variant::Run }).await?;
-        // The repo's package cache is a build's task's: restored before `build` (whoever's code
-        // it builds, as Docker mounts the repo's volume in every job), saved after a green one
-        // only when the job may (`Cache::save`).
-        let cache = job.cache.clone().filter(|_| keep && self.keeps_caches());
+        // The repo's package cache is a build's task's, and only a job that has the repo's
+        // (`Cache::repo`: the repo's own code) gets one here: restored before `build`, saved
+        // after a green one. Code from outside the repo builds with none.
+        let cache = job.cache.as_ref().and_then(|c| c.repo.clone()).filter(|_| keep && self.keeps_caches());
         // The cache's variables first: the job's own env wins.
         let mut env: BTreeMap<String, String> = cache.iter().flat_map(|_| CACHE_ENV).map(|(k, v)| (k.to_string(), v.to_string())).collect();
         env.extend(job.env.iter().cloned());
         let from = match &cache {
-            Some(c) => self.cache_files(&c.repo).await,
+            Some(repo) => self.cache_files(repo).await,
             None => None,
         };
         let bundle = format!("{}-{}", job.name, crate::docker::random_suffix());
@@ -1214,7 +1209,7 @@ impl Isolation for Fargate {
                 info!(change = %of.change, service = %of.service, revision = %of.revision, bytes, stored, "kept a preview's build");
                 // The repo's package cache, from a build of the repo's own code only: no URL
                 // is signed and no line sent for any other.
-                if let Some(repo) = &s.saves_cache {
+                if let Some(repo) = &s.cache {
                     self.save_cache(&mut guard, &token, repo).await;
                 }
                 Ok(())
@@ -1254,7 +1249,9 @@ impl Isolation for Fargate {
     }
 
     async fn drop_cache(&self, cache: &Cache) {
-        self.drop_caches(&cache.repo).await;
+        if let Some(repo) = &cache.repo {
+            self.drop_caches(repo).await;
+        }
     }
 
     async fn caches(&self) -> Vec<KeptCache> {

@@ -427,8 +427,8 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
     }
     args.extend(limits(job.memory_mb, job.cpus));
     let mut env: Vec<(String, String)> = Vec::new();
-    // The repo's volume, read-write whoever the job's code is from ([`crate::isolation::Cache::save`]
-    // is for where a cache is saved from a job; docs/previews.md, "Shared images and caches").
+    // The volume the caller named: the repo's for the repo's own code, a preview's own for code
+    // from outside it (docs/previews.md, "Shared images and caches").
     if let Some(cache) = job.cache.as_ref().map(|c| &c.name) {
         ensure_cache(cache).await?;
         args.extend(["--volume".into(), format!("{cache}:{}", crate::isolation::CACHE_DIR)]);
