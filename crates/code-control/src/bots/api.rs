@@ -209,11 +209,17 @@ pub(crate) fn display_with(states: &TurnStates, live: &Value, asking: bool) -> &
     display_of(states.0.as_deref(), states.1.as_ref().map(|(s, r)| (s.as_str(), r.as_deref())), live, asking)
 }
 
-/// A session's display state now (§2.3), as anyone outside its owner sees it.
-pub(crate) fn session_display(code: &Code, id: &str) -> Result<&'static str> {
+/// Read both from the same turns. A question can outlive its turn and still read as needs_you.
+fn session_activity(code: &Code, id: &str) -> Result<(bool, &'static str)> {
     let states = turn_states(code, id)?;
     let asking = super::requests::waiting_for(code, id)?.is_some();
-    Ok(display_with(&states, &super::turn::live_of_session(code, id, false), asking))
+    let live = super::turn::live_of_session(code, id, false);
+    Ok((states.0.is_some(), display_with(&states, &live, asking)))
+}
+
+/// A session's display state now (§2.3), as anyone outside its owner sees it.
+pub(crate) fn session_display(code: &Code, id: &str) -> Result<&'static str> {
+    Ok(session_activity(code, id)?.1)
 }
 
 /// How urgent a display state is, for a bot's own (the most urgent of its open sessions').
@@ -243,9 +249,13 @@ pub(crate) fn bot_activity(code: &Code, bot_id: &str) -> Result<(u64, &'static s
     )?;
     let (mut busy, mut display) = (0, "done");
     for (id, kind) in open {
-        let (active, _) = turn_states(code, &id)?;
-        busy += u64::from(active.is_some());
-        let d = match session_display(code, &id)? {
+        let (active, state) = session_activity(code, &id)?;
+        // A chat can finish between the open-session query and this read.
+        if kind == "chat" && !active {
+            continue;
+        }
+        busy += u64::from(active);
+        let d = match state {
             "needs_you" if kind == "chat" => "thinking",
             d => d,
         };
@@ -650,7 +660,11 @@ pub(crate) fn chat_summary(code: &Code, s: &SessionRow) -> Result<Value> {
         params![s.id, read, s.read_seq],
         |r| r.get(0),
     )?;
-    Ok(json!({ "id": s.id, "display": session_display(code, &s.id)?, "last": last, "unread": unread, "updated_at": s.updated_at, "as_of": as_of }))
+    let (active, display) = session_activity(code, &s.id)?;
+    Ok(json!({
+        "id": s.id, "active": active, "display": display, "last": last,
+        "unread": unread, "updated_at": s.updated_at, "as_of": as_of,
+    }))
 }
 
 /// The caller's chat with `b` (`Chat`, a page of it), or an empty one before their first message.

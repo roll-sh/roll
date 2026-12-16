@@ -26,23 +26,32 @@ const set = (next: Partial<InboxState>) => {
 let users = 0;
 let timer: ReturnType<typeof setInterval> | undefined;
 let reading: Promise<void> | null = null;
+let again = false;
 
-/** Read it again now. */
+/** A refresh requested during a read needs a newer snapshot. Coalesce those into one more read. */
 export function refreshInbox(): Promise<void> {
-  reading ??= import("./bots-api")
-    .then((m) => m.viewerBots.inbox())
-    .then(
-      (items) => set(items === null ? { status: "absent", items: [], error: null } : { status: "ready", items: oldestFirst(items), error: null }),
-      (e: unknown) => set({ status: state.status === "ready" ? "ready" : "error", error: e instanceof Error ? e.message : String(e) }),
-    )
-    .finally(() => {
-      reading = null;
-    });
+  if (reading) again = true;
+  else reading = readInbox();
   return reading;
+}
+
+async function readInbox() {
+  do {
+    again = false;
+    try {
+      const { viewerBots } = await import("./bots-api");
+      const items = await viewerBots.inbox();
+      if (!again) set(items === null ? { status: "absent", items: [], error: null } : { status: "ready", items: oldestFirst(items), error: null });
+    } catch (e) {
+      if (!again) set({ status: state.status === "ready" ? "ready" : "error", error: e instanceof Error ? e.message : String(e) });
+    }
+  } while (again);
+  reading = null;
 }
 
 /** Take an answered item out at once (the page's collapse), before the next read says so. */
 export function dropInboxItem(request: string) {
+  if (reading) again = true;
   set({ items: state.items.filter((i) => i.request.id !== request) });
 }
 /** Put it back (the answer failed, or Undo). */
@@ -68,7 +77,7 @@ export function applyInboxEvent(ev: BotLiveEvent) {
   const item = ev.item;
   const shown = state.items.find((i) => i.request.id === item.request.id);
   if (shown) {
-    if (item.request.state !== "open") return set({ items: state.items.filter((i) => i !== shown) });
+    if (item.request.state !== "open") return dropInboxItem(item.request.id);
     if (JSON.stringify(shown) !== JSON.stringify(item)) set({ items: state.items.map((i) => (i === shown ? item : i)) });
     return;
   }

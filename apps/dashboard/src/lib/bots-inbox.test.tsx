@@ -6,7 +6,7 @@ import type { InboxItem } from "./bots-api";
 const inbox = vi.hoisted(() => vi.fn());
 vi.mock("./bots-api", () => ({ viewerBots: { inbox } }));
 
-const { applyInboxEvent, resetInbox, useInbox } = await import("./bots-inbox");
+const { applyInboxEvent, refreshInbox, resetInbox, useInbox } = await import("./bots-inbox");
 const { emitBot } = await import("./bots-events");
 
 const item = (over: Parameters<typeof request>[0] = {}): InboxItem => ({
@@ -40,6 +40,19 @@ describe("Needs you from the stream", () => {
     inbox.mockResolvedValue([item({ id: "brq_2" })]);
     applyInboxEvent({ type: "bot_request", item: item({ id: "brq_2" }) });
     await vi.waitFor(() => expect(view.result.current.items.map((i) => i.request.id)).toEqual(["brq_2"]));
+    // A read already in flight can miss both the answer and the next question.
+    const stale = Promise.withResolvers<InboxItem[]>();
+    inbox.mockReturnValueOnce(stale.promise).mockResolvedValue([item({ id: "brq_3" })]);
+    const reading = refreshInbox();
+    await vi.waitFor(() => expect(inbox).toHaveBeenCalledTimes(2));
+    act(() => emitBot({ type: "bot_request", item: item({ id: "brq_2", state: "answered" }) }, "acme"));
+    expect(view.result.current.items).toHaveLength(0);
+    await act(async () => {
+      void refreshInbox();
+      stale.resolve([item({ id: "brq_2" })]);
+      await reading;
+    });
+    expect(view.result.current.items.map((i) => i.request.id)).toEqual(["brq_3"]);
     view.unmount();
   });
 });

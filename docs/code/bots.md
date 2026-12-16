@@ -2121,6 +2121,9 @@ Where the build differs from this design, both here and in `http-api.md`:
   characters and each answer 1,500. A chat's thread is titled "@bot with @person". A new
   conversation in a chat that had one gets a branch of its own (`bot/<handle>/<chat>-<turn>`):
   the last conversation's worktree keeps the chat's branch, and git won't check one out twice.
+- `ChatSummary.active` says whether the chat has an unfinished turn and counts toward `Bot.busy`.
+  A turn waiting on a question counts. A question or approval left open after a turn ends
+  still reads as `needs_you` with `active: false`.
 - `ChatSummary.last` is the newest turn's: its report's summary once reported (`bot`), else
   roll's words for an end without one (`roll`), else what was asked (`me` for the person's own,
   `roll` for a schedule's or carry-on's, `asked` and `answered` with `by` for another bot's words,
@@ -2654,8 +2657,11 @@ below Projects; the phone's drawer has it too)
   while it works. Nothing else.
 - A row is a link to the bot's expanded address; a plain click opens the panel instead.
 - It follows the bots live through the owners' one stream each (`useTeamFollow`, held at the
-  document's root so a page change never drops them), reading again only while a stream is down;
-  Needs you stops its own poll while they're live.
+  document's root so a page change never drops them). The roster and Needs you catch up on
+  reconnect and poll only while a stream is down. If the private chat already has the question,
+  the row says "Waiting for your reply" while the inbox catches up. Answering clears the
+  question immediately. The row shows work when a turn resumes. A finished chat's summary
+  keeps a late update from putting it back in the running count.
 
 **B. The teammate panel** (`components/bots/teammate-host.tsx`, `teammate-panel.tsx`,
 `teammate.tsx`; its store `lib/bots-panel.ts`)
@@ -3006,7 +3012,7 @@ export interface Bot {
   chat?: ChatSummary | null;  // the caller's own chat: null before they wrote; absent in a `bot` event not on their stream
 }
 export interface ChatSummary {
-  id: string; display: DisplayState; updated_at: number; as_of: number;
+  id: string; active: boolean; display: DisplayState; updated_at: number; as_of: number;
   last: { text: string; at: number; from: "bot" | "me" | "roll" | "asked" | "answered"; by: string | null } | null; // the first line, plain, ≤ 200 characters; by: the other bot (asked, answered)
   unread: number;             // the bot's finished replies and its requests since the person last read it
 }

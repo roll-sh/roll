@@ -9,7 +9,7 @@ import { PanelLinks, resetTeammatePanel, teammatePanel } from "@/lib/bots-panel"
 import { applyTeamEvent, resetTeam } from "@/lib/bots-team";
 import { M1, machine, mirrored, project, run, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
-import { publicBot, request, session, T0 } from "@/test/bots";
+import { publicBot, request, session, T0, turn } from "@/test/bots";
 import { AgentsSurface } from "./agents-page";
 
 afterEach(() => {
@@ -56,7 +56,7 @@ it("opens the right bot from its sandbox and follows its activity without drawin
     ...rev, id: "bot_guest", handle: "guest", display_name: "Guest", busy: 0, display: "done",
     home: { kind: "machine", id: M1, label: "renamed" },
   };
-  act(() => resetTeam({ status: "ready", owners: ["acme", "elsewhere"], bots: [foreign, guest, rev] }));
+  act(() => resetTeam({ status: "ready", owners: ["ada", "acme", "elsewhere"], bots: [foreign, guest, rev] }));
   const home = () => within(screen.getByRole("group", { name: "Machine renamed" }));
   expect(home().getAllByRole("link", { name: /Chat with/ })).toHaveLength(2);
   expect(home().getByRole("link", { name: "Chat with Guest" })).toBeInTheDocument();
@@ -78,12 +78,33 @@ it("opens the right bot from its sandbox and follows its activity without drawin
   expect(home().queryByRole("link", { name: "Chat with Guest" })).toBeNull();
   expect(screen.queryByText(/A private question/)).toBeNull();
   await userEvent.click(screen.getByRole("tab", { name: "All" }));
+  const active = session({
+    subject: { kind: "chat", id: null, title: "Chat", repo: null, number: null }, as_of: 1000,
+    summary: { id: "bss_1", active: true, display: "thinking", as_of: 1000, updated_at: T0, unread: 0, last: null },
+  });
   act(() => {
     resetInbox({ status: "ready" });
-    applyTeamEvent({ type: "bot", bot: { ...rev, busy: 0, display: "done", updated_at: T0 + 1 } });
+    applyTeamEvent({ type: "bot_session", session: active });
+    applyTeamEvent({ type: "bot_session", session: {
+      ...active, display: "needs_you", waiting_for: "ada", as_of: 1500,
+      turns: [turn({ state: "done", ended_at: T0 + 17, reason: "needs_input" })],
+      requests: [request({ body: "A private question" })],
+      summary: { id: active.id, active: false, display: "needs_you", as_of: 1500, updated_at: T0 + 17, unread: 1, last: null },
+    } });
+  });
+  expect(home().getByText("Needs you")).toBeInTheDocument();
+  expect(screen.queryByText("1 running")).toBeNull();
+  expect(screen.queryByText(/A private question/)).toBeNull();
+  act(() => {
+    applyTeamEvent({ type: "bot", bot: {
+      ...rev, busy: 0, display: "done", updated_at: T0 + 1,
+      chat: { id: active.id, display: "done", as_of: 2000, updated_at: T0 + 1, unread: 0, last: null },
+    } });
     h.client.enqueue({ type: "machine", cursor: 9, machine: { ...box, online: false, sandbox: { ...box.sandbox!, status: "stopped", stopped_reason: "idle" } } });
   });
-  expect(home().queryByText("Working")).toBeNull();
+  expect(home().getAllByText("Wakes when you ask")).toHaveLength(2);
+  act(() => applyTeamEvent({ type: "bot_session", session: active }));
+  expect(screen.queryByText("1 running")).toBeNull();
   expect(home().getByText(/asleep/i)).toBeInTheDocument();
   expect(home().getByRole("link", { name: "Chat with Rev" })).toBeInTheDocument();
   act(() => applyTeamEvent({ type: "bot", bot: { ...rev, home: { ...rev.home, id: other.id }, updated_at: T0 + 2 } }));
