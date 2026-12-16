@@ -2841,6 +2841,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   view is marked, and a click goes to it. Files opens and closes it, remembered in the browser; a
   phone keeps the list.
 
+## Mentions in review threads (#MENTION)
+
+- A review thread's reply, a line comment, a draft's edit and the review's summary offer people as
+  `@` is typed, as the conversation's box does (its list, its keys), people only: a review
+  thread's mention tells the person (their inbox) and summons no bot. The pull request's page gives
+  the box (`ReviewTextBox`); the diff's other pages keep a plain textarea, loading nothing more.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2859,7 +2866,7 @@ Ranked by what a person notices first. The top item is in progress.
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): an update from the page (the files both changed are said since #2797; it needs a store
    operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass; a pending review's drafts kept on a
-   new revision at stale lines; mentions; file-level comments.
+   new revision at stale lines; file-level comments.
 4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
    fork's blame in lockdown.
