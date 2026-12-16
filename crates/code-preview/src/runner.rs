@@ -436,9 +436,9 @@ const STOP_DRAIN: Duration = Duration::from_secs(5);
 /// Longest preparing a check's container (pulling its image, copying the tree in) may take.
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// [`run_check`] on `network` (a preview's own, with no route out) when one is given, with the
-/// flags roll previews' seeds always had (hardening them is roll previews' call). Its whole
-/// output goes to `watch` as it comes, when one is given.
+/// [`run_check`] on `network` (its preview's own: on Docker a job without one is refused), made
+/// as a preview's containers are ([`crate::docker::preview_hardening`]). Its whole output goes to
+/// `watch` as it comes, when one is given.
 pub async fn run_check_on<T: AsRef<Path>>(
     isolation: &Arc<dyn Isolation>,
     spec: &CheckSpec,
@@ -478,6 +478,7 @@ async fn run_job<T: AsRef<Path>>(
         cache: None,
         network,
         hardened,
+        disk_bytes: None,
         keep: false,
         own_image: false,
     };

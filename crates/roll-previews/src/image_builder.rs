@@ -250,20 +250,22 @@ impl Builders {
         anyhow::bail!("couldn't make the image builder's network {name}")
     }
 
-    /// The node's proxy (any host, at its public addresses only), on Docker's default network,
-    /// its way out, with IP forwarding off in it: made again when it isn't running, isn't this
-    /// `egress.js` or wasn't made with these sysctls.
+    /// The node's proxy (any host, at its public addresses only), on the proxies' own network
+    /// ([`code_preview::docker::WAY_OUT`]: no container on it reaches another), its way out, with
+    /// IP forwarding off in it: made again when it isn't running, isn't this `egress.js` or
+    /// wasn't made with these sysctls on that network.
     async fn proxy(&self) -> anyhow::Result<String> {
         use roll_crypto::sha2::{Digest as _, Sha256};
         let name = self.proxy_name()?;
-        // On every builder's network and on Docker's default one: never a router between them
+        // On every builder's network and on its way out: never a router between them
         // ([`crate::runtime::no_forwarding`]). What it's made with is part of its version.
         let sysctls = crate::runtime::no_forwarding();
-        let version = format!("any-{}", hex::encode(&Sha256::digest(format!("{}\n{}", crate::runtime::EGRESS_JS, sysctls.join(" ")).as_bytes())[..8]));
+        let out = code_preview::docker::way_out(self.cfg.networks).await?;
+        let version = format!("any-{}", hex::encode(&Sha256::digest(format!("{}\n{}\n{out}", crate::runtime::EGRESS_JS, sysctls.join(" ")).as_bytes())[..8]));
         let running = docker(&["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"sh.roll.egress\"}}", &name]).await.ok();
         if running.as_deref().map(str::trim) != Some(format!("true {version}").as_str()) {
             code_preview::docker::remove(&name).await;
-            let mut args: Vec<String> = ["run", "-d", "--name", &name, "--label"].map(String::from).to_vec();
+            let mut args: Vec<String> = ["run", "-d", "--name", &name, "--network", out, "--label"].map(String::from).to_vec();
             args.extend([format!("{LABEL}={KIND}"), "--label".into(), format!("sh.roll.egress={version}")]);
             if let Some(l) = home_label() {
                 args.extend(["--label".into(), l]);

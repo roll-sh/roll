@@ -1770,8 +1770,9 @@ no route out, on a /26 of previews' own range (`ROLL_PREVIEWS_NETWORKS`, by defa
 `10.251.0.0/16` and apps' `10.252.0.0/16`). Until 2026-12-02 each took one of Docker's default
 pools, which every network on the host shares and which hold about 30, so a node ran out of
 networks at about 30 such previews, for every product on it
-(`runtime::tests::a_previews_network_takes_a_slash_26_of_its_range`). Its service containers join that network instead of the default bridge and
-publish no port. roll's proxy reaches each one at its address on that network, and a container
+(`runtime::tests::a_previews_network_takes_a_slash_26_of_its_range`). Its service containers join that network and
+publish no port (every preview's do since 2026-12-16, whatever its egress: "A network of its
+own" below). roll's proxy reaches each one at its address on that network, and a container
 reaches roll's products at that network's gateway (`host.docker.internal` points there, not at
 `docker0`). The screenshot run already joins the service's network, so the page's own code
 can't reach out either; it finds the app's port on the container's `sh.roll.code.port` label,
@@ -1803,7 +1804,9 @@ Changing it restarts the services (it's part of what they're deployed with). Liv
 reach (`api.stripe.com`, `*.sentry.io` for its subdomains; at most 20, names only). The
 preview's services then get `HTTPS_PROXY`/`HTTP_PROXY` pointing at its egress proxy: a small
 container (`roll-previews-egress-<id>`, the screenshot image's Node running `egress.js`) on the
-preview's network as `roll-egress` and on Docker's default network. It passes on HTTPS tunnels
+preview's network as `roll-egress` and on the proxies' own network, its way out
+(`roll-previews-way-out`, "A network of its own" below; Docker's default network until
+2026-12-16). It passes on HTTPS tunnels
 and plain HTTP to a listed host on port 443 or 80 only, and refuses anything else with a 403.
 A listed name is the tenant's choice and may point anywhere, so the proxy resolves it itself and
 connects only to a public address, the one it checked (roll-net's `private_ip`: loopback,
@@ -1816,11 +1819,11 @@ hosts per preview and counts the rest (before 2026-11-16 it was connected to: `1
 listed would have reached the metadata service).
 Each pass, what it refused is said in the preview's activity, each host once. Code that ignores
 the variables still can't get out, because the network has no route. The proxy itself is on two
-networks (the preview's and Docker's default one), and a container starts with IP forwarding on,
+networks (the preview's and its way out), and a container starts with IP forwarding on,
 so it's made with forwarding off (`--sysctl net.ipv4.ip_forward=0`, and
 `net.ipv6.conf.all.forwarding=0` where the host has IPv6): a service's code has `NET_RAW` and
-can address a packet to the proxy for anywhere, and the proxy routes none of them on to Docker's
-default network or the host. One made before this is made again at its preview's next start (what
+can address a packet to the proxy for anywhere, and the proxy routes none of them on to its way
+out or the host. One made before this is made again at its preview's next start (what
 it's made with is part of the label it's compared by). The image builds' proxy is made the same
 way ("A repo's own Dockerfile"). A sidecar rather than a
 listener on the host, because containers can't always reach the host (they can't on ai-server:
@@ -1828,6 +1831,115 @@ its firewall), while container to container always works. Changing the list rest
 services, and the proxy goes with the preview's last service. Live: github.com reached through
 it, example.com refused and said in the activity, and a listed `169.254.169.254.nip.io` refused
 as a private address.
+
+### A network of its own
+
+**Security fix (2026-12-16).** Until then only a preview under `egress: "roll"` had a network
+of its own. Every other preview's containers (its services, its builds, its seed, release and
+teardown jobs, roll code's single-container previews) sat on Docker's default `bridge`, where
+traffic between containers is on (`enable_icc: true`, Docker's default and ai-server's). A gap
+review made two containers with previews' flags and each reached the other's unpublished port
+at its bridge address. So one project's preview code could read another project's private
+preview, on branched real data, around roll's gate: no link, no sign-in.
+
+**Decision: every preview gets a bridge network of its own, and nothing of a preview is on the
+default `bridge`.**
+
+- **What it is.** `roll-previews-open-<id>` (a bridge with its route out) or
+  `roll-previews-net-<id>` (`--internal`, as before, when the project limits egress), made with
+  `com.docker.network.bridge.enable_icc=true` said on it: traffic between its own containers is
+  what it's for. Docker forwards nothing from one bridge to another, so another preview's
+  containers are unreachable at their addresses, and its names don't resolve. A preview of an
+  open project has both kinds while a run on a copy of a service is shut in on the closed one.
+- **Its services** talk to each other by name on it, as they did under `"roll"`. They publish
+  no port (before, an open preview's port was published on `127.0.0.1`): roll's proxy reaches
+  each at its address there, and `host.docker.internal` is the network's gateway. A host
+  firewall that let containers reach roll's products by naming `docker0` doesn't cover these
+  bridges: allow previews' range instead.
+- **Enforced where a container is made** (`code-preview/src/docker.rs` `create`): a container
+  of a preview's with no network of its own is refused ("never made on Docker's default
+  network"), never put there. Only a check of roll CI's has none, and it joins the checks'
+  network, where traffic between containers is off.
+- **The subnet is a /26** of previews' range (`ROLL_PREVIEWS_NETWORKS`, `10.253.0.0/16`):
+  61 addresses for a preview's services, their copies, its jobs and its proxy, and
+  `roll_net::subnets`' one size, shared with Postgres and apps. The range holds 1,024, so a
+  node holds about a thousand previews' networks (half that if every one has both kinds),
+  less the image builders' and the proxies' own. A /28 would hold four times as many and not
+  fit a preview with a dozen services; a node that needs more takes a wider range
+  (`10.253.0.0/14` holds 4,096). A sleeping preview keeps its network.
+- **It goes with the preview**: with its last service on the node, and when the preview moves
+  to another node (whose runtime makes its own). What a previous process left is swept once at
+  start: this home's networks, under those two prefixes only, never one a container is on and
+  never one this process made. Nothing of another prefix (`roll-apps-…`, `buildx_…`, another
+  home's) is touched.
+- **The proxies' way out.** A closed preview's egress proxy and the image builds' proxy took
+  their way out on Docker's default network, where any container on the host could have used
+  a preview's proxy, and the keys it swaps in. They take it on `roll-previews-way-out` now: one
+  bridge a host, traffic between its containers off, a /22 of previews' range where one is
+  free. Each is still on two networks, so each is still made with IP forwarding off (above); a
+  proxy made on the default network is made again at its preview's next start.
+- **Hardened as a check is.** A preview's containers are made with
+  `--security-opt no-new-privileges`, `--cap-drop ALL` and back only what an entrypoint
+  running as root needs (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETUID`, `SETGID`,
+  `KILL`) plus `NET_BIND_SERVICE` (nginx's port 80), and `--init`. So no raw sockets (`ping`
+  doesn't work; nor does forging packets on its network), device nodes, `chroot`, file
+  capabilities or audit, and a setuid binary (`sudo`) raises nothing. Two of a check's flags
+  are left off, each because a normal web app would break:
+  - **gVisor (`runsc`)**: it keeps a container's writes in the sandbox's own overlay, so a
+    kept build (`docker commit`) would hold nothing `build` installed and the disk bound below
+    would see none of it, and a server's system calls and network are several times slower in
+    it.
+  - **`--init` under an image's own entrypoint** (a repo's Dockerfile with no `run`): an
+    image with a supervisor of its own (s6-overlay) only starts as process 1.
+- **On Fargate** nothing changes: a task has no network it shares with another preview's.
+
+Measured on ai-server (Docker 29.9, 2026-12-16), in
+`code-preview/tests/docker.rs::a_previews_containers_reach_their_own_and_no_other_previews`:
+two previews, three services. A service read its own preview's other service by name and at
+its address; neither preview read the other's at its bridge address, either way, nor resolved
+its name; each container was on its preview's network only, with nothing published. By hand: a
+container on an open network reached 1.1.1.1 and resolved outside names; two on the way-out
+network couldn't reach each other and each reached 1.1.1.1; the host reached all of them.
+`runtime::tests::an_egress_proxy_takes_its_way_out_off_dockers_default_network` and the image
+build's test check where each proxy is.
+
+### A service's disk
+
+A service's container was held to its memory, CPUs and processes, and nothing held what it
+wrote to its own disk (a build is held: "A repo's own Dockerfile"), so one preview could fill
+the node. Since 2026-12-16 a running service may write `ROLL_PREVIEWS_SERVICE_DISK_GB` to its
+container's writable layer: 10 by default, 0 for no bound. The tree copied in counts, and what
+`build` installed when its build isn't kept as an image; a cache volume doesn't.
+
+Which of two ways holds it is the node's storage driver's:
+
+- **A quota**, where the driver has one: `--storage-opt size=` on Docker's graph drivers
+  `overlay2` (on xfs mounted with `pquota`), `btrfs` and `zfs`. A write past it fails in the
+  container ("No space left on device"), and roll watches nothing. `overlay2` anywhere else
+  refuses the option, so the first container made with it says which the node is: refused
+  with it and made without, the node is watched from then on.
+- **Watched**, everywhere else: on the runtime's tick (15 s, one pass at a time, apart from
+  the idle reaper) each running service's own layer is measured
+  (`docker container inspect --size`), and one past the bound is stopped and marked failed.
+  Its preview's activity says why: "web failed: it wrote 11264 MiB to its container's own
+  disk, more than a preview's service may (10240 MiB); roll stopped it". Its next visit starts
+  it again with an empty layer. It isn't a hard bound: a service writes on between two passes.
+  Docker's containerd image store (`overlayfs`: a new install's default from Docker 29, and
+  ai-server's) is always watched, because it takes `--storage-opt size=` and holds nothing to
+  it, so the option is never passed there.
+
+A frozen service writes nothing and isn't measured. On Fargate a task's disk is its own, not a
+node's.
+
+Measured (2026-12-16): on ai-server's own Docker (29.9, containerd image store on ext4) a
+container made with `size=16M` wrote 64 MiB. On a throwaway Docker 29.10 with `overlay2` on
+ext4 the option was refused ("--storage-opt is supported only for overlay over xfs with
+'pquota' mount option"), and with `overlay2` on xfs mounted with `pquota` the same write
+stopped at 15.9 MiB. `code-preview/tests/docker.rs::a_services_own_disk_is_bounded` takes
+whichever way the node has, and passed against all three: watched on ai-server's, watched after
+the refusal on ext4, and held by the quota on xfs (its write failed in the container).
+`roll-previews/tests/engine.rs::a_service_over_its_disks_bound_is_stopped_saying_why` covers
+the stop.
 
 ### Keys a preview never holds
 
@@ -2977,9 +3089,9 @@ rotation"), `unopened` how many no key here opens.
     given each other's URLs, and those URLs are behind the gate, so a private preview's own
     front end must get through it to its own API. Until 2026-11-29 it couldn't: a page rendered
     on the server got roll's 401 page from `ROLL_PREVIEW_URL_API`, and a page's `fetch` failed
-    at its preflight. A network between a preview's services isn't the way instead: only a
-    preview under `egress: "roll"` has one of its own (the others' containers are on Docker's
-    default bridge, or are separate Fargate tasks), a call around roll's proxy finds a sleeping
+    at its preflight. A network between a preview's services isn't the way instead: on Docker
+    every preview has one of its own, but on the fleet its services are separate Fargate tasks,
+    a call around roll's proxy finds a sleeping
     service asleep, and the URL a service is given is the one its browser code uses too. So
     both ways go through the gate:
     - *One service calling another* sends the preview's key, `ROLL_PREVIEW_KEY`, in the
@@ -5007,8 +5119,8 @@ service's: "Notes on every preview", below).
       the run reaches none of them. Its service and the browser that takes its pictures share one
       network namespace on the preview's internal network (`egress: "roll"` whatever the
       project's), whose resolver answers only the network's own names: another service's address
-      on roll (`api-pr1-shop.preview.roll.sh`) doesn't resolve there, the internet and Docker's
-      default network (where an `"open"` project's services run) are unreachable, and without
+      on roll (`api-pr1-shop.preview.roll.sh`) doesn't resolve there, the internet and the
+      preview's open network (where an `"open"` project's services run) are unreachable, and without
       `ROLL_PREVIEW_KEY` roll's proxy would refuse it anyway. So a page that calls another service
       by the URL it was built with gets an error on the copy, alike on main's and the change's,
       and nothing it does reaches that service's data. Measured on ai-server (2026-12-07): a

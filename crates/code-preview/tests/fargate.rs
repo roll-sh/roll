@@ -934,6 +934,7 @@ async fn a_checks_whole_output_is_read_page_by_page() {
         cache: None,
         network: None,
         hardened: true,
+        disk_bytes: None,
         keep: false,
         own_image: false,
     };
@@ -962,6 +963,7 @@ fn service_job(name: &str, run: &str, port: Option<u16>) -> code_preview::Job {
         cache: None,
         network: None,
         hardened: false,
+        disk_bytes: None,
         keep: port.is_none(),
         own_image: false,
     }
