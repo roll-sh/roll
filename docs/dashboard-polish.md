@@ -2773,7 +2773,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   up the first time it meets roll for that pull request; after that roll's say wins, so a file
   unticked on one computer doesn't come back from another's copy. Tokens and bots keep none.
 
-## The thirtieth review's rest (#REST30)
+## The thirtieth review's rest (#2887)
 
 - A pasted address's branch is found at any depth (`/tree/a/b/c/d/e/f/src`): the refs route answers
   the refs a path starts with at a slash (`GET /refs?within=`, MCP's `list_refs` too), one read in
