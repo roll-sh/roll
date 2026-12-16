@@ -9250,6 +9250,8 @@ impl Ddl<'_, '_> {
                 info(self, format!("index \"{name}\" was reindexed"));
             }
         }
+        // (Built again: its size model laid out from the TOAST table's chunks.)
+        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
         self.save()?;
         Ok(Some("REINDEX".into()))
     }
@@ -9808,6 +9810,9 @@ impl Ddl<'_, '_> {
                 self.cat.put_storage(t);
                 if toast {
                     self.cat.alloc_oid();
+                    if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
+                        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
+                    }
                 }
                 // (The valid indexes' copies built from the rows, under their new oids: the
                 // entries are the index's id's, which the copy keeps. `build_index` lays each
@@ -9826,6 +9831,9 @@ impl Ddl<'_, '_> {
                 let toast_rel = self.cat.index_table(table).map_or(0, |t| t.toast);
                 if toast && toast_rel != 0 {
                     self.cat.new_filenode(toast_rel + 1);
+                    if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
+                        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
+                    }
                     if verbose {
                         info(self, format!("index \"pg_toast_{table}_index\" was reindexed"));
                     }

@@ -1668,6 +1668,13 @@ impl Heap {
         self.keys.get(key)
     }
 
+    /// Whether an index build takes the version at `tid` (heapam_index_build_range_scan:
+    /// every normal tuple but a DEAD one, inserted by an aborted transaction or deleted by one
+    /// no snapshot can still see).
+    pub fn build_takes(&self, tid: Tid, v: &Vis) -> bool {
+        self.tuple(tid).is_some_and(|t| t.status(v) != Htsv::Dead)
+    }
+
     /// The rows whose versions are at `tids` (each version's row: `key_at`): (TID, key), in
     /// the order given; a TID of no normal tuple, or of one with no row, has none.
     pub fn keys_at(&self, tids: &[Tid]) -> Vec<(Tid, Vec<u8>)> {
