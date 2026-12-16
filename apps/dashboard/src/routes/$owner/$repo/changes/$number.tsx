@@ -74,7 +74,7 @@ function ChangeView() {
   // that ends at the head, their lines being the head's).
   const { revisions, more } = useRevisions(c.id, c.revision);
   // Kept in the address; another pull request starts where its address says.
-  const [pick, setPick, pickWaiting] = usePick(c.id);
+  const [pick, setPick, pickWaiting] = usePick(c.id, c.revision);
   const span = pick ? revisionSpan(revisions, pick) : null;
   const part = usePart(repo, span?.from, span?.to);
   const partThreads = useMemo(() => {
