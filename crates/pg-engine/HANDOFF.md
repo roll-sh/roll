@@ -27757,6 +27757,149 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## INTERSECT and EXCEPT read their inputs as they come (agent 361)
+
+cand/a361-36, two commits. The Left item "a sorted INTERSECT or EXCEPT of rows that can differ still has both
+inputs whole" of the section below, and a larger case of the same thing found on the way: a HASHED INTERSECT or
+EXCEPT held both inputs whole, for any type.
+
+**What it was.** PostgreSQL's HashSetOp keeps one row a group of its first input and counts the second
+(nodeSetOp.c); its sorted SetOp reads two Sorts. roll ran both inputs to their end with every row held
+(`exec::collect`) and then built the table or sorted: `SELECT k FROM t INTERSECT SELECT k + 20 FROM t` over
+1,000,000 rows of 40 values held 164 MB where PostgreSQL 18.6 holds 2.6 (306 MB over numerics), and a sorted
+INTERSECT of 600,000 + 600,000 numerics 265 MB at work_mem 4MB. The sorted node that reads two Sorts past
+work_mem (`SortedSetOpNode`) took only types whose equal values are identical, and within work_mem collected
+its second input too.
+
+**What changed.**
+
+- The sorted commit, `exec/nodes.rs` (agent 360's file) and `exec/setop_sorted.rs`: `SortedSetOpNode` takes
+  types that can be equal and differ (numerics, bpchar) and nondeterministic collations too (not composites,
+  nor a SQL function's statement: those go the old way); its keys are typed and under their collations
+  (`sort_keys`: `agg::coll_lt`, as `setop_sorted::Order`'s), so past work_mem both inputs go through the
+  plan's Sorts and the groups are merged, a group's row the first input's first in its Sort's order. Within
+  work_mem the second input is read a row at a time and counted into the first's groups
+  (`setop_sorted::nonunion`, which takes a pull closure): none of its rows is held. EXPLAIN ANALYZE of a
+  sorted INTERSECT / EXCEPT of such types now shows each Sort's rows and figures as 18.6 does (the second
+  input read as far as the first's groups go).
+- The hashed commit, `exec/nodes.rs`: `HashedSetOp`, HashSetOp's table fed a row at a time (a row a group of
+  the first input, both inputs' counts; sized as it is made, so no lookup is kept for later), filled from
+  `SortedSetOpNode::start_hashed` as the inputs are read; an empty first input still leaves the second
+  unread. The groups are given out with their counts (`SortedSetOpNode::counted`: an INTERSECT ALL's or
+  EXCEPT ALL's copies are made as they are asked for, where a vector of them was built). `hashed_setop`, for
+  inputs already collected (composites), runs on the same table.
+- `exec/mod.rs`: `rows_collected_for_test`, the rows `exec::collect` has held and returned on this thread,
+  for the test below (one thread-local add a `collect`).
+
+**Measured.** BENCH "INTERSECT and EXCEPT: a row a group, or two Sorts". Peak anonymous memory over the idle
+server's, MB (verify builds of origin f9455043e6's sources and the candidate's, made alike, two passes;
+PostgreSQL's from its container's cgroup), 1,000,000-row inputs:
+
+| statement | origin | the candidate | PostgreSQL 18.6 |
+|---|---|---|---|
+| hashed INTERSECT, ints of 40 values | 161.6 164.1 | 42.0 42.3 | 3.6 |
+| hashed EXCEPT, the same | 164.5 154.5 | 42.2 42.2 | 2.5 |
+| hashed INTERSECT, numerics of 40 values | 298.6 306.2 | 31.1 30.8 | 3.7 |
+| control: a bare scan of the int table | 40.3 40.0 | 40.4 40.3 |  |
+| control: a bare scan of the numeric table | 29.3 28.9 | 29.2 29.3 |  |
+| sorted INTERSECT, 600,000 + 600,000 numerics, work_mem 256MB | 348.5 335.3 | 203.0 206.4 | 65.9 |
+| the same, 4MB | 267.6 269.6 | 65.5 65.2 | 16.3 |
+| sorted EXCEPT of them, 256MB | 332.9 349.0 | 220.7 214.7 |  |
+| the same, 4MB | 264.4 262.8 | 71.0 74.6 | 16.3 |
+| sorted INTERSECT, 600,000 + 600,000 ints, 256MB | 218.1 218.4 | 157.5 151.2 |  |
+| the same, 4MB | 63.8 70.9 | 69.0 71.4 | 15.0 |
+| control: a plain Sort of 600,000 numerics, 256MB | 151.8 145.3 | 156.3 147.1 |  |
+| the control at 4MB | 58.6 56.9 | 59.4 53.1 |  |
+| a sorted UNION of ints (unchanged path) | 74.3 74.3 | 74.0 74.2 |  |
+| a sorted UNION of numerics at three scales (unchanged path) | 342.4 352.9 | 356.9 356.8 |  |
+
+The hashed forms hold what a bare scan of the table holds; the sorted ones less than two of roll's own Sorts
+of their inputs.
+
+M user instructions a statement, the same builds, two passes:
+
+| statement | origin | the candidate | |
+|---|---|---|---|
+| hashed INTERSECT, ints of 40 values | 5,631.6 5,663.2 | 5,606.6 5,600.9 | level |
+| hashed EXCEPT, the same | 5,623.4 5,629.0 | 5,622.0 5,604.2 | level |
+| hashed INTERSECT, numerics of 40 values | 7,313.7 7,289.6 | 7,251.7 7,310.0 | level |
+| sorted INTERSECT, numerics, work_mem 256MB | 6,283.7 6,283.6 | 6,132.6 6,141.4 | -2.3% |
+| the same, 4MB | 8,216.8 8,210.3 | 9,930.8 9,931.7 | +20.9% |
+| sorted EXCEPT, numerics, 256MB | 6,941.4 6,940.6 | 6,823.2 6,776.4 | -2.0% |
+| the same, 4MB | 8,230.1 8,222.4 | 9,960.7 9,961.2 | +21.1% |
+| sorted INTERSECT, ints, 256MB | 5,356.2 5,267.7 | 5,110.3 5,103.9 | -3.9% |
+| the same, 4MB | 6,429.2 6,428.6 | 6,437.9 6,429.4 | level |
+| UNION of ints under ORDER BY | 5,206.9 5,206.0 | 5,217.4 5,210.6 | level |
+| UNION of numerics at three scales under ORDER BY | 12,728.5 12,658.2 | 12,657.1 12,648.7 | level |
+| UNION of numerics at one scale under ORDER BY | 6,404.4 6,388.6 | 6,345.3 6,346.6 | level |
+| UNION of mostly distinct numerics under ORDER BY | 7,244.3 7,244.2 | 7,245.4 7,244.1 | level |
+| UNION with no ORDER BY | 4,744.9 4,764.3 | 4,745.0 4,741.4 | level |
+| UNION ALL | 5,518.2 5,533.3 | 5,519.0 5,516.0 | level |
+
+**The one cost.** A sorted INTERSECT or EXCEPT past work_mem is 21% dearer than it was (the 4MB numeric
+cells): origin sorted its first input wholly in memory whatever work_mem said, which is the 265 MB above, and
+hashed the second; both now go through Sorts that spill, which is PostgreSQL's plan (a SetOp over two Sorts,
+`external merge`). The second input can't be counted against the first's groups without sorting it or
+holding those groups. Where nothing spills (256MB) the same statement is 2.3% cheaper than origin.
+
+Against PostgreSQL 18.6, a plain dist build of the candidate, two passes:
+
+| statement | the candidate, dist | PostgreSQL 18.6 | |
+|---|---|---|---|
+| hashed INTERSECT, ints of 40 values | 4,928.7 4,915.6 | 1,874.7 1,865.1 | 2.6x |
+| hashed EXCEPT, the same | 4,924.9 4,916.3 | 1,871.4 1,862.0 | 2.6x |
+| hashed INTERSECT, numerics of 40 values | 6,447.9 6,398.0 | 3,356.3 3,352.8 | 1.9x |
+| sorted INTERSECT, numerics, work_mem 256MB | 5,503.4 5,587.6 | 2,289.8 2,277.3 | 2.4x |
+| the same, 4MB | 8,661.6 8,658.7 | 4,667.3 4,645.4 | 1.9x |
+| sorted EXCEPT, numerics, 4MB | 8,642.1 8,640.1 | 3,849.9 3,838.1 | 2.2x |
+| sorted INTERSECT, ints, 4MB | 5,428.2 5,435.0 | 2,575.7 2,566.0 | 2.1x |
+| control: the two scans alone, `SELECT k FROM a361g_t UNION ALL SELECT k + 20 FROM a361g_t` | 3,986.8 3,996.2 | 1,152.3 1,145.0 | 3.5x |
+
+The gaps that are left: roll is at about twice PostgreSQL's instructions on every cell, and the control says
+where most of it is, in the two scans (3,990 M for 1,150: a sequential scan of 1,000,000 four-column rows
+giving one int column; the coordinator has routed it to a scan owner). The set operation itself is about
+30% over PostgreSQL's on the hashed cell (4,922 less the scans' 3,990 against 1,870 less 1,150), and the
+sorted cells carry roll's Sorts (the section below: agent 362's).
+
+**Tests.** `tests/query_spill.rs` `set_operations_read_their_inputs_as_they_come`: nine set operations over
+5,000 and 6,000 rows (hashed INTERSECT, EXCEPT and EXCEPT ALL of ints; hashed and sorted INTERSECT of
+numerics; sorted EXCEPT; sorted INTERSECT ALL and one of ints at work_mem 64kB; a sorted UNION), each with
+PostgreSQL 18.6's row count and at most one row collected. `tests/sql/a361_setop_order.sql`, re-recorded from
+18.6 with two sections: sorted INTERSECT / EXCEPT [ALL] over an ICU-collated column, numerics at several
+scales and a char(6) with trailing spaces, within work_mem and at 64kB (the rows, and EXPLAIN ANALYZE with
+each Sort's rows and Disk); hashed ones (counts, the lengths kept, an INTERSECT ALL's copies, an empty first
+input whose second would divide by zero). Twelve mutants. Nine fail the golden: the six of the sections below
+(the heap's tie rule 18 lines and the unit test, the note not left 48, the Merge Append form read as one Sort
+12, a sorted INTERSECT's input not sorted 36, a group whose rows differ taken for the same 12, the spill
+skipped 12), the sorted node's keys without their collations (6: an ICU column's order past work_mem), a
+hashed one reading its second input though its first is empty (18: the division), a group's copies given out
+once (12: INTERSECT ALL, EXCEPT ALL). Three fail the test: a hashed one's second input collected (6,000 rows
+held), a sorted one's within work_mem (5,000), types that can differ refused by the sorted node (11,000).
+
+**Gates.** Quick-check on ba8e988cbd (the second code commit, on origin d34066d91b): all ok. Clippy: none new
+in the changed files; tests: 497 passed in 10 binaries (big_tables, golden, heap_order_scan, parallel_scan,
+pk_clustered, query_spill, stored_filters, wire, wire_waits and the lib's unit tests), and on the checked
+build, where `HashedSetOp::finish`'s assert (a group ordered once) runs; regress: 51148/51150 units match, 0
+newly differing; isolation: 1647/1648 permutations; pg_dump: 14609 passed. The golden was recorded from
+PostgreSQL 18.6 and equal on its first run. Clippy over every target (test code too), the whole golden suite
+on its own, the mutants, the pair and the dist build ran on the same tree one base earlier (origin
+f9455043e6), before that assert went in. `crash-binary` was not run: left to the train.
+
+**Whose lines.** `exec/nodes.rs`: agent 360's OK on the diff against origin d34066d91b, with the assert it
+asked for.
+
+**Left.**
+
+- A hashed or in-memory set operation over composites, or over a SQL function's statement
+  (`Plan::Context`), still collects both inputs (`SetOpNode::run`).
+- A bare scan of 1,000,000 rows peaks 29 to 40 MB over the idle server in roll (PostgreSQL: 2.5 MB for the
+  whole hashed INTERSECT): the hashed forms are at the scan's figure now, and the scan's is not this node's.
+- The sorted forms hold what roll's Sorts hold (the section below: a Sort's footprint is agent 362's).
+- The plan differences: under a LIMIT, the widths, the Subquery Scan's charge, the form under a Sort with
+  hashing off; a parallel GROUP BY over an ordered index-only scan (18.6: Partial GroupAggregate under the
+  Gather Merge; roll: a Sort over a Partial HashAggregate; agent 352's `a352_ios_runs`); STABLE functions
+  evaluated at planning for selectivity (agent 360's HANDOFF). In that order.
+
 ## A sorted UNION reads its arms into its Sorts: work_mem, then disk (agent 361)
 
 cand/a361-35. The Left item "a sorted form whose groups do hold rows that differ has each arm's rows whole
