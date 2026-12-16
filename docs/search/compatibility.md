@@ -498,7 +498,10 @@ ranked in the README's [Next](README.md#next), item 37.
   actions, a by-query `refresh=true` refused after its writes, a plain `Unauthorized` 401.
   Document and field level security and masked fields (BLAKE2b with
   `plugins.security.compliance.salt`, `::/regex/::replacement` and `::SHA-256`/`::SHA-512`
-  rules; the union over roles) by `os_security_dls.json` (16 steps). Where they restrict an
+  rules; over several roles, the restricting roles' union: a role with `dls`, `fls` or
+  masked fields restricts whatever the user's other roles grant, as OpenSearch does with
+  `plugins.security.dfm_empty_overrides_all` at its default, false, which roll doesn't
+  read) by `os_security_dls.json` (31 steps). Where they restrict an
   index, an update is refused (500 `security_exception` "Update is not supported when FLS or
   DLS or Fieldmasking is activated"; in `_bulk`, every item of the shard request holding the
   update), and an update by query writes back only what the user reads, as Elasticsearch's
