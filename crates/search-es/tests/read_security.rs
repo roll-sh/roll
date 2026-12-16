@@ -1626,6 +1626,68 @@ async fn a_pattern_past_the_bounds_is_refused_and_answered() {
     assert_eq!(call_with(&c, "POST", "/a1/_search", "{}", &link).await.0, 401, "the link's key once its maker is invalidated");
 }
 
+/// Review 6 of #2796, H1 and H3: an aggregation that answers from `_source` reads the source
+/// its reader may see. `significant_text` takes any path of it (`source_fields`), and
+/// `top_hits` under `nested` cuts the nested object out of the root's source: neither hands
+/// a reader a field its role hides. Elasticsearch 9.5.5 answers no buckets and the nested
+/// source without the leaf.
+#[tokio::test]
+async fn an_aggregation_that_reads_the_source_reads_it_as_its_reader_may() {
+    let c = Cluster::in_memory("fls-aggs").await;
+    set_up(&c, &[
+        ("PUT", "/fa", r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"docid":{"type":"keyword"},"title":{"type":"text"},"body":{"type":"text"},"secret":{"type":"keyword"},"secret_n":{"type":"long"},"items":{"type":"nested","properties":{"name":{"type":"keyword"},"price":{"type":"long"}}}}}}"#),
+        ("PUT", "/fa/_doc/1?refresh=true", r#"{"docid":"v1","title":"apple pie","body":"plainone words","secret":"fieldcanary1","secret_n":42424201,"items":[{"name":"vitem","price":31337001}]}"#),
+        ("PUT", "/fa/_doc/2?refresh=true", r#"{"docid":"v2","title":"apple tart","body":"plaintwo words","secret":"fieldcanary2","secret_n":42424202,"items":[{"name":"witem","price":31337002}]}"#),
+        // An exception list, a grant list, and both under a role query.
+        ("PUT", "/_security/role/far", r#"{"indices":[{"names":["fa"],"privileges":["read"],"field_security":{"grant":["*"],"except":["secret*","items.price"]}}]}"#),
+        ("PUT", "/_security/role/fag", r#"{"indices":[{"names":["fa"],"privileges":["read"],"field_security":{"grant":["docid","title","items.name"]}}]}"#),
+        ("PUT", "/_security/role/fad", r#"{"indices":[{"names":["fa"],"privileges":["read"],"query":{"term":{"docid":"v1"}},"field_security":{"grant":["*"],"except":["secret*","items.price"]}}]}"#),
+        ("PUT", "/_security/user/far", r#"{"password":"far-password-1","roles":["far"]}"#),
+        ("PUT", "/_security/user/fag", r#"{"password":"fag-password-1","roles":["fag"]}"#),
+        ("PUT", "/_security/user/fad", r#"{"password":"fad-password-1","roles":["fad"]}"#),
+    ])
+    .await;
+    const HIDDEN: [&str; 3] = ["fieldcanary", "424242", "31337"];
+    let read = |body: &'static str, user: Option<&'static str>| {
+        let c = &c;
+        async move {
+            let (s, v) = call(c, "POST", "/fa/_search", body, user).await;
+            assert_eq!(s, 200, "{user:?} {body}: {}", v.to_json());
+            v.to_json()
+        }
+    };
+    // H1. The paths of `source_fields` are read per document: under a `terms` on a visible
+    // key, each bucket would list its document's hidden values.
+    let significant = r#"{"size":0,"aggs":{"d":{"terms":{"field":"docid"},"aggs":{"x":{"significant_text":{"field":"title","min_doc_count":1,"source_fields":["secret","secret_n","items.price","body"]}}}}}}"#;
+    let whole = read(significant, None).await;
+    assert!(HIDDEN.iter().all(|h| whole.contains(h)) && whole.contains("plainone"), "the operator's answer has every path's values: {whole}");
+    let t = read(significant, Some("far")).await;
+    assert!(!HIDDEN.iter().any(|h| t.contains(h)) && t.contains("plainone"), "under an exception list: the visible path's terms alone: {t}");
+    for user in ["fag", "fad"] {
+        let t = read(significant, Some(user)).await;
+        assert!(!HIDDEN.iter().any(|h| t.contains(h)) && !t.contains("plaintwo"), "{user}: {t}");
+    }
+    // The aggregation's own field, hidden: nothing of it, by the reader's field table.
+    let own = r#"{"size":0,"aggs":{"x":{"significant_text":{"field":"secret","min_doc_count":1}}}}"#;
+    assert!(read(own, None).await.contains("fieldcanary1"));
+    assert!(!read(own, Some("far")).await.contains("fieldcanary"), "a hidden field of its own");
+
+    // H3. A nested hit's source is its slice of the root's, as the reader may see the root.
+    for hits in [
+        r#"{"size":0,"aggs":{"x":{"nested":{"path":"items"},"aggs":{"h":{"top_hits":{"size":3}}}}}}"#,
+        // The request's own source filter names the hidden leaf.
+        r#"{"size":0,"aggs":{"x":{"nested":{"path":"items"},"aggs":{"h":{"top_hits":{"size":3,"_source":["items.name","items.price"]}}}}}}"#,
+    ] {
+        let whole = read(hits, None).await;
+        assert!(whole.contains(r#""price":31337001"#) && whole.contains("witem"), "the operator's nested hits: {whole}");
+        for (user, others) in [("far", true), ("fag", true), ("fad", false)] {
+            let t = read(hits, Some(user)).await;
+            assert!(t.contains(r#""name":"vitem""#) && !t.contains("31337") && !t.contains("price"), "{user}'s nested hits have no hidden leaf: {t}");
+            assert_eq!(t.contains("witem"), others, "{user} reads the other document's items: {t}");
+        }
+    }
+}
+
 /// A role's index names and its field security's fields are Elasticsearch's patterns (9.5.5,
 /// observed; the whole table is `patterns::tests`): `?` is one character, `/…/` a Lucene
 /// regular expression, so an exception written with either hides what it names. A name
