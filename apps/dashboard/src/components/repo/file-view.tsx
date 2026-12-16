@@ -205,7 +205,7 @@ export function FileView({
           </div>
           {rawLink}
         </div>
-        <Media repo={repo} rev={changeset ?? rev} path={path} raw={raw} media={view.media} size={size} />
+        <Media repo={repo} rev={changeset ?? rev} path={path} raw={raw} media={view.media} size={size} open={open} />
       </>,
     );
   }
@@ -264,7 +264,7 @@ export function FileView({
           </div>
           {rawLink}
         </div>
-        <NotebookView notebook={view.notebook} tokens={view.tokens} repo={repo} />
+        <NotebookView notebook={view.notebook} tokens={view.tokens} />
       </>,
     );
   }
@@ -408,7 +408,7 @@ const MEDIA_IN_MEMORY = 64 * 1024 * 1024;
  * address, which serves it inert; where the browser won't load that (a repo only its readers see),
  * read as this viewer and played from memory when it isn't too big, else it says to download it.
  */
-function Media({ repo, rev, path, raw, media, size }: { repo: string; rev: string; path: string; raw: string; media: "video" | "audio"; size: number }) {
+function Media({ repo, rev, path, raw, media, size, open }: { repo: string; rev: string; path: string; raw: string; media: "video" | "audio"; size: number; open: boolean }) {
   const [src, setSrc] = useState(raw);
   const [failed, setFailed] = useState(false);
   const made = useRef<string | null>(null);
@@ -420,16 +420,22 @@ function Media({ repo, rev, path, raw, media, size }: { repo: string; rev: strin
       made.current = null;
     };
   }, [raw]);
+  // The file being shown: a read for another (the page moved on) is dropped when it comes back.
+  const current = useRef(raw);
+  current.current = raw;
   const again = async () => {
-    if (made.current || size > MEDIA_IN_MEMORY) return setFailed(true);
+    // A public repo's address loads for anyone: what failed is the format, which memory won't fix.
+    if (open || made.current || size > MEDIA_IN_MEMORY) return setFailed(true);
+    const asked = raw;
     try {
       const blob = await codeApi.blob(repo, rev, path);
+      if (current.current !== asked) return;
       if (!blob) return setFailed(true);
       const type = MEDIA_TYPES[path.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream";
       made.current = URL.createObjectURL(new Blob([blob.bytes as BlobPart], { type }));
       setSrc(made.current);
     } catch {
-      setFailed(true);
+      if (current.current === asked) setFailed(true);
     }
   };
   // A recording the server's page already failed to load says so before this is listening.
@@ -445,7 +451,7 @@ function Media({ repo, rev, path, raw, media, size }: { repo: string; rev: strin
         <p className="text-[13px] text-subtle">This {media === "video" ? "video" : "recording"} can&apos;t be played here. Download it to play it.</p>
       ) : media === "video" ? (
         // User content from the API: no captions to offer.
-        <video ref={el as React.RefObject<HTMLVideoElement>} src={src} controls preload="metadata" onError={again} aria-label={path} className="max-h-[70vh] max-w-full rounded-lg" />
+        <video ref={el as React.RefObject<HTMLVideoElement>} src={src} controls playsInline preload="metadata" onError={again} aria-label={path} className="max-h-[70vh] max-w-full rounded-lg" />
       ) : (
         <audio ref={el as React.RefObject<HTMLAudioElement>} src={src} controls preload="metadata" onError={again} aria-label={path} className="w-full max-w-xl" />
       )}

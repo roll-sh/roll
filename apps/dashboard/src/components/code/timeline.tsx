@@ -5,7 +5,7 @@ import { changesetHref } from "@/components/repo/paths";
 import type { ChangeEvent } from "@/lib/change-timeline";
 import { shortId } from "@/lib/code-names";
 import { reviewerName } from "@/lib/review";
-import { ago } from "@/lib/time";
+import { ago, formatDateTime } from "@/lib/time";
 
 const icon = "size-3.5 shrink-0";
 const verdicts = { approve: "approved", request_changes: "requested changes", comment: "reviewed" } as const;
@@ -23,7 +23,7 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
       <>
         Revision {e.revision} {e.rebased ? "pushed, rebased" : "pushed"} <span className="font-mono text-[11.5px] text-subtle">{shortId(e.head)}</span>
         {e.summary && <span className="max-w-[28rem] min-w-0 truncate text-fg">{e.summary}</span>}
-        {onShow && (
+        {onShow && e.showable && (
           <button type="button" onClick={() => onShow(e.revision)} className="text-accent hover:underline">
             Show its changes
           </button>
@@ -69,7 +69,12 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
     <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 px-4 text-[12.5px] text-muted">
       {mark}
       {text}
-      <span className="text-subtle">· {ago(e.at, now)}</span>
+      <span className="text-subtle">
+        ·{" "}
+        <time dateTime={new Date(e.at * 1000).toISOString()} title={formatDateTime(e.at)}>
+          {ago(e.at, now)}
+        </time>
+      </span>
     </div>
   );
 }
