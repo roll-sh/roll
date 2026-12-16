@@ -34,7 +34,8 @@ pub struct Named {
     pub every: Option<String>,
     /// Each name (a field's, an object's path, a pattern) with whether every restriction that
     /// names it does so only as a string of a `term` or `terms`: the one use whose literal
-    /// says the field's type ([`super::invariant::pinned`]).
+    /// says the field's type. Nothing reads it now: the exception it decided is withdrawn
+    /// ([`super::invariant`], review 3 of #2796).
     pub names: BTreeMap<String, bool>,
 }
 

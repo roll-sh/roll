@@ -128,16 +128,21 @@ describe("CodeChange: a pending review", () => {
 });
 
 describe("CodeChange: a closed pull request", () => {
-  it("a writer reopens it (GitHub's Reopen)", async () => {
-    api.change.mockResolvedValue(change({ state: "closed", ended_at: T0 }));
+  it("says who closed it, and a writer reopens it (GitHub's Reopen)", async () => {
+    const comments = vi.spyOn(viewerBots, "comments").mockResolvedValue([]);
+    const sessions = vi.spyOn(viewerBots, "sessions").mockResolvedValue([]);
+    api.change.mockResolvedValue(change({ state: "closed", ended_at: T0, ended_by: "grace" }));
     api.reopenChange.mockResolvedValue(change({ state: "open" }));
     render(
       <MarkStateProvider>
         <CodeChange fullName="acme/web" id="7" />
       </MarkStateProvider>,
     );
+    expect(await screen.findByText(/closed this/)).toHaveTextContent("grace closed this");
     await userEvent.click(await screen.findByRole("button", { name: "Reopen pull request" }));
     expect(api.reopenChange).toHaveBeenCalledWith("chg_1");
+    comments.mockRestore();
+    sessions.mockRestore();
   });
 });
 
