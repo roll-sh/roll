@@ -2487,6 +2487,10 @@ impl Runtime {
         if let Some(r) = self.not_running(preview) {
             return r;
         }
+        // Asleep for its project's spent budget: only someone who can write the project starts it.
+        if let Some(r) = self.budget_asleep(preview, service, &req).await {
+            return r;
+        }
         let signed_in = req.extensions().get::<SignedIn>().is_some();
         let mut retried = false;
         let addr = loop {
@@ -3483,6 +3487,36 @@ impl Runtime {
             Unavailable::Starting => self.waking_page(preview, service),
             Unavailable::Failed(e) => self.failed_page(preview, service, &e, signed_in),
         }
+    }
+
+    /// What a visit that would start `service` gets while the preview is asleep for its project's
+    /// spent budget (`budget_action: "sleep"`): the page that says so, never a start. `None` when
+    /// the service is up or starting already, the preview isn't held, or the visitor is signed in
+    /// to roll and can write the project (their visit wakes it, and it stays awake).
+    async fn budget_asleep(&self, preview: &str, service: &str, req: &Request) -> Option<Response> {
+        let up = self.live.lock().get(&(preview.to_string(), service.to_string())).is_some_and(|l| !matches!(*l.phase.borrow(), Phase::Stopped | Phase::Failed(_)));
+        if up {
+            return None;
+        }
+        let user = req.extensions().get::<SignedIn>().map(|u| u.0.clone());
+        let signed_in = user.is_some();
+        let (store, engine, id) = (self.store.clone(), self.engine().ok(), preview.to_string());
+        let starts = tokio::task::spawn_blocking(move || crate::engine::budget::visit_starts(&store, &id, |project| matches!((&user, &engine), (Some(u), Some(e)) if e.may_write(u, project))));
+        if starts.await.unwrap_or(true) {
+            return None;
+        }
+        let mut body = String::from(
+            "<p>The project's preview budget for this month is spent, so its previews sleep until the budget is raised or the month ends.</p>\
+             <p>Someone who can write the project can wake this one from roll. Its owners and admins can raise the budget in the project's preview rules.</p>",
+        );
+        let sheet = match (&self.cfg.dashboard, self.store.row(preview)) {
+            (Some(web), Ok(r)) if signed_in => Some(format!("{}/dashboard/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), crate::visit::encode(&r.project_id))),
+            _ => None,
+        };
+        if let Some(u) = sheet {
+            body.push_str(&format!("<p><a href=\"{}\">Open it in roll</a>.</p>", escape(&u)));
+        }
+        Some(roll_page(StatusCode::SERVICE_UNAVAILABLE, "This preview is asleep", &body))
     }
 
     /// The waking page: the preview's services as they are on this node (the one asked for

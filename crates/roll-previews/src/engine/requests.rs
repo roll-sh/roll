@@ -2654,6 +2654,11 @@ impl Engine {
         if let Some(bytes) = self.over_cap(id, max)? {
             return Err(Error::Conflict(format!("its branches hold {bytes} bytes, over the project's max_bytes ({max}): reset it, or raise max_bytes")));
         }
+        // Asleep for the project's spent budget: a wake is someone who can write the project's
+        // (the route asks that), and it stays awake. In turn with the hold putting it to sleep.
+        let turn = self.budget_turn(id);
+        let _turn = turn.lock().await;
+        self.budget_woken(id, "woken")?;
         self.store.update(id, |row| {
             row.asleep = false;
             row.last_active_at = row.last_active_at.max(0);
