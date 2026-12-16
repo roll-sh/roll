@@ -188,22 +188,17 @@ async fn reply(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Pat
     Ok((StatusCode::CREATED, Json(th)))
 }
 
-async fn edit_comment(State(code): S, caller: Caller, headers: HeaderMap, Path((id, cid)): Path<(String, String)>, B(b): B) -> Result<Json<super::Thread>> {
+async fn edit_comment(State(code): S, caller: Caller, Path((id, cid)): Path<(String, String)>, B(b): B) -> Result<Json<super::Thread>> {
     let (r, _, th) = code.readable_thread(&caller, &id)?;
-    if caller == Caller::Anonymous {
-        return Err(Error::Unauthorized);
-    }
-    let reviewer = code.reviewer(&caller, &headers)?;
+    // Whose it is by the credential alone: a header names an agent to post as, never an owner.
+    let reviewer = Code::own_reviewer(&caller)?;
     let body = b.get("body").and_then(Value::as_str).unwrap_or("");
-    Ok(Json(code.edit_thread_comment(&r, &th, &cid, &reviewer, body)?))
+    Ok(Json(code.edit_thread_comment(&r, &th, &cid, &reviewer, body, !Code::may_decide(&caller, &r))?))
 }
 
-async fn delete_comment(State(code): S, caller: Caller, headers: HeaderMap, Path((id, cid)): Path<(String, String)>) -> Result<StatusCode> {
+async fn delete_comment(State(code): S, caller: Caller, Path((id, cid)): Path<(String, String)>) -> Result<StatusCode> {
     let (r, c, th) = code.readable_thread(&caller, &id)?;
-    if caller == Caller::Anonymous {
-        return Err(Error::Unauthorized);
-    }
-    let reviewer = code.reviewer(&caller, &headers)?;
+    let reviewer = Code::own_reviewer(&caller)?;
     // The repo's admins remove anyone's (a person's call: never an agent's token).
     let admin = Code::permission_on(&caller, &r) == Some(crate::RepoPermission::Admin) && caller.agent().is_none();
     code.delete_thread_comment(&r, &c, &th, &cid, &reviewer, admin)?;
@@ -240,6 +235,12 @@ async fn apply(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Pat
     code.check_write(&caller, &r)?;
     let reviewer = code.reviewer(&caller, &headers)?;
     let comment = b.get("comment").and_then(Value::as_str);
+    // The suggestion as the writer read it (its `updated_at`): edited since, it isn't applied.
+    if let (Some(cid), Some(seen)) = (comment, b.get("seen").and_then(Value::as_i64))
+        && th.comments.iter().find(|x| x.id == cid).is_some_and(|x| x.updated_at != seen)
+    {
+        return Err(Error::Conflict("the suggestion was edited since you read it: read it again".into()));
+    }
     Ok(Json(code.apply_suggestion(&r, &caller, &reviewer, &c, &th, comment).await?))
 }
 

@@ -1350,6 +1350,8 @@ export interface ReviewComment {
   suggestion: string | null;
   /** On comments roll wrote for a finding; null otherwise (and on older servers, absent). */
   finding?: CommentFinding | null;
+  /** On the pull request's host too (posted there, or from there): changed there. */
+  mirrored?: boolean;
   source: ReviewSource;
   /** Its author can't push to the repo (MCP's lockdown withholds it). */
   outside?: boolean;
@@ -2342,8 +2344,9 @@ export function createCodeApi(
     resolveThread: (thread: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/resolve`),
     unresolveThread: (thread: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/unresolve`),
     /** Applies a comment's suggestion (default: the latest) as a new revision of the change. */
-    applySuggestion: (thread: string, comment?: string) =>
-      call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment } : {}),
+    /** `seen`: the comment's `updated_at` as read (edited since: 409, nothing applied). */
+    applySuggestion: (thread: string, comment?: string, seen?: number) =>
+      call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment, ...(seen ? { seen } : {}) } : {}),
     /** Several threads' suggestions as one revision (GitHub's "Add suggestion to batch"). */
     applySuggestions: (change: string, threads: { thread: string; comment?: string }[]) =>
       call<{ change: Change; threads: Thread[] }>("POST", `${ch(change)}/suggestions/apply`, { threads }),

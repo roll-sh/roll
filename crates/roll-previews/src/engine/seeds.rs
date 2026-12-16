@@ -51,6 +51,66 @@ impl Drop for SeedClaimHeld {
     }
 }
 
+/// One thing that keeps `seed.base` from applying, or (a note) changes what its base is keyed by:
+/// what [`Engine::seed_plan`] decides per preview, said for the project as it stands
+/// ([`Engine::seed_base_check`]). `why` is the engine's own reason, `code` and what it's about
+/// for a client's own words.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct SeedBaseStop {
+    pub code: &'static str,
+    /// The data resource it's about (`kind:ref`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// The repo whose previews it holds for (none: every preview of the project).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// The seed input it's about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub why: String,
+}
+
+impl SeedBaseStop {
+    fn new(code: &'static str, why: impl Into<String>) -> Self {
+        SeedBaseStop { code, resource: None, repo: None, path: None, why: why.into() }
+    }
+    fn resource(mut self, key: &str) -> Self {
+        self.resource = Some(key.into());
+        self
+    }
+    fn repo(mut self, repo: &str) -> Self {
+        self.repo = Some(repo.into());
+        self
+    }
+    fn path(mut self, path: &str) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+}
+
+/// What `GET …/projects/{project}/seed-base` answers (docs/previews.md, "Seeded once, branched
+/// many"): whether `seed.base` is set, what would keep the project's previews from branching from
+/// a seeded base as its rules, its canvas and its repos stand now (`stops`), and what its base
+/// would be keyed by that a person may not mean (`notes`). No stops says nothing is known to stop
+/// it, never that a preview will use it: that's decided per preview ([`Engine::seed_plan`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct SeedBaseCheck {
+    pub on: bool,
+    pub stops: Vec<SeedBaseStop>,
+    pub notes: Vec<SeedBaseStop>,
+    /// The project's repos and the default branch's head each was read at (`null`: none).
+    pub repos: Vec<SeedBaseRepo>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct SeedBaseRepo {
+    pub repo: String,
+    pub head: Option<String>,
+}
+
+/// How long the check reads one repo's seed inputs for.
+const SEED_CHECK_READ_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn hash_field(h: &mut roll_crypto::sha2::Sha256, b: &[u8]) {
     use roll_crypto::sha2::Digest as _;
     h.update((b.len() as u64).to_be_bytes());
@@ -76,7 +136,104 @@ fn preview_section(text: &str) -> String {
     out
 }
 
+/// Why a default branch with no head keeps a repo's previews from a seeded base.
+const NO_HEAD: &str = "the default branch's head isn't known here";
+
+/// `data_at` keeps every preview from a seeded base: its data is as of another time.
+fn seed_base_data_at_stop(s: &Settings) -> Option<SeedBaseStop> {
+    s.data_at.is_some().then(|| SeedBaseStop::new("data_at", "its data is as of data_at"))
+}
+
 impl Engine {
+    /// Why a preview's resource `kind:parent`, branched as `mode`, keeps it from a seeded base
+    /// (`None`: it doesn't): a product whose branches can't come from a branch (or that isn't on
+    /// this node), a structure-only or subset branch, or masks with masked bases off
+    /// (`ROLL_PREVIEWS_MASK_BASE_HOURS=0`: there's no masked base to seed on).
+    fn seed_base_resource_stop(&self, s: &Settings, kind: Kind, parent: &str, mode: Mode) -> Option<SeedBaseStop> {
+        let key = format!("{}:{parent}", kind.as_str());
+        if !self.brancher(kind).is_ok_and(|b| b.branches_from_base()) {
+            return Some(SeedBaseStop::new("kind", format!("{key}'s branches can't be branched from a seeded base")).resource(&key));
+        }
+        if mode != Mode::Branch {
+            return Some(SeedBaseStop::new("mode", format!("{key} is branched as {}, not in full", mode.as_str())).resource(&key));
+        }
+        if self.cfg.mask_base_for.is_zero() && s.masking.get(&key).is_some_and(|c| !c.is_empty()) {
+            return Some(SeedBaseStop::new("no_masked_base", format!("{key} is masked and its masked base isn't there to seed on")).resource(&key));
+        }
+        None
+    }
+
+    /// What would keep `project_id`'s previews from branching from a seeded base, as its saved
+    /// rules, its canvas and its repos' default branches stand now (`GET …/seed-base`): each
+    /// decided as [`Self::seed_plan`] decides it for a preview of a trusted change. What only a
+    /// preview decides (its head's seed inputs against the default branch's, data that isn't all
+    /// fresh, a fork's own rules) isn't said: no stops is never "it will apply".
+    pub async fn seed_base_check(&self, project_id: &str) -> crate::Result<SeedBaseCheck> {
+        let project = self.workspace_project(project_id)?;
+        let s = self.store.settings(project_id)?;
+        let off = |stop: SeedBaseStop| Ok(SeedBaseCheck { on: false, stops: vec![stop], notes: Vec::new(), repos: Vec::new() });
+        let Some(seed) = s.seed.as_ref() else { return off(SeedBaseStop::new("no_seed", "no seed is set: seed.base is the seed's (seed.image and seed.run first)")) };
+        if !seed.base {
+            return off(SeedBaseStop::new("off", "seed.base is off: every preview runs the seed on its own data"));
+        }
+        let (mut stops, mut notes) = (Vec::new(), Vec::new());
+        let wanted = super::converge::data_wanted(&project, &s, true);
+        if wanted.is_empty() {
+            stops.push(SeedBaseStop::new("no_data", "its previews branch no data (no data resource on its canvas that the rules don't skip), so there's nothing to seed a base of"));
+        }
+        stops.extend(wanted.iter().filter_map(|(kind, parent, mode)| self.seed_base_resource_stop(&s, *kind, parent, *mode)));
+        stops.extend(seed_base_data_at_stop(&s));
+        // Its repos, as its previews are discovered: each one's previews read the seed's inputs
+        // at its own default branch's head.
+        let mut repos = Vec::new();
+        for repo in project.resources.iter().filter(|x| x.kind == roll_workspace::Kind::Repo && self.workspace.trusts(&project, x.kind, &x.r#ref)).map(|x| &x.r#ref) {
+            let unread = |e: String| SeedBaseStop::new("unread", format!("{repo}'s default branch couldn't be read ({e}), so what its previews would do isn't known")).repo(repo);
+            let head = match self.source.head(repo, None).await {
+                Ok(Some(head)) => head,
+                Ok(None) => {
+                    stops.push(SeedBaseStop::new("no_head", NO_HEAD).repo(repo));
+                    repos.push(SeedBaseRepo { repo: repo.clone(), head: None });
+                    continue;
+                }
+                Err(e) => {
+                    notes.push(unread(format!("{e:#}")));
+                    continue;
+                }
+            };
+            match tokio::time::timeout(SEED_CHECK_READ_FOR, self.seed_input_notes(repo, &head, seed)).await {
+                Ok(Ok(found)) => notes.extend(found),
+                Ok(Err(e)) => notes.push(unread(format!("{e:#}"))),
+                Err(_) => notes.push(unread(format!("its seed inputs weren't read within {} s", SEED_CHECK_READ_FOR.as_secs()))),
+            }
+            repos.push(SeedBaseRepo { repo: repo.clone(), head: Some(head) });
+        }
+        Ok(SeedBaseCheck { on: true, stops, notes, repos })
+    }
+
+    /// What `seed`'s base would be keyed by at `revision` of `repo` that a person may not mean,
+    /// read as [`Self::seed_inputs`] reads it: an input that isn't a file there (or is over
+    /// [`SEED_INPUT_MAX`]) counts as absent, and a seed that names none in a repo whose
+    /// `roll.toml` has no `[preview]` section is keyed by its image and command alone.
+    async fn seed_input_notes(&self, repo: &str, revision: &str, seed: &crate::settings::Seed) -> anyhow::Result<Vec<SeedBaseStop>> {
+        let mut notes = Vec::new();
+        if seed.inputs.is_empty() {
+            let text = self.source.file_at(repo, revision, "roll.toml", 1 << 20).await?;
+            if text.is_none_or(|t| preview_section(&String::from_utf8_lossy(&t)).is_empty()) {
+                notes.push(SeedBaseStop::new("no_inputs", format!("seed.inputs names no file and {repo}'s roll.toml has no [preview] section at its default branch's head: the base is keyed by the seed's image and command alone, so a change to what the seed reads makes no new one")).repo(repo));
+            }
+            return Ok(notes);
+        }
+        let mut paths = seed.inputs.clone();
+        paths.sort();
+        paths.dedup();
+        for p in &paths {
+            if self.source.file_at(repo, revision, p, SEED_INPUT_MAX).await?.is_none() {
+                notes.push(SeedBaseStop::new("input_missing", format!("{p} isn't a file of {} MiB or less at {repo}'s default branch's head: it counts as absent, so the base isn't keyed by what it holds", SEED_INPUT_MAX >> 20)).repo(repo).path(p));
+            }
+        }
+        Ok(notes)
+    }
+
     /// What `seed`'s inputs digest to at `revision` of `repo`: its image and command, and each
     /// file it names (`seed.inputs`), or, naming none, the repo's `roll.toml` `[preview]` section.
     pub(super) async fn seed_inputs(&self, repo: &str, revision: &str, seed: &crate::settings::Seed) -> anyhow::Result<String> {
@@ -124,18 +281,14 @@ impl Engine {
             Ok(SeedPlan::Own)
         };
         for res in &resources {
-            let key = format!("{}:{}", res.kind.as_str(), res.parent);
-            if !self.brancher(res.kind).is_ok_and(|b| b.branches_from_base()) {
-                return own(format!("{key}'s branches can't be branched from a seeded base"));
-            }
-            if res.mode != Mode::Branch {
-                return own(format!("{key} is branched as {}, not in full", res.mode.as_str()));
+            if let Some(stop) = self.seed_base_resource_stop(s, res.kind, &res.parent, res.mode) {
+                return own(stop.why);
             }
         }
-        if s.data_at.is_some() {
-            return own("its data is as of data_at".into());
+        if let Some(stop) = seed_base_data_at_stop(s) {
+            return own(stop.why);
         }
-        let Some(revision) = self.source.head(&r.repo, None).await? else { return own("the default branch's head isn't known here".into()) };
+        let Some(revision) = self.source.head(&r.repo, None).await? else { return own(NO_HEAD.into()) };
         let inputs = self.seed_inputs(&r.repo, &revision, seed).await?;
         if revision != r.build() {
             let named: Vec<&str> = if seed.inputs.is_empty() { vec!["roll.toml"] } else { seed.inputs.iter().map(String::as_str).collect() };
