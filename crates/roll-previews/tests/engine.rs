@@ -5533,7 +5533,7 @@ async fn code_from_outside_the_repo_never_gets_the_repos_package_cache() {
 
     // The fork's cache goes with its preview; the repo's stays while a preview of the repo does.
     rt.remove(&fork.id, "web").await.unwrap();
-    assert_eq!(*iso.dropped.lock(), [forks.clone()]);
+    assert_eq!(*iso.dropped.lock(), vec![forks.clone()]);
     // The repo's goes with its last preview's service, and what it was named before with it.
     e.code.edit("chg_pf", |c| c.open = false);
     e.engine.pass().await.unwrap();
@@ -5541,7 +5541,7 @@ async fn code_from_outside_the_repo_never_gets_the_repos_package_cache() {
     rt.remove(&ours.id, "web").await.unwrap();
     let old = code_preview::Cache { name: "roll-previews-cache-acme-web".into(), repo: None };
     let ours_own = code_preview::Cache { name: own_cache_name("acme/web", &ours.id), repo: None };
-    assert_eq!(*iso.dropped.lock(), [forks, ours_own, repos, old]);
+    assert_eq!(*iso.dropped.lock(), vec![forks, ours_own, repos, old]);
 }
 
 /// Where repos' package caches take room of their own (the fleet) they're swept with the builds:
