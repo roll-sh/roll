@@ -1790,6 +1790,10 @@ async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() 
         let t = v.to_json();
         assert!(s == 200 && total(&v) == Some(hits) && !t.contains("fieldcanary"), "{body}: {s} {t}");
     }
+    for (script, value) in [("doc['secret'].size()", "[0]"), ("params._fields['secret'].value", "[null]"), ("doc.containsKey('secret')", "[true]")] {
+        let (s, v) = call(&c, "POST", "/fr6/_search", &format!(r#"{{"size":1,"_source":false,"script_fields":{{"x":{{"script":"{script}"}}}}}}"#), X).await;
+        assert!(s == 200 && v.to_json().contains(&format!(r#""x":{value}"#)), "{script}: {s} {}", v.to_json());
+    }
     // Its one value is asked for where there is none: Elasticsearch's 400, never a value.
     let (s, v) = search(r#"{"_source":false,"script_fields":{"x":{"script":"doc['secret'].value"}}}"#, X).await;
     assert!(s == 400 && v.to_json().contains("A document doesn't have a value for a field!"), "{s} {}", v.to_json());
