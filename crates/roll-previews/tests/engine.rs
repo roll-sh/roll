@@ -5980,8 +5980,13 @@ impl Asking {
 #[tokio::test]
 async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     let a = Asking::new().await;
-    // A value the preview's services hold: what its logs hide.
-    a.engine.store.update_vars(&a.preview, |v| Ok(v.insert("API_KEY".into(), "s3cr3t-value-123".into())).map(|_| ())).unwrap();
+    // Values the preview's services hold, its own id among them: what its logs hide.
+    a.engine.store.update_vars(&a.preview, |v| {
+        v.insert("API_KEY".into(), "s3cr3t-value-123".into());
+        v.insert("PREVIEW".into(), a.preview.clone());
+        Ok(())
+    })
+    .unwrap();
     let bots = a.askable(&a.ana).await;
     assert_eq!((bots["bots"][0]["name"].as_str(), bots["bots"].as_array().map(Vec::len)), (Some("rev"), Some(1)), "roll code's own mention list: {bots}");
 
@@ -6020,6 +6025,7 @@ async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     let body = &said.last().unwrap().1;
     assert!(body.starts_with("@rev this change's preview failed: can you look?") && body.contains("web: build exited 1"), "{body}");
     assert!(!body.contains("s3cr3t-value-123"), "masked: {body}");
+    assert!(body.contains(&format!("https://api.roll.test/v1/previews/{}/logs", a.preview)), "its links are roll's own, whole: {body}");
     assert_eq!(a.code.db.sql().query_row("SELECT COUNT(DISTINCT bot_id) FROM bot_inbox", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap(), 1, "its output's `@lint` names nobody");
 }
 

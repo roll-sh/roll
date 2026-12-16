@@ -5673,10 +5673,13 @@ service's: "Notes on every preview", below).
       the preview's logs. They're for the people reading the change, and for a bot only where
       its own rights open them.
 
-    Everything roll adds is masked as the preview's logs are (`Engine::mask_text`: its secrets,
-    variables and branches' credentials), and an ask whose masks can't be read fails rather than
-    say it unmasked. What it holds is what the asker reads themselves: the note is a review on
-    their change, and the error and the logs are the preview's read routes.
+    What roll takes from the preview (a note's words and place, a failure's lines) is masked as
+    the preview's logs are (`Engine::mask_text`: its secrets, variables and branches'
+    credentials), and an ask whose masks can't be read fails rather than say it unmasked. The
+    links are roll's own ids and stay whole (a preview's id is among what its logs hide, so a
+    mask over them would only break them). What the comment holds is what the asker reads
+    themselves: the note is a review on their change, and the error and the logs are the
+    preview's read routes.
   - **A fork's preview asks no bot** (403, and its list is empty with why). Everything such a
     preview shows and prints (its pages, its logs, its error, a replay of its pages) is what code
     from outside the repo wrote, and the comment would hand it to a bot as the words of a person
