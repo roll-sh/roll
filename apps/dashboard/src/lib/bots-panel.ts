@@ -176,8 +176,9 @@ export function useDocked(pathname: string): boolean {
   return s.open && !!s.view && !isExpandedPage(pathname);
 }
 
-/** The room a frame makes for the docked panel (its 460 px and the 8 px gap), growing with its slide. */
-export const ROOM = 468;
+/** The dock and the space beside the page share a width, even during a drag. */
+export const DEFAULT_PANEL_WIDTH = 540;
+export const ROOM = `calc(var(--teammate-width, ${DEFAULT_PANEL_WIDTH}px) + 8px)`;
 
 export const shellPresence = {
   subscribe(l: () => void) {

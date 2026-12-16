@@ -262,6 +262,21 @@ async fn threads_suggestions_and_carry_forward() {
     let r = ok(&t.a, "POST", &format!("/v1/code/threads/{}/comments", plain["id"].as_str().unwrap()), Some(json!({ "body": "because" })), Some(&t.fixer), &[]).await;
     assert_eq!(r["comments"].as_array().unwrap().len(), 2);
     assert_eq!(r["comments"][1]["author"]["name"], "fixer");
+    // Its author edits it (GitHub's); nobody else does, and an admin deletes it.
+    let pid = plain["id"].as_str().unwrap().to_string();
+    let cm = format!("/v1/code/threads/{pid}/comments/{}", r["comments"][1]["id"].as_str().unwrap());
+    let v = ok(&t.a, "PATCH", &cm, Some(json!({ "body": "because it is" })), Some(&t.fixer), &[]).await;
+    assert_eq!(v["comments"][1]["body"], "because it is");
+    assert_eq!(call(&t.a, "PATCH", &cm, Some(json!({ "body": "mine now" })), Some(&t.mallory), &[]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&t.a, "DELETE", &cm, None, Some(&t.mallory), &[]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&t.a, "DELETE", &cm, None, Some(&t.acme), &[]).await.0, StatusCode::NO_CONTENT);
+    let v = ok(&t.a, "GET", &format!("/v1/code/threads/{pid}"), None, None, &[]).await;
+    assert_eq!(v["comments"].as_array().unwrap().len(), 1, "{v}");
+    // A thread's only comment deleted: the thread is gone, and holds nothing open.
+    let (_, lone) = th(json!({ "path": "notes.txt", "line": 3, "body": "oops" })).await;
+    let lone_cm = format!("/v1/code/threads/{}/comments/{}", lone["id"].as_str().unwrap(), lone["comments"][0]["id"].as_str().unwrap());
+    assert_eq!(call(&t.a, "DELETE", &lone_cm, None, Some(ROOT), &[]).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(ok(&t.a, "GET", &format!("/v1/code/changes/{id}/threads"), None, None, &[]).await.as_array().unwrap().len(), 4);
     settings(&t, json!({ "require_resolved_threads": true })).await;
     let c = get_change(&t, &id).await;
     assert_eq!(kinds(&c), vec!["unresolved_threads"]);
@@ -1402,6 +1417,10 @@ async fn every_review_route_answers_every_status() {
         ("POST", format!("/v1/code/threads/{pt}/comments"), Some(json!({ "body": "x" })), anon, none, C::UNAUTHORIZED),
         ("POST", format!("/v1/code/threads/{qt}/comments"), Some(json!({ "body": "x" })), mallory, none, C::NOT_FOUND),
         ("POST", s("/v1/code/threads/th_nope/comments"), Some(json!({ "body": "x" })), root, none, C::NOT_FOUND),
+        ("PATCH", format!("/v1/code/threads/{pt}/comments/cm_nope"), Some(json!({ "body": "x" })), anon, none, C::UNAUTHORIZED),
+        ("PATCH", format!("/v1/code/threads/{pt}/comments/cm_nope"), Some(json!({ "body": "x" })), root, none, C::NOT_FOUND),
+        ("DELETE", format!("/v1/code/threads/{qt}/comments/cm_nope"), None, mallory, none, C::NOT_FOUND),
+        ("DELETE", format!("/v1/code/threads/{pt}/comments/cm_nope"), None, anon, none, C::UNAUTHORIZED),
         // POST /v1/code/threads/{id}/resolve and /unresolve
         ("POST", format!("/v1/code/threads/{pt}/resolve"), None, acme, none, C::OK),
         ("POST", format!("/v1/code/threads/{pt}/resolve"), None, anon, none, C::UNAUTHORIZED),

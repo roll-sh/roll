@@ -376,6 +376,31 @@ pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral:
     roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), environment: Some(environment), ..Default::default() }
 }
 
+/// What a request that changes the code production runs brings to [`Apps::check_production_code`]
+/// (review 30, finding 1): whether its session is fresh (`api::need_fresh`), whether it may also
+/// `reveal` on a resource (`Grant::allows`, a person's own token within their session too), and who
+/// asks roll secrets.
+pub struct ProductionCode<'a> {
+    pub fresh: Result<()>,
+    pub reveals: &'a (dyn Fn(&roll_auth::scope::Resource) -> bool + Send + Sync),
+    pub who: integrations::Asker<'a>,
+}
+
+/// Whether a service's settings, changed from `was` to `now`, run code in production that wasn't
+/// there (review 30, finding 1): another source, another build (but for when it runs or on what
+/// size: `watch`, `timeout_s`, `size`, `spa`), another start, pre-deploy or health command, or a
+/// schedule's command or a sidecar that wasn't there. `preview_seed` and `teardown` run only in
+/// previews. Removing one runs nothing new.
+fn runs_new_code(was: &ServiceRow, now: &ServiceRow) -> bool {
+    let build = |b: &Build| Build { watch: None, timeout_s: None, size: None, spa: None, ..b.clone() };
+    let (a, b) = (&was.run, &now.run);
+    was.source != now.source
+        || build(&was.build) != build(&now.build)
+        || (&a.start, &a.pre_deploy, &a.health_command) != (&b.start, &b.pre_deploy, &b.health_command)
+        || b.schedules.iter().any(|s| !s.command.is_empty() && !a.schedules.iter().any(|o| o.command == s.command))
+        || b.sidecars.iter().any(|s| !a.sidecars.contains(s))
+}
+
 /// What a same-environment `roll://` reference nobody is bound to says at `now`, in a deploy's
 /// log and the environment's notices while it still resolves, and as its refusal from `until`
 /// (unix ms) on.
@@ -2091,11 +2116,12 @@ impl Apps {
         Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral })
     }
 
-    pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>) -> Result<Service> {
+    pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>, gate: ProductionCode<'_>) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?.clone();
         only_fields(&o, &["name", "source", "build", "run"])?;
         let sid = id.to_string();
         let mut row = self.db(move |s| s.service(&sid)).await?;
+        let was = row.clone();
         // The settings as the service's GET shows them (they hold no secret: its logins and
         // variables have routes of their own).
         let settings = |r: &ServiceRow| json!({ "name": r.name, "source": r.source, "build": r.build, "run": r.run });
@@ -2148,6 +2174,14 @@ impl Apps {
             let sid = id.to_string();
             if let Some(e) = self.db(move |s| s.environments(&sid)).await?.into_iter().find(|e| e.checks.iter().any(|c| c.tcp != row.run.tcp)) {
                 return Err(Error::Conflict(format!("{}'s uptime checks are {} checks: remove them (checks: null) or make them {} checks first", e.name, if was_tcp { "TCP" } else { "HTTP" }, if was_tcp { "HTTP" } else { "TCP" })));
+            }
+        }
+        // What production runs is the service's settings at the head of its branch: changing that
+        // code asks what running code of one's choosing there asks (review 30, finding 1).
+        if runs_new_code(&was, &row) {
+            let sid = id.to_string();
+            if self.db(move |s| s.environment_if(&sid, model::PRODUCTION)).await?.is_some() {
+                self.check_production_code(&row.project, id, gate).await?;
             }
         }
         let r = row.clone();
@@ -3297,10 +3331,7 @@ impl Apps {
                 if !(1..=100).contains(&m.percent) || m.environment == env {
                     return Err(Error::BadRequest("mirror is {environment: another environment, percent: 1–100}".into()));
                 }
-                let (sid, other) = (service.to_string(), m.environment.clone());
-                if self.db(move |s| s.environment(&sid, &other)).await.is_err() {
-                    return Err(Error::BadRequest(format!("mirror: this service has no environment {}", m.environment)));
-                }
+                self.check_split_target(service, env, &m.environment, "mirror").await?;
                 Some(Some(m))
             }
         };
@@ -3326,10 +3357,7 @@ impl Apps {
                 if sp.environment == env {
                     return Err(Error::BadRequest("split.environment is another environment".into()));
                 }
-                let (sid, other) = (service.to_string(), sp.environment.clone());
-                if self.db(move |s| s.environment(&sid, &other)).await.is_err() {
-                    return Err(Error::BadRequest(format!("split: this service has no environment {}", sp.environment)));
-                }
+                self.check_split_target(service, env, &sp.environment, "split").await?;
                 Some(Some(sp))
             }
         };
@@ -5296,6 +5324,33 @@ impl Apps {
         }
     }
 
+    /// A `mirror`'s or `split`'s target: another environment of this service. Production's sends
+    /// its visitors' requests there, so never to a preview (`pv-`, ephemeral) or an untrusted one,
+    /// which run code from outside the repo or on a lower bar (review 30, finding 5).
+    async fn check_split_target(self: &Arc<Self>, service: &str, env: &str, target: &str, what: &str) -> Result<()> {
+        let (sid, other) = (service.to_string(), target.to_string());
+        let Ok((row, access)) = self.db(move |s| Ok((s.environment(&sid, &other)?, s.access(&sid, &other)?))).await else {
+            return Err(Error::BadRequest(format!("{what}: this service has no environment {target}")));
+        };
+        if env == PRODUCTION && (target.starts_with("pv-") || row.ephemeral || access.is_some_and(|a| a.untrusted)) {
+            return Err(Error::BadRequest(format!("{what}: production's visitors go only to another of its own environments, never a preview ({target})")));
+        }
+        Ok(())
+    }
+
+    /// Changing the code production runs, or running other code there (review 30, finding 1): it
+    /// runs with every production value, so it asks what a job or an exec asks. A fresh session,
+    /// `reveal` on production as well as `deploy` (the second action inside the request, as
+    /// rolld's gate would decide it: a `deploy`-only token is refused), and roll secrets' reveal
+    /// rule there.
+    pub async fn check_production_code(self: &Arc<Self>, project: &str, service: &str, gate: ProductionCode<'_>) -> Result<()> {
+        gate.fresh?;
+        if !(gate.reveals)(&gate_resource(project, Some(service), PRODUCTION, false)) {
+            return Err(Error::Forbidden("changing the code production runs, or running another revision there, runs it with production's values: it needs reveal on production as well as deploy".into()));
+        }
+        self.check_secret_reveal_if_there(service, PRODUCTION, gate.who).await
+    }
+
     /// [`Self::check_secret_reveal`] where `env` is there already: a deploy that makes it has no
     /// values to show yet.
     pub async fn check_secret_reveal_if_there(self: &Arc<Self>, service: &str, env: &str, who: integrations::Asker<'_>) -> Result<()> {
@@ -5547,10 +5602,11 @@ impl Apps {
         Ok(Some(answer))
     }
 
-    /// Whether a request whose grants `allows` answers for (as rolld's gate asks them) may deploy
-    /// `service` in `env`: what binds a `roll://` reference it writes there as the service's runtime
-    /// read.
-    pub async fn deploys_with(self: &Arc<Self>, service: &str, env: &str, allows: impl Fn(&roll_auth::scope::Resource) -> bool) -> Result<bool> {
+    /// Whether a request whose grants `allows` answers for (as rolld's gate asks them) may act on
+    /// `service` in `env` (a second action or environment inside one request): deploying there
+    /// binds a `roll://` reference it writes as the service's runtime read; revealing there lets a
+    /// promote copy `env`'s image elsewhere.
+    pub async fn allowed_on(self: &Arc<Self>, service: &str, env: &str, allows: impl Fn(&roll_auth::scope::Resource) -> bool) -> Result<bool> {
         let (svc, row) = self.service_env(service, env).await?;
         Ok(allows(&gate_resource(&svc.project, Some(service), env, row.ephemeral)))
     }

@@ -435,6 +435,9 @@ impl Apps {
         let none = || Error::NotFound("no such link".into());
         let (sid, hash) = (service.to_string(), crate::public::token_hash(token));
         let (env, link, maker, source) = self.db(move |s| s.query_link_by_hash(&sid, &hash)).await?.ok_or_else(none)?;
+        // Past the rate, nothing more is read (its maker's rights, a Postgres' branch and
+        // endpoints), unsealed or run: one indexed read before it (review 30). A `HEAD` counts.
+        count_read(&link.id)?;
         let maker = maker.as_deref().and_then(Acting::from_kept).ok_or_else(none)?;
         let source = source.as_deref().map(|s| Source::parse(Some(s))).transpose().ok().flatten().ok_or_else(none)?;
         let reaches = match self.link_makers() {
@@ -466,8 +469,6 @@ impl Apps {
     /// there's one younger than [`STALE_FOR`] ([`Stale`]); past [`READS_A_MINUTE`], a 429 first.
     pub async fn shared_query(self: &Arc<Self>, service: &str, token: &str, format: Option<Format>) -> Result<LinkRead> {
         let (env, link, maker) = self.query_link_live(service, token).await?;
-        // Past the rate, nothing more is read or unsealed, kept result or not.
-        count_read(&link.id)?;
         let (sid, e, q) = (service.to_string(), env.clone(), link.saved.clone());
         let saved = self.db(move |s| s.saved_query(&sid, &e, &q)).await.map_err(|_| Error::NotFound("no such link".into()))?;
         let more = vec![("saved", json!(saved.id)), ("version", json!(saved.version)), ("link", json!(link.id))];

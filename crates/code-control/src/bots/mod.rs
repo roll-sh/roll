@@ -316,6 +316,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_turns", "steers", "TEXT"),
     ("bot_turns", "stopped_by", "TEXT"),
     ("bot_turns", "reason_text", "TEXT"),
+    // Only the person's own chat message or reply. Existing, forwarded and scheduled turns have none.
+    ("bot_turns", "direct_chat", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_grants", "bot_id", "TEXT"),
     // An issue's person who answers for it and the bot that does it (§5.3).
     ("work_items", "assignee", "TEXT"),
@@ -453,12 +455,21 @@ pub struct BotCaller {
     pub bot: BotRow,
     /// The turn this token was minted for.
     pub turn: Option<String>,
+    /// Only during a turn the person asked for in their signed-in chat.
+    pub(crate) chat: Option<DirectChat>,
     /// Whose rights the turn acts within (`own_…`): its asker, or who set the work up.
     pub principal: Option<String>,
     /// A personal bot's person (`own_…`).
     pub owner_user: Option<String>,
     /// What it may do in each repo (by id), worked out from the above on this request.
     pub repos: BTreeMap<String, RepoPermission>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirectChat {
+    pub session: String,
+    /// Whether its person manages the bot's owner on this request.
+    pub manages: bool,
 }
 
 /// `[a-z0-9][a-z0-9-]{0,38}`, not ending in `-` (a mention couldn't name it).
@@ -518,21 +529,27 @@ impl Code {
     pub(crate) fn bot_caller(&self, owner_id: &str, bot_id: &str, turn_id: Option<&str>) -> Result<Arc<BotCaller>> {
         let sql = self.db.sql();
         let bot = bot_by_id(sql, bot_id)?.filter(|b| b.owner_id == owner_id).ok_or_else(bot_deleted)?;
-        let principal = match turn_id {
-            None => None,
-            Some(t) => {
-                let p: Option<String> = sql
-                    .query_row("SELECT t.principal FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ? AND s.bot_id = ?", params![t, bot.id], |r| r.get(0))
-                    .optional()?;
-                Some(p.ok_or_else(bot_deleted)?)
-            }
-        };
-        self.bot_caller_with(bot, turn_id.map(str::to_string), principal)
+        self.bot_caller_with(bot, turn_id.map(str::to_string), None)
     }
 
     /// [`Code::bot_caller`] for a bot acting within `principal`'s rights (`own_…`): what a turn
-    /// that person starts would reach. A principal who's gone reaches nothing.
+    /// that person starts would reach. A token bound to a turn always takes the person from
+    /// that turn. A principal who's gone reaches nothing.
     pub(crate) fn bot_caller_with(&self, bot: BotRow, turn: Option<String>, principal: Option<String>) -> Result<Arc<BotCaller>> {
+        let (principal, direct) = match &turn {
+            None => (principal, None),
+            Some(id) => {
+                let (person, chat): (String, Option<String>) = self.db.sql().query_row(
+                    "SELECT t.principal, CASE WHEN t.direct_chat = 1 AND t.attended = 1 AND t.origin = 'chat' AND t.asked_by = t.principal \
+                     AND s.subject_kind = 'chat' AND s.subject_id = t.principal AND s.open = 1 AND t.report IS NULL \
+                     AND t.state IN ('dispatching', 'held', 'running', 'waiting') AND NOT EXISTS \
+                     (SELECT 1 FROM owner_bot_settings WHERE owner_id = ? AND estop = 1) THEN s.id END \
+                     FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ? AND s.bot_id = ?",
+                    params![bot.owner_id, id, bot.id], |r| Ok((r.get(0)?, r.get(1)?)),
+                ).optional()?.ok_or_else(bot_deleted)?;
+                (Some(person), chat.filter(|_| !bot.estop && bot.state == "active"))
+            }
+        };
         let access: Vec<(String, String, String)> = self.db.sql().query(
             "SELECT a.repo_id, a.level, r.owner_id FROM bot_access a JOIN repos r ON r.id = a.repo_id WHERE a.bot_id = ?",
             [bot.id.as_str()],
@@ -560,7 +577,14 @@ impl Code {
                 repos.insert(repo_id, p);
             }
         }
-        Ok(Arc::new(BotCaller { bot, turn, principal, owner_user, repos }))
+        let chat = direct.map(|session| {
+            let manages = |c: &Caller| Code::manages(c, &bot.owner_id);
+            DirectChat {
+                session,
+                manages: (!capped || principal_caller.as_ref().is_some_and(manages)) && person_caller.as_ref().is_none_or(manages),
+            }
+        });
+        Ok(Arc::new(BotCaller { bot, turn, chat, principal, owner_user, repos }))
     }
 
     /// Who can fix a bot's settings, as server texts say it to whoever reads them (the session is
