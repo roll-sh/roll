@@ -14,7 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
-use code_preview::isolation::{BuildRef, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
+use code_preview::isolation::{BuildRef, Cache, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
 use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -131,7 +131,7 @@ pub struct RuntimeConfig {
     pub build_timeout: Duration,
     /// The most bytes of kept builds (`ROLL_PREVIEWS_IMAGES_MAX_GB`), wherever the isolation
     /// keeps them (a node's images on Docker, the deployment's bundles on Fargate): the oldest go
-    /// past it.
+    /// past it. Repos' package caches count with them where they're objects too (Fargate).
     pub images_max_bytes: u64,
 }
 
@@ -287,6 +287,12 @@ const BROWSERS_RETRY: Duration = Duration::from_secs(3600);
 /// A repo's cache volume.
 pub fn cache_name(repo: &str) -> String {
     format!("roll-previews-cache-{}", crate::label_part(repo, 40))
+}
+
+/// A repo's package cache as a job takes it. `save`: whether what the job leaves may become the
+/// repo's cache, which only a job of the repo's own code may ([`crate::ports::Target::untrusted`]).
+fn repo_cache(repo: &str, save: bool) -> Cache {
+    Cache { name: cache_name(repo), repo: repo.to_string(), save }
 }
 
 /// The longest line [`Runtime::timed_lines`] keeps (bytes of its text; a stamp is ~31 more).
@@ -864,8 +870,10 @@ impl Runtime {
             // `sleep_after` without a byte, if this node is gone and can't stop it.
             deadline: t.sleep_after + Duration::from_secs(120),
             // Package caches shared by every preview of the repo: a second preview installs from
-            // what the first downloaded.
-            cache: Some(cache_name(&t.repo)),
+            // what the first downloaded. A fork's preview installs from it too, and where a
+            // cache is saved from a job (the fleet) leaves nothing in it: what a fork's build
+            // put there is what the repo's own builds would install next.
+            cache: Some(repo_cache(&t.repo, !t.untrusted)),
             // The project limits what its previews' code reaches: the preview's own network.
             network: if t.egress == crate::settings::EgressRule::Roll && self.iso.name() == "docker" { Some(preview_network(preview, self.cfg.networks).await?) } else { None },
             hardened: false,
@@ -1109,8 +1117,13 @@ impl Runtime {
     /// of whichever project holds the most.
     /// Only what the store says nothing runs from goes (a store that can't be read keeps it), and
     /// an image a container still uses stays (it's never forced).
+    ///
+    /// Repos' package caches the isolation keeps as objects (Fargate) are weighed with them: one
+    /// goes when no preview has a service of its repo any more, or a newer save replaced it, and
+    /// what's left counts toward the cap as a build of its repo's project would.
     async fn prune_builds(&self) {
-        let mut left: Vec<(String, u128, u64, String)> = Vec::new();
+        // (project, when it was kept, bytes, id, a cache's).
+        let mut left: Vec<(String, u128, u64, String, bool)> = Vec::new();
         for b in self.iso.builds(None).await {
             let (preview, service, revision) = (&b.of.change, &b.of.service, &b.of.revision);
             let kept = b.current
@@ -1129,21 +1142,33 @@ impl Runtime {
                 continue;
             }
             let project = self.store.row(preview).map(|r| r.project_id).unwrap_or_default();
-            left.push((project, b.made_ms, b.bytes, b.id));
+            left.push((project, b.made_ms, b.bytes, b.id, false));
+        }
+        for c in self.iso.caches().await {
+            // Its repo's project, while a preview has a service of the repo.
+            let project = self.store.repo_project(&c.repo);
+            let kept = c.current && !matches!(project, Ok(None));
+            if !kept && self.iso.remove_cache(&c.id).await {
+                continue;
+            }
+            left.push((project.ok().flatten().unwrap_or_default(), c.made_ms, c.bytes, c.id, true));
         }
         // Past the cap, the project holding the most goes first, its oldest build first: one
         // project's big pushes never push another's builds out while it holds more itself.
-        let mut total: u64 = left.iter().map(|(_, _, b, _)| b).sum();
+        let mut total: u64 = left.iter().map(|(_, _, b, ..)| b).sum();
         while total > self.cfg.images_max_bytes {
             let mut held: HashMap<&str, u64> = HashMap::new();
-            for (project, _, bytes, _) in &left {
+            for (project, _, bytes, ..) in &left {
                 *held.entry(project.as_str()).or_default() += bytes;
             }
             let Some(most) = held.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0))).map(|(p, _)| p.to_string()) else { break };
-            let Some(at) = left.iter().enumerate().filter(|(_, (p, ..))| *p == most).min_by_key(|(_, (_, made, _, id))| (*made, id.clone())).map(|(i, _)| i) else { break };
-            let (_, _, bytes, id) = left.swap_remove(at);
+            let Some(at) = left.iter().enumerate().filter(|(_, (p, ..))| *p == most).min_by_key(|(_, (_, made, _, id, _))| (*made, id.clone())).map(|(i, _)| i) else { break };
+            let (_, _, bytes, id, cache) = left.swap_remove(at);
             // One that can't go now (an image a container uses) isn't counted against the rest.
-            self.iso.remove_build(&id).await;
+            match cache {
+                true => self.iso.remove_cache(&id).await,
+                false => self.iso.remove_build(&id).await,
+            };
             total -= bytes;
         }
     }
@@ -3424,7 +3449,7 @@ impl Apps for Runtime {
         if let Ok(Some(svc)) = self.store.services(preview).map(|v| v.into_iter().find(|s| s.name == service))
             && !self.store.repo_has_other_services(&svc.repo, preview).unwrap_or(true)
         {
-            self.iso.drop_cache(&cache_name(&svc.repo)).await;
+            self.iso.drop_cache(&repo_cache(&svc.repo, false)).await;
         }
         Ok(())
     }

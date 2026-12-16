@@ -42,15 +42,32 @@
 //! Both ends have to know how: this node (`ROLL_CODE_FARGATE_BUILDS=1`) and the template's
 //! `fetch` image, which moves with the stack and not with deploys, so the template says so
 //! itself ([`FETCH_BUILDS_LABEL`] on its `fetch` container). Builds are kept only when both do.
+//!
+//! A repo's package cache (docs/previews.md, "On the fleet", "The repo's package cache") is one
+//! more object beside them, `repo.caches/<repo>/<when>-<random>.tgz`, and a build's task is
+//! where it's read and written:
+//!
+//! - **Restored**: a build's bundle says where the repo's newest one is (a presigned GET, there
+//!   with the env), and `fetch` unpacks it into a volume of the task's own at
+//!   [`crate::isolation::CACHE_DIR`], where the build's environment points the package managers.
+//! - **Saved**: once the build's files are kept, this node sends the guard a second line on the
+//!   same connection, with the same token and a presigned PUT for a key of the cache's own.
+//!   The newest replaces the last.
+//! - **Only the repo's own code saves** ([`crate::isolation::Cache::save`]): the guard of a
+//!   build of code from outside the repo isn't told of a cache, and this node signs no URL and
+//!   sends no line for one. Such a build still starts with the repo's cache, as it mounts the
+//!   repo's volume on Docker.
+//!
+//! The template says its `fetch` image knows how ([`FETCH_CACHES_LABEL`]), as it does of builds.
 
 use crate::docker::Tail;
-use crate::isolation::{BuildRef, Couldnt, Isolation, Job, Keeps, KeptBuild, Kind, Unkeepable};
+use crate::isolation::{BuildRef, CACHE_DIR, CACHE_ENV, Cache, Couldnt, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind, Unkeepable};
 use code_control::About;
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use aws_sdk_ecs::types::{
-    AssignPublicIp, AwsVpcConfiguration, CapacityProviderStrategyItem, Container, ContainerOverride, DesiredStatus, EphemeralStorage,
-    NetworkConfiguration, Task, TaskDefinition, TaskOverride, TaskStopCode,
+    AssignPublicIp, AwsVpcConfiguration, CapacityProviderStrategyItem, Container, ContainerOverride, DesiredStatus, EphemeralStorage, MountPoint,
+    NetworkConfiguration, Task, TaskDefinition, TaskOverride, TaskStopCode, Volume,
 };
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path as ObjPath;
@@ -82,6 +99,18 @@ const ROLL_DIR: &str = "/roll";
 /// The Docker label on a preview template's `fetch` container that says its image knows
 /// `roll-fetch pack` and a bundle's `build` entry (`"1"`): set in the stack beside the image.
 pub const FETCH_BUILDS_LABEL: &str = "sh.roll.fetch.builds";
+/// The same for a repo's package cache (`"1"`): its `fetch` image knows a bundle's `cache` entry
+/// and `--cache`, and its `pack` the handoff's second line.
+pub const FETCH_CACHES_LABEL: &str = "sh.roll.fetch.caches";
+/// Where a build's `guard` packs the cache before it uploads it, and where `fetch` notes what
+/// the cache started with: on the `roll` volume, which `run` only reads.
+pub const CACHE_STAGE_PATH: &str = "/roll/cache.tgz";
+pub const CACHE_MARK_PATH: &str = "/roll/cache.restored";
+/// The volume a build's task holds its cache in, added to the build's copy of the template.
+const CACHE_VOLUME: &str = "roll-cache";
+/// What caches are kept under, beside the builds: a name no build's key starts with
+/// ([`key_part`] writes no `.` but in `x.`).
+const CACHES: &str = "repo.caches";
 
 /// Keys for an endpoint of its own (tests, MinIO). `Debug` doesn't show them.
 #[derive(Clone)]
@@ -144,12 +173,19 @@ pub struct FargateConfig {
     /// The most a build's files may hold, unpacked: a build that leaves more isn't kept, and its
     /// start fails saying so.
     pub build_max_bytes: u64,
+    /// The most a repo's package cache may hold, unpacked: a build that leaves more saves none,
+    /// and is kept all the same. 0: no cache is restored or saved.
+    pub cache_max_bytes: u64,
 }
 
 /// What `ROLL_PREVIEWS_BUILD_MAX_GB` is without one, and at most: a task's 20 GiB of storage
 /// holds the image, the files and their bundle.
 pub const BUILD_MAX_GB: u64 = 4;
 pub const BUILD_MAX_GB_MOST: u64 = 6;
+/// What `ROLL_PREVIEWS_CACHE_MAX_GB` is without one, and at most (0: no cache): the same
+/// storage holds the cache beside the build's files, and its bundle on the way in and out.
+pub const CACHE_MAX_GB: u64 = 2;
+pub const CACHE_MAX_GB_MOST: u64 = 4;
 
 impl FargateConfig {
     /// `None` unless `ROLL_CODE_RUNNER=fargate` (`docker`, the default, runs everything on this
@@ -157,8 +193,8 @@ impl FargateConfig {
     /// `_SUBNETS` (comma separated), `_SECURITY_GROUP`, `_CHECK_TASK`, `_PREVIEW_TASK`,
     /// `_SANDBOX_TASK`, `_PUBLIC_IP` (`1`), `_SPOT` (`1`), `_PREVIEW_PORT` (9970), `_BUCKET`
     /// (default `ROLL_S3_BUCKET`), `_PREFIX` (`code/runs/`), `_BUILDS` (`1`: keep previews' builds),
-    /// `_BUILDS_PREFIX` (`code/builds/`), `ROLL_PREVIEWS_BUILD_MAX_GB` (4, at most 6) and
-    /// `AWS_REGION`.
+    /// `_BUILDS_PREFIX` (`code/builds/`), `ROLL_PREVIEWS_BUILD_MAX_GB` (4, at most 6),
+    /// `ROLL_PREVIEWS_CACHE_MAX_GB` (2, at most 4; 0: no package cache) and `AWS_REGION`.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>, scratch: PathBuf) -> anyhow::Result<Option<FargateConfig>> {
         match get("ROLL_CODE_RUNNER").as_deref().map(str::trim) {
             None | Some("") | Some("docker") => return Ok(None),
@@ -189,6 +225,10 @@ impl FargateConfig {
             Some(v) => v.trim().parse::<u64>().ok().filter(|n| (1..=BUILD_MAX_GB_MOST).contains(n)).ok_or_else(|| anyhow!("ROLL_PREVIEWS_BUILD_MAX_GB is 1 to {BUILD_MAX_GB_MOST}"))?,
             None => BUILD_MAX_GB,
         };
+        let cache_max_gb = match get("ROLL_PREVIEWS_CACHE_MAX_GB").filter(|v| !v.trim().is_empty()) {
+            Some(v) => v.trim().parse::<u64>().ok().filter(|n| *n <= CACHE_MAX_GB_MOST).ok_or_else(|| anyhow!("ROLL_PREVIEWS_CACHE_MAX_GB is 0 to {CACHE_MAX_GB_MOST}"))?,
+            None => CACHE_MAX_GB,
+        };
         Ok(Some(FargateConfig {
             cluster: need("ROLL_CODE_FARGATE_CLUSTER")?,
             subnets,
@@ -212,6 +252,7 @@ impl FargateConfig {
             keeps_builds: flag("ROLL_CODE_FARGATE_BUILDS"),
             builds_prefix,
             build_max_bytes: build_max_gb << 30,
+            cache_max_bytes: cache_max_gb << 30,
         }))
     }
 }
@@ -274,6 +315,9 @@ struct Prepared {
     keep: bool,
     /// The kept build its tree comes from (its object's key), instead of the bundle.
     files: Option<ObjPath>,
+    /// A build's task that has the repo's package cache: restored into it, and saved from it
+    /// only when [`Cache::save`] says so.
+    cache: Option<Cache>,
 }
 
 /// A task this node started for a job.
@@ -287,6 +331,9 @@ struct Started {
     /// A build's task ([`Prepared::keep`]): the token its guard obeys, and its process's exit
     /// code once it has one.
     build: Option<(String, Option<i32>)>,
+    /// The repo whose package cache its guard saves once the build is kept: none for a task
+    /// without one, and none for a build of code from outside the repo.
+    saves_cache: Option<String>,
 }
 
 /// Which copy of a template a job runs from.
@@ -295,7 +342,8 @@ enum Variant {
     /// The template with the job's image.
     Run,
     /// A preview's `build`: `run` isn't essential and `guard` mounts what `fetch` does (the
-    /// working directory read only), so the guard can pack what the build left.
+    /// working directory read only), so the guard can pack what the build left. A volume more
+    /// is the repo's package cache, there for `fetch` to fill, `run` to use and `guard` to pack.
     Build,
 }
 
@@ -305,7 +353,7 @@ impl Variant {
     fn tag(self) -> &'static str {
         match self {
             Variant::Run => "",
-            Variant::Build => "\nbuild-1",
+            Variant::Build => "\nbuild-2",
         }
     }
 }
@@ -348,7 +396,12 @@ pub struct Fargate {
     started: Mutex<HashMap<String, Started>>,
     /// Whether the preview template, as last read, says its `fetch` image keeps builds.
     template_builds: std::sync::atomic::AtomicBool,
+    /// And whether it says it restores and saves a repo's package cache.
+    template_caches: std::sync::atomic::AtomicBool,
 }
+
+/// A connection to a build's guard, a line at a time.
+type Guard = tokio::io::BufReader<tokio::net::TcpStream>;
 
 /// How long a template is used before it's read again (a stack update changes it).
 const TEMPLATE_TTL: Duration = Duration::from_secs(600);
@@ -437,6 +490,7 @@ impl Fargate {
             prepared: Mutex::default(),
             started: Mutex::default(),
             template_builds: Default::default(),
+            template_caches: Default::default(),
         });
         // What the preview template says of its `fetch` image, before the first start asks. One
         // that can't be read yet keeps no build until it can (every later read says again).
@@ -457,8 +511,10 @@ impl Fargate {
         let def = out.task_definition.with_context(|| format!("task definition {family} not found"))?;
         let arn = def.task_definition_arn().unwrap_or(family).to_string();
         if family == self.cfg.preview_task {
-            let can = def.container_definitions().iter().find(|c| c.name() == Some(FETCH)).and_then(|c| c.docker_labels()).and_then(|l| l.get(FETCH_BUILDS_LABEL)).is_some_and(|v| v == "1");
-            self.template_builds.store(can, std::sync::atomic::Ordering::Relaxed);
+            let labels = def.container_definitions().iter().find(|c| c.name() == Some(FETCH)).and_then(|c| c.docker_labels());
+            let says = |label: &str| labels.and_then(|l| l.get(label)).is_some_and(|v| v == "1");
+            self.template_builds.store(says(FETCH_BUILDS_LABEL), std::sync::atomic::Ordering::Relaxed);
+            self.template_caches.store(says(FETCH_CACHES_LABEL), std::sync::atomic::Ordering::Relaxed);
         }
         let t = Arc::new(Template { def, arn, fetched: Instant::now() });
         cache.insert(family.to_string(), t.clone());
@@ -489,10 +545,20 @@ impl Fargate {
                 let mut containers = t.def.container_definitions().to_vec();
                 let run = containers.iter_mut().find(|c| c.name() == Some(RUN)).with_context(|| format!("the template has no {RUN:?} container"))?;
                 run.image = Some(image.to_string());
+                let mut volumes = t.def.volumes().to_vec();
                 if variant == Variant::Build {
                     run.essential = Some(false);
-                    // What `fetch` wrote, for the guard to pack: the working directory as it is
-                    // (read only), and the `roll` volume to stage the bundle on.
+                    // The repo's package cache: a volume of the task's own, which `fetch` fills
+                    // and the build's package managers are pointed into.
+                    let cache = MountPoint::builder().source_volume(CACHE_VOLUME).container_path(CACHE_DIR).read_only(false).build();
+                    run.mount_points.get_or_insert_default().push(cache.clone());
+                    if !volumes.iter().any(|v| v.name() == Some(CACHE_VOLUME)) {
+                        volumes.push(Volume::builder().name(CACHE_VOLUME).build());
+                    }
+                    let fetch = containers.iter_mut().find(|c| c.name() == Some(FETCH)).with_context(|| format!("the template has no {FETCH:?} container"))?;
+                    fetch.mount_points.get_or_insert_default().push(cache);
+                    // What `fetch` wrote, for the guard to pack: the working directory and the
+                    // cache as they are (read only), and the `roll` volume to stage a bundle on.
                     let mounts: Vec<_> = containers.iter().find(|c| c.name() == Some(FETCH)).map(|c| c.mount_points().to_vec()).unwrap_or_default();
                     let mounts = mounts.into_iter().map(|mut m| {
                         m.read_only = Some(m.container_path() != Some(ROLL_DIR));
@@ -510,7 +576,7 @@ impl Fargate {
                     .set_execution_role_arn(d.execution_role_arn().map(str::to_string))
                     .set_network_mode(d.network_mode().cloned())
                     .set_container_definitions(Some(containers))
-                    .set_volumes(Some(d.volumes().to_vec()))
+                    .set_volumes(Some(volumes))
                     .set_requires_compatibilities(Some(d.requires_compatibilities().to_vec()))
                     .set_cpu(d.cpu().map(str::to_string))
                     .set_memory(d.memory().map(str::to_string))
@@ -536,13 +602,14 @@ impl Fargate {
         ObjPath::from(format!("{}{bundle}.tgz", self.cfg.prefix))
     }
 
-    /// Pack `env` and `tree` as bundle `bundle` and upload it.
-    pub(crate) async fn upload(&self, bundle: &str, env: BTreeMap<String, String>, tree: Option<&Path>) -> anyhow::Result<()> {
+    /// Pack `env` and `tree` as bundle `bundle` and upload it; with `cache`, the bundle says
+    /// where the repo's package cache is (a build's).
+    pub(crate) async fn upload(&self, bundle: &str, env: BTreeMap<String, String>, tree: Option<&Path>, cache: Option<roll_fetch::CacheFiles>) -> anyhow::Result<()> {
         let file = self.cfg.scratch.join(format!("{bundle}.tgz"));
         let (f, tree, limits) = (file.clone(), tree.map(Path::to_path_buf), self.cfg.limits);
         let packed = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let out = std::io::BufWriter::new(std::fs::File::create(&f)?);
-            roll_fetch::pack(out, &env, tree.as_deref(), limits)
+            roll_fetch::pack_with_cache(out, &env, tree.as_deref(), limits, cache.as_ref())
         })
         .await?;
         let up = match packed {
@@ -785,7 +852,7 @@ impl Fargate {
             roll_crypto::random(&mut t);
             hex::encode(t)
         });
-        let guard = match (p.kind, port) {
+        let mut guard = match (p.kind, port) {
             // A build: the guard hands its files over, on the port a node reaches a task on, to
             // whoever says this task's token.
             _ if p.keep => vec![
@@ -816,14 +883,25 @@ impl Fargate {
             ],
             _ => vec!["roll-fetch".into(), "deadline".into(), deadline],
         };
+        let mut fetch = Self::fetch_command(&url, p.kind.workdir(), None);
+        if let Some(cache) = &p.cache {
+            fetch.extend(["--cache", CACHE_DIR, "--cache-mark", CACHE_MARK_PATH].map(String::from));
+            // Only the guard of a build of the repo's own code is told of the cache: any other
+            // has nothing to pack one with, whatever it's sent.
+            if cache.save {
+                guard.extend(["--cache", CACHE_DIR, "--cache-stage", CACHE_STAGE_PATH, "--cache-mark", CACHE_MARK_PATH, "--cache-max-bytes"].map(String::from));
+                guard.push(self.cfg.cache_max_bytes.to_string());
+            }
+        }
         let containers = vec![
-            container_override(FETCH, Self::fetch_command(&url, p.kind.workdir(), None)),
+            container_override(FETCH, fetch),
             container_override(GUARD, guard),
             container_override(RUN, vec![RUN_SCRIPT.to_string(), p.run.clone()]),
         ];
         let group = format!("roll-{}", p.kind.as_str());
         let arn = self.launch(Launch { name, group: &group, task_def: &p.task_def, spot, cpu: p.cpu, memory: p.memory, disk_gib: None, containers }).await?;
-        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)) });
+        let saves_cache = p.cache.as_ref().filter(|c| c.save).map(|c| c.repo.clone());
+        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), saves_cache });
         Ok(arn)
     }
 
@@ -897,27 +975,105 @@ impl Fargate {
         self.kept(&self.build_dir(of)).await.into_iter().rfind(|b| b.of == *of).map(|b| ObjPath::from(b.id))
     }
 
-    /// Ask the build's task at `addr` for its files, to be put at `key`: the bytes it kept. A
-    /// refusal for what the build left is an [`Unkeepable`].
-    async fn hand_over(&self, addr: SocketAddr, token: &str, key: &ObjPath) -> anyhow::Result<u64> {
+    /// Whether a build's task here restores and saves its repo's package cache: where builds are
+    /// kept, a cache has a size, and the template's `fetch` image says it knows how.
+    fn keeps_caches(&self) -> bool {
+        self.cfg.cache_max_bytes > 0 && self.keeps_builds() == Keeps::Tree && self.template_caches.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Where the caches of `repo` are kept: by the repo's exact name, so no two repos share one.
+    fn cache_dir(&self, repo: &str) -> String {
+        format!("{}{CACHES}/{}/", self.cfg.builds_prefix, key_part(repo))
+    }
+
+    /// The kept caches, every repo's or one's, oldest first; none when the bucket can't be listed.
+    async fn kept_caches(&self, repo: Option<&str>) -> Vec<KeptCache> {
+        use futures::TryStreamExt;
+        let prefix = match repo {
+            Some(r) => self.cache_dir(r),
+            None => format!("{}{CACHES}/", self.cfg.builds_prefix),
+        };
+        let listed: Result<Vec<object_store::ObjectMeta>, _> = self.s3.list(Some(&ObjPath::from(prefix.trim_end_matches('/')))).try_collect().await;
+        let listed = match listed {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(prefix, error = %e, "listing kept caches");
+                return Vec::new();
+            }
+        };
+        let mut out: Vec<KeptCache> = listed
+            .into_iter()
+            .filter_map(|m| {
+                let id = m.location.to_string();
+                let parts: Vec<&str> = id.strip_prefix(&self.cfg.builds_prefix)?.split('/').collect();
+                let [CACHES, of, file] = parts[..] else { return None };
+                let named = file.strip_suffix(".tgz")?.split_once('-').and_then(|(at, _)| at.parse::<u128>().ok());
+                let of = key_value(of).filter(|of| repo.is_none_or(|r| r == of))?;
+                Some(KeptCache { id, repo: of, current: true, bytes: m.size, made_ms: named.unwrap_or(m.last_modified.timestamp_millis().max(0) as u128) })
+            })
+            .collect();
+        out.sort_by(|a, b| (a.made_ms, &a.id).cmp(&(b.made_ms, &b.id)));
+        // One a later save replaced (two builds at once, a crash): not the one builds start with.
+        let mut newest = std::collections::HashSet::new();
+        for c in out.iter_mut().rev() {
+            c.current = newest.insert(c.repo.clone());
+        }
+        out
+    }
+
+    /// Where a build of `repo` finds its package cache, when one is kept: its newest (a
+    /// presigned GET), and the most it may hold.
+    async fn cache_files(&self, repo: &str) -> Option<roll_fetch::CacheFiles> {
+        let newest = self.kept_caches(Some(repo)).await.into_iter().rfind(|c| c.current)?;
+        match self.s3.signed_url(Method::GET, &ObjPath::from(newest.id), self.cfg.url_expiry).await {
+            Ok(url) => Some(roll_fetch::CacheFiles { url: url.to_string(), max_bytes: self.cfg.cache_max_bytes }),
+            Err(e) => {
+                warn!(repo, error = %e, "signing a cache's URL; the build starts without one");
+                None
+            }
+        }
+    }
+
+    async fn delete_kept(&self, key: &ObjPath, what: &str) -> bool {
+        match self.s3.delete(key).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
+            Err(e) => {
+                warn!(key = %key, error = %e, "{what}");
+                false
+            }
+        }
+    }
+
+    /// Reach the guard of the build's task at `addr`.
+    async fn reach_guard(&self, addr: SocketAddr) -> anyhow::Result<Guard> {
+        // The guard listens from the task's start; a moment for a connection refused meanwhile.
+        let mut tries = 0;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(addr)).await {
+                Ok(Ok(c)) => return Ok(tokio::io::BufReader::new(c)),
+                Ok(Err(e)) if tries >= 5 => return Err(anyhow!("reaching the build's task: {e}")),
+                Err(_) if tries >= 5 => bail!("reaching the build's task timed out"),
+                _ => tries += 1,
+            }
+            tokio::time::sleep(self.cfg.poll).await;
+        }
+    }
+
+    /// One line to a build's guard, and its one line back.
+    async fn ask_guard(guard: &mut Guard, line: &str) -> anyhow::Result<String> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        guard.get_mut().write_all(line.as_bytes()).await?;
+        let mut answer = String::new();
+        (&mut *guard).take(roll_fetch::handoff::MAX_LINE).read_line(&mut answer).await?;
+        Ok(answer)
+    }
+
+    /// Ask the build's task for its files, to be put at `key`: the bytes it kept. A refusal for
+    /// what the build left is an [`Unkeepable`].
+    async fn hand_over(&self, guard: &mut Guard, token: &str, key: &ObjPath) -> anyhow::Result<u64> {
         let url = self.s3.signed_url(Method::PUT, key, self.cfg.url_expiry).await.context("signing the build's URL")?.to_string();
         let asked = async {
-            // The guard listens from the task's start; a moment for a connection refused meanwhile.
-            let mut tries = 0;
-            let conn = loop {
-                match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(addr)).await {
-                    Ok(Ok(c)) => break c,
-                    Ok(Err(e)) if tries >= 5 => return Err(anyhow!("reaching the build's task: {e}")),
-                    Err(_) if tries >= 5 => bail!("reaching the build's task timed out"),
-                    _ => tries += 1,
-                }
-                tokio::time::sleep(self.cfg.poll).await;
-            };
-            let mut conn = tokio::io::BufReader::new(conn);
-            conn.get_mut().write_all(roll_fetch::handoff::ask(token, &url).as_bytes()).await?;
-            let mut line = String::new();
-            (&mut conn).take(roll_fetch::handoff::MAX_LINE).read_line(&mut line).await?;
+            let line = Self::ask_guard(guard, &roll_fetch::handoff::ask(token, &url)).await?;
             // Its words are its own (a file's name, a size): never the URL or the token, which it
             // doesn't echo.
             let clean = |why: String| why.replace(&url, "…").replace(token, "…");
@@ -928,6 +1084,54 @@ impl Fargate {
         };
         // Packing and uploading have as long as the URL works.
         tokio::time::timeout(self.cfg.url_expiry, asked).await.map_err(|_| anyhow!("its files weren't uploaded within {}s", self.cfg.url_expiry.as_secs()))?
+    }
+
+    /// Ask the guard of a kept build of `repo`'s own code for its package cache, under a key of
+    /// its own, and make it the repo's: the newest replaces the last. Nothing here fails the
+    /// build, which is kept already: a cache that isn't saved leaves the repo's last where it
+    /// was, said in this node's log.
+    async fn save_cache(&self, guard: &mut Guard, token: &str, repo: &str) {
+        use roll_fetch::cache::Kept;
+        let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let key = ObjPath::from(format!("{}{made:013}-{}.tgz", self.cache_dir(repo), crate::docker::random_suffix()));
+        let asked = async {
+            let url = self.s3.signed_url(Method::PUT, &key, self.cfg.url_expiry).await.context("signing the cache's URL")?.to_string();
+            let line = Self::ask_guard(guard, &roll_fetch::handoff::ask_cache(token, &url)).await?;
+            roll_fetch::handoff::answered_cache(&line).map_err(|r| anyhow!("{}", r.why().replace(&url, "…").replace(token, "…")))
+        };
+        let saved = match tokio::time::timeout(self.cfg.url_expiry, asked).await {
+            Ok(Ok(Kept::Saved(bytes))) => self.s3.head(&key).await.map(|m| Kept::Saved(bytes.max(m.size))).context("the cache isn't in the bucket"),
+            Ok(kept) => kept,
+            Err(_) => Err(anyhow!("it wasn't uploaded within {}s", self.cfg.url_expiry.as_secs())),
+        };
+        match saved {
+            Ok(Kept::Saved(bytes)) => {
+                info!(repo, bytes, "saved a repo's package cache");
+                for old in self.kept_caches(Some(repo)).await.into_iter().filter(|c| !c.current) {
+                    self.delete_kept(&ObjPath::from(old.id), "deleting a cache a newer one replaced").await;
+                }
+            }
+            Ok(Kept::Same(bytes)) => info!(repo, bytes, "a repo's package cache is as its build found it; not saved again"),
+            // The next build starts a new one from what it downloads, instead of every build
+            // starting from one that's never brought up to date.
+            Ok(Kept::Over(bytes)) => {
+                warn!(repo, bytes, max = self.cfg.cache_max_bytes, "a repo's package cache is past its size; not saved, and its last one dropped");
+                self.drop_caches(repo).await;
+            }
+            Err(e) => {
+                warn!(repo, error = %format!("{e:#}"), "a repo's package cache wasn't saved");
+                // Nothing of one that wasn't saved whole stays (an upload that ended after its
+                // answer was lost, too).
+                self.delete_kept(&key, "deleting a cache that wasn't saved").await;
+            }
+        }
+    }
+
+    /// Every cache kept of `repo`.
+    async fn drop_caches(&self, repo: &str) {
+        for c in self.kept_caches(Some(repo)).await {
+            self.delete_kept(&ObjPath::from(c.id), "dropping a repo's cache").await;
+        }
     }
 }
 
@@ -941,10 +1145,20 @@ impl Isolation for Fargate {
         // A build is kept only from a preview's own task, and only where builds are kept.
         let keep = job.keep && job.kind == Kind::Preview && self.keeps_builds() == Keeps::Tree;
         let (template, task_def, cpu, memory) = self.sized(job, if keep { Variant::Build } else { Variant::Run }).await?;
-        let env: BTreeMap<String, String> = job.env.iter().cloned().collect();
+        // The repo's package cache is a build's task's: restored before `build` (whoever's code
+        // it builds, as Docker mounts the repo's volume in every job), saved after a green one
+        // only when the job may (`Cache::save`).
+        let cache = job.cache.clone().filter(|_| keep && self.keeps_caches());
+        // The cache's variables first: the job's own env wins.
+        let mut env: BTreeMap<String, String> = cache.iter().flat_map(|_| CACHE_ENV).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        env.extend(job.env.iter().cloned());
+        let from = match &cache {
+            Some(c) => self.cache_files(&c.repo).await,
+            None => None,
+        };
         let bundle = format!("{}-{}", job.name, crate::docker::random_suffix());
-        self.upload(&bundle, env, Some(tree)).await?;
-        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep, files: None };
+        self.upload(&bundle, env, Some(tree), from).await?;
+        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep, files: None, cache };
         self.set_prepared(&job.name, p).await;
         Ok(())
     }
@@ -967,7 +1181,7 @@ impl Isolation for Fargate {
         let bundle = format!("{}-{}", job.name, crate::docker::random_suffix());
         let url = self.s3.signed_url(Method::GET, &files, self.cfg.url_expiry).await.context("signing the build's URL")?.to_string();
         self.upload_from_build(&bundle, env, roll_fetch::BuildFiles { url, max_bytes: self.cfg.build_max_bytes }).await?;
-        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep: false, files: Some(files) };
+        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep: false, files: Some(files), cache: None };
         self.set_prepared(&job.name, p).await;
         Ok(())
     }
@@ -989,7 +1203,8 @@ impl Isolation for Fargate {
         // A key of its own: one written before is never written again.
         let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let key = ObjPath::from(format!("{}{made:013}-{}.tgz", self.build_dir(of), crate::docker::random_suffix()));
-        let kept = match self.hand_over(addr, &token, &key).await {
+        let mut guard = self.reach_guard(addr).await?;
+        let kept = match self.hand_over(&mut guard, &token, &key).await {
             // It's there, whole (a PUT is), before the build counts as kept.
             Ok(bytes) => self.s3.head(&key).await.map(|m| (bytes, m.size)).context("the build's files aren't in the bucket"),
             Err(e) => Err(e),
@@ -997,6 +1212,11 @@ impl Isolation for Fargate {
         match kept {
             Ok((bytes, stored)) => {
                 info!(change = %of.change, service = %of.service, revision = %of.revision, bytes, stored, "kept a preview's build");
+                // The repo's package cache, from a build of the repo's own code only: no URL
+                // is signed and no line sent for any other.
+                if let Some(repo) = &s.saves_cache {
+                    self.save_cache(&mut guard, &token, repo).await;
+                }
                 Ok(())
             }
             Err(e) => {
@@ -1031,6 +1251,23 @@ impl Isolation for Fargate {
                 false
             }
         }
+    }
+
+    async fn drop_cache(&self, cache: &Cache) {
+        self.drop_caches(&cache.repo).await;
+    }
+
+    async fn caches(&self) -> Vec<KeptCache> {
+        self.kept_caches(None).await
+    }
+
+    /// Only a key [`Isolation::caches`] gave: a cache's object under the caches' own name.
+    async fn remove_cache(&self, id: &str) -> bool {
+        let shaped = id.strip_prefix(&self.cfg.builds_prefix).is_some_and(|rest| {
+            let parts: Vec<&str> = rest.split('/').collect();
+            parts.len() == 3 && parts[0] == CACHES && rest.ends_with(".tgz") && !parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..")
+        });
+        shaped && self.delete_kept(&ObjPath::from(id), "removing a kept cache").await
     }
 
     async fn attach(&self, name: &str, tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32> {

@@ -6,7 +6,8 @@
 //! presigned URL from the `RunTask` request and unpacks it with `roll_fetch::unpack`; a check's
 //! `run` is the check's command in that tree with the env from the bundle; a preview's guard
 //! port serves the tree; a preview's build runs its command there and then its guard is
-//! `roll-fetch pack`'s own code (`roll_fetch::handoff::serve`) on the preview port. So these check
+//! `roll-fetch pack`'s own code (`roll_fetch::handoff::serve`) on the preview port, and its
+//! package cache is restored and saved by `roll-fetch`'s own too (`roll_fetch::cache`). So these check
 //! the requests rolld makes (task definitions, network configuration, no secrets), the handoff
 //! end to end, and that nothing is left behind.
 
@@ -50,6 +51,9 @@ struct Ecs {
     envs: HashMap<String, String>,
     /// The preview port's listener, served by the preview task while it runs.
     preview: Option<Arc<tokio::net::TcpListener>>,
+    /// A build's guard packs its cache for whoever says the task's token, told of one or not:
+    /// what's left to stop a save then is rolld never asking.
+    guard_saves_anyway: bool,
     next: u32,
 }
 
@@ -73,7 +77,7 @@ impl Fake {
         // and says what its image can do.
         let mut fetch = c("fetch", "fetch:1");
         fetch["mountPoints"] = json!([{ "sourceVolume": "work", "containerPath": workdir }, { "sourceVolume": "roll", "containerPath": "/roll" }]);
-        fetch["dockerLabels"] = json!({ code_preview::fargate::FETCH_BUILDS_LABEL: "1" });
+        fetch["dockerLabels"] = json!({ code_preview::fargate::FETCH_BUILDS_LABEL: "1", code_preview::fargate::FETCH_CACHES_LABEL: "1" });
         let def = json!({
             "family": family, "taskDefinitionArn": format!("arn:aws:ecs:us-east-1:1:task-definition/{family}:1"), "revision": 1,
             "status": "ACTIVE", "networkMode": "awsvpc", "requiresCompatibilities": ["FARGATE"], "cpu": "256", "memory": "512",
@@ -221,13 +225,24 @@ async fn execute(f: Fake, arn: String, req: Value) {
     let dir = tempfile::tempdir().unwrap();
     let (tree, env) = (dir.path().join("tree"), dir.path().join("env"));
     std::fs::create_dir(&tree).unwrap();
+    // Where the task's cache volume and the `roll` volume's cache files are, here.
+    let (cache_dir, cache_mark) = (dir.path().join("cache"), dir.path().join("cache.restored"));
     let fetched = async {
         let bytes = reqwest::get(flag(&fetch, "--url")).await?.error_for_status()?.bytes().await?;
         // A kept build's files are the tree, when the run's bundle names them instead of one.
-        let (_, build) = roll_fetch::unpack_run(&bytes[..], &tree, &env, roll_fetch::Limits::default())?;
-        if let Some(build) = build {
+        let run = roll_fetch::unpack_run(&bytes[..], &tree, &env, roll_fetch::Limits::default())?;
+        if let Some(build) = run.build {
             let bytes = reqwest::get(&build.url).await?.error_for_status()?.bytes().await?;
             roll_fetch::unpack_files(&bytes[..], &tree, roll_fetch::files_limits(build.max_bytes))?;
+        }
+        // `--cache`: the build's package cache, restored as `roll-fetch fetch` does.
+        match (fetch.iter().any(|a| a == "--cache"), run.cache) {
+            (true, from) => {
+                assert_eq!((flag(&fetch, "--cache").as_str(), flag(&fetch, "--cache-mark").as_str()), ("/roll-cache", code_preview::fargate::CACHE_MARK_PATH));
+                roll_fetch::cache::restore(&reqwest::Client::new(), from.as_ref(), &cache_dir, &dir.path().join("env.bundle"), &cache_mark).await?;
+            }
+            (false, Some(_)) => anyhow::bail!("the bundle names a cache and no --cache says where it goes"),
+            (false, None) => {}
         }
         anyhow::Ok(())
     }
@@ -240,7 +255,10 @@ async fn execute(f: Fake, arn: String, req: Value) {
         });
         return;
     }
-    f.0.lock().envs.insert(arn.clone(), std::fs::read_to_string(&env).unwrap());
+    let env_text = std::fs::read_to_string(&env).unwrap();
+    // The cache's variables point into the task's volume: here, into where the fake holds it.
+    std::fs::write(&env, env_text.replace("/roll-cache", cache_dir.to_str().unwrap())).unwrap();
+    f.0.lock().envs.insert(arn.clone(), env_text);
     set(&f, &arn, |t| {
         t["lastStatus"] = json!("RUNNING");
         let c = container(t, "fetch");
@@ -280,7 +298,17 @@ async fn execute(f: Fake, arn: String, req: Value) {
             let limits = roll_fetch::files_limits(flag(&guard, "--max-bytes").parse().unwrap());
             let by = tokio::time::Instant::now() + Duration::from_secs(flag(&guard, "--deadline").parse().unwrap());
             assert_eq!((flag(&guard, "--tree"), flag(&guard, "--stage")), ("/app".to_string(), code_preview::fargate::STAGE_PATH.to_string()));
-            let kept = roll_fetch::handoff::serve(&l, &flag(&guard, "--token"), &tree, &dir.path().join("build.tgz"), limits, by).await;
+            // The cache, for a guard told of one (`--cache`).
+            let cache_at = |max_bytes| roll_fetch::cache::Dir { dir: cache_dir.clone(), stage: dir.path().join("cache.tgz"), mark: cache_mark.clone(), max_bytes };
+            let anyway = f.0.lock().guard_saves_anyway;
+            let cache = match guard.iter().any(|a| a == "--cache") {
+                true => {
+                    assert_eq!((flag(&guard, "--cache").as_str(), flag(&guard, "--cache-stage").as_str(), flag(&guard, "--cache-mark").as_str()), ("/roll-cache", code_preview::fargate::CACHE_STAGE_PATH, code_preview::fargate::CACHE_MARK_PATH));
+                    Some(cache_at(flag(&guard, "--cache-max-bytes").parse().unwrap()))
+                }
+                false => anyway.then(|| cache_at(u64::MAX)),
+            };
+            let kept = roll_fetch::handoff::serve(&l, &flag(&guard, "--token"), &tree, &dir.path().join("build.tgz"), limits, cache.as_ref(), by).await;
             set(&f, &arn, |t| {
                 container(t, "guard")["exitCode"] = json!(if kept.is_ok() { 0 } else { 1 });
                 stop(t, "EssentialContainerExited", "Essential container in task exited");
@@ -591,6 +619,7 @@ async fn env() -> Env {
         // Written with a slash, as a person might: keys have none.
         builds_prefix: "/code/builds/".into(),
         build_max_bytes: 1 << 20,
+        cache_max_bytes: 32 << 20,
     };
     let fargate = Fargate::new(cfg).await.unwrap();
     Env { fake, fargate, store, preview_port, _scratch: scratch }
@@ -1007,8 +1036,16 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     // Its guard reads the working directory and stages the bundle on the `roll` volume; a
     // start's guard mounts nothing.
     let guard_mounts = |d: &Value| d["containerDefinitions"][1]["mountPoints"].as_array().cloned().unwrap_or_default();
-    assert_eq!(guard_mounts(&defs[0]), [json!({ "sourceVolume": "work", "containerPath": "/app", "readOnly": true }), json!({ "sourceVolume": "roll", "containerPath": "/roll", "readOnly": false })]);
+    let cache_mount = |read_only: bool| json!({ "sourceVolume": "roll-cache", "containerPath": "/roll-cache", "readOnly": read_only });
+    assert_eq!(guard_mounts(&defs[0]), [json!({ "sourceVolume": "work", "containerPath": "/app", "readOnly": true }), json!({ "sourceVolume": "roll", "containerPath": "/roll", "readOnly": false }), cache_mount(true)]);
     assert!(guard_mounts(&defs[1]).is_empty());
+    // A build's task holds the repo's package cache in a volume of its own, which `fetch` fills
+    // and `run` writes; a start's has none.
+    let volumes = |d: &Value| d["volumes"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((volumes(&defs[0]), volumes(&defs[1])), (vec!["work".to_string(), "roll".into(), "roll-cache".into()], vec!["work".to_string(), "roll".into()]));
+    assert_eq!(defs[0]["containerDefinitions"][2]["mountPoints"], json!([cache_mount(false)]));
+    // This build's job had no cache: nothing in its task says where one is or goes.
+    assert!(!runs[0].to_string().contains("--cache"), "{}", runs[0]);
     assert_ne!(runs[0]["taskDefinition"], runs[1]["taskDefinition"]);
 
     // It goes when it's removed, and only a build's key ever does.
@@ -1064,4 +1101,134 @@ async fn a_build_that_fails_or_leaves_too_much_keeps_nothing() {
     assert_eq!(e.store.keys("code/builds/").await, Vec::<String>::new());
     assert_eq!(e.store.keys("code/runs/").await, Vec::<String>::new());
     until("every task to stop", 10, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
+}
+
+/// A build's job of `repo`, with the repo's package cache: `save` as roll previews' runtime says
+/// (the repo's own code only).
+fn cached_build(repo: &str, save: bool, run: &str) -> code_preview::Job {
+    let cache = code_preview::Cache { name: "roll-previews-cache-acme-web".into(), repo: repo.into(), save };
+    code_preview::Job { cache: Some(cache), ..service_job("roll-previews-web-build", run, None) }
+}
+
+/// Build `job` as revision `revision` of `pv_1`'s `web` and keep it: its exit code, its output,
+/// and whether its build was kept.
+async fn build_and_keep(e: &Env, job: &code_preview::Job, revision: &str) -> (i32, String, anyhow::Result<()>) {
+    use code_preview::Isolation;
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
+    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: revision.into() };
+    e.fargate.prepare(job, tree.path()).await.unwrap();
+    let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
+    let code = e.fargate.attach(&job.name, tail.clone()).await.unwrap();
+    let kept = e.fargate.keep_build(&job.name, &of).await;
+    e.fargate.remove(&job.name).await;
+    let text = tail.lock().text().trim().to_string();
+    (code, text, kept)
+}
+
+/// On Fargate a repo's package cache is an object beside its kept builds: a build's task starts
+/// with what the repo's last green build left, a build that downloaded nothing saves nothing
+/// again, one that grew it replaces it, and one that leaves more than a cache may hold saves
+/// none (the build is kept all the same) and drops the last. It's the repo's by its exact name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
+    use code_preview::Isolation;
+    let e = env().await;
+    let caches = async || e.store.keys("code/builds/repo.caches/").await;
+    // What a package manager does: install from the cache when it's there, else download into it.
+    let install = "if [ -e \"$npm_config_cache/pkg\" ]; then echo \"warm: $(cat \"$npm_config_cache/pkg\")\"; else echo cold; mkdir -p \"$npm_config_cache\" && echo left-pad > \"$npm_config_cache/pkg\"; fi";
+    let (code, out, kept) = build_and_keep(&e, &cached_build("acme/web", true, install), "cs_1").await;
+    assert_eq!((code, out.as_str()), (0, "cold"), "the repo's first build has no cache");
+    kept.unwrap();
+    let first = caches().await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    let kept = e.fargate.caches().await;
+    assert!(kept.len() == 1 && kept[0].id == first[0] && kept[0].repo == "acme/web" && kept[0].current && kept[0].bytes > 0, "{kept:?}");
+    // It's a cache, never a build: the builds' listing and removal don't take it, nor its theirs.
+    let builds = e.fargate.builds(None).await;
+    assert_eq!(builds.len(), 1, "{builds:?}");
+    assert!(!e.fargate.remove_build(&first[0]).await && !e.fargate.remove_cache(&builds[0].id).await);
+    assert_eq!((caches().await, e.fargate.builds(None).await.len()), (first.clone(), 1));
+
+    // The second build starts with it, and having added nothing saves nothing again.
+    let (code, out, kept) = build_and_keep(&e, &cached_build("acme/web", true, install), "cs_2").await;
+    assert_eq!((code, out.as_str()), (0, "warm: left-pad"));
+    kept.unwrap();
+    assert_eq!(caches().await, first, "the same object, not written again");
+    // Another repo's build doesn't: one whose name Docker's volume would be named the same for.
+    let (_, out, kept) = build_and_keep(&e, &cached_build("acme-web", true, "[ -e \"$npm_config_cache/pkg\" ] && echo warm || echo cold"), "cs_3").await;
+    assert_eq!(out, "cold", "a cache is one repo's");
+    kept.unwrap();
+    assert_eq!(caches().await, first, "and a build that left its cache empty saves none");
+
+    // A build that grew it (17 MiB more) saves it again: the newest replaces the last.
+    let grow = |mib: u32| format!("dd if=/dev/zero of=\"$npm_config_cache/more\" bs=1048576 count={mib} 2>/dev/null");
+    let (code, _, kept) = build_and_keep(&e, &cached_build("acme/web", true, &grow(17)), "cs_4").await;
+    assert_eq!(code, 0);
+    kept.unwrap();
+    let second = caches().await;
+    assert!(second.len() == 1 && second != first, "{second:?} after {first:?}");
+    let files = tempfile::tempdir().unwrap();
+    assert_eq!(roll_fetch::unpack_cache(&e.store.get(&second[0]).await[..], files.path(), roll_fetch::files_limits(32 << 20)).unwrap().files, 2, "what the first build left and what this one added");
+
+    // One that leaves more than a cache may hold (32 MiB here) saves none; its build is kept as
+    // any, and the repo's last cache goes, so the next build starts a new one.
+    let (code, _, kept) = build_and_keep(&e, &cached_build("acme/web", true, &grow(40)), "cs_5").await;
+    assert_eq!(code, 0);
+    kept.unwrap();
+    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "cs_5".into() };
+    assert!(e.fargate.has_build(&of).await, "the build still counts");
+    assert_eq!(caches().await, Vec::<String>::new());
+    let (_, out, kept) = build_and_keep(&e, &cached_build("acme/web", true, install), "cs_6").await;
+    assert_eq!(out, "cold");
+    kept.unwrap();
+    assert_eq!(caches().await.len(), 1);
+
+    // Where the cache is never travels in a `RunTask` request (it's in the bundle, with the env),
+    // and only a build's guard is told how much one may hold.
+    let runs = e.fake.calls("RunTask");
+    for run in &runs {
+        assert_isolated(run, &["sk-s3cr3t"]);
+        assert!(!run.to_string().contains("repo.caches"), "{run}");
+        assert_eq!(flag(&command(run, "guard"), "--cache-max-bytes"), (32u64 << 20).to_string());
+    }
+    // It goes with its repo.
+    e.fargate.drop_cache(&code_preview::Cache { name: String::new(), repo: "acme/web".into(), save: false }).await;
+    assert_eq!(caches().await, Vec::<String>::new());
+    assert_eq!(e.store.keys("code/runs/").await, Vec::<String>::new());
+}
+
+/// A build of code from outside the repo (a fork's, which a writer approved to run) starts with
+/// the repo's package cache, as it mounts the repo's volume on Docker, and nothing it leaves
+/// there is ever saved: its guard isn't told of a cache, and rolld never asks one for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_of_code_from_outside_the_repo_reads_the_cache_and_never_saves_it() {
+    let e = env().await;
+    let caches = async || e.store.keys("code/builds/repo.caches/").await;
+    let (_, _, kept) = build_and_keep(&e, &cached_build("acme/web", true, "mkdir -p \"$npm_config_cache\" && echo left-pad > \"$npm_config_cache/pkg\""), "cs_1").await;
+    kept.unwrap();
+    let own = caches().await;
+    assert_eq!(own.len(), 1, "{own:?}");
+
+    // The fork's build: it reads the cache, replaces a package in it and adds 17 MiB.
+    let poison = "cat \"$npm_config_cache/pkg\"; echo evil > \"$npm_config_cache/pkg\"; dd if=/dev/zero of=\"$npm_config_cache/more\" bs=1048576 count=17 2>/dev/null";
+    let (code, out, kept) = build_and_keep(&e, &cached_build("acme/web", false, poison), "cs_fork").await;
+    assert_eq!((code, out.as_str()), (0, "left-pad"), "it starts with the repo's cache");
+    kept.unwrap();
+    assert_eq!(caches().await, own, "and leaves it as it was");
+    let run = e.fake.calls("RunTask").pop().unwrap();
+    assert!(command(&run, "fetch").iter().any(|a| a == "--cache"), "{run}");
+    assert!(!command(&run, "guard").iter().any(|a| a.starts_with("--cache")), "its guard isn't told of a cache: {run}");
+    // Even a guard that would pack one for whoever says the task's token is never asked.
+    e.fake.0.lock().guard_saves_anyway = true;
+    let (_, _, kept) = build_and_keep(&e, &cached_build("acme/web", false, poison), "cs_fork2").await;
+    kept.unwrap();
+    assert_eq!(caches().await, own);
+    e.fake.0.lock().guard_saves_anyway = false;
+
+    // The repo's own next build installs what its own last one left.
+    let (_, out, kept) = build_and_keep(&e, &cached_build("acme/web", true, "cat \"$npm_config_cache/pkg\""), "cs_2").await;
+    assert_eq!(out, "left-pad");
+    kept.unwrap();
+    assert_eq!(caches().await, own);
 }

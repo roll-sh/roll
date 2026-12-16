@@ -5252,6 +5252,10 @@ struct Builder {
     /// Containers made from a kept build: (the build, command).
     created: parking_lot::Mutex<Vec<(code_preview::BuildRef, String)>>,
     images: parking_lot::Mutex<Vec<code_preview::KeptBuild>>,
+    /// The cache each container made with a tree was given: (name, cache).
+    job_caches: parking_lot::Mutex<Vec<(String, Option<code_preview::Cache>)>>,
+    /// Repos' package caches kept as objects, as Fargate keeps them.
+    caches: parking_lot::Mutex<Vec<code_preview::KeptCache>>,
     /// Keeps only the working directory's files, as Fargate does (else an image, as Docker).
     tree_only: std::sync::atomic::AtomicBool,
     /// A build that succeeds can't be kept, for what it left.
@@ -5267,7 +5271,17 @@ impl code_preview::Isolation for Builder {
     }
     async fn prepare(&self, job: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
         self.prepared.lock().push((job.name.clone(), job.run.clone()));
+        self.job_caches.lock().push((job.name.clone(), job.cache.clone()));
         Ok(())
+    }
+    async fn caches(&self) -> Vec<code_preview::KeptCache> {
+        self.caches.lock().clone()
+    }
+    async fn remove_cache(&self, id: &str) -> bool {
+        let mut caches = self.caches.lock();
+        let before = caches.len();
+        caches.retain(|c| c.id != id);
+        caches.len() < before
     }
     async fn attach(&self, _: &str, tail: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
         let code = self.build_exit.load(Ordering::SeqCst);
@@ -5344,7 +5358,7 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
         }
     });
-    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
+    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), job_caches: Default::default(), caches: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
     let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees), e.engine.store.clone());
     rt.attach(&e.engine);
     (rt, iso)
@@ -5478,6 +5492,38 @@ async fn only_the_builds_of_pushes_it_keeps_stay() {
     let mut revisions: Vec<String> = iso.images.lock().iter().map(|i| i.of.revision.clone()).collect();
     revisions.sort();
     assert_eq!(revisions, ["cs_8b", "cs_8c", "cs_8d", "cs_8e"], "the first head's build went with its push");
+}
+
+/// A repo's package cache is its own code's to save: a fork's build gets the repo's cache marked
+/// as one it may not save (where a cache is saved from a job, the fleet, nothing it leaves is
+/// kept). Where caches take room of their own they're swept with the builds: one a newer save
+/// replaced, or whose repo no preview has a service of, goes, and what's left counts toward the
+/// same cap.
+#[tokio::test]
+async fn a_repos_package_cache_is_its_own_codes_to_save_and_is_swept_with_the_builds() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_pc", 7));
+    e.code.open(ChangeInfo { trusted: false, approved: true, ..change("chg_pf", 8) });
+    e.engine.pass().await.unwrap();
+    let (ours, fork) = (e.engine.store.row_by_change("chg_pc").unwrap().unwrap(), e.engine.store.row_by_change("chg_pf").unwrap().unwrap());
+    let (rt, iso) = building(&e).await;
+    let cache = |id: &str, repo: &str, current: bool, bytes: u64| code_preview::KeptCache { id: id.into(), repo: repo.into(), current, bytes, made_ms: 0 };
+    *iso.caches.lock() = vec![cache("caches/web/1", "acme/web", false, 1), cache("caches/web/2", "acme/web", true, 1), cache("caches/gone/1", "acme/gone", true, 1)];
+    rt.wake(&ours.id, "web").await.unwrap();
+    let given = |i: usize| iso.job_caches.lock()[i].1.clone().expect("a cache");
+    assert_eq!(given(0), code_preview::Cache { name: "roll-previews-cache-acme-web".into(), repo: "acme/web".into(), save: true });
+    // A new build in use: the kept are weighed. The repo's newest cache stays.
+    let ids = || iso.caches.lock().iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(), ["caches/web/2"], "one a newer save replaced and one of a repo with no preview are gone");
+
+    // The fork's build: the same cache to read, never to save. And a cache past the cap (20 GiB
+    // here, builds and caches together) goes as the project's oldest kept thing would.
+    *iso.caches.lock() = vec![cache("caches/web/3", "acme/web", true, 21 << 30)];
+    rt.wake(&fork.id, "web").await.unwrap();
+    assert_eq!(given(1), code_preview::Cache { save: false, ..given(0) });
+    assert_eq!((ids(), iso.images.lock().len()), (Vec::<String>::new(), 2), "the cache went for the cap; both builds stay");
 }
 
 /// A failed preview says how many tries failed in a row and when the next is, on the backoff:

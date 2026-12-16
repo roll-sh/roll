@@ -4960,6 +4960,13 @@ impl Store {
     }
 
     /// Whether any preview but `except` has a service from `repo`.
+    /// The project a repo's package cache counts to: that of a preview with a service of the
+    /// repo (the first by id when previews of several projects have one). None: no preview has
+    /// a service of it.
+    pub fn repo_project(&self, repo: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT p.project_id FROM services s JOIN previews p ON p.id = s.preview_id WHERE s.repo = ? ORDER BY p.project_id LIMIT 1", [repo], |r| r.get(0)).optional())?)
+    }
+
     pub fn repo_has_other_services(&self, repo: &str, except: &str) -> Result<bool> {
         Ok(self.db.read(|c| c.query_row("SELECT 1 FROM services WHERE repo = ? AND preview_id <> ? LIMIT 1", [repo, except], |_| Ok(())).optional())?.is_some())
     }

@@ -59,9 +59,10 @@ pub struct Job {
     pub change: Option<String>,
     /// The longest it may live, however its runner fares (a check's timeout plus preparing).
     pub deadline: Duration,
-    /// A cache kept between runs (package downloads, build outputs), by name: mounted at
-    /// [`CACHE_DIR`] where the isolation can keep one (Docker: a named volume).
-    pub cache: Option<String>,
+    /// A cache kept between runs (package downloads, build outputs), at [`CACHE_DIR`] where the
+    /// isolation keeps one (Docker: a named volume; Fargate: an object a build's task starts
+    /// with and may save).
+    pub cache: Option<Cache>,
     /// A network of its own with no route out (a preview whose project limits egress): the job
     /// joins it instead of the default one, publishes nothing, and is reached at its address
     /// there; `host.docker.internal` is the network's gateway (roll's products).
@@ -134,6 +135,35 @@ pub struct KeptBuild {
     /// What it takes to keep (Docker: what it adds to its base image; Fargate: its object).
     pub bytes: u64,
     /// When it was kept (Unix ms).
+    pub made_ms: u128,
+}
+
+/// A job's cache ([`Job::cache`]): a repo's package cache, shared by its previews.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cache {
+    /// Its name where it's a volume of this node's (Docker).
+    pub name: String,
+    /// The repo it's of, exactly: what it's kept by where every node and every project share
+    /// one store (Fargate), so that no two repos ever share one.
+    pub repo: String,
+    /// Whether what the job leaves in it may become the repo's cache: never for code from
+    /// outside the repo (a fork's), which would then choose what the repo's own builds install.
+    /// It's the caller's to say and the isolation's to hold to where a cache is saved (Fargate:
+    /// such a job reads the repo's cache and nothing of its is ever uploaded). A volume
+    /// (Docker) is mounted read-write in every job that has one.
+    pub save: bool,
+}
+
+/// A cache an isolation keeps outside its jobs ([`Isolation::caches`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptCache {
+    /// What removes it ([`Isolation::remove_cache`]).
+    pub id: String,
+    pub repo: String,
+    /// Whether it's the one the repo's next build starts with: not one a later save replaced.
+    pub current: bool,
+    pub bytes: u64,
+    /// When it was saved (Unix ms).
     pub made_ms: u128,
 }
 
@@ -232,8 +262,17 @@ pub trait Isolation: Send + Sync {
     async fn remove_leftovers(&self, kind: Kind);
     /// A data URL (Postgres, Redis) as the job's container reaches it.
     fn reach(&self, url: &str) -> String;
-    /// Drop a job cache ([`Job::cache`]); nothing where caches aren't kept.
-    async fn drop_cache(&self, _name: &str) {}
+    /// Drop a job cache ([`Job::cache`]), all of it; nothing where caches aren't kept.
+    async fn drop_cache(&self, _cache: &Cache) {}
+    /// The caches it keeps outside its jobs, where they take room that's counted (Fargate: an
+    /// object a repo); none where a cache is a volume of the node's, or when it can't tell.
+    async fn caches(&self) -> Vec<KeptCache> {
+        Vec::new()
+    }
+    /// Remove a kept cache ([`KeptCache::id`]): whether it went.
+    async fn remove_cache(&self, _id: &str) -> bool {
+        false
+    }
     /// What it keeps of what a preview's `build` left: a `build` run once per [`BuildRef`] and
     /// started from (Docker: an image; Fargate: the working directory's files, in object storage).
     fn keeps_builds(&self) -> Keeps {
@@ -243,6 +282,10 @@ pub trait Isolation: Send + Sync {
     /// build `of`. The environment's values it ran with aren't kept: an image's are reset to its
     /// base's or blank, a bundle holds the files only. A build that isn't kept whole isn't kept;
     /// one that can't be, for what it left, is an [`Unkeepable`].
+    ///
+    /// Where a cache is saved from a job (Fargate), this is when: after the build's files are
+    /// kept, only for a job whose [`Cache::save`] says so, and whatever becomes of the cache the
+    /// build is kept.
     async fn keep_build(&self, _name: &str, _of: &BuildRef) -> anyhow::Result<()> {
         anyhow::bail!("{} keeps no build", self.name())
     }
