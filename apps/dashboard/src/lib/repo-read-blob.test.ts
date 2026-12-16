@@ -27,3 +27,17 @@ it("downloads only a file it will show", async () => {
   expect((await readBlob(code, "acme/web", "main", "a.txt", false))?.view.kind).toBe("code");
   expect(read).toEqual(["cs_1:a.txt"]);
 });
+
+/** A notebook's pictures make it big: it reads past the 2 MB a text file stops at, its source doesn't. */
+it("reads a notebook up to 10 MB", async () => {
+  const picture = "A".repeat(3_000_000);
+  const nb = JSON.stringify({ cells: [{ cell_type: "code", source: "plot()", outputs: [{ output_type: "display_data", data: { "image/png": picture } }] }] });
+  const bytes = new TextEncoder().encode(nb);
+  const code = {
+    blobHead: async () => ({ size: bytes.byteLength, changeset: "cs_1" }),
+    blob: async () => ({ bytes, changeset: "cs_1" }),
+    log: async () => ({ items: [] }),
+  } as unknown as CodeApi;
+  expect((await readBlob(code, "acme/web", "main", "plot.ipynb", false))?.view.kind).toBe("notebook");
+  expect((await readBlob(code, "acme/web", "main", "plot.ipynb", true))?.view.kind).toBe("large");
+});

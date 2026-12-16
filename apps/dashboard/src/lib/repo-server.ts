@@ -12,7 +12,7 @@ import { serverCode } from "./code-server";
 import { createReleasesApi } from "./releases-api";
 import { serverApi } from "./roll-api";
 import type { RunFilter } from "./code-api";
-import { readBlob, readRevisionExists, readBranches, readChange, readChanges, readChangeset, readCompare, readCommits, readHome, readLatestRelease, readRelease, readReleases, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
+import { readBlob, readRevisionExists, readRefsWithin, readBranches, readChange, readChanges, readChangeset, readCompare, readCommits, readHome, readLatestRelease, readRelease, readReleases, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
 
 export const loadHome = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string }) => d)
@@ -30,6 +30,10 @@ export const loadCommits = createServerFn({ method: "GET" })
 export const loadRevisionExists = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string }) => d)
   .handler(({ data: { repo, rev } }) => readRevisionExists(serverCode(), repo, rev));
+
+export const loadRefsWithin = createServerFn({ method: "GET" })
+  .validator((d: { repo: string; path: string }) => d)
+  .handler(({ data: { repo, path } }) => readRefsWithin(serverCode(), repo, path));
 
 export const loadReleases = createServerFn({ method: "GET" })
   .validator((d: { repo: string; before?: string }) => d)

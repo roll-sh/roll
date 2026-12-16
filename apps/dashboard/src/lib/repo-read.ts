@@ -69,6 +69,9 @@ const AUDIO = /\.(mp3|m4a|ogg|oga|wav|flac)$/i;
 export const MARKDOWN = /\.(md|markdown|mdx)$/i;
 /** Text files larger than this get a download link instead of a view. */
 const VIEW_MAX_BYTES = 2_000_000;
+/** A notebook's pictures are most of it (base64 in its JSON): it reads up to this. */
+const NOTEBOOK_MAX_BYTES = 10_000_000;
+const viewMax = (path: string, plain: boolean) => (/\.ipynb$/i.test(path) && !plain ? NOTEBOOK_MAX_BYTES : VIEW_MAX_BYTES);
 const PAGE = 50;
 
 export interface Doc {
@@ -162,14 +165,14 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   // A picture shows as one; an SVG's source is text too (Code: `?plain=1`).
   if (IMAGE.test(path) && !(plain && /\.svg$/i.test(path))) return { ...at, view: { kind: "image" } };
   if (VIDEO.test(path) || AUDIO.test(path)) return { ...at, view: { kind: "media", media: VIDEO.test(path) ? "video" : "audio" } };
-  if (head.size > VIEW_MAX_BYTES) return { ...at, view: { kind: "large" } };
+  if (head.size > viewMax(path, plain)) return { ...at, view: { kind: "large" } };
   const blob = await orNull(code.blob(repo, head.changeset ?? rev, path));
   if (!blob) return null;
   const changeset = blob.changeset ?? at.changeset;
   const size = blob.bytes.byteLength;
   const binary = blob.bytes.subarray(0, 8000).includes(0);
   const base = { ...at, changeset, size };
-  if (binary || size > VIEW_MAX_BYTES) return { ...base, view: { kind: binary ? "binary" : "large" } };
+  if (binary || size > viewMax(path, plain)) return { ...base, view: { kind: binary ? "binary" : "large" } };
 
   const { highlightFile, HIGHLIGHT_MAX_BYTES, languageFor, languageName } = await import("./highlight");
   const text = new TextDecoder().decode(blob.bytes);
@@ -196,6 +199,8 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
       return { ...base, view: { kind: "notebook", info, notebook, tokens } };
     }
   }
+  // Past here it's text shown whole: a notebook that didn't parse stays to the file limit.
+  if (size > VIEW_MAX_BYTES) return { ...base, view: { kind: "large" } };
   if (/\.(csv|tsv)$/i.test(path) && !plain) {
     const table = (await import("./csv")).parseTable(text, path);
     if (table) return { ...base, view: { kind: "table", info, table } };
@@ -207,6 +212,10 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
 /** Whether `rev` names a branch, tag or changeset here: one history entry asked for (a cheap probe). */
 export async function readRevisionExists(code: CodeApi, repo: string, rev: string): Promise<boolean> {
   return (await orNull(code.log(repo, { rev, limit: 1 }))) !== null;
+}
+
+export async function readRefsWithin(code: CodeApi, repo: string, path: string): Promise<string[]> {
+  return ((await orNull(code.refsWithin(repo, path))) ?? []).map((r) => r.name);
 }
 
 export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {

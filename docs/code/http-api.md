@@ -279,8 +279,10 @@ GET /v1/code/clone-files/{owner}/{repo}/{generation}/{file} → binary pack or i
      Accept-Ranges: bytes, one range (206 with Content-Range, 416 past EOF), or 200
      for the whole file. ETag is the quoted SHA-256. A public file with matching
      If-None-Match returns 304. All downloads are private, no-store to clients.
-GET /refs?at= → [{name /* "main" */, changeset, git: sha | null}]
+GET /refs?at=&within= → [{name /* "main" */, changeset, git: sha | null}]
      at: only the refs at these changesets (cs_… ids, comma-separated, 200 at most; 400 past that): a history page's marks
+     within: only the refs whose name is this path or a prefix of it at a `/` (a tag's name is `refs/tags/…`):
+       which branch a pasted `/tree/feature/login/src` names, at any depth
 GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ & {seq, at, kind: "landed"}], next}
      what landed on the repo after a place in the land log, oldest first (`limit` 1-500, default 100);
      `next` is past everything read (other repos' landings too); `latest=1` answers no events and the

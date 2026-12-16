@@ -2224,6 +2224,8 @@ export function createCodeApi(
 
     /** `at`: only the refs at these changesets (200 at most). */
     refs: (repo: string, at?: string[]) => call<Ref[]>("GET", `${rp(repo)}/refs${at ? qs({ at: at.join(",") }) : ""}`),
+    /** The refs a path starts with at a `/` (which branch a pasted `feature/login/src` names). */
+    refsWithin: (repo: string, path: string) => call<Ref[]>("GET", `${rp(repo)}/refs${qs({ within: path })}`),
     /** `fold`: each folder holding only a folder says the run past it (`fold`), as the file table shows it. */
     tree: (repo: string, rev: string, path = "", fold = false) => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}${fold ? "?fold=1" : ""}`),
     /** Raw file bytes; fetch it directly or link to it. */
