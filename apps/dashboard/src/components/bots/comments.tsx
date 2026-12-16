@@ -80,7 +80,22 @@ export function ConversationView({
     el.scrollIntoView({ block: "center" });
     setTarget(id);
   }, [loaded]);
-  if (state.status === "absent") return null;
+  // No comments here (this roll keeps none): what happened still reads, alone.
+  if (state.status === "absent")
+    return events.length ? (
+      <section aria-labelledby={`conv-${subject.id}`}>
+        <h2 id={`conv-${subject.id}`} className="mb-3.5 text-[15px] font-semibold tracking-[-0.02em]">
+          {title}
+        </h2>
+        <ol className="space-y-3">
+          {events.map((e) => (
+            <li key={e.id} id={e.id}>
+              {e.node}
+            </li>
+          ))}
+        </ol>
+      </section>
+    ) : null;
   if (state.status === "loading") return null;
   if (state.status === "error")
     return (

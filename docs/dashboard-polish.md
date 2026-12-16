@@ -2663,6 +2663,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Blame's message row links only its `#N` and addresses (the run's first line has the changeset).
 - A link to a folded line reads the file only when it's 1 MB or less; else the page opens at it.
 
+## A link to another revision shows it; the timeline's times (#2841)
+
+- The revisions picked follow the address as it moves (`usePick` reads it again when the router's
+  query changes): a link to `?revisions=2-3` of the pull request you're on, or Back, shows that view.
+- The timeline's times are `<time>`s with the date and hour on hover, and its events read even
+  where the conversation keeps no comments.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2672,11 +2679,9 @@ Ranked by what a person notices first. The top item is in progress.
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
 2. **The thirtieth review's rest** (#2816-#2835): a raw file's range is cut from the whole file
-   read (a range read in the store would read only the slice); a link to another revision of the
-   same pull request on its own page doesn't change the view (the pick is read once per change); a
+   read (a range read in the store would read only the slice); a
    pick of a revision older than the first hundred is cleared rather than read; the timeline has no
-   actor on pushes or closes and only relative times, and its events vanish while the conversation
-   can't be read; notebooks over 2 MB read "too large", and markdown cells lack images and math;
+   actor on pushes or closes (revisions keep none); notebooks over 2 MB read "too large", and markdown cells lack images and math;
    blame shows no message on a one-line run; a slash branch past four segments isn't found.
 3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
