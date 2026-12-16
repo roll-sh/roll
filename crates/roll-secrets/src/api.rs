@@ -244,6 +244,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::NeedsSession(_) => (StatusCode::FORBIDDEN, Some("needs_session")),
         Error::StepUpRequired(_) => (StatusCode::FORBIDDEN, Some("step_up_required")),
         Error::RevealApprovalRequired(_) => (StatusCode::FORBIDDEN, Some("reveal_approval_required")),
+        Error::LastingApprovalRequired(..) => (StatusCode::FORBIDDEN, Some("lasting_approval_required")),
         Error::NotFound(_) => (StatusCode::NOT_FOUND, None),
         Error::Gone(_) => (StatusCode::GONE, Some("gone")),
         Error::Conflict(code, _) => (StatusCode::CONFLICT, Some(*code)),
@@ -267,6 +268,10 @@ impl IntoResponse for Error {
         let mut body = json!({ "error": self.to_string() });
         if let Some(c) = code {
             body["code"] = json!(c);
+        }
+        // What to open a lasting request with: names and places, never a credential.
+        if let Error::LastingApprovalRequired(_, l) = &self {
+            body["lasting"] = json!(l);
         }
         let mut r = (status, Json(body)).into_response();
         if let Error::Db(code_sql::Error::ReadOnly(_)) = self {
