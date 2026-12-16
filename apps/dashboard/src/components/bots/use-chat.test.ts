@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Chat, Turn } from "@/lib/bots-api";
 import { newer } from "@/lib/bots-live";
-import { session, T0, turn } from "@/test/bots";
-import { mergeChat } from "./use-chat";
+import { request, session, T0, turn } from "@/test/bots";
+import { composerQuestion, mergeChat } from "./use-chat";
 
 const report = (summary: string) => ({ status: "done" as const, summary, changed: null, left: [] });
 const chat = (turns: Turn[], as_of: number): Chat => ({ ...session({ subject: { kind: "chat", id: null, title: "Chat", repo: null, number: null }, updated_at: T0 + 30, turns }), as_of, older: null, fresh: [], read_at: null, summary: null }) as unknown as Chat;
@@ -22,6 +22,21 @@ describe("the chat as it's read and streamed", () => {
     expect(merged.as_of).toBe(2_000);
     // A later read moves it on.
     expect(mergeChat(stale, shown).turns.map((t) => t.reply)).toEqual(["What's the feature?", "Dark mode it is."]);
+    // The same server millisecond, or the message POST arriving after a stream update.
+    expect(mergeChat(shown, { ...stale, as_of: shown.as_of }).turns[0].reply).toBe("What's the feature?");
+  });
+
+  it("only sends words to one current question, never to an approval, an older turn or a previous conversation", () => {
+    const ask = request();
+    const c = { ...chat([turn({ state: "done" })], 1000), requests: [ask] };
+    expect(composerQuestion(c)).toBe(ask);
+    for (const kind of ["approval", "credential", "plan"] as const) {
+      expect(composerQuestion({ ...c, requests: [{ ...ask, kind }] })).toBeNull();
+    }
+    expect(composerQuestion({ ...c, requests: [ask, request({ id: "another" })] })).toBeNull();
+    expect(composerQuestion({ ...c, turns: [...c.turns, turn({ id: "btn_2", seq: 2 })] })).toBeNull();
+    const fresh = { ...c, fresh: [{ after: 1, at: T0 + 1 }], as_of: 2000 };
+    expect(composerQuestion(mergeChat(fresh, c))).toBeNull();
   });
 
   it("keeps the later read of a bot or a session, whatever their seconds say", () => {

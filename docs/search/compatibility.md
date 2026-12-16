@@ -2406,8 +2406,23 @@ Checked against Elasticsearch 9.5.5 (captures in
       a document whose leaf under a pass-through object of a higher priority would take a
       bare name is refused and maps nothing, by an index or create request, a bulk item, an
       update, an upsert, an update by query, a reindex into the index or a pipeline's
-      result. So the first document to carry a field decides its type; map the fields a
-      restriction names, or set `dynamic: false`, to leave that to no writer;
+      result. **A field that a restriction reaching the index names is not among them**: a
+      document that would map one (the field, a runtime field of a `dynamic: runtime`
+      mapping, a leaf under an object the restriction names, a pass-through leaf whose bare
+      name it names) is refused, for the writer's own restriction or another reader's (a
+      role's, an API key's, an alias's filter). The first value of a field picks its type,
+      and on Elasticsearch a restricted writer picks `text` for the field of a `range`, a
+      `long` for the field of a `must_not exists` on an index that ignores malformed values,
+      or a runtime `keyword`, and its readers read what the restriction hides (checked on
+      9.5.5). A restriction whose fields can't be listed (`query_string`, `kql`,
+      `multi_match`, a script, a join, a template with a section) names every field: under
+      it a restricted writer's document maps none. **One case is mapped another way than on
+      Elasticsearch**: a field restrictions name only as a string of a `term` or `terms`
+      (the shared-index pattern's stamped field) is mapped as a plain `keyword` when a
+      restricted writer's document maps it, where Elasticsearch maps `text` with a
+      `keyword` sub-field; not on an index with an `ignore_above` of its own, and not when
+      the restriction names a sub-field (`owner.keyword`), where the document is refused. A
+      writer that reads every document maps every field as before;
     - **a setting a query or a document's indexing reads**: every index setting but the
       operational ones (replicas, allocation, refresh, translog, merge, blocks, slow logs),
       so `index.query.*`, `index.analysis.*`, `index.mapping.*`, the pipelines, the mode and
@@ -2423,12 +2438,17 @@ Checked against Elasticsearch 9.5.5 (captures in
       any index. A job such a caller owns (a watch, a transform, an ILM policy's steps) is
       refused the same changes when it runs.
 
-    The same rule refuses, for such a caller: an index's delete unless its templates alone
-    make it again as it was (the next index under the name is mapped by its first
-    documents); a data stream's lifecycle; an ISM policy, and any other x-pack record a
-    query or a pipeline reads (an enrich policy and its execution, a trained model or its
-    alias, an inference endpoint); and a rollover with a body by a caller that reaches the
-    index only through a filtered alias.
+    The same rule refuses, for such a caller: an index's delete, and a data stream's, unless
+    the templates alone make it again as it was (the next index under the name is mapped by
+    its first documents); a rollover (its own request, a `lazy` one, or its lifecycle
+    policy's) of an index that has anything beyond its templates, a field put by hand or
+    mapped by a document, since the next index wouldn't have it, and a rollover to a name
+    the templates make another way than the index it takes over from; a lifecycle policy
+    (ILM or ISM), a move of the step an index is at (`_ilm/move`, `_ilm/retry`, ISM's
+    `change_policy`) and a data stream's lifecycle; any other x-pack record a query or a
+    pipeline reads (an enrich policy and its execution, a trained model or its alias, an
+    inference endpoint); and a rollover with a body by a caller that reaches the index
+    only through a filtered alias.
 
     It is one check, where the cluster state is committed, on what the change left, so it
     doesn't depend on the route a change came by. Whoever reads every document of the index
@@ -2440,16 +2460,20 @@ Checked against Elasticsearch 9.5.5 (captures in
     map matches every document, and a numeric range on a string field compares strings. On
     roll a role's query (or the filter of an alias that bounds the reader) matches nothing,
     whatever clause the field is under, when it names a field the index doesn't map (a
-    name, or a pattern that reaches no field; a metadata field, an object's path and a
-    runtime field are mapped), or when a `range` has a number or date math for a bound and
-    the field is a string type. And its `exists` also finds a document whose value the
-    mapping dropped (`_ignored`: malformed, longer than `ignore_above`). So a role with
+    name, or a pattern that reaches no field; a metadata field by its exact name, a runtime
+    field, and for `exists` an object with a mapped leaf are mapped; an object's path in
+    any other query, an object with no leaf, and a `nested` or `parent_id` query that
+    forgives a missing path with `ignore_unmapped` are not), or when a `range` has a number
+    or date math for a bound and the field is a string type. And its `exists` also finds a
+    document whose value the mapping dropped (`_ignored`: malformed, longer than
+    `ignore_above`, and under an object's path a leaf past the field limit). So a role with
     `must_not` on an optional field, granted on a pattern of indices, **reads nothing of
     the indices that don't map the field**, where on Elasticsearch it reads all of them:
     map the field there (an empty `keyword` is enough). The reason is the first document:
-    whoever sends a field first picks its type, and a document can keep a field from being
-    mapped at all ([dls-invariant.md](dls-invariant.md), four shapes, each of which reads
-    the hidden document on Elasticsearch 9.5.5).
+    a document can keep a field from being mapped at all (a field limit that ignores what
+    is past it), and an operator's own first document picks a type
+    ([dls-invariant.md](dls-invariant.md); each shape reads the hidden document on
+    Elasticsearch 9.5.5).
   - **A rollover keeps its alias's filter and routing.** Elasticsearch's rollover adds the
     alias to the new index with neither, and drops them from the old one too (checked on
     9.5.5: after `POST /al-view/_rollover` both indices show `al-view` with no filter). On

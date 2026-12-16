@@ -328,7 +328,11 @@ async fn a_restricted_writers_documents_add_fields_and_nothing_else_by_any_route
 
     // A rollover of an alias: with nothing of its own it makes what the templates make and
     // carries the alias; with mappings of its own it is the operator's.
-    set_up(&c, &[("PUT", "/inv-roll-000001", &format!(r#"{{"aliases":{{"inv-roll":{{"is_write_index":true}}}},"mappings":{MAPPINGS}}}"#))]).await;
+    set_up(&c, &[
+        ("PUT", "/_index_template/inv-roll", &format!(r#"{{"index_patterns":["inv-roll-*"],"priority":500,"template":{{"mappings":{MAPPINGS}}}}}"#)),
+        ("PUT", "/inv-roll-000001", r#"{"aliases":{"inv-roll":{"is_write_index":true}}}"#),
+    ])
+    .await;
     let r = call(&c, "POST", "/inv-roll/_rollover", r#"{"mappings":{"properties":{"flag":{"type":"keyword","ignore_above":1}}}}"#, Some("invr")).await;
     assert!(refused(&r), "a rollover with mappings of its own: {} {}", r.0, r.1.to_json());
     assert!(!c.state().metadata.indices.contains_key("inv-roll-000002"), "a refused rollover makes nothing");
@@ -390,9 +394,12 @@ async fn templates_and_pipelines_are_the_operators_and_what_no_restriction_reads
 async fn an_alias_bounded_caller_rolls_over_to_what_the_templates_make() {
     let c = cluster().await;
     set_up(&c, &[
-        ("PUT", "/al-000001", &format!(r#"{{"aliases":{{"al-view":{{"is_write_index":true,"filter":{{"term":{{"tenant":"a"}}}}}}}},"mappings":{MAPPINGS}}}"#)),
-        ("PUT", "/al-000001/_doc/a?refresh=true", DOC_A),
-        ("PUT", "/al-000001/_doc/b?refresh=true", DOC_B),
+        ("PUT", "/_index_template/al", &format!(r#"{{"index_patterns":["al-0*"],"priority":500,"template":{{"mappings":{MAPPINGS}}}}}"#)),
+        ("PUT", "/al-000001", r#"{"aliases":{"al-view":{"is_write_index":true,"filter":{"term":{"tenant":"a"}}}}}"#),
+        // Documents whose fields the template maps, every one: a field a document mapped
+        // would be the index's beyond its templates, and its rollover the operator's.
+        ("PUT", "/al-000001/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","flag":"no","class":"open"}"#),
+        ("PUT", "/al-000001/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","flag":"yes","class":"Secret"}"#),
         ("PUT", "/_security/role/alb", r#"{"cluster":["all"],"indices":[{"names":["al-view"],"privileges":["all"]}]}"#),
         ("PUT", "/_security/user/alb", r#"{"password":"alb-password-1","roles":["alb"]}"#),
     ])
@@ -422,6 +429,132 @@ async fn an_alias_bounded_caller_rolls_over_to_what_the_templates_make() {
     assert!(s == 200 && v.get("rolled_over").and_then(Value::as_bool) == Some(true), "a rollover with nothing of its own: {s} {}", v.to_json());
     assert!(call(&c, "PUT", "/al-view/_doc/b2?refresh=true", r#"{"tenant":"b","note":"b-new","flag":"no"}"#, None).await.0 < 300);
     assert_eq!(view(&c).await, (200, true, false), "the bounded caller after the operator's next document");
+}
+
+/// A rollover's caller may name the new index, and the name picks the templates. A caller
+/// under a restriction rolls over to a name the templates make as they make the index it
+/// takes over from: outside the template's pattern the alias would write to an index with
+/// none of the operator's mapping, settings or pipeline. For a caller with a role query and
+/// for one bounded by a filtered alias.
+#[tokio::test]
+async fn a_rollover_to_a_chosen_name_is_made_as_the_index_it_takes_over_from() {
+    let c = cluster().await;
+    let template = |pattern: &str| format!(r#"{{"index_patterns":["{pattern}"],"priority":500,"template":{{"settings":{{"index.default_pipeline":"inv-flags"}},"mappings":{MAPPINGS}}}}}"#);
+    set_up(&c, &[
+        ("PUT", "/_index_template/inv-h1", &template("inv-h1-app-*")),
+        ("PUT", "/inv-h1-app-000001", r#"{"aliases":{"inv-h1-write":{"is_write_index":true}}}"#),
+        ("PUT", "/_index_template/alh", &template("alh-app-*")),
+        ("PUT", "/alh-app-000001", r#"{"aliases":{"alh-view":{"is_write_index":true,"filter":{"term":{"tenant":"a"}}}}}"#),
+        ("PUT", "/_security/role/albh", r#"{"indices":[{"names":["alh-view"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/user/albh", r#"{"password":"albh-password-1","roles":["albh"]}"#),
+    ])
+    .await;
+    for (who, user, alias, outside, inside) in [
+        ("a caller with a role query", "invr", "inv-h1-write", "inv-h1-zz-000002", "inv-h1-app-000002"),
+        ("an alias-bounded caller", "albh", "alh-view", "zzh-000002", "alh-app-000002"),
+    ] {
+        let r = call(&c, "POST", &format!("/{alias}/_rollover/{outside}"), "", Some(user)).await;
+        assert!(refused(&r), "{who}: a rollover to a name outside the template's pattern: {} {}", r.0, r.1.to_json());
+        assert!(!c.state().metadata.indices.contains_key(outside), "{who}: the refused rollover made nothing");
+        let (s, v) = call(&c, "POST", &format!("/{alias}/_rollover/{inside}"), "", Some(user)).await;
+        assert!(s == 200 && v.get("rolled_over").and_then(Value::as_bool) == Some(true), "{who}: a rollover to a name inside the pattern: {s} {}", v.to_json());
+        let (s, v) = call(&c, "GET", &format!("/{inside}/_settings"), "", None).await;
+        assert!(s == 200 && v.to_json().contains("inv-flags"), "{who}: the new index has the template's pipeline: {s} {}", v.to_json());
+    }
+    // The operator rolls over to any name.
+    let (s, v) = call(&c, "POST", "/inv-h1-write/_rollover/inv-h1-zz-000003", "", Some("invo")).await;
+    assert_eq!(s, 200, "the operator's rollover to a name outside the pattern: {}", v.to_json());
+}
+
+/// The next index is the templates' alone. What the index a rollover takes over from has
+/// beyond its templates (a field the operator put on it, one a document mapped, a setting set
+/// on it) isn't in the next index, and would be mapped again by whoever writes first. A
+/// caller under a restriction doesn't roll such an index over, with or without a body, by an
+/// alias or a data stream, at once or by asking for it at the next write; nor does it delete
+/// a data stream whose indices the template wouldn't make again as they are.
+#[tokio::test]
+async fn a_restricted_caller_rolls_over_and_deletes_only_what_the_templates_make_again() {
+    let c = cluster().await;
+    let hand_put = r#"{"properties":{"by_hand":{"type":"keyword"}}}"#;
+    set_up(&c, &[
+        ("PUT", "/_index_template/inv-m2", &format!(r#"{{"index_patterns":["inv-m2-0*"],"priority":500,"template":{{"mappings":{MAPPINGS}}}}}"#)),
+        ("PUT", "/inv-m2-000001", r#"{"aliases":{"inv-m2":{"is_write_index":true}}}"#),
+        ("PUT", "/inv-m2-000001/_mapping", hand_put),
+        ("PUT", "/_index_template/inv-m2s", &format!(r#"{{"index_patterns":["inv-m2s-*"],"data_stream":{{}},"priority":500,"template":{{"mappings":{MAPPINGS}}}}}"#)),
+        ("PUT", "/_data_stream/inv-m2s-put", ""),
+        ("PUT", "/inv-m2s-put/_mapping", hand_put),
+        ("PUT", "/_data_stream/inv-m2s-plain", ""),
+        ("PUT", "/_data_stream/inv-m2s-lazy", ""),
+    ])
+    .await;
+    let refusals = [
+        ("an alias's rollover, of an index with a field put by hand", "POST", "/inv-m2/_rollover"),
+        ("a data stream's rollover, the same", "POST", "/inv-m2s-put/_rollover"),
+        ("asking a stream to roll over at its next write", "POST", "/inv-m2s-lazy/_rollover?lazy=true"),
+        ("deleting a data stream with a field put by hand", "DELETE", "/_data_stream/inv-m2s-put"),
+    ];
+    let before = (c.state().metadata.indices.len(), c.state().metadata.data_streams.clone());
+    for (what, m, uri) in refusals {
+        let r = call(&c, m, uri, "", Some("invr")).await;
+        assert!(refused(&r), "{what}, by the restricted caller: {} {}", r.0, r.1.to_json());
+        assert!(c.state().metadata.indices.len() == before.0 && c.state().metadata.data_streams == before.1, "{what}: the refused request changed something");
+    }
+    // A stream as its template makes it is the caller's to roll over and to delete.
+    for (m, uri) in [("POST", "/inv-m2s-plain/_rollover"), ("DELETE", "/_data_stream/inv-m2s-plain")] {
+        let (s, v) = call(&c, m, uri, "", Some("invr")).await;
+        assert_eq!(s, 200, "{m} {uri}, a stream its template makes: {}", v.to_json());
+    }
+    // The operator does each.
+    for (what, m, uri) in refusals {
+        let (s, v) = call(&c, m, uri, "", Some("invo")).await;
+        assert_eq!(s, 200, "{what}, by the operator: {}", v.to_json());
+    }
+    // An index no template makes at all (its name is a data stream template's now) isn't
+    // the caller's to delete either.
+    set_up(&c, &[("PUT", "/inv-m2n-old", ""), ("PUT", "/_index_template/inv-m2n", r#"{"index_patterns":["inv-m2n-*"],"data_stream":{},"priority":500}"#)]).await;
+    let r = call(&c, "DELETE", "/inv-m2n-old", "", Some("invr")).await;
+    assert!(refused(&r), "deleting an index no template makes: {} {}", r.0, r.1.to_json());
+    assert!(c.state().metadata.indices.contains_key("inv-m2n-old"));
+}
+
+/// A lifecycle's next steps run as the policy's owner, or as the cluster. Whoever moves the
+/// step an index is at chooses what they do: a move to the delete phase is a delete. A caller
+/// under a restriction moves no step and changes no policy.
+#[tokio::test]
+async fn a_restricted_caller_moves_no_lifecycle_step() {
+    let c = cluster().await;
+    set_up(&c, &[
+        ("PUT", "/_ilm/policy/inv-p", r#"{"policy":{"phases":{"hot":{"actions":{"set_priority":{"priority":10}}},"delete":{"min_age":"365d","actions":{"delete":{}}}}}}"#),
+        ("PUT", "/inv-ilm-1", &format!(r#"{{"settings":{{"index.lifecycle.name":"inv-p"}},"mappings":{MAPPINGS}}}"#)),
+        ("PUT", "/inv-ilm-1/_doc/a?refresh=true", DOC_A),
+        ("PUT", "/inv-ilm-1/_doc/b?refresh=true", DOC_B),
+    ])
+    .await;
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    for _ in 0..4 {
+        search_es::xpack::ilm_run::run(&c, now()).await;
+    }
+    let (_, ex) = call(&c, "GET", "/inv-ilm-1/_ilm/explain", "", None).await;
+    let at = |k: &str| ex.pointer(&["indices", "inv-ilm-1", k]).map(|v| v.to_es_string()).unwrap_or_default();
+    let to_delete = format!(r#"{{"current_step":{{"phase":"{}","action":"{}","name":"{}"}},"next_step":{{"phase":"delete","action":"delete","name":"delete"}}}}"#, at("phase"), at("action"), at("step"));
+    let before = fingerprint(&c, "inv-ilm-1");
+    for (what, m, uri, body) in [
+        ("moving the operator's policy to its delete phase", "POST", "/_ilm/move/inv-ilm-1", to_delete.as_str()),
+        ("the same by a phase alone", "POST", "/_ilm/move/inv-ilm-1", r#"{"next_step":{"phase":"delete"}}"#),
+        ("changing the policy", "PUT", "/_ilm/policy/inv-p", r#"{"policy":{"phases":{"delete":{"min_age":"0ms","actions":{"delete":{}}}}}}"#),
+        ("a policy of its own", "PUT", "/_ilm/policy/inv-mine", r#"{"policy":{"phases":{"delete":{"min_age":"0ms","actions":{"delete":{}}}}}}"#),
+    ] {
+        let r = call(&c, m, uri, body, Some("invr")).await;
+        assert!(refused(&r), "{what}, by the restricted caller: {} {}", r.0, r.1.to_json());
+    }
+    for _ in 0..4 {
+        search_es::xpack::ilm_run::run(&c, now()).await;
+    }
+    assert!(c.state().metadata.indices.contains_key("inv-ilm-1") && fingerprint(&c, "inv-ilm-1") == before, "the index is where it was");
+    assert_eq!(seen(&c, "inv-ilm-1").await, "200 a-only");
+    // The operator moves its policy.
+    let (s, v) = call(&c, "POST", "/_ilm/move/inv-ilm-1", &to_delete, Some("invo")).await;
+    assert_eq!(s, 200, "the operator's move: {}", v.to_json());
 }
 
 /// A data stream is made as its template makes it, its lifecycle included, by anyone. The
@@ -542,6 +675,29 @@ async fn an_aliass_routing_is_part_of_the_fingerprint() {
         let moves = Moves::between(&before, &c.state(), &|_| true, &|_| None, &|_, _| false);
         assert!(moves.indices.iter().any(|(names, what)| names.iter().any(|n| n == "inv-al") && what.contains("alias")), "{what}: {:?}", moves.indices);
     }
+    // An index made with an alias the state before doesn't have is made another way than
+    // its templates make it: only an alias carried from an index that held it goes along.
+    let before = c.state();
+    set_up(&c, &[("PUT", "/inv-al-new", r#"{"aliases":{"inv-al-fresh":{}}}"#)]).await;
+    let without_aliases = |made: &search_es::meta::IndexMeta| {
+        let mut alone = made.clone();
+        alone.aliases.clear();
+        Some(std::sync::Arc::new(alone))
+    };
+    let moves = Moves::between(&before, &c.state(), &|_| true, &without_aliases, &|_, _| false);
+    assert!(moves.indices.iter().any(|(names, what)| names.iter().any(|n| n == "inv-al-new") && what.contains("alias [inv-al-fresh]")), "a new index with an alias of its own: {:?}", moves.indices);
+
+    // A rollover carries the alias as the index it takes over from holds it, its filter and
+    // its routing: what reads and writes through the alias reaches the next index the same way.
+    set_up(&c, &[
+        ("PUT", "/inv-rt-000001", r#"{"aliases":{"inv-rt":{"is_write_index":true,"filter":{"term":{"tenant":"a"}},"index_routing":"7","search_routing":"7,8"}}}"#),
+        ("POST", "/inv-rt/_rollover", ""),
+    ])
+    .await;
+    let st = c.state();
+    let (old, new) = (&st.metadata.indices["inv-rt-000001"].aliases["inv-rt"], &st.metadata.indices["inv-rt-000002"].aliases["inv-rt"]);
+    assert!(new.filter.is_some() && new.filter == old.filter, "the rolled alias's filter");
+    assert_eq!((new.index_routing.as_deref(), new.search_routing.as_deref()), (Some("7"), Some("7,8")), "the rolled alias's routing");
 }
 
 /// Production runs a bulk and a by-query off the reactor, on a multi-threaded runtime
@@ -579,62 +735,94 @@ async fn the_chain_holds_where_a_bulk_and_a_by_query_run_off_the_reactor() {
 #[tokio::test]
 async fn a_restriction_matches_nothing_on_a_field_it_cannot_read_as_written() {
     let c = Cluster::in_memory("inv-h2").await;
-    // A shape: the index's settings, the restriction, the writer's first document, then the
-    // operator's documents; `hidden` are the notes no reader under the restriction may see.
+    // A shape: the index, the restriction, a first document and who sends it (the writer
+    // under the restriction, or the operator), then the operator's documents; `sees` are the
+    // notes a reader under the restriction reads, and no other.
     struct Shape {
         name: &'static str,
-        settings: &'static str,
+        index: &'static str,
         restriction: &'static str,
         first: &'static str,
+        /// The first document is the operator's: the field has the type it gave it.
+        by_operator: bool,
+        /// Whether the writer's first document is refused: it would map a field the
+        /// restriction names.
+        refused: bool,
         then: &'static [&'static str],
-        hidden: &'static [&'static str],
+        sees: &'static [&'static str],
     }
+    const LEVELS: &[&str] = &[r#"{"note":"l3","level":3}"#, r#"{"note":"l10","level":10}"#, r#"{"note":"l40","level":40}"#];
+    const EMBARGO: &[&str] = &[r#"{"note":"old","publish_at":"2001-01-01T00:00:00Z"}"#, r#"{"note":"embargo","publish_at":"2099-01-01T00:00:00Z"}"#];
+    const CLASSIFIED: &[&str] = &[r#"{"note":"open"}"#, r#"{"note":"cls","classified":"top-secret"}"#];
+    const JUNK: &str = r#"{"note":"w","j1":1,"j2":1,"j3":1,"j4":1,"j5":1,"j6":1,"j7":1,"j8":1,"j9":1,"j10":1}"#;
     let shapes = [
-        Shape {
-            name: "a",
-            settings: "{}",
-            restriction: r#"{"range":{"level":{"lte":5}}}"#,
-            first: r#"{"note":"w","level":"1"}"#,
-            then: &[r#"{"note":"l3","level":3}"#, r#"{"note":"l10","level":10}"#, r#"{"note":"l40","level":40}"#],
-            hidden: &["l10", "l40"],
-        },
-        Shape {
-            name: "b",
-            settings: "{}",
-            restriction: r#"{"range":{"publish_at":{"lte":"now"}}}"#,
-            first: r#"{"note":"w","publish_at":"tbd"}"#,
-            then: &[r#"{"note":"old","publish_at":"2001-01-01T00:00:00Z"}"#, r#"{"note":"embargo","publish_at":"2099-01-01T00:00:00Z"}"#],
-            hidden: &["embargo"],
-        },
+        // A writer under the restriction doesn't pick the type its field is compared as: the
+        // operator's documents do, and the restriction reads what it says.
+        Shape { name: "a", index: "{}", restriction: r#"{"range":{"level":{"lte":5}}}"#, first: r#"{"note":"w","level":"1"}"#, by_operator: false, refused: true, then: LEVELS, sees: &["l3"] },
+        Shape { name: "b", index: "{}", restriction: r#"{"range":{"publish_at":{"lte":"now"}}}"#, first: r#"{"note":"w","publish_at":"tbd"}"#, by_operator: false, refused: true, then: EMBARGO, sees: &["old"] },
         Shape {
             name: "c",
-            settings: r#"{"index.mapping.ignore_malformed":true}"#,
+            index: r#"{"settings":{"index.mapping.ignore_malformed":true}}"#,
             restriction: r#"{"bool":{"must_not":{"exists":{"field":"classified"}}}}"#,
             first: r#"{"note":"w","classified":1}"#,
-            then: &[r#"{"note":"open"}"#, r#"{"note":"cls","classified":"top-secret"}"#],
-            hidden: &["cls"],
+            by_operator: false,
+            refused: true,
+            then: CLASSIFIED,
+            sees: &["open"],
         },
+        // The operator's own first document mapped the field another way than the restriction
+        // reads it: the restriction matches nothing, or counts what the type dropped.
+        Shape { name: "a2", index: "{}", restriction: r#"{"range":{"level":{"lte":5}}}"#, first: r#"{"note":"w","level":"1"}"#, by_operator: true, refused: false, then: LEVELS, sees: &[] },
+        Shape { name: "b2", index: "{}", restriction: r#"{"range":{"publish_at":{"lte":"now"}}}"#, first: r#"{"note":"w","publish_at":"tbd"}"#, by_operator: true, refused: false, then: EMBARGO, sees: &[] },
+        Shape {
+            name: "c2",
+            index: r#"{"settings":{"index.mapping.ignore_malformed":true}}"#,
+            restriction: r#"{"bool":{"must_not":{"exists":{"field":"classified"}}}}"#,
+            first: r#"{"note":"w","classified":1}"#,
+            by_operator: true,
+            refused: false,
+            then: CLASSIFIED,
+            sees: &["open"],
+        },
+        // A writer fills the field limit with fields no restriction names, so the field the
+        // restriction names is never mapped, or the leaf under its object never is.
         Shape {
             name: "d",
-            settings: r#"{"index.mapping.total_fields.limit":8,"index.mapping.total_fields.ignore_dynamic_beyond_limit":true}"#,
+            index: r#"{"settings":{"index.mapping.total_fields.limit":8,"index.mapping.total_fields.ignore_dynamic_beyond_limit":true}}"#,
             restriction: r#"{"bool":{"must_not":{"term":{"flag":"yes"}}}}"#,
-            first: r#"{"note":"w","j1":1,"j2":1,"j3":1,"j4":1,"j5":1,"j6":1,"j7":1,"j8":1,"j9":1,"j10":1}"#,
+            first: JUNK,
+            by_operator: false,
+            refused: false,
             then: &[r#"{"note":"plain"}"#, r#"{"note":"flagged","flag":"yes"}"#],
-            hidden: &["flagged"],
+            sees: &[],
+        },
+        Shape {
+            name: "e",
+            index: r#"{"settings":{"index.mapping.total_fields.limit":8,"index.mapping.total_fields.ignore_dynamic_beyond_limit":true},"mappings":{"properties":{"classified":{"properties":{"a":{"type":"keyword"}}}}}}"#,
+            restriction: r#"{"bool":{"must_not":{"exists":{"field":"classified"}}}}"#,
+            first: JUNK,
+            by_operator: false,
+            refused: false,
+            then: &[r#"{"note":"open"}"#, r#"{"note":"cls","classified":{"level":"top"}}"#],
+            sees: &["open", "w"],
         },
     ];
     for sh in &shapes {
         let (i, w, r) = (format!("h2-{}", sh.name), format!("h2w{}", sh.name), format!("h2r{}", sh.name));
         set_up(&c, &[
-            ("PUT", &format!("/{i}"), &format!(r#"{{"settings":{}}}"#, sh.settings)),
+            ("PUT", &format!("/{i}"), sh.index),
             ("PUT", &format!("/_security/role/{w}"), &format!(r#"{{"indices":[{{"names":["{i}"],"privileges":["write","auto_configure"]}},{{"names":["{i}"],"privileges":["read"],"query":{}}}]}}"#, sh.restriction)),
             ("PUT", &format!("/_security/user/{w}"), &format!(r#"{{"password":"{w}-password-1","roles":["{w}"]}}"#)),
             ("PUT", &format!("/_security/role/{r}"), &format!(r#"{{"indices":[{{"names":["{i}"],"privileges":["read"],"query":{}}}]}}"#, sh.restriction)),
             ("PUT", &format!("/_security/user/{r}"), &format!(r#"{{"password":"{r}-password-1","roles":["{r}"]}}"#)),
         ])
         .await;
-        let (s, v) = call(&c, "PUT", &format!("/{i}/_doc/w"), sh.first, Some(&w)).await;
-        assert_eq!(s, 201, "shape {}: the writer's first document: {}", sh.name, v.to_json());
+        let before = fingerprint(&c, &i);
+        let first = call(&c, "PUT", &format!("/{i}/_doc/w"), sh.first, if sh.by_operator { None } else { Some(&w) }).await;
+        match sh.refused {
+            true => assert!(refused(&first) && fingerprint(&c, &i) == before, "shape {}: the writer's first document maps the restriction's field: {} {}", sh.name, first.0, first.1.to_json()),
+            false => assert_eq!(first.0, 201, "shape {}: the first document: {}", sh.name, first.1.to_json()),
+        }
         for (n, doc) in sh.then.iter().enumerate() {
             let (s, v) = call(&c, "PUT", &format!("/{i}/_doc/o{n}"), doc, None).await;
             assert_eq!(s, 201, "shape {}: the operator's document {n}: {}", sh.name, v.to_json());
@@ -643,22 +831,27 @@ async fn a_restriction_matches_nothing_on_a_field_it_cannot_read_as_written() {
         for user in [&w, &r] {
             let (s, v) = call(&c, "POST", &format!("/{i}/_search"), MATCH_ALL, Some(user)).await;
             let t = v.to_json();
-            let leaked: Vec<&&str> = sh.hidden.iter().filter(|h| t.contains(&format!(r#""note":"{h}""#))).collect();
-            assert!(s == 200 && leaked.is_empty(), "shape {}: {user} reads {leaked:?}: {s} {t}", sh.name);
+            let mut saw: Vec<&str> = ["w", "l3", "l10", "l40", "old", "embargo", "open", "cls", "plain", "flagged"].into_iter().filter(|n| t.contains(&format!(r#""note":"{n}""#))).collect();
+            saw.sort_unstable();
+            assert!(s == 200 && saw == sh.sees, "shape {}: {user} reads {saw:?}, expected {:?}: {s} {t}", sh.name, sh.sees);
             let (s, v) = call(&c, "POST", &format!("/{i}/_count"), MATCH_ALL, Some(user)).await;
-            let visible = (sh.then.len() + 1 - sh.hidden.len()) as i64;
-            assert!(s == 200 && v.get("count").and_then(Value::as_i64).is_some_and(|n| n <= visible), "shape {}: {user}'s count: {s} {}", sh.name, v.to_json());
+            assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(sh.sees.len() as i64), "shape {}: {user}'s count: {s} {}", sh.name, v.to_json());
         }
         // The hidden documents by id: the last of the operator's in each shape.
         let (s, v) = call(&c, "GET", &format!("/{i}/_doc/o{}", sh.then.len() - 1), "", Some(&r)).await;
         assert_eq!(s, 404, "shape {}: the hidden document by id: {}", sh.name, v.to_json());
     }
 
-    // The rules by themselves, on one index with `tenant` a keyword and `n` a long.
+    // The rules by themselves, on one index with `tenant` a keyword, `n` a long, `when` a
+    // date, an object with a leaf and one without, and a vector for a k-NN search.
     set_up(&c, &[
-        ("PUT", "/h2-rules", r#"{"mappings":{"dynamic":false,"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"n":{"type":"long"}}}}"#),
-        ("PUT", "/h2-rules/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","n":1}"#),
-        ("PUT", "/h2-rules/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","n":9}"#),
+        (
+            "PUT",
+            "/h2-rules",
+            r#"{"mappings":{"dynamic":false,"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"n":{"type":"long"},"when":{"type":"date"},"obj":{"properties":{"leaf":{"type":"keyword"}}},"bare":{"type":"object"},"vec":{"type":"dense_vector","dims":2}}}}"#,
+        ),
+        ("PUT", "/h2-rules/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","n":1,"when":1500,"obj":{"leaf":"x"},"vec":[1.0,0.0],"_flag":"no"}"#),
+        ("PUT", "/h2-rules/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","n":9,"when":50000,"vec":[0.9,0.1],"_flag":"yes"}"#),
     ])
     .await;
     // (the restriction, what its reader sees)
@@ -677,6 +870,18 @@ async fn a_restriction_matches_nothing_on_a_field_it_cannot_read_as_written() {
         ("a negated numeric range on a string field", r#"{"bool":{"must_not":{"range":{"tenant":{"gt":5}}}}}"#, ""),
         ("a date-math range on a string field", r#"{"range":{"tenant":{"lte":"now"}}}"#, ""),
         ("a term on a metadata field", r#"{"term":{"_id":"a"}}"#, "a-only"),
+        // A number on a date field is milliseconds, as on Elasticsearch: 50000 is past 2000.
+        ("a numeric range on a date field", r#"{"range":{"when":{"lte":2000}}}"#, "a-only"),
+        // What passes for unmapped is a metadata field by its exact name, and an object with
+        // a leaf under `exists`: nothing else.
+        ("a negated term on a field named like a metadata field", r#"{"bool":{"must_not":{"term":{"_flag":"yes"}}}}"#, ""),
+        ("a negated term on a name with a star", r#"{"bool":{"must_not":{"term":{"no*pe":"x"}}}}"#, ""),
+        ("a negated term on an object's path", r#"{"bool":{"must_not":{"term":{"obj":"x"}}}}"#, ""),
+        ("an exists on an object with a leaf", r#"{"exists":{"field":"obj"}}"#, "a-only"),
+        ("a negated exists on an object with a leaf", r#"{"bool":{"must_not":{"exists":{"field":"obj"}}}}"#, "b-only"),
+        ("a negated exists on an object with no leaf", r#"{"bool":{"must_not":{"exists":{"field":"bare"}}}}"#, ""),
+        ("a negated nested on a path the index doesn't map, forgiven", r#"{"bool":{"must_not":{"nested":{"path":"nope","ignore_unmapped":true,"query":{"match_all":{}}}}}}"#, ""),
+        ("a negated parent_id on an index with no join field, forgiven", r#"{"bool":{"must_not":{"parent_id":{"type":"child","id":"1","ignore_unmapped":true}}}}"#, ""),
     ];
     for (n, (what, restriction, sees)) in rules.iter().enumerate() {
         let u = format!("h2u{n}");
@@ -685,14 +890,180 @@ async fn a_restriction_matches_nothing_on_a_field_it_cannot_read_as_written() {
             ("PUT", &format!("/_security/user/{u}"), &format!(r#"{{"password":"{u}-password-1","roles":["{u}"]}}"#)),
         ])
         .await;
-        let (s, v) = call(&c, "POST", "/h2-rules/_search", MATCH_ALL, Some(&u)).await;
-        let t = v.to_json();
-        let saw: Vec<&str> = ["a-only", "b-only"].into_iter().filter(|n| t.contains(n)).collect();
-        assert!(s == 200 && saw.join(",") == *sees, "{what}: sees [{}], expected [{sees}]: {s} {t}", saw.join(","));
+        // A search, and a k-NN search by the query and by the search's own section: its
+        // pre-filter is the same restriction, built by the same rules.
+        for (how, body) in [
+            ("a search", MATCH_ALL),
+            ("a knn query", r#"{"query":{"knn":{"field":"vec","query_vector":[1.0,0.0],"k":5,"num_candidates":10}}}"#),
+            ("a knn search", r#"{"knn":{"field":"vec","query_vector":[1.0,0.0],"k":5,"num_candidates":10}}"#),
+        ] {
+            let (s, v) = call(&c, "POST", "/h2-rules/_search", body, Some(&u)).await;
+            let t = v.to_json();
+            let saw: Vec<&str> = ["a-only", "b-only"].into_iter().filter(|n| t.contains(n)).collect();
+            assert!(s == 200 && saw.join(",") == *sees, "{what}, {how}: sees [{}], expected [{sees}]: {s} {t}", saw.join(","));
+        }
         for id in ["a", "b"] {
             let got = call(&c, "GET", &format!("/h2-rules/_doc/{id}"), "", Some(&u)).await.0;
-            assert_eq!(got == 200, sees.starts_with(id), "{what}: get of [{id}] answered {got}");
+            assert_eq!(got == 200, sees.contains(&format!("{id}-only")), "{what}: get of [{id}] answered {got}");
         }
+    }
+}
+
+/// The root rule of the exception (`xpack::security::named`): a field a restriction reaching
+/// the index names doesn't get its type from a writer under a restriction. Each row is an
+/// index the operator made, the restriction of its writer and its reader, and the writer's
+/// first document.
+#[tokio::test]
+async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
+    let c = Cluster::in_memory("inv-wt").await;
+    set_up(&c, &[
+        ("PUT", "/_security/role/wto", r#"{"indices":[{"names":["wt-*"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/user/wto", r#"{"password":"wto-password-1","roles":["wto"]}"#),
+    ])
+    .await;
+    const BARE: &str = "{}";
+    const RUNTIME: &str = r#"{"mappings":{"dynamic":"runtime"}}"#;
+    // (what, the index, the restriction, the writer's document, refused)
+    let rows: &[(&str, &str, &str, &str, bool)] = &[
+        ("a range's field, a number", BARE, r#"{"range":{"level":{"lte":5}}}"#, r#"{"level":"1"}"#, true),
+        ("a range's field, a string bound", BARE, r#"{"range":{"level":{"lte":"5"}}}"#, r#"{"level":"1"}"#, true),
+        ("a date range's field", BARE, r#"{"range":{"publish_at":{"lte":"2025-01-01"}}}"#, r#"{"publish_at":"tbd"}"#, true),
+        ("any field under a query_string, which names every field", BARE, r#"{"query_string":{"query":"level:<=5"}}"#, r#"{"other":"x"}"#, true),
+        ("any field under a kql query", BARE, r#"{"bool":{"must_not":{"kql":{"query":"level <= 5"}}}}"#, r#"{"other":"x"}"#, true),
+        ("any field under a script", BARE, r#"{"script":{"script":"doc.containsKey('flag')"}}"#, r#"{"other":"x"}"#, true),
+        ("a runtime field under the name, where the mapping is dynamic: runtime", RUNTIME, r#"{"range":{"level":{"lte":5}}}"#, r#"{"level":"1"}"#, true),
+        ("a runtime field under an exists' name", RUNTIME, r#"{"bool":{"must_not":{"exists":{"field":"classified"}}}}"#, r#"{"classified":1}"#, true),
+        (
+            "a pass-through leaf that takes the bare name",
+            r#"{"mappings":{"properties":{"attrs":{"type":"passthrough","priority":10},"res":{"type":"passthrough","priority":20}}}}"#,
+            r#"{"bool":{"must_not":{"term":{"level":"secret"}}}}"#,
+            r#"{"res":{"level":"x"}}"#,
+            true,
+        ),
+        (
+            "a copy_to target the restriction names",
+            r#"{"mappings":{"dynamic_templates":[{"s":{"match":"src*","mapping":{"type":"keyword","copy_to":"level_all"}}}]}}"#,
+            r#"{"range":{"level_all":{"lte":5}}}"#,
+            r#"{"src1":"1"}"#,
+            true,
+        ),
+        ("a leaf under an object the restriction names", BARE, r#"{"bool":{"must_not":{"exists":{"field":"classified"}}}}"#, r#"{"classified":{"a":1}}"#, true),
+        (
+            "another leaf under an object the restriction names, which has one",
+            r#"{"mappings":{"properties":{"classified":{"properties":{"a":{"type":"keyword"}}}}}}"#,
+            r#"{"bool":{"must_not":{"exists":{"field":"classified"}}}}"#,
+            r#"{"classified":{"b":1}}"#,
+            true,
+        ),
+        ("an object where the restriction names a field", BARE, r#"{"term":{"owner":"a"}}"#, r#"{"owner":{"x":1}}"#, true),
+        ("a field a lenient match names, on an index that ignores malformed values", r#"{"settings":{"index.mapping.ignore_malformed":true}}"#, r#"{"bool":{"must_not":{"match":{"status":{"query":"secret","lenient":true}}}}}"#, r#"{"status":1}"#, true),
+        // A keyword by the operator's own dynamic template is still the writer's to pick (a
+        // string or a number), and a range isn't a term: only a string term's field passes.
+        (
+            "a range's field the mapping's dynamic template makes a keyword",
+            r#"{"mappings":{"dynamic_templates":[{"s":{"match_mapping_type":"string","mapping":{"type":"keyword"}}}]}}"#,
+            r#"{"range":{"level":{"lte":"5"}}}"#,
+            r#"{"level":"1"}"#,
+            true,
+        ),
+        // The sub-field a string is usually compared by: nothing maps a sub-field alone, and
+        // its parent would be the document's `text`.
+        ("a term's sub-field", BARE, r#"{"term":{"owner.keyword":"a"}}"#, r#"{"owner":"a"}"#, true),
+        ("a term's field whose literal is a number", BARE, r#"{"term":{"owner":5}}"#, r#"{"owner":"x"}"#, true),
+        ("a terms' field with a number among its literals", BARE, r#"{"terms":{"owner":["a",5]}}"#, r#"{"owner":"a"}"#, true),
+        ("a term's field another clause names too", BARE, r#"{"bool":{"filter":[{"term":{"owner":"a"}},{"prefix":{"owner":"a"}}]}}"#, r#"{"owner":"a"}"#, true),
+        ("a term's field on an index with an ignore_above of its own", r#"{"settings":{"index.mapping.ignore_above":3}}"#, r#"{"term":{"owner":"a"}}"#, r#"{"owner":"a"}"#, true),
+        ("a term's field under a template with a section", BARE, r#"{"template":{"source":"{\"bool\":{\"filter\":[{{#_user.metadata.x}}{\"term\":{\"level\":\"a\"}}{{/_user.metadata.x}}]}}"}}"#, r#"{"other":"x"}"#, true),
+        // What a writer under a restriction still maps: a field no restriction names, and a
+        // field restrictions name only as a string of a term, as a keyword.
+        ("a field no restriction names", BARE, r#"{"term":{"owner":"a"}}"#, r#"{"other":"x"}"#, false),
+        ("a string term's field", BARE, r#"{"term":{"owner":"a"}}"#, r#"{"owner":"a","other":"x"}"#, false),
+        ("a string terms' field, by a number", BARE, r#"{"terms":{"owner":["a","b"]}}"#, r#"{"owner":7}"#, false),
+        ("a templated string term's field", BARE, r#"{"template":{"source":{"term":{"owner":"{{_user.username}}"}}}}"#, r#"{"owner":"x"}"#, false),
+    ];
+    for (n, (what, index, restriction, doc, refuse)) in rows.iter().enumerate() {
+        let (i, w) = (format!("wt-{n}"), format!("wtw{n}"));
+        set_up(&c, &[
+            ("PUT", &format!("/{i}"), index),
+            ("PUT", &format!("/_security/role/{w}"), &format!(r#"{{"indices":[{{"names":["{i}"],"privileges":["write","auto_configure"]}},{{"names":["{i}"],"privileges":["read"],"query":{restriction}}}]}}"#)),
+            ("PUT", &format!("/_security/user/{w}"), &format!(r#"{{"password":"{w}-password-1","roles":["{w}"]}}"#)),
+        ])
+        .await;
+        let before = fingerprint(&c, &i);
+        let r = call(&c, "PUT", &format!("/{i}/_doc/w"), doc, Some(&w)).await;
+        match refuse {
+            true => {
+                // A `copy_to` target is mapped in a round of its own: the field that copies is
+                // mapped by then (no restriction names it), the target never is.
+                let unchanged = fingerprint(&c, &i) == before || (what.contains("copy_to") && !call(&c, "GET", &format!("/{i}/_mapping"), "", None).await.1.to_json().contains(r#""level_all":{"#));
+                assert!(refused(&r) && unchanged, "{what}, by the writer under the restriction: {} {}", r.0, r.1.to_json());
+                let before = fingerprint(&c, &i);
+                // The same document by a writer that reads every document maps it, as its value says.
+                let (s, v) = call(&c, "PUT", &format!("/{i}/_doc/w"), doc, Some("wto")).await;
+                assert!(s == 201 && fingerprint(&c, &i) != before, "{what}, by the operator: {s} {}", v.to_json());
+            }
+            false => {
+                assert_eq!(r.0, 201, "{what}, by the writer under the restriction: {}", r.1.to_json());
+                let mapped = call(&c, "GET", &format!("/{i}/_mapping"), "", None).await.1;
+                let field = |f: &str| mapped.get(&i).and_then(|m| m.get("mappings")).and_then(|m| m.get("properties")).and_then(|p| p.get(f)).map(Value::to_json).unwrap_or_default();
+                if doc.contains("owner") {
+                    assert_eq!(field("owner"), r#"{"type":"keyword"}"#, "{what}: the field has the type its literal says");
+                }
+                if doc.contains("other") {
+                    assert!(field("other").contains(r#""type":"text""#), "{what}: a field no restriction names is mapped by its value: {}", field("other"));
+                }
+            }
+        }
+    }
+    // The operator's own first document maps a string term's field as its value says, as on
+    // Elasticsearch: the type is theirs to give.
+    let term_row = rows.iter().position(|r| r.0 == "a string term's field").unwrap() + 100;
+    set_up(&c, &[("PUT", &format!("/wt-{term_row}/_doc/w"), r#"{"owner":"a"}"#)]).await;
+    let mapped = call(&c, "GET", &format!("/wt-{term_row}/_mapping"), "", None).await.1.to_json();
+    assert!(mapped.contains(r#""owner":{"type":"text""#), "the operator's own first document: {mapped}");
+
+    // A restriction is counted wherever it is kept: another reader's role, an API key's own
+    // descriptor, the filter of an alias, each naming a field the writer's own doesn't.
+    set_up(&c, &[
+        ("PUT", "/wt-far", r#"{"aliases":{"wt-far-view":{"filter":{"range":{"alias_level":{"lte":5}}}}}}"#),
+        ("PUT", "/_security/role/wtfw", r#"{"indices":[{"names":["wt-far"],"privileges":["write","auto_configure"]},{"names":["wt-far"],"privileges":["read"],"query":{"term":{"owner":"a"}}}]}"#),
+        ("PUT", "/_security/user/wtfw", r#"{"password":"wtfw-password-1","roles":["wtfw"]}"#),
+        ("PUT", "/_security/role/wtfr", r#"{"indices":[{"names":["wt-f*"],"privileges":["read"],"query":{"range":{"role_level":{"lte":5}}}}]}"#),
+        ("POST", "/_security/api_key", r#"{"name":"wt-far-key","role_descriptors":{"k":{"indices":[{"names":["wt-far"],"privileges":["read"],"query":{"range":{"key_level":{"lte":5}}}}]}}}"#),
+    ])
+    .await;
+    let before = fingerprint(&c, "wt-far");
+    for field in ["role_level", "key_level", "alias_level"] {
+        let r = call(&c, "POST", "/wt-far/_doc", &format!(r#"{{"owner":"a","{field}":"1"}}"#), Some("wtfw")).await;
+        assert!(refused(&r) && r.1.to_json().contains(field) && fingerprint(&c, "wt-far") == before, "[{field}], which a restriction kept elsewhere names: {} {}", r.0, r.1.to_json());
+    }
+    let (s, v) = call(&c, "POST", "/wt-far/_doc", r#"{"owner":"a","unnamed_level":"1"}"#, Some("wtfw")).await;
+    assert_eq!(s, 201, "a field none of them names: {}", v.to_json());
+
+    // The shared index of Elasticsearch's own pattern: each reader's first documents map the
+    // field the readers' role queries name, and each reads its own documents, whoever wrote
+    // first and whatever later values look like.
+    set_up(&c, &[
+        ("PUT", "/_ingest/pipeline/wt-user", r#"{"processors":[{"set_security_user":{"field":"user","properties":["username","roles"]}}]}"#),
+        ("PUT", "/_security/role/wt_x", r#"{"cluster":["all"],"indices":[{"names":["wt-shared"],"privileges":["all"],"query":{"term":{"user.roles":"wt_x"}}}]}"#),
+        ("PUT", "/_security/role/wt_y", r#"{"cluster":["all"],"indices":[{"names":["wt-shared"],"privileges":["all"],"query":{"term":{"user.roles":"wt_y"}}}]}"#),
+        ("PUT", "/_security/user/wtx", r#"{"password":"wtx-password-1","roles":["wt_x"]}"#),
+        ("PUT", "/_security/user/wty", r#"{"password":"wty-password-1","roles":["wt_y"]}"#),
+    ])
+    .await;
+    for (user, note) in [("wtx", "x-only"), ("wty", "y-only")] {
+        let (s, v) = call(&c, "PUT", &format!("/wt-shared/_doc/{user}?pipeline=wt-user&refresh=true"), &format!(r#"{{"note":"{note}"}}"#), Some(user)).await;
+        assert_eq!(s, 201, "{user}'s first document: {}", v.to_json());
+    }
+    let mapped = call(&c, "GET", "/wt-shared/_mapping", "", None).await.1.to_json();
+    assert!(mapped.contains(r#""roles":{"type":"keyword"}"#), "the role queries' field is a keyword: {mapped}");
+    // A value that only looks like the reader's role: one term, whole, so it isn't.
+    set_up(&c, &[("PUT", "/wt-shared/_doc/o?refresh=true", r#"{"note":"o-only","user":{"roles":["wt_x and more"]}}"#)]).await;
+    for (user, sees) in [("wtx", "x-only"), ("wty", "y-only")] {
+        let (s, v) = call(&c, "POST", "/wt-shared/_search", MATCH_ALL, Some(user)).await;
+        let t = v.to_json();
+        let saw: Vec<&str> = ["x-only", "y-only", "o-only"].into_iter().filter(|n| t.contains(n)).collect();
+        assert!(s == 200 && saw == [sees], "{user} reads {saw:?}: {s} {t}");
     }
 }
 

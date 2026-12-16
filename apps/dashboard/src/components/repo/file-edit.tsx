@@ -41,6 +41,8 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
   const [branch, setBranch] = useState<boolean | null>(null);
   const [text, setText] = useState("");
   const [fileName, setFileName] = useState("");
+  // Editing: the file's name, a new one renames it (GitHub's editor).
+  const [newName, setNewName] = useState(name);
   const [uploads, setUploads] = useState<File[]>([]);
   const [preview, setPreview] = useState(false);
   const [title, setTitle] = useState("");
@@ -84,11 +86,12 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
   }, [writer, repo.full_name, rev, path, dir, name, mode, inFolder]);
 
   const ready = opened && "base" in opened ? opened : null;
-  const target = mode === "new" ? newFilePath(dir, fileName) : { path };
+  const target = mode === "new" ? newFilePath(dir, fileName) : mode === "edit" && newName !== name ? newFilePath(dir, newName) : { path };
+  const renamed = mode === "edit" && "path" in target && target.path !== path;
   const tooMuch = mode === "upload" ? uploadProblem(uploads, ready?.entries) : null;
   const changed =
     !!ready &&
-    (mode === "edit" ? ready.kind === "file" && text !== ready.text : mode === "new" ? "path" in target : mode === "upload" ? uploads.length > 0 && !tooMuch : true);
+    (mode === "edit" ? ready.kind === "file" && "path" in target && (text !== ready.text || renamed) : mode === "new" ? "path" in target : mode === "upload" ? uploads.length > 0 && !tooMuch : true);
   const typed = mode === "delete" ? false : changed;
   const proposes = rev === repo.default_branch;
   useLeaveGuard(typed && !busy);
@@ -110,6 +113,14 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
     const rows = diffLines(was ? ready.text.slice(0, -1) : ready.text, now ? text.slice(0, -1) : text);
     return { ...toPatch(rows), eol: was === now ? null : now ? "adds" : "removes" };
   }, [preview, mode, ready, text]);
+
+  const gutter = useRef<HTMLDivElement>(null);
+  const lineCount = useMemo(() => {
+    let n = 1;
+    for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) n++;
+    return n;
+  }, [text]);
+  const numbers = useMemo(() => Array.from({ length: lineCount }, (_, i) => i + 1).join("\n"), [lineCount]);
 
   // Tab indents and Shift+Tab outdents (each selected line; the file's own tab or spaces), made
   // through the browser so Undo takes it back. Esc, then Tab, leaves the editor.
@@ -142,7 +153,9 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
     }
     if (!("path" in target)) return {};
     const ending = base.kind === "file" ? base : { crlf: false, bom: false };
-    return { [target.path]: { content: saved(text, ending), mode: base.kind === "file" ? base.mode : "100644" } };
+    const file = { [target.path]: { content: saved(text, ending), mode: base.kind === "file" ? base.mode : "100644" } };
+    // A rename writes the file at its new name and takes it away from the old, in one commit.
+    return renamed ? { ...file, [path]: { delete: true } } : file;
   };
 
   const submit = async () => {
@@ -152,11 +165,11 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
     try {
       const files = await writes(ready);
       const paths = Object.keys(files);
-      const subject = title.trim() || commitTitle(mode, paths);
+      const subject = title.trim() || commitTitle(mode, paths, renamed ? path : undefined);
       const message = body.trim() ? `${subject}\n\n${body.trim()}` : subject;
-      // A new file never takes the place of one that's there (a write would replace it).
-      if (mode === "new" && (await codeApi.blobHead(repo.full_name, ready.base, paths[0]))) {
-        return setError(`There's already a file at ${paths[0]}: edit that one instead.`);
+      // A new or renamed file never takes the place of one that's there (a write would replace it).
+      if ((mode === "new" || renamed) && (await codeApi.blobHead(repo.full_name, ready.base, paths[0]))) {
+        return setError(`There's already a file at ${paths[0]}: ${renamed ? "name it something else" : "edit that one instead"}.`);
       }
       saving.current = true;
       if (how === "change" && proposes) {
@@ -213,22 +226,22 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
       </p>
     );
   }
-  const nameError = mode === "new" && fileName && "why" in target ? target.why : null;
-  const placeholder = commitTitle(mode, mode === "upload" ? uploads.map((f) => f.name) : "path" in target ? [target.path] : []);
+  const nameError = (mode === "new" ? !!fileName : mode === "edit") && "why" in target ? target.why : null;
+  const placeholder = commitTitle(mode, mode === "upload" ? uploads.map((f) => f.name) : "path" in target ? [target.path] : [], renamed ? path : undefined);
   return (
     <div className="space-y-4">
       <div className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-2 font-mono text-[13px]">
         <span className="text-subtle">{repo.name}/</span>
         {dir && <span className="text-subtle">{dir}/</span>}
-        {mode === "new" ? (
+        {mode === "new" || mode === "edit" ? (
           <input
-            value={fileName}
-            onChange={(e) => setFileName(e.target.value)}
+            value={mode === "new" ? fileName : newName}
+            onChange={(e) => (mode === "new" ? setFileName : setNewName)(e.target.value)}
             placeholder="Name your file…"
-            aria-label="File name"
+            aria-label={mode === "new" ? "File name" : "File name (a new one renames it)"}
             aria-invalid={!!nameError}
             aria-describedby={nameError ? "file-name-error" : undefined}
-            autoFocus
+            autoFocus={mode === "new"}
             className={`${input} w-64 font-mono`}
           />
         ) : (
@@ -279,17 +292,26 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
           {/* Kept while the preview shows: its undo, caret and scroll stay. */}
           <div hidden={!!diff}>
             <>
-              <textarea
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                onKeyDown={onKeyDown}
-                aria-label={mode === "new" ? "The new file's text" : `The text of ${name}`}
-                aria-describedby="editor-keys"
-                spellCheck={false}
-                wrap="off"
-                autoFocus={mode === "edit"}
-                className="h-[60vh] min-h-48 w-full resize-y rounded-xl border border-line bg-bg p-4 font-mono text-[12.5px] leading-5 outline-none transition focus:border-line-2"
-              />
+              {/* Line numbers beside the text (one text node, moved with its scroll), as wide as the last. */}
+              <div className="flex h-[60vh] min-h-48 resize-y overflow-hidden rounded-xl border border-line bg-bg transition focus-within:border-line-2">
+                <div aria-hidden className="shrink-0 overflow-hidden border-r border-line py-4 pr-3 pl-4 text-right font-mono text-[12.5px] leading-5 text-subtle select-none">
+                  <div ref={gutter} className="whitespace-pre" style={{ minWidth: `${String(lineCount).length}ch` }}>
+                    {numbers}
+                  </div>
+                </div>
+                <textarea
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  onKeyDown={onKeyDown}
+                  onScroll={(e) => gutter.current && (gutter.current.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`)}
+                  aria-label={mode === "new" ? "The new file's text" : `The text of ${name}`}
+                  aria-describedby="editor-keys"
+                  spellCheck={false}
+                  wrap="off"
+                  autoFocus={mode === "edit"}
+                  className="h-full min-w-0 flex-1 resize-none bg-transparent p-4 font-mono text-[12.5px] leading-5 outline-none"
+                />
+              </div>
               <p id="editor-keys" className="mt-2 text-[11.5px] text-subtle">
                 Tab indents and Shift+Tab outdents the selected lines; Esc, then Tab, leaves the editor.
               </p>

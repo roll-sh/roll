@@ -1455,6 +1455,59 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
         assert_eq!((meta.permissions().mode() & 0o777, meta.gid().to_string()), (0o640, gid.clone()));
     }
     drop(t);
+
+    // Two templates rendered from one read (`--render`, no `--write`): one a range over every key,
+    // sorted and escaped for the shell, the other naming a key. `--on-render` runs once after a
+    // change replaces both files (told both, never a value), not for the first write, and not
+    // again for a change that leaves both files as they were.
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(s._dir.path().join("run").join("agent-token"));
+    let (env_tmpl, json_tmpl) = (s._dir.path().join("env.tmpl"), s._dir.path().join("json.tmpl"));
+    std::fs::write(&env_tmpl, "{{ range . }}export {{ .Key }}={{ .Value | shell }}\n{{ end }}").unwrap();
+    std::fs::write(&json_tmpl, "{\"greeting\": {{ .GREETING | json }}}\n").unwrap();
+    let (env_out, json_out) = (s._dir.path().join("run").join("app.env"), s._dir.path().join("run").join("app.json"));
+    let marks = s._dir.path().join("rendered.log");
+    let pairs = [format!("{}={}", env_tmpl.display(), env_out.display()), format!("{}={}", json_tmpl.display(), json_out.display())];
+    let on_render = format!("sh -c 'echo \"$ROLL_RENDERED\" >> {}'", marks.display());
+    let mut flags = vec!["--render", pairs[0].as_str(), "--render", pairs[1].as_str()];
+    #[cfg(unix)]
+    flags.extend(["--on-render", on_render.as_str()]);
+    let r = local_agent(&s, &[("ROLL_TOKEN", &token)], &flags).await;
+    let rendered = std::fs::read_to_string(&env_out).unwrap();
+    let keys: Vec<&str> = rendered.lines().filter_map(|l| l.strip_prefix("export ")?.split('=').next()).collect();
+    assert_eq!(keys, ["GREETING", "NOTE", "QUOTE"], "{rendered}");
+    assert_eq!(std::fs::read_to_string(&json_out).unwrap(), "{\"greeting\": \"fake-hello\"}\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in [&env_out, &json_out] {
+            assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // The shell reads every value back as it is.
+        let sourced = std::process::Command::new("sh").arg("-c").arg(". \"$1\"; printf '%s|%s' \"$NOTE\" \"$QUOTE\"").arg("sh").arg(&env_out).output().unwrap();
+        assert_eq!(String::from_utf8(sourced.stdout).unwrap(), "fake \"quoted\"\nsecond line|fake it's");
+        ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-three"]].concat(), None).await;
+        let started = std::time::Instant::now();
+        while !r.log.lock().unwrap().contains("--on-render:") {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "the command didn't run: {}", r.log.lock().unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&marks).unwrap(), format!("{}:{}\n", env_out.display(), json_out.display()), "run once, for both files");
+        assert!(std::fs::read_to_string(&env_out).unwrap().contains("export GREETING='fake-three'\n"));
+        // A change neither file shows (a name a range leaves out): read again, nothing run.
+        ok(&s.api, &[], &[&at[..], &["set", "LD_PRELOAD=fake.so"]].concat(), None).await;
+        let started = std::time::Instant::now();
+        while r.log.lock().unwrap().matches("production:/ changed; read again").count() < 2 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "the agent didn't read the change: {}", r.log.lock().unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert_eq!(std::fs::read_to_string(&marks).unwrap().lines().count(), 1, "run again without a change: {}", r.log.lock().unwrap());
+        let log = r.log.lock().unwrap().clone();
+        assert!(log.contains("ended with exit status: 0") && log.contains("its range leaves out names that steer this machine's programs (a tag naming one renders it): LD_PRELOAD") && !log.contains("fake-") && !log.contains("fake.so"), "{log}");
+        ok(&s.api, &[], &[&at[..], &["rm", "LD_PRELOAD"]].concat(), None).await;
+    }
+    drop(r);
     // A key the folder hasn't got: the agent doesn't start, naming the key (never rendered empty).
     std::fs::write(&template, "url={{ .DATABASE_URL | shell }}\ngreeting={{ .GREETING }}\n").unwrap();
     let refused = roll(&s.api, &[("ROLL_TOKEN", &token)], &["secrets", "-p", "shop", "-e", "production", "agent", "--port", "0", "--token-file", s._dir.path().join("run").join("other-token").to_str().unwrap(), "--write", s._dir.path().join("run").join("bad.conf").to_str().unwrap(), "--template", template.to_str().unwrap()], None).await;

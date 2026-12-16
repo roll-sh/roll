@@ -56,6 +56,8 @@ pub struct FakeCode {
     pub health: Mutex<Option<String>>,
     /// The `build` every service says it has.
     pub build: Mutex<Option<String>>,
+    /// Whether the repo says its build stays in its tree (`build_keeps = "tree"`).
+    pub build_in_tree: Mutex<bool>,
     /// The page states every service's `roll.toml` names (`[[preview.states]]`).
     pub repo_states: Mutex<Vec<roll_previews::settings::StateRule>>,
     /// What every roll apps service's `[app.previews.screenshots]` says, and the roots it was read at.
@@ -162,7 +164,7 @@ impl Source for FakeCode {
             return Ok(Vec::new());
         }
         let name = repo.rsplit('/').next().unwrap().to_string();
-        Ok(vec![ServiceSpec { name, dir: None, image: "node:22".into(), build: self.build.lock().clone(), run: "node app.js".into(), port: 3000, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
+        Ok(vec![ServiceSpec { name, dir: None, image: "node:22".into(), build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), run: "node app.js".into(), port: 3000, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
     }
     async fn report(&self, p: &Preview, _s: &Settings) {
         self.reports.lock().push(p.clone());
@@ -608,11 +610,11 @@ pub struct FakeApps {
     pub skipped: Mutex<roll_previews::Skipped>,
     /// How long each screenshot run's containers ran.
     pub container_ms: Mutex<u64>,
-    /// The sign-in each screenshot run was asked for (`github.login`), by preview.
+    /// The sign-in each screenshot run was asked for (`checks.login`), by preview.
     pub logins: Mutex<Vec<(String, Option<roll_previews::ports::Login>)>>,
     /// What the screenshot's page logs as its first error.
     pub page_says: Mutex<Option<String>>,
-    /// The API operations a screenshot reads when it's asked to (`github.openapi`), by a
+    /// The API operations a screenshot reads when it's asked to (`checks.openapi`), by a
     /// revision the preview runs.
     pub api: Mutex<HashMap<String, Vec<String>>>,
     /// Each service's last deploy asked for the feedback button.
@@ -1194,6 +1196,8 @@ pub fn change(id: &str, n: i64) -> ChangeInfo {
         approved: false,
         author: "carol".into(),
         verified_author: Some("carol".into()),
+        host: Some("github".into()),
+        author_from_host: false,
         github_pr: Some(100 + n),
         owner_id: "own_acme".into(),
     }

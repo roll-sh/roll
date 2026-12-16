@@ -368,6 +368,7 @@ impl Previews {
             cache: None,
             network: None,
             hardened: false,
+            keep: false,
         };
         {
             let tree = code.checkout(&repo.id, &head).await?;

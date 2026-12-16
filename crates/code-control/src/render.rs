@@ -339,8 +339,15 @@ pub fn content_type(path: &str, data: &[u8]) -> &'static str {
         "ico" => "image/x-icon",
         "svg" => "image/svg+xml",
         "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
+        "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        // Sound: inert like video (the dashboard's file page plays it).
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
         "woff2" => "font/woff2",
         _ if code_store::git::is_binary(data) => "application/octet-stream",
         _ => "text/plain; charset=utf-8",
@@ -458,6 +465,8 @@ mod tests {
         assert_eq!(content_type("x.html", b"<script>1</script>"), "text/plain; charset=utf-8");
         assert_eq!(content_type("logo.PNG", b"\x89PNG"), "image/png");
         assert_eq!(content_type("a.svg", b"<svg/>"), "image/svg+xml");
+        assert_eq!(content_type("talk.MP3", b"ID3\0"), "audio/mpeg");
+        assert!(!opens_as_page(content_type("talk.mp3", b"ID3\0")) && !opens_as_page(content_type("demo.mov", b"\0")));
         assert_eq!(content_type("blob.bin", b"\0\x01\x02"), "application/octet-stream");
         assert_eq!(content_type("notes", b"plain"), "text/plain; charset=utf-8");
     }

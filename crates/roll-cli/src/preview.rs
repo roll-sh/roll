@@ -204,7 +204,7 @@ pub enum Preview {
         release: bool,
     },
     /// Accept how a change's pages look at its latest screenshot (the `roll/visual` status,
-    /// `github.visual_review`): every page, --page one of `github.pages`, or --first the first
+    /// `github.visual_review`): every page, --page one of `checks.pages`, or --first the first
     /// page only. A push asks again about the pages it changes.
     Accept {
         preview: String,
@@ -231,7 +231,7 @@ pub enum Preview {
         #[arg(long)]
         group: Option<String>,
     },
-    /// Save its screenshot (a PNG) to --out: the first page, --page another of `github.pages`,
+    /// Save its screenshot (a PNG) to --out: the first page, --page another of `checks.pages`,
     /// --phone at a phone's width, --base the default branch's it was compared with, --previous
     /// the one before, or --diff base|previous where it differs from those.
     Screenshot {

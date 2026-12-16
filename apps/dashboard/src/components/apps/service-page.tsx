@@ -32,6 +32,7 @@ import { Deployments } from "./deployments";
 import { DomainsTab } from "./domains";
 import { anyPending, POLL_BUSY_MS, POLL_IDLE_MS, POLL_STREAMED_MS, useDeployMark, usePageVisible } from "./live";
 import { MetricsTab } from "./metrics";
+import { PreviewSeedCard } from "./preview-seed";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
 import { absent, clock, DeployBadge, deployLabel, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
@@ -873,6 +874,8 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           </button>
         </div>
       )}
+
+      {env && <PreviewSeedCard service={service.id} env={env} onChanged={refresh} />}
 
       {tab !== "deployments" && <DeployStrip latest={data.deploys?.[0] ?? null} live={env?.active?.id ?? null} onOpen={() => go({ tab: "deployments" })} />}
 

@@ -2295,6 +2295,7 @@ dependencies = [
  "code-review",
  "code-sql",
  "code-store",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",
@@ -8405,6 +8406,7 @@ dependencies = [
 name = "roll-access"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -8430,6 +8432,7 @@ dependencies = [
  "roll-secrets-chain",
  "roll-secrets-ref",
  "roll-workspace",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -8723,6 +8726,8 @@ dependencies = [
  "anyhow",
  "flate2",
  "reqwest",
+ "roll-crypto",
+ "rustix",
  "tar",
  "tempfile",
  "tokio",

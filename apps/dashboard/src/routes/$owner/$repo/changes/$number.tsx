@@ -3,7 +3,7 @@ import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-re
 import { ChangeChecks } from "@/components/code/ci-runs";
 import { Markdown } from "@/components/code/markdown";
 import { DiffViewer } from "@/components/code/diff";
-import { DiffParts, showRevision, usePart, useRevisions } from "@/components/code/revisions";
+import { DiffParts, showRevision, Truncated, usePart, usePick, useRevisions } from "@/components/code/revisions";
 import { timelineItems } from "@/components/code/timeline";
 import { changeEvents } from "@/lib/change-timeline";
 import { Connecting } from "@/components/loading";
@@ -18,11 +18,11 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { Change, ReviewStatus } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows, type CheckRow } from "@/lib/ci";
-import { revisionSpan, type RevisionPick } from "@/lib/revisions";
+import { revisionSpan } from "@/lib/revisions";
 import { excerpt, repoHead } from "@/lib/code-meta";
 import { ago } from "@/lib/time";
 import { useViewer } from "@/lib/viewer";
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useMemo } from "react";
 
 /**
  * One change: description, the diff with its review threads, reviews, checks and preview, read by
@@ -71,8 +71,9 @@ function ChangeView() {
   const checks = checkRows(c.checks, statuses?.statuses);
   // A revision picked, or a range of them: what those pushes changed (the threads only on a part
   // that ends at the head, their lines being the head's).
-  const revisions = useRevisions(c.id, c.revision);
-  const [pick, setPick] = useState<RevisionPick | null>(null);
+  const { revisions, more } = useRevisions(c.id, c.revision);
+  // Kept in the address; another pull request starts where its address says.
+  const [pick, setPick, pickWaiting] = usePick(c.id);
   const span = pick ? revisionSpan(revisions, pick) : null;
   const part = usePart(repo, span?.from, span?.to);
   const partThreads = useMemo(() => {
@@ -138,23 +139,19 @@ function ChangeView() {
           <RepoConversation repo={repoRecord} kind="change" id={c.id} events={events} />
           {diff ? (
             <div>
-              <DiffParts revisions={revisions} pick={pick} onPick={setPick} baseMoved={!!span?.baseMoved} defaultBranch={repoRecord.default_branch} />
+              <DiffParts revisions={revisions} more={more} pick={pick} onPick={setPick} baseMoved={!!span?.baseMoved} defaultBranch={repoRecord.default_branch} />
               {span ? (
                 part.error ? (
                   <p className="text-[13px] text-danger">{part.error}</p>
                 ) : part.diff ? (
-                  <DiffViewer files={part.diff.files} review={span.to === c.head && partThreads ? { threads: partThreads } : undefined} at={{ repo, rev: part.diff.head }} />
+                  <DiffViewer lineLinks files={part.diff.files} review={span.to === c.head && partThreads ? { threads: partThreads } : undefined} viewedScope={`${c.id}:${span.from}..${span.to}`} at={{ repo, rev: part.diff.head }} />
                 ) : (
                   <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the revisions…" /></div>
                 )
               ) : (
-                <DiffViewer files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head }} />
+                <DiffViewer lineLinks followLinks={!pickWaiting} files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head }} />
               )}
-              {!span && diff.files_truncated && (
-                    <p className="mt-3 text-[12px] text-subtle">
-                      {(diff.files_total - diff.files.length).toLocaleString("en-US")} more changed files aren&apos;t shown: a diff here holds the first {diff.files.length.toLocaleString("en-US")}. Check the change out to read them all.
-                    </p>
-                  )}
+              <Truncated diff={span ? part.diff : diff} />
             </div>
           ) : (
             <p className="text-[13px] text-subtle">The diff isn&apos;t available.</p>

@@ -284,9 +284,14 @@ fn held_by_old_name(c: &Conn<'_>, owner_id: &str, name_lower: &str, id: &str) ->
 }
 
 /// A change row without its checks (and repo full name), filled in by the caller.
+/// `ended_at` as a change's state is written (three parameters: the new state twice, now): set as it lands
+/// or closes, kept when it's written again in the state it ended in (the old row's values on the
+/// right), cleared when it opens again.
+const ENDED: &str = "ended_at = CASE WHEN ? IN ('landed', 'closed') THEN CASE WHEN state = ? AND ended_at IS NOT NULL THEN ended_at ELSE ? END ELSE NULL END";
+
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
-                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author";
+                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -322,6 +327,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         labels: serde_json::from_str(&r.get::<_, String>(22)?).unwrap_or_default(),
         preview_hold: r.get::<_, Option<String>>(23)?.and_then(|s| serde_json::from_str(&s).ok()),
         github_author: r.get(24)?,
+        ended_at: r.get(27)?,
         queue: None,
         blockers: Vec::new(),
         notices: Vec::new(),
@@ -652,6 +658,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("queue_entries", "credit", "TEXT"),
     // Databases from before a change kept how its host shows the account that opened it.
     ("changes", "host_author", "TEXT"),
+    // When it landed or was closed (the timeline's last line): set once as it ends, cleared on reopen.
+    ("changes", "ended_at", "INTEGER"),
 ];
 
 /// An owner token as a request resolves it.
@@ -1354,7 +1362,7 @@ impl Db {
         Ok(self.sql.query(
             "SELECT revision, base, head, created_at FROM change_revisions WHERE change_id = ? AND revision < ? ORDER BY revision DESC LIMIT ?",
             params![id, before.unwrap_or(i64::MAX), limit],
-            |r| Ok(ChangeRevision { revision: r.get(0)?, base: r.get(1)?, head: r.get(2)?, created_at: r.get(3)? }),
+            |r| Ok(ChangeRevision { revision: r.get(0)?, base: r.get(1)?, head: r.get(2)?, created_at: r.get(3)?, summary: String::new(), outside: false }),
         )?)
     }
 
@@ -1381,8 +1389,8 @@ impl Db {
 
     pub fn set_change_state(&self, id: &str, state: ChangeState, landed_as: Option<&str>, conflict: Option<&ConflictInfo>) -> Result<()> {
         self.sql.execute(
-            "UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ? WHERE id = ?",
-            params![state.as_str(), landed_as, conflict.map(json), now(), id],
+            &format!("UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ?, {ENDED} WHERE id = ?"),
+            params![state.as_str(), landed_as, conflict.map(json), now(), state.as_str(), state.as_str(), now(), id],
         )?;
         Ok(())
     }
@@ -1397,8 +1405,8 @@ impl Db {
             let was: Option<String> = c.query_row("SELECT state FROM changes WHERE id = ?", [id], |r| r.get(0)).optional()?;
             let repo: Option<String> = c
                 .query_row(
-                    "UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ? WHERE id = ? RETURNING repo_id",
-                    params![state.as_str(), landed_as, conflict, now(), id],
+                    &format!("UPDATE changes SET state = ?, landed_as = COALESCE(?, landed_as), conflict = ?, updated_at = ?, {ENDED} WHERE id = ? RETURNING repo_id"),
+                    params![state.as_str(), landed_as, conflict, now(), state.as_str(), state.as_str(), now(), id],
                     |r| r.get(0),
                 )
                 .optional()?;

@@ -666,6 +666,7 @@ async fn blob(
     State(code): S,
     caller: Caller,
     method: axum::http::Method,
+    headers: axum::http::HeaderMap,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
 ) -> Result<Response> {
     let r = code.readable(&caller, &owner, &repo)?;
@@ -686,11 +687,39 @@ async fn blob(
             h.insert(header::ETAG, v);
         }
         h.insert(header::CACHE_CONTROL, blob_cache(&r, &rev));
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         return Ok(resp);
     }
     let (cs, file) = code.blob(&r, &rev, &path).await?;
-    let mut resp = file.data.clone().into_response();
+    // A range of it (a video seeking, Safari's player asks for nothing else): RFC 9110's, the
+    // whole file when an `If-Range` names another version.
+    let size = file.data.len() as u64;
+    let etag = file.oid.hex();
+    let header_str = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
+    let range = match header_str(header::IF_RANGE) {
+        Some(v) if v.trim().trim_matches('"') != etag => None,
+        _ => crate::releases::byte_range(header_str(header::RANGE), size),
+    };
+    let mut resp = match &range {
+        Some(Err(())) => {
+            let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                res.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            res
+        }
+        Some(Ok(span)) => {
+            let mut res = file.data.slice(span.start as usize..span.end as usize).into_response();
+            *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {}-{}/{size}", span.start, span.end - 1)) {
+                res.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            res
+        }
+        None => file.data.clone().into_response(),
+    };
     let h = resp.headers_mut();
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     let content_type = render::content_type(&path, &file.data);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -1104,10 +1133,24 @@ struct RevisionsQuery {
     before: Option<i64>,
 }
 
-/// A change's revisions, newest first, 100 a page: what each push made its head and base.
+/// A change's revisions, newest first, 100 a page: what each push made its head and base, and
+/// its head's first line.
 async fn change_revisions(State(code): S, caller: Caller, Path(id): Path<String>, Q(q): Q<RevisionsQuery>) -> Result<Json<Vec<ChangeRevision>>> {
-    let (_, c) = code.readable_change(&caller, &id)?;
-    Ok(Json(code.db.change_revisions(&c.id, q.before, 100)?))
+    let (r, c) = code.readable_change(&caller, &id)?;
+    let mut revs = code.db.change_revisions(&c.id, q.before, 100)?;
+    // A hundred changesets' metadata: the store's synchronous reads, off the async threads.
+    let code = code.clone();
+    let revs = tokio::task::spawn_blocking(move || {
+        for v in &mut revs {
+            let read = code.resolve_rev(&r, &v.head).ok().and_then(|id| code.store.info(&r.id, &id).ok().flatten());
+            v.summary = read.map(|i| i.summary).unwrap_or_default();
+            v.outside = c.outside;
+        }
+        revs
+    })
+    .await
+    .map_err(|e| Error::Internal(e.into()))?;
+    Ok(Json(revs))
 }
 
 async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {

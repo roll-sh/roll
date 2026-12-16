@@ -373,6 +373,7 @@ async fn changes_and_work() {
     let revs = a.ok("GET", &format!("/v1/code/changes/{id}/revisions"), None).await;
     assert_eq!((revs[0]["revision"].clone(), revs[0]["head"].clone(), revs[1]["revision"].clone(), revs[1]["head"].clone()), (json!(2), v["head"].clone(), json!(1), first_head.clone()), "{revs}");
     assert!(revs[1]["base"].is_string() && revs[1]["created_at"].is_i64(), "{revs}");
+    assert_eq!((revs[0]["summary"].as_str(), revs[0]["outside"].as_bool()), (Some("fix login v2"), Some(false)), "{revs}");
     assert_eq!(a.ok("GET", &format!("/v1/code/changes/{id}/revisions?before=2"), None).await.as_array().unwrap().len(), 1);
     let (s, _) = a.req("GET", "/v1/code/changes/chg_missing/revisions", None, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -396,6 +397,8 @@ async fn changes_and_work() {
     a.code.start_queues().unwrap();
     let c = a.wait_change(&id, "landed").await;
     assert!(c["landed_as"].as_str().unwrap().starts_with("cs_"));
+    // When it ended (the timeline's last line), kept apart from `updated_at`, which edits move.
+    assert!(c["ended_at"].is_i64(), "{c}");
     // Its changeset names the change it landed from (GitHub's "merged in #N").
     let cs = a.ok("GET", &format!("{p}/changesets/{}", c["landed_as"].as_str().unwrap()), None).await;
     assert_eq!((cs["change"]["number"].clone(), cs["change"]["title"].clone()), (c["number"].clone(), c["title"].clone()));
@@ -421,8 +424,10 @@ async fn changes_and_work() {
     let c = a.ok("GET", &format!("/v1/code/changes/{cid}"), None).await;
     assert_eq!(c["state"], "conflict");
     assert_eq!(c["conflict"]["paths"], json!(["login.rs"]));
+    assert!(c.get("ended_at").is_none(), "an open change hasn't ended: {c}");
     let c = a.ok("POST", &format!("/v1/code/changes/{cid}/close"), None).await;
     assert_eq!(c["state"], "closed");
+    assert!(c["ended_at"].is_i64(), "{c}");
 
     let open = a.ok("GET", &format!("{p}/changes?state=landed"), None).await;
     assert_eq!(open.as_array().unwrap().len(), 1);
@@ -582,6 +587,20 @@ async fn readme_is_rendered_and_sanitized() {
     let r = a.router.clone().oneshot(axum::http::Request::get(format!("{p}/blob/main/x.svg")).body(axum::body::Body::empty()).unwrap()).await.unwrap();
     assert_eq!(r.headers()["content-type"], "image/svg+xml");
     assert_eq!(r.headers()["content-disposition"], "attachment");
+    // A range of a file (a video seeking): 206 with its bytes, 416 past its end, the whole file
+    // when `If-Range` names another version.
+    let get = |range: &str, if_range: Option<&str>| {
+        let mut b = axum::http::Request::get(format!("{p}/blob/main/x.html")).header("range", range);
+        if let Some(v) = if_range {
+            b = b.header("if-range", v);
+        }
+        a.router.clone().oneshot(b.body(axum::body::Body::empty()).unwrap())
+    };
+    let r = get("bytes=1-6", None).await.unwrap();
+    assert_eq!((r.status(), r.headers()["content-range"].to_str().unwrap(), r.headers()["accept-ranges"].to_str().unwrap()), (StatusCode::PARTIAL_CONTENT, "bytes 1-6/18", "bytes"));
+    assert_eq!(&axum::body::to_bytes(r.into_body(), 1024).await.unwrap()[..], b"script");
+    assert_eq!(get("bytes=99-", None).await.unwrap().status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(get("bytes=1-6", Some("\"elsewhere\"")).await.unwrap().status(), StatusCode::OK);
 }
 
 /// Postgres text can't hold NUL characters (SQLite's can): there, text with one is the caller's

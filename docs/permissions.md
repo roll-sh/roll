@@ -2383,8 +2383,11 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   within two hours of a sign-in or a confirmation, else 403 `{code: "reauth_required"}`. It's asked
   wherever rules reach a token: a consent (an OAuth client's, an MCP client's connect at
   `/v1/mcp`, a device's), an OAuth step-up widening a connection, a token's change of its rules,
-  lifetime or `ask_otherwise`, an admin's approval of a waiting token, and an approval that's
-  remembered (it widens the grant for a while). `deploy` isn't one: it
+  lifetime or `ask_otherwise`, an admin's approval of a waiting token, an approval that's
+  remembered (it widens the grant for a while), and a new secret for rules already given (a
+  token's rotation; a machine client's making and rotation: its secret is a token). An
+  enterprise app's new secret isn't: it gets a token only with a person's assertion from the
+  identity provider. `deploy` isn't one: it
   acts, it doesn't read values. Products that take a token without asking it for a recent sign-in
   (roll apps' production values, review 28) rely on this.
 - `POST /v1/access/tokens` with their session makes a grant with `user: "usr_…"`, and so does the

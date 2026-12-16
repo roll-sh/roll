@@ -2551,6 +2551,125 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   does (`lib/change-timeline.ts`, `components/code/timeline.tsx`; the conversation takes `events`).
   Labels, draft and the queue keep only their latest state, so they aren't in it yet.
 
+## The twenty-ninth review's fixes (#2818)
+
+- A part of the diff that ends at the head (a revision picked, Since your review) takes comments on
+  its new side only (`compose.newSideOnly`): the server anchors an old-side comment at the merge
+  base, which isn't that part's old side.
+- Line links: a followed link opens only the file it names (`reveal` carries its path), so a click
+  in another file afterwards marks without a jump; the link a page followed or made is followed
+  once per page (`followed`, module-wide), so picking a revision (another viewer) doesn't re-follow
+  it; the same address again isn't written (the router would reload the route); a range whose first
+  line is outside the diff opens at the first it shows; the row is looked for inside its file; line
+  numbers aren't tab stops. Line links are opt-in (`lineLinks`, the code pages): the agents
+  session's diff doesn't rewrite its address or scroll its canvas.
+- The sticky file header takes `--diff-top` (0 in the agents session's own scroller) and is square,
+  so stuck mid-file its corners don't show lines.
+- Revisions: another pull request starts on all its changes (the pick and the list reset); a part
+  cut at the files a compare holds says so (`Truncated`); past a hundred, "Load older revisions"
+  reads the next page; a range from revision 1 is the last revision on its own base; Since your
+  review says when the base moved; a part shows nothing of the last pick while the next is read.
+- The menu: items are checkboxes (a range checks several) in `role="none"` list items, Enter gives
+  the keyboard back to the button, Tab closes it.
+- The revisions route is in the auth matrix test.
+
+## Each revision's message; the pick in the address (#2823)
+
+- The revisions menu and the timeline's pushes show each revision's head message, as GitHub's
+  commits list does: the revisions route answers `summary` (its head's first line, read off the
+  async threads) and `outside` (a fork's pull request: MCP's lockdown withholds `summary`).
+- The revisions picked are in the address (`?revisions=2-3`, `usePick`): a view to share, kept on
+  reload; another pull request starts where its own address says.
+
+## A rebase marked; Viewed on a picked revision (#2825)
+
+- A revision on another base than the one before it reads "rebased" in the revisions menu and
+  "pushed, rebased" in the timeline: its diff holds what the default branch changed, said before
+  it's picked.
+- A picked revision's files can be marked Viewed, one set for every part of the diff (Since your
+  review's): a file viewed on one revision reads "changed since you viewed" on another.
+
+## A link to a folded line; a range by touch (#2826)
+
+- A link to an unchanged line the diff folds away shows every line of the file first (once per
+  link, as Show all lines does), then opens at the line; a file that can't be read, or a line that
+  isn't in it, opens at the file.
+- The revisions menu has a Range toggle: each click extends the pick and the menu stays open, a
+  range without Shift (a touch screen).
+- Decided: a line link names the line in the diff the page shows, not a revision (GitHub's pull
+  request links aren't pinned either); pinning one (GitLab's `diff_id`) would put a revision in
+  every line link's address for the rare link read after a push. A view of a revision has its own
+  address (`?revisions=`), and a line link copied there opens on it.
+
+## Blame says what each change was (#2828)
+
+- A blame run's second line has its changeset's message (its first line), as GitHub's blame does,
+  each `#N` in it a link to that pull request or issue and the rest to the changeset
+  (`MessageTitle`); a one-line run keeps it in the changeset's tooltip.
+
+## Videos and sounds play (#2831)
+
+- A video (mp4, m4v, webm, mov) or a sound (mp3, m4a, ogg, wav, flac) in a repo plays on its file
+  page, as on GitHub: streamed from the API's own address (it's never read whole to be shown), which
+  serves them inert (`render::content_type` names the sound types now; `nosniff`, the sandboxing
+  CSP); where the browser can't load that (a repo only its readers see) it's read as the viewer
+  and played from memory up to 64 MB, else the page says to download it. The dashboard's policy
+  gains `media-src 'self' blob: <API>` (none before: no media played anywhere).
+- PDFs stay a download: the API serves them as attachments (a PDF opens as a document that can hold
+  scripts and links), and showing one inside the dashboard would run a PDF viewer on its origin.
+
+## Notebooks read as notebooks (#2832)
+
+- A Jupyter notebook (`.ipynb`, nbformat 4) reads as one on its file page, as on GitHub: text cells
+  as markdown (raw HTML stays text, `#N` linked), code cells highlighted in the kernel's language
+  with their count, and under them what they printed, their pictures and their errors (colour codes
+  taken out); Preview / Code as Markdown's (`?plain=1`). Nothing in it runs: an output's HTML is left
+  out for its plain text, a picture is a `data:` image only when it's base64 (`lib/notebook.ts`),
+  and code is highlighted only while a file's worth is read.
+
+## A branch with a slash in a pasted address (#2835)
+
+- An address from GitHub puts a branch's slashes in the path (`/tree/feature/login/src`,
+  `/blob/…`, `/commits/feature/login`), which read its first segment as the branch: when that finds
+  nothing, the page tries the branch a segment longer each time (at most four, `lib/slash-rev.ts`)
+  and goes to the first that's there, at roll's own address (`feature%2Flogin`), its query kept. An
+  address that finds nothing either way is still a 404, and a page that reads costs nothing more.
+
+## The editor numbers its lines and renames (#2836)
+
+- The browser's editor has line numbers beside the text (one text node, moved with its scroll, as
+  wide as the last number), and the file's name is a field: a new name renames it, written at the
+  new name and taken from the old in one commit ("Rename a to b" when the message is left empty),
+  never over a file that's there.
+
+## The thirtieth review's fixes (#2839)
+
+- Raw files answer byte ranges (206 with `Content-Range`, 416 past the end, `If-Range`;
+  `Accept-Ranges: bytes`): a video seeks, and Safari's player (which asks for nothing else) plays;
+  the video plays inline on iOS. A public repo's recording that won't play isn't read into memory
+  (its address loads for anyone: it's the format), and a late read for another file is dropped.
+- A change keeps when it ended (`ended_at`, set once as it lands or closes, cleared on reopening):
+  the timeline's "Landed" and "Closed" no longer move with later edits, previews or a mirror's
+  webhooks.
+- A shared `?revisions=2#diff-…:R10` opens that revision at that line (a followed link is keyed with
+  the address's query, and the whole diff shown before the pick applies doesn't follow it); picking
+  another view drops a line link from the address (it was the old view's). A pick the revisions
+  can't show is cleared; "Show its changes" is offered only where it can; "Load older" twice adds a
+  page once; the Range toggle is one opening's and shows a check; Viewed marks are a view's own.
+- A pasted slash-branch address costs one cheap probe (does the revision exist?) and four more only
+  when it doesn't, instead of up to three full reads per 404, and GitLab's `/-/commits/…` too.
+- Notebooks: prose's `#2` isn't a pull request; printed text loses colour codes and keeps a progress
+  line as it was left; cells past 2,000 are said to be; pictures sit on the checkerboard.
+- Blame's message row links only its `#N` and addresses (the run's first line has the changeset).
+- A link to a folded line reads the file only when it's 1 MB or less; else the page opens at it.
+
+## A link to another revision shows it; the timeline's times (#2841)
+
+- The revisions picked follow the address as it moves (`usePick` reads it again when the router's
+  query changes): a link to `?revisions=2-3` of the pull request you're on, or Back, shows that view.
+- The timeline's times are `<time>`s with the date and hour on hover, and its events read even
+  where the conversation keeps no comments.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2559,35 +2678,21 @@ Ranked by what a person notices first. The top item is in progress.
    since #2719 (releases' `previous` comes from the API), kept until then because the land check
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
-2. **The twenty-ninth review** (#2804-#2809, against GitHub and GitLab), most harmful first:
-   - A part of the diff that ends at the head (a revision, Since your review) lets a writer comment on
-     its old side, which the server anchors at the merge base: the wrong line. Only the new side there.
-   - Clicking a line number in another file after following a line link jumps the page (one
-     viewer-wide `reveal` counter); switching revisions re-follows the address's line link (`jumped`
-     is the remounted viewer's); a pick and the revisions list carry over to the next pull request.
-   - The sticky file header sits 2.75rem down inside the agents session's own scroller, and line
-     links rewrite that page's address and `scrollIntoView` its canvas: opt-in per host, the offset
-     the host's.
-   - A truncated part says nothing; more than 100 revisions leave the older unreachable; a range from
-     revision 1 across a rebase diffs against the old base; Since your review never says the base moved.
-   - The revisions menu drops focus on Enter, has list items without `role="none"`, checks several
-     radios for a range; the stuck header's rounded corners show code through them; every line number
-     is a tab stop; clicking the same line twice reloads the route.
-   - Gaps: commit messages per revision (`Compare.changesets` is there), the pick in the URL, line
-     links pinned to a head, test-coverage rows for line links and the revisions menu, the new route
-     in the auth matrix test.
+2. **The thirtieth review's rest** (#2816-#2835): a raw file's range is cut from the whole file
+   read (a range read in the store would read only the slice); a
+   pick of a revision older than the first hundred is cleared rather than read; the timeline has no
+   actor on pushes or closes (revisions keep none); notebooks over 2 MB read "too large", and markdown cells lack images and math;
+   blame shows no message on a one-line run; a slash branch past four segments isn't found.
 3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
-   - Blame's rows don't link a message's `#123` (history and the changeset's page do).
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
-   - The browser's editor is a text box (no highlighting or line numbers), and can't rename a file.
+   - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
-   - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
-   - PDF, notebooks and video get "binary".
+   - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
 4. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
    change-events table); an update/rebase from the page (the files both
@@ -2607,7 +2712,7 @@ Ranked by what a person notices first. The top item is in progress.
    last-change scan it doesn't use.
 8. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
-   mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
+   mirrored host's `(#1234)` names roll's 1234;
 9. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id

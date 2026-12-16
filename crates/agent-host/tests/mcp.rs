@@ -251,7 +251,7 @@ async fn the_server_speaks_streamable_http_and_tokens_name_one_live_thread() {
     assert_eq!(garbage.status(), reqwest::StatusCode::BAD_REQUEST);
 
     // The token dies with its thread.
-    w.run(Command::RunInterrupt { thread: thread.clone() }).await;
+    w.run(Command::RunInterrupt { thread: thread.clone(), run: None }).await;
     w.wait_thread(&thread, |t| t.active_run.is_none()).await;
     assert_eq!(w.run(Command::ThreadDelete { thread }).await, Reply::Ok);
     assert_eq!(mcp.post(ping).await.status(), reqwest::StatusCode::UNAUTHORIZED);
@@ -502,7 +502,13 @@ async fn interrupting_the_parent_ends_its_sync_wait_and_stops_its_tasks() {
     settle().await;
     assert!(!waiting.is_finished());
 
-    assert_eq!(w.run(Command::RunInterrupt { thread: root.clone() }).await, Reply::Ok);
+    // A delayed interrupt for an earlier run must leave the current run and its children alone.
+    let current = w.state().await.thread(&root).unwrap().active_run.clone().unwrap();
+    assert_eq!(w.run(Command::RunInterrupt { thread: root.clone(), run: Some(RunId::from_suffix("past")) }).await, Reply::Ok);
+    assert_eq!(w.state().await.thread(&root).unwrap().active_run.as_ref(), Some(&current));
+    assert!(!blocking.calls().contains(&Call::Interrupt));
+    assert!(!codex.session(1).await.calls().contains(&Call::Interrupt));
+    assert_eq!(w.run(Command::RunInterrupt { thread: root.clone(), run: Some(current) }).await, Reply::Ok);
     let (v, error) = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
     // Whichever stops first, the turn or its task, ends the wait.
     if error {

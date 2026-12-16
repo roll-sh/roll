@@ -13,6 +13,9 @@ export const Route = createFileRoute("/$owner/$repo/tree/$rev/$")({
     const cut = path.lastIndexOf("/");
     const parent = path ? await data.directory(repo, rev, cut < 0 ? "" : path.slice(0, cut)) : null;
     if (parent?.tree.entries.some((e) => e.path === path && e.kind === "file")) throw redirect({ href: (await import("@/components/repo/paths")).blobHref(repo.full_name, rev, path), statusCode: 308 });
+    // A branch with a slash in an address that didn't encode it (pasted from GitHub).
+    const to = await (await import("@/lib/slash-rev")).slashTarget(repo, rev, path);
+    if (to) throw redirect({ href: (await import("@/components/repo/paths")).treeHref(repo.full_name, to.rev, to.path), statusCode: 302 });
     throw notFound();
   },
   head: ({ match, params: { repo, rev, _splat: path } }) => repoHead(match, `${path || repo} at ${rev}`),

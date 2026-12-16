@@ -1061,7 +1061,7 @@ export interface PreviewEnvironment {
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null };
   /** How much its page differs from the project's preview of the default branch. */
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: { added: string[]; removed: string[]; added_n: number; removed_n: number } | null; links_added?: number | null; seo_added?: number | null; api?: { added: string[]; removed: string[]; added_n: number; removed_n: number } | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: { path: string; ms: number; status: number; main_ms: number | null; slower: boolean; shape_changes?: { path: string; main: string; now: string | null }[] }[] };
-  /** The project's other pages (`github.pages`): errors while each loaded, change since the push before, against the default branch. */
+  /** The project's other pages (`checks.pages`): errors while each loaded, change since the push before, against the default branch. */
   /** The project's other pages: each one's checks too, and what of them is new against main's same page. */
   pages?: {
     path: string;
@@ -1111,6 +1111,10 @@ export interface ChangeRevision {
   base: string;
   head: string;
   created_at: number;
+  /** The first line of its head's message ("" when unread). */
+  summary?: string;
+  /** A fork's pull request (MCP's lockdown withholds `summary`). */
+  outside?: boolean;
 }
 
 export interface Change {
@@ -1156,6 +1160,8 @@ export interface Change {
   preview: Preview | null;
   /** The changeset it landed as, once landed. */
   landed_as: string | null;
+  /** When it landed or was closed (absent while open, and on changes that ended before it was kept). */
+  ended_at?: number;
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;

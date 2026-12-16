@@ -3,6 +3,7 @@ import { Check, Copy, Hash, History, Link2, StepBack, WrapText, X } from "lucide
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as KeyEvent, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
+import { MessageText } from "./message-text";
 import { FindBar, firstVisibleLine, revealMatch, usePaintMatches } from "@/components/code/diff-find";
 import { BLOCK, useRowWindow } from "@/components/code/diff-window";
 import { findInText, matchFrom, type DiffQuery } from "@/lib/diff-search";
@@ -828,6 +829,12 @@ export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | und
           ) : (
             <span className="size-5 shrink-0" />
           )}
+        </span>
+      ) : row?.second && row.range && firstLine(row.range.message) ? (
+        // The run's message under its changeset, each `#N` in it linked.
+        // Only its `#N` and web addresses are links: the run's first line is the changeset's.
+        <span className="block truncate pr-6 font-sans text-subtle">
+          <MessageText text={firstLine(row.range.message)} repo={repo} />
         </span>
       ) : null}
     </td>

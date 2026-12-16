@@ -878,7 +878,7 @@ impl Engine {
                         },
                         None => String::new(),
                     };
-                    let spec = ServiceSpec { name: c.name.clone(), dir: None, image: String::new(), build: None, run: String::new(), port: 0, memory_mb: c.memory_mb, cpus: 0.0, env: Vec::new(), health: None, skew_protection: false, states: Vec::new(), pages: Vec::new(), hide: Vec::new(), watch: Vec::new() };
+                    let spec = ServiceSpec { name: c.name.clone(), dir: None, image: String::new(), build: None, build_in_tree: false, run: String::new(), port: 0, memory_mb: c.memory_mb, cpus: 0.0, env: Vec::new(), health: None, skew_protection: false, states: Vec::new(), pages: Vec::new(), hide: Vec::new(), watch: Vec::new() };
                     wanted.push((spec, c.repo.unwrap_or_default(), rev, true));
                 }
             }
@@ -1207,7 +1207,7 @@ impl Engine {
             self.store.set_runtime_fact::<bool>(&r.id, "snapshots_due", None)?;
             if r.change_id.is_some() {
                 self.compare_with_default_branch(r).await;
-                let threshold = self.store.settings(&r.project_id).map_or(0.0, |s| s.github.visual_threshold);
+                let threshold = self.store.settings(&r.project_id).map_or(0.0, |s| s.checks.visual_threshold);
                 let _ = self.store.carry_acceptance(&r.id, threshold);
             } else {
                 self.store.keep_base_history(&r.id, r.build())?;
@@ -1239,7 +1239,7 @@ impl Engine {
         // 6. A screenshot of the first service, once per head (best effort; it wakes the service):
         // taken after the pass, never in a converge slot. A default branch's again at its head
         // for the stories the open changes took and it hasn't.
-        if ready && s.github.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await || self.flows_due(r).await) {
+        if ready && s.checks.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await || self.flows_due(r).await) {
             self.shots_wanted.lock().insert(r.id.clone());
         }
         Ok(())
@@ -1389,9 +1389,9 @@ impl Engine {
         let (mut entries, mut hide, widths, openapi, endpoints, mut states, browsers, storybook, modes) = self
             .store
             .settings(&r.project_id)
-            .map(|s| (s.github.pages, s.github.hide, s.github.widths, s.github.openapi, s.github.endpoints, s.github.states, s.github.browsers, s.github.storybook, s.github.modes))
+            .map(|s| (s.checks.pages, s.checks.hide, s.checks.widths, s.checks.openapi, s.checks.endpoints, s.checks.states, s.checks.browsers, s.checks.storybook, s.checks.modes))
             .unwrap_or_default();
-        // Its Storybook's service and where it serves it (`github.storybook`).
+        // Its Storybook's service and where it serves it (`checks.storybook`).
         let storybook: Option<(String, String)> = storybook.as_deref().and_then(crate::settings::storybook_entry).map(|(s, p)| (s.to_string(), p.to_string()));
         // What the first service's own repo says its screenshots take, at the revision it runs
         // (versioned with the code it names), joined with the project's (a state name the
@@ -1452,7 +1452,7 @@ impl Engine {
             warn!(preview = %r.id, error = %e, "previews: reading the project's flows");
             Vec::new()
         });
-        // In Chromium, and in each other engine the project asks for (`github.flow_browsers`).
+        // In Chromium, and in each other engine the project asks for (`checks.flow_browsers`).
         let engines = self.flow_engines(r);
         let flow_keys: Vec<String> = flows.iter().flat_map(|f| std::iter::once(None).chain(engines.iter().map(|e| Some(e.as_str()))).flat_map(|e| f.pages_in(e))).collect();
         let own_keys: Vec<String> = own_keys.into_iter().chain(flow_keys.iter().cloned()).collect();
@@ -1476,7 +1476,7 @@ impl Engine {
             _ => Vec::new(),
         };
         let opts_crops = crops.clone();
-        // The app's sign-in first, a trusted preview's only (`github.login`).
+        // The app's sign-in first, a trusted preview's only (`checks.login`).
         let (login, why_not) = self.run_login(r).await;
         if let Some(why) = why_not {
             let _ = self.store.log(&r.id, &format!("screenshots taken signed out: {why}"));
@@ -1678,7 +1678,7 @@ impl Engine {
                     {
                         self.shots_wanted.lock().insert(base.id.clone());
                     }
-                    let threshold = self.store.settings(&r.project_id).map_or(0.0, |s| s.github.visual_threshold);
+                    let threshold = self.store.settings(&r.project_id).map_or(0.0, |s| s.checks.visual_threshold);
                     if self.store.carry_acceptance(&r.id, threshold).unwrap_or(false) {
                         let _ = self.store.log(&r.id, "its pages look exactly as when they were accepted: the acceptance carries over");
                     }
@@ -1752,8 +1752,8 @@ impl Engine {
             .collect()
     }
 
-    /// The pages `github.pages` names on the preview's other services (`admin:/`, `admin:/users`),
-    /// and the stories of a Storybook another service serves (`github.storybook`), a screenshot
+    /// The pages `checks.pages` names on the preview's other services (`admin:/`, `admin:/users`),
+    /// and the stories of a Storybook another service serves (`checks.storybook`), a screenshot
     /// run per service in that service's own network. Best effort: a service that can't be taken
     /// is logged and its pages wait for the next head.
     async fn other_services_pages(&self, r: &Row, first: &str, entries: &[String], hide: &[String], storybook: Option<&(String, String)>) -> Vec<crate::ports::PageShot> {
@@ -1855,9 +1855,9 @@ impl Engine {
         want.into_iter().take(crate::settings::MAX_STORIES * self.story_runs(base)).collect()
     }
 
-    /// How many containers take `r`'s stories side by side (`github.story_runs`).
+    /// How many containers take `r`'s stories side by side (`checks.story_runs`).
     fn story_runs(&self, r: &Row) -> usize {
-        self.store.settings(&r.project_id).map_or(1, |s| s.github.story_runs as usize).clamp(1, crate::settings::MAX_STORY_RUNS)
+        self.store.settings(&r.project_id).map_or(1, |s| s.checks.story_runs as usize).clamp(1, crate::settings::MAX_STORY_RUNS)
     }
 
     /// Whether `r`, a default branch's or the baseline's preview, takes its stories again at its

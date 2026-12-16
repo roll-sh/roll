@@ -520,7 +520,8 @@ fn commands() -> Vec<Command> {
         Command::MessageReorder { thread: thr(), message: "q2".into(), before: Some("q1".into()) },
         Command::MessageReorder { thread: thr(), message: "q1".into(), before: None },
         Command::MessagePromote { thread: thr(), message: "q1".into() },
-        Command::RunInterrupt { thread: thr() },
+        Command::RunInterrupt { thread: thr(), run: None },
+        Command::RunInterrupt { thread: thr(), run: Some(run()) },
         Command::RequestRespond {
             request: req(),
             response: Response::Decision { decision: Decision::Decline, message: Some("use the fake runner".into()) },
@@ -1506,7 +1507,7 @@ fn relay_frames() -> Vec<RelayFrame> {
         RelayFrame::Welcome { machine: mch(), owner: "acme".into(), resume_from: 40 },
         RelayFrame::Ack { seq: 41 },
         RelayFrame::Notice { message: "roll didn't keep 3 of this machine's records".into() },
-        RelayFrame::Command { id: "cmd_1".into(), by: "acme".into(), command: Box::new(Command::RunInterrupt { thread: thr() }), grant: None },
+        RelayFrame::Command { id: "cmd_1".into(), by: "acme".into(), command: Box::new(Command::RunInterrupt { thread: thr(), run: None }), grant: None },
         RelayFrame::Command {
             id: "cmd_2".into(),
             by: "agent:bot".into(),
@@ -1652,7 +1653,7 @@ fn fixtures() {
     check("login_polls", p);
     let machines = std::iter::once(machine()).chain(asleep()).collect();
     check("state", vec![State { cursor: 9, machines, entities: vec![Mirrored { cursor: 7, machine: mch(), entity: Entity::Project(project()), private_to: None }] }]);
-    check("command_requests", vec![CommandRequest { id: "cmd_1".into(), command: Command::RunInterrupt { thread: thr() } }]);
+    check("command_requests", vec![CommandRequest { id: "cmd_1".into(), command: Command::RunInterrupt { thread: thr(), run: None } }]);
     check(
         "device_logins",
         vec![DeviceLogin {
