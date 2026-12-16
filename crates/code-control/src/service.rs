@@ -1099,6 +1099,10 @@ impl Code {
         if c.state == ChangeState::Landed {
             return Err(Error::Conflict(format!("change {} already landed", c.number)));
         }
+        // Closed already: as it is (who closed it, and when, stay).
+        if c.state == ChangeState::Closed {
+            return Ok(c.clone());
+        }
         if let Some(r) = self.db.repo_by_id(&c.repo_id)? {
             self.queued_change_moved(&r, c, false)?;
         }
@@ -1111,17 +1115,24 @@ impl Code {
     /// Reopen a closed change (GitHub's Reopen): open again at its head, its revisions and threads as
     /// they were. Refused when it isn't closed (a landed change stays landed) and when its branch
     /// has another open change, which has the branch's pushes now.
-    pub fn reopen_change(&self, c: &Change, by: Option<&str>) -> Result<Change> {
+    pub fn reopen_change(&self, c: &Change) -> Result<Change> {
         if c.state != ChangeState::Closed {
             return Err(Error::Conflict(format!("change {} isn't closed", c.number)));
         }
-        if let Some(branch) = &c.branch
-            && let Some(other) = self.db.change_by_branch(&c.repo_id, branch)?
-            && other.id != c.id
-        {
-            return Err(Error::Conflict(format!("#{} is open for {branch}: it has the branch's pushes now", other.number)));
+        // A host's pull request is open or closed on the host: the next sync would close it again.
+        if c.github_pr.is_some() || c.origin.is_some() {
+            return Err(Error::Conflict("it's the host's pull request: reopen it there".into()));
         }
-        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Open, None, None, by)?;
+        // Its branch where it was when it closed: a branch that's gone, or that moved on (a push
+        // that opened another change since), would reopen it at a head the branch no longer has.
+        if let Some(branch) = &c.branch {
+            match self.store.get_ref(&c.repo_id, &format!("refs/heads/{branch}"))? {
+                None => return Err(Error::Conflict(format!("its branch {branch} is gone: push it again to open a pull request"))),
+                Some(at) if cs_id(&at) != c.head => return Err(Error::Conflict(format!("{branch} has moved on since it closed: its new pushes are another pull request's"))),
+                Some(_) => {}
+            }
+        }
+        let mut promised = self.db.reopen_change(&c.id)?.map_err(Error::Conflict)?;
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         Ok(c)

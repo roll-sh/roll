@@ -2693,6 +2693,21 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `ended_at`; none for an agent, the queue or the server), read as their name now: the timeline
   reads "ada closed this" and "ada landed it as cs_…".
 
+## The thirty-first review's fixes (#R31)
+
+- Reopening (#2843) is checked in the write that does it (still closed, no other open change for its
+  branch: a push between can't leave two), refuses a host's pull request (the next sync would close
+  it again: reopen it on the host; the button doesn't show there), a branch that's gone or has moved
+  on since it closed (it'd reopen at a head the branch no longer has), and a bot's or an agent's
+  token (`403 person_reopen`: a closed pull request may be one a person turned down). Closing a
+  closed change returns it as it is (who closed it, and when, stay). MCP's docs and the queue's
+  blocker no longer say a pull request can't be reopened, or that revising reopens one.
+- A shared `?revisions=N#diff-…` isn't followed by the whole diff while the revisions are read; a
+  pick older than the first hundred reads older ones before it's dropped.
+- The editor's rename writes, checks and goes to its target by name (an all-digit name sorted
+  first), and refuses a name a folder has.
+- The timeline's hover times say UTC.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
