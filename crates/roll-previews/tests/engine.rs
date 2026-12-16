@@ -5618,9 +5618,27 @@ async fn a_worker_starts_and_sleeps_with_its_previews_web_services() {
     assert!(iso.released.lock().contains(&jobs) && said("jobs went to sleep") == 1, "{:?}", iso.released.lock());
     rt.tick().await;
     assert_eq!(starts(), 2, "nothing wakes it but a web service's visit, or a wake of its own");
-    // Woken by itself (a wake, a terminal), it runs without making its preview awake.
+    // A web service put to sleep (a person's Sleep, a redeploy) takes the worker with it at
+    // once, without waiting for the timer.
+    rt.wake(&id, "web").await.unwrap();
+    up(3, "the worker starts with the web service again").await;
+    rt.sleep(&id, "web").await;
+    assert_eq!((state("web"), state("jobs"), said("jobs went to sleep")), (Sleeping, Sleeping, 2));
+    // Woken by itself (a wake, a terminal), it runs for the idle time without making its
+    // preview awake, then sleeps.
     rt.wake(&id, "jobs").await.unwrap();
-    assert_eq!((state("jobs"), state("web"), e.engine.store.row(&id).unwrap().state, starts()), (Running, Sleeping, State::Sleeping, 3));
+    rt.tick().await;
+    assert_eq!((state("jobs"), state("web"), e.engine.store.row(&id).unwrap().state, starts()), (Running, Sleeping, State::Sleeping, 4));
+    rt.idle_after(&id, Duration::from_millis(300));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    rt.tick().await;
+    assert_eq!((state("jobs"), starts()), (Sleeping, 4));
+
+    // A push: an earlier push is a URL to visit, so only the web services keep one.
+    e.code.edit("chg_wk", |c| c.head = "cs_7b".into());
+    e.engine.pass().await.unwrap();
+    let earlier: Vec<String> = e.engine.store.preview(&id).unwrap().earlier.into_iter().map(|x| x.service).collect();
+    assert_eq!(earlier, ["web"], "the change's own repo's web service, never its worker");
 }
 
 /// A start that fails leaves its container's whole output behind, past the container (it's
