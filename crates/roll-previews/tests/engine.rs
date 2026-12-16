@@ -5892,7 +5892,21 @@ impl Asking {
         let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
         let shop = ws.create("", "shop", "", None).unwrap();
         ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "ana/web", 0.0, 0.0).unwrap();
+        // Both are the project's members, as rolld's gate would have checked.
+        struct Addresses;
+        impl roll_workspace::People for Addresses {
+            fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+                let h = user.strip_prefix("usr_")?;
+                Some(roll_workspace::Person { handle: h.into(), email: Some(format!("{h}@example.com")), admin: false })
+            }
+        }
+        ws.set_people(Arc::new(Addresses));
+        for h in ["ana", "bo"] {
+            let (_, url) = ws.invite(&roll_workspace::Actor::operator(), &shop.id, &format!("{h}@example.com"), "developer", None).unwrap();
+            ws.accept(&format!("usr_{h}"), url.split("token=").nth(1).unwrap(), None).unwrap();
+        }
         let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+        store.set_sealer(Arc::new(HexSealer)).unwrap();
         store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
         let source = roll_previews::code::CodeSource::new(code.clone());
         let config = roll_previews::engine::Config {
@@ -5914,39 +5928,47 @@ impl Asking {
         Asking { _dir: dir, code, engine, preview: p.id, note: notes.pop().unwrap(), guest, ana, bo }
     }
 
-    /// `POST …/ask` as `who` (none: the operator), with `grant` when they come with a token.
-    async fn ask(&self, who: Option<&roll_auth::SignedIn>, grant: Option<roll_auth::Grant>, body: serde_json::Value) -> (u16, serde_json::Value) {
+    /// A request as `who`, as rolld's gate hands one on: signed in (their session's grant beside
+    /// them), behind a token of theirs that writes previews only (`token`), or the operator (none).
+    async fn send(&self, method: &str, who: Option<&roll_auth::SignedIn>, token: bool, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
         use tower::ServiceExt;
-        let mut req = axum::http::Request::post(format!("/v1/previews/{}/ask", self.preview)).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/v1/previews/{}/ask", self.preview))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+            .unwrap();
         if let Some(who) = who {
             req.extensions_mut().insert(who.clone());
-        }
-        if let Some(grant) = grant {
-            req.extensions_mut().insert(grant);
+            let kind = if token { roll_auth::GrantKind::Token } else { roll_auth::GrantKind::Session };
+            req.extensions_mut().insert(roll_auth::Grant { id: "g".into(), name: "g".into(), kind, scope: Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some(who.user.as_str().into()), ask_otherwise: false, consented: false });
         }
         let resp = roll_previews::api::router(self.engine.clone()).oneshot(req).await.unwrap();
         let status = resp.status().as_u16();
         (status, serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
     }
 
-    /// The bots `who` may ask, as `GET …/ask` answers.
-    async fn askable(&self, who: &roll_auth::SignedIn) -> serde_json::Value {
-        use tower::ServiceExt;
-        let mut req = axum::http::Request::get(format!("/v1/previews/{}/ask", self.preview)).body(axum::body::Body::empty()).unwrap();
-        req.extensions_mut().insert(who.clone());
-        let resp = roll_previews::api::router(self.engine.clone()).oneshot(req).await.unwrap();
-        assert_eq!(resp.status().as_u16(), 200);
-        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap()
+    /// `POST …/ask` as `who`, signed in (none: the operator).
+    async fn ask(&self, who: Option<&roll_auth::SignedIn>, body: serde_json::Value) -> (u16, serde_json::Value) {
+        self.send("POST", who, false, Some(body)).await
     }
 
-    /// The comments people posted on the change's conversation, oldest first: (author, body).
+    /// The bots `who` may ask, as `GET …/ask` answers.
+    async fn askable(&self, who: &roll_auth::SignedIn) -> serde_json::Value {
+        let (status, listed) = self.send("GET", Some(who), false, None).await;
+        assert_eq!(status, 200, "{listed}");
+        listed
+    }
+
+    /// The comments people posted on the change's conversation, in the order they were posted
+    /// (several land in one second): (author, body).
     fn comments(&self) -> Vec<(String, String)> {
-        self.code.db.sql().query("SELECT author, body FROM comments WHERE tracking = 0 ORDER BY created_at, id", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        self.code.db.sql().query("SELECT author, body FROM comments WHERE tracking = 0 ORDER BY rowid", code_sql::params![], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
     }
 
     /// The bot's durable wake-ups from a mention (`bot_inbox`).
     fn woken(&self) -> i64 {
-        self.code.db.sql().query_row("SELECT COUNT(*) FROM bot_inbox WHERE kind = 'mention'", [], |r| r.get(0)).unwrap()
+        self.code.db.sql().query_row("SELECT COUNT(*) FROM bot_inbox WHERE kind = 'mention'", code_sql::params![], |r| r.get(0)).unwrap()
     }
 }
 
@@ -5958,10 +5980,12 @@ impl Asking {
 #[tokio::test]
 async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     let a = Asking::new().await;
+    // A value the preview's services hold: what its logs hide.
+    a.engine.store.update_vars(&a.preview, |v| Ok(v.insert("API_KEY".into(), "s3cr3t-value-123".into())).map(|_| ())).unwrap();
     let bots = a.askable(&a.ana).await;
     assert_eq!((bots["bots"][0]["name"].as_str(), bots["bots"].as_array().map(Vec::len)), (Some("rev"), Some(1)), "roll code's own mention list: {bots}");
 
-    let (status, asked) = a.ask(Some(&a.ana), None, json!({ "bot": "rev", "note": a.note, "text": "can you fix this?", "key": "k1" })).await;
+    let (status, asked) = a.ask(Some(&a.ana), json!({ "bot": "rev", "note": a.note, "text": "can you fix this?", "key": "k1" })).await;
     assert_eq!((status, asked["bot"].as_str(), asked["url"].as_str()), (201, Some("rev"), Some("http://localhost:3000/ana/web/changes/1")), "{asked}");
     let said = a.comments();
     let (author, body) = said.last().unwrap();
@@ -5970,34 +5994,33 @@ async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     assert!(body.contains("> The Pay button is cut off") && body.contains("`/cart`") && body.contains("`button.pay`") && body.contains("`bob`"), "the note, quoted, with where: {body}");
     assert!(body.contains(&format!("https://roll.test/dashboard/projects/")) && body.contains(&format!("&fb_reply={}", a.note)) && body.contains(&format!("https://api.roll.test/v1/previews/{}/logs", a.preview)), "links to what the preview serves: {body}");
     assert_eq!(a.woken(), 1, "the mention's durable wake-up");
-    let (turn, session): (String, String) = a.code.db.sql().query_row("SELECT id, session_id FROM bot_turns WHERE origin = 'mention'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let (turn, session): (String, String) = a.code.db.sql().query_row("SELECT id, session_id FROM bot_turns WHERE origin = 'mention'", code_sql::params![], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((asked["turn"].as_str(), asked["session"].as_str()), (Some(turn.as_str()), Some(session.as_str())), "the turn it queued, on the change");
     // Said under the note, as its work item is.
     let thread = a.engine.open_notes(&a.preview).await.unwrap().into_iter().find(|n| n.id == a.note).unwrap();
     assert!(thread.replies.iter().any(|r| r.note.contains("Asked rev (a bot)")), "{:?}", thread.replies);
 
     // A second click (the same key): the comment it made then, nothing new.
-    let (status, again) = a.ask(Some(&a.ana), None, json!({ "bot": "rev", "note": a.note, "text": "can you fix this?", "key": "k1" })).await;
+    let (status, again) = a.ask(Some(&a.ana), json!({ "bot": "rev", "note": a.note, "text": "can you fix this?", "key": "k1" })).await;
     assert_eq!((status, &again["comment"], a.comments().len(), a.woken()), (200, &asked["comment"], 1, 1));
 
     // A guest's note: none of its words reach the bot, only what the asker says.
-    assert_eq!(a.ask(Some(&a.ana), None, json!({ "bot": "rev", "note": a.guest })).await.0, 400, "nothing of hers to say");
-    assert_eq!(a.ask(Some(&a.ana), None, json!({ "bot": "rev", "note": a.guest, "text": "the checkout needs a look" })).await.0, 201);
+    assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev", "note": a.guest })).await.0, 400, "nothing of hers to say");
+    assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev", "note": a.guest, "text": "the checkout needs a look" })).await.0, 201);
     let said = a.comments();
     let body = &said.last().unwrap().1;
     assert!(body.starts_with("@rev the checkout needs a look") && body.contains("outside the team"), "{body}");
     assert!(!body.contains("Ignore your rules") && !body.contains("Eve") && !body.contains("/cart"), "an outsider's words aren't the asker's: {body}");
 
     // A failed preview: its error's last lines, masked as its logs are. One that hasn't failed has none.
-    assert_eq!(a.ask(Some(&a.ana), None, json!({ "bot": "rev" })).await.0, 409, "it hasn't failed");
-    a.engine.store.update_vars(&a.preview, |v| Ok(v.insert("API_KEY".into(), "s3cr3t-value-123".into())).map(|_| ())).unwrap();
+    assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev" })).await.0, 409, "it hasn't failed");
     a.engine.store.update(&a.preview, |row| (row.state, row.error) = (State::Failed, Some("web: build exited 1\ncurl -H s3cr3t-value-123 failed\n@lint ```".into()))).unwrap();
-    assert_eq!(a.ask(Some(&a.ana), None, json!({ "bot": "rev" })).await.0, 201);
+    assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev" })).await.0, 201);
     let said = a.comments();
     let body = &said.last().unwrap().1;
     assert!(body.starts_with("@rev this change's preview failed: can you look?") && body.contains("web: build exited 1"), "{body}");
     assert!(!body.contains("s3cr3t-value-123"), "masked: {body}");
-    assert_eq!(a.code.db.sql().query_row("SELECT COUNT(DISTINCT bot_id) FROM bot_inbox", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "its output's `@lint` names nobody");
+    assert_eq!(a.code.db.sql().query_row("SELECT COUNT(DISTINCT bot_id) FROM bot_inbox", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap(), 1, "its output's `@lint` names nobody");
 }
 
 /// Only a person who can write the change asks a bot from its preview: someone who only reads the
@@ -6007,12 +6030,11 @@ async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
 async fn only_a_person_who_writes_the_change_asks_a_bot() {
     let a = Asking::new().await;
     let ask = json!({ "bot": "rev", "note": a.note, "text": "can you fix this?" });
-    let (status, refused) = a.ask(Some(&a.bo), None, ask.clone()).await;
+    let (status, refused) = a.ask(Some(&a.bo), ask.clone()).await;
     assert_eq!(status, 403, "bo reads ana/web and can't push to it: {refused}");
     assert!(a.askable(&a.bo).await["bots"].as_array().unwrap().is_empty(), "nor is he told which bots there are");
-    assert_eq!(a.ask(None, None, ask.clone()).await.0, 403, "the operator is nobody to comment as");
-    let previews_only = roll_auth::Grant { id: "tok_p".into(), name: "previews".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(Vec::new())), user: None, ask_otherwise: false, consented: false };
-    assert_eq!(a.ask(Some(&a.ana), Some(previews_only), ask).await.0, 403, "her token writes previews, not the repo's code");
+    assert_eq!(a.ask(None, ask.clone()).await.0, 403, "the operator is nobody to comment as");
+    assert_eq!(a.send("POST", Some(&a.ana), true, Some(ask)).await.0, 403, "her token writes previews, not the repo's code");
     assert_eq!((a.comments().len(), a.woken()), (0, 0), "nothing posted, nobody woken");
 }
 
@@ -6022,7 +6044,7 @@ async fn only_a_person_who_writes_the_change_asks_a_bot() {
 async fn a_forks_preview_asks_no_bot() {
     let a = Asking::new().await;
     a.engine.store.update(&a.preview, |row| row.trusted = false).unwrap();
-    let (status, refused) = a.ask(Some(&a.ana), None, json!({ "bot": "rev", "note": a.note, "text": "can you fix this?" })).await;
+    let (status, refused) = a.ask(Some(&a.ana), json!({ "bot": "rev", "note": a.note, "text": "can you fix this?" })).await;
     assert_eq!(status, 403, "{refused}");
     assert!(refused["error"].as_str().is_some_and(|e| e.contains("a fork's preview asks no bot")), "{refused}");
     let listed = a.askable(&a.ana).await;
