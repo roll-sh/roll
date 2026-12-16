@@ -68,6 +68,18 @@ REINDEX TABLE CONCURRENTLY a351r_tp;
 SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_tp';
 SELECT count(*), sum(length(v)), md5(string_agg(v, '' ORDER BY id)) FROM a351r_tp;
 DROP TABLE a351r_tp;
+-- A replaced value's chunks are built into the TOAST index until they are dead, beside the
+-- new value's: here the transaction's own UPDATE's (DELETE_IN_PROGRESS).
+CREATE TABLE a351r_td (id int PRIMARY KEY, v text) WITH (autovacuum_enabled = off);
+ALTER TABLE a351r_td ALTER COLUMN v SET STORAGE EXTERNAL;
+INSERT INTO a351r_td SELECT g, repeat(md5(g::text), 200) FROM generate_series(1, 2000) g;
+BEGIN;
+UPDATE a351r_td SET v = repeat(md5((id + 1)::text), 200) WHERE id % 10 <> 0;
+REINDEX TABLE a351r_td;
+SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_td';
+ROLLBACK;
+SELECT count(*), sum(length(v)) FROM a351r_td;
+DROP TABLE a351r_td;
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 DROP SCHEMA a351rs CASCADE;
