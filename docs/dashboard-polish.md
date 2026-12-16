@@ -2833,7 +2833,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A followed history reads 20,000 changesets a page in all, renames with edits or not; a one-line
   blame run's message names its author on hover.
 
-## A file tree beside a pull request's diff (#TREE)
+## A file tree beside a pull request's diff (#2910)
 
 - On a wide screen a diff of more than two files has its files as a tree beside it (GitHub's),
   sticky as it scrolls: folders fold (a run of lone folders is one row), a filter narrows it, each
