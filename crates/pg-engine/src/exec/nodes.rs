@@ -5545,6 +5545,12 @@ trait HashedRows {
     fn next_row(&mut self, ctx: &ExecCtx) -> Result<Option<Row>>;
 }
 
+impl HashedRows for super::setop_sorted::Rows {
+    fn next_row(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        self.next(ctx)
+    }
+}
+
 /// A HashAggregate without aggregates (a hashed DISTINCT or UNION): its rows deduplicated
 /// through a TupleHashTable sized for the plan's estimate, as they come. Only each group's
 /// first row is held, a row of a group already in the table dropped as it comes. With a
@@ -6560,33 +6566,38 @@ impl SetOpNode {
         Ok(Some(Box::new(t)))
     }
 
+    /// A non-ALL UNION's rows in its sorted form `o` (`setop_sorted`), given out as its Sorts
+    /// are read. Rows that can be equal and differ, and any under EXPLAIN ANALYZE (its Sorts'
+    /// figures are theirs): put in the form's order before the groups are made, each arm on its
+    /// own under a Merge Append. Rows identical when equal: the distinct rows, hashed as the
+    /// hashed form reads its arms, then sorted on every column (no two of them tie, so that is
+    /// the Unique's output).
+    fn sorted_union(&self, o: &crate::sql::explain::SetOpOrder, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<super::setop_sorted::Rows> {
+        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+        if self.ties_differ() || ctx.instrumented() {
+            let list = self.union_arms();
+            // (The Sort over the arms, or their Merge Append, is counted at the set
+            // operation's address + 1: a key of its own, apart from the Unique's, which is
+            // the set operation's, as a sorted SetOp's input Sorts are at theirs + 1.)
+            let counted = ctx
+                .instrumented()
+                .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect() });
+            return super::setop_sorted::union(&list, o.merged, order, self.key_norms(ctx), counted.as_ref(), ctx);
+        }
+        let mut table = self.hashed_union(plan, ctx)?;
+        super::setop_sorted::sorted(
+            order,
+            &mut || match &mut table {
+                Some(t) => t.next_row(ctx),
+                None => Ok(None),
+            },
+            ctx,
+        )
+    }
+
     fn run(&self, ctx: &ExecCtx) -> Result<Vec<Row>> {
         let (left, right) = if self.kind == SetOpKind::Union && !self.all {
             let list = self.union_arms();
-            // (Rows that can be equal and differ: put in the sorted form's order before the
-            // groups are made, each arm on its own under a Merge Append.)
-            // (So under EXPLAIN ANALYZE, whatever the values: its Sorts' figures are theirs.)
-            if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ() || ctx.instrumented()) {
-                let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
-                // (The Sort over the arms, or their Merge Append, is counted at the set
-                // operation's address + 1: a key of its own, apart from the Unique's, which is
-                // the set operation's, as a sorted SetOp's input Sorts are at theirs + 1.)
-                let counted = ctx
-                    .instrumented()
-                    .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect() });
-                return super::setop_sorted::union(&list, o.merged, &order, &self.key_norms(ctx), counted.as_ref(), ctx);
-            }
-            // (Equal rows identical: the distinct rows, hashed as the hashed form reads its arms,
-            // then sorted on every column. No two of them tie, so that is the Unique's output.)
-            if let (Some(o), Some(plan)) = (self.order(ctx), self.plan.as_ref()) {
-                let mut rows = Vec::new();
-                if let Some(mut table) = self.hashed_union(plan, ctx)? {
-                    while let Some(r) = table.next_row(ctx)? {
-                        rows.push(r);
-                    }
-                }
-                return super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx).sorted(rows, None, ctx);
-            }
             let mut rows = Vec::new();
             for a in &list {
                 rows.extend(collect(a, ctx, None)?);
@@ -6649,9 +6660,9 @@ impl SetOpNode {
         match self.kind {
             SetOpKind::Union if self.all => out.extend(left.into_iter().chain(right)),
             SetOpKind::Union => {
-                // (One with no plan to ask. A sorted one's rows are made in `run`; a hashed
-                // one, a HashAggregate over the arms' Append, reads its arms as they come:
-                // `hashed_union`.)
+                // (One with no plan to ask. A sorted one's rows are made in `sorted_union`; a
+                // hashed one, a HashAggregate over the arms' Append, reads its arms as they
+                // come: `hashed_union`. Both from `next`.)
                 let mut seen: HashMap<Row, ()> = HashMap::default();
                 for r in left.into_iter().chain(right) {
                     if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(key(&r)) {
@@ -6793,14 +6804,17 @@ impl Node for SetOpNode {
             return rows.next_row(ctx);
         }
         if self.out.is_none() {
-            // (A hashed UNION: its arms read as they come, its rows a batch at a time.)
+            // (A hashed UNION: its arms read as they come, its rows a batch at a time. A sorted
+            // one: its rows as its Sorts give them.)
             if self.kind == SetOpKind::Union
                 && !self.all
-                && let Some(plan) = &self.plan
-                && self.order(ctx).is_none()
+                && let Some(plan) = self.plan.clone()
             {
                 self.out = Some(Vec::new().into_iter());
-                self.rows = self.hashed_union(&plan.clone(), ctx)?;
+                self.rows = match self.order(ctx).cloned() {
+                    Some(o) => Some(Box::new(self.sorted_union(&o, &plan, ctx)?)),
+                    None => self.hashed_union(&plan, ctx)?,
+                };
                 if let Some(rows) = &mut self.rows {
                     return rows.next_row(ctx);
                 }
