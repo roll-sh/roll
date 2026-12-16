@@ -1244,8 +1244,12 @@ impl Secrets {
             return Err(Error::Forbidden(format!("{key} is sensitive: its value reaches only roll's runtimes and syncs, never a person or a token")));
         }
         let mut r = Resolver::new(self, project, slug, &dek, caller, resolve, &caller.principal)?;
+        r.reveals = action == Action::Reveal;
         if let Some(l) = r.followed(e) {
             return Err(Error::Conflict("followed", format!("{key} {}", followed_problem(&l))));
+        }
+        if let Some(p) = r.approval_needed(e) {
+            return Err(Error::RevealApprovalRequired(p));
         }
         let (v, problem) = r.entry(e);
         let leases = r.finish(slug)?;
@@ -1493,6 +1497,12 @@ impl Secrets {
                 continue;
             }
             if !dynamic && e.row.link.as_ref().is_some_and(|l| l.mode == Mode::Dynamic) {
+                left_out.push(e.row.key.clone());
+                continue;
+            }
+            // Where it lives asks for approved reveals, and none covers it: left out, saying why.
+            if let Some(p) = r.approval_needed(e) {
+                problems.push(Problem { key: e.row.key.clone(), problem: p });
                 left_out.push(e.row.key.clone());
                 continue;
             }
@@ -2104,6 +2114,10 @@ impl Secrets {
         let mut values = BTreeMap::new();
         let mut problems = vec![];
         for e in &entries {
+            if let Some(p) = r.approval_needed(e) {
+                problems.push(Problem { key: e.row.key.clone(), problem: p });
+                continue;
+            }
             let (v, problem) = r.entry(e);
             if let Some(p) = problem {
                 problems.push(Problem { key: e.row.key.clone(), problem: p });
@@ -2458,6 +2472,9 @@ pub(crate) struct Resolver<'a> {
     linkers: HashMap<(String, String), bool>,
     /// What live links' products answered during this resolve.
     reads: crate::links::ReadMemo,
+    /// It hands values out (a reveal), so a person's need an approved reveal request where they
+    /// live ([`Resolver::approval_needed`]); off for a check that never hands one out.
+    pub reveals: bool,
 }
 
 /// How a read answers keys bound to hosts.
@@ -2479,7 +2496,7 @@ impl<'a> Resolver<'a> {
         // resolve, one key's reveal).
         let no_dynamic = caller.grants.untrusted();
         let branches = s.db.read(|c| envs::by_slug(c, project, slug))?.branches;
-        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, home: false, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new(), reads: Default::default(), linkers: HashMap::new() })
+        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, home: false, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new(), reads: Default::default(), linkers: HashMap::new(), reveals: true })
     }
 
     /// `e`'s link, when it names a resource the read environment branched.
@@ -2510,6 +2527,16 @@ impl<'a> Resolver<'a> {
             self.views.insert(k.clone(), v);
         }
         self.views[&k].get(key).cloned().ok_or_else(|| "doesn't exist".to_string())
+    }
+
+    /// Why `e`'s value isn't handed out to this caller yet: it lives in an environment that asks
+    /// for approved reveals, and the caller is a person with no approved reveal request covering it
+    /// (docs/secrets.md, "Approved reveals"). Asked of every value a reveal hands out, wherever it
+    /// lives: the folder read, an import, the base, a reference's target, another project's share.
+    /// A person's own personal value never waits.
+    pub(crate) fn approval_needed(&self, e: &Entry) -> Option<String> {
+        let g = self.caller.reveal_gate().filter(|_| self.reveals && e.row.owner.is_empty())?;
+        g.pass_at(self.caller, &e.row.project_id, &e.env, Some(&e.row.path), Some(&e.row.key)).err().map(|err| err.to_string())
     }
 
     /// Whether `e`'s value holds a sensitive one (after [`Resolver::entry`]).
@@ -2571,6 +2598,9 @@ impl<'a> Resolver<'a> {
         }
         if self.stack.len() >= DEPTH {
             return (Value::default(), Some(format!("references are nested more than {DEPTH} deep")));
+        }
+        if let Some(p) = self.approval_needed(e) {
+            return (Value::default(), Some(p));
         }
         let raw = match self.raw(e) {
             Ok(v) => v,

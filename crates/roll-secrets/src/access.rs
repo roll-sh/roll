@@ -749,6 +749,13 @@ pub struct Caller {
     /// someone): step-up never asks them. Private, so only [`Caller::with_step_up`] sets it.
     /// Behind an `Arc`: a caller is moved and cloned a lot, and is one pointer bigger for it.
     step_up: Option<std::sync::Arc<StepUp>>,
+    /// A person (their session, an admin account's, or a token of theirs): where an environment's
+    /// protection asks for approved reveals, each reveal they make there needs another person's
+    /// approval first ([`crate::reveal_requests::RevealGate`], docs/secrets.md "Approved reveals").
+    /// `None` for everything else (the operator's token, a token with no person, a workload
+    /// identity's login, a runtime, something roll runs as someone): machines can't wait. Private,
+    /// so only [`Caller::with_reveal_gate`] sets it.
+    reveal_gate: Option<std::sync::Arc<crate::reveal_requests::RevealGate>>,
 }
 
 /// Whether `project`'s environment `env` needs a recent proof from a session (docs/secrets.md,
@@ -795,7 +802,7 @@ pub const PREVIEWS: &str = "roll:previews";
 
 impl Caller {
     pub fn operator() -> Caller {
-        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None, step_up: None, reveal_gate: None }
     }
 
     /// An admin's session: the operator, with the person (`usr_…`) as the maker of what it makes.
@@ -807,23 +814,23 @@ impl Caller {
     /// handing out the call may do, named for the audit log. Never past a freeze: the services,
     /// checks and previews reading a leaked folder are what a freeze stops.
     pub fn consumer(name: &str) -> Caller {
-        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None, step_up: None, reveal_gate: None }
     }
 
     /// A signed-in person (`usr_…`), with what they may do.
     pub(crate) fn person(user: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None, step_up: None, reveal_gate: None }
     }
 
     /// A roll-access token (`token:<id>`), with what its rules allow here.
     pub(crate) fn token(id: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, mcp: false, client_of: None, login: None, step_up: None, reveal_gate: None }
     }
 
     /// Something roll runs on someone's behalf that isn't a person or their token (a sync, a
     /// workload identity's login, a share link): not a runtime, never past a freeze.
     pub(crate) fn acting(principal: String, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None, step_up: None, reveal_gate: None }
     }
 
     /// This caller's access, acting as `principal` ([`Caller::acting`]): a sync runs as its maker.
@@ -846,7 +853,7 @@ impl Caller {
     }
 
     pub(crate) fn acting_as(self, principal: String) -> Caller {
-        Caller { principal, frozen: false, session: false, client_of: None, login: None, step_up: None, ..self }
+        Caller { principal, frozen: false, session: false, client_of: None, login: None, step_up: None, reveal_gate: None, ..self }
     }
 
     /// This caller as a person's session that proved who it is until `fresh_until` (ms;
@@ -854,6 +861,19 @@ impl Caller {
     pub(crate) fn with_step_up(mut self, fresh_until: i64, needs: NeedsStepUp) -> Caller {
         self.step_up = Some(std::sync::Arc::new(StepUp { fresh_until, needs }));
         self
+    }
+
+    /// This caller as a person whose reveals wait on another person's approval where an
+    /// environment asks for it ([`Caller::reveal_gate`]).
+    pub(crate) fn with_reveal_gate(mut self, gate: std::sync::Arc<crate::reveal_requests::RevealGate>) -> Caller {
+        self.reveal_gate = Some(gate);
+        self
+    }
+
+    /// The approvals this caller's reveals wait on ([`Caller::need`] asks it of every reveal, the
+    /// resolver of every value it hands out); `None`: none ever does.
+    pub(crate) fn reveal_gate(&self) -> Option<&crate::reveal_requests::RevealGate> {
+        self.reveal_gate.as_deref()
     }
 
     /// Refused with 403 `step_up_required` when this caller is a person's session that hasn't
@@ -1009,7 +1029,7 @@ impl Caller {
     /// otherwise do: an untrusted one ([`Secrets::untrusted`](crate::Secrets::untrusted)), which
     /// never reads past a freeze.
     pub fn without(&self, except: Vec<String>) -> Caller {
-        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, mcp: self.mcp, client_of: self.client_of.clone(), login: self.login.clone(), step_up: self.step_up.clone() }
+        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, mcp: self.mcp, client_of: self.client_of.clone(), login: self.login.clone(), step_up: self.step_up.clone(), reveal_gate: self.reveal_gate.clone() }
     }
 
     pub fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
@@ -1040,12 +1060,18 @@ impl Caller {
 
     /// Refused unless the caller may `action` at `at`. A reveal also asks for a session's recent
     /// proof where the environment (or, with none, any of the project's) asks for one
-    /// ([`Caller::need_fresh`]): every route that hands out values, and every rule a caller writes
-    /// for a token or an identity that would reveal there, comes through here.
+    /// ([`Caller::need_fresh`]), and a person's approved reveal request where it asks for those
+    /// ([`Caller::reveal_gate`]): every route that hands out values, and every rule a caller
+    /// writes for a token or an identity that would reveal there, comes through here.
     pub fn need(&self, action: Action, at: &Scope<'_>) -> crate::Result<()> {
         if self.allows(action, at) {
             if action == Action::Reveal {
                 self.need_fresh(at.project, at.env, "revealing values")?;
+                // Where the environment asks for approved reveals, a person's needs one first,
+                // used by this call (docs/secrets.md, "Approved reveals").
+                if let Some(g) = &self.reveal_gate {
+                    g.pass(self, at)?;
+                }
             }
             return Ok(());
         }
