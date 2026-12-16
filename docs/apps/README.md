@@ -290,8 +290,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     tenant's steps run in its network namespace or read its cache. Each builder runs on a
     network of its own, named as the builder, made as a closed build's is ("Egress":
     `--internal`, with Docker 28's isolated gateway): no route out and no address of the host's.
-    rolld refuses to build on one whose IPAM still has a gateway (an older Docker ignores the
-    option). It's a /28 of `ROLL_APPS_NETWORKS` ("Isolation", "Networks' addresses"), made with
+    rolld refuses to build on one whose IPAM still has a gateway, IPv4's or IPv6's (an older
+    Docker ignores the option). The builder's BuildKit is pinned by digest, as roll previews'
+    builder's is (#2860), and a builder made with another is made again. It's a /28 of `ROLL_APPS_NETWORKS` ("Isolation", "Networks' addresses"), made with
     the builder and removed with it. Nothing else is on it but the rolld's build proxy relay
     (and the layer cache's), one container connected to every builder's network with
     forwarding off (IPv4's, and IPv6's where the host has IPv6; review 31, finding 4), so a step (which has `NET_RAW`) shares a layer 2 segment with no other

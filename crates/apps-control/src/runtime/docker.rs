@@ -2564,8 +2564,10 @@ async fn other_build_proxies(key: &str) -> Option<std::collections::HashSet<Stri
 }
 
 
-/// The BuildKit that runs a build's builder: the one the daemon's own builds use.
-const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0";
+/// The BuildKit that runs a build's builder: the one the daemon's own builds use, pinned by digest
+/// as roll previews' builder pins it (`roll_previews::image_builder::BUILDKIT_IMAGE`), so a moved
+/// tag never changes what builds a project's code. A builder made with another is made again.
+const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c";
 
 /// The most a builder's cache keeps: BuildKit's garbage collection brings it back under this
 /// (one builder a project, so caches don't grow without bound).
@@ -2587,8 +2589,8 @@ static READY: std::sync::LazyLock<Mutex<HashMap<String, (String, String)>>> = st
 
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
 /// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one on another
-/// network (the retired shared one), for an older proxy address, or made before its cache was
-/// bounded (no `env.ROLL_CACHE`), goes. With the
+/// network (the retired shared one), for an older proxy address, made before its cache was
+/// bounded (no `env.ROLL_CACHE`), or with another BuildKit than [`BUILDKIT_IMAGE`], goes. With the
 /// layer cache (`layers`), its BuildKit reads the session from [`LAYERS_SESSION`] and nothing
 /// else of AWS's (no config file, no metadata endpoint), and dials `direct` (the cache's relay)
 /// itself, not through the proxy; a builder made without those is made again. Whether its
@@ -2598,7 +2600,7 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
     let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     let direct = layers.and_then(|l| l.direct.as_deref());
     let net = format!("network={}", egress.network);
-    let checked = format!("{net}\n{wanted}\n{bounded}\n{direct:?}\n{}", layers.is_some());
+    let checked = format!("{net}\n{wanted}\n{bounded}\n{direct:?}\n{}\n{BUILDKIT_IMAGE}", layers.is_some());
     let container = format!("buildx_buildkit_{}0", egress.builder);
     // Checked before and still the same container, running: a builder removed (`buildx rm`) or
     // made again by anyone has another, or none.
@@ -2614,6 +2616,7 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
         if info.contains(&format!("network=\"{}\"", egress.network))
             && info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy))
             && info.contains(&format!("env.ROLL_CACHE=\"{BUILDER_CACHE}\""))
+            && info.contains(&format!("image=\"{BUILDKIT_IMAGE}\""))
             && direct.is_none_or(|d| info.contains(&format!("env.NO_PROXY=\"{d}\"")))
             && (layers.is_none() || info.contains(&format!("env.AWS_SHARED_CREDENTIALS_FILE=\"{LAYERS_SESSION}\"")))
         {
