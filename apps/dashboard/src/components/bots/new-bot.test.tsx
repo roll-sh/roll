@@ -97,7 +97,7 @@ describe("making a bot", () => {
     expect(sent.can_lead).toBe(false);
   });
 
-  it("makes a manager: it can lead, and its instructions keep it from writing code", async () => {
+  it("makes a manager that can both lead and write where its maker can", async () => {
     render(<NewBotDialog />);
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Lead");
     await userEvent.click(within(screen.getByRole("radiogroup", { name: "Role" })).getByRole("radio", { name: /^Manager/ }));
@@ -106,6 +106,6 @@ describe("making a bot", () => {
     await vi.waitFor(() => expect(bots.create).toHaveBeenCalled());
     const sent = bots.create.mock.calls[0][1] as BotCreate;
     expect(sent.can_lead).toBe(true);
-    expect(sent.role).toMatch(/hands the pieces to other bots/i);
+    expect(sent.access).toEqual([{ repo: "ada/web", level: "write" }]);
   });
 });

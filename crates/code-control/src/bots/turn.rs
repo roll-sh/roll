@@ -883,7 +883,7 @@ impl Code {
 
     /// The caller a turn acts as: the bot within its principal's rights now (§4.1).
     fn turn_caller(&self, bot: &BotRow, t: &TurnRow) -> Result<(Arc<BotCaller>, Caller)> {
-        let b = self.bot_caller_with(bot.clone(), Some(t.id.clone()), Some(t.principal.clone()))?;
+        let b = self.bot_caller_with(bot.clone(), Some(t.id.clone()), None)?;
         let caller = Caller::Owner {
             id: bot.owner_id.clone(),
             name: self.owner_name_of(&bot.owner_id),
@@ -1166,14 +1166,19 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     if t.state == "held" {
         code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
     }
-    // 4. The repo on the home; a lead gets none, and no branch (§7.5), and neither does a chat
-    // with no repo (§2.1).
-    let checkout = repo.as_ref().filter(|_| !bot.can_lead);
+    // 4. Planning a goal gets no checkout. A manager in a person's chat works like any other bot.
+    let mut checkout = repo.as_ref().filter(|_| !rights.planning_only());
     let project = match checkout {
         None => None,
         Some(r) => match project_on(code, ctx, &m, r, &caller, &t).await? {
-            Some(p) => Some(ProjectId(p)),
-            None => return Ok(StepOutcome::Wait { after: Duration::from_secs(2) }),
+            HomeProject::Ready(p) => Some(p),
+            HomeProject::Waiting => return Ok(StepOutcome::Wait { after: Duration::from_secs(2) }),
+            // A conversation still works through the API if the home can't take a checkout.
+            HomeProject::Unavailable(_) if chat => {
+                checkout = None;
+                None
+            }
+            HomeProject::Unavailable(reason) => return failed(code, &t, "clone_failed", reason),
         },
     };
     // The conversation goes on where the last turn left it, or starts again, with a recap of the
@@ -1182,7 +1187,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // 5. The branch: the session's, the change's when the bot may push it, else its own. A chat's
     // new conversation gets one of its own (`…-<turn>`): the last one's worktree keeps its branch.
     let own = format!("bot/{}/{}", bot.handle, s.id.trim_start_matches("bss_").chars().take(8).collect::<String>());
-    // A lead's turn and a chat's with no repo had none (an empty one).
+    // A planning turn and a chat with no repo had none (an empty one).
     let branch = match (checkout, s.branch.as_deref()) {
         (None, _) => String::new(),
         (Some(_), Some(_)) if s.subject_kind == "chat" && continuing.is_none() => format!("{own}-{}", t.id.trim_start_matches("btn_").chars().take(8).collect::<String>()),
@@ -1216,10 +1221,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         _ => None,
     };
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
-    // setting, read now; a turn with no checkout (a lead's, a chat's with no repo) starts none.
+    // setting, read now. A turn with no checkout starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
     let ask = super::prompt::Ask {
         agents,
+        rights: &rights,
         bot: &bot,
         chat_with: chat_with.as_deref(),
         question: question.as_deref(),
@@ -1484,31 +1490,39 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
     }
 }
 
-/// The project for `repo` on the home, cloned there the first time (with the bot's own read
-/// grant). `None` while the clone's record is on its way.
-async fn project_on(code: &Code, ctx: &mut StepContext, m: &MachineRow, repo: &RepoRow, caller: &Caller, t: &TurnRow) -> Step<Option<String>> {
+enum HomeProject {
+    Ready(ProjectId),
+    Waiting,
+    Unavailable(String),
+}
+
+/// The project for `repo` on the home, cloned there the first time with the bot's read grant.
+async fn project_on(code: &Code, ctx: &mut StepContext, m: &MachineRow, repo: &RepoRow, caller: &Caller, t: &TurnRow) -> Step<HomeProject> {
     let (owner, name) = repo.full_name().split_once('/').map(|(o, n)| (o.to_string(), n.to_string())).unwrap_or_default();
     let is_repo = |p: &agent_proto::Project| p.repo.as_ref().is_some_and(|r| r.owner.eq_ignore_ascii_case(&owner) && r.repo.eq_ignore_ascii_case(&name));
     if let Some((_, p)) = projects(code, &m.owner_id).into_iter().find(|(mid, p)| mid == &m.id && is_repo(p)) {
-        return Ok(Some(p.id.0));
+        if repo.owner_id != m.owner_id && let Err(e) = crate::agents::check_project_home(code, caller, m, &RepoRef { owner, repo: name }) {
+            return Ok(HomeProject::Unavailable(e.to_string()));
+        }
+        return Ok(HomeProject::Ready(p.id));
     }
-    if ctx.state()["cloning"].as_bool() == Some(true) {
-        return Ok(None);
+    if let Some(at) = ctx.state()["cloning"].as_i64() {
+        return Ok(if now() - at < 30 { HomeProject::Waiting } else { HomeProject::Unavailable(format!("{} didn't appear on the home after cloning.", repo.full_name())) });
     }
     let cmd = Command::ProjectAdd { background: false, path: String::new(), name: None, clone: Some(RepoRef { owner, repo: name }) };
     let grant = match crate::agents::grant_for(code, caller, m, &cmd).await {
         Ok(g) => g.map(|(g, _)| g),
-        Err(e) => return Err(failed(code, t, "clone_failed", format!("{} can't be cloned on the home: {e}", repo.full_name())).unwrap_or_else(|o| o)),
+        Err(e) => return Ok(HomeProject::Unavailable(format!("{} can't be cloned on the home: {e}", repo.full_name()))),
     };
     match code.machine_command(m, format!("bot_{}_clone", t.id), "roll".into(), cmd, grant).await {
         Reply::Error(e) if matches!(e.code, ErrorCode::MachineOffline | ErrorCode::Timeout | ErrorCode::Internal) => Err(StepOutcome::Retry(e.message)),
-        Reply::Error(e) => Err(failed(code, t, "clone_failed", format!("{} couldn't be cloned on the home: {}", repo.full_name(), e.message)).unwrap_or_else(|o| o)),
+        Reply::Error(e) => Ok(HomeProject::Unavailable(format!("{} couldn't be cloned on the home: {}", repo.full_name(), e.message))),
         // Its project's record follows the reply: wait for the mirror.
         _ => {
             let mut st = ctx.state().clone();
-            st["cloning"] = json!(true);
+            st["cloning"] = json!(now());
             ctx.set_state(st);
-            Ok(None)
+            Ok(HomeProject::Waiting)
         }
     }
 }

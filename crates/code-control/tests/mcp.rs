@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 119] = [
+const TOOLS: [&str; 124] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -24,22 +24,22 @@ const TOOLS: [&str; 119] = [
     "start_preview",
     "stop_preview", "retry_agent_automation_run", "enable_agent_automation", "disable_agent_automation", "delete_agent_automation", "get_agent_automation_catalog",
     "test_agent_automation",
-    "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
+    "list_agent_sandboxes", "create_agent_sandbox", "start_agent_sandbox", "stop_agent_sandbox", "update_agent_sandbox", "delete_agent_sandbox", "get_agent_sandbox_usage",
     "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "bot_chat", "chat_bot", "message_bot", "stop_bot_session", "report",
     "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "make_bot", "change_bot",
-    "delete_bot", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
+    "delete_bot", "get_bot_access", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners", "list_releases", "create_release", "update_release", "generate_release_notes",
     "list_comments", "my_work",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 47;
+const AGENT_TOOLS: usize = 52;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 49] = [
+const READ_ONLY: [&str; 50] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
-    "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage",
+    "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage", "get_bot_access",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
     "list_bots", "bot_session", "bot_chat", "mentionable", "teammate_replies", "list_routines",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "get_ci_usage", "list_ci_runners", "list_releases", "list_comments", "my_work",
@@ -156,12 +156,12 @@ async fn transport_sessions_and_protocol() {
         // A model provider or a branch's remote is outside roll; a repo's own reads and writes aren't.
         let open = ["request_ai_review", "create_agent_thread", "publish_agent_thread", "retry_agent_automation_run"].contains(&t["name"].as_str().unwrap());
         // What can't be undone asks a person first: a closed change, a preview's data, an automation.
-        let destructive = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot"].contains(&t["name"].as_str().unwrap());
+        let destructive = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot", "stop_agent_sandbox", "update_agent_sandbox", "delete_agent_sandbox"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["destructiveHint"], destructive, "{}", t["name"]);
         // A read, or only PUTs and DELETEs: retrying it is safe (a plan's `base_rev` answers the
         // second one `stale_rev`, changing nothing).
         let idempotent = read_only
-            || ["dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan", "delete_bot", "set_bot_access", "set_bot_instructions", "remove_routine"].contains(&t["name"].as_str().unwrap());
+            || ["delete_agent_sandbox", "dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan", "delete_bot", "set_bot_access", "set_bot_instructions", "remove_routine"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["idempotentHint"], idempotent, "{}", t["name"]);
         if open || ["read_file", "land", "comment"].contains(&t["name"].as_str().unwrap()) {
             assert_eq!(t["annotations"]["openWorldHint"], open, "{}", t["name"]);
@@ -1465,6 +1465,7 @@ async fn bot_tools_map_onto_their_routes() {
     let told = person.tool("set_bot_instructions", json!({ "owner": "ada", "bot": "scribe", "text": "Short sentences.", "base_rev": made["instructions_rev"] })).await;
     assert_eq!(told["text"].as_str(), Some("Short sentences."), "{told}");
     let reach = person.tool("set_bot_access", json!({ "owner": "ada", "bot": "scribe", "access": [{ "repo": "ada/app", "level": "read" }] })).await;
+    assert_eq!(person.tool("get_bot_access", json!({ "owner": "ada", "bot": "scribe" })).await["items"], reach["items"]);
     assert_eq!(reach["items"], json!([{ "repo": "ada/app", "level": "read" }]));
     assert_eq!(person.tool("pause_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("paused"));
     assert_eq!(person.tool("resume_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("active"));
@@ -1884,16 +1885,16 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
     assert_eq!(projects, [("prj_1", &json!({ "owner": "acme", "repo": "api" })), ("prj_2", &Value::Null)], "{listed}");
     assert_eq!(listed["projects"][1]["machine"], mid.as_str());
 
-    // An agent starts threads in ask or auto_edit only (the default is full_access).
-    let err = c.tool_err("create_agent_thread", json!({ "owner": "acme", "machine": mid, "project": "prj_1", "provider": "claude", "id": "k0" })).await;
+    // An agent starts in auto_edit by default. An explicit full_access is still refused.
+    let err = c.tool_err("create_agent_thread", json!({ "owner": "acme", "machine": mid, "project": "prj_1", "provider": "claude", "runtime_mode": "full_access", "id": "k0" })).await;
     assert!(err.contains("ask or auto_edit"), "{err}");
     let created = c
-        .tool("create_agent_thread", json!({ "owner": "acme", "machine": mid, "project": "prj_1", "provider": "claude", "prompt": "hi", "worktree": true, "runtime_mode": "auto_edit", "id": "k1" }))
+        .tool("create_agent_thread", json!({ "owner": "acme", "machine": mid, "project": "prj_1", "provider": "claude", "prompt": "hi", "worktree": true, "id": "k1" }))
         .await;
     assert_eq!(created, json!({ "type": "created", "id": "thr_new" }));
     let (id, by, cmd) = seen.recv().await.unwrap();
     assert_eq!((id.as_str(), by.as_str()), ("k1", "agent:bot"));
-    assert!(matches!(cmd, Command::ThreadCreate { ref provider, ref prompt, worktree: true, .. } if provider.as_str() == "claude" && prompt.as_deref() == Some("hi")), "{cmd:?}");
+    assert!(matches!(cmd, Command::ThreadCreate { ref provider, ref prompt, worktree: true, runtime_mode: agent_proto::RuntimeMode::AutoEdit, .. } if provider.as_str() == "claude" && prompt.as_deref() == Some("hi")), "{cmd:?}");
 
     c.tool("send_agent_message", json!({ "owner": "acme", "machine": "box", "thread": "thr_a", "text": "go on", "mode": "steer" })).await;
     let (id, _, cmd) = seen.recv().await.unwrap();
@@ -2076,9 +2077,18 @@ async fn automation_tools_map_onto_their_routes() {
     // Sandboxes: the list and a month's use as their routes answer; an unknown one isn't found.
     assert_eq!(owner.tool("list_agent_sandboxes", json!({ "owner": "acme" })).await, a.req("GET", "/v1/code/agents/acme/sandboxes", None, root).await.1);
     assert_eq!(owner.tool("get_agent_sandbox_usage", json!({ "owner": "acme" })).await, a.req("GET", "/v1/code/agents/acme/sandboxes/usage", None, root).await.1);
-    let (status, _) = a.req("POST", "/v1/code/agents/acme/sandboxes/sbx_nope/stop", Some(json!({})), root).await;
-    let r = owner.call("stop_agent_sandbox", json!({ "owner": "acme", "sandbox": "sbx_nope" })).await;
-    assert_eq!((r["isError"].as_bool(), r["structuredContent"]["http_status"].as_u64()), (Some(true), Some(status.as_u16() as u64)), "{r}");
+    assert!(owner.tool_err("create_agent_sandbox", json!({ "owner": "acme" })).await.contains("size"));
+    for (tool, method, suffix, args) in [
+        ("create_agent_sandbox", "POST", "", json!({ "owner": "acme", "name": "new", "size": "unknown" })),
+        ("start_agent_sandbox", "POST", "/sbx_nope/start", json!({ "owner": "acme", "sandbox": "sbx_nope" })),
+        ("stop_agent_sandbox", "POST", "/sbx_nope/stop", json!({ "owner": "acme", "sandbox": "sbx_nope" })),
+        ("update_agent_sandbox", "POST", "/sbx_nope/update", json!({ "owner": "acme", "sandbox": "sbx_nope" })),
+        ("delete_agent_sandbox", "DELETE", "/sbx_nope", json!({ "owner": "acme", "sandbox": "sbx_nope" })),
+    ] {
+        let (status, _) = a.req(method, &format!("/v1/code/agents/acme/sandboxes{suffix}"), Some(args.clone()), root).await;
+        let r = owner.call(tool, args).await;
+        assert_eq!((r["isError"].as_bool(), r["structuredContent"]["http_status"].as_u64()), (Some(true), Some(status.as_u16() as u64)), "{tool}: {r}");
+    }
 }
 
 /// Every roll code tool says whether its answer can hold text written by someone who can't push
@@ -2161,7 +2171,11 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("get_agent_automation_catalog", "the owner's agents"),
         ("test_agent_automation", "the owner's agents"),
         ("list_agent_sandboxes", "the owner's agents"),
+        ("create_agent_sandbox", "the owner's agents"),
+        ("start_agent_sandbox", "the owner's agents"),
         ("stop_agent_sandbox", "the owner's agents"),
+        ("update_agent_sandbox", "the owner's agents"),
+        ("delete_agent_sandbox", "the owner's agents"),
         ("get_agent_sandbox_usage", "the owner's agents"),
         ("comment_change", "the caller's own comment, as posted"),
         ("comment_work", "the caller's own comment, as posted"),
@@ -2177,6 +2191,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("make_bot", "the bot as made, by its admins or for one"),
         ("change_bot", "the bot as its admins set it up"),
         ("delete_bot", "nothing, or the approval it asks"),
+        ("get_bot_access", "what the bot may reach"),
         ("set_bot_access", "what the bot may reach, or the approval it asks"),
         ("set_bot_instructions", "the instructions as its admins wrote them"),
         ("pause_bot", "the bot's state"),

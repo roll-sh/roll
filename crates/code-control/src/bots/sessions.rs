@@ -248,11 +248,12 @@ pub(crate) async fn create(State(code): S, caller: Caller, Path((owner, handle))
 /// held or refused, and a steer on it would be lost with it, so the message is a turn of its own.
 /// Nor one whose report is in: it's over (§7.6), so a steer would be read by no one, and the
 /// person's message is the next turn, which waits for that run to wind down.
-fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, message: &str, key: &str) -> Result<Option<String>> {
+fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, message: &str, key: &str, direct: bool) -> Result<Option<String>> {
+    // A token's message must never steer a signed-in chat with the person's extra rights.
     let steering: Option<(String, Option<String>)> = c
         .query_row(
-            "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') AND report IS NULL ORDER BY seq DESC LIMIT 1",
-            params![session, by],
+            "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND direct_chat = ? AND state IN ('running', 'waiting') AND report IS NULL ORDER BY seq DESC LIMIT 1",
+            params![session, by, direct as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -308,7 +309,7 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
         if !open {
             return Err(Error::Coded(409, "session_closed", "This session has ended: ask the bot again to open a new one.".into()));
         }
-        if let Some(turn) = steer_on(c, &bot, &s.id, &a.by, &message, &turn_key)? {
+        if let Some(turn) = steer_on(c, &bot, &s.id, &a.by, &message, &turn_key, false)? {
             return Ok((turn, vec![], Promises::default()));
         }
         let t = now();
@@ -346,6 +347,8 @@ pub(crate) struct ChatAsk<'a> {
     pub asked_by: Option<&'a str>,
     pub principal: &'a str,
     pub attended: bool,
+    /// The person themselves asked in their signed-in chat. Never inherited by another turn.
+    pub direct: bool,
     /// `chat`, `schedule`.
     pub origin: &'a str,
     pub message: &'a str,
@@ -388,7 +391,7 @@ pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
             }
         };
         if let Some(by) = a.asked_by
-            && let Some(turn) = steer_on(c, a.bot, &session, by, a.message, a.key)?
+            && let Some(turn) = steer_on(c, a.bot, &session, by, a.message, a.key, a.direct)?
         {
             if by == a.person {
                 c.execute(MARK_READ, params![t, session])?;
@@ -415,8 +418,8 @@ pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, s
     }
     let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session], |r| r.get(0))?;
     c.execute(
-        "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-        params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.message, a.model, t],
+        "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, direct_chat, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+        params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t],
     )?;
     c.wake("roll_automations");
     c.execute(
@@ -458,13 +461,14 @@ pub(crate) async fn chat(State(code): S, caller: Caller, Path((owner, handle)): 
 /// `POST …/chat` (`{message, model, key}` → `Turn`): a message to the bot in the caller's chat. 201
 /// when it queued a turn; 200 when it steered the caller's turn under way, or the key was sent
 /// before.
-pub(crate) async fn chat_post(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+pub(crate) async fn chat_post(State(code): S, caller: Caller, via: crate::api::Via, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (bot, a) = chat_caller(&code, &caller, &owner, &handle)?;
     let message = message_of(&b)?;
     let key = key_of(&b)?;
     let model = model_of(&b)?.or(bot.model.clone());
     let key = format!("chat:{}:{}:{key}", bot.id, a.by);
-    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, origin: "chat", message: &message, model, key: &key };
+    let direct = Code::in_person(&caller, via);
+    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, direct, origin: "chat", message: &message, model, key: &key };
     let sent = chat_send(&code, &ask)?;
     let v = turns_json(&code, &sent.session, Some(&sent.turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {}", sent.turn)))?;
     Ok((if sent.new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))
