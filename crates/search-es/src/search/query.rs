@@ -446,7 +446,9 @@ impl<'a> QueryCtx<'a> {
     ///   mapped (a field limit that ignores what is past it). On Elasticsearch a negated
     ///   clause on an unmapped field matches every document;
     /// - a `range` reads a string field with a bound that is a number or date math: the
-    ///   field would compare as text (`"10" <= "5"`), which isn't what the range says.
+    ///   field would compare as text (`"10" <= "5"`), which isn't what the range says;
+    /// - it reads a field a document of a writer under a restriction gave its type
+    ///   ([`Self::note_typed_by_restricted`]).
     ///
     /// Not unmapped: a metadata field by its exact name, a runtime field of the mapping, and
     /// (for `exists`) an object's path that has a mapped leaf. A query that fails to build (a
@@ -485,6 +487,19 @@ impl<'a> QueryCtx<'a> {
     pub(crate) fn unmapped_for_restriction(&self, name: &str) {
         if self.restriction && self.strict_unmapped.get() && self.unmapped.borrow().is_none() {
             *self.unmapped.borrow_mut() = Some(name.to_string());
+        }
+    }
+
+    /// In a security filter's context, notes a field (or runtime field) the restriction reads
+    /// whose type a document of a writer under a restriction gave it
+    /// ([`crate::meta::IndexMeta::typed_by_restricted`]): the restriction matches nothing
+    /// ([`Self::restriction_filter`]) until a caller that reads every document states the
+    /// field's type. No restriction named the field when it was mapped (the document would
+    /// have been refused), so this is a restriction that came after: a role made later, an
+    /// alias added later, a key that isn't in the cluster's state.
+    fn note_typed_by_restricted(&self, field: &str) {
+        if self.restriction && !self.idx.typed_by_restricted.is_empty() && self.idx.typed_by_restricted.contains(field) {
+            self.ill_typed.borrow_mut().get_or_insert_with(|| format!("a document restriction names [{field}], which a document of a writer under a restriction mapped: put the field's mapping to state its type"));
         }
     }
 
@@ -565,6 +580,7 @@ impl<'a> QueryCtx<'a> {
         if found.is_empty() {
             self.note_unreached(pattern);
         }
+        found.iter().for_each(|f| self.note_typed_by_restricted(f));
         found
     }
 
@@ -576,6 +592,7 @@ impl<'a> QueryCtx<'a> {
         if found.is_empty() {
             self.note_unreached(pattern);
         }
+        found.iter().for_each(|f| self.note_typed_by_restricted(f));
         found
     }
 
@@ -599,6 +616,7 @@ impl<'a> QueryCtx<'a> {
         }
         if let super::runtime::RuntimeSource::Fixed(scope) = &self.runtime_source {
             self.note_runtime_only(name, true);
+            self.note_typed_by_restricted(name);
             return scope.as_ref().and_then(|s| s.field(name).cloned());
         }
         // The shard's scope has them parsed already.
@@ -653,6 +671,9 @@ impl<'a> QueryCtx<'a> {
         if f.is_none() {
             self.note_runtime_only(name, false);
         }
+        if let Some(f) = &f {
+            self.note_typed_by_restricted(&f.name);
+        }
         f
     }
 
@@ -663,7 +684,11 @@ impl<'a> QueryCtx<'a> {
     /// the name or note it ([`Self::note_runtime_only`]). A lookup here notes nothing, so a
     /// caller that takes a missing field for unmapped asks [`Self::field`].
     pub fn indexed_field(&self, name: &str) -> Option<Arc<FieldInfo>> {
-        self.table.get(name).cloned().or_else(|| self.table.keyed(name))
+        let f = self.table.get(name).cloned().or_else(|| self.table.keyed(name));
+        if let Some(f) = &f {
+            self.note_typed_by_restricted(&f.name);
+        }
+        f
     }
 
     /// `KeyedFlattenedFieldType` refuses automaton queries.

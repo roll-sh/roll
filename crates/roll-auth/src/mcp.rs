@@ -28,6 +28,22 @@ pub const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
 /// the grant `private` for it. Set by code-control in process, taken out by roll-mcp before the
 /// answer leaves roll; anything that doesn't say so is private.
 pub const PUBLIC_READ: &str = "roll/public_read";
+
+/// Whether a request's JSON body makes a roll code repo or bot public, for both flow guards
+/// (docs/mcp.md, "Flow guard"): a create (`create`) unless its `visibility` says otherwise (a repo
+/// and an organisation's bot default to public, and an import follows a host roll can't see), a
+/// change only when it says `public`. Only `visibility` is read, never the body's text.
+pub fn makes_public(body: &Value, create: bool) -> bool {
+    match body.get("visibility") {
+        None | Some(Value::Null) => create,
+        Some(v) => v == "public",
+    }
+}
+
+/// Why a call that makes something public sends data out, in both flow guards' words.
+pub fn makes_public_call(tool: &str, what: &str) -> String {
+    format!("{tool}, which makes a {what} public: what it writes there is anyone's to read")
+}
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 /// How long a client may keep a list (`ttlMs`): tools follow the caller's rights, which can
 /// change, so a minute.

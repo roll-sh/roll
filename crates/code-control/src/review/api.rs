@@ -24,6 +24,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/changes/{id}/review-requests", get(list_requests).post(request))
         .route("/v1/code/threads/{id}", get(get_thread))
         .route("/v1/code/threads/{id}/comments", post(reply))
+        .route("/v1/code/threads/{id}/comments/{cid}", axum::routing::patch(edit_comment).delete(delete_comment))
         .route("/v1/code/threads/{id}/resolve", post(resolve))
         .route("/v1/code/threads/{id}/unresolve", post(unresolve))
         .route("/v1/code/threads/{id}/apply", post(apply))
@@ -185,6 +186,28 @@ async fn reply(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Pat
         code.ai_on_comment(&caller, &r, &c, &th, &cm.id);
     }
     Ok((StatusCode::CREATED, Json(th)))
+}
+
+async fn edit_comment(State(code): S, caller: Caller, headers: HeaderMap, Path((id, cid)): Path<(String, String)>, B(b): B) -> Result<Json<super::Thread>> {
+    let (r, _, th) = code.readable_thread(&caller, &id)?;
+    if caller == Caller::Anonymous {
+        return Err(Error::Unauthorized);
+    }
+    let reviewer = code.reviewer(&caller, &headers)?;
+    let body = b.get("body").and_then(Value::as_str).unwrap_or("");
+    Ok(Json(code.edit_thread_comment(&r, &th, &cid, &reviewer, body)?))
+}
+
+async fn delete_comment(State(code): S, caller: Caller, headers: HeaderMap, Path((id, cid)): Path<(String, String)>) -> Result<StatusCode> {
+    let (r, c, th) = code.readable_thread(&caller, &id)?;
+    if caller == Caller::Anonymous {
+        return Err(Error::Unauthorized);
+    }
+    let reviewer = code.reviewer(&caller, &headers)?;
+    // The repo's admins remove anyone's (a person's call: never an agent's token).
+    let admin = Code::permission_on(&caller, &r) == Some(crate::RepoPermission::Admin) && caller.agent().is_none();
+    code.delete_thread_comment(&r, &c, &th, &cid, &reviewer, admin)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Writers resolve any thread; others (apps, readers who comment) only threads they started.

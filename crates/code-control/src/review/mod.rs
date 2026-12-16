@@ -1069,6 +1069,49 @@ impl Code {
         Ok(th)
     }
 
+    /// A comment roll keeps (not a host's, nor one roll mirrored to one: editing it here wouldn't
+    /// reach the host), its own author's to edit.
+    fn own_comment<'a>(th: &'a Thread, cid: &str, who: &Reviewer, admin: bool) -> Result<&'a Comment> {
+        let cm = th.comments.iter().find(|x| x.id == cid).ok_or_else(|| Error::NotFound(format!("comment {cid}")))?;
+        if !cm.author.same(who) && !admin {
+            return Err(Error::Forbidden("only its author changes a comment".into()));
+        }
+        if cm.source != "roll" || cm.external_id.is_some() {
+            return Err(Error::Conflict("it's on the pull request's host too: change it there".into()));
+        }
+        Ok(cm)
+    }
+
+    /// Edit a comment in a thread (GitHub's): its author's, roll's own comments only.
+    pub fn edit_thread_comment(&self, r: &RepoRow, th: &Thread, cid: &str, who: &Reviewer, body: &str) -> Result<Thread> {
+        if body.trim().is_empty() {
+            return Err(Error::Invalid("a comment needs a body".into()));
+        }
+        if body.len() > MAX_BODY {
+            return Err(Error::Invalid(format!("a comment is longer than {} KiB", MAX_BODY >> 10)));
+        }
+        Self::own_comment(th, cid, who, false)?;
+        self.db.edit_comment(cid, body)?;
+        let th = self.db.thread(&th.id)?.ok_or_else(|| Error::NotFound(format!("thread {}", th.id)))?;
+        self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
+        Ok(th)
+    }
+
+    /// Delete a comment in a thread: its author's, or the repo's admins'. The thread's last comment
+    /// gone, the thread is resolved too (an empty one would hold a "resolve conversations" rule).
+    pub fn delete_thread_comment(&self, r: &RepoRow, c: &Change, th: &Thread, cid: &str, who: &Reviewer, admin: bool) -> Result<()> {
+        Self::own_comment(th, cid, who, admin)?;
+        self.db.delete_comment(cid)?;
+        if th.comments.len() == 1 && th.resolved_by.is_none() {
+            self.db.set_thread_resolved(&th.id, Some(&who.display()))?;
+            self.emit_change(&self.change_or_404(&c.id)?);
+        }
+        if let Some(th) = self.db.thread(&th.id)? {
+            self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
+        }
+        Ok(())
+    }
+
     pub fn set_resolved(&self, r: &RepoRow, c: &Change, th: &Thread, by: &Reviewer, resolved: bool) -> Result<Thread> {
         self.db.set_thread_resolved(&th.id, resolved.then(|| by.display()).as_deref())?;
         let th = self.db.thread(&th.id)?.ok_or_else(|| Error::NotFound(format!("thread {}", th.id)))?;

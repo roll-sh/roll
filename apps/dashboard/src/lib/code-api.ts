@@ -2335,6 +2335,10 @@ export function createCodeApi(
     createThread: (id: string, body: NewReviewComment) => call<Thread>("POST", `${ch(id)}/threads`, body),
     thread: (thread: string) => call<Thread>("GET", `/v1/code/threads/${enc(thread)}`),
     reply: (thread: string, body: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/comments`, { body }),
+    /** A comment's author edits it (roll's own comments; 409 for a host's). */
+    editThreadComment: (thread: string, comment: string, body: string) => call<Thread>("PATCH", `/v1/code/threads/${enc(thread)}/comments/${enc(comment)}`, { body }),
+    /** Its author, or the repo's admins, delete it; the thread's last comment gone resolves it. */
+    deleteThreadComment: (thread: string, comment: string) => call<unknown>("DELETE", `/v1/code/threads/${enc(thread)}/comments/${enc(comment)}`),
     resolveThread: (thread: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/resolve`),
     unresolveThread: (thread: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/unresolve`),
     /** Applies a comment's suggestion (default: the latest) as a new revision of the change. */
