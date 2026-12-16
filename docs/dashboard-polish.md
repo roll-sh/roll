@@ -2670,7 +2670,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - The timeline's times are `<time>`s with the date and hour on hover, and its events read even
   where the conversation keeps no comments.
 
-## A closed pull request reopens (#REOPEN)
+## A closed pull request reopens (#2843)
 
 - A writer reopens a closed pull request from its page (GitHub's Reopen): open again at its head,
   its revisions, threads and reviews as they were, no longer ended. `POST /v1/code/changes/{id}/reopen`
