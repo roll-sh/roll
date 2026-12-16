@@ -1283,7 +1283,8 @@ Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        chat?: ChatSummary | null /* the caller's own chat with it: null before they wrote to it (and for a caller who
                                    can't chat: an org's token); absent in a `bot` event that isn't the caller's own */,
        reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */}
-ChatSummary = {id /* bss_…: the chat */, display: DisplayState, updated_at, as_of /* as Bot.as_of */,
+ChatSummary = {id /* bss_…: the chat */, active: boolean /* has an unfinished turn, even while waiting */,
+               display: DisplayState, updated_at, as_of /* as Bot.as_of */,
                last: {text /* the first line, plain, ≤ 200 characters */, at, from: "bot" | "me" | "roll" | "asked" | "answered",
                       by: string | null /* the other bot whose words the line is (a handle): set for "asked" and "answered" only */} | null
                      /* the newest turn's: the bot's answer once it reported ("bot"); else roll's words for an end without one (a
