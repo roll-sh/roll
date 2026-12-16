@@ -2794,6 +2794,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   formula reads as its source (nothing bounds a macro's expansion), and the MathML passes the same
   sanitizer, its tags and attributes listed.
 
+## Emoji shortcodes in READMEs (#EMOJI)
+
+- A README's (and a notebook's text cells') `:rocket:` is 🚀, GitHub's shortcodes (comrak's, on
+  the `emojis` crate); an unknown one, or one in code, stays as written. Pull request and comment
+  text, which the page renders itself, still print them as written (the table would weigh on every
+  page).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2804,7 +2811,6 @@ Ranked by what a person notices first. The top item is in progress.
    days, #2708's.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
-   - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
    - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).

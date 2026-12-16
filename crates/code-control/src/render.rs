@@ -38,6 +38,8 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments) -> St
     // A heading's own link goes to the id the heading has (the prefixed one), and keeps the
     // name comrak gives it (`aria-label`, allowed below): an empty, nameless link otherwise.
     opts.extension.header_id_prefix_in_href = true;
+    // `:tada:` as 🎉 (GitHub's shortcodes; an unknown one stays as written).
+    opts.extension.shortcodes = true;
     opts.extension.math_dollars = true;
     opts.extension.math_code = true;
     // Raw HTML is common in READMEs (centered logos, badges); ammonia sanitizes it below.
@@ -584,6 +586,12 @@ mod tests {
         assert!(!opens_as_page(content_type("talk.mp3", b"ID3\0")) && !opens_as_page(content_type("demo.mov", b"\0")));
         assert_eq!(content_type("blob.bin", b"\0\x01\x02"), "application/octet-stream");
         assert_eq!(content_type("notes", b"plain"), "text/plain; charset=utf-8");
+    }
+
+    #[test]
+    fn shortcodes_are_emoji() {
+        let html = markdown("Ship it :rocket: :+1: :not_one: `:tada:`", &base());
+        assert!(html.contains("Ship it 🚀 👍 :not_one: <code>:tada:</code>"), "{html}");
     }
 
     #[test]
