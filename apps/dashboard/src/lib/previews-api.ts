@@ -3,6 +3,7 @@
  * of a workspace project per change, with a branch of every data resource. Change both together.
  */
 
+import type { Avatar } from "./bots-api";
 import { withSession } from "./code-token";
 import type { NoteRecording, ReplayData } from "./preview-recording";
 
@@ -469,6 +470,38 @@ export interface PreviewWaiting {
 /** A note's priority, as its team said it (docs/previews.md, "Notes assigned, with a priority"). */
 export type NotePriority = "urgent" | "high" | "medium" | "low";
 export const NOTE_PRIORITIES: NotePriority[] = ["urgent", "high", "medium", "low"];
+
+/** A bot the viewer may ask about a preview (`GET …/{id}/ask`): a row of roll code's mention
+ * list for the preview's change. */
+export interface AskableBot {
+  /** What follows the `@`: `rev`, or `ada/rev` for a person's own bot. */
+  name: string;
+  /** Whose bot it is. */
+  owner: string;
+  display_name: string;
+  role: string;
+  avatar: Avatar | null;
+  /** How many things it's working on now. */
+  busy: number;
+  /** Why a turn of it would hold now, if it would. */
+  hold?: string;
+}
+
+/** Who may be asked about a preview, or why nobody (`why`). */
+export interface Askable {
+  bots: AskableBot[];
+  why?: string;
+}
+
+/** What asking a bot did (`POST …/{id}/ask`): the comment on the change, the bot as it names it,
+ * its session and turn there, and the change's page. */
+export interface BotAsked {
+  comment: string;
+  bot: string;
+  session: string;
+  turn: string;
+  url?: string;
+}
 
 /** A note's assignee (a roll handle of one of the project's members who can open its previews;
  * `null`: nobody) and priority (`null`: none), as `PUT …/notes/{note}/assignment` answers them. */
@@ -1393,6 +1426,13 @@ export const previewsApi = {
   /** The picture its reviewer took of their own tab on the page (`fb_screen`, a token the page's
    * button got), kept as the note's: its author's only, once. */
   attachScreen: (id: string, note: string, screen: string) => call<{ note: string; crop_own: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/screen`, { screen }),
+  /** The bots the caller may ask about the preview (`GET …/{id}/ask`): roll code's own mention
+   * list for its change, or none with `why` (a fork's preview, no change, no write on the repo). */
+  askable: (id: string) => call<Askable>("GET", `${one(id)}/ask`),
+  /** The caller asks a bot about a note, or (no `note`) about the preview's failure
+   * (`POST …/{id}/ask`): their own comment on the change through roll code, which wakes the bot
+   * as a mention typed there does. The same `key` again answers the comment it made then. */
+  askBot: (id: string, ask: { bot: string; note?: string; text?: string; key?: string }) => call<BotAsked>("POST", `${one(id)}/ask`, ask),
   /** The note made a work item on its change's repo by roll (once a note; a guest's marked as outside the team's words). */
   noteWork: (id: string, note: string) => call<{ number: number; url: string }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/work`, {}),
   /** The mail its services sent, caught instead of delivered (newest first; the last 50). */

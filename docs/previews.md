@@ -5628,6 +5628,74 @@ service's: "Notes on every preview", below).
   each row tagged with why; `previews_list` (`for`) in roll MCP.
   `for_me_lists_what_waits_on_you_across_your_projects`,
   `a_review_request_in_roll_code_waits_on_its_reviewer`.
+- **Ask a bot**. On a note's
+  thread, and on a failed preview's error, a person picks a bot and says what they want; roll
+  posts it as their comment on the preview's change, mentioning the bot, and the bot answers
+  there. `GET /v1/previews/{id}/ask` lists who can be asked, `POST /v1/previews/{id}/ask`
+  `{bot, note?, text?, key?}` asks (no `note`: about the preview's failure, 409 unless it's
+  `failed`).
+  - **roll code decides everything about the bot.** The comment goes through roll code's own
+    conversation path, as the person (`Code::ask_bot_on_change`, which calls the route's own
+    `post`): the mention acknowledges in the comment's write, opens or steers the bot's session
+    on the change and writes its `bot_inbox` row, exactly as one typed on the change does
+    (docs/code/bots.md §5.2). Previews starts, steers and authorises nothing, reads no event to
+    do it, and keeps no record of the ask but a line in the preview's activity and a reply under
+    the note ("Asked rev (a bot) about this note"). The bot then acts at the least of its own
+    access, the asker's rights and its person's, pushes only to `bot/<handle>/…` or this change,
+    and its work waits for a person's approval, all roll code's.
+  - **Who may be asked** is roll code's mention list for the change's repo
+    (`GET /v1/code/repos/{owner}/{repo}/mentionable`, the bots only): the bots this person's
+    mention summons there now (`comments::summoner`), read on every call. Naming any other bot is
+    a 404, the same for one that doesn't exist, so the route tells nobody which bots there are.
+  - **Who may ask**: a person who can write the change's repo now (roll code's rule for whose
+    mention summons a bot; 403 otherwise, and their list is empty). A person means their session
+    or their own token, as roll code's comments take either; the operator and a token with
+    nobody behind it are refused with roll code's own answer (`not_a_person`; rolld's gate
+    refuses the token first). An agent's token (`agent:<name>`) never asks on someone's behalf:
+    it's roll code's own credential, which rolld's gate doesn't take on previews' routes at all,
+    and a bot's turn has roll code's MCP only. A token must write the repo's code as well as the
+    preview (`writes_code`, as a note's work item).
+  - **What the bot is given.** A bot reads its asker's comment as its asker's words, not as
+    data (docs/code/bots.md §7.1), and its turn's credential opens no route of previews'. So the
+    comment is all of its context, and roll chooses what goes in it:
+    - the person's own words (`text`, 2,000 characters; a default sentence when they give none);
+    - a note left by someone on the team: its words quoted (1,500 characters, what can hide
+      instructions removed as roll code removes it from an outsider's text), with its page, its
+      element and who left it as code. A quote and code name nobody: roll code reads no mention
+      in either, so a note that says `@lint` summons no second bot;
+    - a note from outside the team (a share link's guest, a reader who can't push): nothing of
+      it, not its words, its page or its author's name. The comment says a note from outside the
+      team is meant and links to it; the person's own `text` is required (400 without);
+    - a failed preview: the last 20 lines of the error the preview shows (300 characters each),
+      as a code block that says it's the preview's own output;
+    - links to what the preview already serves, never copies: the note's thread in the dashboard
+      (its crop and session replay are there), its crop and its replay where it has them, and
+      the preview's logs. They're for the people reading the change, and for a bot only where
+      its own rights open them.
+
+    Everything roll adds is masked as the preview's logs are (`Engine::mask_text`: its secrets,
+    variables and branches' credentials), and an ask whose masks can't be read fails rather than
+    say it unmasked. What it holds is what the asker reads themselves: the note is a review on
+    their change, and the error and the logs are the preview's read routes.
+  - **A fork's preview asks no bot** (403, and its list is empty with why). Everything such a
+    preview shows and prints (its pages, its logs, its error, a replay of its pages) is what code
+    from outside the repo wrote, and the comment would hand it to a bot as the words of a person
+    who may summon it, with rights to push to the change. Masking doesn't help: the risk is what
+    the text says, not what it leaks. Refusing is the safer of the two answers, and it costs
+    little: the person can still mention the bot on the change itself, where roll code treats a
+    fork's change as outside (the turn is marked untrusted) and nothing of the preview's goes
+    along.
+  - **Bounds.** One comment an ask, at most roll code's ten a minute per person on a change
+    (429). The same `key` again answers the comment it made then (200), so a second click posts
+    nothing. A preview of no change (a branch's, main's) has no change to ask on: 409.
+
+  The dashboard has "Ask a bot" on a note's thread and under a failed preview's error
+  (`components/workspace/preview-ask-bot.tsx`): the bots with their faces and the "bot" chip,
+  what a turn of each would wait on, a line for the person's words, and what roll will add.
+  `previews_askable_bots` and `previews_ask_bot` in roll MCP, for an agent working with a
+  person's own token.
+  `asking_a_bot_from_a_note_posts_the_comment_that_wakes_it`,
+  `only_a_person_who_writes_the_change_asks_a_bot`, `a_forks_preview_asks_no_bot`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -5802,6 +5870,8 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the preview's |
 | `PUT /v1/previews/{id}/notes/{note}/assignment` | `{assignee?: string \| null, priority?: "urgent" \| "high" \| "medium" \| "low" \| null}` (one at least; 400 with neither, or for another field) | `{assignee, priority}` as they read now (`null`: none): `assignee` a roll handle of one of the project's members whose own role opens its previews (400 for anyone else, the same whether the handle names nobody or someone who isn't the project's), `null` for nobody; `priority` `null` for none; a field not given stays as it is. A new assignee is mailed once ("Notes assigned, with a priority"). 404 for a note that isn't the preview's, 409 for a resolved one. Write on the preview (kept by previews: nothing is said on its change) |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 409 on a preview of no change; 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the preview's |
+| `GET /v1/previews/{id}/ask` | | `{bots: [{name, owner, display_name, role, avatar, busy, hold?}], why?}`: the bots the caller may ask about this preview, roll code's mention list for its change (`name` as a comment writes it: `rev`, or `ada/rev` for a person's own; `busy`: what it's working on now; `hold`: why a turn of it would wait). None, with `why`, for a caller who is nobody to comment as (the operator, a token with no person behind it), a token that doesn't write the repo's code, a preview of no change, a fork's preview, and someone who can't write the change's repo ("Ask a bot"). Read |
+| `POST /v1/previews/{id}/ask` | `{bot, note?, text?, key?}`: `bot` a `name` from the list; `note` a note's id (without it, the preview's failure); `text` the caller's own words (2,000 characters; required for a note from outside the team); `key` 1 to 200 characters | 201 `{comment, bot, session, turn, url?}`: the caller's comment on the change (`cmt_…`) that asks the bot, the bot's session and turn there, and the change's page; 200 with the same for a `key` asked before. 403 for anyone but a person (`not_a_person` from the gate for a token with nobody behind it), for a person who can't write the change's repo, for a token that doesn't write its code, and on a fork's preview; 404 for a bot they can't ask there and for a note that isn't open on the preview; 409 on a preview of no change, and without `note` on one that hasn't failed; 400 for a `text` or `key` too long, an unknown field, or an outsider's note with no `text`; 429 past roll code's comments a minute. Write on the preview, and on the repo's code |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
 | `GET /v1/previews/{id}/mail/{mail}` | | One caught message as sent, as `text/plain` (never rendered) |
 | `GET /v1/previews/{id}/connect` | | `{branches: [{kind, parent, vars}]}`: each data branch's connection as its services get it, the branch's own credentials (a Postgres branch's role, never the parent's or a superuser's), read from the products each time; 409 while it's being deleted |
@@ -7445,22 +7515,23 @@ assigned, with a priority, and waiting on you: a note's assignee (a project memb
 opens its previews) and priority, mailed once per assignment and filterable, and
 `GET /v1/previews?for=me` with "Waiting on you" on "Your previews": reviews asked of you, notes
 assigned to you or mentioning you, across your projects ("Notes assigned, with a priority",
-"Waiting on you").
+"Waiting on you"). Then ask a bot: on a note or a failed preview, a person asks one of
+the bots their mention summons on the change, as their own comment through roll code, with the
+note quoted or the failure's last lines masked and links to its crop, replay and logs; never on a
+fork's preview ("Ask a bot").
 
 1. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
    rules, so a repo that builds from a Dockerfile gets a preview without roll apps.
 2. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-3. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
-   through roll code's comment, with the note's crop, replay and logs as its context.
-4. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+3. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-5. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
+4. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
     from applying said when it's saved.
-6. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+5. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-7. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+6. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
