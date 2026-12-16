@@ -37,7 +37,8 @@ pub(crate) struct CompareLine {
     truncated: bool,
 }
 
-/** A file's diff, and the deleted file it was renamed from when the two hold the same bytes. */
+/** A file's diff, and the deleted file it was renamed from: the same bytes, or (after
+ *  [`Code::similar_renames`]) half its lines kept. */
 pub(crate) type Renamed = (FileDiff, Option<FileDiff>);
 
 /// Exact renames (git's at 100% similarity): a deleted file and an added one with the same blob
@@ -748,11 +749,44 @@ impl Code {
         Ok(v)
     }
 
+    /// Renames with edits among what [`renames`] left apart: added and deleted regular files paired
+    /// by their bytes (`Store::similar_pairs`, git's 50% similarity), each added one keeping its place.
+    pub(crate) async fn similar_renames(&self, r: &RepoRow, diffs: Vec<Renamed>) -> Result<Vec<Renamed>> {
+        let regular = |m: Option<code_store::Mode>| matches!(m, Some(code_store::Mode::Regular | code_store::Mode::Executable));
+        let (mut adds, mut dels) = (Vec::new(), Vec::new());
+        for (i, (d, from)) in diffs.iter().enumerate() {
+            match (d.status, from, d.new_oid, d.old_oid) {
+                (FileStatus::Added, None, Some(o), _) if regular(d.new_mode) => adds.push((i, o)),
+                (FileStatus::Deleted, None, _, Some(o)) if regular(d.old_mode) => dels.push((i, o)),
+                _ => {}
+            }
+        }
+        let a: Vec<_> = adds.iter().map(|&(_, o)| o).collect();
+        let d: Vec<_> = dels.iter().map(|&(_, o)| o).collect();
+        let pairs = self.store.similar_pairs(&r.id, &a, &d).await?;
+        if pairs.is_empty() {
+            return Ok(diffs);
+        }
+        let from: HashMap<usize, usize> = pairs.iter().map(|&(i, j)| (adds[i].0, dels[j].0)).collect();
+        let taken: HashSet<usize> = from.values().copied().collect();
+        let mut slots: Vec<Option<Renamed>> = diffs.into_iter().map(Some).collect();
+        let mut out = Vec::with_capacity(slots.len() - taken.len());
+        for i in 0..slots.len() {
+            if taken.contains(&i) {
+                continue;
+            }
+            let (d, old) = slots[i].take().expect("each slot is read once");
+            let old = old.or_else(|| from.get(&i).and_then(|&j| slots[j].take()).map(|(gone, _)| gone));
+            out.push((d, old));
+        }
+        Ok(out)
+    }
+
     async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>) -> Result<Vec<Value>> {
         let mut out = Vec::with_capacity(diffs.len());
         for (i, (d, from)) in diffs.iter().enumerate() {
             let m = |m: Option<code_store::Mode>| m.map(|m| String::from_utf8_lossy(m.git()).into_owned());
-            if let Some(from) = from {
+            if let Some(from) = from.as_ref().filter(|f| f.old_oid == d.new_oid) {
                 // The same bytes under a new name: nothing to show but the move (and a mode change).
                 out.push(json!({
                     "path": d.path.as_str(),
@@ -767,6 +801,9 @@ impl Code {
                 }));
                 continue;
             }
+            // A rename with edits: the old file's bytes against the new one's, under the new name.
+            let moved = from.as_ref().map(|f| FileDiff { path: d.path.clone(), status: FileStatus::Modified, old_mode: f.old_mode, old_oid: f.old_oid, new_mode: d.new_mode, new_oid: d.new_oid });
+            let d = moved.as_ref().unwrap_or(d);
             let size = |o: Option<code_store::Oid>| -> Result<u64> {
                 Ok(match o {
                     Some(o) => self.store.blob_size(&r.id, &o)?.unwrap_or(0),
@@ -790,8 +827,8 @@ impl Code {
             }
             out.push(json!({
                 "path": d.path.as_str(),
-                "old_path": null,
-                "change": match d.status { FileStatus::Added => "added", FileStatus::Modified => "modified", FileStatus::Deleted => "deleted" },
+                "old_path": from.as_ref().map(|f| f.path.as_str()),
+                "change": if from.is_some() { "renamed" } else { match d.status { FileStatus::Added => "added", FileStatus::Modified => "modified", FileStatus::Deleted => "deleted" } },
                 "mode": m(d.new_mode),
                 "old_mode": m(d.old_mode),
                 "binary": binary,
@@ -824,7 +861,7 @@ impl Code {
         // Make sure the git commit exists, so `git_commit` is never null for API reads.
         self.store.derive_git(&r.id, cs)?;
         let info = self.store.info(&r.id, cs)?.ok_or_else(|| Error::NotFound(format!("changeset {cs:?}")))?;
-        let files = self.file_diffs(r, renames(self.store.diff(&r.id, cs)?)).await?;
+        let files = self.file_diffs(r, self.similar_renames(r, renames(self.store.diff(&r.id, cs)?)).await?).await?;
         let mut v = summary(&info);
         v["committer"] = serde_json::to_value(&info.committer).unwrap_or_default();
         v["files"] = Value::Array(files);
@@ -906,7 +943,7 @@ impl Code {
         }
         let (mb, missing, behind, truncated) = (line.merge_base, line.missing, line.behind, line.truncated);
         let from = if three { mb.unwrap_or(b) } else { b };
-        let mut diffs = renames(self.store.compare(&r.id, &from, &h)?);
+        let mut diffs = self.similar_renames(r, renames(self.store.compare(&r.id, &from, &h)?)).await?;
         let total = diffs.len();
         diffs.truncate(MAX_COMPARE_FILES);
         let files = self.file_diffs(r, diffs).await?;

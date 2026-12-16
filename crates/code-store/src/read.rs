@@ -158,13 +158,22 @@ const RENAME_CANDIDATES: usize = 2_000;
 const SIMILAR_CANDIDATES: usize = 8;
 /// Files over this aren't compared for a rename with edits.
 const SIMILAR_MAX_BYTES: u64 = 1 << 20;
+/// Pairs of added and deleted files compared for renames with edits at most.
+const SIMILAR_PAIRS_MAX: usize = 400;
 
-/// The bytes of the lines `a` and `b` share (each line counted as often as both have it).
-fn shared_bytes(a: &[u8], b: &[u8]) -> u64 {
+/// How often each line is in `a`.
+fn line_counts(a: &[u8]) -> HashMap<&[u8], u32> {
     let mut have: HashMap<&[u8], u32> = HashMap::new();
     for l in a.split_inclusive(|&c| c == b'\n') {
         *have.entry(l).or_default() += 1;
     }
+    have
+}
+
+/// The bytes of the lines `a` (its [`line_counts`]) and `b` share (each line counted as often as
+/// both have it).
+fn shared_bytes(a: &HashMap<&[u8], u32>, b: &[u8]) -> u64 {
+    let mut have = a.clone();
     let mut shared = 0;
     for l in b.split_inclusive(|&c| c == b'\n') {
         if let Some(n) = have.get_mut(l).filter(|n| **n > 0) {
@@ -425,36 +434,59 @@ impl Store {
         Ok(Some(Source::Similar(*blob, similar.into_iter().take(SIMILAR_CANDIDATES).map(|(_, p, o)| (p, o)).collect())))
     }
 
-    /// Which of `candidates` the file `blob` was renamed from with edits: the one sharing the most
-    /// of its lines, when that's at least half of the larger file (git's default similarity),
-    /// the earlier one on a tie. Files over 1 MB, binary ones and ones of very different sizes
-    /// aren't compared.
+    /// Which of `candidates` the file `blob` was renamed from with edits ([`Store::similar_pairs`]),
+    /// the earlier one on a tie.
     pub async fn similar_source(&self, repo: &str, blob: &Oid, candidates: &[(String, Oid)]) -> anyhow::Result<Option<String>> {
-        let Some(size) = self.blob_size(repo, blob)? else { return Ok(None) };
-        if size == 0 || size > SIMILAR_MAX_BYTES {
-            return Ok(None);
+        let oids: Vec<Oid> = candidates.iter().map(|(_, o)| *o).collect();
+        Ok(self.similar_pairs(repo, &[*blob], &oids).await?.first().map(|&(_, j)| candidates[j].0.clone()))
+    }
+
+    /// Added files (`adds`) that are deleted ones (`dels`) renamed with edits, as `(add, del)`
+    /// indexes: pairs sharing at least half of the larger file's lines (git's default similarity),
+    /// the most similar first, each file in one pair at most (earlier ones on a tie). Files over
+    /// 1 MB, empty or binary ones and ones under half the other's size aren't compared, and neither
+    /// is anything past 400 pairs (`adds × dels`; git's `diff.renameLimit` in the same spirit).
+    pub async fn similar_pairs(&self, repo: &str, adds: &[Oid], dels: &[Oid]) -> anyhow::Result<Vec<(usize, usize)>> {
+        if adds.is_empty() || dels.is_empty() || adds.len() * dels.len() > SIMILAR_PAIRS_MAX {
+            return Ok(Vec::new());
         }
-        let Some(new) = self.get_blob(repo, blob).await? else { return Ok(None) };
-        if new.contains(&0) {
-            return Ok(None);
-        }
-        let mut best: Option<(u64, &str)> = None;
-        for (path, oid) in candidates {
-            let Some(old_size) = self.blob_size(repo, oid)? else { continue };
-            // Half of the larger can't be shared when one is under half the other.
-            if old_size == 0 || old_size > SIMILAR_MAX_BYTES || old_size * 2 < size || size * 2 < old_size {
+        let mut read = HashMap::new();
+        for oid in adds.iter().chain(dels) {
+            if read.contains_key(oid) {
                 continue;
             }
-            let Some(old) = self.get_blob(repo, oid).await? else { continue };
-            if old.contains(&0) {
-                continue;
-            }
-            let shared = shared_bytes(&old, &new);
-            if shared * 2 >= size.max(old_size) && best.is_none_or(|(b, _)| shared > b) {
-                best = Some((shared, path));
-            }
+            let text = match self.blob_size(repo, oid)? {
+                Some(size) if size > 0 && size <= SIMILAR_MAX_BYTES => self.get_blob(repo, oid).await?.filter(|b| !b.contains(&0)),
+                _ => None,
+            };
+            read.insert(*oid, text);
         }
-        Ok(best.map(|(_, p)| p.to_string()))
+        let side = |oids: &[Oid]| oids.iter().map(|o| read.get(o).cloned().flatten()).collect::<Vec<_>>();
+        let (a, d) = (side(adds), side(dels));
+        tokio::task::spawn_blocking(move || {
+            // (similarity in thousandths, add, del)
+            let mut scored = Vec::new();
+            for (j, old) in d.iter().enumerate() {
+                let Some(old) = old else { continue };
+                let lines = line_counts(old);
+                for (i, new) in a.iter().enumerate() {
+                    let Some(new) = new else { continue };
+                    let (o, n) = (old.len() as u64, new.len() as u64);
+                    if o * 2 < n || n * 2 < o {
+                        continue;
+                    }
+                    let shared = shared_bytes(&lines, new);
+                    if shared * 2 >= o.max(n) {
+                        scored.push((shared * 1000 / o.max(n), i, j));
+                    }
+                }
+            }
+            scored.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+            let (mut used_a, mut used_d) = (HashSet::new(), HashSet::new());
+            scored.into_iter().filter(|&(_, i, j)| used_a.insert(i) && used_d.insert(j)).map(|(_, i, j)| (i, j)).collect()
+        })
+        .await
+        .map_err(Into::into)
     }
 
     /// What a changeset changes, relative to its first parent.

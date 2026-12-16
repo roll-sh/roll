@@ -233,14 +233,16 @@ function rowExtras(ctx: FileCtx, threads: Thread[], l: Line | null, side?: Threa
       />,
     );
   if (compose) {
-    for (const d of draftsOnRow(compose.pending, ctx.file.path, l, side)) {
+    for (const d of draftsOnRow(compose.pending, ctx.file.path, l, side, ctx.file.old_path)) {
       const original = (d.side ?? "new") === "new" ? newSideText(ctx.lines, d.start_line ?? d.line, d.line) : null;
       out.push(<Fragment key={d.id}>{compose.renderDraft(d, original)}</Fragment>);
     }
     if (compose.selection && endsSelection(compose.selection, ctx.file.path, l, side)) {
       const sel = compose.selection;
       const original = sel.side === "new" ? newSideText(ctx.lines, sel.start, sel.end) : null;
-      out.push(<Fragment key="composer">{compose.renderComposer(sel, original)}</Fragment>);
+      // A renamed file's old side is its old name's (where the API reads it).
+      const at = sel.side === "old" && ctx.file.old_path ? { ...sel, path: ctx.file.old_path } : sel;
+      out.push(<Fragment key="composer">{compose.renderComposer(at, original)}</Fragment>);
     }
   }
   return out;
@@ -250,7 +252,7 @@ function rowExtras(ctx: FileCtx, threads: Thread[], l: Line | null, side?: Threa
 function useForced(ctx: FileCtx, inline: Map<number, Thread[]> | undefined, rows: number, hasExtra: (i: number) => boolean, pin: number | null) {
   const compose = ctx.review?.compose;
   const path = ctx.file.path;
-  const busy = !!compose && (compose.selection?.path === path || compose.pending.comments.some((c) => c.path === path));
+  const busy = !!compose && (compose.selection?.path === path || compose.pending.comments.some((c) => c.path === path || (c.side === "old" && c.path === ctx.file.old_path)));
   const extra = useRef(hasExtra);
   extra.current = hasExtra;
   return useMemo(() => {
@@ -338,7 +340,7 @@ function Unified({ ctx, placement, findLine }: { ctx: FileCtx; placement: Placem
     ctx,
     placement?.inline,
     ctx.lines.length,
-    (i) => !!compose && (draftsOnRow(compose.pending, ctx.file.path, ctx.lines[i]).length > 0 || endsSelection(compose.selection, ctx.file.path, ctx.lines[i])),
+    (i) => !!compose && (draftsOnRow(compose.pending, ctx.file.path, ctx.lines[i], undefined, ctx.file.old_path).length > 0 || endsSelection(compose.selection, ctx.file.path, ctx.lines[i])),
     findLine,
   );
   const win = useRowWindow(forced);
@@ -479,7 +481,7 @@ function Split({ ctx, threads, findLine }: { ctx: FileCtx; threads: Thread[]; fi
     const [a, b] = rows[i];
     const p = ctx.file.path;
     return (
-      draftsOnRow(compose.pending, p, a, "old").length > 0 ||
+      draftsOnRow(compose.pending, p, a, "old", ctx.file.old_path).length > 0 ||
       draftsOnRow(compose.pending, p, b, "new").length > 0 ||
       endsSelection(compose.selection, p, a, "old") ||
       endsSelection(compose.selection, p, b, "new")
