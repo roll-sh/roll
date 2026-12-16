@@ -300,14 +300,12 @@ pub struct NewIdentity {
     /// environments, folders or actions.
     #[serde(default)]
     pub gateway: Option<String>,
-    /// Sign CSRs under these CAs (1–10 ids, `ca_…`, of the project's) and do nothing else: a
-    /// login kept for certificates (the local agent's `--cert`, the injector's `cert.NAME`).
-    /// Environments narrow it; no folders, and no actions (it's `write` on those CAs alone).
+    /// Its logins also sign CSRs under these CAs (1–10 ids, `ca_…`, of the project's), in its
+    /// environments, with no `write` on values: a login kept for certificates (the local agent's
+    /// `--cert`, the injector's `cert.NAME`). With no actions, that's all it does (and no folders).
     #[serde(default)]
     pub sign_cas: Option<Vec<String>>,
 }
-
-
 
 /// What a login gets: the token (shown once) and when it ends.
 #[derive(Serialize)]
