@@ -142,7 +142,15 @@ export type FileView =
   | { kind: "large" }
   | { kind: "markdown"; info: TextInfo; doc: Doc | null }
   /** A Jupyter notebook's cells (`lib/notebook.ts`), each code cell's lines highlighted where it's small enough. */
-  | { kind: "notebook"; info: TextInfo; notebook: import("./notebook").Notebook; tokens: (import("./highlight").Token[][] | null)[] }
+  | {
+      kind: "notebook";
+      info: TextInfo;
+      notebook: import("./notebook").Notebook;
+      tokens: (import("./highlight").Token[][] | null)[];
+      /** Its markdown cells as roll renders them (math, pictures; sanitized), cell by cell; null when
+       *  that couldn't be read (the cells show as plain markdown). */
+      html: (string | null)[] | null;
+    }
   /** A CSV or TSV file as rows (the first its header), bounded (`lib/csv.ts`). */
   | { kind: "table"; info: TextInfo; table: import("./csv").Table }
   | { kind: "code"; info: TextInfo; text: string; tokens: import("./highlight").Token[][] | null; outline: import("./highlight").FileSymbol[] };
@@ -196,7 +204,13 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
         budget -= c.source.length;
         tokens.push((await highlightFile(c.source, cellLang))?.tokens ?? null);
       }
-      return { ...base, view: { kind: "notebook", info, notebook, tokens } };
+      const rendered = await orNull(code.notebook(repo, changeset ?? rev, path));
+      let html: (string | null)[] | null = null;
+      if (rendered && rendered.cells.length === notebook.cells.length) {
+        const { readmeCode } = await import("./readme-code");
+        html = await Promise.all(rendered.cells.map((h) => (h?.includes("<pre") ? readmeCode(h) : h)));
+      }
+      return { ...base, view: { kind: "notebook", info, notebook, tokens, html } };
     }
   }
   // Past here it's text shown whole: a notebook that didn't parse stays to the file limit.

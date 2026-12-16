@@ -2332,10 +2332,11 @@ export function refused(e: unknown, code: AppsErrorCode): boolean {
   return e instanceof ApiError && e.code === code;
 }
 
-/** Where to ask for an approved reveal when `e` is roll secrets' `reveal_approval_required`
- *  (roll apps answers it as secrets does, with the page to ask on as `link`), else null. */
+/** Where to ask for an approved reveal when `e` is roll secrets' `reveal_approval_required` or
+ *  `lasting_approval_required` (roll apps answers them as secrets does, with the page to ask on as
+ *  `link`), else null. */
 export function approvalLink(e: unknown): string | null {
-  if (!(e instanceof ApiError) || e.code !== "reveal_approval_required") return null;
+  if (!(e instanceof ApiError) || (e.code !== "reveal_approval_required" && e.code !== "lasting_approval_required")) return null;
   const link = (e.body as { link?: unknown } | undefined)?.link;
   return typeof link === "string" && link.startsWith("/dashboard/") ? link : null;
 }

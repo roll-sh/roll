@@ -213,11 +213,6 @@ pub struct Values {
     /// asked for them: roll's egress proxy swaps each for the value, for those hosts only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub placeholders: Vec<crate::placeholders::Placeholder>,
-    /// Keys left out because where they live asks another person to approve each reveal and no
-    /// approved request covers them (their `problems` say how to ask): another product showing
-    /// them to a person (roll apps' shell) answers `reveal_approval_required` as roll secrets does.
-    #[serde(skip)]
-    pub approval: Vec<String>,
 }
 
 /// The changed keys a delta read answers one by one ([`Secrets::view_key`]); past it, the folder is
@@ -1220,7 +1215,9 @@ impl Secrets {
     /// One secret's value, resolved unless `resolve` is false. Audited.
     pub fn reveal(&self, project: &str, slug: &str, path: &str, key: &str, resolve: bool, caller: &Caller) -> Result<(Value, Vec<Problem>)> {
         let path = names::path(path)?;
-        caller.need(Action::Reveal, &Scope::at(project, slug, &path).key(key))?;
+        // Its approved reveal is used last, once the value is there to hand out (`entry_value`):
+        // a 429, a sensitive key or a missing one leaves it unused.
+        caller.need_unspent(Action::Reveal, &Scope::at(project, slug, &path).key(key))?;
         self.read_quota(caller)?;
         let narrowed = self.caller_for(project, slug, caller)?;
         let (v, problems, leases) = self.reveal_entry(project, slug, &path, key, resolve, &narrowed)?;
@@ -1253,7 +1250,7 @@ impl Secrets {
         if let Some(l) = r.followed(e) {
             return Err(Error::Conflict("followed", format!("{key} {}", followed_problem(&l))));
         }
-        if let Some(p) = r.approval_needed(e) {
+        if let Some(p) = r.approval_needed(e)? {
             return Err(Error::RevealApprovalRequired(p));
         }
         let (v, problem) = r.entry(e);
@@ -1403,7 +1400,8 @@ impl Secrets {
     /// issued. Audited as an export by `<consumer> (shown to <caller>)`.
     pub fn values_seen_by(&self, project: &str, slug: &str, path: &str, consumer: &str, runtime: bool, caller: &Caller) -> Result<Values> {
         // Named for both, with a `:` so it reads no person's own overrides (`Caller::personal`).
-        let mut seen = caller.clone().acting_as(format!("{consumer} (shown to {})", caller.made_by()));
+        // Shown in the person's own request: their step-up and approved reveals still ask.
+        let mut seen = caller.clone().shown_as(format!("{consumer} (shown to {})", caller.made_by()));
         seen.runtime = runtime;
         self.values_inner(project, slug, path, true, None, false, Bound::Values, &seen)
     }
@@ -1442,8 +1440,12 @@ impl Secrets {
             _ => None,
         };
         let path = names::path(path)?;
-        caller.need(Action::Reveal, &Scope::at(project, slug, &path).by_key())?;
+        let at = Scope::at(project, slug, &path).by_key();
+        caller.need_unspent(Action::Reveal, &at)?;
         self.read_quota(caller)?;
+        // The folder's approved reveal, used once the quota let the read through: each value's
+        // check below then finds it used by this call.
+        caller.spend_reveal(&at)?;
         let narrowed = self.caller_for(project, slug, caller)?;
         let caller = &narrowed;
         let dek = self.project(project)?;
@@ -1465,7 +1467,6 @@ impl Secrets {
         let mut sensitive = vec![];
         // Set, but not in this answer (withheld, or dynamic under `dynamic=false`): not missing.
         let mut left_out = vec![];
-        let mut approval = vec![];
         let mut followed = vec![];
         let bound = match how {
             Bound::Values => HashMap::new(),
@@ -1507,10 +1508,9 @@ impl Secrets {
                 continue;
             }
             // Where it lives asks for approved reveals, and none covers it: left out, saying why.
-            if let Some(p) = r.approval_needed(e) {
+            if let Some(p) = r.approval_needed(e)? {
                 problems.push(Problem { key: e.row.key.clone(), problem: p });
                 left_out.push(e.row.key.clone());
-                approval.push(e.row.key.clone());
                 continue;
             }
             let (v, problem) = r.entry(e);
@@ -1560,7 +1560,7 @@ impl Secrets {
         let links: Vec<Linked> = entries.iter().filter(ours).filter_map(|e| e.row.link.as_ref().map(|l| Linked::of(&e.row.key, l))).collect();
         let linked = links.iter().map(|l| l.name.clone()).collect();
         let plain = entries.iter().filter(ours).filter(|e| names::plain(&e.row.tags) || e.row.link.as_ref().is_some_and(|l| self.plain_field(l))).map(|e| e.row.key.clone()).collect();
-        Ok(Values { values, problems, leases, lease_ends, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders, approval })
+        Ok(Values { values, problems, leases, lease_ends, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders })
     }
 
     /// A folder's own values as they were after change `seq` (or at time `at`): what was stored
@@ -1633,7 +1633,7 @@ impl Secrets {
         }
         let keys: Vec<String> = values.keys().cloned().collect();
         self.audit_read(project, caller, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} as of change #{seq}", crate::write::plural(keys.len(), "value")))?;
-        Ok((seq, Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![], approval: vec![] }))
+        Ok((seq, Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![] }))
     }
 
     /// What moves when the project's values may have: its change counter and its resources'
@@ -1961,7 +1961,8 @@ impl Secrets {
     /// the read does: whether values changed isn't told to whoever couldn't read them.
     pub fn unchanged(&self, project: &str, slug: &str, path: &str, etag: &str, dynamic: bool, caller: &Caller) -> Result<Option<String>> {
         let at = names::path(path)?;
-        caller.need(Action::Reveal, &Scope::at(project, slug, &at).by_key())?;
+        // A 304 hands nothing out: an approved reveal is asked, never used.
+        caller.need_unspent(Action::Reveal, &Scope::at(project, slug, &at).by_key())?;
         let (digest, unvouched) = self.digest_of(project, slug, &at, caller)?;
         if digest != etag || (dynamic && unvouched.dynamic) {
             return Ok(None);
@@ -2061,7 +2062,8 @@ impl Secrets {
     /// trusted for nothing else.
     pub fn values_delta(&self, project: &str, slug: &str, path: &str, held: &Held, dynamic: bool, caller: &Caller) -> Result<Delta> {
         let path = names::path(path)?;
-        caller.need(Action::Reveal, &Scope::at(project, slug, &path).by_key())?;
+        // Its approved reveal is used only once values are read (below), never for "unchanged".
+        caller.need_unspent(Action::Reveal, &Scope::at(project, slug, &path).by_key())?;
         held.check()?;
         let narrowed = self.caller_for(project, slug, caller)?;
         // Taken before anything is read: whatever is read after is at least this new, so a stamp
@@ -2093,7 +2095,7 @@ impl Secrets {
             let sensitive = stamps.keys.iter().filter(|k| k.flags & TAINTED != 0 && answered(k)).map(|k| k.key.to_string()).collect();
             let links: Vec<Linked> = stamps.keys.iter().filter_map(|k| k.link.as_ref().map(|l| Linked { name: k.key.to_string(), kind: l.0.to_string(), r#ref: l.1.to_string() })).collect();
             let linked = links.iter().map(|l| l.name.clone()).collect();
-            let v = Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: named(DYNAMIC), withheld, sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![], approval: vec![] };
+            let v = Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: named(DYNAMIC), withheld, sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![] };
             Delta { delta: true, digest: d.digest.clone(), basis: basis.clone(), removed, stamps: sent, values: v }
         };
         // The stamp the caller holds for a key, if it's the key's now.
@@ -2106,6 +2108,7 @@ impl Secrets {
         }
         let changed: Vec<&KeyStamp> = stamps.keys.iter().filter(|k| answered(k) && (k.flags & VOLATILE != 0 || !holds(k))).collect();
         self.read_quota(caller)?;
+        caller.spend_reveal(&Scope::at(project, slug, &path).by_key())?;
         let dek = self.project(project)?;
         crate::metrics::Counters::add(&self.counters.reads, 1);
         // Each changed key by itself (a few indexed rows), or the folder once when many changed.
@@ -2121,7 +2124,7 @@ impl Secrets {
         let mut values = BTreeMap::new();
         let mut problems = vec![];
         for e in &entries {
-            if let Some(p) = r.approval_needed(e) {
+            if let Some(p) = r.approval_needed(e)? {
                 problems.push(Problem { key: e.row.key.clone(), problem: p });
                 continue;
             }
@@ -2540,9 +2543,15 @@ impl<'a> Resolver<'a> {
     /// for approved reveals, and the caller is a person with no approved reveal request covering it
     /// (docs/secrets.md, "Approved reveals"). Asked of every value a reveal hands out, wherever it
     /// lives: the folder read, an import, the base, a reference's target, another project's share.
-    pub(crate) fn approval_needed(&self, e: &Entry) -> Option<String> {
-        let g = self.caller.reveal_gate().filter(|_| self.reveals)?;
-        g.pass_at(self.caller, &e.row.project_id, &e.env, Some(&e.row.path), Some(&e.row.key)).err().map(|err| err.to_string())
+    /// Anything else that failed is an error, never a problem: in a read region, using an
+    /// approval is a write, and its `ReadOnly` sends the request home.
+    pub(crate) fn approval_needed(&self, e: &Entry) -> Result<Option<String>> {
+        let Some(g) = self.caller.reveal_gate().filter(|_| self.reveals) else { return Ok(None) };
+        match g.pass_at(self.caller, &e.row.project_id, &e.env, Some(&e.row.path), Some(&e.row.key), crate::reveal_requests::Spend::Use) {
+            Ok(()) => Ok(None),
+            Err(Error::RevealApprovalRequired(p)) => Ok(Some(p)),
+            Err(err) => Err(err),
+        }
     }
 
     /// Whether `e`'s value holds a sensitive one (after [`Resolver::entry`]).
@@ -2605,8 +2614,16 @@ impl<'a> Resolver<'a> {
         if self.stack.len() >= DEPTH {
             return (Value::default(), Some(format!("references are nested more than {DEPTH} deep")));
         }
-        if let Some(p) = self.approval_needed(e) {
-            return (Value::default(), Some(p));
+        match self.approval_needed(e) {
+            Ok(None) => {}
+            Ok(Some(p)) => return (Value::default(), Some(p)),
+            // A read region can't use an approval: the request goes home (`finish`).
+            Err(err) => {
+                if matches!(err, Error::Db(code_sql::Error::ReadOnly(_))) {
+                    self.home = true;
+                }
+                return (Value::default(), Some(err.to_string()));
+            }
         }
         let raw = match self.raw(e) {
             Ok(v) => v,

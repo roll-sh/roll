@@ -154,6 +154,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/tree/{rev}/{*path}"), get(tree))
         .route(&repo("/blob/{rev}/{*path}"), get(blob))
         .route(&repo("/readme/{rev}"), get(readme))
+        .route(&repo("/notebook/{rev}"), get(notebook))
         .route(&repo("/blame/{rev}/{*path}"), get(blame))
         .route(&repo("/leaks"), get(scan_leaks))
         .route(&repo("/webhooks"), get(list_webhooks).post(create_webhook))
@@ -887,6 +888,17 @@ async fn readme(
 ) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     Ok(Json(code.readme(&r, &rev, q.path.as_deref()).await?))
+}
+
+async fn notebook(
+    State(code): S,
+    caller: Caller,
+    Path((owner, repo, rev)): Path<(String, String, String)>,
+    Q(q): Q<PathQuery>,
+) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let path = q.path.filter(|p| !p.trim_matches('/').is_empty()).ok_or_else(|| Error::Invalid("path names the notebook".into()))?;
+    Ok(Json(code.notebook(&r, &rev, &path).await?))
 }
 
 async fn paths(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {

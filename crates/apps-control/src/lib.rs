@@ -172,12 +172,12 @@ pub enum Error {
     /// asked for what step-up guards (`api::need_fresh`), as roll secrets answers it.
     #[error("{0}")]
     StepUpRequired(String),
-    /// 403 `reveal_approval_required`, as roll secrets answers it: what's shown comes from an
-    /// environment that asks another person to approve each reveal, and no approved request covers
-    /// it. `link` is where the person opens one (the environment's requests in the dashboard), in
-    /// its words too for whatever can't wait on it (a shell, a job's output in the CLI).
-    #[error("{why} (in the dashboard: {link})")]
-    RevealApprovalRequired { why: String, link: String },
+    /// 403 with roll secrets' code (`reveal_approval_required`, `lasting_approval_required`): a
+    /// person whose reveals there wait on another person's approval, told how to ask
+    /// ([`integrations::Approval`]); a lasting one carries its registration. Boxed: the error stays
+    /// as small as its other variants (each `Result` in a deep future carries it).
+    #[error("{0}")]
+    ApprovalRequired(Box<integrations::Approval>),
     /// 403 `not_a_person` (`roll_auth::person_only`): a person's own call from a caller that's no
     /// one (the operator's token, a project's), as rolld's gate answers it first for a grant.
     #[error("{0}")]
@@ -5251,7 +5251,7 @@ impl Apps {
             let keys = self.deps.secrets.service_keys(project, env, &target.id).await.map_err(|e| Error::Unavailable(format!("roll secrets couldn't list {name}'s keys: {e}")))?;
             let folder: Vec<String> = keys.into_iter().filter(|k| k.folder && k.link.is_none() && read.contains(k.name.as_str()) && !own_names.contains_key(&k.name)).map(|k| k.name).collect();
             let ask = integrations::Reveal { keys: &[], folder_keys: &folder, refs: &[], sensitive: true };
-            if !folder.is_empty() && !self.deps.secrets.may_reveal(who, project, env, &target.id, ask).await.map_err(|e| integrations::StepUp::or(e, |e| Error::Unavailable(format!("roll secrets: {e}"))))? {
+            if !folder.is_empty() && !self.deps.secrets.may_reveal(who, project, env, &[(&target.id, ask)]).await.map_err(|e| integrations::StepUp::or(e, |e| Error::Unavailable(format!("roll secrets: {e}"))))? {
                 return Err(Error::Forbidden(format!("a reference to {name}'s {} reads roll secrets, which you may not reveal in {env}", folder.join(", "))));
             }
         }
@@ -5259,24 +5259,31 @@ impl Apps {
     }
 
     /// Whether `who` may see what `shown` names in the clear: `service`'s own from roll secrets,
-    /// and each other service's folder keys its references read, as that service. 403
-    /// `step_up_required` when roll secrets asks `who` to confirm it's them first.
+    /// and each other service's folder keys its references read, as that service: asked of roll
+    /// secrets as one, so one approved reveal covers the whole answer. 403 `step_up_required` when
+    /// roll secrets asks `who` to confirm it's them first, 403 `reveal_approval_required` when
+    /// their reveals there wait on another person's approval.
     async fn may_reveal_shown(self: &Arc<Self>, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, shown: &Shown, sensitive: bool) -> Result<bool> {
-        let asked = |e: anyhow::Error| match integrations::RevealApproval::of(&e) {
-            Some(a) => Error::RevealApprovalRequired { why: a.why.clone(), link: reveal_request_link(project, &a.env) },
-            None => integrations::StepUp::or(e, |e| Error::Unavailable(format!("roll secrets: {e}"))),
-        };
-        let own = !shown.keys.is_empty() || !shown.folder.is_empty() || !shown.refs.is_empty();
-        if own && !self.deps.secrets.may_reveal(who, project, env, service, shown.reveal(sensitive)).await.map_err(asked)? {
-            return Ok(false);
+        let asked = |e| integrations::StepUp::or(e, |e| Error::Unavailable(format!("roll secrets: {e}")));
+        let others: Vec<(&str, Vec<String>)> = shown.others.iter().map(|(id, keys)| (id.as_str(), keys.iter().cloned().collect())).collect();
+        let mut asks: Vec<(&str, integrations::Reveal<'_>)> = Vec::new();
+        if !shown.keys.is_empty() || !shown.folder.is_empty() || !shown.refs.is_empty() {
+            asks.push((service, shown.reveal(sensitive)));
         }
-        for (id, keys) in &shown.others {
-            let folder: Vec<String> = keys.iter().cloned().collect();
-            if !self.deps.secrets.may_reveal(who, project, env, id, integrations::Reveal { keys: &[], folder_keys: &folder, refs: &[], sensitive }).await.map_err(asked)? {
-                return Ok(false);
+        asks.extend(others.iter().map(|(id, folder)| (*id, integrations::Reveal { keys: &[], folder_keys: folder, refs: &[], sensitive })));
+        if asks.is_empty() {
+            return Ok(true);
+        }
+        // Where to ask, for the dashboard: the environment the approval is asked in (a lasting
+        // one's names its own).
+        self.deps.secrets.may_reveal(who, project, env, &asks).await.map_err(asked).map_err(|e| match e {
+            Error::ApprovalRequired(mut a) => {
+                let at = a.lasting.as_ref().and_then(|l| l["environment"].as_str()).unwrap_or(env).to_string();
+                a.link.get_or_insert_with(|| reveal_request_link(project, &at));
+                Error::ApprovalRequired(a)
             }
-        }
-        Ok(true)
+            e => e,
+        })
     }
 
     /// The web service named `name` in `service`'s project (a site's `service:` rewrite), looked
@@ -5331,8 +5338,9 @@ impl Apps {
         if shown.is_empty() {
             return Ok(());
         }
+        // A copy is a reveal too where approved reveals are asked: it waits on one as well.
         match self.may_reveal_shown(who, &svc.project, env, &svc.id, &shown, false).await {
-            Err(e @ Error::StepUpRequired(_)) => Err(e),
+            Err(e @ (Error::StepUpRequired(_) | Error::ApprovalRequired(..))) => Err(e),
             _ => Ok(()),
         }
     }

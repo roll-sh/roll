@@ -81,12 +81,14 @@ person's session that hasn't signed in or confirmed it's them in the last two ho
 Confirm (`GET /v1/accounts/me/reauth` says how), then ask again; tokens and the operator never
 get it.
 
-And roll secrets' approved reveals, answered the same way too: 403 `reveal_approval_required`
-where what a reveal shows (`…/variables/values`, a shell, an exec, `…/files`, a job's output)
-comes from an environment that asks another person to approve each reveal, and no approved
-request of the caller's covers it. `error` is roll secrets' words (how to ask), and `link` the
-dashboard's page to ask on (`/dashboard/projects/{project}/secrets?env={env}&tab=requests`). Ask,
-then once it's approved, ask again: an approval is good for one reveal, within an hour.
+And roll secrets' approved reveals (#2892), answered with its codes too: 403
+`reveal_approval_required` where what a reveal shows (`…/variables/values`, a shell, an exec,
+`…/files`, a job's output) comes from an environment that asks another person to approve each
+reveal and no approved request of the caller's covers it, or `lasting_approval_required` (with
+`lasting`, the registration) for a lasting one. `error` is roll secrets' words (how to ask, the
+CLI's command too), and `link` the dashboard's page to ask on
+(`/dashboard/projects/{project}/secrets?env={env}&tab=requests`). Ask, then once it's approved,
+ask again: an approval is good for one reveal, within an hour.
 
 ## Routes and actions
 

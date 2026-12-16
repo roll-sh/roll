@@ -117,7 +117,11 @@ impl Secrets {
         let adds = to.iter().any(|p| !had.contains(p));
         let by = if adds {
             let what = format!("sharing {slug}:{path} with other projects (every reader of their importing folders reads it)");
-            caller.need_registration(&at, &what)?;
+            // Lasting access where approved reveals are asked: an approval for exactly the
+            // projects it adds.
+            let added: Vec<&str> = to.iter().filter(|p| !had.contains(*p)).map(String::as_str).collect();
+            let l = crate::reveal_requests::Lasting::new("export", path.clone(), slug, [path.clone()], None, added.join(", "));
+            caller.need_lasting(&at, &what, l)?;
             if was_guarded {
                 self.decides_for_others(caller, &at, &format!("/dashboard/projects/{project}/secrets?env={slug}"), &what)?;
             } else if !self.standing_allows(caller, Action::Admin, &at)? {

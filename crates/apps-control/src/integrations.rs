@@ -228,9 +228,29 @@ pub trait CutOffs: Send + Sync {
 #[error("{0}")]
 pub struct StepUp(pub String);
 
+/// roll secrets' 403 `reveal_approval_required` or `lasting_approval_required` (docs/secrets.md,
+/// "Approved reveals"), carried in a [`SecretSource`] method's error when it acted as a person whose
+/// reveals in a protected environment wait on another person's approval: roll apps answers 403 with
+/// the same code (and a lasting one's registration, `lasting`), so the person is told to ask, never
+/// a plain refusal. Names and places only, never a value.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub struct Approval {
+    pub code: &'static str,
+    pub why: String,
+    pub lasting: Option<serde_json::Value>,
+    /// Where the person asks for it: the environment's requests in the dashboard, filled in by roll
+    /// apps where it knows the project and environment (`crate::reveal_request_link`).
+    pub link: Option<String>,
+}
+
 impl StepUp {
-    /// `e` as [`crate::Error::StepUpRequired`] when it carries a [`StepUp`], else `other(e)`.
+    /// `e` as [`crate::Error::StepUpRequired`] when it carries a [`StepUp`] (or as
+    /// [`crate::Error::ApprovalRequired`] when it carries an [`Approval`]), else `other(e)`.
     pub fn or(e: anyhow::Error, other: impl FnOnce(anyhow::Error) -> crate::Error) -> crate::Error {
+        if let Some(a) = e.chain().find_map(|c| c.downcast_ref::<Approval>()) {
+            return crate::Error::ApprovalRequired(Box::new(Approval { code: a.code, why: a.why.clone(), lasting: a.lasting.clone(), link: a.link.clone() }));
+        }
         match Self::of(&e) {
             Some(why) => crate::Error::StepUpRequired(why),
             None => other(e),
@@ -240,24 +260,6 @@ impl StepUp {
     /// What a [`StepUp`] in `e` says, if one is.
     pub fn of(e: &anyhow::Error) -> Option<String> {
         e.chain().find_map(|c| c.downcast_ref::<StepUp>()).map(|s| s.0.clone())
-    }
-}
-
-/// [`SecretSource::may_reveal`]'s error when roll secrets asks another person to approve `who`'s
-/// reveal in `env` first (its approved reveals, docs/secrets.md): roll apps answers its own
-/// [`crate::Error::RevealApprovalRequired`] for it, with where to ask, never a plain no. `why` is
-/// roll secrets' own words, which name no value.
-#[derive(Debug, thiserror::Error)]
-#[error("{why}")]
-pub struct RevealApproval {
-    pub env: String,
-    pub why: String,
-}
-
-impl RevealApproval {
-    /// The [`RevealApproval`] in `e`, if one is.
-    pub fn of(e: &anyhow::Error) -> Option<&RevealApproval> {
-        e.chain().find_map(|c| c.downcast_ref::<RevealApproval>())
     }
 }
 
@@ -298,9 +300,11 @@ pub trait SecretSource: Send + Sync {
     /// (the environment's base, imports and references only as far as they may reveal; a token's
     /// scope; protected environments), and so does each `roll://` reference. `…/variables/values`,
     /// a shell and a job's output answer only then, never in part. No: the safe default. A
-    /// [`StepUp`] when roll secrets asks `who`'s session to confirm it's them first, a
-    /// [`RevealApproval`] when it asks another person to approve the reveal first.
-    async fn may_reveal(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _ask: Reveal<'_>) -> anyhow::Result<bool> {
+    /// [`StepUp`] when roll secrets asks `who`'s session to confirm it's them first; an
+    /// [`Approval`] when their reveals there wait on another person's.
+    /// `asks`: each service's (`svc_…`) ask, all of one request, decided as one: an approved
+    /// reveal covers the whole answer.
+    async fn may_reveal(&self, _who: Asker<'_>, _project: &str, _env: &str, _asks: &[(&str, Reveal<'_>)]) -> anyhow::Result<bool> {
         Ok(false)
     }
     /// What the project's secrets in `env` are, as a digest with no value in it (roll secrets'
