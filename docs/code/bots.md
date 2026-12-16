@@ -832,6 +832,13 @@ Each flow names existing functions with their file, and new ones as **new**.
    - Bo's message on the same session is a new queued turn, run on Bo's credential after the
      current one (§5.6, §6.2).
 
+Another product asks a bot the same way, never beside it: roll previews' "Ask a bot" on a note
+or a failed preview (docs/previews.md) calls `Code::ask_bot_on_change`, which posts the person's
+comment through this route's own write, `@bot` first, after checking that the comment would
+summon that bot (a person who can write the repo, a bot their mention summons: 403 and 404
+before anything is written). The product chooses the comment's words, which the turn reads as
+its asker's (§7.1), so it never quotes an outsider's text or a fork's output there.
+
 ### 5.3 Delegate an issue
 
 1. Ana sets the delegate on issue #12: `PATCH /v1/code/work/{id}` with `{"delegate": "bot_…"}`.

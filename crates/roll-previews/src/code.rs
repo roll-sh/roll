@@ -47,6 +47,24 @@ fn branch_push(data: &serde_json::Value) -> Option<(String, String)> {
 /// so), whose repo's projects are discovered, and a work item, which only its notes follow.
 const WAKES: [&str; 3] = ["change", "push", "work"];
 
+/// roll code's refusal of an ask as previews answers it: the same status and words (a person who
+/// can't write the change's repo is its 403, a bot they can't ask its 404, too many comments a
+/// minute its 429).
+fn code_refusal(e: code_control::Error) -> crate::Error {
+    use code_control::Error as E;
+    match e {
+        E::NotFound(_) => crate::Error::NotFound(e.to_string()),
+        E::Invalid(m) | E::Unprocessable(m) => crate::Error::BadRequest(m),
+        E::Conflict(m) => crate::Error::Conflict(m),
+        E::Forbidden(m) => crate::Error::Forbidden(m),
+        E::Unauthorized => crate::Error::Forbidden(roll_auth::person_only::COMMENTS.into()),
+        E::Coded(429, _, m) => crate::Error::TooMany(m),
+        E::Coded(413, _, m) => crate::Error::BadRequest(m),
+        E::Coded(403, _, m) => crate::Error::Forbidden(m),
+        other => crate::Error::Internal(other.to_string()),
+    }
+}
+
 pub struct CodeSource {
     code: Arc<Code>,
     nudge: broadcast::Sender<()>,
@@ -657,6 +675,29 @@ impl Source for CodeSource {
         let origin = code_control::review::Origin { outside, ..code_control::review::Origin::ROLL };
         let review = self.code.submit_review(&r, &c, &code_control::review::Reviewer::user(by), &input, &origin).await?;
         Ok(Some(review.id))
+    }
+
+    async fn askable_bots(&self, change: &str, asker: &roll_auth::SignedIn) -> crate::Result<Vec<crate::ports::AskableBot>> {
+        let rows = self.code.askable_bots(asker, change).map_err(code_refusal)?;
+        Ok(rows
+            .into_iter()
+            .map(|b| crate::ports::AskableBot {
+                name: b["name"].as_str().unwrap_or_default().to_string(),
+                owner: b["owner"].as_str().unwrap_or_default().to_string(),
+                display_name: b["display_name"].as_str().unwrap_or_default().to_string(),
+                role: b["role"].as_str().unwrap_or_default().to_string(),
+                avatar: b["avatar"].clone(),
+                busy: b["busy"].as_u64().unwrap_or(0),
+                hold: b["hold"].as_str().map(str::to_string),
+            })
+            .collect())
+    }
+
+    async fn ask_bot(&self, change: &str, asker: &roll_auth::SignedIn, bot: &str, text: &str, key: Option<&str>) -> crate::Result<crate::ports::BotAsked> {
+        let asked = self.code.ask_bot_on_change(asker, change, bot, text, key).await.map_err(code_refusal)?;
+        // The change's page, where its conversation (the bot's answer) is.
+        let url = self.code.db.change(change).ok().flatten().and_then(|c| Some(format!("{}/changes/{}", self.code.web_url(&self.code.db.repo_by_id(&c.repo_id).ok()??), c.number)));
+        Ok(crate::ports::BotAsked { comment: asked.comment, bot: asked.bot, session: asked.session, turn: asked.turn, url, again: asked.again })
     }
 
     async fn work_item(&self, change: &str, title: &str, body: &str, labels: &[&str], outside: bool) -> anyhow::Result<Option<(u64, String)>> {

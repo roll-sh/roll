@@ -17,6 +17,7 @@ import { replyBody, replyOf } from "@/lib/preview-replies";
 import { FlowResults } from "./preview-flows";
 import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "./preview-parts";
 import { MentionText, MentionTextarea } from "./preview-mentions";
+import { AskBot } from "./preview-ask-bot";
 import { NoteAssign } from "./preview-note-assign";
 import { NoteReplay } from "./preview-replay";
 import { Sessions } from "./preview-sessions";
@@ -186,6 +187,11 @@ export function PreviewSheet({
         {tab === "Overview" ? (
           <>
             {p.error && <p className="mb-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] break-words whitespace-pre-line text-danger">{p.error}</p>}
+            {p.state === "failed" && p.change && p.trusted && (
+              <div className="-mt-1.5 mb-3 flex justify-end">
+                <AskBot previewId={p.id} />
+              </div>
+            )}
             {feedback && (
               <div className="mb-3">
                 <FeedbackForm preview={p} feedback={feedback} onPosted={onFeedbackPosted} />
@@ -1610,13 +1616,15 @@ function NoteRequests({ previewId, requests }: { previewId: string; requests: Re
  * project replies (a comment review naming the note, which the page lists under it; on a preview
  * of no change, the preview's own, `POST …/notes`) or resolves it (`POST …/notes/{review}/resolve`,
  * kept by previews), and the page stops listing it. */
-function NoteThread({ previewId, change, review, where, onDone }: { previewId: string; change: string | null; review: string; where: Pick<Preview, "repo" | "number" | "project">; onDone?: () => void }) {
+function NoteThread({ previewId, change, review, where, onDone }: { previewId: string; change: string | null; review: string; where: Pick<Preview, "repo" | "number" | "project" | "trusted">; onDone?: () => void }) {
   const [note, setNote] = useState<string | null>(null);
   // Its author, when roll code counts its words outside the team (a guest's, a reader's who can't
   // push): they mention only if the author is a member who opens previews.
   const [outsideBy, setOutsideBy] = useState<string | undefined>();
   // The work item roll made of it (`POST …/notes/{review}/work`), if any.
   const [made, setMade] = useState<number | null>(null);
+  // The bot the viewer asked about it here (`POST …/ask`), whose answer is on the change.
+  const [asked, setAsked] = useState<string | null>(null);
   // Its reviewer's own requests through roll before it, when they kept them.
   const [requests, setRequests] = useState<RequestLine[]>([]);
   // Whether it keeps a session replay (read only when it's opened).
@@ -1695,7 +1703,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   }, [change, review]);
   if (error) return <p className="text-[11.5px] text-danger">{error}</p>;
   if (state === "done") return <p className="text-[11.5px] text-subtle">This note is resolved: the page no longer lists it.</p>;
-  const button = "h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40";
+  const button = "h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] whitespace-nowrap text-fg hover:bg-fg/[0.05] disabled:opacity-40";
   return (
     <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[11.5px] inset-shadow-highlight">
       <p className="text-muted">A note on the preview's page</p>
@@ -1734,7 +1742,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         rows={2}
         className="mt-2 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[11.5px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60"
       />
-      <div className="mt-1.5 flex justify-end gap-1.5">
+      <div className="mt-1.5 flex flex-wrap justify-end gap-1.5">
         <button
           type="button"
           disabled={state === "busy" || note === null || !reply.trim()}
@@ -1793,11 +1801,29 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
             {made !== null ? `Issue #${made}` : "Make an issue"}
           </button>
         )}
+        {change !== null && where.trusted && note !== null && (
+          <AskBot
+            previewId={previewId}
+            note={review}
+            outside={outsideBy !== undefined}
+            onAsked={(a) => {
+              setAsked(a.bot);
+              void load();
+            }}
+          />
+        )}
       </div>
       {made !== null && where.repo && (
         <p className="mt-1 text-right text-[11px]">
           <a href={`/${where.repo}/work`} className="text-accent hover:underline">
             Open the repo's work
+          </a>
+        </p>
+      )}
+      {asked && where.repo && where.number !== null && (
+        <p className="mt-1 text-right text-[11px]">
+          <a href={`/${where.repo}/changes/${where.number}`} className="text-accent hover:underline">
+            @{asked} answers on the change
           </a>
         </p>
       )}
