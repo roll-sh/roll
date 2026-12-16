@@ -168,11 +168,17 @@ impl Store {
         }
     }
 
-    /// The region's spool retired (roll secrets decided it may be): a `retired` break per node
-    /// with batches known to wait or merged lately, a `spool_retired` row, and the retirement kept.
-    pub(crate) fn retire_spool_region(&self, region: &str, by: &str) -> crate::Result<serde_json::Value> {
+    /// The region's spool retired, when roll secrets retires the region: a `retired` break per
+    /// node with batches known to wait or merged lately, a `spool_retired` row, and the retirement
+    /// kept. Its own merges decide too ([`drain::may_retire`] on this spool's state): one that
+    /// merged within the window is left alone (`"retired": false`, and why), as secrets' is.
+    pub fn retire_spool_region(&self, region: &str, by: &str) -> crate::Result<serde_json::Value> {
         let sink = Sink(self);
         let state: Option<State> = parse(self.db.read(|c| c.query_row("SELECT state FROM audit_spool_regions WHERE region = ?", [region], |r| r.get::<_, Option<String>>(0)).optional())?.flatten());
+        if let Err(why) = drain::may_retire(state.as_ref(), self.db.now_ms()?, drain::WINDOW_MS) {
+            tracing::warn!(region, "roll-access's spool isn't retired: {why}");
+            return Ok(serde_json::json!({ "retired": false, "why": format!("roll-access's spool isn't retired: {why}") }));
+        }
         let cursors = roll_region::spool::Sink::cursors(&sink, region).map_err(crate::Error::Internal)?;
         let breaks = drain::retire_gap(region, &cursors, state.as_ref());
         for b in &breaks {
@@ -185,7 +191,7 @@ impl Store {
             c.execute("INSERT INTO audit_spool_regions (region, retired) VALUES (?, ?) ON CONFLICT (region) DO UPDATE SET retired = excluded.retired", params![region, retired])?;
             insert(c, self, &[retire_event(region, by, &gap, now)])
         })?;
-        Ok(serde_json::json!({ "retired_at": now, "gap": gap }))
+        Ok(serde_json::json!({ "retired": true, "retired_at": now, "gap": gap }))
     }
 
     /// The home: the read regions whose spools it merges (rolld): each holds the reseal back until

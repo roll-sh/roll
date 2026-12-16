@@ -2903,7 +2903,38 @@ async fn a_persons_token_acts_as_them() {
         assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
         let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "read": "allow" })))).await;
         assert_eq!(s, StatusCode::OK, "{out}");
+        // Approving a token's access request widens it as much as changing its rules: asked too
+        // (denying never), and approved once she's confirmed it's her.
+        let (agent, _) = d.token(json!([{ "product": "agents", "resources": "*", "actions": { "read": "ask" } }]), json!({})).await;
+        let request = |for_: &'static str| {
+            let (d, agent) = (&d, agent.clone());
+            async move {
+                let (s, a) = d.call(&agent, Method::POST, "/v1/access/requests", Some(json!({ "product": "agents", "action": "admin", "resource": "alice", "for": for_, "reason": "to steer my threads" }))).await;
+                assert_eq!(s, StatusCode::ACCEPTED, "{a}");
+                a["id"].as_str().unwrap().to_string()
+            }
+        };
+        // Two requests (the same one again is the one already waiting).
+        let (wanted, unwanted) = (request("8h").await, request("1h").await);
+        let decide = |id: &str, verdict: &str| {
+            let (d, path) = (&d, format!("/v1/access/approvals/{id}/{verdict}"));
+            async move { d.as_user("usr_alice", Method::POST, &path, None).await }
+        };
+        let (s, e) = decide(&wanted, "approve").await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
+        let (s, e) = decide(&unwanted, "deny").await;
+        assert_eq!((s, e["state"].as_str()), (StatusCode::OK, Some("denied")), "{e}");
+        // A new secret for rules that reveal is asked the same: a token's rotation, a machine
+        // client's making (its secret is a token).
+        let reveal = json!([{ "product": "apps", "resources": "*", "actions": { "reveal": "allow" } }]);
+        let (_, ci) = d.call(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": reveal }))).await;
+        let (s, e) = d.as_user("usr_alice", Method::POST, &format!("/v1/access/tokens/{}/rotate", ci["grant"]["id"].as_str().unwrap()), None).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
+        let (s, e) = d.as_user("usr_alice", Method::POST, "/v1/access/clients", Some(json!({ "name": "nightly", "rules": reveal }))).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
         d.people.3.lock().unwrap().clear();
+        let (s, a) = decide(&wanted, "approve").await;
+        assert_eq!((s, a["state"].as_str()), (StatusCode::OK, Some("approved")), "{a}");
         assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await.0, StatusCode::CREATED);
         let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "reveal": "allow" })))).await;
         assert_eq!(s, StatusCode::OK, "{out}");
@@ -5905,6 +5936,12 @@ async fn risky_approvals_take_a_fresh_factor_bound_to_them() {
         assert!(a.get("fresh_factor_required").is_none(), "{a}");
         d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap();
     }
+    // An access request for `admin` takes a recent sign-in, which a press can't confirm: told where.
+    let (asker, _) = d.token(json!([{ "product": "agents", "resources": "*", "actions": { "read": "ask" } }]), json!({})).await;
+    let (_, r) = d.call(&asker, Method::POST, "/v1/access/requests", Some(json!({ "product": "agents", "action": "admin", "resource": "root", "for": "8h", "reason": "to steer" }))).await;
+    let id = r["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let chat = d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap_err();
+    assert!(chat.contains(&format!("/dashboard/access/approvals?id={id}")), "{chat}");
 }
 
 /// The policy what-if (docs/permissions.md, "What would change"): narrower rules for a token list
@@ -6531,7 +6568,8 @@ async fn a_read_region_sends_a_decoys_use_home_where_its_told() {
 
 /// A read region's gate rows (docs/secrets/multi-region.md, 4.4): spooled there, merged at the home
 /// onto the one chain in order; a batch missing between two is reported (a `spool_gap` row, and
-/// `audit_spool_breaks`) and the chain still verifies.
+/// `audit_spool_breaks`) and the chain still verifies. A region whose spool merged lately isn't
+/// retired here when roll secrets retires it.
 #[test]
 fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_reported() {
     let dir = tempfile::tempdir().unwrap();
@@ -6553,4 +6591,7 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     assert_eq!(store.spool_breaks().unwrap().len(), 1);
     let v = store.verify_audit_chain().unwrap();
     assert!(v.ok && v.rows == 3, "two merged rows and the gap's: {v:?}");
+    let left = store.retire_spool_region("us-west-2", "operator").unwrap();
+    assert!(left["retired"] == false && left["why"].as_str().unwrap().contains("merged"), "{left}");
+    assert_eq!(store.verify_audit_chain().unwrap().rows, 3, "no spool_retired row");
 }

@@ -216,6 +216,12 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         Ok(l) => l,
         Err(e) => return http_error(StatusCode::BAD_REQUEST, &e),
     };
+    // The deployment's MCP policy holds this server as it holds roll's own /v1/mcp
+    // (crate::mcp_policy): every caller but the operator's token, re-read on every request.
+    let conn = match crate::mcp_policy::Conn::of(&m.code, &m.code.caller(bearer(&headers).as_deref()), lockdown) {
+        Ok(c) => c,
+        Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
+    };
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(rpc_error(Value::Null, -32700, format!("parse error: {e}")))).into_response(),
@@ -227,7 +233,7 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         v => vec![v],
     };
     if roll_auth::mcp::is_modern(&headers, &messages) {
-        return modern(m, ext, headers, lockdown, batch, messages).await;
+        return modern(m, ext, headers, conn, batch, messages).await;
     }
     let initializing = messages.iter().any(|v| v.get("method").and_then(Value::as_str) == Some("initialize"));
     // A version roll doesn't speak gets the ones it does, before a session is looked for, so a
@@ -277,9 +283,9 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
             return StatusCode::ACCEPTED.into_response();
         }
         let (mm, h) = (m.clone(), headers.clone());
-        return as_events(&m, &ext, &headers, async move { process(&mm, &h, lockdown, messages).await.0 });
+        return as_events(&m, &ext, &headers, async move { process(&mm, &h, conn, messages).await.0 });
     }
-    let (mut responses, new_session) = process(&m, &headers, lockdown, messages).await;
+    let (mut responses, new_session) = process(&m, &headers, conn, messages).await;
     let mut resp = if responses.is_empty() {
         StatusCode::ACCEPTED.into_response()
     } else if batch {
@@ -319,7 +325,7 @@ fn as_events(m: &Mcp, ext: &axum::http::Extensions, headers: &HeaderMap, answer:
 /// A 2026-07-28 request: one message, checked by the revision's rules (`roll_auth::mcp::check`),
 /// with no session (the caller is its token, looked up on every request as on every other), and
 /// its errors carrying its id. Tools are listed and called exactly as for a handshake client.
-async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, lockdown: bool, batch: bool, messages: Vec<Value>) -> Response {
+async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: crate::mcp_policy::Conn, batch: bool, messages: Vec<Value>) -> Response {
     if batch {
         return http_error(StatusCode::BAD_REQUEST, "a 2026-07-28 request is one JSON-RPC message, not a batch");
     }
@@ -336,9 +342,9 @@ async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, lockdow
     }
     if wants_sse(&headers) {
         let (mm, h) = (m.clone(), headers.clone());
-        return as_events(&m, &ext, &headers, async move { vec![modern_answer(&mm, &h, lockdown, &messages[0]).await] });
+        return as_events(&m, &ext, &headers, async move { vec![modern_answer(&mm, &h, conn, &messages[0]).await] });
     }
-    let r = modern_answer(&m, &headers, lockdown, msg).await;
+    let r = modern_answer(&m, &headers, conn, msg).await;
     // A method the revision doesn't have is a 404 (with its JSON-RPC error), so a client tells it
     // from a server with no MCP endpoint here; a header that doesn't say what the body does, 400.
     let status = match r["error"]["code"].as_i64() {
@@ -349,19 +355,19 @@ async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, lockdow
     (status, Json(r)).into_response()
 }
 
-async fn modern_answer(m: &Mcp, headers: &HeaderMap, lockdown: bool, msg: &Value) -> Value {
+async fn modern_answer(m: &Mcp, headers: &HeaderMap, conn: crate::mcp_policy::Conn, msg: &Value) -> Value {
     let method = msg["method"].as_str().unwrap_or_default();
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let resp = match method {
         // The revision has no handshake: every request carries its version and capabilities.
         "initialize" | "ping" => rpc_error(id, -32601, format!("{method} isn't a 2026-07-28 method: that revision has no handshake, and every request carries its version and capabilities in _meta")),
-        "server/discover" => rpc_result(id, roll_auth::mcp::discover(&PROTOCOL_VERSIONS, capabilities(), Value::String(instructions(lockdown)))),
+        "server/discover" => rpc_result(id, roll_auth::mcp::discover(&PROTOCOL_VERSIONS, capabilities(), Value::String(instructions(conn.lockdown)))),
         // No tool asks for input, but a retry's answers are still checked (SEP-2322): an object of
         // answer objects, keyed by input request.
         "tools/call" if msg["params"].get("inputResponses").is_some_and(|r| r.as_object().is_none_or(|o| o.values().any(|a| !a.is_object()))) => {
             rpc_error(id, -32602, "inputResponses is an object of the answers (each an object), keyed by each input request's name")
         }
-        _ => process(m, headers, lockdown, vec![msg.clone()]).await.0.pop().unwrap_or_else(|| rpc_error(id, -32600, "nothing to answer")),
+        _ => process(m, headers, conn, vec![msg.clone()]).await.0.pop().unwrap_or_else(|| rpc_error(id, -32600, "nothing to answer")),
     };
     roll_auth::mcp::finish(method, resp, server_info())
 }
@@ -383,7 +389,7 @@ fn wants_sse(h: &HeaderMap) -> bool {
 
 /// Answer each request in `messages` (notifications get none); the new session id when one
 /// of them was `initialize`.
-async fn process(m: &Mcp, headers: &HeaderMap, lockdown: bool, messages: Vec<Value>) -> (Vec<Value>, Option<String>) {
+async fn process(m: &Mcp, headers: &HeaderMap, conn: crate::mcp_policy::Conn, messages: Vec<Value>) -> (Vec<Value>, Option<String>) {
     let mut new_session = None;
     let mut responses = Vec::new();
     for msg in messages {
@@ -401,7 +407,7 @@ async fn process(m: &Mcp, headers: &HeaderMap, lockdown: bool, messages: Vec<Val
         };
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         let resp = match method {
-            "initialize" => match initialize(m, headers, &params, lockdown) {
+            "initialize" => match initialize(m, headers, &params, conn.lockdown) {
                 Ok((result, sid)) => {
                     new_session = Some(sid);
                     rpc_result(id, result)
@@ -409,19 +415,30 @@ async fn process(m: &Mcp, headers: &HeaderMap, lockdown: bool, messages: Vec<Val
                 Err(e) => rpc_error(id, -32603, format!("couldn't start a session: {e}")),
             },
             "ping" => rpc_result(id, json!({})),
-            "tools/list" => rpc_result(id, json!({ "tools": tools() })),
+            "tools/list" => {
+                let mut listed = tools();
+                // Held to reading (the policy's mcp_read_only): only read-only tools, as /v1/mcp lists them.
+                if conn.read_only {
+                    listed.retain(|t| t["annotations"]["readOnlyHint"] == true);
+                }
+                rpc_result(id, json!({ "tools": listed }))
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 // A tool it doesn't have is a tool error the model reads, as the official SDKs answer
                 // it (SEP-2145); arguments that aren't an object stay a protocol error.
-                if !tools().iter().any(|t| t["name"] == name) {
+                let definition = tools().into_iter().find(|t| t["name"] == name);
+                if definition.is_none() {
                     let text = format!("unknown tool {name:?}");
                     rpc_result(id, json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "error": text, "code": "unknown_tool" }, "isError": true }))
                 } else if !args.is_object() {
                     rpc_error(id, -32602, "arguments must be an object")
+                } else if conn.read_only && definition.is_some_and(|t| t["annotations"]["readOnlyHint"] != true) {
+                    let text = crate::mcp_policy::read_only_refusal(name);
+                    rpc_result(id, json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "error": text, "code": "read_only" }, "isError": true }))
                 } else {
-                    rpc_result(id, call_tool(m, headers, name, &args, lockdown).await)
+                    rpc_result(id, call_tool(m, headers, name, &args, conn).await)
                 }
             }
             // No resources or prompts: the lists are empty, and reading one is "not found" (which
@@ -1237,7 +1254,7 @@ fn every_tool() -> Vec<Value> {
             &["change", "lane"],
             false,
         ),
-        tool("close_change", "Close a change", "Close a change without landing it. It can't be reopened: make a new change to try again.", json!({ "change": change }), &["change"], false),
+        tool("close_change", "Close a change", "Close a change without landing it. A writer can reopen it from its page while its branch has no other open change.", json!({ "change": change }), &["change"], false),
         tool(
             "report_check",
             "Report a check on a change",
@@ -1709,19 +1726,36 @@ struct Call<'a> {
     headers: &'a HeaderMap,
     /// Put on every request a call makes (roll's MCP server marks its tool calls).
     extensions: Option<&'a axum::http::Extensions>,
-    /// `/v1/code/mcp`'s flow guard (`crate::mcp_flow`): a request it holds isn't sent. roll's own
-    /// `/v1/mcp` fronts these tools through rolld's gate, which guards each request itself.
-    guard: Option<&'a crate::mcp_flow::Guard<'a>>,
+    /// What holds the requests of a call on `/v1/code/mcp`: a request held isn't sent. roll's own
+    /// `/v1/mcp` fronts these tools through rolld's gate, which holds each request itself.
+    held: Option<&'a Held<'a>>,
     /// The requests the call sent, for whether what it read was public (`crate::mcp_flow::Reads`).
     reads: &'a crate::mcp_flow::Reads,
+    /// The tool called.
+    tool: &'a str,
+}
+
+/// What holds a call's requests on `/v1/code/mcp`: the flow guard (`crate::mcp_flow`), and the
+/// policy's `agents_ask` (`crate::mcp_policy`) for anyone but the operator.
+struct Held<'a> {
+    code: &'a Code,
+    guard: Option<&'a crate::mcp_flow::Guard<'a>>,
+    agents_ask: bool,
 }
 
 impl Call<'_> {
     async fn api(&self, method: Method, path: &str, body: Option<Value>) -> Api {
-        if let Some(why) = self.guard.and_then(|g| g.held(&method, path, body.as_ref())) {
-            let msg = crate::mcp_flow::refusal(&why);
-            let body = json!({ "error": msg, "code": crate::mcp_flow::REFUSED, "flow": why });
-            return Api { status: StatusCode::FORBIDDEN, body, raw: Vec::new(), content_type: "application/json".into(), outside: false };
+        let refused = |body: Value| Api { status: StatusCode::FORBIDDEN, body, raw: Vec::new(), content_type: "application/json".into(), outside: false };
+        if let Some(h) = self.held {
+            if h.agents_ask
+                && let Some(msg) = crate::mcp_policy::asks(h.code, self.tool, &method, path, body.as_ref())
+            {
+                return refused(json!({ "error": msg, "code": crate::mcp_policy::AGENTS_ASK }));
+            }
+            if let Some(why) = h.guard.and_then(|g| g.held(&method, path, body.as_ref())) {
+                let msg = crate::mcp_flow::refusal(&why);
+                return refused(json!({ "error": msg, "code": crate::mcp_flow::REFUSED, "flow": why }));
+            }
         }
         self.reads.note(path);
         let mut b = Request::builder().method(method).uri(path);
@@ -1868,7 +1902,7 @@ fn body_of(args: &Value, drop: &[&str]) -> Value {
     b
 }
 
-async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, lockdown: bool) -> Value {
+async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: crate::mcp_policy::Conn) -> Value {
     // A credential headed where people and agents read it isn't sent (roll_auth::credentials, as
     // roll's own `/v1/mcp` does before it fronts these tools): a write's arguments only.
     let definition = tools().into_iter().find(|t| t["name"] == name);
@@ -1890,7 +1924,9 @@ async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, lockd
         Err(e) => return json!({ "content": [{ "type": "text", "text": e.to_string() }], "structuredContent": { "error": e.to_string() }, "isError": true }),
     };
     let reads = crate::mcp_flow::Reads::default();
-    let mut result = guarded(&m.api, headers, None, guard.as_ref(), &reads, name, args).await;
+    let held = Held { code: &m.code, guard: guard.as_ref(), agents_ask: conn.agents_ask };
+    let mut result = guarded(&m.api, headers, None, Some(&held), &reads, name, args).await;
+    let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer) {
         match g.mark(b, args, &reads, &result, lockdown) {
             Ok(true) => m.maybe_prune(crate::db::now()),
@@ -1963,8 +1999,8 @@ pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Op
     result
 }
 
-async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, guard: Option<&crate::mcp_flow::Guard<'_>>, reads: &crate::mcp_flow::Reads, name: &str, args: &Value) -> Value {
-    let c = Call { api, headers, extensions, guard, reads };
+async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, held: Option<&Held<'_>>, reads: &crate::mcp_flow::Reads, name: &str, args: &Value) -> Value {
+    let c = Call { api, headers, extensions, held, reads, tool: name };
     // A value of the wrong type says so, rather than "is required" (roll_auth::mcp, as roll's own
     // /v1/mcp does).
     let product = if name.contains("agent") { "agents" } else { "code" };

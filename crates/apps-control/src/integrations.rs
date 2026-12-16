@@ -279,9 +279,10 @@ pub trait SecretSource: Send + Sync {
     /// in the clear: each key resolves for them read as roll secrets' own reveal would read it
     /// (the environment's base, imports and references only as far as they may reveal; a token's
     /// scope; protected environments), and so does each `roll://` reference. `…/variables/values`,
-    /// a shell and a job's output answer only then, never in part. No: the safe default.
-    async fn may_reveal(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _ask: Reveal<'_>) -> bool {
-        false
+    /// a shell and a job's output answer only then, never in part. No: the safe default. A
+    /// [`StepUp`] when roll secrets asks `who`'s session to confirm it's them first.
+    async fn may_reveal(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _ask: Reveal<'_>) -> anyhow::Result<bool> {
+        Ok(false)
     }
     /// What the project's secrets in `env` are, as a digest with no value in it (roll secrets'
     /// versions and keyed fingerprints): it changes when one of them does. Kept with each
@@ -1272,6 +1273,23 @@ pub trait Resources: Send + Sync {
     async fn may_rewind(&self, who: &Acting, _point: &crate::model::RestorePoint) -> bool {
         *who == Acting::Operator
     }
+    /// One read on a linked roll Postgres (`ref`; its branch `branch`, else its main one) as
+    /// `who`, through roll Postgres' own query route with `read_only` (a role that can only read:
+    /// Postgres refuses a write), its gate deciding it as `who`'s own request: never roll's
+    /// superuser, never a second SQL path. At most `rows` rows and `bytes` of their cells kept
+    /// (`cut` says some were left out), cancelled past [`crate::template_data::TIMEOUT`]. The last
+    /// statement's result that has columns. Its errors are the route's statuses: 400 with
+    /// Postgres' words, 403 when `who` may not read it, 409 when it didn't answer.
+    async fn pg_read(&self, _who: &Acting, _ref: &str, _branch: Option<&str>, _sql: &str, _rows: usize, _bytes: usize) -> crate::Result<PgRows> {
+        Err(crate::Error::Conflict("roll postgres isn't on this node".into()))
+    }
+
+    /// Whether `who` may still run [`Resources::pg_read`] there now: a link's maker, asked on every
+    /// read of the link (a kept result's too), never cached.
+    async fn pg_may_read(&self, _who: &Acting, _ref: &str, _branch: Option<&str>) -> bool {
+        false
+    }
+
     /// Rewind `point`'s database through its product's own restore route, called as `who` through
     /// the gate: what keeps the state it had until now (a branch, an archive), named. `backup`
     /// names it; asked again with the same name, the product keeps the first one it made.
@@ -1417,6 +1435,15 @@ pub const DATA_COPY_USE: &str = "apps.datacopy";
 pub struct Rotated {
     pub kept: String,
     pub undo: String,
+}
+
+/// What [`Resources::pg_read`] answered: one statement's columns and rows (a null is `None`), and
+/// whether rows past its bounds were left out. No `Debug`: rows are data.
+#[derive(Default)]
+pub struct PgRows {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub cut: bool,
 }
 
 /// No data products on this node: links can't be made.

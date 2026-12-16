@@ -671,8 +671,10 @@ impl code_control::GrantReach for CodeReach {
     }
 }
 
-/// The flow guard of roll code's own MCP server (`/v1/code/mcp`, code_control::mcp_flow): the
-/// policy's `flow_guard` and `flow_guard_acts`, and each request's action as the catalogue gives it.
+/// The MCP policy of roll code's own MCP server (`/v1/code/mcp`, code_control::mcp_flow and
+/// mcp_policy): the policy's `flow_guard` and `flow_guard_acts`, `mcp_lockdown`, `mcp_read_only`,
+/// `mcp_require_grant` and `agents_ask`, read as `/v1/mcp` reads them (`Access::policy_now`), and
+/// each request's product and action as the catalogue gives them.
 pub struct CodeFlow(pub Arc<Access>);
 
 impl code_control::FlowPolicy for CodeFlow {
@@ -684,9 +686,26 @@ impl code_control::FlowPolicy for CodeFlow {
         self.0.policy_now().flow_guard_acts.0.has(action)
     }
 
-    fn action(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<roll_auth::scope::Action> {
+    fn about(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<(&'static str, roll_auth::scope::Action)> {
         let found = roll_access::catalog::by_path(method, path)?;
-        Some(found.row.action(method, found.params.as_deref().unwrap_or_default(), body))
+        Some((found.row.product, found.row.action(method, found.params.as_deref().unwrap_or_default(), body)))
+    }
+
+    fn lockdown(&self) -> bool {
+        self.0.policy_now().mcp_lockdown
+    }
+
+    fn read_only(&self) -> bool {
+        self.0.policy_now().mcp_read_only
+    }
+
+    fn require_grant(&self) -> bool {
+        self.0.policy_now().mcp_require_grant
+    }
+
+    fn agents_ask(&self, product: &str, action: roll_auth::scope::Action) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        self.0.policy_now().agent_asks(product, action, None, Some(now))
     }
 }
 
@@ -893,6 +912,10 @@ mod tests {
             .collect();
         let ours: Vec<(String, String, String)> = ours::HELD.iter().map(|(m, r, w)| (m.to_string(), r.to_string(), w.to_string())).collect();
         assert_eq!(ours, theirs);
+        // Its refusal of what the policy's agents_ask covers names the gate's kind, in its words.
+        use code_control::mcp_policy as policy;
+        let kind = roll_access::decided::AskKind::AgentsAsk;
+        assert_eq!((serde_json::json!(policy::AGENTS_ASK), policy::AGENTS_ASK_WHY), (serde_json::to_value(kind).unwrap(), kind.words()));
     }
 
     /// A workflow may need roll code's tools by their fronted names: each is one roll code has.

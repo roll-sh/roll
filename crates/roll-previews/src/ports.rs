@@ -409,6 +409,9 @@ pub struct ServiceSpec {
     /// Run once per revision, its result kept as an image a start runs `run` from (`roll.toml`
     /// `build`; [`crate::runtime::Runtime`]). None: `run` does everything at each start.
     pub build: Option<String>,
+    /// Its repo says the build writes only inside its tree (`roll.toml` `build_keeps = "tree"`):
+    /// what a runtime that keeps only the tree needs to keep it.
+    pub build_in_tree: bool,
     pub run: String,
     pub port: u16,
     pub memory_mb: u32,

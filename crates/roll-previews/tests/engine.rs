@@ -98,6 +98,7 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     for (name, files) in [
         ("web", json!({ "package.json": { "content": package } })),
         ("api", json!({ "package.json": { "content": package }, "roll.toml": { "content": configured } })),
+        ("pn", json!({ "package.json": { "content": package }, "pnpm-lock.yaml": { "content": "lockfileVersion: '9.0'\n" } })),
         ("mono", json!({
             "package.json": { "content": r#"{"name": "mono", "private": true}"# },
             "pnpm-workspace.yaml": { "content": "packages:\n  - apps/*\n  - packages/*\n" },
@@ -113,7 +114,7 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     }
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let shop = ws.create("", "shop", "", None).unwrap();
-    for repo in ["acme/web", "acme/api", "acme/mono"] {
+    for repo in ["acme/web", "acme/api", "acme/pn", "acme/mono"] {
         ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, repo, 0.0, 0.0).unwrap();
     }
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
@@ -132,6 +133,16 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
         ("node:22-slim", Some("npm install && npm run build"), "npm run start", 8080, Some("/")),
         "{toml}"
     );
+    assert!(spec.build_in_tree, "npm installs into the folder, and the section says so: {toml}");
+    // pnpm through corepack's commands put in the tree and on the path, at the build and at the
+    // start (a script that calls pnpm finds it), never `corepack enable` into the image.
+    let pn = of("acme/pn");
+    let toml = pn["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the pnpm repo: {pn}"));
+    let spec = code_preview::RollToml::parse(toml).unwrap().preview.expect("a [preview] section");
+    let (build, path) = (spec.build.as_deref().unwrap_or_default(), "export PATH=/app/.corepack/bin:$PATH && ");
+    assert!(build.starts_with(&format!("mkdir -p /app/.corepack/bin && {path}corepack enable --install-directory /app/.corepack/bin && pnpm install")), "{toml}");
+    assert!(build.ends_with(" && pnpm run build"), "{toml}");
+    assert_eq!((spec.run.as_str(), spec.env.get("COREPACK_HOME").map(String::as_str), spec.build_in_tree), (format!("{path}npm run start").as_str(), Some("/app/.corepack"), true), "{toml}");
     assert_eq!(web["base"], code.store.get_ref(&code.find_repo_following("acme", "web").unwrap().id, "main").unwrap().unwrap().to_string());
     assert_eq!(of("acme/api")["toml"], json!(null), "a repo with a [preview] gets none");
     let mono = of("acme/mono");
@@ -5233,14 +5244,18 @@ async fn only_the_last_three_heads_output_is_kept() {
     assert_eq!(lines, ["seed output"]);
 }
 
-/// A fake Docker that keeps images (`[preview] build`): what each container ran, and the images
-/// its builds were kept as. A build exits with `build_exit`; a started service answers at `at`.
+/// A fake isolation that keeps builds (`[preview] build`): what each container ran, and the
+/// builds kept. A build exits with `build_exit`; a started service answers at `at`.
 struct Builder {
     /// Containers made with a tree copied in: (name, command).
     prepared: parking_lot::Mutex<Vec<(String, String)>>,
-    /// Containers made from a kept image: (image, command).
-    created: parking_lot::Mutex<Vec<(String, String)>>,
-    images: parking_lot::Mutex<Vec<code_preview::isolation::KeptImage>>,
+    /// Containers made from a kept build: (the build, command).
+    created: parking_lot::Mutex<Vec<(code_preview::BuildRef, String)>>,
+    images: parking_lot::Mutex<Vec<code_preview::KeptBuild>>,
+    /// Keeps only the working directory's files, as Fargate does (else an image, as Docker).
+    tree_only: std::sync::atomic::AtomicBool,
+    /// A build that succeeds can't be kept, for what it left.
+    unkeepable: std::sync::atomic::AtomicBool,
     build_exit: std::sync::atomic::AtomicI32,
     at: std::net::SocketAddr,
 }
@@ -5277,28 +5292,33 @@ impl code_preview::Isolation for Builder {
     fn reach(&self, url: &str) -> String {
         url.to_string()
     }
-    fn keeps_images(&self) -> bool {
-        true
+    fn keeps_builds(&self) -> code_preview::Keeps {
+        if self.tree_only.load(Ordering::SeqCst) { code_preview::Keeps::Tree } else { code_preview::Keeps::Image }
     }
-    async fn commit(&self, _: &str, image: &str, labels: &[(String, String)]) -> anyhow::Result<()> {
-        let labels = labels.iter().cloned().collect();
-        self.images.lock().push(code_preview::isolation::KeptImage { id: image.to_string(), names: vec![image.to_string()], labels });
+    async fn keep_build(&self, _: &str, of: &code_preview::BuildRef) -> anyhow::Result<()> {
+        if self.unkeepable.load(Ordering::SeqCst) {
+            return Err(code_preview::isolation::Unkeepable("the files are larger than 4096 MiB".into()).into());
+        }
+        let mut images = self.images.lock();
+        let id = format!("{}/{}/{}", of.change, of.service, of.revision);
+        let made_ms = images.len() as u128;
+        images.push(code_preview::KeptBuild { id, of: of.clone(), current: true, bytes: 1, made_ms });
         Ok(())
     }
-    async fn has_image(&self, image: &str) -> bool {
-        self.images.lock().iter().any(|i| i.id == image)
+    async fn has_build(&self, of: &code_preview::BuildRef) -> bool {
+        self.images.lock().iter().any(|i| i.of == *of)
     }
-    async fn create(&self, job: &code_preview::Job) -> anyhow::Result<()> {
-        self.created.lock().push((job.image.clone(), job.run.clone()));
+    async fn create(&self, job: &code_preview::Job, from: &code_preview::BuildRef) -> anyhow::Result<()> {
+        self.created.lock().push((from.clone(), job.run.clone()));
         Ok(())
     }
-    async fn images(&self, label: &str, value: &str) -> Vec<code_preview::isolation::KeptImage> {
-        self.images.lock().iter().filter(|i| i.labels.get(label).map(String::as_str) == Some(value)).cloned().collect()
+    async fn builds(&self, change: Option<&str>) -> Vec<code_preview::KeptBuild> {
+        self.images.lock().iter().filter(|i| change.is_none_or(|c| i.of.change == c)).cloned().collect()
     }
-    async fn remove_image(&self, image: &str) -> bool {
+    async fn remove_build(&self, id: &str) -> bool {
         let mut images = self.images.lock();
         let before = images.len();
-        images.retain(|i| i.id != image);
+        images.retain(|i| i.id != id);
         images.len() < before
     }
 }
@@ -5324,14 +5344,14 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
         }
     });
-    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), build_exit: Default::default(), at });
+    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
     let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees), e.engine.store.clone());
     rt.attach(&e.engine);
     (rt, iso)
 }
 
-/// With `build`, a revision is built once and kept as an image: every later start of it (a wake
-/// after a sleep) runs only `run`, from that image, with no tree copied in.
+/// With `build`, a revision is built once and kept: every later start of it (a wake after a
+/// sleep) runs only `run`, from that build, with no tree copied in.
 #[tokio::test]
 async fn a_build_runs_once_per_revision_and_starts_run_only_run() {
     use roll_previews::ports::Apps;
@@ -5344,7 +5364,7 @@ async fn a_build_runs_once_per_revision_and_starts_run_only_run() {
     rt.wake(&p.id, "web").await.unwrap();
     rt.sleep(&p.id, "web").await;
     rt.wake(&p.id, "web").await.unwrap();
-    let image = roll_previews::runtime::image_name(&p.id, "web", "cs_7a");
+    let image = roll_previews::runtime::build_ref(&p.id, "web", "cs_7a");
     let built: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
     assert_eq!(built, ["npm ci && npm run build"], "built once, the only container a tree went into");
     assert_eq!(*iso.created.lock(), [(image.clone(), "node app.js".to_string()), (image.clone(), "node app.js".to_string())], "both starts ran only run, from the build");
@@ -5373,6 +5393,68 @@ async fn a_failed_build_fails_the_start_with_its_output_kept() {
     assert!(iso.images.lock().is_empty() && iso.created.lock().is_empty(), "nothing kept, nothing started");
 }
 
+/// Where only the working directory is kept (Fargate), a build is kept only for a service whose
+/// repo says its build stays in its tree: without `build_keeps = "tree"` every start builds in
+/// its own task, said once with what to set, and nothing is kept; with it, built once and kept.
+#[tokio::test]
+async fn where_only_the_tree_is_kept_a_build_is_kept_only_when_its_repo_says_it_stays_there() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("pip install -r requirements.txt".into());
+    e.code.open(change("chg_bt", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bt").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    iso.tree_only.store(true, Ordering::SeqCst);
+    rt.wake(&p.id, "web").await.unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let ran: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
+    let each = "{ pip install -r requirements.txt\n} && { node app.js\n}";
+    assert_eq!(ran, [each, each], "each start installs where it runs: what pip put outside the tree is there");
+    assert!(iso.images.lock().is_empty() && iso.created.lock().is_empty(), "nothing kept, nothing started from a build");
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.contains("builds each start")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("web builds each start: ") && said[0].contains("build_keeps = \"tree\""), "{said:?}");
+
+    // A repo that says its build stays in its tree: built once, started from it.
+    *e.code.build_in_tree.lock() = true;
+    e.code.open(change("chg_bt2", 8));
+    e.engine.pass().await.unwrap();
+    let q = e.engine.store.row_by_change("chg_bt2").unwrap().unwrap();
+    rt.wake(&q.id, "web").await.unwrap();
+    rt.sleep(&q.id, "web").await;
+    rt.wake(&q.id, "web").await.unwrap();
+    assert_eq!(iso.prepared.lock().len(), 3, "one build more");
+    assert_eq!(iso.created.lock().iter().map(|(_, run)| run.as_str()).collect::<Vec<_>>(), ["node app.js", "node app.js"]);
+}
+
+/// A build that succeeds and can't be kept (its files are more than a build may leave) doesn't
+/// fail the start: the start builds in its own task, as a runtime that keeps nothing would, the
+/// activity says why once, and the next wake doesn't run a build of its own again.
+#[tokio::test]
+async fn a_build_that_cant_be_kept_builds_each_start_instead() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_bu", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bu").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    iso.unkeepable.store(true, Ordering::SeqCst);
+    rt.wake(&p.id, "web").await.unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let ran: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
+    let each = "{ npm ci && npm run build\n} && { node app.js\n}";
+    assert_eq!(ran, ["npm ci && npm run build", each, each], "one build that couldn't be kept, then each start builds where it runs");
+    assert!(iso.created.lock().is_empty());
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.contains("builds each start")).collect();
+    assert_eq!(said, ["web builds each start: its build can't be kept (the files are larger than 4096 MiB)"]);
+    let (kept, _) = e.engine.kept_lines(&p.id, p.build(), None, "build:web").unwrap();
+    assert!(kept.ok, "the build itself succeeded: {kept:?}");
+}
+
 /// A service's kept builds go with the pushes they belong to: its current head's and its kept
 /// earlier pushes' (the last 3) stay, an older head's image is removed.
 #[tokio::test]
@@ -5393,7 +5475,7 @@ async fn only_the_builds_of_pushes_it_keeps_stay() {
         rt.wake(&p.id, "web").await.unwrap();
     }
     assert_eq!(iso.prepared.lock().len(), 5, "each head built once");
-    let mut revisions: Vec<String> = iso.images.lock().iter().map(|i| i.labels["sh.roll.code.revision"].clone()).collect();
+    let mut revisions: Vec<String> = iso.images.lock().iter().map(|i| i.of.revision.clone()).collect();
     revisions.sort();
     assert_eq!(revisions, ["cs_8b", "cs_8c", "cs_8d", "cs_8e"], "the first head's build went with its push");
 }

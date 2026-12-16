@@ -190,6 +190,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}/revise", post(revise))
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
+        .route("/v1/code/changes/{id}/reopen", post(reopen_change))
         .route("/v1/code/changes/{id}/checks", post(report_check))
         .route("/v1/code/changes/{id}/preview", post(create_preview).delete(delete_preview))
         .route("/v1/code/changes/{id}/unstored/{fingerprint}", get(unstored_target))
@@ -666,6 +667,7 @@ async fn blob(
     State(code): S,
     caller: Caller,
     method: axum::http::Method,
+    headers: axum::http::HeaderMap,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
 ) -> Result<Response> {
     let r = code.readable(&caller, &owner, &repo)?;
@@ -686,11 +688,39 @@ async fn blob(
             h.insert(header::ETAG, v);
         }
         h.insert(header::CACHE_CONTROL, blob_cache(&r, &rev));
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         return Ok(resp);
     }
     let (cs, file) = code.blob(&r, &rev, &path).await?;
-    let mut resp = file.data.clone().into_response();
+    // A range of it (a video seeking, Safari's player asks for nothing else): RFC 9110's, the
+    // whole file when an `If-Range` names another version.
+    let size = file.data.len() as u64;
+    let etag = file.oid.hex();
+    let header_str = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
+    let range = match header_str(header::IF_RANGE) {
+        Some(v) if v.trim().trim_matches('"') != etag => None,
+        _ => crate::releases::byte_range(header_str(header::RANGE), size),
+    };
+    let mut resp = match &range {
+        Some(Err(())) => {
+            let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                res.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            res
+        }
+        Some(Ok(span)) => {
+            let mut res = file.data.slice(span.start as usize..span.end as usize).into_response();
+            *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {}-{}/{size}", span.start, span.end - 1)) {
+                res.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            res
+        }
+        None => file.data.clone().into_response(),
+    };
     let h = resp.headers_mut();
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     let content_type = render::content_type(&path, &file.data);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -1116,6 +1146,11 @@ async fn change_revisions(State(code): S, caller: Caller, Path(id): Path<String>
             let read = code.resolve_rev(&r, &v.head).ok().and_then(|id| code.store.info(&r.id, &id).ok().flatten());
             v.summary = read.map(|i| i.summary).unwrap_or_default();
             v.outside = c.outside;
+            // Who pushed it, by their name now (a credit names an owner by id).
+            v.by = v.pushed_by.as_deref().and_then(crate::profile::Credit::parse).and_then(|p| {
+                let o = code.db.owner_by_id(&p.owner_id).ok().flatten()?;
+                Some(RevisionBy { name: o.name, agent: p.agent })
+            });
         }
         revs
     })
@@ -1180,6 +1215,12 @@ async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) ->
     let (_, c) = code.writable_change(&caller, &id)?;
     let by = crate::inbox::person(&code, &caller)?;
     Ok(Json(code.close_change(&c, by.as_deref())?))
+}
+
+async fn reopen_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
+    let (_, c) = code.writable_change(&caller, &id)?;
+    let by = crate::inbox::person(&code, &caller)?;
+    Ok(Json(code.reopen_change(&c, by.as_deref())?))
 }
 
 async fn report_check(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {

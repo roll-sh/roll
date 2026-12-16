@@ -2044,6 +2044,15 @@ impl Access {
             if approve && !roll_auth::roles::decisions::FRESH_FACTOR_FROM_CHAT && me.store.approval(&approval).is_ok_and(|a| a.state == "pending" && me.needs_fresh_factor(&a)) {
                 return Err(Error::Forbidden(format!("approving this takes a fresh passkey or authenticator code, which a chat button can't prove: approve it at {}", me.approval_url(&approval))));
             }
+            // Nor does it confirm a recent sign-in: an access request or an elevation whose rules
+            // take step-up is approved on the dashboard too.
+            if approve
+                && let Ok(a) = me.store.approval(&approval)
+                && a.state == "pending"
+                && me.widens(&a)?.is_some_and(|r| me.needs_step_up(&r))
+            {
+                return Err(Error::Forbidden(format!("approving this gives rules that could reveal or administer something, which takes a recent sign-in a chat button can't confirm: approve it at {}", me.approval_url(&approval))));
+            }
             let r = me.decide(&approval, approve, &by, None, None);
             // Already decided or expired: bring the card up to date as well.
             if r.is_err()
@@ -2616,7 +2625,10 @@ impl Access {
     /// ([`Access::needs_step_up`]) only while it proved who it is lately (`SignedIn::fresh_until`,
     /// resolved by the gate with the request). 403 `reauth_required` otherwise, as making a token
     /// is: the dashboard asks and tries again. Asked by a token's change, a consent (a device's
-    /// too, and an MCP client's), an OAuth step-up, an admin's approval of a waiting token and an approval remembered; a
+    /// too, and an MCP client's), an OAuth step-up, an admin's approval of a waiting token, an approval
+    /// remembered, approving an access request or an elevation ([`Access::widens`]), and a new
+    /// secret for existing rules (a token's or a machine client's rotation, a machine client's
+    /// making); a
     /// token's making asks for a recent proof whatever its rules.
     pub(crate) fn step_up_for(&self, ext: &axum::http::Extensions, rules: &roll_auth::scope::Scope) -> Result<()> {
         let Some(u) = ext.get::<roll_auth::SignedIn>() else { return Ok(()) };
@@ -2637,6 +2649,20 @@ impl Access {
     /// says reach where it asks for a recent sign-in ([`Access::step_up_reach`]: roll secrets'
     /// step-up environments). One condition for every product; `deploy` acts, it doesn't read
     /// values, so it isn't one.
+    /// The rules approving `a` adds to a grant for a while: an access request's one rule, or the
+    /// role an elevation asks for (`None` for an approval of one request, which adds no rule).
+    /// Approving one asks step-up of them as a token's change does ([`Access::step_up_for`]).
+    pub(crate) fn widens(&self, a: &store::Approval) -> Result<Option<roll_auth::scope::Scope>> {
+        if a.method == store::ELEVATE {
+            let role = roll_auth::roles::Role::parse(&a.action).unwrap_or(roll_auth::roles::Role::Admin);
+            return Ok(Some(roll_auth::scope::Scope(roll_auth::roles::elevation_rules(a.resource.as_deref().unwrap_or_default(), role, a.environment.as_deref()))));
+        }
+        Ok(match crate::api::asked_for(a) {
+            Some(_) => Some(roll_auth::scope::Scope(vec![crate::api::rule_of(a)?])),
+            None => None,
+        })
+    }
+
     pub fn needs_step_up(&self, rules: &roll_auth::scope::Scope) -> bool {
         use roll_auth::scope::Action;
         rules.0.iter().any(|r| r.actions.contains_key(&Action::Reveal) || r.actions.contains_key(&Action::Admin)) || self.step_up_reach.get().is_some_and(|reach| reach(rules))

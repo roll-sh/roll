@@ -821,10 +821,24 @@ async fn template_columns(State(apps): S, Path((id, env, table)): Path<(String, 
 async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let ask: crate::template_data::QueryAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let (format, saved) = (ask.format, ask.saved.clone());
+    // A linked Postgres' read runs as the caller (`data_source.rs`).
+    let who = acting(&apps, &ext).ok();
     match format {
-        Some(f) => Ok(download(apps.template_download(&id, &env, ask, actor(&ext)).await?, f, saved.as_deref().unwrap_or("query"))),
-        None => ok(apps.template_query(&id, &env, ask, actor(&ext), opener(&ext)).await?),
+        Some(f) => Ok(download(apps.template_download(&id, &env, ask, actor(&ext), who).await?, f, saved.as_deref().unwrap_or("query"))),
+        None => ok(apps.template_query(&id, &env, ask, actor(&ext), opener(&ext), who).await?),
     }
+}
+
+/// `?source=`: where a Data tab read runs (`data_source.rs`), the template database by default.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DataSourceQuery {
+    source: Option<String>,
+}
+
+fn source_of(q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>) -> Result<crate::data_source::Source, Error> {
+    let Ok(Query(q)) = q else { return Err(Error::BadRequest("takes only source (template or pg:<ref>)".into())) };
+    crate::data_source::Source::parse(q.source.as_deref())
 }
 
 /// A download as a file: CSV or JSON. A cut CSV's last line says so (`# roll: `), and answered
@@ -882,21 +896,21 @@ fn history_person(ext: &Extensions) -> Result<String, Error> {
 
 /// `GET …/template/history`: the caller's own last runs in the environment, newest first, with
 /// their text.
-async fn query_history(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    ok(apps.query_history(&id, &env, &history_person(&ext)?).await?)
+async fn query_history(State(apps): S, Path((id, env)): Path<(String, String)>, q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>, ext: Extensions) -> R {
+    ok(apps.query_history(&id, &env, &source_of(q)?, &history_person(&ext)?).await?)
 }
 
 /// `DELETE …/template/history`: the caller's own runs there gone, audited with how many (never a
 /// text).
-async fn clear_query_history(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    let person = history_person(&ext)?;
-    let entry = Audit::service("template.history_cleared", &id, &env, actor(&ext), json!({}));
-    let n = apps.audit_deferred(entry, apps.clear_query_history(&id, &env, &person), |r| r.as_ref().ok().map(|n| vec![("runs", json!(n))])).await?;
+async fn clear_query_history(State(apps): S, Path((id, env)): Path<(String, String)>, q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>, ext: Extensions) -> R {
+    let (person, source) = (history_person(&ext)?, source_of(q)?);
+    let entry = Audit::service("template.history_cleared", &id, &env, actor(&ext), json!({ "source": source.key() }));
+    let n = apps.audit_deferred(entry, apps.clear_query_history(&id, &env, &source, &person), |r| r.as_ref().ok().map(|n| vec![("runs", json!(n))])).await?;
     ok(json!({ "deleted": n }))
 }
 
-async fn saved_queries(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
-    ok(apps.saved_queries(&id, &env).await?)
+async fn saved_queries(State(apps): S, Path((id, env)): Path<(String, String)>, q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>) -> R {
+    ok(apps.saved_queries(&id, &env, &source_of(q)?).await?)
 }
 
 /// `POST …/template/queries {name, query}`: audited by its id, never its text.
@@ -1372,6 +1386,11 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     if let Some(what) = lowered_gate(&put, &before) {
         need_fresh_on(&ext, &env, what)?;
     }
+    // A new environment starting with another's values reveals them, as `copy_from` does.
+    if let Some(from) = put.get("variables_from").and_then(Value::as_str).filter(|f| *f != env && before.is_null()) {
+        need_fresh_on(&ext, from, "copying production's variables")?;
+        apps.need_fresh_to_reveal(&id, from, asker(&ext)).await?;
+    }
     // Its entry is kept with the change's first write and says what changed once it's done (its
     // writes are many), failed part way or not.
     let changed = put.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
@@ -1438,8 +1457,22 @@ fn with_override(mut b: Value, headers: &HeaderMap) -> crate::Result<Value> {
 /// JSON (`NewDeploy`), or a gzipped tar of the tree (`roll up`).
 async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
     let actor = actor(&ext);
-    let moved = apps.move_variables(&id, &env, asker(&ext), actor.clone(), true).await?;
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    // Code from outside the service's own source (a tree or an image uploaded, an image the caller
+    // names) runs with the environment's values, as an exec's command does: asked the same. The
+    // repo's own revisions and the service's own image are a plain deploy.
+    let outside = match ct {
+        c if c.starts_with("application/gzip") || c.starts_with("application/x-gzip") || c.starts_with("application/x-docker-image") => true,
+        _ => match serde_json::from_slice::<Value>(&b).ok().and_then(|v| v.get("image").and_then(Value::as_str).map(str::to_string)) {
+            Some(img) => !matches!(apps.service(&id).await?.source, crate::model::Source::Image { image } if image == img),
+            None => false,
+        },
+    };
+    if outside {
+        need_fresh_on(&ext, &env, "deploying code from outside the service's source into production")?;
+        apps.check_secret_reveal_if_there(&id, &env, asker(&ext)).await?;
+    }
+    let moved = apps.move_variables(&id, &env, asker(&ext), actor.clone(), true).await?;
     let key = match headers.get("idempotency-key") {
         Some(v) => Some(v.to_str().map_err(|_| Error::BadRequest("Idempotency-Key is printable ASCII".into()))?),
         None => None,
@@ -1960,8 +1993,10 @@ fn need_fresh_on(ext: &Extensions, env: &str, what: &str) -> Result<(), Error> {
 
 /// Which of an environment's gates a `PUT` lowers, from what it was (`before`, the environment as
 /// answered): fewer approvals, a freeze lifted or changed, its visitors' access changed at all (a
-/// new token, password, sign-in or bypass secret is a new way in; `null` none), deploys no longer
-/// waiting for CI, or egress opened. A stale session does none of these on production.
+/// new token, password, sign-in or bypass secret is a new way in; `null` none), its address
+/// allowlist widened or its firewall changed but for deny rules added, deploys no longer waiting
+/// for CI, or egress opened. A stale session does none of these on production. (`untrusted` is a
+/// `pv-` environment's and the operator's only, so never production's.)
 fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
     if put.get("approvals").is_some_and(|a| n(Some(a)) < n(before.get("approvals"))) {
@@ -1972,6 +2007,27 @@ fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     }
     if put.get("access").is_some() {
         return Some("changing who gets into production");
+    }
+    // Its address allowlist and firewall are who gets in too: whatever may let more in. Keeping
+    // more out (an allowlist narrowed to networks it had, a deny rule added) isn't asked, so
+    // blocking an address from the logs never waits on a sign-in.
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+    if let Some(p) = put.get("allow_ips") {
+        let (new, old) = (list(Some(p)), list(before.get("allow_ips")));
+        // None is everyone: emptied lets everyone in, and from none any list keeps people out.
+        let widened = !old.is_empty() && (new.is_empty() || !new.iter().all(|r| old.iter().any(|o| o["cidr"] == r["cidr"])));
+        if widened {
+            return Some("widening production's address allowlist");
+        }
+    }
+    if let Some(p) = put.get("firewall") {
+        let (new, old) = (list(Some(p)), list(before.get("firewall")));
+        // Its rules as they were, in order, with deny rules added among them.
+        let mut kept = old.iter().peekable();
+        let tighter = new.iter().all(|r| if kept.peek() == Some(&r) { kept.next().is_some() } else { r["action"] == "deny" }) && kept.peek().is_none();
+        if !tighter {
+            return Some("changing production's firewall");
+        }
     }
     if put.get("wait_for_ci") == Some(&Value::Bool(false)) && before.get("wait_for_ci") == Some(&Value::Bool(true)) {
         return Some("letting production deploy without waiting for CI");
@@ -2209,7 +2265,10 @@ async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, 
 }
 
 async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
-    let d = apps.promote(&id, &env, with_override(body(&b)?, &headers)?, actor(&ext)).await?;
+    let o = with_override(body(&b)?, &headers)?;
+    // Production's image (what its build baked in) elsewhere, as exporting it is.
+    need_fresh_on(&ext, o.get("from").and_then(Value::as_str).unwrap_or(""), "promoting production's image")?;
+    let d = apps.promote(&id, &env, o, actor(&ext)).await?;
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
@@ -2422,6 +2481,10 @@ async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)
         if from == env {
             return Err(Error::BadRequest("copy_from is another environment".into()));
         }
+        // Copying values is revealing them: production's, or a step-up environment's, ask a
+        // fresh session as revealing them there does.
+        need_fresh_on(&ext, &from, "copying production's variables")?;
+        apps.need_fresh_to_reveal(&id, &from, asker(&ext)).await?;
         let names: Vec<String> = change["copy"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).filter(|n: &Vec<String>| !n.is_empty()).ok_or_else(|| Error::BadRequest("copy is a list of the names to copy".into()))?;
         let copied = apps.copied_variables(&id, &from, &names).await?;
         let o = change.as_object_mut().expect("an object");
@@ -2883,7 +2946,11 @@ async fn jobs(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
     ok(apps.jobs(&id, &env).await?)
 }
 
-async fn start_job(State(apps): S, Path((id, env)): Path<(String, String)>, b: Bytes) -> R {
+/// A job runs a command of the caller's choosing with every value of the environment: asked as
+/// an exec is (a fresh session on production, roll secrets' reveal rule).
+async fn start_job(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    need_fresh_on(&ext, &env, "running a job in production")?;
+    apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let job = apps.start_job(&id, &env, body(&b)?).await?;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }

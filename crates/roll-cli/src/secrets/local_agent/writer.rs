@@ -244,7 +244,10 @@ impl OnRender {
     }
 
     /// Runs the command for `files` (each replaced with something else): `ROLL_RENDERED` lists them,
-    /// and it gets this process's environment without roll's credentials, no input, and no value.
+    /// and it gets this process's environment without roll's credentials or what a workload
+    /// identity's login reads ([`crate::sys::IDENTITY_LOGIN_INPUTS`]), no input, and no value. It
+    /// runs as the agent's user, though: what that user can read (a request token's file), it can.
+    /// The agent is non-dumpable on Linux, so it can't read the agent's environment or memory.
     /// Its output goes nowhere; its exit status is logged. Killed (its process group, on Unix)
     /// after [`COMMAND_TIMEOUT`].
     async fn run(&self, files: &[PathBuf]) {
@@ -253,6 +256,9 @@ impl OnRender {
         let mut cmd = tokio::process::Command::new(crate::sys::program(name));
         cmd.args(&self.argv[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         for k in crate::sys::roll_credentials(&|_| false) {
+            cmd.env_remove(k);
+        }
+        for k in crate::sys::IDENTITY_LOGIN_INPUTS {
             cmd.env_remove(k);
         }
         cmd.env(RENDERED, std::env::join_paths(files).unwrap_or_default());

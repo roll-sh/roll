@@ -1,0 +1,2175 @@
+{
+  "description" : "A JSON number as the value of a range, term, terms or match query on a date field is epoch milliseconds, whatever the field's format (a yyyy-MM-dd field, an epoch_second one, date_nanos), unless the query gives a format; the same digits as a string go through the field's format.",
+  "steps" : [
+    {
+      "req" : "PUT /esm-dnum-def",
+      "body" : {
+        "settings" : {
+          "number_of_shards" : 1,
+          "number_of_replicas" : 0
+        },
+        "mappings" : {
+          "properties" : {
+            "d" : {
+              "type" : "date"
+            },
+            "n" : {
+              "type" : "integer"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-dnum-def"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_bulk?refresh=true&filter_path=errors",
+      "raw" : "{\"index\": {\"_id\": \"n3\"}}\n{\"d\": 3, \"n\": 0}\n{\"index\": {\"_id\": \"n500\"}}\n{\"d\": 500, \"n\": 1}\n{\"index\": {\"_id\": \"n1999\"}}\n{\"d\": 1999, \"n\": 2}\n{\"index\": {\"_id\": \"n2000\"}}\n{\"d\": 2000, \"n\": 3}\n{\"index\": {\"_id\": \"n2001\"}}\n{\"d\": 2001, \"n\": 4}\n{\"index\": {\"_id\": \"n50000\"}}\n{\"d\": 50000, \"n\": 5}\n{\"index\": {\"_id\": \"y1999\"}}\n{\"d\": \"1999-06-01\", \"n\": 6}\n{\"index\": {\"_id\": \"y2020\"}}\n{\"d\": \"2020-01-01\", \"n\": 7}\n",
+      "headers" : {
+        "content-type" : "application/x-ndjson"
+      },
+      "status" : 200,
+      "response" : {
+        "errors" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gte" : 2000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 6
+          },
+          "hits" : [
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2000"
+            },
+            {
+              "_id" : "n2001"
+            },
+            {
+              "_id" : "n50000"
+            },
+            {
+              "_id" : "y1999"
+            },
+            {
+              "_id" : "y2020"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000.5
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gt" : 3,
+              "lt" : 50000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n500"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gte" : 3,
+              "lte" : 50000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n50000"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : "2000"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 6
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2000"
+            },
+            {
+              "_id" : "n50000"
+            },
+            {
+              "_id" : "y1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000,
+              "format" : "yyyy"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 6
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2000"
+            },
+            {
+              "_id" : "n50000"
+            },
+            {
+              "_id" : "y1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000,
+              "format" : "epoch_second"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n50000"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : "2000",
+              "format" : "epoch_millis"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : 2000
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : 3
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : "2000"
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n2000"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "terms" : {
+            "d" : [
+              2000,
+              3
+            ]
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "match" : {
+            "d" : 3
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-def/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "query_string" : {
+            "query" : "d:<=2000"
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 6
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2000"
+            },
+            {
+              "_id" : "n50000"
+            },
+            {
+              "_id" : "y1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-dnum-def",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-dnum-ymd",
+      "body" : {
+        "settings" : {
+          "number_of_shards" : 1,
+          "number_of_replicas" : 0
+        },
+        "mappings" : {
+          "properties" : {
+            "d" : {
+              "type" : "date",
+              "format" : "yyyy-MM-dd"
+            },
+            "n" : {
+              "type" : "integer"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-dnum-ymd"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_bulk?refresh=true&filter_path=errors",
+      "raw" : "{\"index\": {\"_id\": \"y1970\"}}\n{\"d\": \"1970-01-01\", \"n\": 0}\n{\"index\": {\"_id\": \"y1999\"}}\n{\"d\": \"1999-06-01\", \"n\": 1}\n{\"index\": {\"_id\": \"y2020\"}}\n{\"d\": \"2020-01-01\", \"n\": 2}\n",
+      "headers" : {
+        "content-type" : "application/x-ndjson"
+      },
+      "status" : 200,
+      "response" : {
+        "errors" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "y1970"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gte" : 2000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "y1999"
+            },
+            {
+              "_id" : "y2020"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000.5
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "y1970"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gt" : 3,
+              "lt" : 50000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gte" : 3,
+              "lte" : 50000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000,
+              "format" : "yyyy"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "y1970"
+            },
+            {
+              "_id" : "y1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000,
+              "format" : "epoch_second"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "y1970"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : "2000",
+              "format" : "epoch_millis"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "y1970"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : 2000
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : 3
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "terms" : {
+            "d" : [
+              2000,
+              3
+            ]
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-ymd/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "match" : {
+            "d" : 3
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-dnum-ymd",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-dnum-secs",
+      "body" : {
+        "settings" : {
+          "number_of_shards" : 1,
+          "number_of_replicas" : 0
+        },
+        "mappings" : {
+          "properties" : {
+            "d" : {
+              "type" : "date",
+              "format" : "epoch_second"
+            },
+            "n" : {
+              "type" : "integer"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-dnum-secs"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_bulk?refresh=true&filter_path=errors",
+      "raw" : "{\"index\": {\"_id\": \"n1\"}}\n{\"d\": 1, \"n\": 0}\n{\"index\": {\"_id\": \"n3\"}}\n{\"d\": 3, \"n\": 1}\n{\"index\": {\"_id\": \"n1999\"}}\n{\"d\": 1999, \"n\": 2}\n{\"index\": {\"_id\": \"n2001\"}}\n{\"d\": 2001, \"n\": 3}\n{\"index\": {\"_id\": \"n50000\"}}\n{\"d\": 50000, \"n\": 4}\n",
+      "headers" : {
+        "content-type" : "application/x-ndjson"
+      },
+      "status" : 200,
+      "response" : {
+        "errors" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n1"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gte" : 2000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2001"
+            },
+            {
+              "_id" : "n50000"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000.5
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n1"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gt" : 3,
+              "lt" : 50000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "n1"
+            },
+            {
+              "_id" : "n3"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gte" : 3,
+              "lte" : 50000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "n1"
+            },
+            {
+              "_id" : "n3"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : "2000"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3
+          },
+          "hits" : [
+            {
+              "_id" : "n1"
+            },
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000,
+              "format" : "yyyy"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 5
+          },
+          "hits" : [
+            {
+              "_id" : "n1"
+            },
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2001"
+            },
+            {
+              "_id" : "n50000"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000,
+              "format" : "epoch_second"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3
+          },
+          "hits" : [
+            {
+              "_id" : "n1"
+            },
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : "2000",
+              "format" : "epoch_millis"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n1"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : 2000
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : 3
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : "2000"
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "terms" : {
+            "d" : [
+              2000,
+              3
+            ]
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "match" : {
+            "d" : 3
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-secs/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "query_string" : {
+            "query" : "d:<=2000"
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3
+          },
+          "hits" : [
+            {
+              "_id" : "n1"
+            },
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-dnum-secs",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-dnum-nanos",
+      "body" : {
+        "settings" : {
+          "number_of_shards" : 1,
+          "number_of_replicas" : 0
+        },
+        "mappings" : {
+          "properties" : {
+            "d" : {
+              "type" : "date_nanos"
+            },
+            "n" : {
+              "type" : "integer"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-dnum-nanos"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_bulk?refresh=true&filter_path=errors",
+      "raw" : "{\"index\": {\"_id\": \"n3\"}}\n{\"d\": 3, \"n\": 0}\n{\"index\": {\"_id\": \"n500\"}}\n{\"d\": 500, \"n\": 1}\n{\"index\": {\"_id\": \"n1999\"}}\n{\"d\": 1999, \"n\": 2}\n{\"index\": {\"_id\": \"n2000\"}}\n{\"d\": 2000, \"n\": 3}\n{\"index\": {\"_id\": \"n2001\"}}\n{\"d\": 2001, \"n\": 4}\n{\"index\": {\"_id\": \"n50000\"}}\n{\"d\": 50000, \"n\": 5}\n{\"index\": {\"_id\": \"y1999\"}}\n{\"d\": \"1999-06-01\", \"n\": 6}\n{\"index\": {\"_id\": \"y2020\"}}\n{\"d\": \"2020-01-01\", \"n\": 7}\n",
+      "headers" : {
+        "content-type" : "application/x-ndjson"
+      },
+      "status" : 200,
+      "response" : {
+        "errors" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gte" : 2000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 6
+          },
+          "hits" : [
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2000"
+            },
+            {
+              "_id" : "n2001"
+            },
+            {
+              "_id" : "n50000"
+            },
+            {
+              "_id" : "y1999"
+            },
+            {
+              "_id" : "y2020"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000.5
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gt" : 3,
+              "lt" : 50000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n500"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "gte" : 3,
+              "lte" : 50000
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n50000"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : "2000"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 6
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2000"
+            },
+            {
+              "_id" : "n50000"
+            },
+            {
+              "_id" : "y1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000,
+              "format" : "yyyy"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 6
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2000"
+            },
+            {
+              "_id" : "n50000"
+            },
+            {
+              "_id" : "y1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : 2000,
+              "format" : "epoch_second"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n50000"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "d" : {
+              "lte" : "2000",
+              "format" : "epoch_millis"
+            }
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : 2000
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : 3
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "d" : "2000"
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n2000"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "terms" : {
+            "d" : [
+              2000,
+              3
+            ]
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "match" : {
+            "d" : 3
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dnum-nanos/_search?filter_path=hits.total.value,hits.hits._id",
+      "body" : {
+        "query" : {
+          "query_string" : {
+            "query" : "d:<=2000"
+          }
+        },
+        "sort" : [
+          "n"
+        ],
+        "size" : 20
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 6
+          },
+          "hits" : [
+            {
+              "_id" : "n3"
+            },
+            {
+              "_id" : "n500"
+            },
+            {
+              "_id" : "n1999"
+            },
+            {
+              "_id" : "n2000"
+            },
+            {
+              "_id" : "n50000"
+            },
+            {
+              "_id" : "y1999"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-dnum-nanos",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    }
+  ]
+}

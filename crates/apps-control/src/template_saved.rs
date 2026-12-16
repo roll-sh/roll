@@ -29,9 +29,14 @@
 //! Each change of a query's text keeps the text before as a version ([`QueryVersion`], sealed
 //! for its row, [`MAX_VERSIONS`] a query), which can be read and restored; every audit entry of a
 //! run of it names the version that ran.
+//!
+//! A saved query runs on its source ([`crate::data_source`]): the template database, or a roll
+//! Postgres the service links (`pg:<ref>`), read through roll Postgres' own `read_only` route as
+//! whoever runs it; a link's as its maker, who must still be able to read that database on every
+//! read, a kept result's too. Everything else here is the same for both.
 
+use crate::data_source::{Source, engine};
 use crate::integrations::Acting;
-use crate::template::Template;
 use crate::template_data::{Answer, Cut, Format, MAX_ROWS};
 use crate::template_stream::{Download, HEAD, STREAM_ROWS, interactive};
 use crate::{Apps, Error, Result};
@@ -52,6 +57,9 @@ pub const MAX_NAME: usize = 100;
 pub const LINK_DAYS: i64 = 7;
 pub const MAX_LINK_DAYS: i64 = 90;
 const DAY_MS: i64 = 86_400_000;
+/// What a save without a query's text is told.
+const QUERY: &str = "query is the statement (MySQL), the JSON query (MongoDB) or the SQL (a linked Postgres) to keep";
+
 /// What a link's holder reads when its query fails: the server's words can echo the saved text, so
 /// they're for its owner, in the Data tab.
 pub const LINK_FAILED: &str = "the saved query failed; its owner sees why in the Data tab";
@@ -86,6 +94,8 @@ pub struct SavedQuery {
     pub updated_at: i64,
     /// Its text's version: 1 when it was saved, one more each time its text changes.
     pub version: i64,
+    /// Where it runs: `template` or `pg:<ref>` ([`crate::data_source`]).
+    pub source: String,
 }
 
 /// One of a saved query's earlier texts: the version it was (`number`), who wrote it and when.
@@ -268,29 +278,43 @@ fn name_of(o: &serde_json::Map<String, Value>) -> Result<String> {
 }
 
 impl Apps {
-    /// `GET …/template/queries`: `env`'s saved queries by name, with their text.
-    pub async fn saved_queries(self: &Arc<Self>, service: &str, env: &str) -> Result<Vec<SavedQuery>> {
-        let (sid, e) = (service.to_string(), env.to_string());
+    /// `GET …/template/queries[?source=]`: `env`'s saved queries on `source` by name, with their
+    /// text.
+    pub async fn saved_queries(self: &Arc<Self>, service: &str, env: &str, source: &Source) -> Result<Vec<SavedQuery>> {
+        let (sid, e, src) = (service.to_string(), env.to_string(), source.key());
         self.db(move |s| {
             s.environment(&sid, &e)?;
-            s.saved_queries(&sid, &e)
+            s.saved_queries(&sid, &e, &src)
         })
         .await
     }
 
-    /// `POST …/template/queries {name, query}`: checked as a run checks it, before it's kept.
+    /// `POST …/template/queries {name, query, source?}`: checked as a run on its source checks it,
+    /// before it's kept.
     pub async fn save_query(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>) -> Result<SavedQuery> {
         let o = body.as_object().cloned().unwrap_or_default();
-        crate::only_fields(&o, &["name", "query"])?;
+        crate::only_fields(&o, &["name", "query", "source"])?;
         let name = name_of(&o)?;
-        let query = o.get("query").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("query is the statement (MySQL) or the JSON query (MongoDB) to keep".into()))?.to_string();
-        self.checked_query(service, &query).await?;
-        let (sid, e) = (service.to_string(), env.to_string());
+        let query = o.get("query").and_then(Value::as_str).ok_or_else(|| Error::BadRequest(QUERY.into()))?.to_string();
+        let source = match o.get("source") {
+            None | Some(Value::Null) => Source::Template,
+            Some(Value::String(s)) => Source::parse(Some(s))?,
+            Some(_) => return Err(Error::BadRequest("source is template or pg:<ref>".into())),
+        };
+        self.checked_for(service, env, &source, &query).await?;
+        let (sid, e, src) = (service.to_string(), env.to_string(), source.key());
         self.db(move |s| {
             s.environment(&sid, &e)?;
-            s.add_saved_query(&sid, &e, &name, &query, actor.as_deref())
+            s.add_saved_query(&sid, &e, &src, &name, &query, actor.as_deref())
         })
         .await
+    }
+
+    /// `query` checked as a save of saved query `id` on its own source checks it.
+    async fn checked_as_saved(self: &Arc<Self>, service: &str, env: &str, id: &str, query: &str) -> Result<()> {
+        let (sid, e, i) = (service.to_string(), env.to_string(), id.to_string());
+        let saved = self.db(move |s| s.saved_query(&sid, &e, &i)).await?;
+        self.checked_for(service, env, &Source::parse(Some(&saved.source))?, query).await
     }
 
     /// `PATCH …/template/queries/{q} {name?, query?}`: renamed, its text changed (checked as a save
@@ -303,13 +327,13 @@ impl Apps {
         let query = match o.get("query") {
             None => None,
             Some(Value::String(q)) => Some(q.clone()),
-            Some(_) => return Err(Error::BadRequest("query is the statement (MySQL) or the JSON query (MongoDB) to keep".into())),
+            Some(_) => return Err(Error::BadRequest(QUERY.into())),
         };
         if name.is_none() && query.is_none() {
             return Err(Error::BadRequest("give its new name, its new query, or both".into()));
         }
         if let Some(q) = &query {
-            self.checked_query(service, q).await?;
+            self.checked_as_saved(service, env, id, q).await?;
         }
         let (sid, e, i) = (service.to_string(), env.to_string(), id.to_string());
         self.db(move |s| s.change_saved_query(&sid, &e, &i, name.as_deref(), query.as_deref(), actor.as_deref())).await
@@ -341,7 +365,7 @@ impl Apps {
     pub async fn restore_query_version(self: &Arc<Self>, service: &str, env: &str, saved: &str, version: &str, actor: Option<String>) -> Result<SavedQuery> {
         let old = self.query_version(service, env, saved, version).await?;
         let query = old.query.unwrap_or_default();
-        self.checked_query(service, &query).await?;
+        self.checked_as_saved(service, env, saved, &query).await?;
         let (sid, e, q) = (service.to_string(), env.to_string(), saved.to_string());
         self.db(move |s| s.change_saved_query(&sid, &e, &q, None, Some(&query), actor.as_deref())).await
     }
@@ -402,26 +426,35 @@ impl Apps {
         }
     }
 
-    /// The live link of `service` with `token`, and its environment: one whose maker may still
-    /// make it ([`crate::integrations::LinkMakers`], asked now, never cached; a link with no maker
-    /// reads for nobody). Anything else is the same 404 as an unknown token; an expired one says
-    /// so (only its holder gets that far).
-    pub async fn query_link_live(self: &Arc<Self>, service: &str, token: &str) -> Result<(String, QueryLink)> {
+    /// The live link of `service` with `token`, its environment and its maker: one whose maker may
+    /// still make it ([`crate::integrations::LinkMakers`], asked now, never cached; a link with no
+    /// maker reads for nobody), and, for a linked Postgres' query, may still read that database
+    /// ([`crate::integrations::Resources::pg_may_read`], asked now too). Anything else is the same
+    /// 404 as an unknown token; an expired one says so (only its holder gets that far).
+    pub async fn query_link_live(self: &Arc<Self>, service: &str, token: &str) -> Result<(String, QueryLink, Acting)> {
         let none = || Error::NotFound("no such link".into());
         let (sid, hash) = (service.to_string(), crate::public::token_hash(token));
-        let (env, link, maker) = self.db(move |s| s.query_link_by_hash(&sid, &hash)).await?.ok_or_else(none)?;
+        let (env, link, maker, source) = self.db(move |s| s.query_link_by_hash(&sid, &hash)).await?.ok_or_else(none)?;
         let maker = maker.as_deref().and_then(Acting::from_kept).ok_or_else(none)?;
+        let source = source.as_deref().map(|s| Source::parse(Some(s))).transpose().ok().flatten().ok_or_else(none)?;
         let reaches = match self.link_makers() {
             Some(m) => m.reaches(&maker, service, &env, &link.saved).await,
             None => maker == Acting::Operator,
         };
-        if !reaches {
+        let reads = match &source {
+            Source::Template => true,
+            Source::Pg(r) => match self.pg_branch(service, &env, r).await {
+                Ok(branch) => self.deps.resources.pg_may_read(&maker, r, branch.as_deref()).await,
+                Err(_) => false,
+            },
+        };
+        if !(reaches && reads) {
             return Err(none());
         }
         if link.expires_at <= code_sql::now_ms() {
             return Err(Error::NotFound("this link has expired: ask for a new one".into()));
         }
-        Ok((env, link))
+        Ok((env, link, maker))
     }
 
     /// `GET /v1/apps/query-links/{service}/{token}[?format=…]`: the link's saved query's last
@@ -432,7 +465,7 @@ impl Apps {
     /// words; it's never kept. A 409 or a [`FLOOR`] 429 answers the kept result instead when
     /// there's one younger than [`STALE_FOR`] ([`Stale`]); past [`READS_A_MINUTE`], a 429 first.
     pub async fn shared_query(self: &Arc<Self>, service: &str, token: &str, format: Option<Format>) -> Result<LinkRead> {
-        let (env, link) = self.query_link_live(service, token).await?;
+        let (env, link, maker) = self.query_link_live(service, token).await?;
         // Past the rate, nothing more is read or unsealed, kept result or not.
         count_read(&link.id)?;
         let (sid, e, q) = (service.to_string(), env.clone(), link.saved.clone());
@@ -445,7 +478,7 @@ impl Apps {
                 let (sid, e, q, l, v) = (service.to_string(), env.clone(), saved.id.clone(), link.id.clone(), saved.version);
                 self.db(move |s| s.query_result(&sid, &e, &q, &l, v)).await?.and_then(|(value, at)| {
                     let k = serde_json::from_str::<Kept>(&value).ok()?;
-                    Some((Template::parse(&k.template).ok()?, k, at))
+                    Some((engine(&k.template)?, k, at))
                 })
             }
         };
@@ -464,7 +497,7 @@ impl Apps {
                     Note::Stale => this.db(move |s| s.query_link_stale(&i, stale_from)).await,
                 };
                 if let Some(reads) = kept_read(&id) {
-                    let mut data = json!({ "template": t.name(), "rows": k.rows.len(), "cut": k.cut, "failed": false, "kept": true, "reads": reads });
+                    let mut data = json!({ "template": t, "rows": k.rows.len(), "cut": k.cut, "failed": false, "kept": true, "reads": reads });
                     if let Some(why) = stale {
                         data["stale"] = json!(why.as_str());
                     }
@@ -473,7 +506,7 @@ impl Apps {
                     }
                     this.audit("template.queried", &svc, &env, Some("query link".into()), data).await;
                 }
-                let a = Answer { template: t.name(), columns: k.columns, rows: k.rows, cut: k.cut, limit: STREAM_ROWS, took_ms: 0 };
+                let a = Answer { template: t, columns: k.columns, rows: k.rows, cut: k.cut, limit: STREAM_ROWS, took_ms: 0 };
                 LinkRead { name, at, rows: fit(a, format), stale }
             }
         };
@@ -490,7 +523,17 @@ impl Apps {
         let began = code_sql::now_ms();
         // A result that could be kept is read whole first, up to what a kept one may come from.
         let head = if link.max_age > 0 { RESULT_BYTES } else { HEAD };
-        let run = match self.stream_query(service, &env, &saved.query, STREAM_ROWS, head, Some("query link".into()), more.clone(), Box::new(running)).await {
+        let source = Source::parse(Some(&saved.source)).map_err(|_| Error::NotFound("no such link".into()))?;
+        let run = match &source {
+            Source::Template => self.stream_query(service, &env, &saved.query, STREAM_ROWS, head, Some("query link".into()), more.clone(), Box::new(running)).await,
+            // Answered whole (roll Postgres' route does), as its maker; the slot held through it.
+            Source::Pg(r) => {
+                let ran = self.pg_download(service, &env, r, &saved.query, STREAM_ROWS, &maker, Some("query link".into()), more.clone()).await;
+                drop(running);
+                ran
+            }
+        };
+        let run = match run {
             Ok(run) => run,
             Err(e @ (Error::Conflict(_) | Error::Refused(..) | Error::TooSoon(..))) if usable(STALE_FOR) => {
                 // Still the kept result of the query as it is: an edit during the run dropped it.
@@ -504,7 +547,8 @@ impl Apps {
         match run {
             Download::Whole(a) => {
                 let at = code_sql::now_ms();
-                if link.max_age > 0 {
+                // A Postgres' result is kept as a template's is: when it came within RESULT_BYTES.
+                if link.max_age > 0 && (source == Source::Template || keeping(&a).len() <= RESULT_BYTES) {
                     let value = keeping(&a);
                     let (sid, e, q, l, ran) = (service.to_string(), env.clone(), saved.id.clone(), link.id.clone(), saved.updated_at);
                     if let Err(e) = self.db(move |s| s.keep_query_result(&sid, &e, &q, &l, ran, &value, at)).await {

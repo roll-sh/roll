@@ -98,23 +98,31 @@ fn seen(ctx: &QueryCtx, inner: QueryRef) -> EsResult<QueryRef> {
     })
 }
 
+/// What a join query that finds no join field, or not the relation it names, records for a
+/// restriction ([`QueryCtx::unmapped_for_restriction`]): `ignore_unmapped` forgives it for a
+/// request, and a restriction written for a join the index doesn't have reads nothing.
+const JOIN: &str = "a join field or relation";
+
 /// `HasChildQueryBuilder.doToQuery`.
 pub fn has_child(ctx: &QueryCtx, q: &HasChild) -> EsResult<QueryRef> {
     expensive_check(ctx)?;
     let Some(joiner) = Joiner::of(&ctx.idx.mapping) else {
         if q.ignore_unmapped {
+            ctx.unmapped_for_restriction(JOIN);
             return Ok(match_none("[has_child] no join field"));
         }
         return Err(qse(ctx, "[has_child] no join field has been configured"));
     };
     let Some(parent) = joiner.parent_of(&q.ty).map(str::to_string) else {
         if q.ignore_unmapped {
+            ctx.unmapped_for_restriction(JOIN);
             return Ok(match_none("[has_child] unknown child type"));
         }
         return Err(qse(ctx, format!("[has_child] join field [{}] doesn't hold [{}] as a child", joiner.field, q.ty)));
     };
     let (Some(join), Some(jf)) = (field_number(ctx, &joiner, None), field_number(ctx, &joiner, Some(&parent))) else {
         if q.ignore_unmapped {
+            ctx.unmapped_for_restriction(JOIN);
             return Ok(match_none("[has_child] unmapped parent join field"));
         }
         return Err(qse(ctx, format!("[has_child] no parent join field [{}#{parent}] configured", joiner.field)));
@@ -133,17 +141,20 @@ pub fn has_parent(ctx: &QueryCtx, q: &HasParent) -> EsResult<QueryRef> {
     expensive_check(ctx)?;
     let Some(joiner) = Joiner::of(&ctx.idx.mapping) else {
         if q.ignore_unmapped {
+            ctx.unmapped_for_restriction(JOIN);
             return Ok(match_none("[has_parent] no join field"));
         }
         return Err(qse(ctx, "[has_parent] no join field has been configured"));
     };
     if !joiner.is_parent(&q.parent_type) {
         if q.ignore_unmapped {
+            ctx.unmapped_for_restriction(JOIN);
             return Ok(match_none("[has_parent] unknown parent type"));
         }
         return Err(qse(ctx, format!("[has_parent] join field [{}] doesn't hold [{}] as a parent", joiner.field, q.parent_type)));
     }
     let (Some(join), Some(jf)) = (field_number(ctx, &joiner, None), field_number(ctx, &joiner, Some(&q.parent_type))) else {
+        ctx.unmapped_for_restriction(JOIN);
         return Ok(match_none("[has_parent] unmapped join field"));
     };
     let inner = seen(ctx, ctx.to_query(&q.query)?)?;
@@ -163,17 +174,20 @@ pub fn parent_id(ctx: &QueryCtx, q: &ParentId) -> EsResult<QueryRef> {
     expensive_check(ctx)?;
     let Some(joiner) = Joiner::of(&ctx.idx.mapping) else {
         if q.ignore_unmapped {
+            ctx.unmapped_for_restriction(JOIN);
             return Ok(match_none("[parent_id] no join field"));
         }
         return Err(qse(ctx, format!("[parent_id] no join field found for index [{}]", ctx.idx.name)));
     };
     let Some(parent) = joiner.parent_of(&q.ty).map(str::to_string) else {
         if q.ignore_unmapped {
+            ctx.unmapped_for_restriction(JOIN);
             return Ok(match_none("[parent_id] unknown child type"));
         }
         return Err(qse(ctx, format!("[parent_id] no relation found for child [{}]", q.ty)));
     };
     let (Some(join), Some(jf)) = (field_number(ctx, &joiner, None), field_number(ctx, &joiner, Some(&parent))) else {
+        ctx.unmapped_for_restriction(JOIN);
         return Ok(match_none("[parent_id] unmapped join field"));
     };
     Ok(arc(BooleanQuery::new()

@@ -1360,6 +1360,19 @@ pub struct ChangeRevision {
     pub summary: String,
     /// The change is an outsider's (a fork's pull request): MCP's lockdown withholds the summary.
     pub outside: bool,
+    /// Who pushed it (revisions after the first, since this was kept): a person, or their agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<RevisionBy>,
+    /// As stored: a `Credit` (`<owner id>` or `agent:<owner id>`), read into `by`.
+    #[serde(skip)]
+    pub pushed_by: Option<String>,
+}
+
+/// Who pushed a revision: their roll code name, and whether their agent did it.
+#[derive(Clone, Debug, Serialize)]
+pub struct RevisionBy {
+    pub name: String,
+    pub agent: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1394,6 +1407,12 @@ pub struct Change {
     pub outside: bool,
     /// Not ready: it can't be queued or landed.
     pub draft: bool,
+    /// When it landed or was closed; none while it's open (and on changes that ended before it was kept).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
+    /// Who landed or closed it, by name (a person's hand; none for an agent, the queue or the server).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<String>,
     /// Its labels (a GitHub pull request's, or set with `PATCH`); roll previews reads
     /// `preview` and `no-preview`.
     #[serde(default)]

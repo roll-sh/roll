@@ -55,6 +55,7 @@ pub mod cron;
 pub mod cut_off;
 mod cycle;
 pub mod data_copy;
+pub mod data_source;
 pub mod data_rollback;
 pub mod data_follow;
 pub mod redis_copy;
@@ -5205,7 +5206,7 @@ impl Apps {
             let keys = self.deps.secrets.service_keys(project, env, &target.id).await.map_err(|e| Error::Unavailable(format!("roll secrets couldn't list {name}'s keys: {e}")))?;
             let folder: Vec<String> = keys.into_iter().filter(|k| k.folder && k.link.is_none() && read.contains(k.name.as_str()) && !own_names.contains_key(&k.name)).map(|k| k.name).collect();
             let ask = integrations::Reveal { keys: &[], folder_keys: &folder, refs: &[], sensitive: true };
-            if !folder.is_empty() && !self.deps.secrets.may_reveal(who, project, env, &target.id, ask).await {
+            if !folder.is_empty() && !self.deps.secrets.may_reveal(who, project, env, &target.id, ask).await.map_err(|e| integrations::StepUp::or(e, |e| Error::Unavailable(format!("roll secrets: {e}"))))? {
                 return Err(Error::Forbidden(format!("a reference to {name}'s {} reads roll secrets, which you may not reveal in {env}", folder.join(", "))));
             }
         }
@@ -5213,19 +5214,21 @@ impl Apps {
     }
 
     /// Whether `who` may see what `shown` names in the clear: `service`'s own from roll secrets,
-    /// and each other service's folder keys its references read, as that service.
-    async fn may_reveal_shown(self: &Arc<Self>, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, shown: &Shown, sensitive: bool) -> bool {
+    /// and each other service's folder keys its references read, as that service. 403
+    /// `step_up_required` when roll secrets asks `who` to confirm it's them first.
+    async fn may_reveal_shown(self: &Arc<Self>, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, shown: &Shown, sensitive: bool) -> Result<bool> {
+        let asked = |e| integrations::StepUp::or(e, |e| Error::Unavailable(format!("roll secrets: {e}")));
         let own = !shown.keys.is_empty() || !shown.folder.is_empty() || !shown.refs.is_empty();
-        if own && !self.deps.secrets.may_reveal(who, project, env, service, shown.reveal(sensitive)).await {
-            return false;
+        if own && !self.deps.secrets.may_reveal(who, project, env, service, shown.reveal(sensitive)).await.map_err(asked)? {
+            return Ok(false);
         }
         for (id, keys) in &shown.others {
             let folder: Vec<String> = keys.iter().cloned().collect();
-            if !self.deps.secrets.may_reveal(who, project, env, id, integrations::Reveal { keys: &[], folder_keys: &folder, refs: &[], sensitive }).await {
-                return false;
+            if !self.deps.secrets.may_reveal(who, project, env, id, integrations::Reveal { keys: &[], folder_keys: &folder, refs: &[], sensitive }).await.map_err(asked)? {
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 
     /// The web service named `name` in `service`'s project (a site's `service:` rewrite), looked
@@ -5262,10 +5265,38 @@ impl Apps {
         let (svc, row) = self.service_env(service, env).await?;
         let r = self.listed_vars(&svc, &row, row.active.as_deref().unwrap_or("")).await?;
         let shown = r.secrets_shown(true);
-        if !shown.is_empty() && !self.may_reveal_shown(who, &svc.project, env, &svc.id, &shown, true).await {
+        if !shown.is_empty() && !self.may_reveal_shown(who, &svc.project, env, &svc.id, &shown, true).await? {
             return Err(Error::Forbidden(format!("this environment's values come from roll secrets, which you may not reveal in {env} (a shell or a job's output shows them)")));
         }
         Ok(())
+    }
+
+    /// 403 `step_up_required` when revealing `env`'s values as `…/variables/values` does would
+    /// ask `who` to confirm it's them first (roll secrets' step-up environments): what copies its
+    /// values elsewhere asks it too, so a copy is never a way past it. Only the step-up: whether
+    /// they may reveal there at all is the gate's (`copies_from`).
+    pub async fn need_fresh_to_reveal(self: &Arc<Self>, service: &str, env: &str, who: integrations::Asker<'_>) -> Result<()> {
+        let (svc, row) = self.service_env(service, env).await?;
+        let r = self.listed_vars(&svc, &row, row.active.as_deref().unwrap_or("")).await?;
+        let mut shown = r.secrets_shown(false);
+        shown.refs.clear();
+        if shown.is_empty() {
+            return Ok(());
+        }
+        match self.may_reveal_shown(who, &svc.project, env, &svc.id, &shown, false).await {
+            Err(e @ Error::StepUpRequired(_)) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::check_secret_reveal`] where `env` is there already: a deploy that makes it has no
+    /// values to show yet.
+    pub async fn check_secret_reveal_if_there(self: &Arc<Self>, service: &str, env: &str, who: integrations::Asker<'_>) -> Result<()> {
+        let (sid, e) = (service.to_string(), env.to_string());
+        match self.db(move |s| s.environment_if(&sid, &e)).await? {
+            Some(_) => self.check_secret_reveal(service, env, who).await,
+            None => Ok(()),
+        }
     }
 
     /// The environment's variables: masked, or (`reveal`: who asks) in the clear. A value from
@@ -5279,7 +5310,7 @@ impl Apps {
             // leave; every other one, as roll secrets would show it to them.
             let mut shown = r.secrets_shown(false);
             shown.refs.clear();
-            if !shown.is_empty() && !self.may_reveal_shown(who, &svc.project, env, &svc.id, &shown, false).await {
+            if !shown.is_empty() && !self.may_reveal_shown(who, &svc.project, env, &svc.id, &shown, false).await? {
                 let names: Vec<&String> = shown.keys.iter().chain(&shown.folder).chain(&shown.via).collect();
                 return Err(Error::Forbidden(format!("{} come from roll secrets, which you may not reveal in {env}", names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "))));
             }
@@ -5442,14 +5473,17 @@ impl Apps {
             let stale: Vec<String> = plans.iter().flat_map(|p| p.stale.clone()).collect();
             self.deps.secrets.write_folder(who, &svc.project, env, &svc.id, with_links, stale, true, &message).await
         };
-        // A person's own move whose session roll secrets asks to confirm it's them: asked the same,
-        // nothing recorded as refused, and it runs again once they have. A deploy's goes on as any
-        // refusal does (the deploy isn't held for it).
+        // A move whose session roll secrets asks to confirm it's them isn't refused: nothing is
+        // recorded, and it runs again at their next deploy or move. A person's own is asked the
+        // same; a deploy's waits (the deploy isn't held for it).
         if let Err(e) = &wrote
-            && !auto
             && let Some(why) = integrations::StepUp::of(e)
         {
-            return Err(Error::StepUpRequired(why));
+            if !auto {
+                return Err(Error::StepUpRequired(why));
+            }
+            log.line(format!("variables: they stay in roll apps for now: moving them into {folder} waits for a deploy from a session that confirmed it's you"));
+            return Ok(None);
         }
         // Refused with its links (the caller may not link a resource, one isn't on the project's
         // canvas…): the variables again without them, and the links stay roll apps', said why.
@@ -6069,12 +6103,16 @@ impl Apps {
         let names: Vec<String> = set.iter().map(|k| k.name.clone()).collect();
         let folder = crate::model::service_folder(&svc.id);
         let wrote = self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, set, unset.clone(), true, &format!("{}'s links, moved in from roll apps", svc.name)).await;
-        // As a move of the variables (above): a person's is asked to confirm it's them.
+        // As a move of the variables (above): a person's is asked to confirm it's them, a deploy's
+        // waits for one from a session that has, recording nothing.
         if let Err(e) = &wrote
-            && !auto
             && let Some(why) = integrations::StepUp::of(e)
         {
-            return Err(Error::StepUpRequired(why));
+            if !auto {
+                return Err(Error::StepUpRequired(why));
+            }
+            log.line(format!("links: they stay roll apps' for now: moving them into {folder} waits for a deploy from a session that confirmed it's you"));
+            return Ok(None);
         }
         let answer = match &wrote {
             Ok(w @ FolderWrite::Applied { seq }) => {
