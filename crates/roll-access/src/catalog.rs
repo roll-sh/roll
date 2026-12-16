@@ -175,6 +175,12 @@ pub struct Row {
     /// first, with the product's own 403 (`not_a_person` and this text), so roll's policy never asks
     /// a person to approve a call that can't run.
     pub refuses_without_person: Option<&'static str>,
+    /// What the call does, when the flow guard holds it once an agent's token read outside text,
+    /// whatever the policy's `flow_guard_acts` (docs/mcp.md, "Flow guard"): it changes what an
+    /// agent is told on every later turn (a bot's instructions), so words an agent just read can't
+    /// become its standing orders. roll code's own MCP server holds the same routes
+    /// (`code_control::mcp_flow::HELD`; rolld's tests keep them equal).
+    pub flow_holds: Option<&'static str>,
     /// What its JSON body makes public, when it does (a roll code repo or bot made without
     /// `visibility: private`, or changed to `public`: `roll_auth::mcp::makes_public`): the flow
     /// guard counts the request as a write to something public (docs/mcp.md, "Flow guard").
@@ -465,7 +471,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -618,6 +624,10 @@ impl Row {
     }
     const fn session_only(mut self, what: &'static str, page: &'static str) -> Row {
         self.session_only = Some(SessionOnly { what, page });
+        self
+    }
+    const fn flow_holds(mut self, what: &'static str) -> Row {
+        self.flow_holds = Some(what);
         self
     }
 }
@@ -3054,16 +3064,20 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
     // What a bot is told (every edit a revision) and what it remembers (§7.8): reading them is
     // read; its admins edit both. A note for one repo is write (a token's is stored untrusted, fenced
-    // in turns until an admin confirms it); an owner-wide one (`repo: null`) is admin.
+    // in turns until an admin confirms it); an owner-wide one (`repo: null`) is admin. Instructions
+    // stay a token's to set (bots managed as code), but an agent whose token read outside text is
+    // held by the flow guard: what it just read would become what the bot is told on every turn.
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", R, one(&["owner"], "owner")),
-    row("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", ADMIN, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", ADMIN, one(&["owner"], "owner")).flow_holds("changes what a bot is told on every turn"),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/instructions/{rev}", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", Act::Body(bot_memory_action), one(&["owner"], "owner")),
+    // Forgetting a note is its admins' (it can't poison); editing one, or vouching for what a turn
+    // or a token remembered (§7.8) and making it owner-wide, is a person's in their session, never
+    // a token's: an agent's could make what it just read the bot's own trusted notes everywhere.
     row("*", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}", "agents", ADMIN, one(&["owner"], "owner")),
-    // Vouching for what a turn remembered while it held outsiders' words (§7.8), or making it
-    // owner-wide: its admins'.
-    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm", "agents", ADMIN, one(&["owner"], "owner")),
+    row("PATCH", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}", "agents", ADMIN, one(&["owner"], "owner")).session_only("editing what a bot remembered", "/dashboard/bots/{owner}/{handle}?settings=memory"),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm", "agents", ADMIN, one(&["owner"], "owner")).session_only("confirming what a bot remembered", "/dashboard/bots/{owner}/{handle}?settings=memory"),
     // Its audit log is its admins' (§7.7).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
     // What a bot used this month: its members read it (no message, no transcript).

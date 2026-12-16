@@ -762,6 +762,15 @@ fn code_tool_actions(name: &str) -> Vec<roll_auth::scope::Action> {
     all
 }
 
+/// Whether a route of a fronted roll code tool is one the flow guard always holds after outside
+/// text (a catalogue row's `flow_holds`).
+fn code_tool_flow_holds(name: &str) -> bool {
+    code_control::mcp::ROUTES.iter().filter(|r| r.0 == name).any(|(_, method, route)| {
+        let sample = route.split('/').map(|s| if s.starts_with('{') { "x" } else { s }).collect::<Vec<_>>().join("/");
+        roll_access::catalog::find(method, route, &sample).is_some_and(|f| f.row.flow_holds.is_some())
+    })
+}
+
 /// roll code's tools as `/v1/mcp` lists them ([`CodeTools`]).
 fn code_tools() -> Vec<Value> {
     code_control::mcp::tools()
@@ -775,6 +784,11 @@ fn code_tools() -> Vec<Value> {
             let actions = code_tool_actions(&name);
             let names: Vec<&str> = actions.iter().map(|a| a.as_str()).collect();
             t["_meta"] = serde_json::json!({ "roll/product": product, "roll/fronts": format!("roll code's {name}"), "roll/actions": names });
+            // The flow guard holds it after outside text whatever the policy's acts (a bot's
+            // instructions): it keeps the approval argument.
+            if code_tool_flow_holds(&name) {
+                t["_meta"]["roll/flow_holds"] = Value::Bool(true);
+            }
             // As roll's own tools: a delete or a deploy (landing ships to the default branch) is
             // destructive for clients that read hints.
             if actions.iter().any(|a| matches!(a, Action::Delete | Action::Deploy)) {
@@ -890,6 +904,14 @@ mod tests {
         assert_eq!((ours::WINDOW_MS, ours::REFUSED), (roll_access::flow::WINDOW_MS, roll_access::flow::REFUSED));
         assert_eq!(ours::why("u", "p", "c"), roll_access::flow::why("u", "p", "c"));
         assert_eq!(ours::why_acts("u", "c"), roll_access::flow::why_acts("u", "c"));
+        assert_eq!(ours::why_held("u", "c"), roll_access::flow::why_held("u", "c"));
+        // The routes held whatever the policy's acts: roll code's own, as the catalogue marks them.
+        let theirs: Vec<(String, String, String)> = roll_access::catalog::rows()
+            .iter()
+            .filter_map(|r| r.flow_holds.filter(|_| r.route.starts_with("/v1/code/")).map(|w| (r.method.to_string(), r.route.to_string(), w.to_string())))
+            .collect();
+        let ours: Vec<(String, String, String)> = ours::HELD.iter().map(|(m, r, w)| (m.to_string(), r.to_string(), w.to_string())).collect();
+        assert_eq!(ours, theirs);
         // Its refusal of what the policy's agents_ask covers names the gate's kind, in its words.
         use code_control::mcp_policy as policy;
         let kind = roll_access::decided::AskKind::AgentsAsk;
