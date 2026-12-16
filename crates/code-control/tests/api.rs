@@ -428,6 +428,7 @@ async fn changes_and_work() {
     let c = a.ok("POST", &format!("/v1/code/changes/{cid}/close"), None).await;
     assert_eq!(c["state"], "closed");
     assert!(c["ended_at"].is_i64(), "{c}");
+    assert!(c.get("ended_by").is_none(), "the admin is nobody: {c}");
     // A writer reopens it (GitHub's Reopen): open again, no longer ended; an open one can't be.
     let c = a.ok("POST", &format!("/v1/code/changes/{cid}/reopen"), None).await;
     assert_eq!(c["state"], "open");
@@ -857,6 +858,9 @@ async fn contributions_count_for_the_person_and_private_repos_stay_unnamed() {
     let topic = open.as_array().unwrap().iter().find(|c| c["branch"] == "topic").unwrap()["id"].as_str().unwrap().to_string();
     let (_, revs) = a.req("GET", &format!("/v1/code/changes/{topic}/revisions"), None, ada).await;
     assert_eq!((&revs[0]["revision"], &revs[0]["by"]), (&json!(2), &json!({ "name": "ada", "agent": false })), "{revs}");
+    // She closes it: it says who ended it (the admin's close, above, names nobody).
+    let (_, closed) = a.req("POST", &format!("/v1/code/changes/{topic}/close"), None, ada).await;
+    assert_eq!((closed["state"].as_str(), closed["ended_by"].as_str()), (Some("closed"), Some("ada")), "{closed}");
     let (s, c) = a.req("POST", "/v1/code/repos/bob/pub/changes", change, bob).await;
     assert_eq!(s, StatusCode::CREATED, "{c}");
     let reviews = format!("/v1/code/changes/{}/reviews", c["id"].as_str().unwrap());
