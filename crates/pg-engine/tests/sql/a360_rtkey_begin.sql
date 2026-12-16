@@ -44,6 +44,18 @@ SELECT last_value, is_called FROM a360_rk_seq;
 SELECT count(*) FROM a360_rk_a a WHERE a.v = (SELECT nextval('a360_rk_seq')::int);
 SELECT last_value, is_called FROM a360_rk_seq;
 
+-- a key cast to a domain whose CHECK calls a user's function (user code with no call node in the
+-- key; agent 356's review): never fetched, no notice; fetched, one
+CREATE FUNCTION a360_rk_ok(int) RETURNS bool LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE NOTICE 'a360_rk_ok(%)', $1;
+  RETURN true;
+END $$;
+CREATE DOMAIN a360_rk_d AS int CHECK (a360_rk_ok(VALUE));
+EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = 3::a360_rk_d;
+SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = 3::a360_rk_d;
+SELECT count(*), sum(id) FROM a360_rk_a a WHERE a.v = 3::a360_rk_d;
+
 -- a bitmap heap scan's index scan with an InitPlan's key: never fetched, then fetched
 SET enable_indexscan = off;
 SET enable_bitmapscan = on;
@@ -92,3 +104,5 @@ RESET enable_nestloop;
 RESET max_parallel_workers_per_gather;
 DROP TABLE a360_rk_a, a360_rk_b, a360_rk_e, a360_rk_z;
 DROP SEQUENCE a360_rk_seq;
+DROP DOMAIN a360_rk_d;
+DROP FUNCTION a360_rk_ok(int);

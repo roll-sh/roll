@@ -568,9 +568,18 @@ fn key_runs(e: &Expr) -> bool {
     e.walk(&mut |x| match x {
         Expr::Subquery(_) => v = true,
         Expr::Call(d, ..) if d.volatility == 'v' || d.oid >= 16384 => v = true,
+        // (A cast to a domain runs its CHECK constraints, which can call a function: user code
+        // without a call node in the key, agent 356's review.)
+        Expr::CoerceToDomain(_, d) if domain_runs(d) => v = true,
         _ => {}
     });
     v
+}
+
+/// Whether casting to domain `d` runs something (`key_runs`): one of its CHECK constraints
+/// (its base domain's too) does.
+fn domain_runs(d: &crate::sql::expr::DomainCoerce) -> bool {
+    d.checks.iter().any(|(_, e)| key_runs(e)) || d.base.as_deref().is_some_and(domain_runs)
 }
 
 /// Whether one of `b`'s keys runs something (`key_runs`).
@@ -1058,7 +1067,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
         let mut fwd = s.clone();
         fwd.reverse = false;
         fwd.limit = None;
-        let inner = open_scan_as(&fwd, None, s as *const ScanPlan as usize, ranges, None, None, ctx)?;
+        let inner = open_scan_as(&fwd, None, s as *const ScanPlan as usize, ranges, None, None, deferred, ctx)?;
         // A GiST circle or polygon distance is lossy (rechecked on the heap row), which an
         // index-only scan can't do.
         let lossy_ios = matches!(s.access, Access::Index { only: true, .. })
@@ -1089,7 +1098,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
         let mut fwd = s.clone();
         fwd.reverse = false;
         fwd.limit = None;
-        let inner = open_scan_as(&fwd, None, s as *const ScanPlan as usize, ranges, need, None, ctx)?;
+        let inner = open_scan_as(&fwd, None, s as *const ScanPlan as usize, ranges, need, None, deferred, ctx)?;
         return Ok(Box::new(Backward {
             inner: Some(inner),
             rows: Vec::new(),
@@ -1099,7 +1108,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetches: None,
         }));
     }
-    open_scan_as(s, shared, s as *const ScanPlan as usize, ranges, need, above, ctx)
+    open_scan_as(s, shared, s as *const ScanPlan as usize, ranges, need, above, deferred, ctx)
 }
 
 /// A scan over `ranges`, counted (EXPLAIN ANALYZE) as the scan `key`.
@@ -1110,6 +1119,8 @@ fn open_scan_as(
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     need: Option<Rc<[bool]>>,
     above: Option<Rc<[bool]>>,
+    // (`deferred_keys`, decided once by `open_scan`.)
+    deferred: bool,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
     // (A partial index's implied conjuncts left out: the node owns that plan.)
@@ -1141,7 +1152,7 @@ fn open_scan_as(
     let tid_order =
         !clustered && only.is_none() && (s.index.is_none() || secondary || heap_read);
     // (Keys that run something: bound as it begins, `ScanNode::bind_keys`.)
-    let deferred = only.is_none() && deferred_keys(s);
+    let deferred = deferred && only.is_none();
     let Bound { ranges, kills, ios_entries, skip, stat, mut begin } = if deferred {
         Bound { ranges, kills: None, ios_entries: None, skip: None, stat: StatTarget::Off, begin: Begin { only: false, prune: false, ios: false, bind: true } }
     } else {
@@ -2469,6 +2480,12 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
     let Some(set) = set else { return Ok(None) };
     PROBE_KEYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(Some(Arc::new(set.ready())))
+}
+
+thread_local! {
+    /// Index scans this thread started with parallel workers (`start_parallel_index`), for tests:
+    /// per thread, so tests running alongside don't add to it.
+    pub static PAR_INDEX_WORKERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Bitmap heap scans read as dense scans (`dense_bitmap_scan`), for tests.
@@ -4056,21 +4073,19 @@ impl ScanNode {
             }
         }
         if let Phase::Bound { .. } = self.phase {
-            let Phase::Bound { ranges, begin } = std::mem::replace(&mut self.phase, Phase::Begun(Vec::new())) else {
+            let Phase::Bound { mut ranges, mut begin } = std::mem::replace(&mut self.phase, Phase::Begun(Vec::new())) else {
                 unreachable!()
             };
-            let (ranges, begin) = if begin.bind {
+            if begin.bind {
                 match self.bind_keys(ctx) {
-                    Ok(bound) => bound,
+                    Ok((r, b)) => (ranges, begin) = (r, b),
                     // (Failed, it stays unbound: the statement ends with the error anyway.)
                     Err(e) => {
                         self.phase = Phase::Bound { ranges, begin };
                         return Err(e);
                     }
                 }
-            } else {
-                (ranges, begin)
-            };
+            }
             // (Failed, it stays to begin: the statement ends with the error anyway.)
             if let Err(e) = begin_scan(&self.plan, &ranges, begin, ctx) {
                 self.phase = Phase::Bound { ranges, begin };
@@ -6702,6 +6717,11 @@ impl ScanNode {
         if self.plan.with_key {
             return Ok(None);
         }
+        // (A scan whose keys run something binds them now, at its first read, so the decisions
+        // below read its ranges: `deferred_keys`; agent 356's review.)
+        if self.unbound() {
+            self.begin(ctx)?;
+        }
         if self.secondary {
             return self.start_parallel_index(spec, stages, ctx);
         }
@@ -7226,8 +7246,16 @@ impl ScanNode {
         };
         if par.is_some() {
             self.ios_vis = vis.map(|(counts, _)| counts);
+            if !serial {
+                PAR_INDEX_WORKERS.with(|c| c.set(c.get() + 1));
+            }
         }
         Ok(par)
+    }
+
+    /// Whether its keys aren't bound yet (`deferred_keys`, `Begin::bind`).
+    fn unbound(&self) -> bool {
+        matches!(&self.phase, Phase::Bound { begin, .. } if begin.bind)
     }
 }
 
@@ -8542,9 +8570,13 @@ impl ScanNode {
         self.count_row(ctx);
         let (_, tid, data) = split_header_tid(bytes)?;
         self.note_fetch(key, tid, ctx);
-        // (A filter the key range applies exactly holds: checked again in debug builds.)
+        // (A filter the key range applies exactly holds: checked again in debug builds, not one
+        // that runs something (`key_runs`: a domain's CHECK calling a function would run again
+        // a row; a debug check must have no effect of its own).)
         #[cfg(debug_assertions)]
-        if let Some(flt) = &self.plan.filter {
+        if let Some(flt) = &self.plan.filter
+            && !key_runs(flt)
+        {
             let whole = self.full_row(key, bytes, ctx)?;
             assert!(eval_bool(flt, &whole, ctx).unwrap_or(true), "a row outside its index range");
         }
@@ -8709,7 +8741,9 @@ impl ScanNode {
         self.note_fetch(key, dir.tid_of(d, row as usize), ctx);
         // (A filter the key range applies exactly holds: checked again in debug builds.)
         #[cfg(debug_assertions)]
-        if let Some(flt) = &self.plan.filter {
+        if let Some(flt) = &self.plan.filter
+            && !key_runs(flt)
+        {
             let mut bytes = Vec::new();
             blk.row_into(row, None, &mut bytes);
             let whole = self.full_row(key, &bytes, ctx)?;
@@ -9022,6 +9056,7 @@ impl ScanNode {
         #[cfg(debug_assertions)]
         if self.implied
             && let Some(f) = &self.plan.filter
+            && !key_runs(f)
         {
             let whole = if self.proj.is_some() { self.filter_row(key, bytes, f, ctx)? } else { row.clone() };
             assert!(eval_bool(f, &whole, ctx).unwrap_or(true), "a row outside its index range");
@@ -9045,7 +9080,7 @@ impl ScanNode {
             && let Some(implied) = implied_conjuncts(&self.plan)
         {
             let whole = self.filter_row(key, bytes, f, ctx)?;
-            for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(_, i)| i) {
+            for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(c, i)| i && !key_runs(c)) {
                 assert!(eval_bool(c, &whole, ctx).unwrap_or(true), "a row outside its index range");
             }
         }
