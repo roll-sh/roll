@@ -405,10 +405,11 @@ export function teamRow(bot: BotRow, sessions: readonly SessionView[], asks: rea
     const soon = at != null && at > now && at - now <= 3600;
     return { ...base, kind: "held", state: "blocked", line: "On hold", tone: "muted", until: soon ? at : null };
   }
-  // The private summary can arrive before the full session. A waiting turn contributes
-  // to the count, but its last tool call is no longer running.
-  const waiting = bot.chat?.active && bot.chat.display === "needs_you" && !order.some((s) => s.id === bot.chat?.id);
-  if (busy > (waiting ? 1 : 0)) return { ...base, kind: "working", state: bot.display === "working" ? "working" : "thinking", line: "Working", tone: "accent" };
+  // The summary can arrive first. Only an unfinished turn contributes to the count,
+  // but its question can still be open after it ends.
+  const waiting = bot.chat?.display === "needs_you" && !order.some((s) => s.id === bot.chat?.id);
+  if (waiting && bot.chat?.active) busy--;
+  if (busy > 0) return { ...base, kind: "working", state: bot.display === "working" ? "working" : "thinking", line: "Working", tone: "accent" };
   if (waiting) return { ...base, kind: "held", state: "needs_you", line: "Waits for an answer", tone: "muted" };
   if (bot.display === "failed") return { ...base, kind: "idle", state: "failed", line: "Its last work failed", tone: "danger" };
   if (bot.display === "stopped") return { ...base, kind: "idle", state: "stopped", line: "Stopped", tone: "muted" };

@@ -53,6 +53,17 @@ describe("Needs you from the stream", () => {
       await reading;
     });
     expect(view.result.current.items.map((i) => i.request.id)).toEqual(["brq_3"]);
+    // Another tab can even answer a request before our first read of it finishes.
+    const opening = Promise.withResolvers<InboxItem[]>();
+    inbox.mockClear().mockReturnValueOnce(opening.promise);
+    const pending = refreshInbox();
+    await vi.waitFor(() => expect(inbox).toHaveBeenCalledOnce());
+    await act(async () => {
+      emitBot({ type: "bot_request", item: item({ id: "brq_4", state: "answered" }) }, "acme");
+      opening.resolve([item({ id: "brq_3" }), item({ id: "brq_4" })]);
+      await pending;
+    });
+    expect(view.result.current.items.map((i) => i.request.id)).toEqual(["brq_3"]);
     view.unmount();
   });
 });

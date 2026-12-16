@@ -92,6 +92,12 @@ it("opens the right bot from its sandbox and follows its activity without drawin
   });
   expect(home().getByText("Waiting for a reply")).toBeInTheDocument();
   expect(screen.queryByText("1 running")).toBeNull();
+  // The question outlives its turn, even if the chat page hasn't arrived yet.
+  act(() => applyTeamEvent({ type: "bot", bot: {
+    ...rev, busy: 0, display: "done", as_of: 1400,
+    chat: { id: active.id, active: false, display: "needs_you", as_of: 1400, updated_at: T0 + 17, unread: 1, last: null },
+  } }));
+  expect(home().getByText("Waiting for a reply")).toBeInTheDocument();
   act(() => {
     applyTeamEvent({ type: "bot_session", session: {
       ...active, display: "needs_you", waiting_for: "ada", as_of: 1500,

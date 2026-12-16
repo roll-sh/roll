@@ -51,8 +51,10 @@ async function readInbox() {
 
 /** Take an answered item out at once (the page's collapse), before the next read says so. */
 export function dropInboxItem(request: string) {
+  // It can be in a pending read even if we haven't shown it yet.
   if (reading) again = true;
-  set({ items: state.items.filter((i) => i.request.id !== request) });
+  const items = state.items.filter((i) => i.request.id !== request);
+  if (items.length !== state.items.length) set({ items });
 }
 /** Put it back (the answer failed, or Undo). */
 export function restoreInboxItem(item: InboxItem) {
@@ -75,13 +77,12 @@ let soon: ReturnType<typeof setTimeout> | undefined;
 export function applyInboxEvent(ev: BotLiveEvent) {
   if (ev.type !== "bot_request") return;
   const item = ev.item;
+  if (item.request.state !== "open") return dropInboxItem(item.request.id);
   const shown = state.items.find((i) => i.request.id === item.request.id);
   if (shown) {
-    if (item.request.state !== "open") return dropInboxItem(item.request.id);
     if (JSON.stringify(shown) !== JSON.stringify(item)) set({ items: state.items.map((i) => (i === shown ? item : i)) });
     return;
   }
-  if (item.request.state !== "open") return;
   clearTimeout(soon);
   soon = setTimeout(() => void refreshInbox(), 250);
 }
