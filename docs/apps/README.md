@@ -7851,7 +7851,8 @@ within `max_age` running nothing, an edit dropping it, and a run within the floo
   in their history on that source only), saves it, and reads its link as its maker until the maker
   can't read the database, through a fake of roll Postgres' route.
 - **Recent: each person's own queries.** The Data tab keeps the last 50 reads each person ran in an
-  environment of a template service (Supabase keeps each person's recent runs): a `POST
+  environment of a template service, or on each linked Postgres there (`?source=pg:<ref>`; Supabase
+  keeps each person's recent runs): a `POST
   …/template/query` without `format`, by a person (signed in, or with their own token, so `roll
   apps data query` after `roll login` counts), failed or not. Each keeps its text sealed for its
   row and its person (`query-history:<service>/<env>/<person>/<id>`, resealed with the rest), when
@@ -7869,7 +7870,8 @@ within `max_age` running nothing, an edit dropping it, and a run within the floo
 `template_stream.rs`'s unit test (rows as they complete, MongoDB's columns growing in a streamed
 CSV and JSON); `docker.rs`'s MySQL test downloads 50,000 rows streamed and cut; `data.test.tsx`
 the tab (a saved query run by its id only while the box holds its text; a linked Postgres opened
-on the environment's branch and read through roll postgres' `read_only` query). The saved-query
+on the environment's branch and read through roll apps on its `pg:<ref>` source, its saved
+queries read there). The saved-query
 test above keeps a run in its person's history, sealed at rest, not another's, none for a token
 of no one's, and cleared by `DELETE`.
 
