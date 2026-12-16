@@ -48,6 +48,8 @@ pub struct FakeCode {
     pub changed: Mutex<roll_previews::ports::WorkChanged>,
     /// The repos roll code's events named since the engine last asked.
     pub repos_changed: Mutex<roll_previews::ports::ReposChanged>,
+    /// `acme/web` also runs a worker, `jobs` (`roll.toml` `worker = true`).
+    pub worker: Mutex<bool>,
     /// Notes whose tracker issue the tracker said is done, until the engine tells it back.
     pub tracked: Mutex<Vec<roll_previews::ports::TrackedClosed>>,
     /// Comments roll itself said on changes: (change, body).
@@ -173,7 +175,9 @@ impl Source for FakeCode {
         let name = repo.rsplit('/').next().unwrap().to_string();
         let dockerfile = self.dockerfile.lock().clone();
         let (image, run) = if dockerfile.is_some() { (String::new(), String::new()) } else { ("node:22".to_string(), "node app.js".to_string()) };
-        Ok(vec![ServiceSpec { name, dir: None, image, dockerfile, build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), run, port: 3000, worker: false, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
+        let web = ServiceSpec { name, dir: None, image, dockerfile, build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), run, port: 3000, worker: false, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() };
+        let jobs = ServiceSpec { name: "jobs".into(), run: "node jobs.js".into(), port: 0, worker: true, memory_mb: 256, health: None, ..web.clone() };
+        Ok(std::iter::once(web).chain((repo == "acme/web" && *self.worker.lock()).then_some(jobs)).collect())
     }
     async fn report(&self, p: &Preview, _s: &Settings) {
         self.reports.lock().push(p.clone());

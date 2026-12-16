@@ -24,8 +24,11 @@ export type PreviewKind = "postgres" | "redis" | "bucket" | "nosql" | "stream" |
 export interface PreviewService {
   name: string;
   repo: string;
+  /** Where it answers; empty for a worker. */
   url: string;
-  /** `url` with the preview's access token (link access; plain otherwise): the link to open and hand out. */
+  /** A background process beside the web services (`roll.toml` `worker = true`): nothing to open. Left out when it isn't one. */
+  worker?: boolean;
+  /** `url` with the preview's access token (link access; plain otherwise): the link to open and hand out. None for a worker. */
   share_url: string | null;
   /** The changeset it should run. */
   revision: string | null;
