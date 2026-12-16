@@ -183,7 +183,7 @@ ranked in the README's [Next](README.md#next), item 37.
   `-kuromoji`, `-nori`, `-smartcn` and `-icu` plugins added; `logsdb` and runtime fields rerun on
   2026-11-17). 46 suites pass every test
   Elasticsearch passes. What's left, largest first: x-pack
-  `platinum` (1,079 of 1,412; machine learning is most of it), plugins roll doesn't ship
+  `platinum` (1,080 of 1,412; machine learning is most of it), plugins roll doesn't ship
   (`mapper-annotated-text`, `-murmur3` and `-size`, `ingest-attachment`, `ingest-otel`, `prometheus`), `apm-data`'s templates and
   pipelines (1 of 26), cross-cluster replication (follow, pause, info and unfollow between
   linked roll clusters in one object store; resume, stats, auto-follow and `forget_follower` not
@@ -590,7 +590,7 @@ the discovery/store plugins.
 | `watcher` | `x-pack/plugin/watcher:mustache,painless,watcher` | plain | 92 | 89 | 89 | 89 | 0 |
 | `watcher-security` | `x-pack/plugin/watcher:security` | security | 9 | 9 | 9 | 9 | 0 |
 | `wildcard` | `x-pack/plugin/wildcard` | plain | 9 | 9 | 9 | 9 | 0 |
-| `platinum` | `rest-resources platinum:-esql,downsample,downsample-with-security,entsearch,eql,mustache,painless,transform,watcher` | security | 1728 | 1412 | 1079 | 1079 | 333 |
+| `platinum` | `rest-resources platinum:-esql,downsample,downsample-with-security,entsearch,eql,mustache,painless,transform,watcher` | security | 1728 | 1412 | 1080 | 1080 | 332 |
 | `esql` | `rest-resources platinum:esql` | plain | 619 | 549 | 549 | 549 | 0 |
 | `analysis-icu` | `plugins/analysis-icu` | plugins | 13 | 13 | 13 | 13 | 0 |
 | `analysis-kuromoji` | `plugins/analysis-kuromoji` | plugins | 7 | 7 | 7 | 7 | 0 |
@@ -646,8 +646,7 @@ the discovery/store plugins.
 <!-- test-search: watcher >= 89 -->
 <!-- test-search: watcher-security >= 9 -->
 <!-- test-search: wildcard >= 9 -->
-<!-- test-search: platinum >= 1079 -->
-<!-- platinum was 1080: `set_security_user/10_small_users_one_index/Test shared index separating user by using DLS` fails since the keyword exception was withdrawn (review 3 of #2796, H1: a 403 instead of a leak); restored by fix/search-dls-pin-as-index-maps -->
+<!-- test-search: platinum >= 1080 -->
 <!-- test-search: inference >= 161 -->
 <!-- test-search: esql >= 549 -->
 <!-- test-search: analysis-phonetic >= 5 -->
@@ -2417,13 +2416,15 @@ Checked against Elasticsearch 9.5.5 (captures in
       or a runtime `keyword`, and its readers read what the restriction hides (checked on
       9.5.5). A restriction whose fields can't be listed (`query_string`, `kql`,
       `multi_match`, a script, a join, a template with a section) names every field: under
-      it a restricted writer's document maps none. No case passes: the one #2838 let
-      through (a string `term`'s field, mapped as a plain `keyword`) is withdrawn, because
-      it made the first writer choose `keyword` where an operator's first document makes
-      `text` (review 3 of #2796), until its replacement lands. So Elasticsearch's
-      shared-index pattern, whose readers' own first documents map the field their role
-      queries name, is refused on roll until the operator maps that field. A writer that
-      reads every document maps every field as before;
+      it a restricted writer's document maps none. One field such a document does map: a
+      name restrictions use only as a string of a `term` or `terms` (the shared-index
+      pattern's stamped field), which gets the mapping the index's own dynamic rules give
+      that string, `text` with a `keyword` sub-field by default, as on Elasticsearch,
+      whatever the document's own value is; not when the restriction names a sub-field
+      (`owner.keyword`), and not for a root field on an index with a pass-through object,
+      where the document is refused. An API key's descriptors count on an index only where
+      the key reads it (a live key whose owner's roles read the index). A writer that reads
+      every document maps every field as before;
     - **a setting a query or a document's indexing reads**: every index setting but the
       operational ones (replicas, allocation, refresh, translog, merge, blocks, slow logs),
       so `index.query.*`, `index.analysis.*`, `index.mapping.*`, the pipelines, the mode and

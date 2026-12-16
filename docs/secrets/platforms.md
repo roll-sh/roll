@@ -333,6 +333,20 @@ The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. 
    (["A Kubernetes injector"](../secrets.md#a-kubernetes-injector) says why), so an app that loads a
    file at start watches `/run/roll` for it to be replaced, or reads values from the agent.
 
+   For a TLS certificate from one of the project's CAs (mTLS between services), add
+   `secrets.roll.sh/cert.NAME`: the agent makes the key in the pod and keeps `cert.pem`, `key.pem`
+   and `chain.pem` in `/run/roll/NAME/`, renewed before the certificate ends. Signing needs `write`
+   on the whole project, so make the identity with no `--for-env` and `--action write` too:
+
+   ```yaml
+         secrets.roll.sh/cert.tls: mesh:web.shop.svc.internal   # CA:NAMES, in /run/roll/tls/
+   ```
+
+   For a Job or a batch pod that reads its files once, add `secrets.roll.sh/mode: init`: the agent
+   writes the files before the app starts and exits, and nothing runs beside the app. Nothing is
+   kept up to date after that (no changes, no certificate or lease renewals), and the app gets no
+   `ROLL_AGENT_URL`: it reads the files.
+
 5. Read values from the app as on a VM ([step 4](#a-vm-or-a-server)), with the token file and
    address the app's environment names:
 
@@ -440,6 +454,19 @@ local agent"](../secrets.md#a-local-agent).
    A template's tags name keys with a filter for where the value goes (`{{ .DATABASE_URL | yaml
    }}`), or repeat for every key (`{{ range . }}export {{ .Key }}={{ .Value | shell }}{{ end }}`).
    The rules: ["A local agent"](../secrets.md#a-local-agent).
+
+5. For a TLS certificate from one of the project's CAs, add `--cert CA:NAMES=DIR`. The agent makes
+   the key on the machine, writes `cert.pem`, `key.pem` and `chain.pem` in `DIR`, and renews the
+   certificate before it ends, running `--on-render` after each renewal. Signing needs `write` on
+   the whole project: make the identity with no `--for-env` and `--action write` too.
+
+   ```ini
+   ExecStart=/usr/local/bin/roll secrets -p shop agent --token-file /run/roll/agent-token \
+     --cert mesh:api.svc.internal=/run/roll/tls --on-render "curl -fsS -X POST http://127.0.0.1:8080/-/reload"
+   ```
+
+   For a job that only needs its files, `--once` writes every file and exits (0 once all are
+   written). Nothing is renewed or followed after that.
 
 To start a single process with its values instead of running the agent, use `roll run` in the
 process's unit. It logs in the same way.
