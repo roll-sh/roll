@@ -6170,16 +6170,17 @@ struct SortedSetOpNode {
 impl SortedSetOpNode {
     #[inline(never)]
     fn of(kind: SetOpKind, all: bool, left: &Arc<Plan>, right: &Arc<Plan>, nondet: &[Option<String>], plan: &Arc<Plan>) -> Option<BoxNode> {
-        if !matches!(kind, SetOpKind::Intersect | SetOpKind::Except) || nondet.iter().any(Option::is_some) {
+        if !matches!(kind, SetOpKind::Intersect | SetOpKind::Except) {
             return None;
         }
         if matches!(**left, Plan::Context { .. }) || matches!(**right, Plan::Context { .. }) {
             return None;
         }
+        // (Values that can be equal and differ, and nondeterministic collations, too: the keys
+        // compare as the columns' types and collations do, `sort_keys`, and a group's row is
+        // the first input's first in its Sort's order.)
         let types = row_types(left);
-        if types.is_empty()
-            || types.iter().any(|t| *t == crate::types::DataType::Unknown || t.holds_composite() || !equal_is_identical(t))
-        {
+        if types.is_empty() || types.iter().any(|t| *t == crate::types::DataType::Unknown || t.holds_composite()) {
             return None;
         }
         // (Whether EXPLAIN shows it sorted, and which input it reads first, are found as the
@@ -6216,9 +6217,14 @@ impl SortedSetOpNode {
         if covered.contains(&false) {
             return None;
         }
+        // (Each column under its collation where that doesn't sort by bytes, as the Sorts below
+        // the SetOp compare: `setop_sorted::Order`'s keys.)
         Some(
             cols.iter()
-                .map(|&c| SortKey { expr: Expr::Col(c, types[c].clone()), desc: false, nulls_first: false, using: None })
+                .map(|&c| {
+                    let expr = Expr::Col(c, types[c].clone());
+                    SortKey { using: super::agg::coll_lt(&expr, Some(&**plan), ctx), expr, desc: false, nulls_first: false }
+                })
                 .collect(),
         )
     }
@@ -6304,6 +6310,27 @@ impl SortedSetOpNode {
                 note_sorted_input(&first, rows.len(), ctx);
                 if rows.is_empty() {
                     self.done = true;
+                    return Ok(());
+                }
+                // (A sorted one: the second input read a row at a time and counted into the
+                // first's groups, none of its rows held.)
+                if let Some(o) = self.set.order(ctx).cloned() {
+                    let order = super::setop_sorted::Order::new(&o.cols, &self.set.col_types(), plan, ctx);
+                    let norms = self.set.key_norms(ctx);
+                    let (intersect, all) = (self.kind == SetOpKind::Intersect, self.all);
+                    let mut n = 0usize;
+                    let mut out = Vec::new();
+                    super::for_rows(&second, ctx, |node| {
+                        let mut next = || {
+                            let r = node.next(ctx)?;
+                            n += usize::from(r.is_some());
+                            Ok(r)
+                        };
+                        out = super::setop_sorted::nonunion(intersect, all, rows, &mut next, &order, &norms, ctx)?;
+                        Ok(())
+                    })?;
+                    note_sorted_input(&second, n, ctx);
+                    self.mem = Some(out.into_iter());
                     return Ok(());
                 }
                 let b = collect(&second, ctx, None)?;
@@ -6688,7 +6715,8 @@ impl SetOpNode {
                     let swapped = intersect && crate::sql::explain::setop_shape(&self.left, &self.right, true, ctx).0;
                     let (first, second) = if swapped { (right, left) } else { (left, right) };
                     let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
-                    return super::setop_sorted::nonunion(intersect, self.all, first, second, &order, &colls, ctx);
+                    let mut second = second.into_iter();
+                    return super::setop_sorted::nonunion(intersect, self.all, first, &mut || Ok(second.next()), &order, &colls, ctx);
                 }
                 let mut counts: HashMap<Row, usize> = HashMap::default();
                 for r in right {
