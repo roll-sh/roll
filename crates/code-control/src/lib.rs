@@ -33,6 +33,7 @@ mod secret_leaks;
 mod unstored;
 pub mod mcp;
 pub mod mcp_flow;
+pub mod mcp_policy;
 pub mod model;
 pub mod names;
 pub mod orgs;

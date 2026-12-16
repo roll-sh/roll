@@ -234,18 +234,32 @@ pub trait GrantReach: Send + Sync {
     fn reads(&self, ext: &axum::http::Extensions, repo: &str) -> bool;
 }
 
-/// The deployment's flow guard (docs/mcp.md, "Flow guard") as roll-access's policy and permission
-/// catalogue decide it, for roll code's own MCP server (`crate::mcp_flow`): rolld plugs it in
-/// ([`crate::Code::set_flow_policy`]), so `/v1/code/mcp` refuses what `/v1/mcp` would ask about.
-/// Without it, the policy's defaults hold (the guard on, `flow_guard_acts` `delete`) and a
-/// request's action is its method's.
+/// The deployment's MCP policy (docs/permissions.md, "MCP policy"; docs/mcp.md, "Flow guard") as
+/// roll-access's policy and permission catalogue decide it, for roll code's own MCP server
+/// (`crate::mcp_flow`, `crate::mcp_policy`): rolld plugs it in ([`crate::Code::set_flow_policy`]),
+/// read from the policy as `/v1/mcp` reads it (at most 10 s old), so `/v1/code/mcp` holds agents
+/// as `/v1/mcp` does and refuses what `/v1/mcp` would ask about. Without it, the policy's defaults
+/// hold (the flow guard on, `flow_guard_acts` `delete`, nothing else) and a request's action is
+/// its method's.
 pub trait FlowPolicy: Send + Sync {
     /// The policy's `flow_guard` isn't `off`.
     fn on(&self) -> bool;
     /// `action` is one of the policy's `flow_guard_acts`.
     fn holds(&self, action: roll_auth::scope::Action) -> bool;
+    /// The product and action roll's permission catalogue gives a request (`None`: it has no row).
+    fn about(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<(&'static str, roll_auth::scope::Action)>;
     /// The action roll's permission catalogue gives a request (`None`: it has no row).
-    fn action(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<roll_auth::scope::Action>;
+    fn action(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<roll_auth::scope::Action> {
+        self.about(method, path, body).map(|(_, a)| a)
+    }
+    /// The policy's `mcp_lockdown`: every agent connection withholds outsiders' text.
+    fn lockdown(&self) -> bool;
+    /// The policy's `mcp_read_only`: every agent connection only reads.
+    fn read_only(&self) -> bool;
+    /// The policy's `mcp_require_grant`: agents connect only as scoped tokens or OAuth.
+    fn require_grant(&self) -> bool;
+    /// The policy's `agents_ask` covers an agent's request about this product and action now.
+    fn agents_ask(&self, product: &str, action: roll_auth::scope::Action) -> bool;
 }
 
 /// Who asks for an environment's values, as rolld's gate put them on the request: roll secrets
