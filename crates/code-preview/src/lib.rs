@@ -23,7 +23,7 @@ pub mod service;
 pub use config::RollToml;
 pub use data::{DataBranch, DataBranches, RollData};
 pub use fargate::{Fargate, FargateConfig};
-pub use isolation::{BuildRef, ImageBuild, Isolation, Job, Keeps, KeptBuild, Kind};
+pub use isolation::{BuildRef, Cache, ImageBuild, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind};
 pub use pool::{Pool, PoolConfig};
 pub use preview::{PreviewConfig, Previews, route};
 pub use runner::{CheckRunner, RunnerRates};

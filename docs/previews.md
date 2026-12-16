@@ -959,10 +959,33 @@ behind the `Apps` trait:
      services"); `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
      `ROLL_DEPLOYMENT`, the push, which a request names to reach it again (skew protection).
 - **Shared images and caches.** Images are pulled once per node. Each repo has one package cache
-  (a Docker volume `roll-previews-cache-<repo>`, at `/roll-cache`), shared by every preview of
-  the repo. npm, pnpm, yarn, bun, pip, uv, cargo and go are pointed into it, so the second
-  preview installs from what the first downloaded. The cache goes with the repo's last preview.
-  It saves downloads; `build` saves the install and the build themselves ("`[preview]`").
+  (on Docker a volume at `/roll-cache`), shared by every preview of the repo's own code. npm,
+  pnpm, yarn, bun, pip, uv, cargo and go are pointed into it, so the second preview installs from
+  what the first downloaded. The cache goes with the repo's last preview. It saves downloads;
+  `build` saves the install and the build themselves ("`[preview]`").
+  - **Who shares it.** Only the repo's own code. Code from outside the repo (a fork's preview,
+    `trusted: false`, which runs once a writer approved its head) never touches the repo's
+    cache, on either runtime: not to read it, because the repo's own builds can leave a private
+    registry's packages there, and not to write it, because what's there is what the repo's
+    next install reads. A fork's preview gets an empty cache of its own instead:
+    - **On Docker**, a volume of its own at `/roll-cache`, named for the repo and the preview
+      (`roll-previews-own-cache-<repo>-<digest>`, the digest of the repo's name and the
+      preview's id), shared by that preview's services and builds and by nothing else, and
+      deleted with the preview's last service of the repo.
+    - **On the fleet** (Fargate), none: every build of a fork's preview downloads its packages.
+
+    An approved fork installs slower than the repo's own previews; that's the price. A preview
+    whose change loses its trust moves to a cache of its own at its next start, and one that
+    gains it to the repo's.
+  - **Its name on Docker** is `roll-previews-cache-<repo>-<digest>`: the repo's name as a label
+    (lowercase letters, digits and `-`, 40 at most), to read, and the first 16 hex digits of
+    the SHA-256 of its exact name, so two repos that read the same as labels (`acme/web` and
+    `acme-web`, `a-b/c` and `a/b-c`) never share a volume, whoever owns them. Before, the name
+    was the label alone. Nothing mounts a volume under such a name any more, and nothing sweeps
+    cache volumes by label: one goes when the cache of a repo with that label does (the repo's
+    last preview's service), and until then it only takes room.
+  - **On the fleet** there's no volume: the repo's cache is an object a build's task starts with
+    and its guard saves ("`[preview]`", "On the fleet", "The repo's package cache").
 
 ### `[preview]`
 
@@ -1157,9 +1180,10 @@ runtime runs it once per preview, service and revision, and keeps the result:
     from the node it left).
   - **The cap** (`ROLL_PREVIEWS_IMAGES_MAX_GB`) is the deployment's here, every project's builds
     in one bucket (200 on roll.sh; 20 where it isn't set, a node's on Docker), by the bytes each
-    object takes. Past it the project holding the most loses its oldest build first, again
-    until it fits: one project's big pushes take its own builds, never another's while it
-    holds more. A build that went this way is built again at its next start.
+    object takes, repos' package caches with them. Past it the project holding the most loses
+    its oldest build first, again until it fits: one project's big pushes take its own builds,
+    never another's while it holds more. A build that went this way is built again at its next
+    start.
   - **A start that loses the race**: a build swept between a start finding it and its task
     fetching it (its push went, the cap took it) fails that start saying so ("its kept build
     went while it started"); the next start builds again.
@@ -1170,18 +1194,77 @@ runtime runs it once per preview, service and revision, and keeps the result:
     start builds, as before. `roll-fetch` refuses a flag it doesn't know and a bundle entry it
     doesn't know, so a task asked for something its `fetch` can't do fails where it's seen
     instead of starting in an empty folder.
-  - **Not kept yet**: the repo's package cache (`/roll-cache` is Docker's volume; a build on
-    Fargate downloads its packages again: `## Next`), owners and modes past the executable bit,
-    and hard links (pnpm's store beside its `node_modules` is packed as two copies).
+  - **The repo's package cache.** A build's task has `/roll-cache` as Docker's containers do: a
+    volume of the task's own (in the build's copy of the template), with the same variables
+    pointing npm, pnpm, yarn, bun, pip, uv, cargo and go into it. What lasts between builds is
+    one object per repo beside its builds,
+    `code/builds/repo.caches/<repo>/<when>-<random>.tgz`, kept by the repo's exact name (a part
+    that isn't letters, digits, `_` and `-` goes as `x.<hex>`).
+    - **Restored.** The build's bundle says where the repo's newest one is (a presigned GET,
+      there with the env, never in `RunTask`), and `fetch` unpacks it before `build` runs, by
+      the pushed tree's rules (a cache is what earlier builds' code left: as hostile as a tree).
+      Every file and folder of it is writable by whoever the build's image runs as, as Docker's
+      volume is. One that can't be restored (it went meanwhile, it's past its size, an entry
+      breaks a rule) is an empty cache, said in `fetch`'s log: the build goes on without one.
+    - **Saved.** Once the build's files are kept, the node sends the guard a second line on the
+      same connection: the task's token again, and a presigned PUT (15 minutes) for a key of the
+      cache's own. The guard measures the cache by its files' sizes, packs it by handles and
+      uploads it in one PUT (`If-None-Match: *`) as it does the build's files, and answers; the
+      node sees the object is there, then deletes the repo's older ones. The newest replaces
+      the last; two builds saving at once leave the newer. Nothing here fails the build or
+      un-keeps it, and the start waits for it as it waits for the build to be kept; why a cache
+      wasn't saved is in rolld's log, not in the preview's activity.
+    - **Only when it grew.** A cache is saved again only when it holds at least 16 MiB more than
+      the build started with (or the build started with none and left something). Package
+      managers write a little at every run (a log, a lock, a time), and a build that downloaded
+      nothing shouldn't hold its start to pack and upload the same packages again.
+    - **Its size.** A cache may hold `ROLL_PREVIEWS_CACHE_MAX_GB` (2 by default, at most 4; 0:
+      no cache is restored or saved), unpacked, in at most 1,000,000 entries: the task's 20 GiB
+      holds it beside the build's files, and its bundle on the way in and out. Over the size it
+      isn't saved, the build is kept as any, and the repo's last cache is dropped: the next
+      build starts a new one from what it downloads, instead of every build restoring one
+      that's never brought up to date.
+    - **Whose it is.** Only the repo's own code has it. A build of code from outside the repo (a
+      fork's, `trusted: false`) gets no cache here, as it gets none of the repo's volume on
+      Docker ("Shared images and caches"): nothing in its bundle, its `fetch` or its guard
+      speaks of one, no variable points a package manager at one, rolld signs no URL and sends
+      no line for one, and the task's role can do nothing, so nothing in the task can read or
+      write the bucket. What the repo's own builds left (a private registry's packages) never
+      reaches it, and nothing it leaves is saved.
+    - **Which tasks.** Only a build's own task (a service with `build_keeps = "tree"`). A start
+      from a kept build installs nothing. A start that builds itself (no `build_keeps`, a build
+      that can't be kept) gets no cache: its guard is the preview's proxy, which hands nothing
+      over, and a restore at every wake would cost a service that installs nothing more than it
+      saves one that does.
+    - **Eviction and the cap.** Caches are swept with the builds and count toward the same cap,
+      to the project of a preview that has a service of the repo (the first by id when several
+      projects' previews do). One goes when a newer save replaced it, when no preview has a
+      service of its repo any more (with the repo's last preview's service, and at the sweep,
+      which a daemon that starts runs too), and past the cap as its project's oldest kept thing
+      would. Only keys of a cache's shape under `repo.caches/` are ever deleted as caches, and a
+      build's listing and removal never take one.
+    - **On the owner.** The node that starts a preview's service prepares the build's task and
+      keeps it, so restoring and saving run on the preview's owner, as builds do; the objects
+      are every node's.
+    - **Both ends say so**, as for builds: the preview template's `fetch` container carries
+      `sh.roll.fetch.caches = "1"` when its image knows the bundle's `cache` entry, `--cache`
+      and the handoff's second line. Without it builds are kept as before, with no cache.
+  - **Not kept yet**: owners and modes past the executable bit, and hard links (pnpm's store
+    beside its `node_modules` is packed as two copies).
     `a_kept_build_is_what_every_start_of_its_revision_runs_from`,
     `a_build_that_fails_or_leaves_too_much_keeps_nothing`,
     `where_only_the_tree_is_kept_a_build_is_kept_only_when_its_repo_says_it_stays_there`,
-    `a_build_that_cant_be_kept_builds_each_start_instead`.
+    `a_build_that_cant_be_kept_builds_each_start_instead`,
+    `a_second_build_of_a_repo_starts_with_the_cache_the_first_saved`,
+    `a_build_of_code_from_outside_the_repo_neither_reads_nor_saves_the_cache`,
+    `code_from_outside_the_repo_never_gets_the_repos_package_cache`,
+    `kept_package_caches_are_swept_with_the_builds`.
 - **Runtimes that keep no build** (Fargate without both of the above) build at every start, as
   before (`build`, then `run`), said once in the preview's activity ("web builds each start:
-  this runtime keeps no build"). A `dockerfile` service has no such start: where no image can be
-  built (Fargate), it doesn't start and says so ("A repo's own Dockerfile", "On the fleet"). So do roll code's own single-container previews. A roll apps
-  service builds through roll apps, once per deploy.
+  this runtime keeps no build"). So do roll code's own single-container previews. A roll apps
+  service builds through roll apps, once per deploy. A `dockerfile` service has no such start:
+  where no image can be built (Fargate), it doesn't start and says so ("A repo's own
+  Dockerfile", "On the fleet").
 
 **A repo's own Dockerfile** (Render and Railway build a repo's Dockerfile as its service). A
 service that builds from one names it instead of an image and commands, and gets a preview without
@@ -7445,33 +7528,34 @@ author per host: a merge request's opener is a GitHub login only on GitHub, for 
 "Your previews" ("Told when your push broke its preview"). Then built once on the fleet: on
 Fargate the files of a `build` that says it stays in its tree (`build_keeps = "tree"`) are kept in
 object storage per preview, service and revision, handed over by the build's task, and a start
-fetches them and runs only `run` ("`[preview]`", "On the fleet"). Then a repo's own Dockerfile:
-`[preview] dockerfile` is built once per preview, service and revision into the kept image its
-starts run from, under a build's rules (no secret, its context a copy, a fork's only once
-approved), refused on Fargate saying why, and suggested for a repo that has one ("`[preview]`",
-"A repo's own Dockerfile").
+fetches them and runs only `run` ("`[preview]`", "On the fleet"). Then a repo's package cache on
+the fleet: one object per repo beside its kept builds, restored into a build's task and saved by
+its guard after a green build, the newest replacing the last under the same cap ("`[preview]`",
+"The repo's package cache"). With it, a repo's package cache is only its own code's on either
+runtime (a fork's preview has an empty one of its own on Docker and none on the fleet), and its
+Docker volume is named for the repo's exact name ("Shared images and caches"). Then notes
+assigned, with a priority, and waiting on you: a note's assignee (a project member whose role
+opens its previews) and priority, mailed once per assignment and filterable, and
+`GET /v1/previews?for=me` with "Waiting on you" on "Your previews": reviews asked of you, notes
+assigned to you or mentioning you, across your projects ("Notes assigned, with a priority",
+"Waiting on you"). Then a repo's own
+Dockerfile: `[preview] dockerfile` is built once per preview, service and revision into the kept
+image its starts run from, under a build's rules (no secret, its context a copy, a fork's only
+once approved), refused on Fargate saying why, and suggested for a repo that has one
+("`[preview]`", "A repo's own Dockerfile").
 
-1. **A repo's package cache on the fleet**: a build on Fargate downloads its packages again each
-   time (`/roll-cache` is a Docker volume). A cache bundle per repo beside its kept builds,
-   restored into a build's task and saved by its guard after a green build of a trusted change
-   (an untrusted build reads it and never writes it), the newest replacing the last under the
-   same cap.
-2. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
+1. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-3. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
-   to review, notes that mention you or are assigned to you, across projects.
-4. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
+2. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
    through roll code's comment, with the note's crop, replay and logs as its context.
-5. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+3. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-6. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
-   each note, mailed and filterable.
-7. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
+4. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
     from applying said when it's saved.
-8. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+5. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-9. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+6. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

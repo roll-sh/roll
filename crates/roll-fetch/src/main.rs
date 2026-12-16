@@ -1,18 +1,23 @@
 //! `roll-fetch`: runs beside customer code in an isolated task (docs/cloud/README.md, "Isolated
 //! work"), from roll's own small image, with no AWS credentials of its own.
 //!
-//! - `fetch --url <get> --tree <dir> --env <file> [--chown <uid>]`: download the run's bundle
-//!   through its presigned URL and unpack it (`roll_fetch::unpack_run`) into `tree` (made if
+//! - `fetch --url <get> --tree <dir> --env <file> [--chown <uid>] [--cache <dir> --cache-mark
+//!   <file>]`: download the run's bundle through its presigned URL and unpack it (`roll_fetch::unpack_run`) into `tree` (made if
 //!   missing, and empty), the env to `env` (given to `uid` with its directory, when asked). A
 //!   bundle that names a kept build's files instead of carrying a tree has them downloaded and
-//!   unpacked there (`roll_fetch::unpack_files`, at most what the bundle says). The customer's
-//!   container starts only once this exits 0; rolld deletes the run's object.
+//!   unpacked there (`roll_fetch::unpack_files`, at most what the bundle says). With `--cache`,
+//!   that folder is the build's package cache: opened to whoever the build runs as, filled from
+//!   the repo's last one when the bundle names it, and its size noted in `--cache-mark`
+//!   (`roll_fetch::cache::restore`; a cache that can't be restored is an empty one). The
+//!   customer's container starts only once this exits 0; rolld deletes the run's object.
 //! - `pack --listen <port> --token <token> --tree <dir> --stage <file> --max-bytes <n> --deadline
-//!   <seconds>`: a build's guard. It waits on the port nodes reach a task on for rolld to say
+//!   <seconds> [--cache <dir> --cache-stage <file> --cache-mark <file> --cache-max-bytes <n>]`: a
+//!   build's guard. It waits on the port nodes reach a task on for rolld to say
 //!   where the build's files go (`roll_fetch::handoff`: a presigned URL with the task's token,
 //!   sent once the build's process has ended), packs `tree` (`roll_fetch::pack_files`, at most
-//!   `n` bytes) into `stage`, uploads it there in one PUT and answers. It exits then, or at the
-//!   deadline, ending the task either way.
+//!   `n` bytes) into `stage`, uploads it there in one PUT and answers. With `--cache` (a build of
+//!   the repo's own code), rolld may then ask for the package cache the same way
+//!   (`roll_fetch::cache::save`). It exits then, or at the deadline, ending the task either way.
 //!
 //! A flag a command doesn't know is an error, never skipped: a task asked for something this
 //! build can't do fails where it's seen, instead of running without it.
@@ -63,7 +68,7 @@ async fn main() {
 }
 
 async fn fetch(args: &[String]) -> anyhow::Result<()> {
-    let f = flags(args, &["url", "tree", "env", "chown"])?;
+    let f = flags(args, &["url", "tree", "env", "chown", "cache", "cache-mark"])?;
     let (url, tree, env) = (need(&f, "url")?, PathBuf::from(need(&f, "tree")?), PathBuf::from(need(&f, "env")?));
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -72,16 +77,26 @@ async fn fetch(args: &[String]) -> anyhow::Result<()> {
         .build()?;
     std::fs::create_dir_all(&tree).with_context(|| format!("making {}", tree.display()))?;
     let staging = env.with_extension("bundle");
-    download(&client, url, &staging, roll_fetch::Limits::default().max_bytes).await.context("downloading the bundle")?;
+    roll_fetch::download(&client, url, &staging, roll_fetch::Limits::default().max_bytes).await.context("downloading the bundle")?;
     let file = std::fs::File::open(&staging)?;
-    let (mut n, build) = roll_fetch::unpack_run(std::io::BufReader::new(file), &tree, &env, roll_fetch::Limits::default())?;
+    let run = roll_fetch::unpack_run(std::io::BufReader::new(file), &tree, &env, roll_fetch::Limits::default())?;
     std::fs::remove_file(&staging)?;
+    let mut n = run.tree;
     // A kept build's files: the tree, in place of one the run's bundle would carry.
-    if let Some(build) = build {
-        download(&client, &build.url, &staging, roll_fetch::MAX_PUT).await.context("downloading the build's files")?;
+    if let Some(build) = run.build {
+        roll_fetch::download(&client, &build.url, &staging, roll_fetch::MAX_PUT).await.context("downloading the build's files")?;
         let file = std::fs::File::open(&staging)?;
         n = roll_fetch::unpack_files(std::io::BufReader::new(file), &tree, roll_fetch::files_limits(build.max_bytes)).context("the build's files")?;
         std::fs::remove_file(&staging)?;
+    }
+    // The build's package cache: what the repo's last green build left, when there's one.
+    match (f.get("cache"), run.cache) {
+        (Some(dir), from) => {
+            let had = roll_fetch::cache::restore(&client, from.as_ref(), &PathBuf::from(dir), &staging, &PathBuf::from(need(&f, "cache-mark")?)).await?;
+            eprintln!("roll-fetch: the cache starts with {had} bytes");
+        }
+        (None, Some(_)) => bail!("the bundle names a cache and no --cache says where it goes"),
+        (None, None) => {}
     }
     if let Some(uid) = f.get("chown") {
         let uid: u32 = uid.parse().context("--chown is a uid")?;
@@ -94,40 +109,9 @@ async fn fetch(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Download `url` into `to`, at most `max` bytes, trying five times.
-async fn download(client: &reqwest::Client, url: &str, to: &std::path::Path, max: u64) -> anyhow::Result<()> {
-    let mut last = None;
-    for attempt in 0..5u32 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
-        }
-        match download_once(client, url, to, max).await {
-            Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.expect("tried"))
-}
-
-async fn download_once(client: &reqwest::Client, url: &str, to: &std::path::Path, max: u64) -> anyhow::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut r = client.get(url).send().await?.error_for_status()?;
-    let mut f = tokio::fs::File::create(to).await?;
-    let mut n = 0u64;
-    while let Some(chunk) = r.chunk().await? {
-        n += chunk.len() as u64;
-        if n > max {
-            bail!("the bundle is larger than {} MiB", max >> 20);
-        }
-        f.write_all(&chunk).await?;
-    }
-    f.flush().await?;
-    Ok(())
-}
-
 /// A build's guard: wait for rolld to say where the build's files go, pack them and upload them.
 async fn pack(args: &[String]) -> anyhow::Result<()> {
-    let f = flags(args, &["listen", "token", "tree", "stage", "max-bytes", "deadline"])?;
+    let f = flags(args, &["listen", "token", "tree", "stage", "max-bytes", "deadline", "cache", "cache-stage", "cache-mark", "cache-max-bytes"])?;
     let listen: u16 = need(&f, "listen")?.parse()?;
     let token = need(&f, "token")?;
     if token.len() < 32 {
@@ -136,8 +120,18 @@ async fn pack(args: &[String]) -> anyhow::Result<()> {
     let (tree, stage) = (PathBuf::from(need(&f, "tree")?), PathBuf::from(need(&f, "stage")?));
     let limits = roll_fetch::files_limits(need(&f, "max-bytes")?.parse().context("--max-bytes is a number of bytes")?);
     let by = tokio::time::Instant::now() + Duration::from_secs(need(&f, "deadline")?.parse()?);
+    // Only a guard told of a cache ever saves one.
+    let cache = match f.get("cache") {
+        Some(dir) => Some(roll_fetch::cache::Dir {
+            dir: PathBuf::from(dir),
+            stage: PathBuf::from(need(&f, "cache-stage")?),
+            mark: PathBuf::from(need(&f, "cache-mark")?),
+            max_bytes: need(&f, "cache-max-bytes")?.parse().context("--cache-max-bytes is a number of bytes")?,
+        }),
+        None => None,
+    };
     let l = tokio::net::TcpListener::bind(("0.0.0.0", listen)).await?;
-    let bytes = roll_fetch::handoff::serve(&l, token, &tree, &stage, limits, by).await?;
+    let bytes = roll_fetch::handoff::serve(&l, token, &tree, &stage, limits, cache.as_ref(), by).await?;
     eprintln!("roll-fetch: kept the build's files, {bytes} bytes");
     Ok(())
 }

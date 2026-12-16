@@ -14,7 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
-use code_preview::isolation::{BuildRef, ImageBuild, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
+use code_preview::isolation::{BuildRef, Cache, ImageBuild, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
 use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -138,7 +138,7 @@ pub struct RuntimeConfig {
     pub build_timeout: Duration,
     /// The most bytes of kept builds (`ROLL_PREVIEWS_IMAGES_MAX_GB`), wherever the isolation
     /// keeps them (a node's images on Docker, the deployment's bundles on Fargate): the oldest go
-    /// past it.
+    /// past it. Repos' package caches count with them where they're objects too (Fargate).
     pub images_max_bytes: u64,
     /// The largest image a service's own Dockerfile may build (never more than
     /// `images_max_bytes`): a larger one isn't kept, and its start fails saying so.
@@ -295,9 +295,44 @@ pub const REQUESTS_KEPT: usize = 200;
 
 const BROWSERS_RETRY: Duration = Duration::from_secs(3600);
 
-/// A repo's cache volume.
+/// The first 16 hex digits of the SHA-256 of `parts`, each ended by a newline: what tells a
+/// cache volume's name apart from one whose readable part reads the same.
+fn name_digest(parts: &[&str]) -> String {
+    use roll_crypto::sha2::Digest as _;
+    let mut h = roll_crypto::sha2::Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update(b"\n");
+    }
+    hex::encode(&h.finalize()[..8])
+}
+
+/// A repo's cache volume: the repo's name as a label, to read, and a digest of its exact name,
+/// so two repos whose names read the same as labels (`acme/web`, `acme-web`) never share one.
 pub fn cache_name(repo: &str) -> String {
+    format!("roll-previews-cache-{}-{}", crate::label_part(repo, 40), name_digest(&[repo]))
+}
+
+/// What a repo's cache volume was named before its name held a digest: no job mounts it any
+/// more, and it goes when the repo's cache does.
+fn old_cache_name(repo: &str) -> String {
     format!("roll-previews-cache-{}", crate::label_part(repo, 40))
+}
+
+/// The cache volume of one preview's own, for code from outside its repo: named for the repo and
+/// the preview, under a prefix no repo's volume has.
+pub fn own_cache_name(repo: &str, preview: &str) -> String {
+    format!("roll-previews-own-cache-{}-{}", crate::label_part(repo, 40), name_digest(&[repo, preview]))
+}
+
+/// The cache a preview's jobs take. The repo's own code shares the repo's package cache. Code
+/// from outside the repo ([`crate::ports::Target::untrusted`]) never touches that one, to read
+/// or to write: its preview has a cache of its own, empty at first and gone with the preview.
+fn job_cache(repo: &str, preview: &str, untrusted: bool) -> Cache {
+    match untrusted {
+        true => Cache { name: own_cache_name(repo, preview), repo: None },
+        false => Cache { name: cache_name(repo), repo: Some(repo.to_string()) },
+    }
 }
 
 /// Whose a Dockerfile build's cache mounts and cached layers are (BuildKit's are its daemon's,
@@ -898,9 +933,9 @@ impl Runtime {
             // A service lives while it's visited: on Fargate it stops by itself a little after
             // `sleep_after` without a byte, if this node is gone and can't stop it.
             deadline: t.sleep_after + Duration::from_secs(120),
-            // Package caches shared by every preview of the repo: a second preview installs from
-            // what the first downloaded.
-            cache: Some(cache_name(&t.repo)),
+            // Package caches shared by every preview of the repo's own code: a second preview
+            // installs from what the first downloaded. A fork's preview has one of its own.
+            cache: Some(job_cache(&t.repo, preview, t.untrusted)),
             // The project limits what its previews' code reaches: the preview's own network.
             network: if t.egress == crate::settings::EgressRule::Roll && self.iso.name() == "docker" { Some(preview_network(preview, self.cfg.networks).await?) } else { None },
             hardened: false,
@@ -1244,8 +1279,13 @@ impl Runtime {
     /// of whichever project holds the most.
     /// Only what the store says nothing runs from goes (a store that can't be read keeps it), and
     /// an image a container still uses stays (it's never forced).
+    ///
+    /// Repos' package caches the isolation keeps as objects (Fargate) are weighed with them: one
+    /// goes when no preview has a service of its repo any more, or a newer save replaced it, and
+    /// what's left counts toward the cap as a build of its repo's project would.
     async fn prune_builds(&self) {
-        let mut left: Vec<(String, u128, u64, String)> = Vec::new();
+        // (project, when it was kept, bytes, id, a cache's).
+        let mut left: Vec<(String, u128, u64, String, bool)> = Vec::new();
         for b in self.iso.builds(None).await {
             let (preview, service, revision) = (&b.of.change, &b.of.service, &b.of.revision);
             let kept = b.current
@@ -1264,21 +1304,33 @@ impl Runtime {
                 continue;
             }
             let project = self.store.row(preview).map(|r| r.project_id).unwrap_or_default();
-            left.push((project, b.made_ms, b.bytes, b.id));
+            left.push((project, b.made_ms, b.bytes, b.id, false));
+        }
+        for c in self.iso.caches().await {
+            // Its repo's project, while a preview has a service of the repo.
+            let project = self.store.repo_project(&c.repo);
+            let kept = c.current && !matches!(project, Ok(None));
+            if !kept && self.iso.remove_cache(&c.id).await {
+                continue;
+            }
+            left.push((project.ok().flatten().unwrap_or_default(), c.made_ms, c.bytes, c.id, true));
         }
         // Past the cap, the project holding the most goes first, its oldest build first: one
         // project's big pushes never push another's builds out while it holds more itself.
-        let mut total: u64 = left.iter().map(|(_, _, b, _)| b).sum();
+        let mut total: u64 = left.iter().map(|(_, _, b, ..)| b).sum();
         while total > self.cfg.images_max_bytes {
             let mut held: HashMap<&str, u64> = HashMap::new();
-            for (project, _, bytes, _) in &left {
+            for (project, _, bytes, ..) in &left {
                 *held.entry(project.as_str()).or_default() += bytes;
             }
             let Some(most) = held.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0))).map(|(p, _)| p.to_string()) else { break };
-            let Some(at) = left.iter().enumerate().filter(|(_, (p, ..))| *p == most).min_by_key(|(_, (_, made, _, id))| (*made, id.clone())).map(|(i, _)| i) else { break };
-            let (_, _, bytes, id) = left.swap_remove(at);
+            let Some(at) = left.iter().enumerate().filter(|(_, (p, ..))| *p == most).min_by_key(|(_, (_, made, _, id, _))| (*made, id.clone())).map(|(i, _)| i) else { break };
+            let (_, _, bytes, id, cache) = left.swap_remove(at);
             // One that can't go now (an image a container uses) isn't counted against the rest.
-            self.iso.remove_build(&id).await;
+            match cache {
+                true => self.iso.remove_cache(&id).await,
+                false => self.iso.remove_build(&id).await,
+            };
             total -= bytes;
         }
     }
@@ -3555,11 +3607,20 @@ impl Apps for Runtime {
             }
             let _ = code_preview::docker::docker(&["network", "rm", &network_name(preview)]).await;
         }
-        // The repo's cache goes with its last preview service.
-        if let Ok(Some(svc)) = self.store.services(preview).map(|v| v.into_iter().find(|s| s.name == service))
-            && !self.store.repo_has_other_services(&svc.repo, preview).unwrap_or(true)
+        if let Ok(services) = self.store.services(preview)
+            && let Some(svc) = services.iter().find(|s| s.name == service)
         {
-            self.iso.drop_cache(&cache_name(&svc.repo)).await;
+            // A cache of the preview's own (its code is, or was, from outside the repo) goes
+            // with the preview's last service of the repo.
+            if !services.iter().any(|s| s.name != service && s.repo == svc.repo) {
+                self.iso.drop_cache(&job_cache(&svc.repo, preview, true)).await;
+            }
+            // The repo's cache goes with its last preview service, and with it the volume it had
+            // under its name of before (nothing mounts that one any more).
+            if !self.store.repo_has_other_services(&svc.repo, preview).unwrap_or(true) {
+                self.iso.drop_cache(&job_cache(&svc.repo, preview, false)).await;
+                self.iso.drop_cache(&Cache { name: old_cache_name(&svc.repo), repo: None }).await;
+            }
         }
         Ok(())
     }
