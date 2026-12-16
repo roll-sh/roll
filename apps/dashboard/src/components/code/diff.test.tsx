@@ -284,6 +284,32 @@ describe("DiffViewer: Viewed with roll", () => {
   });
 });
 
+describe("DiffViewer: Viewed that didn't reach roll", () => {
+  it("keeps a mark whose send failed, and sends it again when the page meets roll next", async () => {
+    localStorage.clear();
+    const files = [{ ...fileDiff(), path: "src/a.ts" }];
+    const print = diffPrint(files[0]);
+    let down = true;
+    let there: Record<string, string> = {};
+    const mark = vi.fn(async (path: string, at: string | null) => {
+      if (down) throw new Error("offline");
+      if (at) there = { ...there, [path]: at };
+    });
+    const sync = { read: async () => ({ ...there }), mark };
+    const { unmount } = render(<DiffViewer files={files} viewedScope="chg_7" viewedSync={sync} />);
+    await screen.findByText(/0 \/ 1 viewed/);
+    await userEvent.click(screen.getByRole("checkbox", { name: /^Viewed / }));
+    await waitFor(() => expect(mark).toHaveBeenCalledWith("src/a.ts", print));
+    unmount();
+    // roll never took it: the next visit still shows it, and sends it again.
+    down = false;
+    mark.mockClear();
+    render(<DiffViewer files={files} viewedScope="chg_7" viewedSync={sync} />);
+    await screen.findByText(/1 \/ 1 viewed/);
+    await waitFor(() => expect(there).toEqual({ "src/a.ts": print }));
+  });
+});
+
 describe("DiffViewer: Files", () => {
   it("lists every file of a longer diff, each a jump to it", async () => {
     const files = ["src/a.ts", "src/b.ts", "README.md"].map((path) => ({ ...fileDiff(), path }));

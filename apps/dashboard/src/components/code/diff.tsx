@@ -1,6 +1,7 @@
 import { Check, ChevronDown, Link2, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { diffPrint, markViewed, mergeViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
+import { DiffTree } from "./diff-tree";
+import { diffPrint, markViewed, mergeViewed, overPending, readPending, readViewed, sendMark, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
 import { diffLines, fileLines, splitRows, toPatch, type Expansion, type Gap, type Line, type Side } from "@/lib/diff";
 import {
@@ -946,6 +947,9 @@ const QUIET_KEY = "roll.diff-hide-whitespace";
  * are marked Viewed in this browser, as on GitHub (`lib/diff-viewed.ts`).
  */
 /** Viewed marks kept with roll too (a signed-in person's, on a pull request's whole diff). */
+/** Where the diff remembers its file tree was closed ("0") or open. */
+const TREE_KEY = "roll.diff.tree";
+
 export type ViewedSync = { read: () => Promise<ViewedMap>; mark: (path: string, print: string | null) => Promise<unknown> };
 
 export function DiffViewer({
@@ -981,11 +985,15 @@ export function DiffViewer({
     let alive = true;
     sync.current.read().then(
       (there) => {
-        if (!alive) return;
+        if (!alive || !sync.current) return;
         const { merged, up } = mergeViewed(viewedScope, here, there);
-        for (const [path, print] of Object.entries(up)) void sync.current?.mark(path, print).catch(() => {});
-        writeViewed(viewedScope, merged);
-        setViewed(merged);
+        // What this browser marked that roll doesn't have yet (a send that failed, a click before
+        // roll answered) wins, and goes again.
+        const pending = readPending(viewedScope);
+        const shown = overPending(merged, pending);
+        for (const [path, print] of Object.entries({ ...up, ...pending })) sendMark(viewedScope, sync.current.mark, path, print);
+        writeViewed(viewedScope, shown);
+        setViewed(shown);
       },
       () => {},
     );
@@ -1000,11 +1008,37 @@ export function DiffViewer({
       writeViewed(viewedScope, next);
       return next;
     });
-    void sync.current?.mark(f.path, on ? diffPrint(f) : null).catch(() => {});
+    if (sync.current) sendMark(viewedScope, sync.current.mark, f.path, on ? diffPrint(f) : null);
   };
   const viewedCount = viewedScope ? files.filter((f) => viewedState(viewed, f) === "viewed").length : 0;
   // Every file at a glance, each a jump to it (GitHub's file tree, as a list): for diffs of a few files on.
   const [listing, setListing] = useState(false);
+  // On a wide screen the files are a tree beside the diff, open unless it was closed (remembered).
+  const [tree, setTree] = useState(false);
+  useEffect(() => {
+    try {
+      setTree(localStorage.getItem(TREE_KEY) !== "0");
+    } catch {
+      setTree(true);
+    }
+  }, []);
+  const toggleFiles = () => {
+    if (!window.matchMedia?.("(min-width: 1024px)").matches) return setListing((l) => !l);
+    setTree((t) => {
+      try {
+        localStorage.setItem(TREE_KEY, t ? "0" : "1");
+      } catch {
+        // The choice lasts as long as the page.
+      }
+      return !t;
+    });
+  };
+  const withTree = tree && files.length > 2;
+  const openThreads = useMemo(() => {
+    const out: Record<string, number> = {};
+    if (review) for (const f of files) out[f.path] = threadsForFile(f, review.threads).filter((t) => !t.resolved).length;
+    return out;
+  }, [files, review]);
   const jump = (path: string) => document.getElementById(`diff-${path}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
   const [mode, setMode] = useState<DiffMode>("unified");
   const [innerFocus, setInnerFocus] = useState<string | null>(null);
@@ -1261,10 +1295,10 @@ export function DiffViewer({
           {files.length > 2 && (
             <button
               type="button"
-              onClick={() => setListing((l) => !l)}
-              aria-expanded={listing}
+              onClick={toggleFiles}
+              aria-expanded={listing || withTree}
               aria-controls="diff-files"
-              className={`h-7 rounded-lg border border-line px-2.5 text-[12px] transition hover:text-fg ${listing ? "bg-panel-2 text-fg" : "bg-panel text-subtle"}`}
+              className={`h-7 rounded-lg border border-line px-2.5 text-[12px] transition hover:text-fg ${listing ? "bg-panel-2 text-fg" : "bg-panel text-subtle"} ${withTree ? "lg:bg-panel-2 lg:text-fg" : ""}`}
             >
               Files
             </button>
@@ -1304,7 +1338,7 @@ export function DiffViewer({
         </div>
       </div>
       {listing && (
-        <ul id="diff-files" aria-label="Files changed" className="max-h-72 overflow-y-auto overscroll-contain rounded-lg border border-line bg-panel py-1">
+        <ul id="diff-files" aria-label="Files changed" className="max-h-72 overflow-y-auto overscroll-contain rounded-lg border border-line bg-panel py-1 lg:hidden">
           {files.map((f) => {
             const v = viewedScope ? viewedState(viewed, f) : null;
             const slash = f.path.lastIndexOf("/");
@@ -1327,9 +1361,18 @@ export function DiffViewer({
           })}
         </ul>
       )}
-      <div>
-        {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} />}
-        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} quiet={quiet} expansions={expansionOf} onExpansion={setExpansion} mark={mark} onMark={lineLinks ? onMark : undefined} reveal={reveal} />
+      <div className={withTree ? "lg:grid lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-3" : ""}>
+        {withTree && (
+          <div className="hidden lg:block">
+            <div className="sticky top-[calc(var(--diff-top,var(--public-top,2.75rem))+0.5rem)] flex max-h-[calc(100vh-var(--diff-top,var(--public-top,2.75rem))-1.5rem)] flex-col">
+              <DiffTree files={files} viewed={viewedScope ? (f) => viewedState(viewed, f) : undefined} threads={openThreads} onJump={jump} />
+            </div>
+          </div>
+        )}
+        <div className="min-w-0">
+          {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} />}
+          <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} quiet={quiet} expansions={expansionOf} onExpansion={setExpansion} mark={mark} onMark={lineLinks ? onMark : undefined} reveal={reveal} />
+        </div>
       </div>
       {elsewhere.length > 0 && (
         <div className="space-y-2">

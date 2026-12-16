@@ -2374,6 +2374,19 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     })
     .await?;
     e.check_masks(&old, &new).await?;
+    // A rule what runs the project's code here can't keep is refused, never saved to be ignored
+    // (docs/previews.md, "What a runtime can keep"): one this save sets or makes unkeepable. One
+    // saved before stays as it is (the form sends every rule back, and a project must still be
+    // able to change its others, turning its previews off included): it's refused where it
+    // would act, at a start.
+    let can = e.can(&project).await?;
+    let before = old.unkept(&can);
+    if let Some(u) = new.unkept(&can).into_iter().find(|u| !before.contains(u)) {
+        return Err(Error::BadRequest(format!("{}: {}", u.rule, u.why)));
+    }
+    // The forks' default isn't refused: said, so nobody waits for a fork's preview here.
+    let mut warnings = warnings;
+    warnings.extend(new.unkept_forks(&can));
     // A reference to an environment other than the one the previews follow routes its values into
     // code whoever pushes a branch controls: a new or changed one needs its writer's reveal there.
     let who = crate::ports::Asker::of(&ext);

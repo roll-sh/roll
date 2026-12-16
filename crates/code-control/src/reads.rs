@@ -560,6 +560,7 @@ impl Code {
     }
 
     pub async fn readme(&self, r: &RepoRow, rev: &str, path: Option<&str>) -> Result<Value> {
+        let rev = rev.trim();
         let cs = self.resolve_rev(r, rev)?;
         let path = match path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
             Some(p) => p.to_string(),
@@ -569,7 +570,10 @@ impl Code {
         let cached = match self.readmes.get(&key) {
             Some(v) => v,
             None => {
-                let file = self.store.read_file(&r.id, &cs, &path).await?;
+                let file = match self.file_within(r, &cs, &path, 2 << 20)? {
+                    true => self.store.read_file(&r.id, &cs, &path).await?,
+                    false => None,
+                };
                 let v = match file {
                     Some(f) if f.data.len() <= 2 << 20 => {
                         let text = String::from_utf8_lossy(&f.data);
@@ -586,7 +590,9 @@ impl Code {
                     }
                     _ => None,
                 };
-                self.readmes.put(key, v.clone());
+                if v.as_ref().is_none_or(|(_, h)| h.len() <= CACHED_RENDER_MAX) {
+                    self.readmes.put(key, v.clone());
+                }
                 v
             }
         };
@@ -594,16 +600,31 @@ impl Code {
         Ok(json!({ "path": path, "html": html }))
     }
 
+    /// Whether `path` at `cs` is a file of `max` bytes at most, asked before it's read (its size
+    /// is the store's record of its blob: nothing is downloaded to say no).
+    fn file_within(&self, r: &RepoRow, cs: &ChangesetId, path: &str, max: u64) -> Result<bool> {
+        let Some(e) = self.store.entry(&r.id, cs, path)? else { return Ok(false) };
+        if e.is_tree() {
+            return Ok(false);
+        }
+        Ok(self.store.blob_size(&r.id, &e.oid)?.is_some_and(|s| s <= max))
+    }
+
     /// A Jupyter notebook's markdown cells rendered as a README's are (its pictures, attached or
     /// beside it, and its math): one entry per cell the dashboard shows, `null` for the others.
     pub async fn notebook(&self, r: &RepoRow, rev: &str, path: &str) -> Result<Value> {
+        // The revision as it resolves (` main` is `main`): one cache entry for one notebook.
+        let rev = rev.trim();
         let cs = self.resolve_rev(r, rev)?;
         let path = path.trim_matches('/').to_string();
-        let key = (r.id.clone(), cs, format!("notebook\0{rev}\0{path}"));
-        let cached = match self.readmes.get(&key) {
+        let key = (r.id.clone(), cs, format!("{rev}\0{path}"));
+        let cached = match self.notebooks.get(&key) {
             Some(v) => v,
             None => {
-                let file = self.store.read_file(&r.id, &cs, &path).await?;
+                let file = match self.file_within(r, &cs, &path, NOTEBOOK_MAX_BYTES as u64)? {
+                    true => self.store.read_file(&r.id, &cs, &path).await?,
+                    false => None,
+                };
                 let v = match file {
                     Some(f) if f.data.len() <= NOTEBOOK_MAX_BYTES => {
                         let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string();
@@ -620,7 +641,10 @@ impl Code {
                     }
                     _ => None,
                 };
-                self.readmes.put(key, v.clone());
+                // A big answer is made again when asked (held, a few would be most of the memory).
+                if v.as_ref().is_none_or(|(_, c)| c.len() <= CACHED_RENDER_MAX) {
+                    self.notebooks.put(key, v.clone());
+                }
                 v
             }
         };
@@ -712,22 +736,25 @@ impl Code {
         let mut items = Vec::new();
         let (mut cursor, mut at) = (cursor, path.clone());
         let (mut next, mut next_path) = (None, None);
-        // A page reads on past a few renames with edits at most (each a store page of its own).
+        // A page reads on past a few renames with edits at most (each a store page of its own),
+        // 20,000 changesets in all, as one page does.
+        let mut scan = code_store::LOG_SCAN;
         for round in 0..=SIMILAR_ROUNDS {
-            let q = LogQuery { path: at.clone(), limit: limit - items.len(), cursor, ..filter.clone() };
+            let q = LogQuery { path: at.clone(), limit: limit - items.len(), cursor, scan, ..filter.clone() };
             let (store, repo) = (self.store.clone(), r.id.clone());
             // A filtered page can read 20,000 changesets (the store's synchronous reads): off the async threads.
             let page = tokio::task::spawn_blocking(move || store.log_page(&repo, &from, &q)).await.map_err(|e| Error::Internal(e.into()))??;
             let mut paths = page.paths.into_iter();
             items.extend(page.items.into_iter().map(|info| (info, paths.next())));
             (next, next_path) = (page.next, page.next_path);
+            scan = scan.saturating_sub(page.scanned);
             let Some(added) = page.added else { break };
             if let Some(from) = self.store.similar_source(&r.id, &added.blob, &added.candidates).await? {
                 next_path = Some(from.clone());
                 at = Some(from);
             }
             cursor = Some(added.at);
-            if items.len() >= limit || round == SIMILAR_ROUNDS {
+            if items.len() >= limit || round == SIMILAR_ROUNDS || scan == 0 {
                 break;
             }
         }
@@ -966,6 +993,9 @@ impl Code {
 /// Renames with edits a page of a file's history follows at most (it goes on from its cursor).
 const SIMILAR_ROUNDS: usize = 4;
 
+/// A rendered README or notebook bigger than this isn't kept (it's made again when asked).
+const CACHED_RENDER_MAX: usize = 256 << 10;
+
 /// A notebook read up to this (its pictures are most of it); the dashboard's limit too.
 const NOTEBOOK_MAX_BYTES: usize = 10_000_000;
 /// Cells past this aren't shown (the dashboard's `NOTEBOOK_MAX_CELLS`).
@@ -981,6 +1011,8 @@ fn notebook_cells(data: &[u8], base: &LinkBase) -> Option<Value> {
         _ => String::new(),
     };
     let cells = nb.get("cells")?.as_array()?;
+    // The pictures the cells may show, all told: as much as the notebook holds.
+    let mut budget = NOTEBOOK_MAX_BYTES;
     let out: Vec<Value> = cells
         .iter()
         .take(NOTEBOOK_MAX_CELLS)
@@ -1000,7 +1032,7 @@ fn notebook_cells(data: &[u8], base: &LinkBase) -> Option<Value> {
                     }
                 }
             }
-            Value::String(render::markdown_with(&text(c.get("source").unwrap_or(&Value::Null)), base, &attachments))
+            Value::String(render::markdown_with(&text(c.get("source").unwrap_or(&Value::Null)), base, &attachments, &mut budget))
         })
         .collect();
     Some(Value::Array(out))

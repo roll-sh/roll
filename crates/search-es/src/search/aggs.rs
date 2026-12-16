@@ -1155,12 +1155,14 @@ impl TextSource {
         None
     }
 
-    fn source(seg: &search_index::SegmentContext, doc: u32) -> search_aggs::Result<Option<Map>> {
+    /// A document's `_source` as the reader may see it: a caller names any path of it
+    /// (`source_fields`), a field its role hides or masks too.
+    fn source(&self, seg: &search_index::SegmentContext, doc: u32) -> search_aggs::Result<Option<Map>> {
         let err = |e: String| search_aggs::AggError::new(500, "exception", e);
         seg.ensure_stored().map_err(|e| err(e.to_string()))?;
         let stored = seg.reader.stored().document(doc).map_err(|e| err(e.to_string()))?;
         let Some(b) = crate::fetch::source_bytes(&stored) else { return Ok(None) };
-        match crate::fetch::parse_source(b).map_err(|e| err(e.reason().to_string()))? {
+        match self.table.visible_source(crate::fetch::parse_source(b).map_err(|e| err(e.reason().to_string()))?) {
             Value::Obj(m) => Ok(Some(m)),
             _ => Ok(None),
         }
@@ -1179,7 +1181,7 @@ impl search_aggs::TextTerms for TextSource {
 
     fn tokens_counting(&self, seg: &search_index::SegmentContext, doc: u32, field: &str, source_fields: &[String], chars: &mut u64) -> search_aggs::Result<Vec<Vec<Vec<u8>>>> {
         let Some(analyzer) = self.analyzer(field) else { return Ok(Vec::new()) };
-        let Some(src) = Self::source(seg, doc)? else { return Ok(Vec::new()) };
+        let Some(src) = self.source(seg, doc)? else { return Ok(Vec::new()) };
         // Without explicit `source_fields`, `SearchExecutionContext.sourcePath`: a multi-field
         // reads its parent's values, a `copy_to` target its own and its sources'.
         let resolved: Vec<String>;
@@ -1228,7 +1230,7 @@ impl search_aggs::TextTerms for TextSource {
     }
 
     fn source_strings(&self, seg: &search_index::SegmentContext, doc: u32, field: &str) -> search_aggs::Result<Vec<String>> {
-        let Some(src) = Self::source(seg, doc)? else { return Ok(Vec::new()) };
+        let Some(src) = self.source(seg, doc)? else { return Ok(Vec::new()) };
         let mut raw = Vec::new();
         crate::engine::source::extract_values(&src, field, &mut raw);
         Ok(raw.into_iter().filter(|v| !v.is_null()).map(|v| v.to_es_string()).collect())
@@ -1351,8 +1353,9 @@ impl search_aggs::TopHitsFetcher for Fetcher {
                         && let Some(b) = crate::fetch::source_bytes(&stored)
                     {
                         // Source filters apply to the root document, by full paths, before
-                        // the nested object is cut out of it.
-                        let src = match (fs.filter(), crate::fetch::parse_source(b).map_err(fetch_err)?) {
+                        // the nested object is cut out of it: the reader's field level
+                        // security and masks first, as on a hit, then the request's own.
+                        let src = match (fs.filter(), self.table.visible_source(crate::fetch::parse_source(b).map_err(fetch_err)?)) {
                             (Some(f), Value::Obj(om)) => Value::Obj(f.apply(&om)),
                             (_, v) => v,
                         };

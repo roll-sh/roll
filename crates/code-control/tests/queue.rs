@@ -342,6 +342,11 @@ async fn conflicts_are_ejected_with_their_paths() {
     assert_eq!(y["conflict"]["paths"], json!(["shared.txt"]));
     assert_eq!(y["queue"]["state"], "ejected");
     assert!(y["queue"]["error"].as_str().unwrap().contains("shared.txt"));
+    // Its timeline says it: queued, then taken out by the queue, why.
+    let events = a.ok("GET", &format!("/v1/code/changes/{}/events", id(&y)), None).await;
+    let kinds: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["queued", "dequeued"], "{events}");
+    assert!(events[1]["data"]["reason"].as_str().unwrap().contains("shared.txt"), "{events}");
     // Queued again unrevised (conflict → queued), it conflicts again.
     let again = enqueue(&a, &y, "normal").await;
     assert_eq!(again["change"]["state"], "queued");
@@ -424,6 +429,9 @@ async fn revising_or_closing_a_queued_change() {
     // Closing y takes it out.
     let y = a.ok("POST", &format!("/v1/code/changes/{}/close", id(&y)), None).await;
     assert_eq!(y["state"], "closed");
+    let events = a.ok("GET", &format!("/v1/code/changes/{}/events", id(&y)), None).await;
+    let kinds: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["queued", "dequeued", "closed"], "{events}");
     gate.add_permits(1000);
     a.wait_change(&id(&x), "landed").await;
     assert_eq!(file(&a, "x").await.as_deref(), Some("2\n"));
