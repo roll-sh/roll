@@ -26,7 +26,7 @@ export type DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "d
 export type SubjectKind = "change" | "work" | "chat";
 export type Home =
   | { kind: "machine"; id: string; label: string }
-  /** `size`: one of the server's sandbox sizes (`GET …/sandboxes`). */
+  /** `id`: the sandbox's machine once provisioned, including while asleep. `size`: one of the server's sandbox sizes. */
   | { kind: "sandbox"; id: string | null; size: string; label: string }
   /** Whichever machine has `role` at each turn (docs/code/agents.md, "Roles"); `id`: the one it is now, if any. */
   | { kind: "role"; role: string; id: string | null; label: string };

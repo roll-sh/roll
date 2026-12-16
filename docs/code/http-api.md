@@ -1240,7 +1240,7 @@ for one exception: in a turn whose person manages the owner and waits on it, it 
 that person could (docs/code/bots.md §4.4: "a bot's turn" below).
 
 ```
-Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id: null, size /* one of the server's sandbox sizes (GET …/sandboxes) */, label}
+Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id /* machine id, even asleep, or null until provisioned or once removed */, size /* one of the server's sandbox sizes (GET …/sandboxes) */, label}
             | {kind: "role", role, id /* the machine with it now, or null */, label /* "The Management machine (ada-mbp)" */}
 HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "sandbox", size? /* one of the server's sandbox sizes; none: its first */}
             | {kind: "role", role /* a machine role (docs/code/agents.md, "Roles"): each turn runs on the machine with it then */}
