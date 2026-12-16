@@ -2687,7 +2687,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   them beside each message. The first revision is the author's (the pull request's), and the
   server's own pushes (a mirror's, applied suggestions as the server) name nobody.
 
-## Who ended a pull request (#ENDEDBY)
+## Who ended a pull request (#2853)
 
 - A change keeps who closed or landed it by hand (`ended_by`, the person's owner id beside
   `ended_at`; none for an agent, the queue or the server), read as their name now: the timeline
