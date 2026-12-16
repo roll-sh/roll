@@ -11212,6 +11212,39 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## REINDEX: a valid index's CONCURRENTLY copy left INVALID on a failed build; the TOAST index's model laid out again (agent 351)
+
+Two follow-ups of cand/a351-54, cand/a351-55.
+
+**The `_ccnew` copy.** In 18.6, REINDEX INDEX CONCURRENTLY commits the `<name>_ccnew` copy before
+building it, so a failed build leaves the copy INVALID. Roll did this for an INVALID index; a valid one,
+built as its copy since cand/a351-54, was built inside the statement's transaction and left nothing
+(agent 352's review). Now every index CONCURRENTLY builds as a copy has its build checked first
+(`index_build_error`, then `commit_on_error`). The check reads the table, and the build after the
+renumbering reads it again: a REINDEX CONCURRENTLY of a valid index reads the table twice.
+
+**The TOAST index.** Roll keeps out-of-line values under their ids (`storage::toast`), so a TOAST index
+has no entries to build. But its modelled size stayed the bloated one after a REINDEX: 196,608 bytes
+where 18.6's rebuilt index has 40,960. Now `sizing::toast_index_rebuilt` lays the model out again from
+the TOAST table's chunks an index build takes (`Heap::build_takes`: every tuple but a DEAD one). It runs
+from REINDEX TABLE (and CONCURRENTLY) and from a REINDEX that names the TOAST table or its index.
+
+**Tests:** golden `a351_reindex_rebuild` (18.6):
+- an expression index whose function is redefined to divide by zero for one row, then REINDEX INDEX
+  CONCURRENTLY: the error and `a351r_cx_ccnew` INVALID;
+- an EXTERNAL column with nine rows in ten deleted, REINDEX TABLE, more deleted, REINDEX TABLE
+  CONCURRENTLY: the TOAST index's size after each (40,960, then 32,768) and the values read back.
+
+Mutants: the check skipped for a valid index; the TOAST model not replaced. Each fails it.
+
+**Left:** 18.6's REINDEX TABLE CONCURRENTLY commits every index's copy before building any, so one
+failed build leaves an INVALID copy of each. Roll leaves the failing index's copy only, as its INVALID
+path always did.
+
+**Lines replaced** (for the push guard), `session/ddl/table.rs` `reindex`: the rebuild loop's filter
+and its copy check's condition (cand/a351-54, `d452b29307`, mine); `reindex_toast`'s end and the TOAST
+index lines of both REINDEX TABLE paths (gain a call).
+
 ## REINDEX builds each index again from its table's rows, a valid one too (agent 351)
 
 A non-concurrent REINDEX of a VALID index computed its expressions (`evaluate_index_exprs`) and laid its
