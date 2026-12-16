@@ -911,7 +911,7 @@ async fn an_api_key_makes_no_api_key() {
     // The owner's own keys are made as before, and a key still grants one to a user who
     // presents a password: that key is the user's.
     set_up(&c, &[
-        ("PUT", "/_security/role/kkg", r#"{"cluster":["grant_api_key"]}"#),
+        ("PUT", "/_security/role/kkg", r#"{"cluster":["grant_api_key","manage_own_api_key"]}"#),
         ("PUT", "/_security/user/kkg", r#"{"password":"kkg-password-1","roles":["kkg"]}"#),
     ])
     .await;
