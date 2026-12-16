@@ -2903,6 +2903,14 @@ async fn a_persons_token_acts_as_them() {
         assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
         let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "read": "allow" })))).await;
         assert_eq!(s, StatusCode::OK, "{out}");
+        // A new secret for rules that reveal is asked the same: a token's rotation, a machine
+        // client's making (its secret is a token).
+        let reveal = json!([{ "product": "apps", "resources": "*", "actions": { "reveal": "allow" } }]);
+        let (_, ci) = d.call(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": reveal }))).await;
+        let (s, e) = d.as_user("usr_alice", Method::POST, &format!("/v1/access/tokens/{}/rotate", ci["grant"]["id"].as_str().unwrap()), None).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
+        let (s, e) = d.as_user("usr_alice", Method::POST, "/v1/access/clients", Some(json!({ "name": "nightly", "rules": reveal }))).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
         d.people.3.lock().unwrap().clear();
         assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await.0, StatusCode::CREATED);
         let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "reveal": "allow" })))).await;
@@ -6531,7 +6539,8 @@ async fn a_read_region_sends_a_decoys_use_home_where_its_told() {
 
 /// A read region's gate rows (docs/secrets/multi-region.md, 4.4): spooled there, merged at the home
 /// onto the one chain in order; a batch missing between two is reported (a `spool_gap` row, and
-/// `audit_spool_breaks`) and the chain still verifies.
+/// `audit_spool_breaks`) and the chain still verifies. A region whose spool merged lately isn't
+/// retired here when roll secrets retires it.
 #[test]
 fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_reported() {
     let dir = tempfile::tempdir().unwrap();
@@ -6553,4 +6562,7 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     assert_eq!(store.spool_breaks().unwrap().len(), 1);
     let v = store.verify_audit_chain().unwrap();
     assert!(v.ok && v.rows == 3, "two merged rows and the gap's: {v:?}");
+    let left = store.retire_spool_region("us-west-2", "operator").unwrap();
+    assert!(left["retired"] == false && left["why"].as_str().unwrap().contains("merged"), "{left}");
+    assert_eq!(store.verify_audit_chain().unwrap().rows, 3, "no spool_retired row");
 }

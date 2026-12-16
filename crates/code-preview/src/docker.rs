@@ -2,7 +2,7 @@
 //! previews as containers on this host (one node and development; the fleet uses
 //! [`crate::fargate`]).
 
-use crate::isolation::{Couldnt, Isolation, Job, Kind};
+use crate::isolation::{BuildRef, Couldnt, Isolation, Job, Keeps, KeptBuild, Kind};
 use code_control::About;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -497,6 +497,39 @@ fn dockerfile_quoted(v: &str) -> String {
     out
 }
 
+/// What a kept build's image is labelled ([`LABEL`]), with its preview (`.change`), service,
+/// revision, bytes and when it was made.
+pub const BUILD_KIND: &str = "preview-image";
+
+fn build_label(k: &str) -> String {
+    format!("{LABEL}.{k}")
+}
+
+/// A part of an image's name: lowercase letters and digits, anything else a single `-`, at most
+/// `max` long.
+fn name_part(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let mut out: String = out.chars().take(max).collect();
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// The image a build is kept as: every one starts with `roll-previews-build-`.
+pub fn build_image(of: &BuildRef) -> String {
+    let tag = name_part(&of.revision, 100);
+    format!("roll-previews-build-{}-{}:{}", name_part(&of.change, 40), name_part(&of.service, 40), if tag.is_empty() { "none".into() } else { tag })
+}
+
 /// Containers on this host through the `docker` CLI. A tree is copied in (`docker cp`, never
 /// bind-mounted, so a run can't write to the host and leaves nothing root-owned behind); data
 /// URLs on loopback are rewritten to `host.docker.internal`.
@@ -514,11 +547,11 @@ impl Isolation for Docker {
         Ok(())
     }
 
-    fn keeps_images(&self) -> bool {
-        true
+    fn keeps_builds(&self) -> Keeps {
+        Keeps::Image
     }
 
-    async fn commit(&self, name: &str, image: &str, labels: &[(String, String)]) -> anyhow::Result<()> {
+    async fn keep_build(&self, name: &str, of: &BuildRef) -> anyhow::Result<()> {
         // The bytes it adds: the container's own layer.
         let bytes = docker(&["container", "inspect", "--size", "--format", "{{.SizeRw}}", name]).await?;
         let (own, base) = (docker(&["container", "inspect", "--format", "{{json .Config.Env}}", name]).await?, docker(&["container", "inspect", "--format", "{{.Config.Image}}", name]).await?);
@@ -526,29 +559,37 @@ impl Isolation for Docker {
         let parse = |j: &str| -> Vec<(String, String)> {
             serde_json::from_str::<Option<Vec<String>>>(j).ok().flatten().unwrap_or_default().into_iter().filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect()
         };
+        let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let labels = [(LABEL.to_string(), BUILD_KIND.to_string()), (build_label("change"), of.change.clone()), (build_label("service"), of.service.clone()), (build_label("revision"), of.revision.clone())];
         let mut changes: Vec<String> = labels.iter().map(|(k, v)| format!("LABEL {k}={}", dockerfile_quoted(v))).collect();
-        changes.push(format!("LABEL {LABEL}.bytes={}", bytes.trim()));
+        changes.push(format!("LABEL {}={made}", build_label("made")));
+        changes.push(format!("LABEL {}={}", build_label("bytes"), bytes.trim()));
         changes.extend(kept_env(&parse(&base_env), &parse(&own)));
         let mut args: Vec<&str> = vec!["commit"];
         for c in &changes {
             args.extend(["--change", c]);
         }
-        args.extend([name, image]);
+        let image = build_image(of);
+        args.extend([name, &image]);
         docker(&args).await.map(|_| ())
     }
 
-    async fn has_image(&self, image: &str) -> bool {
-        docker(&["image", "inspect", "--format", "{{.Id}}", image]).await.is_ok()
+    async fn has_build(&self, of: &BuildRef) -> bool {
+        docker(&["image", "inspect", "--format", "{{.Id}}", &build_image(of)]).await.is_ok()
     }
 
-    async fn create(&self, job: &Job) -> anyhow::Result<()> {
-        create(job, false).await
+    /// From the build's image, nothing pulled.
+    async fn create(&self, job: &Job, from: &BuildRef) -> anyhow::Result<()> {
+        create(&Job { image: build_image(from), ..job.clone() }, false).await
     }
 
     /// This daemon's only: with no home ([`set_home`]) it can't tell whose an image is, so none.
-    async fn images(&self, label: &str, value: &str) -> Vec<crate::isolation::KeptImage> {
+    async fn builds(&self, change: Option<&str>) -> Vec<KeptBuild> {
         let Some(home) = home_label() else { return Vec::new() };
-        let args = ["image".to_string(), "ls".into(), "-q".into(), "--no-trunc".into(), "--filter".into(), format!("label={label}={value}"), "--filter".into(), format!("label={home}")];
+        let mut args = vec!["image".to_string(), "ls".into(), "-q".into(), "--no-trunc".into(), "--filter".into(), format!("label={LABEL}={BUILD_KIND}"), "--filter".into(), format!("label={home}")];
+        if let Some(c) = change {
+            args.extend(["--filter".into(), format!("label={}={c}", build_label("change"))]);
+        }
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         let Ok(ids) = docker(&argv).await else { return Vec::new() };
         let mut ids: Vec<&str> = ids.split_whitespace().collect();
@@ -563,18 +604,24 @@ impl Isolation for Docker {
             .filter_map(|l| {
                 let mut parts = l.splitn(3, ' ');
                 let (id, names, labels) = (parts.next()?, parts.next()?, parts.next()?);
-                Some(crate::isolation::KeptImage {
+                let names: Vec<String> = serde_json::from_str::<Option<_>>(names).ok().flatten().unwrap_or_default();
+                let labels: std::collections::BTreeMap<String, String> = serde_json::from_str::<Option<_>>(labels).ok().flatten().unwrap_or_default();
+                let of = |k: &str| labels.get(&build_label(k)).cloned().unwrap_or_default();
+                Some(KeptBuild {
                     id: id.to_string(),
-                    names: serde_json::from_str::<Option<_>>(names).ok().flatten().unwrap_or_default(),
-                    labels: serde_json::from_str::<Option<_>>(labels).ok().flatten().unwrap_or_default(),
+                    of: BuildRef { change: of("change"), service: of("service"), revision: of("revision") },
+                    // No name left: a later image of the same name replaced it.
+                    current: !names.is_empty(),
+                    bytes: of("bytes").parse().unwrap_or(0),
+                    made_ms: of("made").parse().unwrap_or(0),
                 })
             })
             .collect()
     }
 
-    async fn remove_image(&self, image: &str) -> bool {
+    async fn remove_build(&self, id: &str) -> bool {
         // Never forced: an image a container still uses stays.
-        docker(&["image", "rm", image]).await.is_ok()
+        docker(&["image", "rm", id]).await.is_ok()
     }
 
     async fn attach(&self, name: &str, tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32> {

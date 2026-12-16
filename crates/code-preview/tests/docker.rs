@@ -554,7 +554,10 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     let tree = tempfile::tempdir().unwrap();
     std::fs::write(tree.path().join("src.txt"), "source\n").unwrap();
     let id = docker::random_suffix();
-    let (build, run, image) = (format!("roll-check-kept-{id}"), format!("roll-check-from-{id}"), format!("roll-previews-build-test-{id}:r1"));
+    let (build, run) = (format!("roll-check-kept-{id}"), format!("roll-check-from-{id}"));
+    let of = code_preview::BuildRef { change: format!("test-{id}"), service: "web".into(), revision: "r1".into() };
+    let image = docker::build_image(&of);
+    assert_eq!(image, format!("roll-previews-build-test-{id}-web:r1"));
     let job = |name: &str, run: &str, env: Vec<(String, String)>| code_preview::Job {
         kind: code_preview::Kind::Check,
         name: name.to_string(),
@@ -569,20 +572,22 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
         cache: None,
         network: None,
         hardened: false,
+        keep: name == build,
     };
     let given = vec![("SECRET_TOKEN".to_string(), "s3cr3t-kept-build".to_string()), ("PATH".to_string(), "/roll-extra:/bin:/usr/bin".to_string())];
     let docker = docker::Docker;
     docker.prepare(&job(&build, "cat src.txt > out.txt && [ \"$SECRET_TOKEN\" = s3cr3t-kept-build ] && echo saw >> out.txt", given), tree.path()).await.unwrap();
     assert_eq!(docker.attach(&build, Arc::new(parking_lot::Mutex::new(docker::Tail::new(4096)))).await.unwrap(), 0);
-    docker.commit(&build, &image, &[("sh.roll.code".into(), "preview-image-test".into())]).await.unwrap();
+    docker.keep_build(&build, &of).await.unwrap();
+    assert!(docker.has_build(&of).await);
     docker.remove(&build).await;
-    let env = docker::docker(&["image", "inspect", "--format", "{{json .Config.Env}} {{index .Config.Labels \"sh.roll.code\"}}", &image]).await.unwrap();
-    assert!(!env.contains("s3cr3t") && env.contains("\"SECRET_TOKEN=\"") && !env.contains("/roll-extra") && env.ends_with(" preview-image-test"), "{env}");
-    docker.create(&code_preview::Job { image: image.clone(), ..job(&run, "cat out.txt; echo \"[$SECRET_TOKEN]\"", vec![]) }).await.unwrap();
+    let env = docker::docker(&["image", "inspect", "--format", "{{json .Config.Env}} {{index .Config.Labels \"sh.roll.code\"}} {{index .Config.Labels \"sh.roll.code.revision\"}}", &image]).await.unwrap();
+    assert!(!env.contains("s3cr3t") && env.contains("\"SECRET_TOKEN=\"") && !env.contains("/roll-extra") && env.ends_with(" preview-image r1"), "{env}");
+    docker.create(&job(&run, "cat out.txt; echo \"[$SECRET_TOKEN]\"", vec![]), &of).await.unwrap();
     let out = Arc::new(parking_lot::Mutex::new(docker::Tail::new(4096)));
     let code = docker.attach(&run, out.clone()).await.unwrap();
     docker.remove(&run).await;
-    assert!(docker.remove_image(&image).await, "nothing uses it any more");
+    assert!(docker.remove_build(&image).await, "nothing uses it any more");
     assert_eq!((code, out.lock().text()), (0, "source\nsaw\n[]".to_string()));
 }
 

@@ -44,8 +44,9 @@ const (
 	defaultPort    = 2773
 	// maxInlineTemplate caps each inline template (a pod's annotations together are 256 KiB).
 	maxInlineTemplate = 16 << 10
-	// maxTemplates caps a pod's templates (the agent writes 32 files at most).
-	maxTemplates = 32
+	// maxFiles caps the files a pod has the agent write, its templates' and write's together (the
+	// agent writes 32 at most, and refuses to start with more).
+	maxFiles = 32
 )
 
 // The annotations a pod may set (each validated; any other under the prefix is refused).
@@ -59,7 +60,7 @@ var annotations = map[string]string{
 	"template":                "render the agent's file from this template ({{ .KEY | json }}…; 16 KiB at most)",
 	"template-configmap":      "render the agent's file from a template in a ConfigMap of the pod's namespace: NAME/KEY",
 	"template-output":         "the rendered file's name in /run/roll (default secrets)",
-	"template.NAME":           "one more template, inline, rendered to /run/roll/NAME (16 KiB at most; 32 templates a pod)",
+	"template.NAME":           "one more template, inline, rendered to /run/roll/NAME (16 KiB at most; 32 files a pod, write's included)",
 	"template-configmap.NAME": "one more template, from a ConfigMap of the pod's namespace (NAME/KEY), rendered to /run/roll/NAME",
 	"file-group":              "the group (a GID) the agent's files are shared through (0640), when its containers run as different users; else the pod's fsGroup, only with a containers list",
 	"containers":              "the containers given the agent (comma-separated; default all)",
@@ -348,8 +349,9 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 		}
 		seen[t.name] = true
 	}
-	if n := len(w.templateSources()); n > maxTemplates {
-		return nil, refuse("the pod names %d templates: %d at most", n, maxTemplates)
+	// seen holds every file: write's or the pod's template's, and each named template's.
+	if n := len(seen); n > maxFiles {
+		return nil, refuse("the pod names %d files for the agent to write (its templates' and %swrite's): %d at most", n, annotationPrefix, maxFiles)
 	}
 	if w.prefetch == nil {
 		w.prefetch = []string{w.environment + ":" + w.path}

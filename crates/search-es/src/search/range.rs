@@ -285,7 +285,7 @@ pub fn numeric_terms(ctx: &QueryCtx, f: &FieldInfo, values: &[Value]) -> EsResul
                 dvs.push(l);
             }
             Kind::Date | Kind::DateNanos => {
-                let l = date_value(ctx, f, v, None, None, false)?;
+                let l = date_query_value(ctx, f, v, None, None, false)?;
                 pts.push(encode::i64_bytes(l).to_vec());
                 dvs.push(l);
             }
@@ -349,12 +349,32 @@ fn date_formatter(f: &FieldInfo, format: Option<&str>) -> EsResult<Arc<DateForma
 /// A date value of a query in the field's resolution (millis or nanos), with date math.
 pub fn date_value(ctx: &QueryCtx, f: &FieldInfo, v: &Value, format: Option<&str>, zone: Option<&Zone>, round_up: bool) -> EsResult<i64> {
     let fmt = date_formatter(f, format)?;
+    date_value_with(ctx, f, v, &fmt, zone, round_up)
+}
+
+/// [`date_value`] of a `range`, `term`, `terms` or `match` query's value. A JSON number is
+/// epoch milliseconds there, whatever the field's own format (9.5.5: `range lte 2000` reads
+/// what is at or before 2000 ms on a `yyyy-MM-dd` field and on an `epoch_second` one, where
+/// the string `"2000"` is a year, or fails), unless the query gives a `format`: then the
+/// number is read as that format's text.
+fn date_query_value(ctx: &QueryCtx, f: &FieldInfo, v: &Value, format: Option<&str>, zone: Option<&Zone>, round_up: bool) -> EsResult<i64> {
+    if let (Value::Num(n), None) = (v, format) {
+        let ms = match n {
+            Number::Float(d) => *d as i64,
+            other => other.as_i64().unwrap_or_else(|| other.as_f64() as i64),
+        };
+        return Ok(if f.kind == Kind::DateNanos { ms.saturating_mul(1_000_000) } else { ms });
+    }
+    date_value(ctx, f, v, format, zone, round_up)
+}
+
+fn date_value_with(ctx: &QueryCtx, f: &FieldInfo, v: &Value, fmt: &DateFormatter, zone: Option<&Zone>, round_up: bool) -> EsResult<i64> {
     let text = match v {
         Value::Str(s) => s.clone(),
         Value::Num(Number::Float(d)) if d.fract() == 0.0 => format!("{}", *d as i64),
         other => other.to_es_string(),
     };
-    let inst = crate::time::parse_date_math(&text, ctx.now_ms, round_up, zone, &fmt).map_err(|e| e.to_es())?;
+    let inst = crate::time::parse_date_math(&text, ctx.now_ms, round_up, zone, fmt).map_err(|e| e.to_es())?;
     if f.kind == Kind::DateNanos {
         crate::time::to_epoch_nanos(inst).map_err(EsError::illegal_argument)
     } else {
@@ -364,8 +384,8 @@ pub fn date_value(ctx: &QueryCtx, f: &FieldInfo, v: &Value, format: Option<&str>
 
 /// `DateFieldType.termQuery`: the whole rounding range of the value (`2020-01-01||/d`).
 pub fn date_term(ctx: &QueryCtx, f: &FieldInfo, v: &Value) -> EsResult<QueryRef> {
-    let lo = date_value(ctx, f, v, None, None, false)?;
-    let hi = date_value(ctx, f, v, None, None, true)?;
+    let lo = date_query_value(ctx, f, v, None, None, false)?;
+    let hi = date_query_value(ctx, f, v, None, None, true)?;
     long_range(f, Kind::Long, lo, hi)
 }
 
@@ -657,7 +677,7 @@ pub fn range_query(ctx: &QueryCtx, r: &Range) -> EsResult<QueryRef> {
             let mut l = i64::MIN;
             let mut u = i64::MAX;
             if let Some(v) = from {
-                l = date_value(ctx, &f, v, fmt, zone.as_ref(), !r.include_lower)?;
+                l = date_query_value(ctx, &f, v, fmt, zone.as_ref(), !r.include_lower)?;
                 if !r.include_lower {
                     if l == i64::MAX {
                         return Ok(match_none("empty"));
@@ -666,7 +686,7 @@ pub fn range_query(ctx: &QueryCtx, r: &Range) -> EsResult<QueryRef> {
                 }
             }
             if let Some(v) = to {
-                u = date_value(ctx, &f, v, fmt, zone.as_ref(), r.include_upper)?;
+                u = date_query_value(ctx, &f, v, fmt, zone.as_ref(), r.include_upper)?;
                 if !r.include_upper {
                     if u == i64::MIN {
                         return Ok(match_none("empty"));
