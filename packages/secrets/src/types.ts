@@ -321,14 +321,31 @@ export type ChangeRequest = {
 
 /** A person's request to reveal in an environment whose protection asks for approved reveals (docs/secrets.md, "Approved reveals"): names, never a value. */
 export type RevealRequestState = "open" | "approved" | "denied" | "used" | "expired";
+/** What a lasting-access approval is for: one registration that reads an environment as its maker until it's removed. Names and places, never a credential; sent back as a `lasting_approval_required` answer gave it. */
+export type Lasting = {
+  registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway";
+  /** Which one: a sync's kind, an identity's name, a reference's reader, a gateway's name, a key, a folder. */
+  name: string;
+  environment: string;
+  /** The folders it reads. */
+  paths: string[];
+  keys?: string[];
+  /** Where the values go, or what it may do. */
+  to: string;
+};
 export type RevealRequest = {
   id: string;
+  /** `look`: one reveal call. `lasting`: making one registration (`lasting`), once. */
+  kind: "look" | "lasting";
   environment: string;
   path: string;
   /** Absent: every key in the folder and the folders under it. */
   keys?: string[];
+  lasting?: Lasting;
+  /** What it lets happen, in roll's words. */
+  what: string;
   reason: string;
-  /** Who asked, as the audit log names them. */
+  /** Who asked, and the only credential that uses it: `usr_…` (any session of theirs) or `token:<id>`. */
   by: string;
   /** The person (`usr_…`) whose next reveal uses it. */
   person: string;
@@ -345,7 +362,7 @@ export type RevealRequest = {
   /** The caller may approve or deny it now. */
   may_decide: boolean;
 };
-export type NewRevealRequest = { path?: string; keys?: string[]; reason: string };
+export type NewRevealRequest = { path?: string; keys?: string[]; reason: string } | { kind: "lasting"; lasting: Lasting; reason: string };
 /** Something that stops working when an environment goes: a value elsewhere in the project that references it (`key`), or a folder here or in another project (`project`) that imports from it. Names only. */
 /** What stops working when an environment goes: a key referencing it, a folder importing it, a roll apps service or agents sandbox reading it, a sync of it, or an identity or token whose scope names it.
  * `name`: the service, sandbox, identity or token's, or a sync's `kind target` (an identity's or token's, and its `id`, only for a project admin). */

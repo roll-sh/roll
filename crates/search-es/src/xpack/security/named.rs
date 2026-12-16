@@ -369,6 +369,10 @@ impl Sources {
             return false;
         }
         let record = || self.families[1].as_ref().and_then(|keys| keys.get(&key.id));
+        // A key whose maker is invalidated or expired reads nothing: its descriptors restrict nobody.
+        if record().is_none_or(|k| super::api_keys::maker_problem(self.families[1].as_deref(), k, now_ms).is_some()) {
+            return false;
+        }
         let limited = key.limited.get_or_init(|| super::permissions_of_descriptors(record().and_then(|k| k.get("limited_by")).unwrap_or(&Value::Null)));
         let makers = key.makers.get_or_init(|| record().and_then(|k| k.get(super::api_keys::MAKERS)).and_then(Value::as_array).into_iter().flatten().map(super::permissions_of_descriptors).collect());
         named.iter().any(|n| {
