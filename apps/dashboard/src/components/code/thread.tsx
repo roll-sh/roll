@@ -15,6 +15,7 @@ import { hostName } from "@/lib/hosts";
 import { HostIcon } from "./host-mark";
 import { GitHubMark } from "./shared";
 import { Markdown } from "./markdown";
+import { ReviewTextarea } from "./review-text";
 
 /** What a thread can do on the dashboard. Without it (public pages) threads are read-only. */
 export interface ThreadActions {
@@ -182,9 +183,9 @@ function CommentView({
               void save();
             }}
           >
-            <textarea
+            <ReviewTextarea
               value={editing}
-              onChange={(e) => setEditing(e.target.value)}
+              onValue={setEditing}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
@@ -363,10 +364,10 @@ export function ThreadCard({
                     send();
                   }}
                 >
-                  <textarea
-                    ref={replyRef}
+                  <ReviewTextarea
+                    inputRef={replyRef}
                     value={reply}
-                    onChange={(e) => setReply(e.target.value)}
+                    onValue={setReply}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                         e.preventDefault();
