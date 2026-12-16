@@ -211,3 +211,87 @@ fn fresh_transaction_sink_honors_store_compression_policy() {
         assert_eq!(s.get(b"zzzzzzzz1234", ts).unwrap().as_deref(), Some(&[b'v'; 80][..]));
     }
 }
+
+/// A range's files replaced by one commit (REINDEX: a range deletion of an index's entries
+/// and a linked run of them all again, `Store::place_linked`): the run stays in L0 while a
+/// snapshot from before the commit is held (that reader reads the old file), then the old
+/// file goes unread and the run moves to L1 as it was (its file id kept), with a scan at a
+/// newer snapshot open across it; after a crash before the move as after it, the range reads
+/// the same, and compaction runs as before.
+#[test]
+fn a_rebuilt_range_goes_to_l1_unwritten_once_no_snapshot_needs_the_old() {
+    use pg_engine::storage::{LINKED_PLACED, rdel};
+    use std::sync::atomic::Ordering;
+    let key = |i: usize| format!("b{i:04}").into_bytes();
+    for crash in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = || StoreOptions { background: false, sync: true, ..Default::default() };
+        let mut s = Store::open(dir.path(), opts()).unwrap();
+        let old = s.commit((0..2000).map(|i| (key(i), Some(Bytes::from(format!("old{i}"))))).collect(), |_| Ok(())).unwrap();
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let pin = s.pin(old);
+        let spill = s.spill_dir();
+        std::fs::create_dir_all(&spill).unwrap();
+        let mut w = SstWriter::create_run_v1(&spill, 1000, opts().compress).unwrap();
+        for i in 0..2000 {
+            w.add(&mvcc_key(&key(i), 1), Some(&[&[1][..], format!("new{i}").as_bytes()].concat())).unwrap();
+        }
+        let run = Arc::new(SstReader::open(&spill, w.finish().unwrap(), opts().cache).unwrap());
+        let mut writes = std::iter::once(Ok((rdel::marker_key(b"b"), Some(Bytes::from_static(b"c")))));
+        let c = s.commit_sorted(1, &mut writes, |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run]).unwrap();
+        let run_id = |s: &std::path::Path, level: &str| -> Vec<u64> {
+            manifest(s)[level].as_array().unwrap().iter().filter(|f| f.get("commit_ts").is_some_and(|t| t.as_u64() == Some(c))).map(|f| f["id"].as_u64().unwrap()).collect()
+        };
+        let l0 = run_id(dir.path(), "l0");
+        assert_eq!(l0.len(), 1, "the run in L0 at its commit (crash={crash})");
+        let reads = |s: &Arc<Store>, ts: u64, what: &str| {
+            let got: Vec<(Vec<u8>, Vec<u8>)> = s.scan(b"b", b"c", ts).map(|r| { let (k, v) = r.unwrap(); (k, v.to_vec()) }).collect();
+            assert_eq!(got.len(), 2000, "crash={crash}");
+            for (i, (k, v)) in got.iter().enumerate() {
+                assert_eq!((k.as_slice(), v.as_slice()), (key(i).as_slice(), format!("{what}{i}").as_bytes()), "crash={crash}");
+            }
+        };
+        // (Held from before the commit: nothing moves, the old file is the pinned reader's. The
+        // commit's files are frozen until a flush puts them in L0, as the background pass's
+        // `flush_all` does before `place_linked`.)
+        let placed = LINKED_PLACED.load(Ordering::Relaxed);
+        s.flush_memtables().unwrap();
+        s.place_linked().unwrap();
+        assert_eq!(run_id(dir.path(), "l0"), l0, "moved under a snapshot from before its commit (crash={crash})");
+        reads(&s, old, "old");
+        reads(&s, c, "new");
+        drop(pin);
+        if crash {
+            drop(s);
+            s = Store::open(dir.path(), opts()).unwrap();
+            assert_eq!(run_id(dir.path(), "l0"), l0, "the run in L0 after a crash before its move");
+            reads(&s, s.visible_ts(), "new");
+        }
+        // (A scan open across the move, holding the old file and the run.)
+        let now = s.visible_ts();
+        let mut scan = s.scan(b"b", b"c", now);
+        let first: Vec<_> = (&mut scan).take(1000).map(|r| r.unwrap()).collect();
+        s.flush_memtables().unwrap();
+        s.place_linked().unwrap();
+        let rest: Vec<_> = scan.map(|r| r.unwrap()).collect();
+        assert_eq!(first.len() + rest.len(), 2000, "crash={crash}");
+        for (i, (k, v)) in first.iter().chain(&rest).enumerate() {
+            assert_eq!((k.as_slice(), &v[..]), (key(i).as_slice(), format!("new{i}").as_bytes()), "crash={crash}");
+        }
+        assert!(LINKED_PLACED.load(Ordering::Relaxed) > placed, "crash={crash}");
+        assert!(run_id(dir.path(), "l0").is_empty(), "crash={crash}");
+        assert_eq!(run_id(dir.path(), "l1"), l0, "moved as it was, its file id kept (crash={crash})");
+        reads(&s, s.visible_ts(), "new");
+        // (Compaction runs as before: a write in the range merges with the moved file.)
+        s.commit(vec![(key(7), Some(Bytes::from_static(b"seven")))], |_| Ok(())).unwrap();
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        assert_eq!(s.get(&key(7), s.visible_ts()).unwrap().as_deref(), Some(&b"seven"[..]), "crash={crash}");
+        assert_eq!(s.get(&key(8), s.visible_ts()).unwrap().as_deref(), Some(&b"new8"[..]), "crash={crash}");
+        drop(s);
+        let s = Store::open(dir.path(), opts()).unwrap();
+        assert_eq!(s.get(&key(1999), s.visible_ts()).unwrap().as_deref(), Some(&b"new1999"[..]), "crash={crash}");
+        s.close().unwrap();
+    }
+}

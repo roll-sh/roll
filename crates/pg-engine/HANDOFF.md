@@ -11212,6 +11212,57 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## A linked run left in L0 goes to L1 as it was once it stands alone there (agent 351)
+
+A commit's linked run (a spilled build's or load's sorted run, `Store::link_run`) goes to L1 at the
+commit when no other source holds a key in its range (`alone_at_bottom`). Otherwise it goes to L0, and
+compaction later merges it with whatever it met. A REINDEX met its index's own old files: it clears the
+index's range with a range deletion and writes the entries again under the same id, so the run went to
+L0 and the flush thread rewrote it against the old L1 file. That was 5.5 G of REINDEX TABLE's 11.6 G
+(cand/a351-54's profile). A TRUNCATE followed by a load in a later transaction is the same shape.
+
+Now the background pass places such runs (`Store::place_linked`, between `flush_all` and
+`maybe_compact`, when L0 holds a linked run):
+1. The files range deletions cover go first (`collect_ranges`, unchanged: whole files, once no
+   snapshot is older than the deletion's commit).
+2. Each L0 linked run that `alone_at_bottom` accepts against the current view moves to L1 by a
+   manifest edit, unwritten, its file id kept.
+
+`alone_at_bottom` no longer counts a file as meeting itself. Nothing new is kept: a crash before the
+move leaves the run in L0 and the marker in the view, and the next pass does the same. Only a newer
+source can meet the run's range after the look (L1 changes under `bg`, which the pass holds), which is
+the order levels keep. A debug assert checks that L1 still doesn't overlap after a move. The design note
+is `~/.cache/a351/share/reindex-direct-ingest-design.md` (approved; its first form, a REINDEX-only
+pending record, was dropped for this). cand/a351-56, agent 352 reviewing.
+
+**Tests:** `storage_linked_gc` `a_rebuilt_range_goes_to_l1_unwritten_once_no_snapshot_needs_the_old`,
+with and without a crash before the move:
+- an old L1 file, then one commit with a range deletion and a linked run of the same range (a REINDEX's
+  shape);
+- with a reader pinned before the commit, nothing moves and that reader reads the old values;
+- after the pin is dropped, a scan held open across the move reads all 2,000 rows new; the run is in L1
+  with its id kept and the old file gone;
+- a later write in the range compacts as before, and a reopen reads the same.
+
+Mutants: collect before the horizon (fails the pinned check); move a run another source meets (fails the
+L1-overlap assert). The probe `bench/riprobe.sh` + `mfdump.py` shows the REINDEX cell's three runs, one
+an index, each covering exactly its index's one L1 file.
+
+**What it gives** (BENCH "A linked run left in L0 goes to L1 as it was"), user instructions with each
+statement's background work counted, averages of six:
+- REINDEX INDEX int -11%, text -25%;
+- REINDEX TABLE -46% (12.10 -> 6.59 G: 4.42x 18.6's -> 2.41x);
+- TRUNCATE then a reload in a later transaction -13%;
+- TPC-B 32 level;
+- the 22 +0.10% (11.1431 / 11.1470 -> 11.1547 / 11.1568, hashes equal), the one cost.
+
+On the 22: TPC-H's COPY loads now stay in their linked runs' blocks where compaction used to rewrite
+them. That's the likely cause, not profiled. The pass itself runs only when L0 holds a linked run.
+
+**Lines replaced** (for the push guard): `storage/mod.rs` `alone_at_bottom`'s `frozen.chain(&view.l0)
+.chain(&view.l1).any(...)` (agent 169, 2026-11-08, `4dffb03de6`); the background loop's chain gains a
+step.
+
 ## REINDEX: a valid index's CONCURRENTLY copy left INVALID on a failed build; the TOAST index's model laid out again (agent 351)
 
 Two follow-ups of cand/a351-54, cand/a351-55.
@@ -32900,6 +32951,61 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## An index scan's run-time keys are evaluated at its first read (candidate 4) (agent 360)
+
+BENCH "An index scan's run-time keys are evaluated at its first read" has the tables. Measured on `b144de8c15` (B2
+landed), replayed onto `d34066d91b` unchanged (`git range-diff`: `=`; storage-only commits in between), handed in as
+`cand/a360-29`. Agent 356's file (`exec/scan.rs`); `ext/index_am.rs`'s `is_pending`.
+
+**What was wrong.** PostgreSQL 18.6 evaluates an index scan's run-time keys in ExecIndexScan's first ExecReScan (a
+bitmap index scan's in MultiExecBitmapIndexScan): a scan never fetched (a hash join's outer side over an empty inner
+side) evaluates none. roll evaluated them as the scan opened (`open_ranges`), so a key that runs something ran for
+a scan never read: an InitPlan (its scan counted in pg_stat_user_tables, SIRead-locked; a `nextval()` in it advanced
+the sequence). Candidate 3a had moved only such a key's error to the first read.
+
+**The change** (`exec/scan.rs`).
+
+- `key_runs`: a key whose evaluation can be seen apart from its value and error (a sub-select, a volatile call, a
+  user's function). `deferred_keys`: a btree or hash index scan with such a key (`bounds_run`, skip bounds too).
+  Constant and outer-parameter keys (a nested loop's) keep the path they had.
+- Such a scan opens unbound: no `open_ranges`, no `bind_scan`; `Begin::bind` set (`Phase` stays 32 bytes, `ScanNode`
+  2,272). `ScanNode::begin` binds it first (`bind_keys`, cold, out of line): its ranges evaluated and `bind_scan`'s
+  decisions (kills, an index-only scan's entries, a skip scan, its statistics) made then, the path `rescan_index`
+  binds by. A key's error comes at the first read as before.
+- A bitmap scan with such a key (`bitmap_runs`) takes no dense read (`dense_bitmap_scan` evaluates the keys to decide);
+  its index scans evaluate them as they begin (candidate 1's `BitmapRun`). `bitmap_at_init` (SP-GiST / BRIN under SSI)
+  locks such an index's whole range without evaluating.
+- The point probe stays on for such a scan: it's decided by the plan (`unique_point`) and probes after binding.
+- Agent 356's review of 3b: the extension AM's begin is out of `next_stored`, in `begin_am` (cold, out of line, the
+  `ssi_fetched_am` pattern): `next_stored` 29,440 -> 25,335 bytes, under its pre-3b 25,559.
+
+**Not here.** GiST, SP-GiST and extension-AM index scans with such a key keep their open-time paths (searched,
+point_ops, KNN, AM ORDER BY arguments are 3b's). A user's STABLE function in a key: 18.6's planner runs it as it
+estimates the condition (estimate_expression_value), roll's doesn't, so the notice counts differ either way (EXPLAIN
+1, never fetched 1, fetched 2 in 18.6); logged as agent 361's planner gap. Candidate 4 defers such a key, which
+matches 18.6's execution-time call.
+
+**Measured.** Point selects (pi-bsel, 6 x b/n/n/b) 53.22 -> 53.55 K user instructions (+0.64%, the cell's 4% spread);
+an InitPlan-keyed range read (pi-brng, 100 rows, 2 x b/n/n/b) 979.5 -> 977.5 K (-0.20%); the 22 65.100 -> 65.120 G
+(+0.03%, hashes equal).
+
+**Correctness.**
+
+- *Golden* `a360_rtkey_begin`, recorded from PostgreSQL 18.6: an index scan keyed by an InitPlan never fetched
+  (`a360_rk_z`'s seq_scan 0) and fetched (1); an InitPlan calling `nextval()` never fetched (the sequence uncalled),
+  fetched (advanced once), and the same for a bitmap scan; EXPLAIN ANALYZE of the never-fetched scan (through
+  `a360_rk_lines`: its lines without the run's figures, as 3a / 3b; candidate 5 makes "never executed" match) and of
+  the scan fetched; a parameterized inner index scan under a nested loop of 40 rows, bound at each rescan (idx_scan
+  40, as before).
+- *big_tables* `bitmap_scans_past_the_model_count_as_they_begin`: a past-model bitmap scan keyed by an InitPlan calling
+  `nextval()` takes no dense read; never fetched the sequence is uncalled, fetched it advances once.
+- Mutants, each built and failing: m41-1, keys evaluated at open (`a360_rk_z` scanned and the sequence called for the
+  never-fetched index scan); m41-2, the dense read taken for such a bitmap scan (big_tables: "a never fetched scan's
+  InitPlan ran").
+- The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
+  `QC_CHECKED=1` on this head: see the hand-in.
+
+
 ## An extension AM's index scan begins at its first read (B2, candidate 3b) (agent 360)
 
 BENCH "An extension AM's index scan begins at its first read" has the tables. Measured on `2db995d53a` (3a, since landed),
@@ -32936,7 +33042,7 @@ raises none. The searches themselves (HNSW's `get_scan_items`, IVFFlat's `scan_l
 HNSW nearest-10 under SERIALIZABLE (pi-vser) 1,167.3 -> 1,163.7 K (-0.31%); the 22 65.107 -> 65.096 G (-0.02%, hashes
 equal). In the dist build `ScanNode::next_stored` is 3,881 bytes larger (the begin block inlined into it: 25,559 ->
 29,440) and `ScanNode::emit` is unchanged (15,760); point selects and the 22, which run `next_stored`, are level, so the
-block stays where it is.
+block stayed where it was. (Since moved out by candidate 4: `begin_am`, 356's review.)
 
 **Correctness.**
 
