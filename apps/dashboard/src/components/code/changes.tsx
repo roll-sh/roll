@@ -51,6 +51,8 @@ import {
   useRepoEvents,
 } from "./shared";
 import { RepoConversation } from "@/components/bots/comments";
+import { MentionTextarea } from "@/components/bots/mention-list";
+import { ReviewTextBox, type ReviewTextProps } from "./review-text";
 import { LinkedIssue } from "./linked-issue";
 import { useReactions } from "@/components/bots/reactions";
 import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
@@ -251,6 +253,9 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   // By name and ids, never the objects: the repo is read again every few seconds and the reviews on
   // every event, and a diff fetched again redraws (its scroll, folds and find gone).
   const repoName = repo?.full_name;
+  // Review comments mention people as the conversation's comments do (a thread's mention tells a
+  // person and summons no bot: people only).
+  const mentionBox = useMemo(() => (repoName ? (p: ReviewTextProps) => <MentionTextarea {...p} repo={repoName} peopleOnly /> : null), [repoName]);
   const reviewedHead = reviewed?.head;
   // Nothing newer to compare with (reviewed again, at this head): the whole diff, and so after the next push too.
   useEffect(() => {
@@ -436,6 +441,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
         const enqueue = (lane?: Lane) => land(lane === "urgent" ? "enqueue-urgent" : "land", () => codeApi.enqueue(c.id, lane));
 
         return (
+          <ReviewTextBox.Provider value={mentionBox}>
           <CodeShell
             crumb={crumb}
             actions={
@@ -829,6 +835,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               </aside>
             </div>
           </CodeShell>
+          </ReviewTextBox.Provider>
         );
       }}
     </RepoGate>
