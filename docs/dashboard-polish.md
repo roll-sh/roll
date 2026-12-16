@@ -2848,7 +2848,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   thread's mention tells the person (their inbox) and summons no bot. The pull request's page gives
   the box (`ReviewTextBox`); the diff's other pages keep a plain textarea, loading nothing more.
 
-## Comments on a whole file (#FILECM)
+## Comments on a whole file (#2915)
 
 - A file in a pull request's diff has Comment on this file in its header (GitHub's file comment):
   its threads, drafts and composer sit under the header, not at a line. The API takes `subject:
