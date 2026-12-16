@@ -1480,9 +1480,9 @@ export interface TemplateColumns {
   cut: boolean;
 }
 
-/** One read's answer (`POST …/template/query`): MySQL's values are strings or null, MongoDB's relaxed Extended JSON. */
+/** One read's answer (`POST …/template/query`): MySQL's and a linked Postgres' values are strings or null, MongoDB's relaxed Extended JSON. */
 export interface TemplateQuery {
-  template: ServiceTemplate;
+  template: ServiceTemplate | "postgres";
   columns: string[];
   rows: unknown[][];
   /** `rows`: there were more than `limit`; `bytes`: the output passed 1 MiB (the rows before it). */
@@ -1500,6 +1500,8 @@ export interface SavedQuery {
   updated_at: number;
   /** Its text's version: 1 when it was saved, one more each time its text changes. */
   version: number;
+  /** Where it runs: `template`, or `pg:<ref>` (a linked roll Postgres). */
+  source: string;
 }
 
 /** One of your own recent runs in an environment (`…/template/history`, yours alone), its text sealed at rest. */
@@ -1539,7 +1541,8 @@ export interface QueryLink {
 }
 
 /** What `POST …/template/query` runs: a query, or a saved one by its id. */
-export type QueryAsk = { query: string } | { saved: string };
+/** `source`: where it runs, the template database by default or `pg:<ref>`, a roll Postgres the service links. */
+export type QueryAsk = ({ query: string } | { saved: string }) & { source?: `pg:${string}` };
 
 /** `reference`: one of its own with `${{ … }}` in it, filled in at the deploy. */
 export type VariableSource = "service" | "secret" | "link" | "roll" | "reference";
@@ -2523,11 +2526,12 @@ export const appsApi = {
   templateColumns: (id: string, e: string, table: string, database?: string) =>
     call<TemplateColumns>("GET", `${env(id, e)}/template/tables/${enc(table)}/columns${qs({ database })}`),
   templateQuery: (id: string, e: string, ask: QueryAsk, limit?: number) => call<TemplateQuery>("POST", `${env(id, e)}/template/query`, { ...ask, limit }),
-  savedQueries: (id: string, e: string) => call<SavedQuery[]>("GET", `${env(id, e)}/template/queries`),
-  /** Your own last 50 runs there, newest first (400 for a caller that's no person). */
-  queryHistory: (id: string, e: string) => call<QueryRun[]>("GET", `${env(id, e)}/template/history`),
-  clearQueryHistory: (id: string, e: string) => call<{ deleted: number }>("DELETE", `${env(id, e)}/template/history`),
-  saveQuery: (id: string, e: string, name: string, query: string) => call<SavedQuery>("POST", `${env(id, e)}/template/queries`, { name, query }),
+  /** `source`: a linked roll Postgres' (`pg:<ref>`), else the template database's. */
+  savedQueries: (id: string, e: string, source?: `pg:${string}`) => call<SavedQuery[]>("GET", `${env(id, e)}/template/queries${qs({ source })}`),
+  /** Your own last 50 runs there on `source`, newest first (400 for a caller that's no person). */
+  queryHistory: (id: string, e: string, source?: `pg:${string}`) => call<QueryRun[]>("GET", `${env(id, e)}/template/history${qs({ source })}`),
+  clearQueryHistory: (id: string, e: string, source?: `pg:${string}`) => call<{ deleted: number }>("DELETE", `${env(id, e)}/template/history${qs({ source })}`),
+  saveQuery: (id: string, e: string, name: string, query: string, source?: `pg:${string}`) => call<SavedQuery>("POST", `${env(id, e)}/template/queries`, { name, query, source }),
   /** Renamed, its text changed (checked and sealed again; its links run the new text), or both. */
   changeQuery: (id: string, e: string, q: string, change: { name?: string; query?: string }) => call<SavedQuery>("PATCH", `${env(id, e)}/template/queries/${enc(q)}`, change),
   deleteQuery: (id: string, e: string, q: string) => call<void>("DELETE", `${env(id, e)}/template/queries/${enc(q)}`),
