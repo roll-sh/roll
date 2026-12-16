@@ -2087,7 +2087,7 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
         st.check_unique_names()?;
         // An index from a snapshot older than the cluster's seed of fields the keyword
         // exception may have typed comes back without its marks: seeded here, once.
-        for (index_uuid, field) in crate::xpack::security::invariant::seed_restored(cluster, st, &restored, s.start_ms) {
+        for (index_uuid, field) in crate::xpack::security::invariant::seed_restored(cluster, st, &copies.iter().map(|(now, was, _)| (now.clone(), was.clone())).collect::<Vec<_>>(), s.start_ms) {
             tracing::info!(cluster = %cluster.name, index_uuid = %index_uuid, field = %field, "a document restriction that names this field of a restored index reads nothing until the field's mapping is put again: a writer under a restriction may have given it its type");
         }
         Ok((restored, total_shards, (s.uuid.clone(), copies)))

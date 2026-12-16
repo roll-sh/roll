@@ -871,7 +871,7 @@ async fn a_passthrough_leaf_under_a_runtime_fields_name_leaves_the_name_its() {
 /// read every document (review 4 of #2796, H1; Elasticsearch refuses such a create).
 #[tokio::test]
 async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
-    use search_es::xpack::security::api_keys::{KEYS, MADE_BY, MAKERS, PAYER_REALM, Settled, settle_keys_made_by_keys};
+    use search_es::xpack::security::api_keys::{KEYS, MADE_BY, MAKERS, PAYER_REALM, Settled, authenticate, settle_keys_made_by_keys};
     let c = Cluster::in_memory("rs").await;
     set_up(&c, &[
         ("PUT", "/kk-1", &format!(r#"{{"mappings":{{"properties":{{{TENANT_NOTE}}}}}}}"#)),
@@ -944,6 +944,7 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
         ("PUT", "/_security/user/kkp", r#"{"password":"kkp-password-1","roles":["kko"]}"#),
         ("PUT", "/_security/user/kkq", r#"{"password":"kkq-password-1","roles":["kko"]}"#),
         ("PUT", "/_security/user/kkn", r#"{"password":"kkn-password-1","roles":["kko"]}"#),
+        ("PUT", "/_security/user/kkl", r#"{"password":"kkl-password-1","roles":["kko"]}"#),
     ])
     .await;
     // kkp's keys have no descriptors; kkq has one key, narrowed; kkn has none of its own.
@@ -982,6 +983,12 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
     // whose own limits can't be told: neither can this one's.
     let (orphan, orphan_auth) = old("n2", "kkn", READS).await;
     let (orphans, orphans_auth) = old("n3", "kkn", READS).await;
+    // kkl has a key with no descriptors, and a narrowed key made after this one by its
+    // record: a maker's `creation` is its node's clock, so it is a possible maker all the same.
+    assert_eq!(call(&c, "POST", "/_security/api_key", r#"{"name":"plain"}"#, Some("kkl")).await.0, 200);
+    let (later, later_auth) = old("l2", "kkl", READS).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert_eq!(call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"late","role_descriptors":{{"r":{tenant_a}}}}}"#), Some("kkl")).await.0, 200);
     // And one whose own descriptors grant nothing.
     let (nothing, _) = old("o6", "kko", r#"{"r":{}}"#).await;
     assert_eq!(reads(rebuilt_auth.clone()).await, "200 a-only,a2-only,b-only", "before: the key a narrowed key made reads what its maker doesn't");
@@ -992,17 +999,42 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
         v.sort();
         v
     };
-    assert_eq!(settled, Settled { rebuilt: sorted(vec![rebuilt.clone(), harmless.clone(), nothing.clone()]), invalidated: sorted(vec![ambiguous, orphan, orphans]) }, "what was settled");
+    assert_eq!(settled, Settled { rebuilt: sorted(vec![rebuilt.clone(), harmless.clone(), nothing.clone()]), invalidated: sorted(vec![ambiguous, orphan, orphans, later]) }, "what was settled");
     assert_eq!(reads(rebuilt_auth).await, "200 a-only,a2-only", "the key whose one possible maker is narrowed: limited as that maker now");
     assert_eq!(record(&rebuilt).get(MADE_BY).and_then(Value::as_str), Some(one.as_str()), "its maker, on record now");
     assert_eq!(reads(harmless_auth).await, "200 a-only,a2-only,b-only", "the key of a user with no narrowed key: as before");
     assert!(record(&harmless).get(MAKERS).and_then(Value::as_array).is_some_and(|m| m.is_empty()), "with no limit of a maker's");
-    for auth in [ambiguous_auth, orphan_auth, orphans_auth] {
+    for auth in [ambiguous_auth, orphan_auth, orphans_auth, later_auth] {
         assert_eq!(reads(auth).await, "401 ", "an invalidated key");
     }
-    assert_eq!(reads(k1).await, "200 a-only,a2-only", "the narrowed key itself, still");
-    assert_eq!(reads(kc).await, "200 a-only", "a key made with its makers on record, untouched");
+    assert_eq!(reads(k1.clone()).await, "200 a-only,a2-only", "the narrowed key itself, still");
+    assert_eq!(reads(kc.clone()).await, "200 a-only", "a key made with its makers on record, untouched");
     assert_eq!(settle_keys_made_by_keys(&c).await.unwrap(), Settled::default(), "a second load finds nothing");
+
+    // A key's key is its person's own, and lives no longer than the keys that made it (review
+    // 5 of #2796, M1). Its person sees it in its own list.
+    let (s, v) = call(&c, "GET", "/_security/api_key?owner=true", "", Some("kko")).await;
+    let listed = v.to_json();
+    assert!(s == 200 && [&k1_id, &k2_id, &kb_id, &kc_id].iter().all(|id| listed.contains(id.as_str())), "the owner's own keys, its keys' keys among them: {s} {listed}");
+    // A job stored as a key's key runs as that key: its principal, as kept with the job.
+    let as_stored = |auth: &Vec<(&'static str, String)>| authenticate(&c, auth[0].1.trim_start_matches("ApiKey ")).unwrap();
+    let (k2_stored, kc_stored) = (as_stored(&k2), as_stored(&kc));
+    assert!(search_es::xpack::internal::principal_problem(&c, &kc_stored).is_none(), "a job of a live key's key runs");
+    // The owner invalidates the first key: every key it made stops, at any remove.
+    let (s, v) = call(&c, "DELETE", "/_security/api_key", &format!(r#"{{"ids":["{k1_id}"],"owner":true}}"#), Some("kko")).await;
+    assert!(s == 200 && v.to_json().contains(&k1_id), "the owner invalidates its key: {s} {}", v.to_json());
+    for (what, auth) in [("the key itself", &k1), ("its key", &k2), ("its key's key", &kb), ("three keys deep", &kc)] {
+        assert_eq!(reads(auth.clone()).await, "401 ", "{what}, after its maker is invalidated");
+    }
+    assert_eq!(call_with(&c, "POST", "/_security/api_key", r#"{"name":"after"}"#, &kb).await.0, 401, "a key of an invalidated key makes no key");
+    for (what, stored) in [("its key", &k2_stored), ("three keys deep", &kc_stored)] {
+        let why = search_es::xpack::internal::principal_problem(&c, stored).unwrap_or_default();
+        assert!(why.contains("has been invalidated"), "a job stored as {what} no longer runs: [{why}]");
+    }
+    // And the owner invalidates what is left of them as its own.
+    let (s, v) = call(&c, "DELETE", "/_security/api_key", r#"{"owner":true}"#, Some("kko")).await;
+    let gone = v.to_json();
+    assert!(s == 200 && [&k2_id, &kb_id, &kc_id].iter().all(|id| gone.contains(id.as_str())), "the owner invalidates its keys' keys: {s} {gone}");
 }
 
 /// #2722: two multi-term filters of one field and one pattern are one cache identity whatever

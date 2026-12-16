@@ -1318,11 +1318,14 @@ async fn a_field_a_restricted_writer_typed_reads_nothing_until_its_type_is_state
     // (and its sub-field) off the record. The restriction then reads the field as mapped.
     const LEVEL: &str = r#"{"properties":{"level":{"type":"text","fields":{"keyword":{"type":"keyword","ignore_above":256}}}}}"#;
     let before = (fingerprint(&c, "tb-a"), typed("tb-a"));
+    let version = c.state().metadata.indices["tb-a"].mapping_version;
     let r = call(&c, "PUT", "/tb-a/_mapping", LEVEL, Some("tbw")).await;
     assert!(refused(&r) && (fingerprint(&c, "tb-a"), typed("tb-a")) == before, "a restricted caller states the type: {} {}", r.0, r.1.to_json());
     let (s, v) = call(&c, "PUT", "/tb-a/_mapping", LEVEL, Some("tbo")).await;
     assert_eq!(s, 200, "the operator states the type: {}", v.to_json());
     assert_eq!(typed("tb-a"), "note,note.keyword", "the stated field is off the record");
+    // The mapping is as it was, and its version moved: a follower copies the record when it does.
+    assert_eq!(c.state().metadata.indices["tb-a"].mapping_version, version + 1, "stating a type moves the mapping version");
     let (s, v) = call(&c, "POST", "/tb-a/_search", MATCH_ALL, Some("tbr0")).await;
     let t = v.to_json();
     assert!(s == 200 && ["l3", "l10", "l40"].iter().all(|n| t.contains(&format!(r#""note":"{n}""#))), "the range reads the field as the operator left it mapped: {s} {t}");
@@ -1437,12 +1440,30 @@ async fn the_fields_the_keyword_exception_may_have_typed_are_marked_once() {
     let back = c.state().metadata.indices["sd-back"].uuid.clone();
     let restored = |snapshot_ms: i64| {
         let c = &c;
-        async move { c.update(|st| Ok(search_es::xpack::security::invariant::seed_restored(c, st, &["sd-back".to_string()], snapshot_ms))).await.unwrap() }
+        async move { c.update(|st| Ok(search_es::xpack::security::invariant::seed_restored(c, st, &[("sd-back".to_string(), "sd-back".to_string())], snapshot_ms))).await.unwrap() }
     };
     assert!(restored(i64::MAX).await.is_empty(), "a snapshot taken after the seed ran");
     assert_eq!(call(&c, "POST", "/sd-back/_count", MATCH_ALL, Some("sdr")).await.1.get("count").and_then(Value::as_i64), Some(1));
     assert_eq!(restored(0).await, [(back, "cls".to_string())], "a snapshot taken before the seed ran");
     assert_eq!(call(&c, "POST", "/sd-back/_count", MATCH_ALL, Some("sdr")).await.1.get("count").and_then(Value::as_i64), Some(0), "the reader of the restored index");
+    // A marked field moves the mapping's version with it: a follower copies the record then.
+    assert!(c.state().metadata.indices["sd-back"].mapping_version > 2, "the seed's mark moves the mapping version");
+
+    // Restored under another name: the writers' role names the old one, so the restore
+    // asks under the name the index had in the snapshot too.
+    set_up(&c, &[
+        ("PUT", "/arch-back", "{}"),
+        ("PUT", "/arch-back/_mapping", CLS),
+        ("PUT", "/_security/role/sdar", &format!(r#"{{"indices":[{{"names":["arch-*"],"privileges":["read"],"query":{NOT_SECRET}}}]}}"#)),
+    ])
+    .await;
+    let arch = c.state().metadata.indices["arch-back"].uuid.clone();
+    let renamed = |was: &'static str| {
+        let c = &c;
+        async move { c.update(|st| Ok(search_es::xpack::security::invariant::seed_restored(c, st, &[("arch-back".to_string(), was.to_string())], 0))).await.unwrap() }
+    };
+    assert!(renamed("arch-back").await.is_empty(), "no writer under a restriction reaches the new name");
+    assert_eq!(renamed("sd-shared").await, [(arch, "cls".to_string())], "restored from an index its restricted writers wrote to");
 }
 
 /// Ways around the record and the literal's mapping (review 4 of #2796): a writer's own key
