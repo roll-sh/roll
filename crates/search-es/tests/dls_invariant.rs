@@ -958,7 +958,7 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
         ("an object where the restriction names a field", BARE, r#"{"term":{"owner":"a"}}"#, r#"{"owner":{"x":1}}"#, true),
         ("a field a lenient match names, on an index that ignores malformed values", r#"{"settings":{"index.mapping.ignore_malformed":true}}"#, r#"{"bool":{"must_not":{"match":{"status":{"query":"secret","lenient":true}}}}}"#, r#"{"status":1}"#, true),
         // A keyword by the operator's own dynamic template is still the writer's to pick (a
-        // string or a number), and a range isn't a term: only a string term's field passes.
+        // string or a number).
         (
             "a range's field the mapping's dynamic template makes a keyword",
             r#"{"mappings":{"dynamic_templates":[{"s":{"match_mapping_type":"string","mapping":{"type":"keyword"}}}]}}"#,
@@ -974,12 +974,13 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
         ("a term's field another clause names too", BARE, r#"{"bool":{"filter":[{"term":{"owner":"a"}},{"prefix":{"owner":"a"}}]}}"#, r#"{"owner":"a"}"#, true),
         ("a term's field on an index with an ignore_above of its own", r#"{"settings":{"index.mapping.ignore_above":3}}"#, r#"{"term":{"owner":"a"}}"#, r#"{"owner":"a"}"#, true),
         ("a term's field under a template with a section", BARE, r#"{"template":{"source":"{\"bool\":{\"filter\":[{{#_user.metadata.x}}{\"term\":{\"level\":\"a\"}}{{/_user.metadata.x}}]}}"}}"#, r#"{"other":"x"}"#, true),
-        // What a writer under a restriction still maps: a field no restriction names, and a
-        // field restrictions name only as a string of a term, as a keyword.
+        // A string term's field is refused like any other: mapped as a keyword for the
+        // writer (#2838), it was the first writer's choice of type (review 3 of #2796, H1).
+        ("a string term's field", BARE, r#"{"term":{"owner":"a"}}"#, r#"{"owner":"a","other":"x"}"#, true),
+        ("a string terms' field, by a number", BARE, r#"{"terms":{"owner":["a","b"]}}"#, r#"{"owner":7}"#, true),
+        ("a templated string term's field", BARE, r#"{"template":{"source":{"term":{"owner":"{{_user.username}}"}}}}"#, r#"{"owner":"x"}"#, true),
+        // What a writer under a restriction still maps: a field no restriction names.
         ("a field no restriction names", BARE, r#"{"term":{"owner":"a"}}"#, r#"{"other":"x"}"#, false),
-        ("a string term's field", BARE, r#"{"term":{"owner":"a"}}"#, r#"{"owner":"a","other":"x"}"#, false),
-        ("a string terms' field, by a number", BARE, r#"{"terms":{"owner":["a","b"]}}"#, r#"{"owner":7}"#, false),
-        ("a templated string term's field", BARE, r#"{"template":{"source":{"term":{"owner":"{{_user.username}}"}}}}"#, r#"{"owner":"x"}"#, false),
     ];
     for (n, (what, index, restriction, doc, refuse)) in rows.iter().enumerate() {
         let (i, w) = (format!("wt-{n}"), format!("wtw{n}"));
@@ -1006,12 +1007,7 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
                 assert_eq!(r.0, 201, "{what}, by the writer under the restriction: {}", r.1.to_json());
                 let mapped = call(&c, "GET", &format!("/{i}/_mapping"), "", None).await.1;
                 let field = |f: &str| mapped.get(&i).and_then(|m| m.get("mappings")).and_then(|m| m.get("properties")).and_then(|p| p.get(f)).map(Value::to_json).unwrap_or_default();
-                if doc.contains("owner") {
-                    assert_eq!(field("owner"), r#"{"type":"keyword"}"#, "{what}: the field has the type its literal says");
-                }
-                if doc.contains("other") {
-                    assert!(field("other").contains(r#""type":"text""#), "{what}: a field no restriction names is mapped by its value: {}", field("other"));
-                }
+                assert!(field("other").contains(r#""type":"text""#), "{what}: a field no restriction names is mapped by its value: {}", field("other"));
             }
         }
     }
@@ -1034,15 +1030,15 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
     .await;
     let before = fingerprint(&c, "wt-far");
     for field in ["role_level", "key_level", "alias_level"] {
-        let r = call(&c, "POST", "/wt-far/_doc", &format!(r#"{{"owner":"a","{field}":"1"}}"#), Some("wtfw")).await;
+        let r = call(&c, "POST", "/wt-far/_doc", &format!(r#"{{"{field}":"1"}}"#), Some("wtfw")).await;
         assert!(refused(&r) && r.1.to_json().contains(field) && fingerprint(&c, "wt-far") == before, "[{field}], which a restriction kept elsewhere names: {} {}", r.0, r.1.to_json());
     }
-    let (s, v) = call(&c, "POST", "/wt-far/_doc", r#"{"owner":"a","unnamed_level":"1"}"#, Some("wtfw")).await;
+    let (s, v) = call(&c, "POST", "/wt-far/_doc", r#"{"unnamed_level":"1"}"#, Some("wtfw")).await;
     assert_eq!(s, 201, "a field none of them names: {}", v.to_json());
 
-    // The shared index of Elasticsearch's own pattern: each reader's first documents map the
-    // field the readers' role queries name, and each reads its own documents, whoever wrote
-    // first and whatever later values look like.
+    // The shared index of Elasticsearch's own pattern: there each reader's first documents map
+    // the field the readers' role queries name. Here that first document is refused, and
+    // once the operator has mapped the field each reader writes and reads its own documents.
     set_up(&c, &[
         ("PUT", "/_ingest/pipeline/wt-user", r#"{"processors":[{"set_security_user":{"field":"user","properties":["username","roles"]}}]}"#),
         ("PUT", "/_security/role/wt_x", r#"{"cluster":["all"],"indices":[{"names":["wt-shared"],"privileges":["all"],"query":{"term":{"user.roles":"wt_x"}}}]}"#),
@@ -1051,12 +1047,13 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
         ("PUT", "/_security/user/wty", r#"{"password":"wty-password-1","roles":["wt_y"]}"#),
     ])
     .await;
+    let r = call(&c, "PUT", "/wt-shared/_doc/wtx?pipeline=wt-user", r#"{"note":"x-only"}"#, Some("wtx")).await;
+    assert!(refused(&r) && r.1.to_json().contains("user.roles"), "a reader's own first document maps the role queries' field: {} {}", r.0, r.1.to_json());
+    set_up(&c, &[("PUT", "/wt-shared/_mapping", r#"{"properties":{"user":{"properties":{"roles":{"type":"keyword"}}}}}"#)]).await;
     for (user, note) in [("wtx", "x-only"), ("wty", "y-only")] {
         let (s, v) = call(&c, "PUT", &format!("/wt-shared/_doc/{user}?pipeline=wt-user&refresh=true"), &format!(r#"{{"note":"{note}"}}"#), Some(user)).await;
-        assert_eq!(s, 201, "{user}'s first document: {}", v.to_json());
+        assert_eq!(s, 201, "{user}'s document, after the operator mapped the field: {}", v.to_json());
     }
-    let mapped = call(&c, "GET", "/wt-shared/_mapping", "", None).await.1.to_json();
-    assert!(mapped.contains(r#""roles":{"type":"keyword"}"#), "the role queries' field is a keyword: {mapped}");
     // A value that only looks like the reader's role: one term, whole, so it isn't.
     set_up(&c, &[("PUT", "/wt-shared/_doc/o?refresh=true", r#"{"note":"o-only","user":{"roles":["wt_x and more"]}}"#)]).await;
     for (user, sees) in [("wtx", "x-only"), ("wty", "y-only")] {
