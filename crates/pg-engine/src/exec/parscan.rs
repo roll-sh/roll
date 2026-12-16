@@ -2832,10 +2832,11 @@ impl Decode {
     }
 
     /// An index-only scan's row read from its entry in place (`IosRow`): the columns the scan
-    /// reads, without the row's other columns.
-    fn ios_row(&self, bytes: &[u8]) -> Result<IosRow> {
+    /// reads, without the row's other columns, into `vals` (emptied first); and where in
+    /// `bytes` they end.
+    fn ios_row(&self, bytes: &[u8], mut vals: Vec<(usize, Value)>) -> Result<(IosRow, usize)> {
         let cols = self.ios.as_deref().unwrap_or(&[]);
-        let mut vals = Vec::new();
+        vals.clear();
         let mut pos = 8;
         for (col, ty, desc) in &cols[..ios_read(cols, self.need.as_ref())] {
             match crate::storage::keys::decode_index_value(bytes, &mut pos, ty, *desc) {
@@ -2843,7 +2844,7 @@ impl Decode {
                 None => return Err(internal("an index entry that doesn't decode")),
             }
         }
-        Ok(IosRow { width: self.missing.len(), vals })
+        Ok((IosRow { width: self.missing.len(), vals }, pos))
     }
 
     /// One inline stored column (the caller excludes external and index-only rows).
@@ -3011,6 +3012,8 @@ pub(super) struct LazyBuf {
     /// `ColDir::decoded`'s room for a column block's value it decodes through the row's form
     /// (`ColLazy::decode`).
     col_scratch: std::cell::RefCell<Vec<u8>>,
+    /// `Decode::ios_row`'s values, its room kept from row to row while the part takes them.
+    ios_vals: Vec<(usize, Value)>,
 }
 
 impl LazyBuf {
@@ -3031,6 +3034,7 @@ impl LazyBuf {
             reader: std::cell::RefCell::new(d.toast.clone().map(crate::txn::toast::Reader::new)),
             strings: Strings::default(),
             col_scratch: Default::default(),
+            ios_vals: Vec::new(),
         }
     }
 
@@ -4715,14 +4719,31 @@ fn partial_row(
             }
         }),
         // (An index entry read in place likewise, without the key column a row can carry.)
-        Some(_) if !d.with_key => d.ios_row(v).map(|ios| {
-            let pass = filter_pass(d, &ios);
-            match pass {
-                Some(false) => None,
-                Some(true) if d.stages.is_empty() && pa.row(&ios) => None,
-                _ => Some((ios.into_row(), pass)),
+        Some(_) if !d.with_key => {
+            // (An entry whose columns' bytes are those of the last row the part took, with no
+            // filter or join to tell them apart: the same values, so the same group and counts,
+            // taken again undecoded (`Partials::repeats`: a sorted index's runs of one key).)
+            if d.filter.is_none() && !d.filtered && d.stages.is_empty() && v.get(8..).is_some_and(|b| pa.repeats(b)) && pa.repeat_last() {
+                return Ok(());
             }
-        }),
+            d.ios_row(v, std::mem::take(&mut lazy.ios_vals)).map(|(ios, end)| {
+                let pass = filter_pass(d, &ios);
+                match pass {
+                    Some(false) => None,
+                    Some(true) if d.stages.is_empty() => {
+                        let taken = pa.row(&ios);
+                        pa.note_span(taken && d.filter.is_none() && !d.filtered, &v[8..end]);
+                        if taken {
+                            lazy.ios_vals = ios.vals;
+                            None
+                        } else {
+                            Some((ios.into_row(), pass))
+                        }
+                    }
+                    _ => Some((ios.into_row(), pass)),
+                }
+            })
+        }
         Some(_) => d.row(k, v).map(|row| {
             let pass = filter_pass(d, &row);
             Some((row, pass))

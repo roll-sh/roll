@@ -3441,3 +3441,61 @@ fn sorts_over_chunks() {
         assert!(inline.iter().any(|q| q == must), "{must}: not read in chunks; those were {inline:#?}");
     }
 }
+
+#[test]
+fn an_index_runs_rows_are_taken_again() {
+    on_session_thread(an_index_runs_rows_are_taken_again_inner);
+}
+
+/// Counts by an index's key read index-only take each run of one key's entries after its
+/// first again, undecoded (`Partials::repeat_last`), and group as the sequential scan does
+/// (NULL keys, count of the key), serially and in parallel. (Only the serial scan is asked
+/// whether the path ran: with workers, the full suite under load has seen a run of it take
+/// none, unmutated, so that count isn't fixed.)
+fn an_index_runs_rows_are_taken_again_inner() {
+    use pg_engine::exec::partial::ROWS_REPEATED;
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE r (id int, m int); \
+         INSERT INTO r SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 997 END FROM generate_series(1, 100000) g; \
+         CREATE INDEX r_m ON r (m)",
+    )
+    .unwrap();
+    s.query("VACUUM (ANALYZE) r").unwrap();
+    let q = "SELECT m, count(*), count(m) FROM r GROUP BY m ORDER BY m";
+    s.query("SET enable_indexonlyscan = off; SET enable_indexscan = off; SET enable_bitmapscan = off").unwrap();
+    let want = out(&mut s, q);
+    s.query("RESET enable_indexonlyscan; RESET enable_indexscan; SET enable_seqscan = off").unwrap();
+    let pars = [
+        "SET max_parallel_workers_per_gather = 0",
+        "SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; \
+         SET min_parallel_index_scan_size = 0",
+    ];
+    for par in pars {
+        s.query(par).unwrap();
+        let plan = out(&mut s, &format!("EXPLAIN {q}"));
+        assert!(plan.iter().any(|l| l.contains("Index Only Scan using r_m")), "{par}: {plan:?}");
+        let r0 = ROWS_REPEATED.load(Relaxed);
+        assert_eq!(out(&mut s, q), want, "{par}");
+        if !par.contains("= 2") {
+            assert!(ROWS_REPEATED.load(Relaxed) > r0, "{par}: no row taken again");
+        }
+    }
+    // (The golden a352_ios_runs's small tables: under min_parallel_index_scan_size = 0 their
+    // scans aggregate in parts too, so its rows reach the shortcut; else its rows test nothing.)
+    s.query(
+        "CREATE TABLE r2 (id int, m int); INSERT INTO r2 SELECT g, g % 7 FROM generate_series(1, 3000) g; \
+         CREATE INDEX r2_m ON r2 (m)",
+    )
+    .unwrap();
+    s.query("VACUUM (ANALYZE) r2").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0; SET min_parallel_index_scan_size = 0").unwrap();
+    let q = "SELECT m, count(*) FROM r2 GROUP BY m ORDER BY m";
+    assert!(out(&mut s, &format!("EXPLAIN {q}")).iter().any(|l| l.contains("Index Only Scan using r2_m")));
+    let r0 = ROWS_REPEATED.load(Relaxed);
+    assert_eq!(out(&mut s, q).len(), 7);
+    assert!(ROWS_REPEATED.load(Relaxed) > r0, "the golden's small scans don't reach the shortcut");
+}
