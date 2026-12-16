@@ -3,6 +3,9 @@
 //! protocol over a real WebSocket, the bot reporting with its turn's own token).
 
 mod common;
+#[path = "common/instances.rs"]
+mod instances;
+use instances::Instances;
 
 use agent_proto::{Command, DaemonFrame, Entity, ProviderId, ProviderInfo, RelayFrame, Reply, Stamped};
 use axum::http::StatusCode;
@@ -25,9 +28,13 @@ const A: Option<&str> = Some("root");
 struct Reach {
     by_user: Mutex<BTreeMap<String, Orgs>>,
     owner_user: Mutex<BTreeMap<String, String>>,
+    own_machines_only: AtomicBool,
 }
 
 impl OrgReach for Reach {
+    fn member_machines(&self, _: &str) -> Result<Option<bool>, String> {
+        Ok(Some(!self.own_machines_only.load(Ordering::Relaxed)))
+    }
     fn orgs(&self, user: &str) -> Result<Orgs, String> {
         Ok(self.by_user.lock().unwrap().get(user).cloned().unwrap_or_default())
     }
@@ -60,7 +67,10 @@ struct World {
 }
 
 async fn world() -> World {
-    let a = app(A);
+    world_in(app(A)).await
+}
+
+async fn world_in(a: App) -> World {
     let reach = Arc::new(Reach::default());
     let acme = a.code.create_org_owner("acme", "Acme", false).unwrap();
     let mut ids = BTreeMap::new();
@@ -1008,6 +1018,139 @@ async fn a_bot_with_no_repo_still_answers_its_chat() {
     let (_, thread, prompt, branch, _) = started(&home.nth("bot.start", 2).await);
     assert_eq!(thread, None, "a new conversation, in a checkout");
     assert!(branch.starts_with("bot/rev/") && !prompt.contains("No repo in this chat") && prompt.contains("I talk, plan"), "{branch}: {prompt}");
+}
+
+/// A denied checkout must neither copy code onto the person's machine nor prevent a reply.
+#[tokio::test]
+async fn a_chat_still_works_when_the_org_forbids_a_local_checkout() {
+    let w = world().await;
+    w.reach.own_machines_only.store(true, Ordering::Relaxed);
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let ana = w.plan_on(&w.a.serve().await, "ana").await;
+    let (s, v) = w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "credential": "inherit" })), A).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (chat, first) = w.say("ana", "What can you do?", "no-clone").await;
+    let Command::BotStart { project, branch, lead, prompt, mcp, .. } = ana.nth("bot.start", 1).await.1 else { unreachable!() };
+    assert!(lead && project.is_none() && branch.is_empty() && ana.sent("project.add").is_empty());
+    assert!(prompt.contains("no usable checkout of acme/web"), "{prompt}");
+    let token = mcp.headers["Authorization"].strip_prefix("Bearer ").unwrap();
+    assert_eq!(w.report(&chat, token, json!({ "status": "done", "summary": "I can use the tools." })).await, StatusCode::NO_CONTENT);
+    ana.finish("thr_bot1", 1, "completed");
+    w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
+}
+
+/// A bot sees its own admin's sandboxes while they chat. Only that person can commit a precise
+/// operation, once, and the card records what happened even after the turn has finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_changes_in_chat_are_the_persons_decision() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend, Size};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.sizes = Some(vec![Size::new("desk", 2, 4, 10)]);
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let home = Home::start(&w, &w.a.serve().await).await;
+    let base = "/v1/code/agents/acme/sandboxes";
+    let standing = w.token("acme", "agent:rev").await;
+    assert_eq!(w.a.req("GET", base, None, Some(&standing)).await.0, StatusCode::FORBIDDEN);
+    w.admin("ana", true);
+    let (chat, first) = w.say("ana", "Help me with sandboxes", "boxes").await;
+    let (_, _, prompt, _, token) = started(&home.nth("bot.start", 1).await);
+    assert!(prompt.contains("list_agent_sandboxes"));
+    let t = Some(token.as_str());
+    let (s, list) = w.a.req("GET", base, None, t).await;
+    assert_eq!((s, list["sizes"][0]["name"].as_str()), (StatusCode::OK, Some("desk")), "{list}");
+    assert_eq!(w.a.req("GET", &format!("{base}/usage"), None, t).await.0, StatusCode::OK);
+    assert_eq!(w.a.req("GET", "/v1/code/agents/ana/sandboxes", None, t).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.a.req("POST", "/v1/code/agents/acme/machines", Some(json!({"name": "no"})), t).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.a.req("POST", base, Some(json!({"env": {"TOKEN": "never saved"}})), t).await.0, StatusCode::BAD_REQUEST);
+    let answer = |r: &Value| format!("/v1/code/agents/acme/bots/requests/{}/answer", r["approval"]["id"].as_str().unwrap());
+    let approve = || Some(json!({"option": "approve"}));
+    let decide = async |path: &str| w.as_person("ana", "POST", path, approve()).await;
+    let (_, stale) = w.a.req("POST", base, Some(json!({"name": "Expired", "size": "desk"})), t).await;
+    let request = &stale["approval"];
+    assert!(request["deadline"].as_i64().is_some_and(|d| d > code_control::db::now()));
+    w.a.code.db.sql().execute("UPDATE bot_requests SET deadline = 1 WHERE id = ?", [request["id"].as_str().unwrap()]).unwrap();
+    assert_eq!(decide(&answer(&stale)).await.0, StatusCode::GONE);
+    assert_eq!(w.a.req("GET", base, None, A).await.1["sandboxes"], json!([]));
+    let new = || Some(json!({"name": "Work", "size": "desk"}));
+    let (s, v) = w.a.req("POST", base, new(), t).await;
+    assert_eq!((s, v["approval"]["sandbox"].as_str()), (StatusCode::ACCEPTED, Some("create")), "{v}");
+    assert!(v["approval"]["body"].as_str().unwrap().contains("/hour running"));
+    let path = answer(&v);
+    assert_eq!(answer(&w.a.req("POST", base, new(), t).await.1), path);
+    assert_eq!(w.a.req("POST", &path, approve(), t).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.as_person("bo", "POST", &path, approve()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.as_person("ana", "POST", &path, Some(json!({"text": "yes"}))).await.0, StatusCode::BAD_REQUEST);
+    w.admin("ana", false);
+    assert_eq!(w.a.req("GET", base, None, t).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(decide(&path).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.a.req("GET", base, None, A).await.1["sandboxes"], json!([]));
+    w.admin("ana", true);
+    let (a, b) = tokio::join!(decide(&path), decide(&path));
+    let ((s, v), (again, _)) = if a.0 == StatusCode::OK { (a, b) } else { (b, a) };
+    assert_eq!((s, again), (StatusCode::OK, StatusCode::CONFLICT), "{v}");
+    let id = v["answer"]["sandbox"]["id"].as_str().unwrap().to_string();
+    let wait = async |status: &str| {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let (_, rows) = w.a.req("GET", base, None, t).await;
+                let row = &rows["sandboxes"][0];
+                assert_eq!(row["id"], id, "{rows}");
+                assert_eq!(rows["sandboxes"].as_array().unwrap().len(), 1);
+                assert!(row.get("secrets_by").is_none() && row.get("account").is_none());
+                if row["status"] == status { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap()
+    };
+    wait("running").await;
+    let propose = async |suffix: &str| {
+        let method = if suffix.is_empty() { "DELETE" } else { "POST" };
+        let (s, r) = w.a.req(method, &format!("{base}/{id}{suffix}"), None, t).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{r}");
+        answer(&r)
+    };
+    let stop = propose("/stop").await;
+    assert_eq!(decide(&stop).await.0, StatusCode::OK);
+    wait("stopped").await;
+    let start = propose("/start").await;
+    assert_eq!(decide(&start).await.0, StatusCode::OK);
+    wait("running").await;
+    instances.1.store(1, Ordering::Relaxed);
+    let update = propose("/update").await;
+    instances.1.store(2, Ordering::Relaxed);
+    let (s, v) = decide(&update).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["answer"]["sandbox"]["error"].is_string(), "{v}");
+    assert_eq!(instances.0.lock()[&id].2, "image-v1");
+    let delete = propose("").await;
+    assert_eq!(w.as_person("ana", "POST", &delete, Some(json!({"option": "decline"}))).await.0, StatusCode::OK);
+    wait("running").await;
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Ready." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.turn_until("ana", &first, "the bot finished", |t| t["state"] == "done").await;
+    assert!(!w.a.req("GET", base, None, t).await.0.is_success());
+    let (_, second) = w.say("ana", "Apply the latest image then remove it", "boxes2").await;
+    let (_, _, _, _, next) = started(&home.nth("bot.start", 2).await);
+    let post = async |method: &str, suffix: &str| answer(&w.a.req(method, &format!("{base}/{id}{suffix}"), None, Some(&next)).await.1);
+    let update = post("POST", "/update").await;
+    let (_, v) = decide(&update).await;
+    assert!(v["answer"]["sandbox"]["error"].is_null(), "{v}");
+    assert_eq!(instances.0.lock()[&id].2, "image-v3");
+    let delete = post("DELETE", "").await;
+    assert_eq!(w.report(&chat, &next, json!({ "status": "done", "summary": "Waiting for your decision." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 2, "completed");
+    w.turn_until("ana", &second, "approval outlives the turn", |t| t["state"] == "done").await;
+    let (s, v) = decide(&delete).await;
+    assert_eq!((s, v["answer"]["sandbox"]["status"].as_str()), (StatusCode::OK, Some("deleted")), "{v}");
+    assert!(instances.0.lock().is_empty());
 }
 
 /// A report asking for input ends the run. Answering its question starts exactly one more
@@ -3235,11 +3378,23 @@ async fn a_manager_runs_its_team_from_its_chat() {
     let (_, list) = w.a.req("GET", "/v1/code/agents/acme/bots", None, A).await;
     let lead = list.as_array().unwrap().iter().find(|b| b["handle"] == "lead").unwrap();
     assert_eq!(lead["team"], json!(["rev"]), "{list}");
-    // Ana asks the lead, in its chat.
+    // In Ana's own chat the manager can also work on its branch. The goal it leads below
+    // is a separate planning session, with no checkout or ability to push.
     w.as_person("ana", "POST", "/v1/code/agents/acme/bots/lead/chat", Some(json!({ "message": "ship SSO in acme/web", "key": "sso" }))).await;
-    let (prompt, token) = lead_started(&home.nth("bot.start", 1).await);
+    let (_, _, prompt, branch, token) = started(&home.nth("bot.start", 1).await);
+    assert!(branch.starts_with("bot/lead/"), "{branch}");
     assert!(prompt.contains("## Your team") && prompt.contains("- @rev") && prompt.contains("`delegate_work` it to yourself"), "{prompt}");
     let t = Some(token.as_str());
+    let files = json!({"login.md": {"content": "SSO\n"}});
+    let change = json!({"title": "Login guide", "message": "Login guide", "files": files});
+    let (s, v) = w.a.req("POST", "/v1/code/repos/acme/web/changes", Some(change.clone()), t).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let land = format!("/v1/code/changes/{}/land", v["id"].as_str().unwrap());
+    assert_eq!(w.a.req("POST", &land, Some(json!({})), t).await.1["code"], "bot_land");
+    w.set("ana", RepoPermission::Read);
+    assert_eq!(w.a.req("POST", "/v1/code/repos/acme/web/changes", Some(change), t).await.0, StatusCode::FORBIDDEN);
+    let (_, effective) = w.a.req("GET", "/v1/code/agents/acme/bots/lead/access", None, t).await;
+    assert_eq!(effective, json!([{ "repo": "acme/web", "level": "read" }]));
     // A bot it makes while Ana (an admin) waits reports to it.
     w.admin("ana", true);
     let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "ivy" })), t).await;

@@ -906,7 +906,7 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
   threads, so agents can orchestrate agents without being able to reach past a thread's work
   (`code-control/src/agents/policy.rs`, one function for the routes and the MCP tools that
   replay them):
-  - Agents may start threads (`ask` or `auto_edit` only, never `full_access`), configure them
+  - Agents may start threads (`auto_edit` by default, or `ask`), configure them
     (modes only go down: `ask` < `auto_edit` < `full_access`, `plan` < `default`, against the
     thread as the relay mirrors it), fork, message, interrupt, archive and publish them, and read
     their state, diffs, status and files inside a project.
@@ -915,7 +915,8 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
     and questions (an agent could approve itself), adding, changing (`project.update`,
     `project.pull`) or removing projects (also `POST …/projects`), deleting threads, rollbacks and
     `provider.refresh` need `Code::manages`, as do adding, renaming or revoking machines,
-    sandboxes and shares.
+    sandboxes and shares. In an admin's direct signed-in chat the bot can read sandbox status
+    and costs, and put a proposed change to that admin. It never approves its own request.
   - Why the relay and not the daemon: agent tokens are the relay's idea (the daemon sees only a
     `by`), and the relay is the one place every command passes. Delegated subagents (the
     daemon's orchestrator MCP) already only narrow modes.
@@ -1694,6 +1695,11 @@ work: it sleeps when idle and wakes when an agent needs it ("Sleep and wake" bel
 from the first time its daemon connects: a sandbox that never reaches roll is never billed. Code:
 `code-control/src/agents/sandbox/`; routes: docs/code/http-api.md, "Sandboxes".
 
+- **From a bot chat.** A bot in the owner's or admin's signed-in chat can inspect the owner's
+  sandboxes, rates and usage. Creating, starting, stopping, updating or deleting one requires a
+  decision on the specific card in that person's chat. It expires in ten minutes. The operation
+  rechecks the owner, target, image and price, then records the result on the card. Only name
+  and size can be proposed when creating a sandbox. Credentials stay in the dashboard.
 - **Updating a sandbox.** A stopped sandbox takes the current image automatically on its next
   cold start. A running or sleeping one keeps its image until you choose **Update** in its
   settings or its ⋯ menu, or run `roll agent machine --owner acme update <name-or-id>`.

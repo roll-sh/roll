@@ -25,7 +25,7 @@ export function answerError(e: unknown): string {
     const code = (e.body as { code?: string } | null)?.code;
     // The server's own words say what to do: answer again once the home is back, or that it's gone.
     if (code === "home_offline" || code === "not_sent" || code === "home_gone" || code === "bad_option") return e.message;
-    if (e.status === 409) return "Someone answered it already.";
+    if (code === "answered") return "Someone answered it already.";
     if (e.status === 410) return "It expired before it was answered.";
     if (e.status === 404) return "It isn't yours to answer any more.";
   }
@@ -58,6 +58,19 @@ export function answerText(r: BotRequest) {
   return [label, r.answer?.text].filter(Boolean).join(": ");
 }
 
+/** Sandbox decisions act on the machine directly. Show the observed state, including failures. */
+export function sandboxOutcome(r: BotRequest): string | null {
+  if (!r.sandbox || r.state === "open") return null;
+  if (r.state === "expired") return "Expired. No change was made.";
+  if (r.state === "withdrawn") return "Request withdrawn.";
+  if (r.answer?.option !== "approve") return "Declined. No change was made.";
+  const result = r.answer.sandbox;
+  if (result?.error) return result.error;
+  if (!result?.status) return "Approved. Check the sandbox for its current status.";
+  const status = result.image_pending ? "image update in progress" : result.status.replaceAll("_", " ");
+  return [r.sandbox === "create" && result.id, `${status} at approval`].filter(Boolean).join(" · ");
+}
+
 /** A receipt for these exact words, including the follow-up for a report question. */
 export function confirmedAnswer(requests: readonly BotRequest[] | undefined, id: string, text: string) {
   const saved = requests?.find((r) => r.id === id);
@@ -76,7 +89,7 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
     setError(null);
     try {
       const saved = await submitAnswer(owner, r, option ? { option, text: words } : { text: words });
-      onAnswered(words && option ? `${said}: “${words}”` : said, saved);
+      onAnswered(sandboxOutcome(saved) ?? (words && option ? `${said}: “${words}”` : said), saved);
     } catch (e) {
       onFailed?.();
       setError(answerError(e));
@@ -84,7 +97,7 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
     }
   };
   const onKey = (e: KeyboardEvent<HTMLElement>) => {
-    if (e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (r.sandbox || e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;
     const n = Number(e.key);
     const o = Number.isInteger(n) && n >= 1 ? r.options[n - 1] : undefined;
     if (!o) return;
@@ -102,6 +115,13 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
  */
 export function RequestWords({ request: r, handle, owner, size = "card" }: { request: BotRequest; handle: string; owner?: string; size?: "card" | "inline" }) {
   const head = size === "card" ? "text-[14px] leading-snug" : "text-[13.5px]";
+  if (r.sandbox)
+    return (
+      <>
+        <p className={`${head} font-medium text-pretty wrap-anywhere text-fg`}>{r.title}</p>
+        <p className="mt-1 text-[13px] leading-relaxed whitespace-pre-line text-muted">{r.body}</p>
+      </>
+    );
   const m = manageOf(r);
   if (m)
     return (
@@ -159,23 +179,23 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
   const r = x.request;
   const h = size === "card" ? "h-8 px-3" : "h-7 px-2.5";
   // A bot's change to bots is a yes or a no: Approve is the one press, and Decline ends nothing.
-  const manage = !!manageOf(r);
+  const manage = !!manageOf(r) || !!r.sandbox;
   const approval = r.kind === "approval" && !manage;
   const button = (o: BotRequest["options"][number], i: number) => {
-    const stop = approval && o.id === "cancel";
+    const stop = (approval && o.id === "cancel") || (r.sandbox === "delete" && o.id === "approve");
     return (
       <button
         key={o.id}
         type="button"
         disabled={x.busy !== null}
         onClick={() => void x.answer(o.id, o.label)}
-        title={approval && o.id === "decline" ? "It doesn't run this, and tries another way" : stop ? "It doesn't run this, and its turn ends" : undefined}
+        title={approval && o.id === "decline" ? "It doesn't run this, and tries another way" : approval && stop ? "It doesn't run this, and its turn ends" : undefined}
         className={`inline-flex ${h} items-center gap-2 rounded-lg text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 max-sm:min-h-9 ${
-          o.primary || (manage && o.id === "approve") ? "bg-fg text-bg hover:opacity-90" : stop ? "border border-danger/40 text-danger hover:border-danger/70" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
+          stop ? "border border-danger/40 text-danger hover:border-danger/70" : o.primary || (manage && o.id === "approve") ? "bg-fg text-bg hover:opacity-90" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
         }`}
       >
         {x.busy === o.id ? <Busy on>{o.label}…</Busy> : o.label}
-        {keys && r.options.length > 1 && i < 9 && (
+        {keys && !r.sandbox && r.options.length > 1 && i < 9 && (
           <kbd aria-hidden className={`hidden font-mono text-[10.5px] font-normal opacity-0 transition-opacity duration-150 group-focus-within/card:opacity-60 sm:inline ${o.primary ? "text-bg" : "text-subtle"}`}>
             {i + 1}
           </kbd>
@@ -208,7 +228,7 @@ export function DenialNote({ request: r }: { request: BotRequest }) {
 export function RequestWordsBox({ answering: x, handle, className = "" }: { answering: Answering; handle: string; className?: string }) {
   const r = x.request;
   // A yes or a no to a bot's change to bots takes no words.
-  if (manageOf(r))
+  if (manageOf(r) || r.sandbox)
     return x.error ? (
       <p role="alert" className="mt-2 text-[12px] text-danger">
         {x.error}

@@ -188,11 +188,11 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
   const page = p.form === "page";
   const goal = useGoalLine(b);
   return (
-    <header className="relative shrink-0 border-b border-line" style={{ ["--tint" as string]: colorVars(color).fill }}>
+    <header className="@container relative shrink-0 border-b border-line" style={{ ["--tint" as string]: colorVars(color).fill }}>
       {/* A hint of its colour behind its head. */}
       <span aria-hidden className="pointer-events-none absolute inset-0 bg-[color-mix(in_oklab,var(--tint)_6%,transparent)]" />
-      <div className={`relative flex min-h-14 items-center gap-3 py-2 pr-2 ${page ? "pl-4 sm:pl-5" : "pl-4"}`}>
-        <button type="button" onClick={() => p.onPane(p.pane === "profile" ? "chat" : "profile")} aria-label={`${b.display_name}'s profile`} className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+      <div className={`relative flex min-h-14 items-center gap-1 py-2 pr-2 ${page ? "pl-4 sm:pl-5" : "pl-4"}`}>
+        <button type="button" onClick={() => p.onPane(p.pane === "profile" ? "chat" : "profile")} aria-label={`${b.display_name}'s profile`} className="mr-2 shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
           <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={page ? 34 : 32} state={r.state} activity={r.activity} asleep={r.asleep} look />
         </button>
         <div className="min-w-0 flex-1">
@@ -226,12 +226,6 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
                 {b.state === "active" ? "Pause" : "Resume"}
               </MenuItem>
             )}
-            {p.form === "dock" && p.onExpand && (
-              <MenuItem onClick={() => p.onExpand?.()}>
-                <Maximize2 className="size-3.5" />
-                Open full view
-              </MenuItem>
-            )}
             {(admin || mineToo) && (
               <>
                 <MenuSeparator />
@@ -253,6 +247,11 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
             )}
           </MenuPopup>
         </Menu>
+        {p.onExpand && (
+          <button type="button" onClick={p.onExpand} aria-label="Open full view" title="Open full view" className={icon}>
+            <Maximize2 className="size-4" />
+          </button>
+        )}
         {p.onShrink && (
           <button type="button" onClick={p.onShrink} aria-label="Shrink" title="Back into the panel beside the page" className={icon}>
             <Minimize2 className="size-4" />
@@ -275,7 +274,7 @@ function ModelChip({ bot: b, ctx, edits, onChanged, narrow }: { bot: BotRow; ctx
   const home = homes?.find((h) => sameHome(h.home, b.home));
   const models = home?.providers.find((x) => x.id === b.provider)?.models ?? [];
   const value = b.model ?? models.find((m) => m.default)?.id ?? null;
-  const chip = `inline-flex h-7 min-w-0 shrink items-center gap-1 rounded-full border border-line-2 px-2.5 text-[12px] text-muted transition-colors duration-150 ${narrow ? "max-w-[112px] max-sm:hidden" : "max-w-[180px] max-sm:hidden"}`;
+  const chip = `mr-1 inline-flex h-7 min-w-0 shrink items-center gap-1 rounded-full border border-line-2 px-2.5 text-[12px] text-muted transition-colors duration-150 @max-[440px]:hidden ${narrow ? "max-w-[140px]" : "max-w-[180px]"}`;
   if (!edits || models.length < 2)
     return (
       <span className={chip} title={`Model: ${label}`}>
@@ -379,7 +378,7 @@ export function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; c
   const label = c.question ? `Reply to ${b.display_name}` : `Message ${b.display_name}`;
   const placeholder = off ? (b.estop || ctx?.settings.estop ? "Stopped" : "Paused") : (c.pause ?? (going && !c.question ? "Tell it something while it works" : label));
   const plan = chat && going ? planOf(chat) : [];
-  const column = form === "page" ? "max-w-[760px] px-4 sm:px-6" : "max-w-[760px] px-4";
+  const column = form === "page" ? "max-w-[960px] px-4 sm:px-6" : "px-4";
   const ctxChat: ChatContext | null = chat
     ? {
         owner: b.owner,

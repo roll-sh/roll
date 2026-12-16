@@ -974,6 +974,27 @@ body {
   font-weight: 600;
   background: var(--panel-2);
 }
+/* Chat answers sit in a narrow column. Let the table size columns by whole words.
+   The Markdown renderer already wraps it in its own horizontal scroll area. */
+.bot-transcript .markdown {
+  font-size: 14px;
+}
+.bot-transcript .markdown table {
+  display: table;
+  width: 100%;
+  overflow-wrap: normal;
+  line-height: 1.5;
+  text-align: left;
+}
+.bot-transcript .markdown :is(th, td) {
+  min-width: 5.5rem;
+  padding: 0.55em 0.65em;
+  border-color: var(--line-2);
+  vertical-align: top;
+}
+.bot-transcript .markdown table :is(code, a) {
+  overflow-wrap: anywhere;
+}
 .markdown img {
   max-width: 100%;
   border-radius: 8px;
