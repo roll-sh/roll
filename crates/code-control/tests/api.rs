@@ -428,7 +428,7 @@ async fn changes_and_work() {
     // Its title, draft and labels as they change, kept on its timeline with closing and reopening.
     let title = c["title"].clone();
     a.ok("PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "title": "Fix login properly", "draft": true, "labels": ["bug"] }))).await;
-    a.ok("PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "draft": false, "labels": [] }))).await;
+    a.ok("PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "title": title, "draft": false, "labels": [] }))).await;
     let c = a.ok("POST", &format!("/v1/code/changes/{cid}/close"), None).await;
     assert_eq!(c["state"], "closed");
     assert!(c["ended_at"].is_i64(), "{c}");
@@ -441,10 +441,10 @@ async fn changes_and_work() {
     a.ok("POST", &format!("/v1/code/changes/{cid}/close"), None).await;
     let events = a.ok("GET", &format!("/v1/code/changes/{cid}/events"), None).await;
     let kinds: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["renamed", "draft", "labeled", "ready", "unlabeled", "closed", "reopened", "closed"], "{events}");
+    assert_eq!(kinds, ["renamed", "draft", "labeled", "renamed", "ready", "unlabeled", "closed", "reopened", "closed"], "{events}");
     assert_eq!((&events[0]["data"]["from"], &events[0]["data"]["to"], &events[2]["data"]["label"]), (&title, &json!("Fix login properly"), &json!("bug")), "{events}");
     assert!(events[0].get("by").is_none(), "the admin is nobody: {events}");
-    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{cid}/events?after=7"), None).await.as_array().unwrap().len(), 1);
+    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{cid}/events?after=7"), None).await.as_array().unwrap().len(), 2);
 
     let open = a.ok("GET", &format!("{p}/changes?state=landed"), None).await;
     assert_eq!(open.as_array().unwrap().len(), 1);

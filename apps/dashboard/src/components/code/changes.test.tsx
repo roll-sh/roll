@@ -270,6 +270,8 @@ describe("CodeChange: the conversation's timeline", () => {
       { revision: 1, base: "cs_base000000", head: "cs_one", created_at: T0 },
     ]);
     api.reviews.mockResolvedValue([review({ reviewer: user("ada"), verdict: "request_changes", revision: 1, created_at: T0 + 100 })]);
+    // What else happened, by whom: a label added between the review and the push.
+    api.changeEvents.mockResolvedValue([{ seq: 1, kind: "labeled", at: T0 + 150, by: "grace", data: { label: "bug" } }]);
     api.compareTrees.mockResolvedValue({ base: "cs_one", head: "cs_head000000", merge_base: null, merge_base_missing: null, behind: 0, changesets: [], changesets_truncated: false, files: [fileDiff({ path: "src/pushed.ts" })], files_total: 1, files_truncated: false });
     const { u } = await openChange();
     const conv = screen.getByRole("region", { name: "Conversation" });
@@ -277,8 +279,12 @@ describe("CodeChange: the conversation's timeline", () => {
     const push = await within(conv).findByText(/pushed revision 2/);
     expect(push.closest("div")).toHaveTextContent(/^grace pushed revision 2/);
     const asked = within(conv).getByText(/requested changes/);
-    // The review came before the push.
+    // The review came before the push, and the label between them.
     expect(asked.compareDocumentPosition(push) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const label = within(conv).getByText(/added the label/);
+    expect(label.closest("div")).toHaveTextContent("grace added the label bug");
+    expect(asked.compareDocumentPosition(label) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(label.compareDocumentPosition(push) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     await u.click(within(conv).getByRole("button", { name: "Show its changes" }));
     expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_one", "cs_head000000");
     expect(await screen.findByText("src/pushed.ts")).toBeInTheDocument();
