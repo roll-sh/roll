@@ -789,7 +789,7 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `stop_preview` | answers as `DELETE /preview` does; destructive hint; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `list_agent_machines` | the owner's machines with `online`; another owner "not found" | `mcp.rs::agent_tools_drive_a_machine_like_their_routes` |
 | `list_agent_threads` | threads of a machine (by name) with their machine and project name, its projects (threads or not) with the repo each clones, and the pending requests | `mcp.rs::agent_tools_drive_a_machine_like_their_routes` |
-| `create_agent_thread` | `thread.create` (provider, prompt, worktree) sent with the given id and the agent as `by`; the daemon's reply | `mcp.rs::agent_tools_drive_a_machine_like_their_routes` |
+| `create_agent_thread` | an agent starts with `auto_edit` by default, an explicit `full_access` is refused and the command carries the provider, prompt, worktree, ID and caller | `mcp.rs::agent_tools_drive_a_machine_like_their_routes`, `routes.rs::agents_routes_follow_the_auth_matrix` |
 | `send_agent_message` | `message.send` (steer) with a fresh id; an unknown machine name "not found" | `mcp.rs::agent_tools_drive_a_machine_like_their_routes` |
 | `respond_agent_request` | a decision with a message, answers; neither is a failure | `mcp.rs::agent_tools_drive_a_machine_like_their_routes` |
 | `interrupt_agent_thread` | `run.interrupt`; the daemon's `conflict` is a result, not a failure; another owner "not allowed", anonymous "needs a token", nothing sent | `mcp.rs::agent_tools_drive_a_machine_like_their_routes` |
@@ -811,7 +811,7 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `get_agent_automation_catalog` | same JSON as `GET …/automations/catalog` | `mcp.rs::automation_tools_map_onto_their_routes` |
 | `test_agent_automation` | same JSON as `POST …/automations/test` for the spec and event | `mcp.rs::automation_tools_map_onto_their_routes` |
 | `list_agent_sandboxes` | same JSON as `GET …/sandboxes` | `mcp.rs::automation_tools_map_onto_their_routes` |
-| `create_agent_sandbox` | an invalid size reaches the route and is refused | `mcp.rs::automation_tools_map_onto_their_routes` |
+| `create_agent_sandbox` | an explicit size is required and an invalid one reaches the route and is refused | `mcp.rs::automation_tools_map_onto_their_routes` |
 | `start_agent_sandbox` | an unknown sandbox answers as the route does | `mcp.rs::automation_tools_map_onto_their_routes` |
 | `update_agent_sandbox` | an unknown sandbox answers as the route does | `mcp.rs::automation_tools_map_onto_their_routes` |
 | `delete_agent_sandbox` | an unknown sandbox answers as the route does | `mcp.rs::automation_tools_map_onto_their_routes` |
