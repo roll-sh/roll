@@ -3,6 +3,7 @@ import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-re
 import { ChangeChecks } from "@/components/code/ci-runs";
 import { Markdown } from "@/components/code/markdown";
 import { DiffViewer } from "@/components/code/diff";
+import { LinkedIssue } from "@/components/code/linked-issue";
 import { DiffParts, showRevision, Truncated, usePart, usePick, useRevisions } from "@/components/code/revisions";
 import { timelineItems } from "@/components/code/timeline";
 import { changeEvents } from "@/lib/change-timeline";
@@ -266,7 +267,9 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
       {c.work_item && (
         <section>
           <h2 className="text-[13px] font-semibold">Issue</h2>
-          <p className="mt-2 font-mono text-[12px] text-muted">{c.work_item}</p>
+          <p className="mt-2 min-w-0">
+            <LinkedIssue id={c.work_item} repo={c.repo} />
+          </p>
         </section>
       )}
     </aside>

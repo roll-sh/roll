@@ -2441,6 +2441,8 @@ export function createCodeApi(
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>
       call<WorkItem | null>("POST", `${rp(repo)}/work/claim`, { agent, ...opts }),
     workItem: (repo: string, number: number) => call<WorkItem>("GET", `${rp(repo)}/work/${number}`),
+    /** An issue by its id (`wi_…`): a pull request's linked issue. */
+    workById: (id: string) => call<WorkItem>("GET", wk(id)),
     updateWork: (id: string, patch: Partial<WorkInput> & { state?: WorkState; duplicate_of?: number | null }) => call<WorkItem>("PATCH", wk(id), patch),
     /** Every issue this one waits on, done or not (readers). */
     blockers: (id: string) => call<{ blocked_by: WorkRef[] }>("GET", `${wk(id)}/blockers`),
