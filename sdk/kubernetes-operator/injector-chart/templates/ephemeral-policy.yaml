@@ -1,0 +1,45 @@
+{{- if .Values.ephemeralContainersPolicy.enabled }}
+{{- $name := include "roll-secrets-injector.name" . }}
+# Off by default (ephemeralContainersPolicy.enabled). Anyone allowed to update pods/ephemeralcontainers
+# can add a container to a running pod, and one that mounts the injector's volumes reads the
+# agent's token (and so every value the agent can read) and its files, whatever the pod's
+# `containers` annotation says; the injector never sees it (it admits pods when they're made). Treat
+# that permission as you treat pods/exec. This policy refuses an ephemeral container that mounts
+# the injector's volumes or targets the agent's container (sharing its processes). One that
+# targets an app container the agent serves reaches what that container can, as exec into it would.
+# Containers already in the pod aren't checked again.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}-ephemeral-containers
+  labels: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [pods/ephemeralcontainers]
+  variables:
+    - name: before
+      expression: oldObject.spec.?ephemeralContainers.orValue([]).map(c, c.name)
+    - name: added
+      expression: object.spec.?ephemeralContainers.orValue([]).filter(c, !(c.name in variables.before))
+  validations:
+    - expression: >-
+        variables.added.all(c, c.?volumeMounts.orValue([]).all(m,
+          !(m.name in ['roll-secrets-agent', 'roll-secrets-oidc', 'roll-secrets-template'])))
+      message: an ephemeral container may not mount the roll secrets agent's volumes (roll-secrets-agent, roll-secrets-oidc, roll-secrets-template)
+    - expression: variables.added.all(c, c.?targetContainerName.orValue('') != 'roll-secrets-agent')
+      message: an ephemeral container may not target the roll secrets agent's container
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}-ephemeral-containers
+  labels: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}-ephemeral-containers
+  validationActions: [Deny]
+{{- end }}

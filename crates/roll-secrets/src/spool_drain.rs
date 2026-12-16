@@ -134,7 +134,8 @@ impl Secrets {
     /// What its nodes hadn't merged is reported as a gap: a `retired` break per node (health's
     /// `spool_broken`, and an `audit.spool_gap` row where the node's batches went), and an
     /// `audit.spool_retire` row in every project's log. Merging goes on: a batch that turns up
-    /// later is merged then. roll-access's spool is retired with it.
+    /// later is merged then. roll-access's spool is retired with it unless its own merges are
+    /// recent (the answer's `access` says so: `"retired": false` and why).
     pub fn retire_region(&self, region: &str, caller: &Caller) -> Result<Value> {
         if !caller.grants.everything() || caller.principal != "operator" {
             return Err(Error::Forbidden("retiring a region's spool is the operator's".into()));
