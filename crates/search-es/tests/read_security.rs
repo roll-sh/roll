@@ -1684,6 +1684,118 @@ async fn an_aggregation_that_reads_the_source_reads_it_as_its_reader_may() {
     }
 }
 
+/// Review 6 of #2796, M1 to M3, L1 and L2: what a role's field security hides stays hidden
+/// through a `flattened` field's keys, a field alias, an index filter and a mapped runtime
+/// field's script. Each row is what Elasticsearch 9.5.5 answers (the review's runs).
+#[tokio::test]
+async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() {
+    let c = Cluster::in_memory("fls-r6").await;
+    set_up(&c, &[
+        (
+            "PUT",
+            "/fr6",
+            r#"{"settings":{"number_of_shards":1},"mappings":{"runtime":{"rt_pub":{"type":"keyword","script":"if (doc['secret'].size() > 0) { emit(doc['secret'].value) }"}},"properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},"docid":{"type":"keyword"},"tag":{"type":"keyword"},"secret":{"type":"keyword","store":true},"secret_n":{"type":"long"},"flat":{"type":"flattened"},"pub_alias":{"type":"alias","path":"secret"},"pub_n":{"type":"alias","path":"secret_n"}}}}"#,
+        ),
+        ("PUT", "/fr6/_doc/1?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","event":{"category":"process"},"docid":"v1","tag":"t1","secret":"fieldcanary1","secret_n":42424201,"flat":{"k":"fieldcanaryflat","o":"open"}}"#),
+        ("PUT", "/fr6/_doc/2?refresh=true", r#"{"@timestamp":"2026-01-02T00:00:00Z","event":{"category":"process"},"docid":"v2","tag":"t2","secret":"fieldcanary2","secret_n":42424202,"flat":{"k":"other","o":"open"}}"#),
+        // An exception on the hidden fields and on one key; an exception on every key.
+        ("PUT", "/_security/role/r6x", r#"{"indices":[{"names":["fr6"],"privileges":["read"],"field_security":{"grant":["*"],"except":["secret*","flat.k"]}}]}"#),
+        ("PUT", "/_security/role/r6s", r#"{"indices":[{"names":["fr6"],"privileges":["read"],"field_security":{"grant":["*"],"except":["flat.*"]}}]}"#),
+        ("PUT", "/_security/user/r6x", r#"{"password":"r6x-password-1","roles":["r6x"]}"#),
+        ("PUT", "/_security/user/r6s", r#"{"password":"r6s-password-1","roles":["r6s"]}"#),
+    ])
+    .await;
+    const X: Option<&str> = Some("r6x");
+    let total = |v: &Value| v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64);
+    let search = |body: &'static str, user: Option<&'static str>| {
+        let c = &c;
+        async move { call(c, "POST", "/fr6/_search", body, user).await }
+    };
+
+    // M1. A flattened field's key is hidden by an exception on it, by name or by pattern.
+    let term_key = r#"{"query":{"term":{"flat.k":"fieldcanaryflat"}}}"#;
+    let agg_key = r#"{"size":0,"aggs":{"x":{"terms":{"field":"flat.k"}}}}"#;
+    assert_eq!(total(&search(term_key, None).await.1), Some(1), "the operator finds the key's value");
+    assert!(search(agg_key, None).await.1.to_json().contains("fieldcanaryflat"));
+    for user in ["r6x", "r6s"] {
+        let (s, v) = search(term_key, Some(user)).await;
+        assert_eq!((s, total(&v)), (200, Some(0)), "{user}: a term on a hidden key: {}", v.to_json());
+        let (s, v) = search(agg_key, Some(user)).await;
+        assert!(s == 200 && !v.to_json().contains("fieldcanaryflat"), "{user}: an aggregation on a hidden key: {s} {}", v.to_json());
+    }
+    let (s, v) = search(r#"{"query":{"term":{"flat.o":"open"}}}"#, X).await;
+    assert_eq!((s, total(&v)), (200, Some(2)), "a key the exception doesn't name: {}", v.to_json());
+
+    // M3. `_terms_enum` through an alias of a hidden field lists nothing.
+    let enumerate = |body: &'static str, user: Option<&'static str>| {
+        let c = &c;
+        async move {
+            let (s, v) = call(c, "POST", "/fr6/_terms_enum", body, user).await;
+            assert_eq!(s, 200, "{user:?} {body}: {}", v.to_json());
+            v.get("terms").map(Value::to_json).unwrap_or_default()
+        }
+    };
+    assert!(enumerate(r#"{"field":"pub_alias"}"#, None).await.contains("fieldcanary1"), "the operator's terms through the alias");
+    assert_eq!(enumerate(r#"{"field":"pub_alias"}"#, X).await, "[]", "an alias of a hidden field");
+    assert_eq!(enumerate(r#"{"field":"tag"}"#, X).await, r#"["t1","t2"]"#, "a visible field's terms");
+
+    // M2. An index filter on a hidden field answers the same wherever the field's values
+    // end: nothing is rewritten on them. (The operator's answer follows the bounds.)
+    let inside = r#"{"index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#;
+    let past = r#"{"index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#;
+    let listed = |body: &'static str, user: Option<&'static str>| {
+        let c = &c;
+        async move {
+            let (s, v) = call(c, "POST", "/fr6/_field_caps?fields=tag", body, user).await;
+            assert_eq!(s, 200, "{user:?} {body}: {}", v.to_json());
+            v.get("indices").map(Value::to_json).unwrap_or_default()
+        }
+    };
+    assert_eq!((listed(inside, None).await, listed(past, None).await), (r#"["fr6"]"#.to_string(), "[]".to_string()), "the operator's index filter");
+    assert_eq!(listed(inside, X).await, listed(past, X).await, "field caps: the same inside and past a hidden field's values");
+    let enum_inside = r#"{"field":"tag","index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#;
+    let enum_past = r#"{"field":"tag","index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#;
+    assert_ne!(enumerate(enum_inside, None).await, enumerate(enum_past, None).await, "the operator's terms follow the bounds");
+    assert_eq!(enumerate(enum_inside, X).await, enumerate(enum_past, X).await, "_terms_enum: the same inside and past");
+
+    // L2. An alias of a hidden field has no capabilities and is no column.
+    let (s, v) = call(&c, "GET", "/fr6/_field_caps?fields=pub_alias,pub_n,rt_pub,tag", "", X).await;
+    let fields: Vec<String> = v.get("fields").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    assert!(s == 200 && fields == ["rt_pub", "tag"], "field caps under an exception: {s} {}", v.to_json());
+    for (what, uri, body) in [
+        ("ES|QL", "/_query", r#"{"query":"FROM fr6 | KEEP pub_alias"}"#),
+        ("SQL", "/_sql", r#"{"query":"SELECT pub_alias FROM fr6"}"#),
+        ("EQL", "/fr6/_eql/search", r#"{"query":"process where pub_alias == \"fieldcanary1\""}"#),
+    ] {
+        let (s, v) = call(&c, "POST", uri, body, X).await;
+        assert!(s == 400 && v.to_json().contains("Unknown column [pub_alias]"), "{what}: {s} {}", v.to_json());
+        assert!(call(&c, "POST", uri, body, None).await.0 == 200, "{what}: the operator's column");
+    }
+
+    // L1. To a script a hidden field is mapped and no document has a value of it: a mapped
+    // runtime field over one has no value, and the rest of the request answers.
+    assert_eq!(total(&search(r#"{"query":{"term":{"rt_pub":"fieldcanary1"}}}"#, None).await.1), Some(1), "the operator's runtime field");
+    for (body, hits) in [
+        (r#"{"query":{"term":{"rt_pub":"fieldcanary1"}}}"#, 0),
+        (r#"{"query":{"exists":{"field":"rt_pub"}}}"#, 0),
+        (r#"{"_source":false,"fields":["*"]}"#, 2),
+        (r#"{"size":0,"aggs":{"x":{"terms":{"field":"rt_pub"}}}}"#, 2),
+        (r#"{"query":{"script":{"script":"doc['secret'].size() > 0"}}}"#, 0),
+        (r#"{"query":{"script":{"script":"doc.containsKey('secret')"}}}"#, 2),
+        (r#"{"_source":false,"script_fields":{"x":{"script":"doc['secret'].size()"}}}"#, 2),
+        (r#"{"_source":false,"script_fields":{"x":{"script":"params._fields['secret'].value"}}}"#, 2),
+    ] {
+        let (s, v) = search(body, X).await;
+        let t = v.to_json();
+        assert!(s == 200 && total(&v) == Some(hits) && !t.contains("fieldcanary"), "{body}: {s} {t}");
+    }
+    // Its one value is asked for where there is none: Elasticsearch's 400, never a value.
+    let (s, v) = search(r#"{"_source":false,"script_fields":{"x":{"script":"doc['secret'].value"}}}"#, X).await;
+    assert!(s == 400 && v.to_json().contains("A document doesn't have a value for a field!"), "{s} {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/_query", r#"{"query":"FROM fr6 | KEEP rt_pub, docid | SORT docid"}"#, X).await;
+    assert!(s == 200 && !v.to_json().contains("fieldcanary") && v.to_json().contains(r#"[null,"v1"]"#), "ES|QL over the runtime field: {s} {}", v.to_json());
+}
+
 /// A role's index names and its field security's fields are Elasticsearch's patterns (9.5.5,
 /// observed; the whole table is `patterns::tests`): `?` is one character, `/…/` a Lucene
 /// regular expression, so an exception written with either hides what it names. A name
