@@ -237,7 +237,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/changes/{id}/review-requests` | 201 (a bot reviewer's session and `review` turn in the same write), 400, 401, 403, 403 `cannot_summon`, 404 | `reviewer.rs::a_bot_reviewer_never_approves`, `review.rs::every_review_route_answers_every_status`, `review.rs::review_requests_and_pending_reviews`, `review.rs::review_apps_events_scopes_requests_and_failed_deliveries` |
 | `GET /v1/code/threads/{id}` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
 | `POST /v1/code/threads/{id}/comments` | 201, 400, 401, 404 | `review.rs::every_review_route_answers_every_status` |
-| `PATCH /v1/code/threads/{id}/comments/{cid}` | 200, 400, 401, 403, 404, 409 | `review.rs::threads_suggestions_and_carry_forward`, `review.rs::every_review_route_answers_every_status` |
+| `PATCH /v1/code/threads/{id}/comments/{cid}` | 200, 400, 401, 403 (another's, whatever `X-Roll-Agent` says), 404, 409 | `review.rs::threads_suggestions_and_carry_forward`, `review.rs::every_review_route_answers_every_status` |
 | `DELETE /v1/code/threads/{id}/comments/{cid}` | 204, 401, 403, 404, 409 | `review.rs::threads_suggestions_and_carry_forward`, `review.rs::every_review_route_answers_every_status` |
 | `POST /v1/code/threads/{id}/resolve` | 200, 401, 403, 404 | `review.rs::every_review_route_answers_every_status`, `review.rs::threads_suggestions_and_carry_forward` |
 | `POST /v1/code/threads/{id}/unresolve` | 200, 401, 403, 404 | `review.rs::every_review_route_answers_every_status` |
@@ -2297,6 +2297,7 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 | a pull request's revisions and Since your review: each push's diff from the head before it, a shift-click range, the base moving between them said, tree to tree | `src/components/code/changes.test.tsx` (`CodeChange: since your review`) |
 | a pull request's timeline: pushes and reviews interleaved with the comments by time, a push's changes a click away | `src/components/code/changes.test.tsx` (`CodeChange: the conversation's timeline`) |
 | a link to a folded line: the file's size asked first, then read once and shown whole, the line highlighted | `src/components/code/diff.test.tsx` (`DiffViewer: a link to a folded line`) |
+| Load diff: a file the server didn't diff is diffed from both sides read in the browser, once asked | `src/components/code/diff.test.tsx` (`DiffViewer: Load diff`) |
 | notebooks: cells, what they printed (colour codes out, progress lines as left), checked base64 pictures, HTML outputs dropped for their text, non-notebooks shown as source | `src/lib/notebook.test.ts` |
 | a video or a sound is played from its raw address, never downloaded to be shown | `src/lib/repo-read-blob.test.ts` |
 | a branch with a slash in a pasted GitHub address: the splits tried, the branch a segment longer each time | `src/lib/slash-rev.test.ts` |

@@ -177,6 +177,10 @@ pub enum Error {
     /// ([`integrations::Approval`]); a lasting one carries its registration.
     #[error("{1}")]
     ApprovalRequired(&'static str, String, Option<serde_json::Value>),
+    /// 403 `not_a_person` (`roll_auth::person_only`): a person's own call from a caller that's no
+    /// one (the operator's token, a project's), as rolld's gate answers it first for a grant.
+    #[error("{0}")]
+    NotAPerson(&'static str),
     /// For a moment only (the service is moving between nodes): a 503, worth a retry.
     #[error("{0}")]
     Unavailable(String),

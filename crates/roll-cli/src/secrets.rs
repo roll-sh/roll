@@ -1071,7 +1071,7 @@ pub enum Secrets {
 /// template; a test fails on a subcommand with no heading.
 pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Everyday", &["setup", "ls", "get", "set", "rm", "edit", "import", "export", "render", "check", "scan", "doctor", "find", "totp", "mount", "agent"]),
-    ("Environments and changes", &["envs", "history", "diff", "promote", "rollback", "requests", "expire", "required"]),
+    ("Environments and changes", &["envs", "history", "diff", "promote", "rollback", "requests", "reveal-requests", "expire", "required"]),
     ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind", "allow-use", "placeholders"]),
     (
         "Resources and rotation",

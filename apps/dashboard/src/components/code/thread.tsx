@@ -26,7 +26,8 @@ export interface ThreadActions {
   /** Resolves to `undefined` when it failed. */
   reply: (thread: string, body: string) => Promise<unknown>;
   setResolved: (thread: string, resolved: boolean) => Promise<unknown>;
-  apply: (thread: string, comment: string) => Promise<unknown>;
+  /** `seen`: the comment's `updated_at` as shown (edited since, nothing is applied). */
+  apply: (thread: string, comment: string, seen?: number) => Promise<unknown>;
   /** Suggestions picked to apply together (thread → comment), and picking one or putting it back. */
   batch?: { picked: Record<string, string>; toggle: (thread: string, comment: string) => void };
   /** Which of a comment's own changes the viewer may make: its author edits and deletes it, the
@@ -220,7 +221,7 @@ function CommentView({
             {actions && (state.can || state.reason) && (
               <div className="flex items-center gap-2">
                 {state.can && (
-                  <button onClick={() => actions.apply(thread.id, comment.id)} disabled={actions.busy !== null} className={btn}>
+                  <button onClick={() => actions.apply(thread.id, comment.id, comment.updated_at)} disabled={actions.busy !== null} className={btn}>
                     {actions.busy === key ? <span className="shimmer">Applying…</span> : "Apply suggestion"}
                   </button>
                 )}

@@ -512,15 +512,51 @@ async fn read_only_sql_cannot_write() {
     // the tag held.
     let rows = h.control.query_tagged(&db.ep.id, "SELECT current_setting('application_name')", SqlAs::ReadOnly, "roll tok_a1' x=y").await.unwrap().results;
     assert_eq!(rows[0].rows[0][0].as_deref(), Some("roll tok_a1 xy"));
+    // The owner's function that writes, run as its owner (`SECURITY DEFINER`; anyone may execute
+    // it), and a listener: a notification read-only SQL sent would reach it before the owner's.
+    c.batch_execute("CREATE TABLE bumps (n int); CREATE FUNCTION bump() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'INSERT INTO bumps VALUES (1) RETURNING n'").await.unwrap();
+    let mut cfg = tokio_postgres::Config::new();
+    cfg.host("127.0.0.1").port(h.proxy_port).user("roll").password(&db.project.password).dbname("main").options(format!("endpoint={}", db.ep.id));
+    let (listener, mut conn) = cfg.connect(NoTls).await.unwrap();
+    let (tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(Ok(m)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+            if let tokio_postgres::AsyncMessage::Notification(n) = m {
+                let _ = tx.send(n.payload().to_string());
+            }
+        }
+    });
+    listener.batch_execute("LISTEN x").await.unwrap();
+    let ro = |sql: &'static str| h.control.query(&db.ep.id, sql, SqlAs::ReadOnly);
     for sql in [
+        "BEGIN READ WRITE; SELECT bump(); COMMIT",
+        "SELECT bump()",
+        "BEGIN READ WRITE",
+        "SET TRANSACTION READ WRITE",
+        "SET transaction_read_only = off",
+        "BEGIN READ WRITE; NOTIFY x, 'read write'; COMMIT",
         "INSERT INTO t VALUES (99, 'x')",
         "SET default_transaction_read_only = off; DELETE FROM t",
         "COMMIT; BEGIN READ WRITE; DROP TABLE t",
         "CREATE TABLE sneaky (id int)",
         "ALTER ROLE roll PASSWORD 'x'",
     ] {
-        assert!(h.control.query(&db.ep.id, sql, SqlAs::ReadOnly).await.is_err(), "{sql} ran read-only");
+        assert!(ro(sql).await.is_err(), "{sql} ran read-only");
     }
+    // One statement a call, which Postgres decides: a second is refused, saying so.
+    let e = ro("SELECT 1; SELECT 2").await.err().expect("two statements ran read-only").to_string();
+    assert!(e.contains("one statement"), "{e}");
+    assert_eq!(ro("SELECT count(*) FROM t;").await.unwrap()[0].rows[0][0].as_deref(), Some("10"));
+    // Postgres lets a read-only transaction notify, and these change settings or end it: roll
+    // rolls each call back and the next starts afresh, so none of them reaches anyone.
+    for sql in ["NOTIFY x, 'alone'", "SELECT pg_notify('x', 'function')", "COMMIT", "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE", "SET default_transaction_read_only = off"] {
+        let _ = ro(sql).await;
+        assert!(ro("SELECT bump()").await.is_err(), "a write ran read-only after {sql}");
+    }
+    c.batch_execute("NOTIFY x, 'owner'").await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(10), heard.recv()).await.expect("the owner's notification").unwrap();
+    assert_eq!(first, "owner", "read-only SQL notified");
+    assert_eq!(count(&c, "SELECT count(*) FROM bumps").await, 0);
     assert_eq!(count(&c, "SELECT count(*) FROM t").await, 10);
     h.control.query(&db.ep.id, "INSERT INTO t VALUES (99, 'x')", SqlAs::Owner).await.unwrap();
     assert_eq!(count(&c, "SELECT count(*) FROM t").await, 11);

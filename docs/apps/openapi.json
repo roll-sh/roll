@@ -6434,7 +6434,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/template/history": {
       "delete": {
-        "description": "Answers `{ deleted }`: the caller's own runs there gone (no one else's); audited as `audit.template.history_cleared` with how many, never a text. Deleting the environment or the service deletes everyone's in the same write. 400 for a caller that's no person Only `source`'s (the template's by default)..",
+        "description": "Answers `{ deleted }`: the caller's own runs there gone (no one else's); audited as `audit.template.history_cleared` with how many, never a text. Deleting the environment or the service deletes everyone's in the same write. 403 `not_a_person` for a caller that's no person. Only `source`'s (the template's by default)..",
         "operationId": "deleteServicesIdEnvironmentsEnvTemplateHistory",
         "parameters": [
           {
@@ -6466,7 +6466,7 @@
         },
         "responses": {
           "200": {
-            "description": "`{ deleted }`: the caller's own runs there gone (no one else's); audited as `audit.template.history_cleared` with how many, never a text. Deleting the environment or the service deletes everyone's in the same write. 400 for a caller that's no person Only `source`'s (the template's by default)."
+            "description": "`{ deleted }`: the caller's own runs there gone (no one else's); audited as `audit.template.history_cleared` with how many, never a text. Deleting the environment or the service deletes everyone's in the same write. 403 `not_a_person` for a caller that's no person. Only `source`'s (the template's by default)."
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6479,7 +6479,7 @@
         "x-roll-action": "reveal"
       },
       "get": {
-        "description": "Answers `QueryRun[]`, `{ id, query, at, rows: number | null, failed, took_ms }` newest first: the caller's own last 50 runs of `…/template/query` in the environment (README, \"Data tab\"), each text sealed for its row and its person; `rows` is null when it failed, `took_ms` the whole run. Only the caller's: the person is the signed-in one or the one whose own token it is, never a name in the request, so no one (an admin either) reads another's. 400 for a caller that's no person (the operator's token, a project's) Kept per source: `source` (`template`, the default, or `pg:<ref>`) is whose runs these are, each text sealed for its source too..",
+        "description": "Answers `QueryRun[]`, `{ id, query, at, rows: number | null, failed, took_ms }` newest first: the caller's own last 50 runs of `…/template/query` in the environment (README, \"Data tab\"), each text sealed for its row and its person; `rows` is null when it failed, `took_ms` the whole run. Only the caller's: the person is the signed-in one or the one whose own token it is, never a name in the request, so no one (an admin either) reads another's. 403 `not_a_person` for a caller that's no person (the operator's token, a project's; rolld's gate answers a grant with none first). Kept per source: `source` (`template`, the default, or `pg:<ref>`) is whose runs these are, each text sealed for its source too..",
         "operationId": "getServicesIdEnvironmentsEnvTemplateHistory",
         "parameters": [
           {
@@ -6511,7 +6511,7 @@
         },
         "responses": {
           "200": {
-            "description": "`QueryRun[]`, `{ id, query, at, rows: number | null, failed, took_ms }` newest first: the caller's own last 50 runs of `…/template/query` in the environment (README, \"Data tab\"), each text sealed for its row and its person; `rows` is null when it failed, `took_ms` the whole run. Only the caller's: the person is the signed-in one or the one whose own token it is, never a name in the request, so no one (an admin either) reads another's. 400 for a caller that's no person (the operator's token, a project's) Kept per source: `source` (`template`, the default, or `pg:<ref>`) is whose runs these are, each text sealed for its source too."
+            "description": "`QueryRun[]`, `{ id, query, at, rows: number | null, failed, took_ms }` newest first: the caller's own last 50 runs of `…/template/query` in the environment (README, \"Data tab\"), each text sealed for its row and its person; `rows` is null when it failed, `took_ms` the whole run. Only the caller's: the person is the signed-in one or the one whose own token it is, never a name in the request, so no one (an admin either) reads another's. 403 `not_a_person` for a caller that's no person (the operator's token, a project's; rolld's gate answers a grant with none first). Kept per source: `source` (`template`, the default, or `pg:<ref>`) is whose runs these are, each text sealed for its source too."
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6716,7 +6716,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links": {
       "get": {
-        "description": "Answers `QueryLink[]`, `{ id, saved, created_at, expires_at, created_by, reads, last_read_at, max_age, stale_from }`, newest first: the saved query's links that haven't expired, never their tokens; `stale_from` is when the result its last read answered in place of an error was read (null when its last read was fresh).",
+        "description": "Answers `QueryLink[]`, `{ id, saved, created_at, expires_at, created_by, reads, last_read_at, max_age, stale_from, stopped_at, stopped_reason }`, newest first: the saved query's links that haven't expired, never their tokens; `stale_from` is when the result its last read answered in place of an error was read (null when its last read was fresh); `stopped_at` is since when it reads for nobody because its maker can't any more, `stopped_reason` why (`service`: they may no longer make links to the query; `database`: they may no longer read its linked Postgres), both null while it reads (its maker is told through the project's notifications, `data.link_stopped`, once a day at most).",
         "operationId": "getServicesIdEnvironmentsEnvTemplateQueriesQLinks",
         "parameters": [
           {
@@ -6746,7 +6746,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`QueryLink[]`, `{ id, saved, created_at, expires_at, created_by, reads, last_read_at, max_age, stale_from }`, newest first: the saved query's links that haven't expired, never their tokens; `stale_from` is when the result its last read answered in place of an error was read (null when its last read was fresh)"
+            "description": "`QueryLink[]`, `{ id, saved, created_at, expires_at, created_by, reads, last_read_at, max_age, stale_from, stopped_at, stopped_reason }`, newest first: the saved query's links that haven't expired, never their tokens; `stale_from` is when the result its last read answered in place of an error was read (null when its last read was fresh); `stopped_at` is since when it reads for nobody because its maker can't any more, `stopped_reason` why (`service`: they may no longer make links to the query; `database`: they may no longer read its linked Postgres), both null while it reads (its maker is told through the project's notifications, `data.link_stopped`, once a day at most)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

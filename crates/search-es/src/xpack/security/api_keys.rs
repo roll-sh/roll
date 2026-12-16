@@ -122,6 +122,7 @@ pub(super) fn principal_of(id: &str, k: &Value) -> Principal {
             cross_cluster: k.get("type").and_then(Value::as_str) == Some("cross_cluster"),
             remote: None,
             derived: None,
+            makers: k.get(MAKERS).and_then(Value::as_array).cloned().unwrap_or_default(),
         })),
     }
 }
@@ -177,6 +178,7 @@ pub fn authenticate_link(cluster: &Cluster, value: &str, access: &str) -> EsResu
             cross_cluster: true,
             remote: Some(Box::new(super::RemoteUser { roles, who, owner })),
             derived: None,
+            makers: k.get(MAKERS).and_then(Value::as_array).cloned().unwrap_or_default(),
         })),
     })
 }
@@ -244,9 +246,34 @@ struct NewKey {
 /// for (its `realm` is `_es_api_key`).
 pub const PAYER_REALM: &str = "roll_payer_realm";
 
-/// Whether a key's role descriptors grant anything (`TransportCreateApiKeyAction`'s
-/// `grantsAnyPrivileges`): there are none (the key is then its owner's whole), or one holds a
-/// privilege of any kind.
+/// A key doc's field (roll's own) on a key an API key made: what limited each of its makers
+/// beyond their owner's roles, as an array of role descriptor sets, oldest maker first
+/// ([`makers_of`]). Always there on such a key, empty when no maker had a limit of its own;
+/// a key made by a key before the field existed has none ([`settle_keys_made_by_keys`]).
+pub const MAKERS: &str = "limited_by_makers";
+
+/// A key doc's field (roll's own) on a key an API key made: the id of the key that made it
+/// (and [`MADE_BY_DERIVED`], the derived key's own id, when a derived key did).
+pub const MADE_BY: &str = "roll_made_by";
+pub const MADE_BY_DERIVED: &str = "roll_made_by_derived";
+
+/// What limits a key that `by` makes, beside its owner's roles ([`MAKERS`]): what limited
+/// `by`'s own makers, then `by`'s own role descriptors, a linked request's role sets, and a
+/// derived key's narrowing. Elasticsearch refuses a key that makes a key (400: "creating
+/// derived api keys requires an explicit role descriptor that is empty"); roll makes it, as
+/// its maker narrowed: without this a key held to a role query made itself one that read
+/// every document (review 4 of #2796, H1).
+pub(super) fn makers_of(by: &super::ApiKeyAuth) -> Vec<Value> {
+    let some = |v: &Value| v.as_object().is_some_and(|m| !m.is_empty());
+    let mut makers = by.makers.clone();
+    makers.extend(Some(&by.role_descriptors).filter(|d| some(d)).cloned());
+    makers.extend(by.remote.iter().flat_map(|r| r.roles.iter()).cloned());
+    makers.extend(by.derived.iter().map(|d| d.narrowing.clone()));
+    makers
+}
+
+/// Whether a key's role descriptors grant anything: there are none (the key is then its
+/// owner's whole), or one holds a privilege of any kind.
 fn grants_any_privileges(descriptors: &Value) -> bool {
     let empty = |v: &Value| match v {
         Value::Null => true,
@@ -258,73 +285,107 @@ fn grants_any_privileges(descriptors: &Value) -> bool {
     descriptors.as_object().is_none_or(|m| m.is_empty() || m.values().any(grants))
 }
 
-/// An API key makes no API key that can do anything, as on Elasticsearch 9.5.5 (400, its
-/// words; `TransportCreateApiKeyAction`): only one whose descriptors grant nothing. The key it
-/// made was limited by its owner's roles alone, never by the maker's own descriptors, so a
-/// key narrowed to a role query made itself a key that read every document (review 4 of
-/// #2796, H1). `owner` is whoever the new key is for: the request's caller, or (a grant) the
-/// user whose credentials it presents, which a token an API key got is not.
-fn refuse_made_by_key(owner: &Principal, descriptors: &Value) -> EsResult<()> {
-    let by_key = matches!(owner.kind, AuthKind::ApiKey(_)) || owner.realm_type == "_es_api_key";
-    if by_key && grants_any_privileges(descriptors) {
-        return Err(EsError::illegal_argument("creating derived api keys requires an explicit role descriptor that is empty (has no privileges)"));
-    }
-    Ok(())
+/// What [`settle_keys_made_by_keys`] did: the ids of the keys it gave their makers' limits,
+/// and of those it invalidated.
+#[derive(Debug, Default, PartialEq)]
+pub struct Settled {
+    pub rebuilt: Vec<String>,
+    pub invalidated: Vec<String>,
 }
 
-/// Invalidates, when a cluster is loaded, the keys that API keys made before that was
-/// refused ([`refuse_made_by_key`]) and that may be wider than their maker: their records
-/// read `_es_api_key` as their realm. Nothing records which key made one, so a key is kept
-/// only when it can be told harmless:
+/// Gives the keys that API keys made before [`MAKERS`] existed their makers' limits, when a
+/// cluster is loaded: live keys whose realm reads `_es_api_key` and that have no such field.
+/// They were limited by their owner's roles alone. Their records don't say which key made
+/// them, and key records are never removed, so the possible makers of one are all on
+/// record: the same person's keys (the same user, of the same realm), made no later. Oldest
+/// first, a key gets
 ///
-/// - its own descriptors grant nothing, or
-/// - every key that could have made it (the same user's, of the same realm, made no later)
-///   has no descriptors of its own. Such a maker is its owner's whole, and what it made is
-///   limited by the same owner's roles: no wider.
+/// - no limit, when its own descriptors grant nothing, or every possible maker had none (no
+///   descriptors of its own and no makers' limits): it was no wider than any of them;
+/// - its one possible maker's limits, when there is exactly one: that one made it
+///   ([`MADE_BY`] is set too);
 ///
-/// Any other is invalidated: one whose possible makers include a key with descriptors (a
-/// role query, fewer indices, fewer privileges), and one with no possible maker on record.
-/// It answers the ids of the keys it invalidated, for the node's log.
-pub async fn invalidate_made_by_narrowed_keys(cluster: &Cluster) -> EsResult<Vec<String>> {
-    fn found(st: &crate::meta::ClusterState) -> Vec<String> {
+/// and is **invalidated** otherwise: several possible makers of which one had limits (which
+/// one made it isn't known), none on record, or a maker that itself couldn't be settled.
+pub async fn settle_keys_made_by_keys(cluster: &Cluster) -> EsResult<Settled> {
+    /// A settled key's makers' limits, and its maker's id where one key made it.
+    type Limits = (Vec<Value>, Option<String>);
+    /// What to write on each unsettled key of `st`: its [`Limits`], or `None` to invalidate it.
+    fn found(st: &crate::meta::ClusterState) -> Vec<(String, Option<Limits>)> {
         let text = |k: &Value, f: &str| k.get(f).and_then(Value::as_str).unwrap_or_default().to_string();
-        let live = |k: &Value| k.get("invalidated").and_then(Value::as_bool) != Some(true);
         let made_by_key = |k: &Value| k.get("realm").and_then(Value::as_str) == Some("_es_api_key");
+        let unsettled = |k: &Value| made_by_key(k) && k.get(MAKERS).is_none() && k.get("invalidated").and_then(Value::as_bool) != Some(true);
         // The person a key acts for: its own realm, or the one carried from its maker.
         let person = |k: &Value| (text(k, "username"), k.get(PAYER_REALM).or_else(|| k.get("realm")).and_then(Value::as_str).unwrap_or_default().to_string());
         let created = |k: &Value| k.get("creation").and_then(Value::as_i64).unwrap_or(i64::MAX);
-        let plain = |k: &Value| k.get("role_descriptors").and_then(Value::as_object).is_none_or(|m| m.is_empty()) && k.get("type").and_then(Value::as_str) != Some("cross_cluster");
-        let keys: Vec<(&String, &Value)> = st.metadata.xpack.iter(KEYS).collect();
-        keys.iter()
-            .filter(|(_, k)| live(k) && made_by_key(k) && grants_any_privileges(k.get("role_descriptors").unwrap_or(&Value::Null)))
-            .filter(|(id, k)| {
-                let mut makers = keys.iter().filter(|(mid, m)| mid != id && person(m) == person(k) && created(m) <= created(k)).peekable();
-                makers.peek().is_none() || !makers.all(|(_, m)| plain(m))
-            })
-            .map(|(id, _)| (*id).clone())
-            .collect()
+        let mut keys: Vec<(&String, &Value)> = st.metadata.xpack.iter(KEYS).collect();
+        keys.sort_by_key(|(id, k)| (created(k), (*id).clone()));
+        // What limits a key that each key makes (its makers' limits and its own descriptors),
+        // `None` where that isn't known: a key made by a key that this couldn't settle.
+        let mut limits: std::collections::HashMap<&String, Option<Vec<Value>>> = std::collections::HashMap::new();
+        let mut out = Vec::new();
+        for (id, k) in &keys {
+            let own = Some(k.get("role_descriptors").cloned().unwrap_or(Value::Null)).filter(|d| d.as_object().is_some_and(|m| !m.is_empty()));
+            let carried: Option<Vec<Value>> = match (made_by_key(k), k.get(MAKERS).and_then(Value::as_array)) {
+                (false, _) => Some(Vec::new()),
+                (true, Some(makers)) => Some(makers.clone()),
+                (true, None) => {
+                    let makers: Vec<&(&String, &Value)> = keys.iter().filter(|(mid, m)| mid != id && person(m) == person(k) && created(m) <= created(k)).collect();
+                    let of = |m: &(&String, &Value)| limits.get(m.0).cloned().flatten();
+                    let harmless = !grants_any_privileges(k.get("role_descriptors").unwrap_or(&Value::Null)) || (!makers.is_empty() && makers.iter().all(|m| of(m).is_some_and(|l| l.is_empty())));
+                    let settled = if harmless {
+                        Some((Vec::new(), None))
+                    } else if let [one] = makers.as_slice() {
+                        of(one).map(|l| (l, Some(one.0.clone())))
+                    } else {
+                        None
+                    };
+                    if unsettled(k) {
+                        out.push(((*id).clone(), settled.clone()));
+                    }
+                    // An invalidated key made by a key, with no field: what it carried isn't known.
+                    settled.filter(|_| unsettled(k)).map(|(l, _)| l)
+                }
+            };
+            limits.insert(id, carried.map(|mut l| {
+                l.extend(own);
+                l
+            }));
+        }
+        out
     }
     if found(&cluster.state()).is_empty() {
-        return Ok(Vec::new());
+        return Ok(Settled::default());
     }
     let now = crate::time::now_millis();
     cluster
         .update(move |st| {
-            let ids = found(st);
+            let todo = found(st);
             let keys = store::family_mut(st, KEYS);
-            for id in &ids {
-                if let Some(Value::Obj(m)) = keys.get_mut(id) {
-                    m.insert("invalidated".into(), true.into());
-                    m.insert("invalidation".into(), now.into());
+            let mut done = Settled::default();
+            for (id, settled) in todo {
+                let Some(Value::Obj(m)) = keys.get_mut(&id) else { continue };
+                match settled {
+                    Some((makers, by)) => {
+                        m.insert(MAKERS.into(), Value::Arr(makers));
+                        if let Some(by) = by {
+                            m.insert(MADE_BY.into(), by.into());
+                        }
+                        done.rebuilt.push(id);
+                    }
+                    None => {
+                        m.insert("invalidated".into(), true.into());
+                        m.insert("invalidation".into(), now.into());
+                        done.invalidated.push(id);
+                    }
                 }
             }
-            Ok(ids)
+            Ok(done)
         })
         .await
 }
 
 async fn store_key(ctx: &Ctx<'_>, owner: &Principal, k: NewKey) -> EsResult<Reply> {
-    refuse_made_by_key(owner, &k.role_descriptors)?;
     let id = crate::meta::names::time_based_id();
     let secret = super::random_b64url(16);
     let st = ctx.state();
@@ -353,6 +414,14 @@ async fn store_key(ctx: &Ctx<'_>, owner: &Principal, k: NewKey) -> EsResult<Repl
         && let Some(r) = maker.get(PAYER_REALM).or_else(|| maker.get("realm")).and_then(Value::as_str)
     {
         doc.insert(PAYER_REALM.into(), r.into());
+    }
+    // And it is limited as its maker is, with its maker on record.
+    if let AuthKind::ApiKey(by) = &owner.kind {
+        doc.insert(MAKERS.into(), Value::Arr(makers_of(by)));
+        doc.insert(MADE_BY.into(), by.id.clone().into());
+        if let Some(d) = &by.derived {
+            doc.insert(MADE_BY_DERIVED.into(), d.id.clone().into());
+        }
     }
     // A new key's `derive` is checked as an update from nothing: its first generation only.
     let mut metadata = k.metadata;
@@ -971,5 +1040,27 @@ mod tests {
         assert!(check_name(&Value::from("k")).is_ok());
         assert!(check_name(&Value::Null).is_err());
         assert!(check_name(&Value::from("_k")).is_err());
+    }
+
+    /// What limits a key an API key makes: its maker's makers' limits, then its maker's own
+    /// descriptors, then a derived maker's narrowing. A maker with none of them adds nothing.
+    #[test]
+    fn a_keys_key_carries_everything_that_limited_its_maker() {
+        let q = |s: &str| crate::json::parse(s.as_bytes()).unwrap().unwrap();
+        let (earlier, own, narrowing) = (q(r#"{"e":{"cluster":["monitor"]}}"#), q(r#"{"r":{"indices":[{"names":["i"],"privileges":["read"],"query":"{\"term\":{\"t\":\"a\"}}"}]}}"#), q(r#"{"roll_derived":{"cluster":[],"indices":[{"names":["i"],"privileges":["read"]}]}}"#));
+        let key = |descriptors: Value, makers: Vec<Value>, derived: Option<Value>| super::super::ApiKeyAuth {
+            id: "k".into(),
+            name: Value::Null,
+            role_descriptors: descriptors,
+            limited_by: Value::object(),
+            cross_cluster: false,
+            remote: None,
+            derived: derived.map(|narrowing| Box::new(super::super::derived::DerivedAuth { id: "d".into(), narrowing, user: None, per_minute: None, origins: Vec::new(), exp: 0, generation: 0 })),
+            makers,
+        };
+        assert!(makers_of(&key(Value::object(), Vec::new(), None)).is_empty(), "a key with no limit of its own");
+        assert_eq!(makers_of(&key(own.clone(), Vec::new(), None)), std::slice::from_ref(&own), "its descriptors");
+        assert_eq!(makers_of(&key(own.clone(), vec![earlier.clone()], Some(narrowing.clone()))), [earlier.clone(), own, narrowing.clone()], "its makers', its own, a derived key's narrowing");
+        assert_eq!(makers_of(&key(Value::object(), vec![earlier.clone()], Some(narrowing.clone()))), [earlier, narrowing]);
     }
 }

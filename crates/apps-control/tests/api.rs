@@ -3390,11 +3390,20 @@ async fn a_linked_postgres_query_is_saved_run_and_shared_at_its_makers_rights() 
     let ran = PG_READS.lock().len();
     assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::OK);
     assert_eq!(PG_READS.lock().len(), ran, "its kept result");
-    // Its maker can't read that database any more: the link is gone for its holder, kept result too.
+    // Its maker can't read that database any more: the link is gone for its holder, kept result
+    // too; it shows as stopped, and its maker is told once (Dataclips' "owner no longer has access").
     PG_MAY_READ.store(false, Ordering::SeqCst);
     let (st, e) = call(&w.api, "GET", &path, None).await;
+    assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::NOT_FOUND);
+    let links = call(&w.api, "GET", &format!("{base}/queries/{sq}/links"), None).await.1;
     PG_MAY_READ.store(true, Ordering::SeqCst);
     assert_eq!((st, PG_READS.lock().len()), (StatusCode::NOT_FOUND, ran), "{e}");
+    assert_eq!(links[0]["stopped_reason"], "database", "{links}");
+    let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+    let told: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "data.link_stopped").collect();
+    assert_eq!(told.len(), 1, "once a day, not a read: {ev}");
+    assert_eq!((&told[0]["data"]["name"], &told[0]["data"]["database"]), (&json!("Users"), &json!("main")));
+    assert!(!told[0].to_string().contains("hunter4"), "never the query's text");
     // Two Postgres downloads at once on a node (each holds its rows whole): a third comes back later.
     PG_HOLD.store(true, Ordering::SeqCst);
     let download = || as_ada("POST", format!("{base}/query"), Some(json!({ "query": "SELECT 1", "source": "pg:main", "format": "csv", "limit": 10 })));
@@ -3575,7 +3584,8 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     let (st, mine) = as_person("usr_a", "GET", format!("{base}/history"), None).await;
     assert!(st == StatusCode::OK && mine.as_array().map(Vec::len) == Some(1) && mine[0]["query"] == "SELECT 'hunter3'" && mine[0]["rows"] == 1 && mine[0]["failed"] == false, "{mine}");
     assert_eq!(as_person("usr_b", "GET", format!("{base}/history"), None).await.1, json!([]), "only A's own");
-    assert_eq!(call(&w.api, "GET", &format!("{base}/history"), None).await.0, StatusCode::BAD_REQUEST, "no person, no history");
+    let (st, e) = call(&w.api, "GET", &format!("{base}/history"), None).await;
+    assert_eq!((st, &e["code"]), (StatusCode::FORBIDDEN, &json!("not_a_person")), "no person, no history: {e}");
     let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
     assert!(!raw.windows(7).any(|x| x == b"hunter3"), "sealed at rest");
     assert_eq!(as_person("usr_a", "DELETE", format!("{base}/history"), None).await.1["deleted"], 1);
