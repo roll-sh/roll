@@ -812,9 +812,6 @@ pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: cr
     }
     let name = idx.name.clone();
     let uuid = idx.uuid.clone();
-    // For a writer under a document restriction, a field restrictions name by a string of a
-    // `term` is a `keyword`, whatever this document's value would make it.
-    let update = crate::xpack::security::invariant::pinned(cluster, &cluster.state(), idx, update);
     // The one change a writer under a document restriction makes to a mapping: a document
     // adds fields, as the mapping's own `dynamic` lets documents (`security::invariant`).
     crate::xpack::security::invariant::document_adds_fields(cluster.update(move |st| {
