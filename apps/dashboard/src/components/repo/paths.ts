@@ -28,4 +28,5 @@ export function compareSpec(splat: string): { base: string; head: string } | nul
   return { base: splat.slice(0, at), head: splat.slice(at + 3) };
 }
 export const changeHref = (repo: string, number: number | string) => `/${repo}/changes/${number}`;
+export const workHref = (repo: string, number: number | string) => `/${repo}/work/${number}`;
 export const runHref = (repo: string, n: number) => `/${repo}/ci/${n}`;

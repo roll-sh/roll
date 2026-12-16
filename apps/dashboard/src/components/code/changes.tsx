@@ -51,6 +51,7 @@ import {
   useRepoEvents,
 } from "./shared";
 import { RepoConversation } from "@/components/bots/comments";
+import { LinkedIssue } from "./linked-issue";
 import { useReactions } from "@/components/bots/reactions";
 import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
 
@@ -747,7 +748,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         ["Base", <span className="font-mono text-[12px]">{shortId(c.base)}</span>],
                         ["Head", <span className="font-mono text-[12px]">{shortId(c.head)}</span>],
                         ["Revision", c.revision],
-                        ...(c.work_item ? [["Issue", <span className="font-mono text-[12px]">{c.work_item}</span>] as const] : []),
+                        ...(c.work_item ? [["Issue", <LinkedIssue id={c.work_item} repo={c.repo} />] as const] : []),
                         ["Opened", ago(c.created_at)],
                         ["Updated", ago(c.updated_at)],
                       ] as const
