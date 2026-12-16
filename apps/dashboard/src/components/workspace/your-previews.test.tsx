@@ -53,3 +53,20 @@ it("lists your previews across projects, each with its project", async () => {
     ["Checkout redesign", "shop"],
   ]);
 });
+
+/** "Waiting on you" asks for what waits on the caller (`for=me`) and each row says why: a review
+ * asked of them, notes assigned to them, notes that mention them. */
+it("lists what waits on you, each row saying why", async () => {
+  vi.mocked(previewsApi.list).mockResolvedValue([
+    { ...preview("pv_r", "prj_docs", "Docs search"), waiting: { review: true, assigned: 0, mentions: 0 } },
+    { ...preview("pv_n", "prj_shop", "Checkout redesign"), waiting: { review: false, assigned: 2, mentions: 1 } },
+  ]);
+  render(<YourPreviews waiting />);
+  const rows = within(await screen.findByRole("list", { name: "Waiting on you" })).getAllByRole("listitem");
+  expect(previewsApi.list).toHaveBeenLastCalledWith({ for: "me" });
+  expect(within(rows[0]).getByText("review asked")).toBeTruthy();
+  expect(within(rows[0]).queryByText(/assigned|mention/)).toBeNull();
+  expect(rows[1].textContent).toContain("2 assigned");
+  expect(rows[1].textContent).toContain("1 mention");
+  expect(within(rows[1]).queryByText("review asked")).toBeNull();
+});

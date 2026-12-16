@@ -732,6 +732,7 @@ async fn a_bot_is_refused_what_only_people_do() {
         ("POST", format!("{change}/enqueue"), json!({}), "bot_land"),
         ("PATCH", format!("{change}/enqueue"), json!({ "lane": "urgent" }), "bot_land"),
         ("POST", format!("{change}/approve-run"), json!({}), "bot_approve"),
+        ("POST", format!("{change}/reopen"), json!({}), "person_reopen"),
         ("POST", format!("{change}/reviews"), json!({ "verdict": "approve" }), "bot_approve"),
         ("POST", w.path("pub", &format!("{R}/releases")), json!({ "tag": "v9.9.9" }), "bot_release"),
         ("PATCH", w.path("pub", &format!("{R}/releases/rel_x")), json!({ "draft": false }), "bot_release"),

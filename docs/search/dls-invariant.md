@@ -92,22 +92,41 @@ and a pass-through leaf whose bare name the restriction names.
   bare name, a `flattened` key), and every field, alias, object and runtime field under it
   or that it matches as a pattern. Any difference is the writer mapping what the restriction
   names.
-- **Which restrictions reach an index**: every role's query (native and file roles), every
-  API key's (its own descriptors and its owner's), OpenSearch Security's `dls`, whose index
-  names match the index, its data stream or an alias of either; the filters of its aliases;
-  and whatever restricts the request's own callers. A writer is refused for another reader's
-  restriction as for its own.
-- **No exception, for now.** #2838 let one case through: a name every restriction uses only
-  as a string of a `term` or `terms` was mapped as a plain `keyword` when a restricted
-  writer's document mapped it. That made the first writer choose the type after all
-  (`keyword` when it wrote first, `text` or the operator's dynamic template when the
-  operator did), so `must_not term cls secret` read `"top secret"` and `"Secret"` where it
-  hides them after an operator's first document (review 3 of #2796, H1; Elasticsearch
-  doesn't leak there). **The exception is withdrawn until its replacement lands**
-  (`fix/search-dls-pin-as-index-maps`: the field mapped as the index's own dynamic rules map
-  the restriction's literal). Until then Elasticsearch's shared-index pattern, whose
-  readers' own first documents map the stamped field, is refused on roll: its operator maps
-  the field the role queries name, or sends the first document.
+- **Which restrictions reach an index**: every role's query (native and file roles) and
+  OpenSearch Security's `dls`, whose index names match the index, its data stream or an
+  alias of either; the filters of its aliases; whatever restricts the request's own
+  callers; and an API key's descriptors **where the key reads**. A key's descriptors are cut
+  down to its owner's rights when it reads, so they count on an index only when the key is
+  live (not invalidated, not expired) and its owner's roles read that index; a cross-cluster
+  key counts by its `access` alone. Otherwise anyone who may make a key (a descriptor of
+  `*` with a `query_string`) would stop every restricted writer of the cluster from mapping
+  a field. A writer is refused for another reader's restriction as for its own. The roles'
+  and keys' records are read once for each state of them, not once a write.
+- **The one field a restricted writer's document maps.** A name every restriction uses only
+  as a string of a `term` or `terms` is mapped **as the index's own dynamic rules map that
+  string**: what an operator's first document carrying the restriction's value would have
+  made (`invariant::typed_by_its_literals`). By default that is `text` with a `keyword`
+  sub-field, as on Elasticsearch; where a dynamic template matches, the template's mapping
+  (a `keyword` with a normalizer, say); where the string is a date and the index detects
+  dates, a `date`. The document's own value decides nothing, so the field is the same
+  whoever writes first, and a value the type refuses fails its own document (400). The
+  document is refused instead when the restrictions' strings map differently (`"x"` and
+  `"2026-01-01"`), when the mapping the index makes copies its values elsewhere, when the
+  restriction names a sub-field (`owner.keyword`, which only `owner`'s own mapping makes),
+  and **on an index with a pass-through object the field is under none of**: a field
+  answers its own path before any leaf's bare name, so the operator's later
+  `attributes.owner` would never answer `owner` again.
+
+  #2838 mapped such a field as a plain `keyword` instead. That was the writer's choice of
+  type after all (`keyword` when it wrote first, `text` when the operator did), and it is
+  gone (review 3 of #2796, H1). What is left of that kind:
+  - a templated value (`"{{_user.username}}"`) is not known when a role is read for nobody,
+    so it maps as a plain string. On an index that detects dates or numbers, a user whose
+    value looks like one gets `text` where an operator's document with that value gets a
+    `date`. The writer's own rendering is counted, so its own value is right;
+  - an operator whose own first value isn't a string (`5` where the restriction says `"5"`)
+    gets its value's type, a `long`, where a restricted writer who is first gets the
+    string's. The operator picked it.
 
 A writer that reads every document maps any field as its value says, as before. An operator
 maps the fields a restriction names, and nothing here is in their way.
@@ -298,9 +317,12 @@ lifecycle; a role that restricts gets alone; the chain (a job's owner changing t
 itself, a spawned task, an operator's request inside a restricted owner's job); an alias's
 routing, and a rollover carrying it; a bulk and a by-query on a multi-threaded runtime;
 `a_field_a_restriction_names_gets_no_type_from_a_restricted_writer` (each shape of the table
-above, what names every field, a string `term`'s field refused like any other, a
-restriction kept in another role, an API key and an alias, and the shared index once its
-operator maps the stamped field); and
+above, what names every field, a string `term`'s field, a restriction kept in another
+role, an API key (one that reads the index, one that doesn't, one invalidated) and an
+alias, and the shared index);
+`a_named_field_is_mapped_as_the_index_maps_the_restrictions_literal` (the default, a
+dynamic template with a normalizer, date and numeric detection, each with the operator
+first and with the writer first: one mapping, one answer); and
 `a_restriction_matches_nothing_on_a_field_it_cannot_read_as_written` (the shapes again, with
 the operator sending the first document, then the fail-closed rules one by one, by a search
 and by a k-NN search).
@@ -323,8 +345,9 @@ document restriction. A caller that reads every document does all of it as befor
   refused and nothing is indexed; in a bulk, that item. A document that only adds fields is
   written as before.
 - **A document that maps a field a restriction reaching the index names**, the writer's own
-  restriction or another reader's: refused the same way (the stamped field of a shared
-  index too, until the exception's replacement lands). On an
+  restriction or another reader's: refused the same way, unless every restriction names the
+  field only as a string of a `term` or `terms`, where it is mapped as the index maps that
+  string. On an
   index a restriction with a `query_string`, `kql`, `multi_match` or script query reaches, a
   document that maps any new field. The operator maps those fields, or sends the first
   document.

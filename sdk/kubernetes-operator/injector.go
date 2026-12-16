@@ -47,6 +47,11 @@ const (
 	// maxFiles caps the files a pod has the agent write, its templates' and write's together (the
 	// agent writes 32 at most, and refuses to start with more).
 	maxFiles = 32
+	// maxCerts caps cert.NAME annotations (the agent keeps 8 at most); each is certFiles files.
+	maxCerts  = 8
+	certFiles = 3
+	// maxCertNames caps the names one certificate asks for (the agent's own cap).
+	maxCertNames = 100
 )
 
 // The annotations a pod may set (each validated; any other under the prefix is refused).
@@ -62,6 +67,8 @@ var annotations = map[string]string{
 	"template-output":         "the rendered file's name in /run/roll (default secrets)",
 	"template.NAME":           "one more template, inline, rendered to /run/roll/NAME (16 KiB at most; 32 files a pod, write's included)",
 	"template-configmap.NAME": "one more template, from a ConfigMap of the pod's namespace (NAME/KEY), rendered to /run/roll/NAME",
+	"cert.NAME":               "a certificate from one of the project's CAs, CA:NAMES (the CA's name or ca_… id, then DNS names or IP addresses, comma-separated), its cert.pem, key.pem and chain.pem in /run/roll/NAME (3 files of the pod's 32)",
+	"mode":                    "sidecar (the default: the agent runs beside the app and keeps its files up to date) or init (it writes the files once, before the app starts, and exits)",
 	"file-group":              "the group (a GID) the agent's files are shared through (0640), when its containers run as different users; else the pod's fsGroup, only with a containers list",
 	"containers":              "the containers given the agent (comma-separated; default all)",
 	"run-as-user":             "the user the sidecar runs as, when the pod's securityContext names none (the app's image's user)",
@@ -160,6 +167,9 @@ var (
 	// A ConfigMap's name (a DNS subdomain) and one of its keys.
 	configMapRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/[-._A-Za-z0-9]{1,253}$`)
 	fileNameRe  = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$`)
+	// A CA's name or ca_… id, and a certificate's name (a DNS name, a wildcard, or an IP address).
+	caRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	certNameRe = regexp.MustCompile(`^[A-Za-z0-9*.:_-]{1,253}$`)
 )
 
 // want is what a pod asked for, validated.
@@ -170,7 +180,10 @@ type want struct {
 	// A template, inline or from a ConfigMap (NAME/KEY), and the file it renders to.
 	template, templateConfigMap, templateOutput string
 	// More templates (template.NAME, template-configmap.NAME), each rendered to /run/roll/NAME.
-	named      []namedTemplate
+	named []namedTemplate
+	// Certificates (cert.NAME), each in /run/roll/NAME.
+	certs      []namedCert
+	init       bool // mode: init
 	fileGroup  *int64
 	containers []string
 	runAsUser  *int64
@@ -183,6 +196,11 @@ type want struct {
 // /run/roll, and the template inline or as a ConfigMap's NAME/KEY.
 type namedTemplate struct {
 	name, inline, configMap string
+}
+
+// namedCert is a cert.NAME annotation: its directory's name in /run/roll, and its CA:NAMES.
+type namedCert struct {
+	name, spec string
 }
 
 // templateSource is one template the sidecar reads: where it is in the template volume, and
@@ -227,6 +245,22 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 				t.configMap = v
 			}
 			w.named = append(w.named, t)
+			continue
+		}
+		if dir, ok := strings.CutPrefix(name, "cert."); ok {
+			if !fileNameRe.MatchString(dir) || dir == "agent-token" {
+				return nil, refuse("%s: a certificate's directory name in /run/roll after the dot: A-Z, a-z, 0-9, ., _ and -, not agent-token", k)
+			}
+			ca, names, ok := strings.Cut(v, ":")
+			list := strings.Split(names, ",")
+			valid := ok && caRe.MatchString(ca) && len(list) <= maxCertNames
+			for _, n := range list {
+				valid = valid && certNameRe.MatchString(strings.TrimSpace(n))
+			}
+			if !valid {
+				return nil, bad(fmt.Sprintf("CA:NAMES, the CA's name (or ca_… id) and the certificate's DNS names or IP addresses, comma-separated (%d at most)", maxCertNames))
+			}
+			w.certs = append(w.certs, namedCert{name: dir, spec: v})
 			continue
 		}
 		if _, ok := annotations[name]; !ok || strings.Contains(name, ".") {
@@ -308,6 +342,11 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 				return nil, bad("a port, 1–65535")
 			}
 			w.port = n
+		case "mode":
+			if v != "sidecar" && v != "init" {
+				return nil, bad("sidecar or init")
+			}
+			w.init = v == "init"
 		case "image":
 			if !imageRe.MatchString(v) {
 				return nil, bad("an image reference")
@@ -349,9 +388,31 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 		}
 		seen[t.name] = true
 	}
-	// seen holds every file: write's or the pod's template's, and each named template's.
-	if n := len(seen); n > maxFiles {
-		return nil, refuse("the pod names %d files for the agent to write (its templates' and %swrite's): %d at most", n, annotationPrefix, maxFiles)
+	for _, c := range w.certs {
+		if seen[c.name] {
+			return nil, refuse("/run/roll/%s is named twice (by %scert.%s, and a template, %stemplate-output or %swrite): name each file once", c.name, annotationPrefix, c.name, annotationPrefix, annotationPrefix)
+		}
+		seen[c.name] = true
+	}
+	if len(w.certs) > maxCerts {
+		return nil, refuse("the pod names %d certificates (%scert.NAME): %d at most", len(w.certs), annotationPrefix, maxCerts)
+	}
+	// seen holds every file: write's or the pod's template's, each named template's, and each
+	// certificate's directory (3 files).
+	if n := len(seen) + (certFiles-1)*len(w.certs); n > maxFiles {
+		return nil, refuse("the pod names %d files for the agent to write (its templates', %swrite's and 3 for each certificate): %d at most", n, annotationPrefix, maxFiles)
+	}
+	if w.init {
+		// Nothing listens: no port, nothing to prefetch, and only files to read.
+		for _, a := range []string{"port", "prefetch"} {
+			if _, ok := ann[annotationPrefix+a]; ok {
+				return nil, refuse("%s%s: with %smode: init the agent writes its files and exits, and nothing listens: leave it out", annotationPrefix, a, annotationPrefix)
+			}
+		}
+		if len(seen) == 0 {
+			return nil, refuse("%smode: init writes files before the app starts and exits: name them with %swrite, a template (%stemplate, %stemplate.NAME…) or a certificate (%scert.NAME)", annotationPrefix, annotationPrefix, annotationPrefix, annotationPrefix, annotationPrefix)
+		}
+		return w, nil
 	}
 	if w.prefetch == nil {
 		w.prefetch = []string{w.environment + ":" + w.path}
@@ -414,17 +475,23 @@ func envName(s string) bool {
 func escape(s string) string { return strings.NewReplacer("~", "~0", "/", "~1").Replace(s) }
 
 // mutate is the patch that injects the agent into pod, in namespace ns, or none: nil when the pod
-// didn't ask (or was injected already), a refusal when it asked wrongly.
-func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
+// didn't ask (or was injected already), a refusal when it asked wrongly. sidecar says whether the
+// agent goes in as a native sidecar (it needs Kubernetes 1.29), not an init container that exits.
+func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, bool, error) {
+	ops, w, err := mutateWant(raw, ns, cfg)
+	return ops, w != nil && !w.init, err
+}
+
+func mutateWant(raw []byte, ns string, cfg injectorConfig) ([]patchOp, *want, error) {
 	if ns == "kube-system" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var pod podSpecView
 	if err := json.Unmarshal(raw, &pod); err != nil {
-		return nil, refuse("the pod doesn't decode: %v", err)
+		return nil, nil, refuse("the pod doesn't decode: %v", err)
 	}
 	if pod.Metadata.Labels[injectLabel] != "true" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	ours := func(name string) bool { return name == agentName }
 	hasAgent := false
@@ -436,17 +503,17 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 	}
 	if _, marked := pod.Metadata.Annotations[injectedAnnotation]; marked {
 		if hasAgent {
-			return nil, nil // injected already: a reinvocation, or a pod copied from an injected one
+			return nil, nil, nil // injected already: a reinvocation, or a pod copied from an injected one
 		}
-		return nil, refuse("%s is the injector's own mark, but the pod has no %s container: remove the annotation", injectedAnnotation, agentName)
+		return nil, nil, refuse("%s is the injector's own mark, but the pod has no %s container: remove the annotation", injectedAnnotation, agentName)
 	}
 	if hasAgent {
-		return nil, refuse("the pod already has a container named %s: rename it, or drop the %s label and keep your own sidecar", agentName, injectLabel)
+		return nil, nil, refuse("the pod already has a container named %s: rename it, or drop the %s label and keep your own sidecar", agentName, injectLabel)
 	}
 	injectorVolume := func(name string) bool { return name == oidcVolume || name == agentVolume || name == templateVolume }
 	for _, v := range pod.Spec.Volumes {
 		if injectorVolume(v.Name) {
-			return nil, refuse("the pod already has a volume named %s, which the injector adds", v.Name)
+			return nil, nil, refuse("the pod already has a volume named %s, which the injector adds", v.Name)
 		}
 	}
 	// The injector's volumes reach only the containers it serves (and the sidecar): a container that
@@ -454,13 +521,13 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 	for _, c := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
 		for _, m := range c.VolumeMounts {
 			if injectorVolume(m.Name) {
-				return nil, refuse("container %s already mounts a volume named %s, which the injector adds for the containers it serves (%scontainers): remove the mount", c.Name, m.Name, annotationPrefix)
+				return nil, nil, refuse("container %s already mounts a volume named %s, which the injector adds for the containers it serves (%scontainers): remove the mount", c.Name, m.Name, annotationPrefix)
 			}
 		}
 	}
 	w, err := asked(pod.Metadata.Annotations, cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// The containers given the agent: every one (init containers too, which start after it), or
@@ -482,7 +549,7 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 				}
 			}
 			if !found {
-				return nil, refuse("%scontainers names %s, which the pod doesn't have", annotationPrefix, name)
+				return nil, nil, refuse("%scontainers names %s, which the pod doesn't have", annotationPrefix, name)
 			}
 		}
 		targets = picked
@@ -490,7 +557,7 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 
 	user, group, err := sharing(pod.Spec.SecurityContext, w, targets)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var podUser *int64
 	if pod.Spec.SecurityContext != nil {
@@ -500,9 +567,13 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 	var ops []patchOp
 	// First the existing containers, by their indexes before the sidecar goes in front.
 	mount := map[string]any{"name": agentVolume, "mountPath": agentDir, "readOnly": true}
-	env := []map[string]any{
-		{"name": "ROLL_AGENT_TOKEN_FILE", "value": agentTokenFile},
-		{"name": "ROLL_AGENT_URL", "value": fmt.Sprintf("http://127.0.0.1:%d", w.port)},
+	// In init mode nothing listens and there's no token: the containers get the files only.
+	var env []map[string]any
+	if !w.init {
+		env = append(env,
+			map[string]any{"name": "ROLL_AGENT_TOKEN_FILE", "value": agentTokenFile},
+			map[string]any{"name": "ROLL_AGENT_URL", "value": fmt.Sprintf("http://127.0.0.1:%d", w.port)},
+		)
 	}
 	if out := w.outFile(); out != "" {
 		env = append(env, map[string]any{"name": "ROLL_SECRETS_FILE", "value": out})
@@ -510,13 +581,13 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 	for _, t := range targets {
 		for _, m := range t.c.VolumeMounts {
 			if m.MountPath == agentDir || strings.HasPrefix(m.MountPath, agentDir+"/") {
-				return nil, refuse("container %s already mounts %s, where the injector puts the agent's token", t.c.Name, m.MountPath)
+				return nil, nil, refuse("container %s already mounts %s, where the injector puts the agent's token", t.c.Name, m.MountPath)
 			}
 		}
 		for _, e := range t.c.Env {
 			for _, ours := range env {
 				if e.Name == ours["name"] {
-					return nil, refuse("container %s already sets %s, which the injector sets", t.c.Name, e.Name)
+					return nil, nil, refuse("container %s already sets %s, which the injector sets", t.c.Name, e.Name)
 				}
 			}
 		}
@@ -524,6 +595,9 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 			ops = append(ops, patchOp{"add", t.path + "/volumeMounts", []any{mount}})
 		} else {
 			ops = append(ops, patchOp{"add", t.path + "/volumeMounts/-", mount})
+		}
+		if len(env) == 0 {
+			continue
 		}
 		if t.c.Env == nil {
 			ops = append(ops, patchOp{"add", t.path + "/env", env})
@@ -557,7 +631,8 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 	if pod.Spec.InitContainers == nil {
 		ops = append(ops, patchOp{"add", "/spec/initContainers", []any{sidecar}})
 	} else {
-		// First: the app's own init containers start after it, and can read too.
+		// First: the app's own init containers start after it (in init mode, after it wrote the
+		// files and exited), and can read too.
 		ops = append(ops, patchOp{"add", "/spec/initContainers/0", sidecar})
 	}
 
@@ -566,7 +641,7 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 	} else {
 		ops = append(ops, patchOp{"add", "/metadata/annotations/" + escape(injectedAnnotation), "true"})
 	}
-	return ops, nil
+	return ops, w, nil
 }
 
 // templateVolumeFor is the projected volume holding the templates, or nil when there are none:
@@ -706,7 +781,8 @@ func sharing(podSC *securityContext, w *want, targets []target) (*int64, *shared
 }
 
 // sidecarFor is the agent's container: a native sidecar (restartPolicy: Always, Kubernetes 1.29+)
-// whose startup probe passes once its prefetch (and its file) is done, so the app starts after.
+// whose startup probe passes once its prefetch (and its files) are done, so the app starts after;
+// or, in init mode, a plain init container running `agent --once`, which the app starts after.
 func sidecarFor(w *want, cfg injectorConfig, user, podUser *int64, group *sharedGroup) map[string]any {
 	args := []string{"secrets"}
 	if w.project != "" {
@@ -717,7 +793,11 @@ func sidecarFor(w *want, cfg injectorConfig, user, podUser *int64, group *shared
 		args = append(args, "--path", w.path)
 	}
 	port := strconv.Itoa(w.port)
-	args = append(args, "agent", "--port", port, "--token-file", agentTokenFile, "--prefetch", strings.Join(w.prefetch, ","))
+	if w.init {
+		args = append(args, "agent", "--once")
+	} else {
+		args = append(args, "agent", "--port", port, "--token-file", agentTokenFile, "--prefetch", strings.Join(w.prefetch, ","))
+	}
 	switch {
 	case w.template != "" || w.templateConfigMap != "":
 		args = append(args, "--write", w.outFile(), "--template", templateDir+"/template")
@@ -726,6 +806,9 @@ func sidecarFor(w *want, cfg injectorConfig, user, podUser *int64, group *shared
 	}
 	for _, t := range w.named {
 		args = append(args, "--render", templateDir+"/named/"+t.name+"="+agentDir+"/"+t.name)
+	}
+	for _, c := range w.certs {
+		args = append(args, "--cert", c.spec+"="+agentDir+"/"+c.name)
 	}
 	if group != nil {
 		args = append(args, "--file-group", strconv.FormatInt(group.gid, 10), "--file-mode", "0640")
@@ -768,27 +851,31 @@ func sidecarFor(w *want, cfg injectorConfig, user, podUser *int64, group *shared
 	if len(w.templateSources()) > 0 {
 		mounts = append(mounts, map[string]any{"name": templateVolume, "mountPath": templateDir, "readOnly": true})
 	}
-	return map[string]any{
+	c := map[string]any{
 		"name":            agentName,
 		"image":           w.image,
 		"imagePullPolicy": "IfNotPresent",
-		"restartPolicy":   "Always",
 		"args":            args,
 		"env": []map[string]any{
 			{"name": "ROLL_API_URL", "value": cfg.apiURL},
 			{"name": "ROLL_IDENTITY", "value": w.identity},
 			{"name": "ROLL_OIDC_TOKEN_FILE", "value": oidcDir + "/token"},
 		},
-		"startupProbe": map[string]any{
-			"exec":             map[string]any{"command": []string{"roll", "secrets", "agent", "--health", "--port", port}},
-			"periodSeconds":    1,
-			"timeoutSeconds":   5,
-			"failureThreshold": 120,
-		},
 		"volumeMounts":    mounts,
 		"resources":       resources,
 		"securityContext": sc,
 	}
+	// In init mode a plain init container: it writes the files and exits 0, or the pod doesn't start.
+	if !w.init {
+		c["restartPolicy"] = "Always"
+		c["startupProbe"] = map[string]any{
+			"exec":             map[string]any{"command": []string{"roll", "secrets", "agent", "--health", "--port", port}},
+			"periodSeconds":    1,
+			"timeoutSeconds":   5,
+			"failureThreshold": 120,
+		}
+	}
+	return c
 }
 
 // The AdmissionReview, as far as the injector reads and answers it (admission.k8s.io/v1).
@@ -835,8 +922,8 @@ func (in *injector) review(ctx context.Context, req *admissionRequest) *admissio
 	if req.Kind.Kind != "Pod" || req.Kind.Group != "" || req.Operation != "CREATE" {
 		return res
 	}
-	ops, err := mutate(req.Object, req.Namespace, in.cfg)
-	if err == nil && len(ops) > 0 && in.ready != nil {
+	ops, sidecar, err := mutate(req.Object, req.Namespace, in.cfg)
+	if err == nil && len(ops) > 0 && sidecar && in.ready != nil {
 		err = in.ready(ctx)
 	}
 	if err != nil {

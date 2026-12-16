@@ -321,7 +321,7 @@ mod tests {
         }
         /// Ada's note on `/hello`, as roll code names the person who posted it.
         async fn feedback(&self, _: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
-            Ok(vec![crate::notes::Note { id: "rev_1".into(), path: "/hello".into(), selector: "h1".into(), note: "bigger".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, person: true }])
+            Ok(vec![crate::notes::Note { id: "rev_1".into(), path: "/hello".into(), selector: "h1".into(), note: "bigger".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, assignee: None, priority: None, person: true }])
         }
         async fn report(&self, _: &Preview, _: &Settings) {}
         async fn forget(&self, _: &Preview, _: Option<&str>) {}
@@ -360,7 +360,7 @@ mod tests {
             user == "usr_ada" && self.project.load(Ordering::SeqCst)
         }
         fn names_of(&self, user: &str) -> anyhow::Result<crate::ports::Names> {
-            Ok(crate::ports::Names { handle: if user == "usr_ada" { "ada".into() } else { String::new() }, github: Vec::new() })
+            Ok(crate::ports::Names { handle: if user == "usr_ada" { "ada".into() } else { String::new() }, github: Vec::new(), owner: None })
         }
     }
 

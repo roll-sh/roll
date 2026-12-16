@@ -8570,6 +8570,7 @@ dependencies = [
  "nosql-types",
  "packages-control",
  "pg-storage",
+ "rcgen",
  "regex",
  "reqwest",
  "roll-access",

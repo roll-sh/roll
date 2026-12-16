@@ -62,6 +62,15 @@ impl Code {
         }
     }
 
+    /// `403 person_reopen`: reopening is a person's call (a closed pull request may be one a person
+    /// turned down): no bot, no agent's token. An agent makes a new change instead.
+    pub(crate) fn refuse_agent_reopen(caller: &Caller) -> Result<()> {
+        if caller.bot().is_some() || caller.agent().is_some() {
+            return Err(Error::Coded(403, "person_reopen", "A person reopens a pull request: an agent makes a new one.".into()));
+        }
+        Ok(())
+    }
+
     /// `403 lead_no_code`: a lead writes no code (§7.5): no change, no clone, no publish, no
     /// git grant. Enforced here and in [`BotCaller::may_push`], not by its prompt.
     pub(crate) fn refuse_lead_code(caller: &Caller) -> Result<()> {
