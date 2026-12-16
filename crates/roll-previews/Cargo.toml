@@ -25,6 +25,7 @@ diffy.workspace = true
 flate2.workspace = true
 futures.workspace = true
 hex.workspace = true
+libc.workspace = true
 humantime.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

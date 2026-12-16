@@ -958,7 +958,11 @@ behind the `Apps` trait:
      `x-roll-preview-key` to get through a private preview's gate to another (Safety, "Its own
      services"); `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
      `ROLL_DEPLOYMENT`, the push, which a request names to reach it again (skew protection).
-- **Shared images and caches.** Images are pulled once per node. Each repo has one package cache
+- **Shared images and caches.** Images are pulled once per node, with none of the node's
+  registry logins: a service's (or a check's) `image` runs once this daemon pulled it with no
+  login, so a copy that's only on the node (an image a login of the node's once pulled, another
+  preview's kept build) is never one a tenant's `image` runs, and one of roll's own names there
+  (`roll-…`) is refused outright. Each repo has one package cache
   (on Docker a volume at `/roll-cache`), shared by every preview of the repo's own code. npm,
   pnpm, yarn, bun, pip, uv, cargo and go are pointed into it, so the second preview installs from
   what the first downloaded. The cache goes with the repo's last preview. It saves downloads;
@@ -1292,44 +1296,82 @@ health = "/healthz"
   that builds in its own folder is `dir = "apps/web"` with `dockerfile = "Dockerfile"`. It's
   copied, never bind-mounted: the work tree is leased only while roll copies that folder into a
   directory of the build's own (links as links, never followed), and the build reads the copy.
-  `.dockerignore` applies as Docker reads it.
+  The copy is made under rolld's home (`<home>/previews/builds/work`, emptied when the daemon
+  starts, never the system's temporary directory) and holds at most 2 GiB of files in at most
+  1,000,000 entries: past either the start fails saying so ("its build context is larger than
+  2048 MiB"). `.dockerignore` applies as Docker reads it, and so does the Dockerfile's own
+  (`<dockerfile>.dockerignore`, beside it); neither shrinks what roll copies.
 - **A pushed tree is hostile.** Before anything is copied, every part of `dir` and of
   `dockerfile` is read with `symlink_metadata` in the leased work tree: a part that is a link (out
   of the tree or not), a folder where the file should be, a file over 1 MiB or one that isn't
   there fails the service's start saying which (`dockerfile "Dockerfile": apps/web/Dockerfile is
-  a link…`), and so does a `.dockerignore` that is a link. The file is then checked as roll apps
-  checks a tree's own Dockerfile (`apps_build::check_fetches`, `check_base`): no `ADD` of a URL and
-  no custom `# syntax=` frontend (BuildKit fetches those itself, from the daemon's own network),
-  no base on a registry at a private address, and none of roll's own images.
-- **The build** (Docker: `docker build` with BuildKit) runs once per preview, service and
-  revision, concurrent starts of a revision waiting for one build, as with `build`:
-  - **No secret.** No build argument comes from the preview's environment (none of its
-    variables, data URLs or secrets: read them at run time), there's no `--secret` and no SSH
-    agent, and no entitlement is given (BuildKit refuses `RUN --network=host` and
-    `--security=insecure`). The CLI runs with none of rolld's own environment.
-  - **Its bases come from their registries** (`--pull`), never from the node's own images:
+  a link…`), and so does a `.dockerignore` that is a link.
+- **What a Dockerfile may not do** (`image_builder::dockerfile_ok`), each refused before
+  anything is built, the start's error naming it:
+  - **A `# syntax=` line**, any: a frontend is an image BuildKit fetches and runs to read the
+    file, and an older one reads it differently from roll (no heredocs), so roll's reading of
+    the file would miss what's built. A preview's Dockerfile is built with the builder's own.
+  - **`ONBUILD`**: its instruction runs in whatever builds on the stage, unread by roll. The
+    word can't appear in the file outside a comment, however it's split over continued lines
+    (so `FROM node:onbuild` is refused too).
+  - **What BuildKit would fetch itself**, as roll apps refuses it (`apps_build::check_fetches`,
+    `check_base`): an `ADD` of a URL, a base on a registry at a private address.
+  - **A base that is one of roll's own images on the node** (`roll-previews-build-…`, another
+    preview's kept build; `config::rolls_own_image`: a bare name starting with `roll-`). The same
+    name is refused as a service's or a check's `image`.
+- **The build** runs once per preview, service and revision, concurrent starts of a revision
+  waiting for one build, as with `build`. It never runs on the Docker daemon's own BuildKit:
+  that one fetches from the host's network, shares its layers and cache mounts between every
+  build on the node, and holds its steps to no limit.
+  - **A builder of its project's own** (`image_builder`: `docker buildx`'s `docker-container`
+    driver, BuildKit in a container, as roll apps' builds have): one for the project's own code
+    and another for code from outside its repos (a fork's), made for the build and removed after
+    it, its cache kept in its volume for the next. A fork's build never runs on the builder the
+    project's own code uses, whatever its Dockerfile or its base images do.
+  - **Its network** is the node's build network: `--internal`, with no address of the host's on
+    it (Docker 28's isolated gateway; on an older Docker the build fails saying so), its one way
+    out roll previews' egress proxy for any host at its public addresses, on ports 443 and 80
+    (`egress.js` with `ANY=1`, the proxy a preview's listed hosts go through). BuildKit's own
+    fetches (base images, a base image's `ONBUILD ADD`) and its steps go through it, the steps
+    by the proxy variables every package manager reads: nothing reaches this host, a private
+    network or the cloud's metadata service. In a project whose previews' code has no route out
+    (`egress: "roll"`, or a fork's under `egress_forks`) the steps get no network at all
+    (`--network none`), not even the proxy; base images are still pulled.
+  - **Its limits.** A builder, its steps with it, has 4 GiB of memory, 2 CPUs
+    (`ROLL_PREVIEWS_BUILDER_MEMORY_MB`, `ROLL_PREVIEWS_BUILDER_CPUS`) and 4,096 processes, and
+    its cache 5 GB, which BuildKit collects it back under. A build starts only with 16 GiB free
+    where Docker keeps its images and where contexts are copied ("this node has 9 GiB free…").
+    It has `build_timeout` (an hour), and a stop (a sleep, a new push) stops it at once. One
+    image build runs per project at a time; another of the same project waits before anything
+    is copied, saying so in its output, and isn't billed for the wait.
+  - **No secret, no login.** No build argument comes from the preview's environment (none of
+    its variables, data URLs or secrets: read them at run time), there's no `--secret` and no
+    SSH agent, and no entitlement is given. The Docker CLI runs with none of rolld's own
+    environment and under a configuration with no registry login
+    (`<home>/previews/builds/docker`), so a login of the node's (an ECR login, a credential
+    helper) never pulls a tenant's base.
+  - **Its bases come from their registries**: the builder holds none of the node's images, so
     another preview's kept build is never a base, whatever a `FROM $ARG` resolves to.
-  - **Its layers and cache mounts are its repo's own.** BuildKit's layer cache and cache mounts
-    are the daemon's, every project's on the node, so each build's are kept apart as roll apps
-    keeps a service's (`apps_build::isolate_caches`: every cache mount's `id` namespaced, every
-    stage's `RUN` steps keyed by `ROLL_LAYERS`, the one build argument, its value in the CLI's
-    environment and never on its command line). A repo's trusted previews share them, so a second
-    preview of the repo builds from the first's layers; a fork's preview has its own, so code from
-    outside the repo never leaves a layer or a cached file another build starts from.
-  - **Its network** is Docker's default one, as a start's container's is. In a project whose
-    previews' code has no route out (`egress: "roll"`, or a fork's under `egress_forks`) its steps
-    get no network at all (`--network none`): BuildKit's steps can't join the preview's own
-    network, so there's no proxy to the listed hosts for them. Base images are still pulled (the
-    daemon pulls those).
-  - **Its time and size.** It has `build_timeout` (an hour), and a stop (a sleep, a new push)
-    stops it at once. Two image builds run at once on a node (BuildKit's steps are the daemon's,
-    not held to the service's `memory` and `cpus`); a third waits, saying so in its output. An
-    image over 8 GiB (never more than `ROLL_PREVIEWS_IMAGES_MAX_GB`) isn't kept: the start fails
-    saying its size.
-  - **Its output** (`docker build`'s plain progress) is the preview's `build:<service>` job at the
-    head the start was at, followed while it runs, then kept and masked as a build's is, and its
-    time counts as a job's at the service's `memory`. A build that fails fails the start with its
-    exit code and its last 30 lines.
+  - **Its layers and cache mounts are its repo's own.** Within a builder each repo's are kept
+    apart as roll apps keeps a service's (`apps_build::isolate_caches`: every cache mount's `id`
+    under a namespace, every stage's `RUN` steps keyed by `ROLL_LAYERS`, the one build argument,
+    its value in the CLI's environment and never on its command line). The namespace is an HMAC
+    of the project, the repo and (for a fork) the preview under a secret of the node's
+    (`<home>/previews/builds/cache.key`, 0600, made once): nothing made of ids a Dockerfile, or
+    a base image's `ONBUILD`, could name. A repo's previews share them, so a second preview
+    builds from the first's layers; a fork's preview has its own.
+  - **Its image's size.** The image is loaded under a name of the build's own and gets its kept
+    name only once it's whole and within 8 GiB (never more than
+    `ROLL_PREVIEWS_IMAGES_MAX_GB`): a build stopped in between leaves nothing a start would run
+    (the sweep removes it), and a larger image fails the start saying its size.
+  - **Its output** (`docker buildx build`'s plain progress) is the preview's `build:<service>`
+    job at the head the start was at, followed while it runs, then kept and masked as a build's
+    is, and its time counts as a job's at the service's `memory`, from when its project's slot
+    was its. A build that fails fails the start with its exit code and its last 30 lines.
+  - **What's left on a node**: each project's two builders' caches (a volume each, at most 5 GB,
+    not counted in `ROLL_PREVIEWS_IMAGES_MAX_GB`), removed once the project has no preview left;
+    the build network and its proxy; and builders a daemon that stopped mid-build left, removed
+    when it starts.
 - **The image** is kept as a build's is: the same name
   (`roll-previews-build-<preview>-<service>:<revision>`), labels and home, so "Eviction" above
   holds for it unchanged (it goes with its pushes, its service, its preview and from a node the
@@ -1349,8 +1391,9 @@ health = "/healthz"
   starting. roll code's own single-container previews refuse a `dockerfile` the same way.
   `a_dockerfile_is_built_once_per_revision_and_starts_run_from_its_image`,
   `where_no_image_can_be_built_a_dockerfile_service_says_so_and_doesnt_start`,
+  `a_dockerfile_that_reaches_past_its_own_build_is_refused_saying_why`,
   `dockerfile_with_image_or_build_is_a_config_error`,
-  `a_dockerfile_is_built_into_the_kept_image_its_start_runs_from`.
+  `a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image`.
 
 ### A repo without `[preview]`
 
@@ -7541,8 +7584,8 @@ assigned to you or mentioning you, across your projects ("Notes assigned, with a
 "Waiting on you"). Then a repo's own
 Dockerfile: `[preview] dockerfile` is built once per preview, service and revision into the kept
 image its starts run from, under a build's rules (no secret, its context a copy, a fork's only
-once approved), refused on Fargate saying why, and suggested for a repo that has one
-("`[preview]`", "A repo's own Dockerfile").
+once approved, on a BuildKit of its project's own with no way to this host), refused on Fargate
+saying why, and suggested for a repo that has one ("`[preview]`", "A repo's own Dockerfile").
 
 1. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.

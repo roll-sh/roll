@@ -659,8 +659,22 @@ fn valid_id(id: &str, prefix: &str) -> bool {
     id.len() <= 64 && id.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+/// Whether `image` names one of roll's own images on a node rather than a tenant's: a bare name
+/// (no registry, no namespace: the shape of a Docker Hub official image) starting with `roll-`,
+/// which is how roll names what it builds and keeps there (`roll-previews-build-…`, another
+/// preview's kept build; `roll-apps-…`). No registry serves such a name.
+pub fn rolls_own_image(image: &str) -> bool {
+    let name = image.trim().to_ascii_lowercase();
+    let name = ["docker.io/", "index.docker.io/", "registry-1.docker.io/"].iter().find_map(|r| name.strip_prefix(r)).unwrap_or(&name);
+    let name = name.strip_prefix("library/").unwrap_or(name);
+    !name.contains('/') && name.starts_with("roll-")
+}
+
 fn image(at: &str, image: String) -> Result<String, String> {
     let image = image.trim().to_string();
+    if rolls_own_image(&image) {
+        return Err(format!("{FILE} {at}: image {image:?} is one of roll's own names on a node (roll-…), never an image to run"));
+    }
     // An image reference: registry/name:tag@digest. No whitespace, and never an option.
     if image.is_empty()
         || image.len() > 255
@@ -820,6 +834,10 @@ mod tests {
         let with = |keys: &str| RollToml::parse(&format!("[preview]\ndockerfile = \"Dockerfile\"\n{keys}")).map(|t| t.preview.unwrap());
         assert!(with("image = \"node:22\"\nport = 3000\n").unwrap_err().contains("dockerfile and image are one or the other"));
         assert!(with("build = \"npm ci\"\nport = 3000\n").unwrap_err().contains("build and build_keeps go with image"));
+        // Another preview's kept build on the node is never an `image` either.
+        let kept = RollToml::parse("[preview]\nimage = \"roll-previews-build-pv1-web:cs1\"\nrun = \"x\"\nport = 3000\n").unwrap_err();
+        assert!(kept.contains("one of roll's own names"), "{kept}");
+        assert!(rolls_own_image("docker.io/library/roll-apps-web:d1") && !rolls_own_image("ghcr.io/acme/roll-web:1") && !rolls_own_image("node:22"));
         assert!(with("run = \"node app.js\"\n").unwrap_err().contains("port is required"));
         for out in ["../Dockerfile", "/etc/passwd", "a//b", "./Dockerfile"] {
             let e = RollToml::parse(&format!("[preview]\ndockerfile = \"{out}\"\nport = 3000\n")).unwrap_err();

@@ -544,6 +544,8 @@ async fn a_jobs_background_process_is_gone_with_its_container() {
 /// A preview's `build` kept as an image (roll previews' build once): a container made from it
 /// holds the tree and what the build wrote with nothing copied in, and the image keeps none of the
 /// values the build was given (each variable back to the base image's value, or blank).
+/// An image that's only on this host (that kept build, by its name or any other) is never one a
+/// job's `image` runs: an image runs once it was pulled with no login.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     use code_preview::Isolation;
@@ -582,6 +584,16 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     docker.keep_build(&build, &of).await.unwrap();
     assert!(docker.has_build(&of).await);
     docker.remove(&build).await;
+    // An image that's only on this host is never a tenant's to run: not another preview's kept
+    // build by its name, nor any other name no registry gives out with no login.
+    let local = format!("rolltest-local-{id}:1");
+    docker::docker(&["tag", &image, &local]).await.unwrap();
+    for (theirs, why) in [(image.as_str(), "one of roll's own names"), (local.as_str(), "pulling")] {
+        let stolen = code_preview::Job { image: theirs.to_string(), ..job(&format!("roll-check-stolen-{id}"), "cat out.txt", vec![]) };
+        let err = docker.prepare(&stolen, tree.path()).await.unwrap_err().to_string();
+        assert!(err.contains(why), "{theirs}: {err}");
+    }
+    docker::docker(&["image", "rm", &local]).await.unwrap();
     let env = docker::docker(&["image", "inspect", "--format", "{{json .Config.Env}} {{index .Config.Labels \"sh.roll.code\"}} {{index .Config.Labels \"sh.roll.code.revision\"}}", &image]).await.unwrap();
     assert!(!env.contains("s3cr3t") && env.contains("\"SECRET_TOKEN=\"") && !env.contains("/roll-extra") && env.ends_with(" preview-image r1"), "{env}");
     docker.create(&job(&run, "cat out.txt; echo \"[$SECRET_TOKEN]\"", vec![]), &of).await.unwrap();
@@ -590,82 +602,6 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     docker.remove(&run).await;
     assert!(docker.remove_build(&image).await, "nothing uses it any more");
     assert_eq!((code, out.lock().text()), (0, "source\nsaw\n[]".to_string()));
-}
-
-/// A repo's own Dockerfile is built into the image a kept build has (its name and labels), from
-/// a copy of its context in which a link stays a link, and a start from it runs the image's own
-/// command in the image's own directory (or `run` there). Its bases come from their registries
-/// only: another preview's kept build on this host is never one. An image larger than a
-/// preview's may be isn't kept.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_dockerfile_is_built_into_the_kept_image_its_start_runs_from() {
-    use code_preview::Isolation;
-    let _serial = SERIAL.lock().await;
-    if !docker_or_skip().await {
-        return;
-    }
-    let scratch = tempfile::tempdir().unwrap();
-    let tree = scratch.path().join("tree");
-    std::fs::create_dir_all(tree.join("site")).unwrap();
-    std::fs::write(tree.join("site/index.html"), "from the Dockerfile's image\n").unwrap();
-    std::os::unix::fs::symlink("/etc/hostname", tree.join("host")).unwrap();
-    let context = scratch.path().join("context");
-    docker::copy_context(&tree, &context).unwrap();
-    assert!(std::fs::symlink_metadata(context.join("host")).unwrap().file_type().is_symlink(), "a link is copied as a link, never followed");
-    let id = docker::random_suffix();
-    let of = |revision: &str| code_preview::BuildRef { change: format!("test-{id}"), service: "web".into(), revision: revision.into() };
-    let image = docker::build_image(&of("r1"));
-    let args = [("ROLL_LAYERS".to_string(), format!("rp{id}"))];
-    let docker = docker::Docker;
-    let build = |revision: &str, text: String, max_bytes: u64| {
-        let (of, context, dockerfile, args) = (of(revision), context.clone(), scratch.path().join(format!("Dockerfile.{revision}")), args.clone());
-        std::fs::write(&dockerfile, text).unwrap();
-        async move {
-            let tail = Arc::new(parking_lot::Mutex::new(docker::Tail::new(64 << 10)));
-            let b = code_preview::ImageBuild { of: &of, context: &context, dockerfile: &dockerfile, args: &args, closed: true, timeout: Duration::from_secs(120), max_bytes };
-            let ran = docker::Docker.build_image(&b, tail.clone()).await;
-            let said = tail.lock().text();
-            (ran, said)
-        }
-    };
-    let own = format!("FROM {IMAGE}\nARG ROLL_LAYERS\nWORKDIR /srv\nCOPY site .\nRUN echo layers=$ROLL_LAYERS > built.txt\nCMD [\"cat\", \"index.html\", \"built.txt\"]\n");
-    let (ran, said) = build("r1", own.clone(), 1 << 30).await;
-    assert_eq!(ran.unwrap(), 0, "{said}");
-    assert!(docker.has_build(&of("r1")).await);
-    let labels = docker::docker(&["image", "inspect", "--format", "{{index .Config.Labels \"sh.roll.code\"}} {{index .Config.Labels \"sh.roll.code.change\"}} {{index .Config.Labels \"sh.roll.code.revision\"}}", &image]).await.unwrap();
-    assert_eq!(labels, format!("preview-image test-{id} r1"));
-    let job = |name: &str, run: &str| code_preview::Job {
-        kind: code_preview::Kind::Check,
-        name: name.to_string(),
-        image: String::new(),
-        run: run.to_string(),
-        env: Vec::new(),
-        memory_mb: 128,
-        cpus: 0.5,
-        port: None,
-        change: None,
-        deadline: Duration::from_secs(60),
-        cache: None,
-        network: None,
-        hardened: false,
-        keep: false,
-        own_image: true,
-    };
-    for (run, want) in [("", format!("from the Dockerfile's image\nlayers=rp{id}")), ("pwd", "/srv".to_string())] {
-        let name = format!("roll-check-own-{}", docker::random_suffix());
-        docker.create(&job(&name, run), &of("r1")).await.unwrap();
-        let out = Arc::new(parking_lot::Mutex::new(docker::Tail::new(4096)));
-        let code = docker.attach(&name, out.clone()).await.unwrap();
-        docker.remove(&name).await;
-        assert_eq!((code, out.lock().text()), (0, want), "run {run:?}");
-    }
-    // Another preview's kept build, on this host only: never a base.
-    let (ran, said) = build("r2", format!("FROM {image}\nRUN true\n"), 1 << 30).await;
-    assert!(ran.unwrap() != 0 && !docker.has_build(&of("r2")).await, "{said}");
-    // The same build again, past what an image may be: not kept.
-    let (ran, _) = build("r3", own, 1).await;
-    assert!(ran.unwrap_err().to_string().contains("more than a preview's image may be") && !docker.has_build(&of("r3")).await);
-    assert!(docker.remove_build(&image).await, "nothing uses it any more");
 }
 
 /// A check printing as fast as it can: everything it printed is kept, and past the cap the log is

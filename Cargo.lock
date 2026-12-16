@@ -8890,6 +8890,7 @@ dependencies = [
  "hyper 1.12.0",
  "hyper-util",
  "image",
+ "libc",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",

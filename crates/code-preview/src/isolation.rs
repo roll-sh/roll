@@ -79,10 +79,27 @@ pub struct Job {
     pub own_image: bool,
 }
 
+/// The BuildKit a Dockerfile is built on ([`ImageBuild::builder`]): one of the caller's own,
+/// never the daemon's (whose fetches go out on the host's network, and whose layers and cache
+/// mounts every build on the node shares).
+#[derive(Clone, Debug)]
+pub struct ImageBuilder {
+    /// Its name (`docker buildx … --builder`).
+    pub name: String,
+    /// The only way out of its network (`http://<address>:3128`, public hosts only): its steps
+    /// get it as the proxy variables, unless the build is closed.
+    pub proxy: String,
+    /// The Docker CLI's configuration the builder was made under (`DOCKER_CONFIG`): one with no
+    /// registry login.
+    pub config: std::path::PathBuf,
+}
+
 /// A repo's own Dockerfile built into the kept build `of` ([`Isolation::build_image`]). Nothing of
 /// the preview's environment is in it: the build gets no variable, secret or SSH agent.
 pub struct ImageBuild<'a> {
     pub of: &'a BuildRef,
+    /// The builder it runs on. Docker refuses a build without one.
+    pub builder: Option<&'a ImageBuilder>,
     /// The build's context: the caller's own copy of the service's folder, never a leased tree
     /// (the build reads it for as long as it runs).
     pub context: &'a Path,
@@ -324,9 +341,9 @@ pub trait Isolation: Send + Sync {
     }
     /// Build `b`'s Dockerfile and keep the image as the build `b.of`, as [`Isolation::keep_build`]
     /// keeps one (the same name, labels and eviction), its output going into `tail`: the build
-    /// tool's exit code (0: built and kept). Base images are always resolved at their registry,
-    /// never from this host's own images (another preview's kept build is never a base). Dropping
-    /// this stops the build.
+    /// tool's exit code (0: built and kept). It runs on `b.builder`, whose BuildKit has none of
+    /// this host's images, network or registry logins. The image has its kept name only once
+    /// it's whole and within `b.max_bytes`. Dropping this stops the build.
     async fn build_image(&self, _b: &ImageBuild<'_>, _tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32> {
         anyhow::bail!("{} builds no image", self.name())
     }

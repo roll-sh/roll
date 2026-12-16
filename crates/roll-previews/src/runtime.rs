@@ -38,7 +38,8 @@ pub trait Trees: Send + Sync {
     /// `into`, as the context its `dockerfile` is built with, and that Dockerfile's text. The
     /// file is checked to be a real one of the tree first
     /// ([`code_preview::config::dockerfile_in`]); the tree is leased only while it's copied.
-    async fn context(&self, _repo: &str, _revision: &str, _dir: Option<&str>, _dockerfile: &str, _into: &std::path::Path) -> anyhow::Result<String> {
+    /// At most `max_bytes` of files are copied: a larger folder fails the build, saying so.
+    async fn context(&self, _repo: &str, _revision: &str, _dir: Option<&str>, _dockerfile: &str, _into: &std::path::Path, _max_bytes: u64) -> anyhow::Result<String> {
         anyhow::bail!("no trees to build a Dockerfile from here")
     }
     /// Run a check-like job on a revision's tree (seeds): a pooled work tree, leased while the
@@ -143,6 +144,18 @@ pub struct RuntimeConfig {
     /// The largest image a service's own Dockerfile may build (never more than
     /// `images_max_bytes`): a larger one isn't kept, and its start fails saying so.
     pub dockerfile_image_max_bytes: u64,
+    /// rolld's directory for image builds (`<home>/previews/builds`: contexts' copies, the
+    /// builds' Docker configuration, the node's cache secret; [`crate::image_builder::Config::dir`]).
+    /// None: a temporary one.
+    pub builds_dir: Option<std::path::PathBuf>,
+    /// The most a Dockerfile build's context holds: the service's folder, copied.
+    pub context_max_bytes: u64,
+    /// An image builder's memory (MiB) and CPUs, its steps' with it
+    /// (`ROLL_PREVIEWS_BUILDER_MEMORY_MB`, `ROLL_PREVIEWS_BUILDER_CPUS`).
+    pub builder_memory_mb: u32,
+    pub builder_cpus: f64,
+    /// The least free disk an image build starts with.
+    pub build_free_disk_min_bytes: u64,
 }
 
 /// Previews' range by default: `10.253.0.0/16`, 1,024 previews' networks on a node (Postgres takes
@@ -227,6 +240,11 @@ impl Default for RuntimeConfig {
             build_timeout: Duration::from_secs(3600),
             images_max_bytes: 20 << 30,
             dockerfile_image_max_bytes: 8 << 30,
+            builds_dir: None,
+            context_max_bytes: 2 << 30,
+            builder_memory_mb: 4096,
+            builder_cpus: 2.0,
+            build_free_disk_min_bytes: 16 << 30,
         }
     }
 }
@@ -277,6 +295,8 @@ pub struct Runtime {
     /// What each preview's activity was told about a service's builds running at each start
     /// (preview, service, why): each once, gone with the service.
     told_rebuilds: Mutex<std::collections::HashSet<(String, String, String)>>,
+    /// The builders a repo's own Dockerfile is built on ([`crate::image_builder`]).
+    image_builders: crate::image_builder::Builders,
     /// Builds that succeeded and couldn't be kept for what they left ([`Unkeepable`]), and why:
     /// their revision builds at each start instead of in a task of its own that keeps nothing.
     /// In memory: a daemon that starts finds out again, once.
@@ -333,20 +353,6 @@ fn job_cache(repo: &str, preview: &str, untrusted: bool) -> Cache {
         true => Cache { name: own_cache_name(repo, preview), repo: None },
         false => Cache { name: cache_name(repo), repo: Some(repo.to_string()) },
     }
-}
-
-/// Whose a Dockerfile build's cache mounts and cached layers are (BuildKit's are its daemon's,
-/// every project's on the node): a repo's trusted previews share them, and a fork's preview
-/// (`fork`, its id) has its own, so code from outside the repo never leaves a layer or a cached
-/// file that another build starts from.
-fn image_cache_ns(project: &str, repo: &str, fork: Option<&str>) -> String {
-    use roll_crypto::sha2::{Digest as _, Sha256};
-    let mut h = Sha256::new();
-    for part in [project, repo, fork.unwrap_or("")] {
-        h.update((part.len() as u64).to_be_bytes());
-        h.update(part.as_bytes());
-    }
-    format!("rp{}", hex::encode(&h.finalize()[..12]))
 }
 
 /// The longest line [`Runtime::timed_lines`] keeps (bytes of its text; a stamp is ~31 more).
@@ -500,8 +506,19 @@ fn last_lines(text: &str, n: usize) -> &str {
 
 impl Runtime {
     pub fn new(cfg: RuntimeConfig, iso: Arc<dyn Isolation>, trees: Arc<dyn Trees>, store: Arc<Store>) -> Arc<Runtime> {
+        let image_builders = crate::image_builder::Builders::new(crate::image_builder::Config {
+            prefix: "roll-previews".into(),
+            dir: cfg.builds_dir.clone(),
+            networks: cfg.networks,
+            proxy_image: cfg.screenshot_image.clone(),
+            memory_mb: cfg.builder_memory_mb,
+            cpus: cfg.builder_cpus,
+            cache_gb: 5,
+            free_disk_min: cfg.build_free_disk_min_bytes,
+        });
         Arc::new_cyclic(|me| Runtime {
             domains: Mutex::new((None, Arc::new(std::collections::HashSet::new()))),
+            image_builders,
             cfg,
             iso,
             trees,
@@ -532,8 +549,12 @@ impl Runtime {
         let _ = self.engine.set(Arc::downgrade(engine));
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
-            // What a previous process left of kept builds (a crash, a preview deleted meanwhile).
+            // What a previous process left of kept builds (a crash, a preview deleted meanwhile)
+            // and of image builders (one that stopped mid-build).
             if let Some(rt) = this.upgrade() {
+                if rt.iso.name() == "docker" && rt.iso.builds_images() {
+                    rt.image_builders.remove_leftovers().await;
+                }
                 rt.prune_builds().await;
             }
             let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -1191,8 +1212,9 @@ impl Runtime {
 
     /// Build the service's own Dockerfile into the build `of`, under a build's rules: its output
     /// is the preview's `build:<service>` job at the head the start was at (kept and masked as a
-    /// build's), its time counted as a job's, within [`RuntimeConfig::build_timeout`]. A build
-    /// that fails, runs out of time or leaves too large an image fails the start.
+    /// build's), its time counted as a job's from when its project's build slot was its, within
+    /// [`RuntimeConfig::build_timeout`]. A build that fails, runs out of time or leaves too
+    /// large an image fails the start.
     async fn build_dockerfile(&self, preview: &str, live: &Live, t: &Target, file: &str, of: &BuildRef, stops: u64) -> anyhow::Result<()> {
         let engine = self.engine()?;
         let base = of.service.as_str();
@@ -1200,10 +1222,9 @@ impl Runtime {
         let short: String = t.revision.strip_prefix("cs_").unwrap_or(&t.revision).chars().take(10).collect();
         let _ = self.store.log(preview, &format!("building {base} at {short}: {file}"));
         let (kept, watch) = engine.build_started(preview, base);
-        let started = Instant::now();
         let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(64 << 10).watching(Some(watch))));
-        let ran = self.dockerfile_built(preview, t, file, of, tail.clone(), live, stops).await;
-        if let Err(e) = self.store.add_run_usage(preview, t.spec.memory_mb as f64 / 1024.0, started.elapsed().as_millis() as i64) {
+        let (ran, billed) = self.dockerfile_built(preview, t, file, of, tail.clone(), live, stops).await;
+        if let Err(e) = self.store.add_run_usage(preview, t.spec.memory_mb as f64 / 1024.0, billed.as_millis() as i64) {
             warn!(%preview, error = %e, "previews: a build's cost");
         }
         let out = tail.lock().text();
@@ -1217,29 +1238,67 @@ impl Runtime {
         }
     }
 
-    /// The Dockerfile checked, then built from a copy of its folder: the build tool's exit code.
-    /// What the file would have BuildKit fetch or pull by itself is refused first, as roll apps
-    /// refuses it ([`apps_build::check_fetches`], [`apps_build::check_base`]), and its cache
-    /// mounts and layers are kept its repo's own ([`apps_build::isolate_caches`]): a fork's are
-    /// its preview's alone.
+    /// The Dockerfile built once its project's build slot is this build's (one image build a
+    /// project at a time, waited for before anything is copied): the build tool's exit code,
+    /// and how long the build held the slot (what's billed: never the wait).
     #[allow(clippy::too_many_arguments)]
-    async fn dockerfile_built(&self, preview: &str, t: &Target, file: &str, of: &BuildRef, tail: Arc<Mutex<code_preview::docker::Tail>>, live: &Live, stops: u64) -> anyhow::Result<i32> {
+    async fn dockerfile_built(&self, preview: &str, t: &Target, file: &str, of: &BuildRef, tail: Arc<Mutex<code_preview::docker::Tail>>, live: &Live, stops: u64) -> (anyhow::Result<i32>, Duration) {
+        let slot = self.image_builders.slot(&t.project);
+        let _turn = match slot.clone().try_lock_owned() {
+            Ok(turn) => turn,
+            Err(_) => {
+                tail.lock().push(b"waiting for another image build of this project to finish\n");
+                loop {
+                    tokio::select! {
+                        turn = slot.clone().lock_owned() => break turn,
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            if live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
+                                return (Err(anyhow::anyhow!("stopped while waiting to build")), Duration::ZERO);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let started = Instant::now();
+        let ran = self.dockerfile_built_in_turn(preview, t, file, of, tail, live, stops).await;
+        (ran, started.elapsed())
+    }
+
+    /// The Dockerfile checked ([`crate::image_builder::dockerfile_ok`]), then built from a copy
+    /// of its folder on its project's builder ([`crate::image_builder`]), its cache mounts and
+    /// layers kept its repo's own within it ([`apps_build::isolate_caches`], under a name no
+    /// Dockerfile can make): a fork's are its preview's alone, on a builder the project's own
+    /// code never uses.
+    #[allow(clippy::too_many_arguments)]
+    async fn dockerfile_built_in_turn(&self, preview: &str, t: &Target, file: &str, of: &BuildRef, tail: Arc<Mutex<code_preview::docker::Tail>>, live: &Live, stops: u64) -> anyhow::Result<i32> {
         use anyhow::Context as _;
-        let scratch = tempfile::Builder::new().prefix("roll-previews-image-").tempdir().context("a directory for the build's context")?;
-        let context = scratch.path().join("context");
-        let text = self.trees.context(&t.repo, &t.revision, t.spec.dir.as_deref(), file, &context).await?;
-        apps_build::check_fetches(&text).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
-        for image in apps_build::build_images(&text) {
-            apps_build::check_base(file, &image).map_err(anyhow::Error::msg)?;
-            let name = image.split('@').next().unwrap_or(&image).rsplit('/').next().unwrap_or(&image).to_ascii_lowercase();
-            anyhow::ensure!(!name.starts_with("roll-previews-"), "{file}: {image} is one of roll previews' own images, never a base");
+        // Where the builds are this host's Docker: a BuildKit of their own, never the daemon's.
+        let docker = self.iso.name() == "docker";
+        if docker {
+            self.image_builders.room().await?;
         }
-        let ns = image_cache_ns(&t.project, &t.repo, t.untrusted.then_some(preview));
+        let scratch = self.image_builders.scratch()?;
+        let context = scratch.path().join("context");
+        let text = self.trees.context(&t.repo, &t.revision, t.spec.dir.as_deref(), file, &context, self.cfg.context_max_bytes).await?;
+        crate::image_builder::dockerfile_ok(file, &text).map_err(anyhow::Error::msg)?;
+        let ns = self.image_builders.cache_ns(&t.project, &t.repo, t.untrusted.then_some(preview))?;
         let dockerfile = scratch.path().join("Dockerfile");
         std::fs::write(&dockerfile, apps_build::isolate_caches(text.as_bytes(), &ns)).context("writing the build's Dockerfile")?;
+        // The Dockerfile's own ignore file (`<file>.dockerignore`) is read beside the Dockerfile
+        // BuildKit is given: copied there, when it's a real file of the folder.
+        let ignore = context.join(format!("{file}.dockerignore"));
+        if std::fs::symlink_metadata(&ignore).is_ok_and(|m| m.is_file()) {
+            std::fs::copy(&ignore, scratch.path().join("Dockerfile.dockerignore")).context("the Dockerfile's ignore file")?;
+        }
+        let builder = match docker {
+            true => Some(tokio::time::timeout(Duration::from_secs(600), self.image_builders.start(&t.project, t.untrusted)).await.map_err(|_| anyhow::anyhow!("its image builder didn't start within 600s"))??),
+            false => None,
+        };
         let args = [(apps_build::LAYERS_ARG.to_string(), ns)];
         let b = ImageBuild {
             of,
+            builder: builder.as_ref(),
             context: &context,
             dockerfile: &dockerfile,
             args: &args,
@@ -1247,19 +1306,26 @@ impl Runtime {
             timeout: self.cfg.build_timeout,
             max_bytes: self.cfg.dockerfile_image_max_bytes.min(self.cfg.images_max_bytes),
         };
-        let build = self.iso.build_image(&b, tail);
-        tokio::pin!(build);
-        loop {
-            tokio::select! {
-                code = &mut build => break code,
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                    // A stop (a sleep, a new deploy) isn't held behind a whole build.
-                    if live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
-                        anyhow::bail!("stopped while building");
+        let ran = {
+            let build = self.iso.build_image(&b, tail);
+            tokio::pin!(build);
+            loop {
+                tokio::select! {
+                    code = &mut build => break code,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        // A stop (a sleep, a new deploy) isn't held behind a whole build.
+                        if live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
+                            break Err(anyhow::anyhow!("stopped while building"));
+                        }
                     }
                 }
             }
+        };
+        // The builder goes with its build, whatever happened; its cache stays.
+        if let Some(builder) = &builder {
+            self.image_builders.stop(builder).await;
         }
+        ran
     }
 
     /// A preview's kept builds, all of them or one service's (it went, or the preview moved
@@ -1332,6 +1398,13 @@ impl Runtime {
                 false => self.iso.remove_build(&id).await,
             };
             total -= bytes;
+        }
+        // And the image builders' caches of projects with no preview left.
+        if self.iso.name() == "docker"
+            && self.iso.builds_images()
+            && let Ok(rows) = self.store.rows(None)
+        {
+            self.image_builders.sweep(&rows.into_iter().map(|r| r.project_id).collect()).await;
         }
     }
 
@@ -4421,7 +4494,7 @@ fn note_crops<'a>(asked: &[&str], said: &str, pngs: impl Iterator<Item = &'a str
     out
 }
 
-const EGRESS_JS: &str = include_str!("egress.js");
+pub(crate) const EGRESS_JS: &str = include_str!("egress.js");
 /// The egress proxy's name on a preview's network.
 const EGRESS_ALIAS: &str = "roll-egress";
 
@@ -4584,7 +4657,7 @@ fn network_name(preview: &str) -> String {
 /// Every IPv4 subnet a Docker network on this host holds. A network removed since the listing
 /// (another preview's, another product's) is "not found" and holds none: docker still prints the
 /// others' and exits 1, and they count.
-async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
+pub(crate) async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
     let ids = code_preview::docker::docker(&["network", "ls", "-q"]).await?;
     let ids: Vec<&str> = ids.split_whitespace().collect();
     if ids.is_empty() {

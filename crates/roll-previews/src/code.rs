@@ -822,7 +822,7 @@ impl Trees for CodeSource {
         iso.prepare(job, tree.path()).await
     }
 
-    async fn context(&self, repo: &str, revision: &str, dir: Option<&str>, dockerfile: &str, into: &std::path::Path) -> anyhow::Result<String> {
+    async fn context(&self, repo: &str, revision: &str, dir: Option<&str>, dockerfile: &str, into: &std::path::Path, max_bytes: u64) -> anyhow::Result<String> {
         let r = self.repo(repo)?;
         let cs = self.code.store.resolve_or_404(&r.id, revision)?;
         // A pooled work tree, leased only while the build's own copy is made.
@@ -837,7 +837,11 @@ impl Trees for CodeSource {
             for ignore in [".dockerignore".to_string(), format!("{file}.dockerignore")] {
                 anyhow::ensure!(!std::fs::symlink_metadata(from.join(&ignore)).is_ok_and(|m| m.file_type().is_symlink()), "{ignore} is a link (a real file of the repo, or none)");
             }
-            code_preview::docker::copy_context(&from, &into).map_err(|e| anyhow::anyhow!("copying the build's context: {e}"))?;
+            // A context past its bound is the repo's to fix (said as it is); any other error is roll's.
+            code_preview::docker::copy_context(&from, &into, max_bytes).map_err(|e| match e.get_ref().and_then(|i| i.downcast_ref::<code_preview::docker::ContextTooLarge>()) {
+                Some(why) => anyhow::anyhow!("{why}"),
+                None => anyhow::anyhow!("copying the build's context: {e}"),
+            })?;
             Ok(text)
         })
         .await?
