@@ -51,6 +51,7 @@ import {
   useRepoEvents,
 } from "./shared";
 import { RepoConversation } from "@/components/bots/comments";
+import { useReactions } from "@/components/bots/reactions";
 import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
 
 /** `o` without `k`. */
@@ -238,6 +239,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     return mine && mine.head !== head ? mine : null;
   }, [review.reviews, me, head]);
   const [since, setSince] = useState(false);
+  // Reactions on the threads' comments (the conversation reads its own).
+  const lineReactions = useReactions("change", change?.id ?? "", info?.auth.caller.kind === "owner");
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
   const [pick, setPick, pickWaiting] = usePick(change?.id);
   const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
@@ -323,6 +326,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             const own = cm.source === "roll" && cm.author.kind === "user" && !!me && cm.author.name === me;
             return { edit: own, remove: cm.source === "roll" && (own || canManageRepo(info, r)) };
           },
+          reactions: lineReactions,
           edit: (t, cm, body) => run(`edit-${cm}`, () => codeApi.editThreadComment(t, cm, body)),
           remove: (t, cm) => run(`delete-${cm}`, () => codeApi.deleteThreadComment(t, cm)),
         };

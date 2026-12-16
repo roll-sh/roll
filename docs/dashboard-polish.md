@@ -2717,6 +2717,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   hold a "resolve conversations" rule) and a change's threads leave it out. On the page: a pencil
   and a bin beside the comment, the edit in place (⌘↵ saves, Esc leaves), "· edited" after.
 
+## Reactions on a diff's comments (#2866)
+
+- A comment on a pull request's lines takes reactions as its conversation's comments do (GitHub's):
+  the change's `…/comments/{cid}/reactions/{emoji}` takes its threads' comments too, and its
+  reactions list holds theirs with the rest; on the page each thread comment has the reaction bar.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2742,7 +2748,7 @@ Ranked by what a person notices first. The top item is in progress.
 4. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
    change-events table); an update/rebase from the page (the files both
    changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
-   new revision at stale lines; reactions, mentions; Viewed marks across devices; file-level comments; the linked
+   new revision at stale lines; mentions; Viewed marks across devices; file-level comments; the linked
    issue by number (the change has only its `wi_` id).
 5. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
