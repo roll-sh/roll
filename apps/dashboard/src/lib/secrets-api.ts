@@ -367,8 +367,9 @@ export function secretsApi(project: string) {
     /** Sign a server's host key for names under the CA's host domains (admin). */
     signHostKey: (id: string, b: { public_key: string; hosts: string[]; days?: number }) => req<HostCertificate>("POST", `${P}/ssh-cas/${enc(id)}/sign-host`, b),
     deleteSshCa: (id: string) => req<null>("DELETE", `${P}/ssh-cas/${enc(id)}`),
-    /** Sign a CSR within the CA's policy: only its key and subjectAltName names are taken. */
-    signCsr: (id: string, csr: string, days?: number) => req<SignedCertificate>("POST", `${P}/cas/${enc(id)}/sign`, { csr, days }),
+    /** Sign a CSR within the CA's policy: only its key and subjectAltName names are taken.
+     *  `environment`: one the CA lists, where the caller may write (else the whole project's). */
+    signCsr: (id: string, csr: string, days?: number, environment?: string) => req<SignedCertificate>("POST", `${P}/cas/${enc(id)}/sign`, { csr, days, environment }),
     caCertificates: (id: string) => req<CaCertificate[]>("GET", `${P}/cas/${enc(id)}/certificates`),
     /** On the CA's CRL until it expires. */
     /** `reason` goes on the CA's CRL and OCSP answers; none: they carry no reason. */

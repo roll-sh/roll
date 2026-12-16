@@ -364,6 +364,57 @@ export function follow(data: AgentsData, threads: Iterable<ThreadId>): AgentsDat
 
 // ── reading ──
 
+/** A daemon's private working directory for turns without a checkout (`leads_project`).
+ * A real project can have the same name. Older daemons don't report their config path. */
+function botWorkspace(p: Project, m: Machine | undefined): boolean {
+  if (p.repo || p.git || p.name !== "Bots' leads") return false;
+  const path = p.path.replaceAll("\\", "/");
+  const config = m?.info?.settings?.config_path.replaceAll("\\", "/");
+  return config ? path === config.replace(/\/config\.toml$/, "/leads") : path.endsWith("/roll/agent/leads");
+}
+
+/** Leave the original map in place when there's nothing to hide. */
+function without<T>(records: ReadonlyMap<string, Rec<T>>, hidden: (record: Rec<T>) => boolean) {
+  let kept: Map<string, Rec<T>> | undefined;
+  for (const [id, record] of records) {
+    if (!hidden(record)) continue;
+    kept ??= new Map(records);
+    kept.delete(id);
+  }
+  return kept ?? records;
+}
+
+/**
+ * What belongs in Agents, before the canvas, search, counters and launcher read it.
+ * A bot's chat is already in its panel. Keep its delegated agents and forks: the chat
+ * links to their conversations. A live text delta shouldn't rebuild any of these maps.
+ */
+export function agentsWorkspace(data: AgentsData, previous: AgentsData, shown: AgentsData): AgentsData {
+  const projects = data.projects === previous.projects && data.machines === previous.machines
+    ? shown.projects
+    : without(data.projects, (r) => botWorkspace(r.value, data.machines.get(r.machine)?.value));
+  const internal = (id: string) => data.projects.has(id) && !projects.has(id);
+  const threads = data.threads === previous.threads && projects === shown.projects
+    ? shown.threads
+    : without(data.threads, ({ value: t }) => (!!t.private_to && !t.lineage) || internal(t.project));
+  if (threads === data.threads && projects === data.projects) return data;
+  const chat = (id: string) => data.threads.has(id) && !threads.has(id);
+  const same = data.threads === previous.threads && threads === shown.threads;
+  const workspace = {
+    ...data,
+    projects,
+    threads,
+    runs: same && data.runs === previous.runs ? shown.runs : without(data.runs, (r) => chat(r.value.thread)),
+    requests: same && data.requests === previous.requests ? shown.requests : without(data.requests, (r) => chat(r.value.thread)),
+    terminals: same && projects === shown.projects && data.terminals === previous.terminals
+      ? shown.terminals
+      : without(data.terminals, ({ value: t }) => (!!t.thread && chat(t.thread)) || (!!t.project && internal(t.project))),
+  };
+  // Old pins and deep links can still have chat detail in flight, including streamed text.
+  for (const id of data.detail) if (chat(id)) return follow(workspace, [...data.detail].filter((t) => !chat(t)));
+  return workspace;
+}
+
 /** A node as the UI shows it: with any text streamed past its durable record. */
 export function liveNode(data: AgentsData, n: Node): Node {
   const live = data.live.get(n.id);

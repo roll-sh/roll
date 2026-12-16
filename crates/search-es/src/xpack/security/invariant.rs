@@ -812,6 +812,7 @@ fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexM
                 && matches!((after.lookup(name), literal_mapper(was, name, l)), (Some(MapperRef::Field(f)), Some(want)) if *f == want)
                 && r1.iter().all(|k| k == name || k.starts_with(&under) || *k == format!("reads {name}"))
                 && !shadows_a_bare_name(after, name)
+                && parents_as_the_index_makes(was, before, after, name, l)
         });
         if !as_its_literals_say {
             let new = r1.difference(&r0).next().cloned().unwrap_or_else(|| name.clone());
@@ -847,6 +848,34 @@ fn literal_mapper(idx: &IndexMeta, path: &str, literals: &std::collections::BTre
     let mut made = literals.iter().map(|l| as_the_index_maps(idx, path, l));
     let first = made.next()??;
     (first.copy_to.is_empty() && made.all(|m| m.as_ref() == Some(&first))).then_some(first)
+}
+
+/// Whether every object the update adds on the way to `name` is the one the index's own
+/// rules make for a document that carries `name` (each compared without its children). A
+/// write's own named dynamic template (a bulk item's `dynamic_templates`) is taken for any
+/// path, an object's too, whatever its `match` says: it would make the parent `nested`, and
+/// a `term` outside a `nested` query matches no nested document, so a `must_not` on the
+/// field would hide nothing (review 4 of #2796, M2).
+fn parents_as_the_index_makes(was: &IndexMeta, before: &crate::mapping::Mapping, after: &crate::mapping::Mapping, name: &str, literals: &std::collections::BTreeSet<String>) -> bool {
+    use crate::json::{Map, Value};
+    use crate::mapping::{MapperRef, ObjectMapper};
+    let above = |p: &str| name.strip_prefix(p).is_some_and(|rest| rest.starts_with('.'));
+    let own = |o: &ObjectMapper| {
+        let mut o = o.clone();
+        o.children.clear();
+        o
+    };
+    let added: Vec<(String, ObjectMapper)> = after.field_paths().into_iter().filter_map(|(p, m)| match m {
+        MapperRef::Object(o) if before.lookup(&p).is_none() && above(&p) => Some((p, own(o))),
+        _ => None,
+    }).collect();
+    if added.is_empty() {
+        return true;
+    }
+    let Some(literal) = literals.iter().next() else { return false };
+    let doc = name.rsplit('.').fold(Value::from(literal.as_str()), |v, part| Value::Obj(Map::from_iter([(part.to_string(), v)])));
+    let Some(update) = crate::document::parse_document(&was.mapping, &was.mapping_ctx(), &doc, None, None).ok().and_then(|p| p.dynamic_update) else { return false };
+    added.iter().all(|(p, o)| matches!(update.lookup(p), Some(MapperRef::Object(want)) if own(want) == *o))
 }
 
 /// Whether a field at `name` would answer a bare name before a pass-through object's leaf
@@ -903,7 +932,14 @@ pub fn typed_by_its_literals(cluster: &Cluster, st: &Arc<ClusterState>, idx: &In
     }
     walk(&mut update.root, "", &|path| {
         let typed = named.names.get(path).and_then(|l| l.as_ref()).filter(|_| idx.mapping.lookup(path).is_none()).and_then(|l| literal_mapper(idx, path, l));
-        if typed.is_some() {
+        // Off the record only when the restrictions no caller under one writes (the roles,
+        // the alias filters) make this mapper by themselves. A literal that only an API key's
+        // descriptor or a caller's own query holds still types the field, one rule for
+        // every reader, but its writer may have written it: the field is recorded. Mappers
+        // are compared, not sources, so a key that names an operator's field the same way
+        // puts nothing on the record.
+        let theirs = named.by_operators.get(path).and_then(|l| l.as_ref()).and_then(|l| literal_mapper(idx, path, l));
+        if typed.is_some() && theirs == typed {
             by_literal.borrow_mut().insert(path.to_string());
         }
         typed
@@ -991,7 +1027,7 @@ pub async fn seed_typed_by_restricted(cluster: &Cluster) -> EsResult<Vec<(String
     if st.metadata.xpack.get(SEED.0, SEED.1).is_some() {
         return Ok(Vec::new());
     }
-    let marked = keyword_typed(cluster, &st);
+    let marked = keyword_typed(cluster, &st, None);
     cluster
         .update(move |st| {
             if st.metadata.xpack.get(SEED.0, SEED.1).is_some() {
@@ -1014,8 +1050,34 @@ pub async fn seed_typed_by_restricted(cluster: &Cluster) -> EsResult<Vec<(String
         .await
 }
 
-/// The fields [`seed_typed_by_restricted`] marks in `st`: index name, uuid, path.
-fn keyword_typed(cluster: &Cluster, st: &Arc<ClusterState>) -> Vec<(String, String, String)> {
+/// The seed for indices a restore brings back from a snapshot taken before the cluster's
+/// seed ran (`snapshot_ms` before the marker's time): they come back as the snapshot has
+/// them, with the keyword exception's fields and no mark, and the cluster's seed runs once.
+/// Called in the restore's own update, on the state with the restored indices in it; marks
+/// by the same conditions and answers what it marked (index uuid, field path). Nothing when
+/// the cluster's seed hasn't run: it will, on the next load, over these too.
+pub fn seed_restored(cluster: &Cluster, st: &mut ClusterState, restored: &[String], snapshot_ms: i64) -> Vec<(String, String)> {
+    let seeded_at = st.metadata.xpack.get(SEED.0, SEED.1).and_then(|m| m.get("at")).and_then(crate::json::Value::as_i64);
+    if restored.is_empty() || seeded_at.is_none_or(|at| snapshot_ms >= at) {
+        return Vec::new();
+    }
+    let only: std::collections::BTreeSet<&str> = restored.iter().map(String::as_str).collect();
+    let marked = keyword_typed(cluster, &Arc::new(st.clone()), Some(&only));
+    let mut done = Vec::new();
+    for (name, uuid, path) in marked {
+        let Some(idx) = st.metadata.indices.get(&name).cloned() else { continue };
+        let mut ni = (*idx).clone();
+        if ni.typed_by_restricted.insert(path.clone()) {
+            st.metadata.indices.insert(name, Arc::new(ni));
+            done.push((uuid, path));
+        }
+    }
+    done
+}
+
+/// The fields [`seed_typed_by_restricted`] marks in `st` (of the indices `only` names, or
+/// all): index name, uuid, path.
+fn keyword_typed(cluster: &Cluster, st: &Arc<ClusterState>, only: Option<&std::collections::BTreeSet<&str>>) -> Vec<(String, String, String)> {
     use crate::mapping::{Mapper, MapperRef, Mapping, ObjectMapper};
     /// `m` without the mapper at `path` (objects' keys may hold dots).
     fn without(m: &Mapping, path: &str) -> Mapping {
@@ -1061,7 +1123,7 @@ fn keyword_typed(cluster: &Cluster, st: &Arc<ClusterState>) -> Vec<(String, Stri
         by_one_role || principals().iter().any(|(reads, eff)| restricted_on(reads, &reach) && eff.allows_index(AUTO_PUT, &idx.name))
     };
     let mut out = Vec::new();
-    for idx in st.metadata.indices.values() {
+    for idx in st.metadata.indices.values().filter(|i| only.is_none_or(|o| o.contains(i.name.as_str()))) {
         let ctx = idx.mapping_ctx();
         if idx.mapping_version <= 1 || ctx.ignore_above != i32::MAX as i64 {
             continue;

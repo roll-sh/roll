@@ -759,6 +759,7 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   | `template.NAME` | one more template, inline, rendered to `/run/roll/NAME` (16 KiB at most; below) |
   | `template-configmap.NAME` | one more template from a ConfigMap in the pod's namespace (`NAME/KEY`), rendered to `/run/roll/NAME` |
   | `cert.NAME` | a certificate from one of the project's CAs, `CA:NAMES` (the CA's name or `ca_…` id, then DNS names or IP addresses, comma-separated), in `/run/roll/NAME/` (below) |
+  | `cert-lifetime` | how long each `cert.NAME` certificate lives, `90m`, `24h` or `7d` (5 minutes to the CA's longest; default the CA's): required with `mode: init` (below) |
   | `mode` | `sidecar` (the default) or `init`: the files written once before the app starts, and nothing running after (below) |
   | `file-group` | the group (a GID) the agent's files are shared through when its containers run as different users (else the pod's `fsGroup`, only with a `containers` list; below) |
   | `containers` | which containers get the agent (default every one, init containers too) |
@@ -825,8 +826,11 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   you'd give its pods' values. The injector's chart has a ValidatingAdmissionPolicy for it, off by
   default (`ephemeralContainersPolicy.enabled=true`, Kubernetes 1.30 or later), that refuses an
   ephemeral container mounting the injector's volumes (`roll-secrets-agent`, `roll-secrets-oidc`,
-  `roll-secrets-template`) or targeting the agent's container; one that targets an app container
-  the agent serves still reaches what that container can, as exec into it would.
+  `roll-secrets-template`) or targeting the agent's container, and, in a pod the injector changed,
+  one that's privileged or adds `SYS_PTRACE` (or `ALL`): with `shareProcessNamespace` those read the
+  agent's memory through `/proc`, non-dumpable as it is (`hostPID` is the pod's, fixed when it's
+  made). One that targets an app container the agent serves still reaches what that container can,
+  as exec into it would.
 - **A file, for apps that read only one** (`write`), as Vault's templates are mostly used: the agent
   also writes its folder to `/run/roll/secrets.env` (dotenv, quoted as every `.env` roll writes) or
   `/run/roll/secrets.json`, `ROLL_SECRETS_FILE` in the app's environment, and writes it again (a new
@@ -836,7 +840,8 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   the memory volume, so nothing reaches the node's disk.
 - **A template** (`template`, or `template-configmap: NAME/KEY`) renders the file instead, as Vault
   Agent's templates do: `--template` (["A local agent"](#a-local-agent): `{{ .KEY }}`, `{{ .KEY |
-  json }}`…, keys of the agent's own folder only), to `/run/roll/<template-output>` (default
+  json }}`…, keys of the agent's own folder, or another's inside `{{ with folder "ENV" "/PATH" }}`),
+  to `/run/roll/<template-output>` (default
   `/run/roll/secrets`), `ROLL_SECRETS_FILE` in the app's environment. An inline template reaches
   the sidecar as a downward API file of the pod's own annotation, a ConfigMap's as that one key
   (any ConfigMap in the pod's namespace, as the pod could mount itself), all of them in one
@@ -875,9 +880,12 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   read-only and get only `ROLL_SECRETS_FILE` (with `write` or `template`), never `ROLL_AGENT_URL` or
   `ROLL_AGENT_TOKEN_FILE`; `port` and `prefetch` are denied, and so is a pod with no file. **Nothing
   is kept up to date**: a change to the folder after the pod started isn't followed, a certificate
-  isn't renewed (it lives its lifetime: ask for one longer than the job), and a dynamic credential's
+  isn't renewed (it lives its lifetime), and a dynamic credential's
   lease isn't renewed (it ends at its TTL, while the job may still use it). A pod that runs longer
-  than its values stay right wants the sidecar. It needs no native sidecars, so it works on any
+  than its values stay right wants the sidecar. So `cert.NAME` with `mode: init` is denied unless
+  the pod says how long the certificate lives (`cert-lifetime`, longer than the pod runs, within
+  the CA's longest): the CA's default, 30 days, would quietly end under a pod that runs longer. It
+  needs no native sidecars, so it works on any
   cluster the chart installs on.
 - **No command after a render.** The injector sets no `--on-render`, and no annotation asks for
   one. A command runs in the agent's container, whose image (distroless, `roll` alone) has nothing
@@ -1029,19 +1037,33 @@ to install. An app moves between it and the Lambda extension unchanged:
   roll writes) and `base64`. `{{ range . }}…{{ end }}` repeats what's between for every key of the
   folder, sorted, where `{{ .Key }}` is the key's name and `{{ .Value }}` its value, with filters as
   anywhere: `{{ range . }}export {{ .Key }}={{ .Value | shell }}\n{{ end }}`. Inside a range those
-  two are the only tags, and a range holds no range. That's all of it: no conditions or functions,
-  and nothing that reads a file, another folder or the environment, or runs anything, so a
-  template can only arrange the folder's values. Every `{{` opens a tag, and a tag that doesn't
-  parse stops the agent at start, naming its line. A key the folder hasn't got (or that isn't
-  given to this login) is an error at start, where the agent exits naming it, and at every render
-  after, where that file keeps what it had and the agent says which key on stderr: never rendered
-  empty. A key a tag names is rendered whatever its name: the template names it. A range, which
-  names none, leaves out the names that steer programs (`LD_PRELOAD`, `NODE_OPTIONS`…) as the
-  dotenv format does, and says which on stderr (again when they change); name one in a tag to
-  render it. (`roll secrets render` is the one-shot `${KEY}` filler for a config file, with
-  `roll://` references to other folders; the agent's template reads only its folder.)
+  two are the only tags, and a range holds no range.
+  **Other folders**, as Vault Agent's templates read several paths and Infisical's
+  `getSecretByName` takes one: `{{ with folder "production" "/db" }}…{{ end }}` reads that folder
+  (`folder "production"` alone is its `/`), and inside it `{{ .KEY }}` and `{{ range . }}` are
+  that folder's: `url={{ with folder "production" "/db" }}{{ .DATABASE_URL | shell }}{{ end }}`.
+  `{{ range folder "staging" "/api" }}…{{ end }}` is a range over one at once. A `with` sits at
+  the top level (not in a range or another `with`). Each folder named is read as the agent's own
+  login reads any folder (`…/values`, with the same reveal checks, step-up, approvals and audit),
+  never by a path of its own; every one is read at start, where one roll refuses (a login that
+  can't read it) or one with no keys at all (no such folder, or a typo) stops the agent naming
+  it; and each is followed as the agent follows its own folder (a change rewrites the files that
+  read it), and `/health` answers for it. A template names 16 folders at most, and one agent's
+  files read 16 at most, its own counted. A file is written only from a read of every folder it
+  names in which every key resolves; roll's refusal of any of them removes it.
+  That's all of it: no conditions or functions, and nothing that reads a file or the
+  environment, or runs anything, so a template can only arrange folders' values. Every `{{` opens
+  a tag, and a tag that doesn't parse stops the agent at start, naming its line. A key a folder
+  hasn't got (or that isn't given to this login) is an error at start, where the agent exits
+  naming it and its folder, and at every render after, where that file keeps what it had and the
+  agent says which key on stderr: never rendered empty. A key a tag names is rendered whatever its
+  name: the template names it. A range, which names none, leaves out the names that steer programs
+  (`LD_PRELOAD`, `NODE_OPTIONS`…) as the dotenv format does, and says which on stderr (again when
+  they change); name one in a tag to render it. (`roll secrets render` is the one-shot `${KEY}`
+  filler for a config file, with `roll://` references to other folders.)
 - **Several files.** `--render FILE=OUT` repeats, with `--write` or without, up to 32 files in all
-  (split at the first `=`). Every file is rendered from one read of the agent's own folder, and
+  (split at the first `=`). Every file is rendered from one read of each folder (the agent's own,
+  and those the templates name), and
   each is written as `--write`'s is: atomically (a new file renamed over it), 0600 or as
   `--file-group` and `--file-mode` say, and only when what it holds changed. A file named twice, or
   named as the token file or the fallback, is refused at start. `/health` answers 503 (`writing`)
@@ -1079,8 +1101,7 @@ to install. An app moves between it and the Lambda extension unchanged:
   (DNS names or IP addresses, comma-separated) to the CA's [`…/sign`](#certificates) as its own
   login, and writes `DIR/cert.pem` (the certificate), `DIR/key.pem` (the key, PKCS#8) and
   `DIR/chain.pem` (the CA's chain, `ca_chain`: the issuing CA up to the root, a client's trust
-  bundle and what a server presents after its own), each a new file renamed over the old, 0600 or
-  as `--file-group` and `--file-mode` say (on Windows, this user's and the Administrators' only, as
+  bundle and what a server presents after its own), 0600 or as `--file-group` and `--file-mode` say (on Windows, this user's and the Administrators' only, as
   the token file). `CA` is the CA's name (finding it reads the project's CAs, so the login needs
   `read` too) or its `ca_…` id. The certificate lives the CA's default (30 days, or its `max_days`
   if shorter) or `--cert-lifetime` (`24h`; 5 minutes to the CA's longest). Everything else is the
@@ -1088,22 +1109,37 @@ to install. An app moves between it and the Lambda extension unchanged:
   is issued before the agent answers, so `/health` is ready once every one is written; roll's
   refusal at start (no such CA, a name outside its policy, a login without `write`) stops the agent
   naming the flag, and no answer from roll leaves it to retry. It's renewed at two thirds of its
-  life with a **new key** (a key lives no longer than its certificate); a failed renewal leaves the
-  files as they were and is tried again after 5 s, doubling to 5 minutes, while `/health` says
-  `degraded`, then 503 `expired` once the certificate ends. The three are replaced one after
-  another (the chain, the key, then the certificate), so a server that reloads on `--on-render`,
-  which runs after a renewal (never after the first issue into an empty directory) with
-  `ROLL_RENDERED` naming the three, never sees them apart; one that watches the files itself should
-  load the pair again if they don't match. Eight at most, each counting as three files toward the
+  life with a **new key** (a key lives no longer than its certificate): the life is the
+  certificate's own, its notBefore to its notAfter, counted on the agent's monotonic clock from
+  when it arrived, so a machine's clock that's off moves nothing (30 s after an issue at the
+  soonest), and the renewals look at the wall clock too at least every 30 s, so a machine waking
+  from a suspend renews at once if it slept past the time. A failed renewal leaves the files as they
+  were and is tried again after 5 s, doubling to 5 minutes, while `/health` says `degraded`, then
+  503 `expired` once the certificate ends; so is a certificate that has ended already by the
+  machine's clock (nothing written, the error asking whether the clock is right). **The three
+  change as one set**, as Kubernetes' Secret volumes do: each is written and synced in a new
+  directory in `DIR` (`..cert-…`), then one symlink, `DIR/..data`, is switched to it with a rename,
+  and `cert.pem`, `key.pem` and `chain.pem` are symlinks through it, so a reader (a server
+  restarting, one watching the files, a crash or a full disk partway) sees the old set or the new
+  one, never a key beside another key's certificate; the set before is removed after. A watcher
+  sees `..data` change (watch `DIR`, not the files). On Windows, where a symlink needs a privilege,
+  the three are written and synced beside their names first and then renamed in turn, so a failed
+  write changes nothing; a crash between two renames is repaired by the agent's next start, which
+  issues before it answers. `--on-render` runs after a renewal (never after the first issue into an
+  empty directory) with `ROLL_RENDERED` naming the three. Eight at most, each counting as three files toward the
   32 of `--write` and `--render`; each needs a directory no other flag writes in.
-  **Who may sign.** `…/sign` takes `write` on the whole project (a certificate for
-  `api.svc.internal` is good wherever that name is served), and the agent's login is what it asks
-  as; the route isn't widened for the agent. For a workload identity that's a rule with `write` and
-  every environment (`roll secrets identities add …` with no `--for-env`, and `--action read
-  --action reveal --action write`), which also lets that login write the project's values. Where
-  that's too much, run a second agent for the certificates alone, as an identity of its own (no
-  `--for-env`, `--action read --action write`: nothing revealed), beside the one that reads values
-  as a narrower one.
+  **Who may sign.** `…/sign` asks what linking the CA asks, of the agent's own login: `write` on
+  the whole project (a certificate for `api.svc.internal` is good wherever that name is served),
+  or, for a CA that lists `environments` (`roll secrets cas add … --environment production`),
+  `write` on the agent's own environment (`-e`), which it signs for, when the CA lists it (one the
+  CA doesn't list stops the agent at start, naming the CA's). Give the CA the environment its
+  services run in, and the agent an identity whose rule is `write` on that one environment (`roll
+  secrets identities add … --for-env production --action read --action reveal --action write`, the
+  `read` for finding the CA by its name): it signs, and writes no other environment's values. Without `environments` on the
+  CA, that takes `write` on every environment, which also lets the login write every environment's
+  values; where that's too much, run a second agent for the certificates alone as an identity of
+  its own (no `--for-env`, `--action read --action write`: nothing revealed), beside the one that
+  reads values as a narrower one.
 - **Once** (`--once`), for a Kubernetes init container ([the injector's init
   mode](#a-kubernetes-injector)), a job or a batch run: the agent writes every `--write`, `--render`
   and `--cert` file from one read, says so, and exits 0; anything it can't write (roll's refusal, a
@@ -4932,8 +4968,11 @@ TLS certificates for services (mTLS between them), with no CA to run.
   who may links the key again.
   Certificates are for servers and clients both (`serverAuth`, `clientAuth`; the key only signs),
   with a random 128-bit serial.
-- `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?}` (`write`, audited; `roll secrets cas
-  sign NAME req.csr [--days N] [--chain]`) signs a CSR, for a device or a service mesh that keeps
+- `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?, environment?}` (`write` on the project;
+  or, for a CA that lists `environments`, `write` on the one of them `environment` names, as
+  linking it there: one it doesn't list is a 400, and a CA that lists none takes the project's
+  whatever `environment` says; audited with the environment; `roll secrets cas sign NAME req.csr
+  [--days N] [--chain] [--environment E]`) signs a CSR, for a device or a service mesh that keeps
   its own private key. The request's signature is checked, then only its public key and its
   subjectAltName names (DNS names and IP addresses, each within the policy; the subject's CN isn't
   read) are taken: usages, lifetime (30 days, or the CA's `max_days` if shorter, by default; 5

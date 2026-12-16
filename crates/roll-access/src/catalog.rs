@@ -2220,7 +2220,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/transit/{name}/public", "secrets", R, one(&["project"], "project")).index("name"),
     row("GET", "/v1/secrets/projects/{project}/cas", "secrets", R, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/cas", "secrets", ADMIN, one(&["project"], "project")),
-    row("POST", "/v1/secrets/projects/{project}/cas/{id}/sign", "secrets", W, one(&["project"], "project")),
+    // `write` on the project, or on the environment the body names when the CA lists it (as
+    // linking it there); roll secrets checks that the CA lists it.
+    row("POST", "/v1/secrets/projects/{project}/cas/{id}/sign", "secrets", W, one(&["project"], "project")).env(EnvFrom::Body("environment")),
     row("PUT", "/v1/secrets/projects/{project}/cas/{id}/chain", "secrets", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/cas/{id}/renew", "secrets", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/secrets/projects/{project}/cas/{id}/certificates", "secrets", R, one(&["project"], "project")),
@@ -2728,6 +2730,10 @@ static ROWS: &[Row] = &[
     // `where` is SQL the parent's planner reads, as a role that can only read). The handler also
     // asks the grant for read on the Postgres resource it estimates.
     row("POST", "/v1/previews/projects/{project}/subset-estimate", "previews", ADMIN, one(&["project"], "project")),
+    // What would stop the saved `seed.base` from applying: read, as the settings it reads are. It
+    // says which of the settings' own seed inputs are files at the project's repos' default
+    // branches' heads (and those heads), nothing of a file's content; it makes and wakes nothing.
+    row("GET", "/v1/previews/projects/{project}/seed-base", "previews", R, one(&["project"], "project")),
     // A project's open notes across its previews: each note is its preview's (`preview`), so a
     // grant that names some previews answers theirs and no others. The handler narrows by the
     // same decision before it pages them; this filters what it answers too.

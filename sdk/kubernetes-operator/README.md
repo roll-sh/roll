@@ -158,7 +158,9 @@ the certificate renewed before it ends; the identity's rule needs `write` on the
 agent as a plain init container instead (`roll secrets agent --once`): it writes the files once,
 exits, and the app starts after; if a file can't be written the pod doesn't start. Nothing listens
 (no `ROLL_AGENT_URL`, no token) and nothing is kept up to date: no change followed, no certificate
-renewed, no lease renewed. It needs no native sidecars.
+renewed, no lease renewed. So a `cert.NAME` in init mode needs `secrets.roll.sh/cert-lifetime`
+(`7d`; longer than the pod runs): without it the pod is denied, since the CA's default (30 days)
+would end under a pod that runs longer. It needs no native sidecars.
 The injector runs no command after a render: an annotation can't run one in the app's container,
 and signalling the app would need `shareProcessNamespace`, which shows each container's processes,
 environment and files to the others (docs/secrets.md, "A Kubernetes injector"); have the app watch
@@ -174,7 +176,9 @@ Anyone who may update `pods/ephemeralcontainers` in a namespace can add a contai
 debug`) to a running pod that mounts the agent's volume, whatever the pod's annotations say: treat
 that permission as `pods/exec`. With `--set ephemeralContainersPolicy.enabled=true` (off by default)
 the chart adds a ValidatingAdmissionPolicy that refuses an ephemeral container mounting the
-injector's volumes or targeting the agent's container.
+injector's volumes or targeting the agent's container, and, in a pod the injector changed, one that
+is privileged or adds `SYS_PTRACE` (or `ALL`), which could read the agent's memory in a pod with
+`shareProcessNamespace`.
 
 ```
 helm install roll-secrets-injector injector-chart -n roll-system --create-namespace \

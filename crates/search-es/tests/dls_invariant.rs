@@ -1394,7 +1394,7 @@ async fn the_fields_the_keyword_exception_may_have_typed_are_marked_once() {
         // An index whose own rules make a plain keyword of the string.
         ("PUT", "/sd-same", r#"{"mappings":{"dynamic_templates":[{"s":{"match_mapping_type":"string","mapping":{"type":"keyword"}}}]}}"#),
         ("PUT", "/sd-same/_mapping", CLS),
-        ("PUT", "/_security/role/sdw", &writers(r#""sd-shared","sd-tpl-*","sd-v1","sd-same""#)),
+        ("PUT", "/_security/role/sdw", &writers(r#""sd-shared","sd-tpl-*","sd-v1","sd-same","sd-back""#)),
         ("PUT", "/_security/user/sdw", r#"{"password":"sdw-password-1","roles":["sdw"]}"#),
         ("PUT", "/_security/role/sdr", &format!(r#"{{"indices":[{{"names":["sd-*"],"privileges":["read"],"query":{NOT_SECRET}}}]}}"#)),
         ("PUT", "/_security/user/sdr", r#"{"password":"sdr-password-1","roles":["sdr"]}"#),
@@ -1423,6 +1423,133 @@ async fn the_fields_the_keyword_exception_may_have_typed_are_marked_once() {
     set_up(&c, &[("PUT", "/sd-shared/_mapping", CLS)]).await;
     assert!(seed_typed_by_restricted(&c).await.unwrap().is_empty() && c.state().metadata.indices["sd-shared"].typed_by_restricted.is_empty(), "after the operator's re-put");
     assert_eq!(counts("sdr").await, [1, 1, 1, 1, 1], "the reader once the operator stated the type");
+
+    // An index a restore brings back from a snapshot taken before the seed ran comes back as
+    // the snapshot has it, with no mark: the restore seeds it. One from a later snapshot was
+    // there when the seed ran, or made after the exception was gone.
+    set_up(&c, &[
+        ("PUT", "/sd-back", "{}"),
+        ("PUT", "/sd-back/_mapping", CLS),
+        ("PUT", "/sd-back/_doc/open?refresh=true", r#"{"cls":"public"}"#),
+        ("PUT", "/sd-back/_doc/sec?refresh=true", r#"{"cls":"secret"}"#),
+    ])
+    .await;
+    let back = c.state().metadata.indices["sd-back"].uuid.clone();
+    let restored = |snapshot_ms: i64| {
+        let c = &c;
+        async move { c.update(|st| Ok(search_es::xpack::security::invariant::seed_restored(c, st, &["sd-back".to_string()], snapshot_ms))).await.unwrap() }
+    };
+    assert!(restored(i64::MAX).await.is_empty(), "a snapshot taken after the seed ran");
+    assert_eq!(call(&c, "POST", "/sd-back/_count", MATCH_ALL, Some("sdr")).await.1.get("count").and_then(Value::as_i64), Some(1));
+    assert_eq!(restored(0).await, [(back, "cls".to_string())], "a snapshot taken before the seed ran");
+    assert_eq!(call(&c, "POST", "/sd-back/_count", MATCH_ALL, Some("sdr")).await.1.get("count").and_then(Value::as_i64), Some(0), "the reader of the restored index");
+}
+
+/// Ways around the record and the literal's mapping (review 4 of #2796): a writer's own key
+/// that names the field (M1), a write's own template for the field's parent (M2), a later
+/// restriction that reads a recorded field through a script (M3), and a copy of the mapping
+/// that left the record behind (L1).
+#[tokio::test]
+async fn the_record_holds_against_a_writers_own_key_a_parents_template_and_a_script() {
+    let c = Cluster::in_memory("inv-r4").await;
+    let typed = |i: &str| c.state().metadata.indices[i].typed_by_restricted.iter().cloned().collect::<Vec<_>>().join(",");
+    let count = |index: &'static str, user: &'static str| {
+        let c = &c;
+        async move {
+            assert!(call(c, "POST", &format!("/{index}/_refresh"), "", None).await.0 < 300);
+            let (s, v) = call(c, "POST", &format!("/{index}/_count"), MATCH_ALL, Some(user)).await;
+            (s, v.get("count").and_then(Value::as_i64).unwrap_or(-1))
+        }
+    };
+    const TENANT: &str = r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}}}}"#;
+
+    // M1. The writer reads under `term tenant a` and may make keys. No role names `level`.
+    set_up(&c, &[
+        ("PUT", "/kl-key", TENANT),
+        ("PUT", "/kl-role", TENANT),
+        ("PUT", "/_security/role/klw", r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["kl-*"],"privileges":["all"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("PUT", "/_security/user/klw", r#"{"password":"klw-password-1","roles":["klw"]}"#),
+        // An operator's role names `level` as a string on one of the two indices.
+        ("PUT", "/_security/role/klo", r#"{"indices":[{"names":["kl-role"],"privileges":["read"],"query":{"term":{"level":"x"}}}]}"#),
+    ])
+    .await;
+    // Its own key names `level` as a string: a restriction's literal, which it wrote itself.
+    for index in ["kl-key", "kl-role"] {
+        let (s, v) = call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"mine-{index}","role_descriptors":{{"r":{{"indices":[{{"names":["{index}"],"privileges":["read"],"query":{{"term":{{"level":"y"}}}}}}]}}}}}}"#), Some("klw")).await;
+        assert_eq!(s, 200, "the writer's own key: {}", v.to_json());
+        let (s, v) = call(&c, "PUT", &format!("/{index}/_doc/w"), r#"{"tenant":"a","level":"1"}"#, Some("klw")).await;
+        assert_eq!(s, 201, "the writer's document into {index}: {}", v.to_json());
+    }
+    // Mapped as the literal says in both, and recorded where only the writer's key says it.
+    assert_eq!(typed("kl-key"), "level,level.keyword", "a field only the writer's own key names as a string");
+    assert_eq!(typed("kl-role"), "", "a field an operator's role names as a string, and the writer's key the same way");
+    for (id, level) in [("l3", 3), ("l10", 10), ("l40", 40)] {
+        set_up(&c, &[("PUT", &format!("/kl-key/_doc/{id}"), &format!(r#"{{"tenant":"a","note":"{id}","level":{level}}}"#))]).await;
+    }
+    set_up(&c, &[
+        ("PUT", "/_security/role/kll", r#"{"indices":[{"names":["kl-key"],"privileges":["read"],"query":{"range":{"level":{"lte":"5"}}}}]}"#),
+        ("PUT", "/_security/user/kll", r#"{"password":"kll-password-1","roles":["kll"]}"#),
+    ])
+    .await;
+    assert_eq!(count("kl-key", "kll").await, (200, 0), "a role made later, on the field the writer's key kept off the record");
+
+    // L1. A copy of the mapping by `_create_from` keeps the record.
+    set_up(&c, &[("POST", "/_create_from/kl-key/kl-cf", "")]).await;
+    assert_eq!(typed("kl-cf"), "level,level.keyword", "the record of an index made from another's mapping");
+
+    // M2. The operator's mapping has a template that makes an object nested, for a name no
+    // document has. A bulk item's own `dynamic_templates` names it for the field's parent.
+    set_up(&c, &[
+        ("PUT", "/pn", r#"{"mappings":{"dynamic_templates":[{"nest":{"match":"zz_never","match_mapping_type":"object","mapping":{"type":"nested"}}}],"properties":{"tenant":{"type":"keyword"}}}}"#),
+        ("PUT", "/_security/role/pnw", r#"{"indices":[{"names":["pn"],"privileges":["all"],"query":{"bool":{"must_not":{"term":{"meta.cls":"secret"}}}}}]}"#),
+        ("PUT", "/_security/user/pnw", r#"{"password":"pnw-password-1","roles":["pnw"]}"#),
+    ])
+    .await;
+    let before = fingerprint(&c, "pn");
+    let hinted = "{\"index\":{\"_index\":\"pn\",\"_id\":\"w\",\"dynamic_templates\":{\"meta\":\"nest\"}}}\n{\"tenant\":\"a\",\"meta\":{\"cls\":\"x\"}}\n";
+    let (s, v) = call(&c, "POST", "/_bulk", hinted, Some("pnw")).await;
+    let t = v.to_json();
+    assert!(s == 200 && v.get("errors").and_then(Value::as_bool) == Some(true) && t.contains("document restriction") && fingerprint(&c, "pn") == before, "a write that makes the named field's parent nested: {s} {t}");
+    let (s, v) = call(&c, "POST", "/_bulk", &hinted.replace(r#","dynamic_templates":{"meta":"nest"}"#, ""), Some("pnw")).await;
+    assert!(s == 200 && v.get("errors").and_then(Value::as_bool) == Some(false), "the same item with no template of its own: {s} {}", v.to_json());
+    let mapped = call(&c, "GET", "/pn/_mapping", "", None).await.1.to_json();
+    assert!(mapped.contains(r#""meta":{"properties":{"cls":{"type":"text""#), "the parent the index's own rules make: {mapped}");
+
+    // M3. A runtime field of the operator's reads `visibility` by a script. No restriction
+    // names it when the writer's document types `visibility`; the roles come after.
+    const SCRIPTED: &str = r#"{"settings":{"index.mapping.ignore_malformed":true},"mappings":{"runtime":{"is_secret":{"type":"boolean","script":{"source":"emit(doc.containsKey('visibility.keyword') && doc['visibility.keyword'].size() > 0 && doc['visibility.keyword'].value == 'secret')"}}},"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}}}}"#;
+    set_up(&c, &[
+        ("PUT", "/rs-wr", SCRIPTED),
+        ("PUT", "/rs-op", SCRIPTED),
+        ("PUT", "/_security/role/rsw", r#"{"indices":[{"names":["rs-*"],"privileges":["all"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("PUT", "/_security/user/rsw", r#"{"password":"rsw-password-1","roles":["rsw"]}"#),
+    ])
+    .await;
+    let (s, v) = call(&c, "PUT", "/rs-wr/_doc/w", r#"{"tenant":"a","visibility":1}"#, Some("rsw")).await;
+    assert_eq!(s, 201, "the writer's document, before any restriction names the runtime field: {}", v.to_json());
+    assert_eq!(typed("rs-wr"), "visibility");
+    for index in ["rs-wr", "rs-op"] {
+        set_up(&c, &[
+            ("PUT", &format!("/{index}/_doc/open"), r#"{"tenant":"a","note":"open","visibility":"public"}"#),
+            ("PUT", &format!("/{index}/_doc/sec"), r#"{"tenant":"a","note":"sec","visibility":"secret"}"#),
+        ])
+        .await;
+    }
+    let later: &[(&str, &str)] = &[
+        ("rsr0", r#"{"bool":{"must_not":{"term":{"is_secret":true}}}}"#),
+        ("rsr1", r#"{"bool":{"must_not":{"script":{"script":"doc.containsKey('visibility.keyword') && doc['visibility.keyword'].size() > 0 && doc['visibility.keyword'].value == 'secret'"}}}}"#),
+    ];
+    for (user, restriction) in later {
+        set_up(&c, &[
+            ("PUT", &format!("/_security/role/{user}"), &format!(r#"{{"indices":[{{"names":["rs-*"],"privileges":["read"],"query":{restriction}}}]}}"#)),
+            ("PUT", &format!("/_security/user/{user}"), &format!(r#"{{"password":"{user}-password-1","roles":["{user}"]}}"#)),
+        ])
+        .await;
+    }
+    for user in ["rsr0", "rsr1"] {
+        assert_eq!(count("rs-op", user).await, (200, 1), "{user}: where the operator wrote first, the restriction reads as written");
+        assert_eq!(count("rs-wr", user).await, (200, 0), "{user}: where a restricted writer typed the field its script reads");
+    }
 }
 
 fn sources() -> Vec<(String, String)> {

@@ -112,6 +112,17 @@ CREATE TABLE IF NOT EXISTS change_revisions (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (change_id, revision)
 );
+-- What happened to a change besides its pushes and comments (its timeline): labels, draft, title,
+-- the queue, closing and reopening, each with who did it (a person's owner id) and its details.
+CREATE TABLE IF NOT EXISTS change_events (
+    change_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    by_id TEXT,
+    data TEXT NOT NULL,
+    PRIMARY KEY (change_id, seq)
+);
 CREATE TABLE IF NOT EXISTS checks (
     change_id TEXT NOT NULL,
     name TEXT NOT NULL,
@@ -1216,6 +1227,7 @@ impl Db {
             c.execute("DELETE FROM checks WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM check_reports WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_revisions WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
+            c.execute("DELETE FROM change_events WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM review_requests WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM changes WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;
@@ -1364,6 +1376,45 @@ impl Db {
     fn with_checks(&self, mut c: Change) -> Result<Change> {
         c.checks = self.checks(&c.id)?;
         Ok(c)
+    }
+
+    /// Append events to a change's timeline (`(kind, data)`), each numbered after the last, by `by`
+    /// (a person's owner id).
+    pub fn add_change_events(&self, change_id: &str, events: &[(&str, Value)], by: Option<&str>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.write(|c| {
+            let last: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_events WHERE change_id = ?", [change_id], |r| r.get(0))?;
+            let t = now();
+            for (k, (kind, data)) in events.iter().enumerate() {
+                c.execute(
+                    "INSERT INTO change_events (change_id, seq, kind, at, by_id, data) VALUES (?, ?, ?, ?, ?, ?)",
+                    params![change_id, last + 1 + k as i64, kind, t, by, data.to_string()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A change's events, oldest first: `limit` of them, after `after` (a seq) when given, each with
+    /// who did it by name now.
+    pub fn change_events(&self, change_id: &str, after: Option<i64>, limit: i64) -> Result<Vec<ChangeEvent>> {
+        Ok(self.sql.query(
+            "SELECT seq, kind, at, (SELECT name FROM owners WHERE owners.id = change_events.by_id), data FROM change_events \
+             WHERE change_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+            params![change_id, after.unwrap_or(0), limit],
+            |r| {
+                Ok(ChangeEvent {
+                    seq: r.get(0)?,
+                    kind: r.get(1)?,
+                    at: r.get(2)?,
+                    by: r.get(3)?,
+                    data: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
+                    outside: false,
+                })
+            },
+        )?)
     }
 
     /// A change's revisions, newest first: `limit` of them, below `before` when given.
