@@ -221,6 +221,7 @@ pub async fn create_from(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     let kept: Vec<String> = typed.into_iter().filter(|p| idx.mapping.lookup(p).is_some() || idx.mapping.runtime.contains_key(p)).collect();
                     let idx = std::sync::Arc::make_mut(idx);
                     idx.typed_by_restricted.extend(kept);
+                    idx.mapping_version += 1;
                     idx.version += 1;
                 }
                 Ok(())

@@ -862,8 +862,10 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     let mut ni = (**idx).clone();
                     if merged != *idx.mapping {
                         ni.mapping = Arc::new(merged);
-                        ni.mapping_version += 1;
                     }
+                    // The record moves with the mapping's version too: a follower copies both
+                    // when it moves, and takes no mapping update of its own.
+                    ni.mapping_version += 1;
                     ni.typed_by_restricted = typed;
                     ni.version += 1;
                     updated.push(ni);
