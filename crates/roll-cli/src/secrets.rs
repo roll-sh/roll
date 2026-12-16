@@ -2033,8 +2033,9 @@ pub enum CasCmd {
         /// The longest a certificate lives (days, 397 at most; 90 by default).
         #[arg(long)]
         max_days: Option<u32>,
-        /// An environment it links in, linked by whoever may write there (repeatable). None: any,
-        /// linked by whoever may write the whole project.
+        /// An environment it links in, linked by whoever may write there, who may also have it
+        /// sign a CSR (repeatable). None: any, linked (and signing) by whoever may write the whole
+        /// project.
         #[arg(long = "environment")]
         environments: Vec<String>,
         /// An intermediate under your own root: prints its CSR (or writes it to --csr) for the root
@@ -2084,6 +2085,10 @@ pub enum CasCmd {
         /// Also print the CA's certificate after it (a chain file).
         #[arg(long)]
         chain: bool,
+        /// Sign as a writer of this environment, one the CA lists (`cas add --environment`),
+        /// rather than of the whole project.
+        #[arg(long = "environment")]
+        environment: Option<String>,
     },
     /// The certificates a CA signed that haven't expired.
     Certs { id: String },
@@ -4717,7 +4722,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 let ca = v.as_array().into_iter().flatten().find(|a| a["id"] == id.as_str() || a["name"] == id.as_str()).ok_or_else(|| anyhow::anyhow!("no CA {id}"))?;
                 print!("{}", s(&ca["certificate"]));
             }
-            CasCmd::Sign { id, csr, days, ttl_minutes, chain } => {
+            CasCmd::Sign { id, csr, days, ttl_minutes, chain, environment } => {
                 let pem = if csr == "-" {
                     let mut t = String::new();
                     std::io::stdin().read_to_string(&mut t).context("reading the CSR from stdin")?;
@@ -4725,7 +4730,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 } else {
                     std::fs::read_to_string(&csr).with_context(|| format!("reading {csr}"))?
                 };
-                let v = c.call(Method::POST, &format!("{}/cas/{}/sign", c.base(), enc(&ca_id(&c, &id).await?)), Some(json!({ "csr": pem, "days": days, "ttl_minutes": ttl_minutes }))).await?;
+                let v = c.call(Method::POST, &format!("{}/cas/{}/sign", c.base(), enc(&ca_id(&c, &id).await?)), Some(json!({ "csr": pem, "days": days, "ttl_minutes": ttl_minutes, "environment": environment }))).await?;
                 if json_out {
                     return print(&v);
                 }

@@ -6648,6 +6648,23 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
     }
     // A CA a key links to stays.
     assert_eq!(api.call(Method::DELETE, &format!("/cas/{}", ca["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
+    // Signing asks what linking asks: `write` on the one of a CA's environments the request names
+    // is enough for it (an identity kept for certificates writes nothing else), on another isn't,
+    // and a CA that lists none still takes `write` on the whole project.
+    let staging_ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "staging-mesh", "domains": ["stg.internal"], "environments": ["staging"] }))).await;
+    let staging_at = format!("/cas/{}/sign", staging_ca["id"].as_str().unwrap());
+    let staging = api.token(json!({ "name": "certs", "environments": ["staging"], "actions": ["write"] }));
+    let production = api.token(json!({ "name": "other", "environments": ["production"], "actions": ["write"] }));
+    let (s, e) = api.req(Method::POST, &staging_at, Some(json!({ "csr": csr(&["a.stg.internal"]), "days": 2, "environment": "staging" })), Some(&staging)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let (s, e) = api.req(Method::POST, &staging_at, Some(json!({ "csr": csr(&["b.stg.internal"]), "days": 2 })), Some(&staging)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "naming no environment, the whole project's: {e}");
+    let (s, e) = api.req(Method::POST, &staging_at, Some(json!({ "csr": csr(&["b.stg.internal"]), "days": 2, "environment": "staging" })), Some(&production)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
+    let (s, e) = api.req(Method::POST, &staging_at, Some(json!({ "csr": csr(&["b.stg.internal"]), "days": 2, "environment": "production" })), Some(&production)).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("signs for staging only"), "{s} {e}");
+    let (s, e) = api.req(Method::POST, &format!("/cas/{dev_id}/sign"), Some(json!({ "csr": csr(&["d3.dev.internal"]), "days": 2, "environment": "staging" })), Some(&staging)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a CA for every environment: {e}");
 }
 
 /// One EST request (RFC 7030) through the router: HTTP Basic when given, a base64 body.

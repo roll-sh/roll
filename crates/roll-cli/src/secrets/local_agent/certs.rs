@@ -1,7 +1,8 @@
 //! `roll secrets agent --cert CA:NAMES=DIR` (docs/secrets.md, "A local agent"): a certificate from
 //! one of the project's CAs on disk, renewed before it ends, as Vault Agent's `pkiCert` templates and
 //! `step ca renew --daemon` keep one. The agent makes an ECDSA P-256 key here (`roll_crypto`), sends
-//! only a CSR to the CA's own `…/cas/{id}/sign` as its login, and writes `cert.pem`, `key.pem` and
+//! only a CSR to the CA's own `…/cas/{id}/sign` as its login (for its own environment, which a CA
+//! listing it signs for with `write` there alone), and writes `cert.pem`, `key.pem` and
 //! `chain.pem` into DIR, each atomically. It renews at two thirds of the certificate's life with a
 //! fresh key (a key lives no longer than its certificate), retrying with backoff while the one on
 //! disk is still valid. The key never leaves the machine and never goes in a log, an error or a
@@ -164,6 +165,9 @@ pub(super) struct Certs {
     access: Access,
     /// `--cert-lifetime`, in minutes: none asks for the CA's default.
     lifetime: Option<u64>,
+    /// The agent's own environment (`-e`), which each CSR is signed for: a CA that lists it signs
+    /// for a login that may write there.
+    environment: Option<String>,
     /// A test's hook: renew this long after an issue at the latest (only ever sooner).
     renew_after: Option<Duration>,
     on_render: Option<Arc<OnRender>>,
@@ -183,12 +187,12 @@ struct Cert {
 }
 
 impl Certs {
-    pub(super) fn new(api: Api, project: &str, specs: Vec<Spec>, access: Access, lifetime: Option<u64>, on_render: Option<Arc<OnRender>>) -> Certs {
+    pub(super) fn new(api: Api, project: &str, specs: Vec<Spec>, access: Access, lifetime: Option<u64>, environment: Option<String>, on_render: Option<Arc<OnRender>>) -> Certs {
         let renew_after = std::env::var("ROLL_AGENT_CERT_RENEW_AFTER").ok().and_then(|v| crate::fallback::duration_ms(&v).ok()).map(|ms| Duration::from_millis(ms.max(1000) as u64));
         let status = Arc::new(Status { each: std::sync::Mutex::new(vec![State::default(); specs.len()]), moved: Default::default() });
         let now = tokio::time::Instant::now();
         let each = specs.into_iter().map(|spec| Cert { replaces: spec.files()[0].exists(), spec, ca_id: None, next: now, backoff: RETRY_FIRST }).collect();
-        Certs { api, project: format!("/v1/secrets/projects/{}", enc(project)), access, lifetime, renew_after, on_render, each, status }
+        Certs { api, project: format!("/v1/secrets/projects/{}", enc(project)), access, lifetime, environment, renew_after, on_render, each, status }
     }
 
     pub(super) fn status(&self) -> Arc<Status> {
@@ -269,7 +273,7 @@ impl Certs {
         params.distinguished_name = rcgen::DistinguishedName::new();
         params.distinguished_name.push(rcgen::DnType::CommonName, spec.names[0].as_str());
         let csr = params.serialize_request(&key).and_then(|r| r.pem()).map_err(|e| anyhow::anyhow!("making the CSR: {e}"))?;
-        let v = self.api.call(Method::POST, &format!("{}/cas/{}/sign", self.project, enc(&ca)), Some(json!({ "csr": csr, "ttl_minutes": self.lifetime }))).await?;
+        let v = self.api.call(Method::POST, &format!("{}/cas/{}/sign", self.project, enc(&ca)), Some(json!({ "csr": csr, "ttl_minutes": self.lifetime, "environment": self.environment }))).await?;
         let issued = now_ms();
         let text = |k: &str| v[k].as_str().filter(|s| s.contains("-----BEGIN CERTIFICATE-----")).map(str::to_string);
         let cert = text("certificate").context("roll's answer has no certificate")?;

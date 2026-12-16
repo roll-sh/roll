@@ -1406,8 +1406,9 @@ async fn a_revoked_logins_local_agent_answers_a_refusal_within_one_poll() {
 /// says it's ready, a change rewrites the file whole, and roll's refusal removes it. With
 /// `--template` the file is the template rendered, each value escaped by its filter, and with
 /// `--file-group` it and the token file are 0640 in that group (a pod's containers of different
-/// users); a template naming a key the folder hasn't got stops the agent at start. No value is
-/// logged.
+/// users); a template naming a key the folder hasn't got stops the agent at start. A template
+/// reads another folder too, following it, and one the login can't read stops the agent at start.
+/// No value is logged.
 #[tokio::test]
 async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_refuses() {
     let s = start().await;
@@ -1517,6 +1518,26 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
     std::fs::write(&template, "url={{ .DATABASE_URL | shell }}\ngreeting={{ .GREETING }}\n").unwrap();
     let refused = roll(&s.api, &[("ROLL_TOKEN", &token)], &["secrets", "-p", "shop", "-e", "production", "agent", "--port", "0", "--token-file", s._dir.path().join("run").join("other-token").to_str().unwrap(), "--write", s._dir.path().join("run").join("bad.conf").to_str().unwrap(), "--template", template.to_str().unwrap()], None).await;
     assert!(refused.code != Some(0) && refused.stderr.contains("names DATABASE_URL, which the folder hasn't got") && !refused.stderr.contains("fake-"), "{}", refused.stderr);
+    assert!(!s._dir.path().join("run").join("bad.conf").exists());
+    // A template reading its own folder and another one (`with folder`), each as the agent's login
+    // reads any; a change to the other folder is followed and rewrites the file. A folder the
+    // login can't read (staging, for a token of production's) stops the agent at start, naming it.
+    ok(&s.api, &[], &["secrets", "-p", "shop", "-e", "production", "--path", "/db", "set", "DATABASE_URL=fake-db-one"], None).await;
+    std::fs::write(&template, "url={{ with folder \"production\" \"/db\" }}{{ .DATABASE_URL | shell }}{{ end }}\ngreeting={{ .GREETING }}\n").unwrap();
+    let both = s._dir.path().join("run").join("both.conf");
+    let f = local_agent(&s, &[("ROLL_TOKEN", &token)], &["--write", both.to_str().unwrap(), "--template", template.to_str().unwrap()]).await;
+    assert_eq!(std::fs::read_to_string(&both).unwrap(), "url='fake-db-one'\ngreeting=fake-hello\n");
+    ok(&s.api, &[], &["secrets", "-p", "shop", "-e", "production", "--path", "/db", "set", "DATABASE_URL=fake-db-two"], None).await;
+    let started = std::time::Instant::now();
+    while !std::fs::read_to_string(&both).unwrap_or_default().contains("fake-db-two") {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the other folder's change wasn't followed: {}", f.log.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!f.log.lock().unwrap().contains("fake-"), "{}", f.log.lock().unwrap());
+    drop(f);
+    std::fs::write(&template, "{{ .GREETING }}{{ range folder \"staging\" \"/\" }}{{ .Key }}={{ .Value }}{{ end }}").unwrap();
+    let refused = roll(&s.api, &[("ROLL_TOKEN", &token)], &["secrets", "-p", "shop", "-e", "production", "agent", "--port", "0", "--token-file", s._dir.path().join("run").join("other-token").to_str().unwrap(), "--write", s._dir.path().join("run").join("bad.conf").to_str().unwrap(), "--template", template.to_str().unwrap()], None).await;
+    assert!(refused.code != Some(0) && refused.stderr.contains("roll refused staging:/") && !refused.stderr.contains("fake-"), "{}", refused.stderr);
     assert!(!s._dir.path().join("run").join("bad.conf").exists());
 
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
