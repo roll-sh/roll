@@ -83,12 +83,12 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
         assert_eq!(limits, format!("{} 100000 {BUILDER_PIDS}", 512u64 << 20), "its memory, CPU and process limits");
         // Its own network: internal, no address of the host's, and only it and the proxy there.
         let (network, proxy_name) = (format!("{}-net", builder.name), builders.proxy_name().unwrap());
-        let on = cli(&["network", "inspect", "-f", "{{.Internal}}|{{range .IPAM.Config}}{{.Gateway}}{{end}}|{{range .Containers}}{{.Name}} {{end}}", &network]).await.unwrap();
+        let on = cli(&["network", "inspect", "-f", "{{.Internal}}|{{json .IPAM.Config}}|{{range .Containers}}{{.Name}} {{end}}", &network]).await.unwrap();
         let mut there: Vec<&str> = on.rsplit('|').next().unwrap().split_whitespace().collect();
         there.sort_unstable();
         let mut wanted = [container.as_str(), proxy_name.as_str()];
         wanted.sort_unstable();
-        assert!(on.starts_with("true||") && there == wanted, "{on}");
+        assert!(on.starts_with("true|") && !on.contains("Gateway") && there == wanted, "{on}");
         // This host as a container reaches it: Docker's default bridge's gateway.
         let host = cli(&["network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"]).await.unwrap();
 

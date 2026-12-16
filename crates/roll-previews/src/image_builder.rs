@@ -233,10 +233,17 @@ impl Builders {
                 Err(e) => return Err(e.context("the image builder's network (Docker 28 or later: its isolated gateway)")),
                 Ok(_) => {}
             }
-            let made = docker(&["network", "inspect", "-f", "{{.Internal}} {{range .IPAM.Config}}{{.Gateway}}{{end}}", &name]).await?;
-            if made.trim() != "true" {
+            // As JSON: a network with no gateway has no `Gateway` at all in its IPAM.
+            let made = docker(&["network", "inspect", "-f", "{{.Internal}} {{json .IPAM.Config}}", &name]).await?;
+            let (internal, ipam) = made.trim().split_once(' ').unwrap_or((made.trim(), "null"));
+            let gateways: Vec<String> = serde_json::from_str::<Option<Vec<serde_json::Value>>>(ipam)
+                .ok()
+                .flatten()
+                .map(|configs| configs.iter().filter_map(|c| c["Gateway"].as_str().filter(|g| !g.is_empty()).map(str::to_string)).collect())
+                .unwrap_or_else(|| vec![ipam.to_string()]);
+            if internal != "true" || !gateways.is_empty() {
                 let _ = docker(&["network", "rm", &name]).await;
-                anyhow::bail!("this Docker gave the image builder's network an address of the host's ({}): image builds need Docker 28 or later (an isolated gateway)", made.trim().trim_start_matches("true").trim());
+                anyhow::bail!("this Docker gave the image builder's network an address of the host's ({}): image builds need Docker 28 or later (an isolated gateway)", gateways.join(", "));
             }
             return Ok(name);
         }
