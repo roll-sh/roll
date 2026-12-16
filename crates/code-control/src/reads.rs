@@ -904,40 +904,6 @@ impl Code {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use code_store::{Mode, Oid, RepoPath};
-
-    fn diff(path: &str, status: FileStatus, mode: Mode, content: &[u8]) -> FileDiff {
-        let (oid, m) = (Some(Oid::hash_object("blob", content)), Some(mode));
-        match status {
-            FileStatus::Deleted => FileDiff { path: RepoPath::new(path).unwrap(), status, old_mode: m, old_oid: oid, new_mode: None, new_oid: None },
-            _ => FileDiff { path: RepoPath::new(path).unwrap(), status, old_mode: None, old_oid: None, new_mode: m, new_oid: oid },
-        }
-    }
-
-    /// Pairs as git does: the same name first, the same kind only, never empty files.
-    #[test]
-    fn renames_pair_as_git_does() {
-        use FileStatus::{Added, Deleted};
-        let pairs = |ds: Vec<FileDiff>| -> Vec<(String, Option<String>)> {
-            renames(ds).into_iter().map(|(d, f)| (d.path.as_str().to_string(), f.map(|f| f.path.as_str().to_string()))).collect()
-        };
-        let same = vec![
-            diff("a/x.txt", Deleted, Mode::Regular, b"same"),
-            diff("b/LICENSE", Deleted, Mode::Regular, b"same"),
-            diff("c/LICENSE", Added, Mode::Regular, b"same"),
-            diff("d/x.txt", Added, Mode::Executable, b"same"),
-        ];
-        assert_eq!(pairs(same), [("c/LICENSE".into(), Some("b/LICENSE".into())), ("d/x.txt".into(), Some("a/x.txt".into()))]);
-        let kinds = vec![diff("link", Deleted, Mode::Symlink, b"target"), diff("file", Added, Mode::Regular, b"target")];
-        assert_eq!(pairs(kinds), [("link".into(), None), ("file".into(), None)]);
-        let empty = vec![diff("a/__init__.py", Deleted, Mode::Regular, b""), diff("b/__init__.py", Added, Mode::Regular, b"")];
-        assert_eq!(pairs(empty).iter().filter(|(_, f)| f.is_some()).count(), 0);
-    }
-}
-
 /// A notebook read up to this (its pictures are most of it); the dashboard's limit too.
 const NOTEBOOK_MAX_BYTES: usize = 10_000_000;
 /// Cells past this aren't shown (the dashboard's `NOTEBOOK_MAX_CELLS`).
@@ -976,4 +942,38 @@ fn notebook_cells(data: &[u8], base: &LinkBase) -> Option<Value> {
         })
         .collect();
     Some(Value::Array(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use code_store::{Mode, Oid, RepoPath};
+
+    fn diff(path: &str, status: FileStatus, mode: Mode, content: &[u8]) -> FileDiff {
+        let (oid, m) = (Some(Oid::hash_object("blob", content)), Some(mode));
+        match status {
+            FileStatus::Deleted => FileDiff { path: RepoPath::new(path).unwrap(), status, old_mode: m, old_oid: oid, new_mode: None, new_oid: None },
+            _ => FileDiff { path: RepoPath::new(path).unwrap(), status, old_mode: None, old_oid: None, new_mode: m, new_oid: oid },
+        }
+    }
+
+    /// Pairs as git does: the same name first, the same kind only, never empty files.
+    #[test]
+    fn renames_pair_as_git_does() {
+        use FileStatus::{Added, Deleted};
+        let pairs = |ds: Vec<FileDiff>| -> Vec<(String, Option<String>)> {
+            renames(ds).into_iter().map(|(d, f)| (d.path.as_str().to_string(), f.map(|f| f.path.as_str().to_string()))).collect()
+        };
+        let same = vec![
+            diff("a/x.txt", Deleted, Mode::Regular, b"same"),
+            diff("b/LICENSE", Deleted, Mode::Regular, b"same"),
+            diff("c/LICENSE", Added, Mode::Regular, b"same"),
+            diff("d/x.txt", Added, Mode::Executable, b"same"),
+        ];
+        assert_eq!(pairs(same), [("c/LICENSE".into(), Some("b/LICENSE".into())), ("d/x.txt".into(), Some("a/x.txt".into()))]);
+        let kinds = vec![diff("link", Deleted, Mode::Symlink, b"target"), diff("file", Added, Mode::Regular, b"target")];
+        assert_eq!(pairs(kinds), [("link".into(), None), ("file".into(), None)]);
+        let empty = vec![diff("a/__init__.py", Deleted, Mode::Regular, b""), diff("b/__init__.py", Added, Mode::Regular, b"")];
+        assert_eq!(pairs(empty).iter().filter(|(_, f)| f.is_some()).count(), 0);
+    }
 }
