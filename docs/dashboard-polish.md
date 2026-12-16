@@ -2833,6 +2833,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A followed history reads 20,000 changesets a page in all, renames with edits or not; a one-line
   blame run's message names its author on hover.
 
+## A file tree beside a pull request's diff (#2910)
+
+- On a wide screen a diff of more than two files has its files as a tree beside it (GitHub's),
+  sticky as it scrolls: folders fold (a run of lone folders is one row), a filter narrows it, each
+  file says how it changed, whether it's viewed (or changed since) and its open threads, the file in
+  view is marked, and a click goes to it. Files opens and closes it, remembered in the browser; a
+  phone keeps the list.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2849,8 +2857,8 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **A pull request's page, against GitHub's** (#2793's review): an update/rebase from the page (the files both
-   changed are said since #2797); auto-land when checks pass; a persistent file tree; a pending review's drafts kept on a
+3. **A pull request's page, against GitHub's** (#2793's review): an update from the page (the files both changed are said since #2797; it needs a store
+   operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass; a pending review's drafts kept on a
    new revision at stale lines; mentions; file-level comments.
 4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
