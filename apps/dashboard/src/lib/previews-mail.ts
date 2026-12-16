@@ -8,7 +8,7 @@
 import type { NoteMail } from "./previews-api";
 import { call } from "./roll-api";
 
-/** A person's own previews mail: `note_mail`, what of the mail about notes reaches them; `preview_mail`, mail when a preview of their push fails (on unless they turn it off). */
+/** A person's own previews mail: `note_mail`, what of the mail about notes reaches them; `preview_mail`, mail when a preview of their push fails or a note is assigned to them (on unless they turn it off). */
 export type MyMail = { note_mail: NoteMail; preview_mail: boolean };
 
 export const myMail = () => call<MyMail>("GET", "/v1/previews/mail/me");

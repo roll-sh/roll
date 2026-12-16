@@ -2392,7 +2392,7 @@ async fn by_me_lists_only_your_changes_previews_in_your_projects() {
         }
         fn names_of(&self, user: &str) -> anyhow::Result<roll_previews::ports::Names> {
             let h = user.trim_start_matches("usr_");
-            Ok(roll_previews::ports::Names { handle: h.to_string(), github: vec![format!("{h}-gh")] })
+            Ok(roll_previews::ports::Names { handle: h.to_string(), github: vec![format!("{h}-gh")], owner: None })
         }
     }
     let _ = e.engine.visitors.set(Arc::new(Names));
@@ -3058,6 +3058,258 @@ async fn a_persons_own_mail_setting_and_one_click_unsubscribe() {
     assert_eq!(call("POST", fresh.strip_prefix("https://roll.example").unwrap(), "List-Unsubscribe=One-Click", None).await.unwrap().status(), 200);
 }
 
+/// A project's people for the assignment and `for=me` tests: every handle has an account
+/// (`usr_<handle>`, its roll code owner `own_<handle>`) but `nobody`; `opening` are those whose
+/// own role opens the project's previews now (a test takes one out: they left, or became a
+/// viewer). Mail goes only to them, as rolld's does.
+struct Team {
+    opening: parking_lot::Mutex<Vec<&'static str>>,
+    mail: parking_lot::Mutex<Vec<(String, String, String)>>,
+}
+
+impl Team {
+    fn of(opening: &[&'static str]) -> Arc<Team> {
+        Arc::new(Team { opening: parking_lot::Mutex::new(opening.to_vec()), mail: Default::default() })
+    }
+    fn leaves(&self, handle: &str) {
+        self.opening.lock().retain(|h| *h != handle);
+    }
+}
+
+impl roll_previews::ports::Visitors for Team {
+    fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+        false
+    }
+    fn account(&self, handle: &str) -> anyhow::Result<Option<String>> {
+        Ok((handle != "nobody").then(|| format!("usr_{handle}")))
+    }
+    fn names_of(&self, user: &str) -> anyhow::Result<roll_previews::ports::Names> {
+        let h = user.trim_start_matches("usr_");
+        Ok(roll_previews::ports::Names { handle: h.to_string(), github: Vec::new(), owner: Some(format!("own_{h}")) })
+    }
+    fn opens(&self, user: &str, _project: &str) -> bool {
+        self.opening.lock().contains(&user.trim_start_matches("usr_"))
+    }
+    fn mentionable(&self, handle: &str, project: &str) -> bool {
+        self.opens(&format!("usr_{handle}"), project)
+    }
+    fn mail(&self, user: &str, project: &str, subject: &str, text: &str, _unsubscribe: Option<&str>) -> anyhow::Result<bool> {
+        if !self.opens(user, project) {
+            return Ok(false);
+        }
+        self.mail.lock().push((user.into(), subject.into(), text.into()));
+        Ok(true)
+    }
+}
+
+/// `handles` made members of the env's project (viewers: what their role opens is [`Team`]'s).
+fn join(e: &Env, handles: &[&str]) {
+    struct Addresses;
+    impl roll_workspace::People for Addresses {
+        fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+            let h = user.strip_prefix("usr_")?;
+            Some(roll_workspace::Person { handle: h.into(), email: Some(format!("{h}@example.com")), admin: false })
+        }
+    }
+    e.ws.set_people(Arc::new(Addresses));
+    for h in handles {
+        let (_, url) = e.ws.invite(&roll_workspace::Actor::operator(), &e.project, &format!("{h}@example.com"), "viewer", None).unwrap();
+        e.ws.accept(&format!("usr_{h}"), url.split("token=").nth(1).unwrap(), None).unwrap();
+    }
+}
+
+/// A request to previews' API as person `who` (signed in when `session`, else behind their own
+/// token; `None`: the operator), as rolld's gate hands one on: its status and JSON.
+async fn ask(e: &Env, method: &str, uri: &str, body: Option<serde_json::Value>, who: Option<&str>, session: bool) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let mut req = axum::http::Request::builder().method(method).uri(uri).header("content-type", "application/json").body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap();
+    if let Some(h) = who {
+        if session {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{h}"), handle: h.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        }
+        req.extensions_mut().insert(roll_auth::Grant { id: "g".into(), name: "g".into(), kind: if session { roll_auth::GrantKind::Session } else { roll_auth::GrantKind::Token }, scope: Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some(format!("usr_{h}").into()), ask_otherwise: false, consented: false });
+    }
+    let resp = roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 22).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+}
+
+/// A note is assigned to one of the project's members who can open its previews, with a priority
+/// (`PUT …/notes/{note}/assignment`): anyone else is a 400 that doesn't say whether their account
+/// exists. The assignee is mailed once per assignment, under their own `preview_mail`, never by
+/// assigning it to themselves; the project's notes filter by both. Once they leave the project
+/// the note reads as nobody's, to everyone, and keeps its priority.
+#[tokio::test]
+async fn a_note_is_assigned_to_a_member_with_a_priority_and_mailed_once() {
+    let e = env_with_config(json!({ "enabled": true }), |c| c.web_url = Some("https://roll.example".into()));
+    let team = Team::of(&["ada", "bob", "carol"]);
+    let _ = e.engine.visitors.set(team.clone());
+    join(&e, &["ada", "bob", "carol", "vic"]);
+    e.code.heads.lock().insert("acme/web@feat-x".into(), "cs_x".into());
+    let (x, _) = e.engine.create(&e.project, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    let note = e.engine.post_note(&x.id, "**Feedback on the preview** · `/cart`\n\nthe total is cut off", "carol").await.unwrap();
+    let sent = || async {
+        e.engine.tend_tells().await;
+        std::mem::take(&mut *team.mail.lock())
+    };
+    sent().await;
+    let put = |body: serde_json::Value, who: &'static str| {
+        let (e, uri) = (&e, format!("/v1/previews/{}/notes/{note}/assignment", x.id));
+        async move { ask(e, "PUT", &uri, Some(body), Some(who), true).await }
+    };
+
+    assert_eq!(put(json!({ "assignee": "bob", "priority": "high" }), "carol").await, (200, json!({ "assignee": "bob", "priority": "high" })));
+    let mail = sent().await;
+    assert_eq!(mail.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["usr_bob"], "{mail:?}");
+    assert!(mail[0].1.contains("carol assigned you a note") && mail[0].2.contains("the total is cut off") && mail[0].2.contains("priority high"), "{mail:?}");
+    assert!(mail[0].2.contains(&format!("https://roll.example/dashboard/projects/{}/previews?preview={}&fb_reply={note}", e.project, x.id)), "{}", mail[0].2);
+
+    // Not one of the project's own people: a viewer and a handle nobody has get the same answer.
+    let (status, viewer) = put(json!({ "assignee": "vic" }), "carol").await;
+    let (_, nobody) = put(json!({ "assignee": "nobody" }), "carol").await;
+    assert_eq!(status, 400, "{viewer}");
+    assert_eq!(viewer["error"].as_str().unwrap().replace("vic", "X"), nobody["error"].as_str().unwrap().replace("nobody", "X"));
+    assert_eq!(put(json!({ "priority": "soon" }), "carol").await.0, 400);
+
+    // Said again, alone or with another priority: the same assignment, no second mail.
+    put(json!({ "assignee": "bob" }), "carol").await;
+    assert_eq!(put(json!({ "assignee": "bob", "priority": "urgent" }), "ada").await, (200, json!({ "assignee": "bob", "priority": "urgent" })));
+    assert!(sent().await.is_empty(), "only its priority moved");
+    // Assigned to themselves: nobody to tell. Back to bob: a new assignment, told again.
+    put(json!({ "assignee": "carol" }), "carol").await;
+    assert!(sent().await.is_empty(), "never the person who assigned it");
+    put(json!({ "assignee": "bob" }), "carol").await;
+    assert_eq!(sent().await.len(), 1);
+    // His own `preview_mail` off: the next assignment's mail doesn't go.
+    assert_eq!(ask(&e, "PUT", "/v1/previews/mail/me", Some(json!({ "preview_mail": false })), Some("bob"), true).await.0, 200);
+    assert_eq!(put(json!({ "assignee": null }), "carol").await, (200, json!({ "assignee": null, "priority": "urgent" })));
+    put(json!({ "assignee": "bob" }), "carol").await;
+    assert!(sent().await.is_empty(), "off when it went");
+
+    // Read with the note, and the project's notes filter by both.
+    let listed = |query: &'static str, who: &'static str| {
+        let (e, uri) = (&e, format!("/v1/previews/projects/{}/notes{query}", e.project));
+        async move { ask(e, "GET", &uri, None, Some(who), true).await.1["notes"].as_array().map_or(0, Vec::len) }
+    };
+    let (_, own) = ask(&e, "GET", &format!("/v1/previews/{}/notes", x.id), None, Some("ada"), true).await;
+    assert!(own["notes"][0]["assignee"] == "bob" && own["notes"][0]["priority"] == "urgent", "{own}");
+    assert_eq!((listed("?assignee=bob", "ada").await, listed("?assignee=me", "bob").await, listed("?assignee=me", "ada").await, listed("?assignee=none", "ada").await), (1, 1, 0, 0));
+    assert_eq!((listed("?priority=urgent", "ada").await, listed("?priority=low", "ada").await), (1, 0));
+
+    // bob leaves the project: the note is nobody's, to everyone, and still urgent.
+    team.leaves("bob");
+    let (_, own) = ask(&e, "GET", &format!("/v1/previews/{}/notes", x.id), None, Some("ada"), true).await;
+    assert!(own["notes"][0].get("assignee").is_none() && own["notes"][0]["priority"] == "urgent", "{own}");
+    assert_eq!((listed("?assignee=bob", "ada").await, listed("?assignee=none", "ada").await), (0, 1));
+}
+
+/// `for=me` lists what waits on the caller across the projects they're on, each row saying what
+/// (`waiting`): a change that asks them for a review of its head (roll code's request), a note
+/// assigned to them, and a note that mentions them until they've answered under it. The person
+/// signed in or behind their token; nothing of a project they aren't on; and once their role
+/// stops opening a project's previews, no note of it waits on them.
+#[tokio::test]
+async fn for_me_lists_what_waits_on_you_across_your_projects() {
+    let e = env(json!({ "enabled": true }));
+    let team = Team::of(&["ada", "bob"]);
+    let _ = e.engine.visitors.set(team.clone());
+    join(&e, &["ada"]);
+    for (id, n) in [("chg_review", 2), ("chg_assigned", 3), ("chg_mention", 4), ("chg_quiet", 5)] {
+        e.code.open(change(id, n));
+    }
+    e.engine.pass().await.unwrap();
+    let id = |c: &str| e.engine.store.row_by_change(c).unwrap().unwrap().id;
+    let note = |id: &str, words: &str, replies: Vec<(&str, &str)>| roll_previews::notes::Note {
+        id: id.into(),
+        path: "/cart".into(),
+        selector: String::new(),
+        note: words.into(),
+        by: if id == "rv_vic" { "vic" } else { "bob" }.into(),
+        at: 10,
+        replies: replies.into_iter().enumerate().map(|(i, (by, words))| roll_previews::notes::Reply { id: format!("{id}r{i}"), note: words.into(), by: by.into(), at: 11 + i as i64, outside: false, person: true }).collect(),
+        crop: false,
+        crop_as: None,
+        crop_own: false,
+        seen: Default::default(),
+        // Neither bob nor vic can push; bob's role opens the project's previews, so he's the team.
+        outside: true,
+        work: None,
+        assignee: None,
+        priority: None,
+        person: true,
+    };
+    // Each asks ada (her roll code owner) for a review; bob is asked of one too, in a project he isn't on.
+    e.code.asked.lock().extend([("chg_review".to_string(), "own_ada".to_string()), ("chg_quiet".to_string(), "own_bob".to_string())]);
+    e.code.feedback.lock().insert("chg_assigned".into(), vec![note("rv_a", "the total is cut off", vec![])]);
+    e.code.feedback.lock().insert("chg_mention".into(), vec![note("rv_m", "@ada can you look?", vec![]), note("rv_vic", "@ada from outside the project's people", vec![])]);
+    e.engine.assign_note(&id("chg_assigned"), "rv_a", "bob", Some("usr_bob"), Some(Some("ada")), None).await.unwrap();
+
+    let waiting = |who: Option<&'static str>, session: bool| {
+        let e = &e;
+        async move {
+            let (status, v) = ask(e, "GET", "/v1/previews?for=me", None, who, session).await;
+            let mut rows: Vec<(String, serde_json::Value)> = v.as_array().into_iter().flatten().map(|p| (p["id"].as_str().unwrap().to_string(), p["waiting"].clone())).collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            (status, rows)
+        }
+    };
+    let sorted = |mut rows: Vec<(String, serde_json::Value)>| {
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+    let all = sorted(vec![
+        (id("chg_review"), json!({ "review": true, "assigned": 0, "mentions": 0 })),
+        (id("chg_assigned"), json!({ "review": false, "assigned": 1, "mentions": 0 })),
+        (id("chg_mention"), json!({ "review": false, "assigned": 0, "mentions": 1 })),
+    ]);
+    assert_eq!(waiting(Some("ada"), true).await, (200, all.clone()), "never the preview nothing of which is hers, nor a mention by someone who isn't the project's");
+    assert_eq!(waiting(Some("ada"), false).await, (200, all), "her token's the same");
+    assert_eq!(waiting(Some("bob"), true).await, (200, vec![]), "bob is asked for a review in a project he isn't on");
+    assert_eq!(waiting(None, false).await.0, 400, "nothing waits on the operator");
+
+    // She answers under the mention: it no longer waits on her.
+    e.code.feedback.lock().insert("chg_mention".into(), vec![note("rv_m", "@ada can you look?", vec![("ada", "On it")])]);
+    let (_, rows) = waiting(Some("ada"), true).await;
+    assert!(!rows.iter().any(|(p, _)| *p == id("chg_mention")), "{rows:?}");
+    // Her role stops opening the project's previews: its notes wait on her no more; the review
+    // roll code asks of her does, while she's still on the project.
+    team.leaves("ada");
+    assert_eq!(waiting(Some("ada"), true).await, (200, vec![(id("chg_review"), json!({ "review": true, "assigned": 0, "mentions": 0 }))]));
+}
+
+/// What `for=me` reads from roll code, through the real `CodeSource`: a change that asks a person
+/// (their own roll code owner) for a review of its current head waits on them, until they've
+/// reviewed it; never on another owner.
+#[tokio::test]
+async fn a_review_request_in_roll_code_waits_on_its_reviewer() {
+    use roll_previews::ports::Source as _;
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let ada = code.create_owner(&admin, "ada", code_control::model::OwnerKind::User, None).unwrap();
+    let bob = code.create_owner(&admin, "bob", code_control::model::OwnerKind::User, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let files = |text: &str| serde_json::from_value::<code_control::WriteFiles>(json!({ "message": text, "files": { "index.html": { "content": text } } })).unwrap();
+    code.land_api(&repo, &admin, &files("one"), None, false).await.unwrap();
+    let main = code.store.get_ref(&repo.id, "main").unwrap().unwrap();
+    let cs = code.write(&repo, &admin, &serde_json::from_value(json!({ "base": main.to_string(), "message": "two", "files": { "index.html": { "content": "two" } } })).unwrap()).await.unwrap();
+    let c = code.create_change_as(&repo, &admin, &json!({ "title": "t", "changeset": cs.to_string(), "author": "bob" }), None, true).await.unwrap();
+    let reviewer = code_control::review::Reviewer::user("ada");
+    code.request_review(&repo, &c, &reviewer, false, None).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let asked = |owner: String| {
+        let (source, change) = (source.clone(), c.id.clone());
+        async move { source.review_asked(&[change], &owner).await.unwrap().into_iter().collect::<Vec<_>>() }
+    };
+    assert_eq!(asked(ada.id.clone()).await, std::slice::from_ref(&c.id));
+    assert!(asked(bob.id.clone()).await.is_empty(), "nobody asked bob");
+    code.submit_review(&repo, &c, &reviewer, &json!({ "verdict": "comment", "body": "Looks right" }), &code_control::review::Origin::ROLL).await.unwrap();
+    assert!(asked(ada.id).await.is_empty(), "reviewed at this head");
+}
+
 /// The mailbox of the failed-preview mail's tests: a pull request's author `carol-gh` on GitHub
 /// is roll's `usr_carol`; every roll handle names an account too (`usr_<handle>`).
 #[derive(Default)]
@@ -3138,7 +3390,7 @@ async fn mailed_and_mine(c: ChangeInfo) -> (Vec<String>, bool) {
     assert_eq!(p.state, State::Failed);
     e.engine.tend_tells().await;
     let to = mailbox.0.lock().iter().map(|m| m.0.clone()).collect();
-    let carol = roll_previews::ports::Names { handle: "carol".into(), github: vec!["carol-gh".into()] };
+    let carol = roll_previews::ports::Names { handle: "carol".into(), github: vec!["carol-gh".into()], owner: None };
     (to, !e.engine.authored_by(vec![p], &carol).await.unwrap().is_empty())
 }
 
@@ -3265,7 +3517,7 @@ async fn a_share_links_guest_leaves_notes_as_a_guest() {
     }
     assert!(matches!(e.engine.guest_note(&p.id, &open, &note).await, Err(roll_previews::Error::Conflict(_))), "ten an hour per link");
     // What a guest sees: their link's notes only.
-    let theirs = roll_previews::notes::Note { id: "rv_c1".into(), path: "/pricing".into(), selector: "button.buy".into(), note: "Too small".into(), by: "guest:Ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, person: true };
+    let theirs = roll_previews::notes::Note { id: "rv_c1".into(), path: "/pricing".into(), selector: "button.buy".into(), note: "Too small".into(), by: "guest:Ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, assignee: None, priority: None, person: true };
     let team = roll_previews::notes::Note { id: "rv_team".into(), by: "bob".into(), ..theirs.clone() };
     e.code.feedback.lock().insert("chg_g".into(), vec![theirs, team]);
     let seen: Vec<String> = e.engine.guest_notes_of(&p.id, &open.id, "/pricing").await.unwrap().into_iter().map(|n| n.id).collect();
@@ -3295,7 +3547,7 @@ async fn a_reviewers_own_screen_is_kept_with_their_note() {
         assert!(matches!(e.engine.keep_screen(&p.id, None, "v1", bad).await, Err(roll_previews::Error::BadRequest(_))), "not an image, too wide, cut short, too big (a whole picture with a megabyte after it)");
     }
     let token = e.engine.keep_screen(&p.id, None, "v1", jpeg.clone()).await.unwrap();
-    let note = roll_previews::notes::Note { id: "rv_own".into(), path: "/cart".into(), selector: "button.pay".into(), note: "Cut off".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, person: true };
+    let note = roll_previews::notes::Note { id: "rv_own".into(), path: "/cart".into(), selector: "button.pay".into(), note: "Cut off".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, assignee: None, priority: None, person: true };
     e.code.feedback.lock().insert("chg_os".into(), vec![note]);
     let ada = ["ada".to_string()];
     assert!(matches!(e.engine.attach_screen(&p.id, "rv_own", &token, Some(&["bob".to_string()])).await, Err(roll_previews::Error::Forbidden(_))), "someone else's note");
@@ -3337,7 +3589,7 @@ async fn a_note_becomes_a_work_item_once() {
     e.code.open(change("chg_nw", 1));
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_nw").unwrap().unwrap();
-    let note = roll_previews::notes::Note { id: "rv_n1".into(), path: "/cart".into(), selector: "button.pay".into(), note: "The Pay button is cut off\non a phone".into(), by: "guest:Ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: true, work: None, person: true };
+    let note = roll_previews::notes::Note { id: "rv_n1".into(), path: "/cart".into(), selector: "button.pay".into(), note: "The Pay button is cut off\non a phone".into(), by: "guest:Ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: true, work: None, assignee: None, priority: None, person: true };
     e.code.feedback.lock().insert("chg_nw".into(), vec![note]);
     assert!(matches!(e.engine.note_to_work(&p.id, "rv_none", "bob").await, Err(roll_previews::Error::NotFound(_))));
     // Two at once (two clicks, the sheet and the CLI): one item.
@@ -3367,7 +3619,7 @@ async fn a_note_becomes_a_work_item_once() {
     // A note its automation sent to Jira has no work item: Jira's own word that its issue is done
     // (code-control's `automations.rs::a_notes_jira_issue_done_resolves_it` decides what counts)
     // resolves it the same way, once, and is told back so it isn't read again.
-    let sent = roll_previews::notes::Note { id: "rv_n2".into(), path: "/cart".into(), selector: String::new(), note: "The total is wrong".into(), by: "ada".into(), at: 2, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, person: true };
+    let sent = roll_previews::notes::Note { id: "rv_n2".into(), path: "/cart".into(), selector: String::new(), note: "The total is wrong".into(), by: "ada".into(), at: 2, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, assignee: None, priority: None, person: true };
     e.code.feedback.lock().get_mut("chg_nw").unwrap().push(sent.clone());
     let done = roll_previews::ports::TrackedClosed { id: "nis_1".into(), change: "chg_nw".into(), note: "rv_n2".into(), what: "Jira issue PROJ-7".into() };
     for _ in 0..2 {
@@ -3419,6 +3671,8 @@ async fn a_projects_open_notes_across_its_previews() {
         seen: Default::default(),
         outside: false,
         work: None,
+        assignee: None,
+        priority: None,
         person: true,
     };
     e.code.feedback.lock().insert("chg_pa".into(), vec![note("rv_p1", "ada", 10, Some("bob")), note("rv_p2", "ada", 30, None)]);
