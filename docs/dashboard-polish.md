@@ -2755,7 +2755,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   only the last newline is said, and past 20,000 changed lines the file's own page is the way.
 - An address's revisions on a pull request with one revision are dropped (its line link kept).
 
-## A pull request's history in its timeline (#HISTORY)
+## A pull request's history in its timeline (#2879)
 
 - A change keeps what happened to it besides its pushes and comments (`change_events`: labels added
   and removed, its title from and to, draft and ready, the merge queue, closing and reopening, each
