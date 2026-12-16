@@ -897,7 +897,7 @@ Review   = {id /* rv_… */, change, revision /* the change revision it reviewed
             ai: null | ReviewAi /* roll's reviewer only, see "roll's reviewer" */,
             threads?: Thread[] /* only in the response to POST …/reviews: the threads it opened */}
 Thread   = {id /* th_… */, change, review: string | null, path, side: "new" | "old",
-            line, start_line /* the lines it's on now (start_line..=line, 1-based) */, revision /* … in this revision */,
+            line, start_line /* the lines it's on now (start_line..=line, 1-based; both 0: on the whole file) */, revision /* … in this revision */,
             original_line, original_start_line, original_revision,
             outdated: bool /* its lines changed in a later revision */, resolved: bool, resolved_by: string | null,
             resolved_at: number | null, source: "roll" | "github", created_at, updated_at, comments: Comment[]}
