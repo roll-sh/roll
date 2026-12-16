@@ -9610,9 +9610,17 @@ async fn acme(c: &Client<'_>, cmd: AcmeCmd, json_out: bool) -> anyhow::Result<()
 /// The server's limit on devices a call.
 const DEVICES_PER_CALL: usize = 10_000;
 
-/// A device file: one identifier a line, or CSV `identifier,label,end` (the end YYYY-MM-DD, as
-/// ms). Blank lines, `#` comments and a header line are skipped.
-fn device_lines(text: &str) -> anyhow::Result<Vec<(String, Option<String>, Option<i64>)>> {
+/// A line of a device file.
+struct DeviceLine {
+    identifier: String,
+    label: Option<String>,
+    /// Its end (ms).
+    end: Option<i64>,
+}
+
+/// A device file: one identifier a line, or CSV `identifier,label,end` (the end YYYY-MM-DD).
+/// Blank lines, `#` comments and a header line are skipped.
+fn device_lines(text: &str) -> anyhow::Result<Vec<DeviceLine>> {
     let mut out = vec![];
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -9629,7 +9637,7 @@ fn device_lines(text: &str) -> anyhow::Result<Vec<(String, Option<String>, Optio
                 Some(d.and_hms_opt(0, 0, 0).expect("midnight").and_utc().timestamp_millis())
             }
         };
-        out.push((identifier, label, end));
+        out.push(DeviceLine { identifier, label, end });
     }
     Ok(out)
 }
@@ -9655,7 +9663,7 @@ async fn devices(c: &Client<'_>, cmd: DevicesCmd, json_out: bool) -> anyhow::Res
             let end = days.map(|d| chrono::Utc::now().timestamp_millis() + i64::from(d) * 86_400_000);
             let (mut added, mut updated, mut total) = (0, 0, 0);
             for chunk in lines.chunks(DEVICES_PER_CALL) {
-                let list: Vec<Value> = chunk.iter().map(|(i, l, e)| json!({ "identifier": i, "label": l.clone().or_else(|| label.clone()), "expires_at": e.or(end) })).collect();
+                let list: Vec<Value> = chunk.iter().map(|d| json!({ "identifier": d.identifier, "label": d.label.clone().or_else(|| label.clone()), "expires_at": d.end.or(end) })).collect();
                 let v = c.call(Method::POST, &at(&id), Some(json!({ "devices": list }))).await?;
                 added += v["added"].as_u64().unwrap_or_default();
                 updated += v["updated"].as_u64().unwrap_or_default();
@@ -9701,7 +9709,7 @@ async fn devices(c: &Client<'_>, cmd: DevicesCmd, json_out: bool) -> anyhow::Res
         }
         DevicesCmd::Rm { ca, mut identifiers, file } => {
             if let Some(f) = &file {
-                identifiers.extend(device_lines(&read_device_file(f)?)?.into_iter().map(|(i, _, _)| i));
+                identifiers.extend(device_lines(&read_device_file(f)?)?.into_iter().map(|d| d.identifier));
             }
             if identifiers.is_empty() {
                 bail!("name the devices to take off, or --file");
