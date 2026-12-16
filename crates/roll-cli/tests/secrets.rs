@@ -1536,6 +1536,103 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
     assert!(!a.log.lock().unwrap().contains("fake-"), "never a value: {}", a.log.lock().unwrap());
 }
 
+/// The public point a PKCS#8 PEM key (`key.pem`) carries, to match it against a certificate.
+fn key_point(pem: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    roll_crypto::ecdsa::public_key(&der).expect("a P-256 key")
+}
+
+/// `--cert` (Vault Agent's `pkiCert`, `step ca renew --daemon`): the agent makes a key here, has
+/// the project's CA sign a CSR for it, and has `cert.pem` (the key's certificate, for the names
+/// asked), `key.pem` (0600) and `chain.pem` (the CA) in the directory before it answers; `/health`
+/// is ok. When the certificate is due (a short schedule here) it's renewed with a new key, both
+/// files replaced, and `--on-render` runs once, told the three files. The key is never logged.
+#[tokio::test]
+async fn the_local_agent_keeps_a_certificate_from_the_projects_ca_and_renews_it() {
+    let s = start().await;
+    ok(&s.api, &[], &["secrets", "-p", "shop", "cas", "add", "mesh", "--domain", "svc.internal", "--allow-ip"], None).await;
+    let dir = s._dir.path().join("run").join("tls");
+    let marks = s._dir.path().join("certs-rendered.log");
+    let on_render = format!("sh -c 'echo \"$ROLL_RENDERED\" >> {}'", marks.display());
+    let cert = format!("mesh:api.svc.internal,10.0.0.5={}", dir.display());
+    let mut flags = vec!["--cert", cert.as_str(), "--cert-lifetime", "1h"];
+    #[cfg(unix)]
+    flags.extend(["--on-render", on_render.as_str()]);
+    let a = local_agent(&s, &[("ROLL_AGENT_CERT_RENEW_AFTER", "3s")], &flags).await;
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    let (first_cert, first_key, chain) = (read("cert.pem"), read("key.pem"), read("chain.pem"));
+    let ca = ok(&s.api, &[], &["secrets", "-p", "shop", "cas", "cert", "mesh"], None).await;
+    assert_eq!(chain.trim(), ca.trim(), "chain.pem is the CA's certificate");
+    assert!(first_cert.starts_with("-----BEGIN CERTIFICATE-----") && first_key.starts_with("-----BEGIN PRIVATE KEY-----"));
+    let der = |pem: &str| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(pem.lines().filter(|l| !l.starts_with("-----")).collect::<String>()).unwrap()
+    };
+    let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    assert!(has(&der(&first_cert), &key_point(&first_key)), "the certificate is for the key made here");
+    assert!(has(&der(&first_cert), b"api.svc.internal") && has(&der(&first_cert), &[10, 0, 0, 5]), "for the names asked");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(dir.join("key.pem")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let port = a.url.rsplit(':').next().unwrap().to_string();
+    let health: serde_json::Value = reqwest::get(format!("{}/health", a.url)).await.unwrap().json().await.unwrap();
+    assert_eq!(health["status"], "ok", "{health}");
+    ok(&s.api, &[], &["secrets", "agent", "--health", "--port", &port], None).await;
+
+    // Renewed: a new key and its certificate, and the command run once for the three files.
+    let started = std::time::Instant::now();
+    while read("cert.pem") == first_cert {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "not renewed: {}", a.log.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (cert, key) = (read("cert.pem"), read("key.pem"));
+    assert_ne!(key, first_key, "a renewal makes a new key");
+    assert!(has(&der(&cert), &key_point(&key)), "the files on disk match once the renewal's done");
+    #[cfg(unix)]
+    {
+        let started = std::time::Instant::now();
+        while !marks.exists() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "--on-render didn't run: {}", a.log.lock().unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let files = ["cert.pem", "key.pem", "chain.pem"].map(|f| dir.join(f).display().to_string()).join(":");
+        assert_eq!(std::fs::read_to_string(&marks).unwrap(), format!("{files}\n"), "run once, after the renewal (not for the first issue)");
+    }
+    let listed: serde_json::Value = serde_json::from_str(&ok(&s.api, &[], &["--json", "secrets", "-p", "shop", "cas", "certs", "mesh"], None).await).unwrap();
+    assert!(listed.as_array().unwrap().len() >= 2, "{listed}");
+    let log = a.log.lock().unwrap().clone();
+    assert!(log.contains("--cert mesh:api.svc.internal,10.0.0.5") && !log.contains("PRIVATE KEY") && !log.contains(first_key.lines().nth(1).unwrap()), "{log}");
+}
+
+/// `--once` (the injector's init mode, a job): every file written, then exit 0, with nothing
+/// listening and no token file made; a read roll refuses exits non-zero and writes nothing.
+#[tokio::test]
+async fn the_local_agent_once_writes_its_files_and_exits() {
+    let s = start().await;
+    let at = ["secrets", "-p", "shop", "-e", "production"];
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-hello"]].concat(), None).await;
+    ok(&s.api, &[], &["secrets", "-p", "shop", "cas", "add", "mesh", "--domain", "svc.internal"], None).await;
+    let (file, dir) = (s._dir.path().join("once").join("values.env"), s._dir.path().join("once").join("tls"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let cert = format!("mesh:job.svc.internal={}", dir.display());
+    let out = roll(&s.api, &[], &[&at[..], &["agent", "--once", "--write", file.to_str().unwrap(), "--cert", &cert]].concat(), None).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "GREETING=fake-hello\n");
+    assert!(std::fs::read_to_string(dir.join("cert.pem")).unwrap().starts_with("-----BEGIN CERTIFICATE-----") && dir.join("key.pem").exists() && dir.join("chain.pem").exists());
+    assert!(!out.stderr.contains("listening") && !out.stderr.contains("fake-hello"), "{}", out.stderr);
+
+    // A login that may not read production: refused, so no file and a failing exit.
+    let staging = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "other", "--for-env", "staging"], None).await.trim().to_string();
+    let refused_file = s._dir.path().join("once").join("refused.env");
+    let out = roll(&s.api, &[("ROLL_TOKEN", &staging)], &[&at[..], &["agent", "--once", "--write", refused_file.to_str().unwrap()]].concat(), None).await;
+    assert!(out.code.is_some_and(|c| c != 0) && !refused_file.exists(), "{:?}: {}", out.code, out.stderr);
+}
+
 /// A local agent started with `--fallback` keeps answering through an outage: from memory while
 /// it runs, then, restarted while roll is still down, from its file (encrypted, 0600), ready but
 /// `degraded` (so a probe doesn't hold or restart it); once roll is back it follows the folder
