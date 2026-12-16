@@ -116,6 +116,26 @@ pub struct LogPage {
     pub next: Option<ChangesetId>,
     /// With `follow`: the path where the next page goes on (another name once a rename was followed).
     pub next_path: Option<String>,
+    /// With `follow`: the page stopped where the file was added with no file of the same bytes
+    /// deleted beside it; these are the deleted files it may have been renamed from with edits
+    /// (bytes compared by [`Store::similar_source`], which reads blobs). The page's last item is
+    /// that changeset, and `next` follows it.
+    pub added: Option<Added>,
+}
+
+/// A followed file added in `at` as `blob`, and the files deleted there it may have come from.
+pub struct Added {
+    pub at: ChangesetId,
+    pub blob: Oid,
+    pub candidates: Vec<(String, Oid)>,
+}
+
+/// What a followed file was in the changeset that added it.
+enum Source {
+    /// The same bytes, deleted under this name.
+    Exact(String),
+    /// Deleted files that may be it with edits.
+    Similar(Oid, Vec<(String, Oid)>),
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -133,6 +153,36 @@ pub struct RepoStats {
 const LOG_SCAN: usize = 20_000;
 /** Past this many deletes in one changeset, a followed file's rename is looked for among the same name only. */
 const RENAME_CANDIDATES: usize = 2_000;
+/// Deleted files compared by their bytes when a followed file's rename had edits (git's
+/// `diff.renameLimit` is in the same spirit): those of the same name first, then extension.
+const SIMILAR_CANDIDATES: usize = 8;
+/// Files over this aren't compared for a rename with edits.
+const SIMILAR_MAX_BYTES: u64 = 1 << 20;
+/// Pairs of added and deleted files compared for renames with edits at most.
+const SIMILAR_PAIRS_MAX: usize = 400;
+
+/// How often each line is in `a`.
+fn line_counts(a: &[u8]) -> HashMap<&[u8], u32> {
+    let mut have: HashMap<&[u8], u32> = HashMap::new();
+    for l in a.split_inclusive(|&c| c == b'\n') {
+        *have.entry(l).or_default() += 1;
+    }
+    have
+}
+
+/// The bytes of the lines `a` (its [`line_counts`]) and `b` share (each line counted as often as
+/// both have it).
+fn shared_bytes(a: &HashMap<&[u8], u32>, b: &[u8]) -> u64 {
+    let mut have = a.clone();
+    let mut shared = 0;
+    for l in b.split_inclusive(|&c| c == b'\n') {
+        if let Some(n) = have.get_mut(l).filter(|n| **n > 0) {
+            *n -= 1;
+            shared += l.len() as u64;
+        }
+    }
+    shared
+}
 
 impl Store {
     pub fn info(&self, repo: &str, id: &ChangesetId) -> anyhow::Result<Option<ChangesetInfo>> {
@@ -279,7 +329,11 @@ impl Store {
         let mut paths = Vec::new();
         let mut scanned = 0;
         let mut last = None;
+        let mut added = None;
         while let Some(id) = cur {
+            if added.is_some() {
+                break;
+            }
             if out.len() >= limit || scanned >= LOG_SCAN {
                 break;
             }
@@ -292,10 +346,14 @@ impl Store {
                 if !m.cs.files.keys().any(|f| f.starts_with_dir(p)) {
                     continue;
                 }
-                if q.follow
-                    && let Some(from) = self.renamed_from(repo, &m, p)?
-                {
-                    path = Some(from);
+                if q.follow {
+                    match self.renamed_from(repo, &m, p)? {
+                        Some(Source::Exact(from)) => path = Some(from),
+                        // Its bytes are compared outside (blobs are read asynchronously): the
+                        // page ends after this changeset.
+                        Some(Source::Similar(blob, candidates)) => added = Some(Added { at: id, blob, candidates }),
+                        None => {}
+                    }
                 }
             }
             let Some(info) = self.info(repo, &id)? else { continue };
@@ -311,13 +369,15 @@ impl Store {
         }
         // Where the next page starts: none once the history ran out.
         let next = cur.and(last);
-        Ok(LogPage { items: out, paths: if q.follow { paths } else { Vec::new() }, next_path: next.and(path).filter(|_| q.follow), next })
+        Ok(LogPage { items: out, paths: if q.follow { paths } else { Vec::new() }, next_path: next.and(path).filter(|_| q.follow), next, added: added.filter(|_| next.is_some()) })
     }
 
     /// The file `path` was renamed from in changeset `m`: when `m` adds `path` (its first parent
     /// had none) and deletes a file of the same bytes and kind (a regular file, executable or not,
     /// or a symlink), preferring one of the same name. An empty file is never a rename's source.
-    fn renamed_from(&self, repo: &str, m: &Meta, path: &str) -> anyhow::Result<Option<String>> {
+    /// With none, the regular files it deletes that may be `path` with edits (a few, the same name
+    /// first, then the same extension).
+    fn renamed_from(&self, repo: &str, m: &Meta, path: &str) -> anyhow::Result<Option<Source>> {
         let Some((_, FileChange::Modify { blob, mode })) = m.cs.files.iter().find(|(f, _)| f.as_str() == path) else { return Ok(None) };
         let kind = |m: Mode| match m {
             Mode::Regular | Mode::Executable => Some(0u8),
@@ -338,21 +398,95 @@ impl Store {
         // Each candidate is a tree lookup: in a changeset deleting thousands of files (a vendored
         // tree dropped), only those of the same name are.
         let deletes = m.cs.files.values().filter(|c| matches!(c, FileChange::Delete)).count();
+        let ext = |n: &str| n.rsplit_once('.').map(|(_, e)| e.to_string());
         let mut found: Option<String> = None;
+        // (rank: 0 the same name, 1 the same extension, 2 any; path; blob)
+        let mut similar: Vec<(u8, String, Oid)> = Vec::new();
         for (f, c) in &m.cs.files {
             if !matches!(c, FileChange::Delete) || (deletes > RENAME_CANDIDATES && f.as_str().rsplit('/').next() != Some(name)) {
                 continue;
             }
             let Some(old) = self.lookup_str(repo, tree, f.as_str(), &overlay)? else { continue };
-            if old.is_tree() || old.oid != *blob || old.file_mode().and_then(kind) != Some(want) {
+            if old.is_tree() || old.file_mode().and_then(kind) != Some(want) {
                 continue;
             }
-            if f.as_str().rsplit('/').next() == Some(name) {
-                return Ok(Some(f.as_str().to_string()));
+            let old_name = f.as_str().rsplit('/').next().unwrap_or("");
+            if old.oid != *blob {
+                // A symlink's target isn't compared: only a regular file is renamed with edits.
+                if want == 0 {
+                    let rank = if old_name == name { 0 } else if ext(old_name).is_some() && ext(old_name) == ext(name) { 1 } else { 2 };
+                    similar.push((rank, f.as_str().to_string(), old.oid));
+                }
+                continue;
+            }
+            if old_name == name {
+                return Ok(Some(Source::Exact(f.as_str().to_string())));
             }
             found.get_or_insert_with(|| f.as_str().to_string());
         }
-        Ok(found)
+        if let Some(f) = found {
+            return Ok(Some(Source::Exact(f)));
+        }
+        if similar.is_empty() || want != 0 {
+            return Ok(None);
+        }
+        similar.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(Some(Source::Similar(*blob, similar.into_iter().take(SIMILAR_CANDIDATES).map(|(_, p, o)| (p, o)).collect())))
+    }
+
+    /// Which of `candidates` the file `blob` was renamed from with edits ([`Store::similar_pairs`]),
+    /// the earlier one on a tie.
+    pub async fn similar_source(&self, repo: &str, blob: &Oid, candidates: &[(String, Oid)]) -> anyhow::Result<Option<String>> {
+        let oids: Vec<Oid> = candidates.iter().map(|(_, o)| *o).collect();
+        Ok(self.similar_pairs(repo, &[*blob], &oids).await?.first().map(|&(_, j)| candidates[j].0.clone()))
+    }
+
+    /// Added files (`adds`) that are deleted ones (`dels`) renamed with edits, as `(add, del)`
+    /// indexes: pairs sharing at least half of the larger file's lines (git's default similarity),
+    /// the most similar first, each file in one pair at most (earlier ones on a tie). Files over
+    /// 1 MB, empty or binary ones and ones under half the other's size aren't compared, and neither
+    /// is anything past 400 pairs (`adds × dels`; git's `diff.renameLimit` in the same spirit).
+    pub async fn similar_pairs(&self, repo: &str, adds: &[Oid], dels: &[Oid]) -> anyhow::Result<Vec<(usize, usize)>> {
+        if adds.is_empty() || dels.is_empty() || adds.len() * dels.len() > SIMILAR_PAIRS_MAX {
+            return Ok(Vec::new());
+        }
+        let mut read = HashMap::new();
+        for oid in adds.iter().chain(dels) {
+            if read.contains_key(oid) {
+                continue;
+            }
+            let text = match self.blob_size(repo, oid)? {
+                Some(size) if size > 0 && size <= SIMILAR_MAX_BYTES => self.get_blob(repo, oid).await?.filter(|b| !b.contains(&0)),
+                _ => None,
+            };
+            read.insert(*oid, text);
+        }
+        let side = |oids: &[Oid]| oids.iter().map(|o| read.get(o).cloned().flatten()).collect::<Vec<_>>();
+        let (a, d) = (side(adds), side(dels));
+        tokio::task::spawn_blocking(move || {
+            // (similarity in thousandths, add, del)
+            let mut scored = Vec::new();
+            for (j, old) in d.iter().enumerate() {
+                let Some(old) = old else { continue };
+                let lines = line_counts(old);
+                for (i, new) in a.iter().enumerate() {
+                    let Some(new) = new else { continue };
+                    let (o, n) = (old.len() as u64, new.len() as u64);
+                    if o * 2 < n || n * 2 < o {
+                        continue;
+                    }
+                    let shared = shared_bytes(&lines, new);
+                    if shared * 2 >= o.max(n) {
+                        scored.push((shared * 1000 / o.max(n), i, j));
+                    }
+                }
+            }
+            scored.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+            let (mut used_a, mut used_d) = (HashSet::new(), HashSet::new());
+            scored.into_iter().filter(|&(_, i, j)| used_a.insert(i) && used_d.insert(j)).map(|(_, i, j)| (i, j)).collect()
+        })
+        .await
+        .map_err(Into::into)
     }
 
     /// What a changeset changes, relative to its first parent.

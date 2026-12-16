@@ -146,7 +146,7 @@ pub(crate) const IDENTITIES: Table = Table {
     what: "identity",
     prefix: "idn",
     len: 12,
-    plain: &["name", "issuer", "audience", "subject", "claims", "environments", "paths", "actions", "ttl_minutes", "allowed_ips", "jwks", "kind", "gateway"],
+    plain: &["name", "issuer", "audience", "subject", "claims", "environments", "paths", "actions", "ttl_minutes", "allowed_ips", "jwks", "kind", "gateway", "sign_cas"],
     sealed: &[],
 };
 

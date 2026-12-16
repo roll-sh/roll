@@ -316,10 +316,12 @@ export function reviewPayload(p: PendingReview, verdict: Verdict): { verdict: Ve
   return { verdict, ...(body ? { body } : {}), ...(comments.length ? { comments } : {}) };
 }
 
-/** Pending comments drawn under a diff row (`side` limits it to one column of a split view). */
-export function draftsOnRow(p: PendingReview, path: string, l: Line | null, side?: ThreadSide) {
+/** Pending comments drawn under a diff row (`side` limits it to one column of a split view). A
+ *  renamed file's old side is its old name's (`oldPath`). */
+export function draftsOnRow(p: PendingReview, path: string, l: Line | null, side?: ThreadSide, oldPath?: string | null) {
   const spots = rowSpots(l).filter((s) => !side || s.side === side);
-  return p.comments.filter((c) => c.path === path && spots.some((s) => s.side === (c.side ?? "new") && s.line === c.line));
+  const at = (c: NewReviewComment) => ((c.side ?? "new") === "old" && oldPath ? oldPath : path);
+  return p.comments.filter((c) => c.path === at(c) && spots.some((s) => s.side === (c.side ?? "new") && s.line === c.line));
 }
 
 // ── keyboard ──

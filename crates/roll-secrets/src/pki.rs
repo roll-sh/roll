@@ -1361,6 +1361,24 @@ impl Secrets {
         })
     }
 
+    /// The CAs a signer identity names (`sign_cas`): 1–10 of this project's, by id, each once.
+    pub(crate) fn check_sign_cas(&self, project: &str, cas: Option<Vec<String>>) -> Result<Option<Vec<String>>> {
+        let Some(cas) = cas else { return Ok(None) };
+        let mut cas: Vec<String> = cas.into_iter().map(|c| c.trim().to_string()).collect();
+        cas.sort();
+        cas.dedup();
+        if cas.is_empty() || cas.len() > 10 || cas.iter().any(String::is_empty) {
+            return Err(Error::BadRequest("sign_cas names 1–10 of the project's CAs by id (ca_…)".into()));
+        }
+        for id in &cas {
+            let found = self.db.read(|c| c.query_row("SELECT 1 FROM cas WHERE id = ? AND project_id = ?", [id, project], |_| Ok(())).optional())?;
+            if found.is_none() {
+                return Err(Error::BadRequest(format!("{id} isn't one of this project's CAs (sign_cas names CAs by id: roll secrets cas ls)")));
+            }
+        }
+        Ok(Some(cas))
+    }
+
     /// Sign a CSR within the CA's policy: the request's own key, its names, this CA's usages and
     /// lifetime. Audited (the names and serial; a certificate is public).
     pub fn sign_csr(&self, project: &str, id: &str, req: Csr, caller: &Caller) -> Result<Signed> {
@@ -1375,34 +1393,40 @@ impl Secrets {
             (None, m) => m,
         };
         self.sign_read(project, id, csr, names, minutes, "csr", caller.did(), |c, signed, now| {
-            let summary = format!("{ca_name} signed a CSR for {} (serial {})", signed.names.join(", "), signed.serial);
+            // Which CA (by name and id, as a rule names it) and, in the row's environment, for where.
+            let summary = format!("{ca_name} ({id}) signed a CSR for {} (serial {})", signed.names.join(", "), signed.serial);
             audit::record(c, self.keys()?, project, caller, "ca.sign", req.environment.as_deref(), None, &[], &summary, now)
         })
     }
 
-    /// What `…/sign` asks, as linking the CA in an environment does (`link_needs`): `write` on
-    /// the whole project, or, for a CA that lists `environments`, `write` on the one of them the
-    /// request names (`environment`: an identity kept for certificates writes that environment's
-    /// values at most). A request naming an environment the CA doesn't list is refused; a CA that
-    /// lists none takes `write` on the project whatever the request names. rolld's gate decided
-    /// the request by that environment (the catalogue's row), and this asks again with the CA's
-    /// list, which only roll secrets knows. Whether the CA exists changes nothing a caller who may
-    /// not write sees: its refusal is the project's.
+    /// What `…/sign` asks ([`Grants::signs`](crate::access::Grants::signs)), as linking the CA in
+    /// an environment does (`link_needs`): `write` on the whole project, or, for a CA that lists
+    /// `environments`, `write` on the one of them the request names (`environment`); or a rule
+    /// naming the CA (`{id: "prj_…", index: "ca:<id>"}`), which signs under it and writes nothing:
+    /// what a login kept for certificates should hold. A request naming an environment the CA
+    /// doesn't list is refused; a CA that lists none takes `write` on the project (or its own rule)
+    /// whatever the request names. rolld's gate decided the request by that environment and the CA
+    /// (the catalogue's row), and this asks again with the CA's list, which only roll secrets
+    /// knows. Whether the CA exists changes nothing a caller who may not write sees: its refusal
+    /// is the project's.
     fn need_to_sign(&self, project: &str, id: &str, env: Option<&str>, caller: &Caller) -> Result<()> {
         let whole = Scope::project(project);
-        let Some(env) = env.filter(|_| !caller.allows(Action::Write, &whole)) else { return caller.need(Action::Write, &whole) };
         let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT name, policy FROM cas WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?))).optional()).ok().flatten();
         let Some((name, policy)) = row else { return caller.need(Action::Write, &whole) };
         let environments = serde_json::from_str::<Policy>(&policy).map(|p| p.environments).unwrap_or_default();
-        if environments.is_empty() {
+        if caller.grants.signs(project, env, id, &environments) {
+            return Ok(());
+        }
+        match env {
             // Listed nowhere: its names are every environment's, so the whole project's to sign.
-            return caller.need(Action::Write, &whole);
+            Some(env) if !environments.is_empty() => {
+                if caller.allows(Action::Write, &Scope::env(project, env)) || caller.grants.signs(project, None, id, &environments) {
+                    return Err(Error::BadRequest(format!("CA {name} signs for {} only: its admin adds {env} to its environments", environments.join(", "))));
+                }
+                caller.need(Action::Write, &Scope::env(project, env))
+            }
+            _ => caller.need(Action::Write, &whole),
         }
-        caller.need(Action::Write, &Scope::env(project, env))?;
-        if !environments.iter().any(|e| e == env) {
-            return Err(Error::BadRequest(format!("CA {name} signs for {} only: its admin adds {env} to its environments", environments.join(", "))));
-        }
-        Ok(())
     }
 
     /// Sign a CSR [`read_csr`] read for `names`, every one within the CA's policy, for `minutes`

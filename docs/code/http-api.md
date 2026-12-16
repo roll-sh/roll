@@ -314,8 +314,10 @@ GET /notebook/{rev}?path= → {path, cells: [string | null]}
      400 without a path, 404 for a file that isn't a notebook or is over 10 MB
 GET /log?rev=&path=&author=&q=&since=&until=&follow=&limit=&cursor= → {items: (ChangesetSummary & {path?})[], cursor: string | null, cursor_path?}
      follow=1 (path a file): past the changeset that added it, the file it was renamed from (the same bytes and kind
-     deleted there, git log --follow's exact renames); an item where it had another name has path, and cursor_path is
-     the name the next page goes on with (send it as path with the cursor).
+     deleted there, else, a regular file, the one deleted there sharing the most of its lines when that's at least
+     half of the larger, git log --follow's similarity: of 8 at most, the same name first, then extension, each 1 MB
+     at most and not binary); an item where it had another name has path, and cursor_path is the name the next page
+     goes on with (send it as path with the cursor). A page follows 4 renames with edits at most (its cursor goes on).
      author: the author's name or email holds it; q: the message holds it (any case); since/until: authored at or
      after / before (unix seconds). A page reads at most 20,000 changesets: cursor is where the next one starts whenever
      history goes on, so a page shorter than limit with a cursor stopped there (the filters matched nothing more in it).
@@ -357,7 +359,9 @@ Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[
             change?: {number, title, outside} | null /* GET /changesets/{id}: the change it landed as, where one did (a pull request a host merged: the one whose head it is); outside: an outsider's title (lockdown) */}
 FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
             same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an
-      empty one): one entry, patch "" */,
+      empty one): one entry, patch ""; or a regular file with half its lines kept (git's 50% similarity: the most
+      similar pairs first, files of 1 MB at most and not binary, 400 pairs compared at most): one entry, its patch
+      the old file's against the new one's */,
             mode: string | null, old_mode: string | null, binary: bool,
             additions, deletions, patch: string | null /* unified diff */}
 ```
@@ -1049,9 +1053,8 @@ POST   /v1/code/review-apps/{id}/deliveries/{did}/redeliver → Delivery
 `repos` lists the repos an app is installed on; leaving it out (or `[]`) installs it on every repo of
 the owner, now and later: `all_repos: true` and `repos: []`.
 
-**Renamed files:** roll doesn't detect renames. A renamed file is a deleted path plus an added one
-(`FileDiff.old_path` is always null), so a thread on the old side (`side: "old"`) uses the old path
-and one on the new side uses the new path; the other combinations are 400.
+**Renamed files:** a thread on the old side (`side: "old"`) uses the old path (`FileDiff.old_path`
+of a renamed file) and one on the new side uses the new path; the other combinations are 400.
 
 Events: `change.opened`, `change.revised`, `thread.comment` (default: those three) and
 `review.requested` (always sent to required apps). A delivery is a POST of
