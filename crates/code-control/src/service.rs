@@ -1014,6 +1014,12 @@ impl Code {
     /// dequeues it. `work_item` links the change to a work item of its repo as if it had been
     /// opened with it (the item moves to `review`, and is done when the change lands).
     pub fn update_change(&self, r: &RepoRow, c: &Change, patch: &Value) -> Result<Change> {
+        self.update_change_by(r, c, patch, None)
+    }
+
+    /// [`Code::update_change`], its title, draft and labels' changes kept on the change's timeline
+    /// as `by`'s (a person's owner id).
+    pub fn update_change_by(&self, r: &RepoRow, c: &Change, patch: &Value, by: Option<&str>) -> Result<Change> {
         let title = match patch.get("title") {
             None | Some(Value::Null) => None,
             Some(Value::String(t)) if !t.trim().is_empty() => Some(t.trim().chars().take(300).collect::<String>()),
@@ -1056,7 +1062,9 @@ impl Code {
             self.db.set_change_state(&c.id, ChangeState::Open, None, None)?;
         }
         let ready = draft == Some(false) && c.draft;
+        let was = c;
         let c = self.change_or_404(&c.id)?;
+        self.db.add_change_events(&c.id, &meta_events(was, &c), by)?;
         self.emit_change(&c);
         if let Some(wi) = work
             && let Some(wi) = self.db.work(&wi.id)?
@@ -1107,6 +1115,7 @@ impl Code {
             self.queued_change_moved(&r, c, false)?;
         }
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None, by)?;
+        self.db.add_change_events(&c.id, &[("closed", json!({}))], by)?;
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         Ok(c)
@@ -1115,7 +1124,7 @@ impl Code {
     /// Reopen a closed change (GitHub's Reopen): open again at its head, its revisions and threads as
     /// they were. Refused when it isn't closed (a landed change stays landed) and when its branch
     /// has another open change, which has the branch's pushes now.
-    pub fn reopen_change(&self, c: &Change) -> Result<Change> {
+    pub fn reopen_change(&self, c: &Change, by: Option<&str>) -> Result<Change> {
         if c.state != ChangeState::Closed {
             return Err(Error::Conflict(format!("change {} isn't closed", c.number)));
         }
@@ -1133,6 +1142,7 @@ impl Code {
             }
         }
         let mut promised = self.db.reopen_change(&c.id)?.map_err(Error::Conflict)?;
+        self.db.add_change_events(&c.id, &[("reopened", json!({}))], by)?;
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         Ok(c)
@@ -1630,4 +1640,22 @@ impl Code {
         self.emit_work(&w);
         Ok(w)
     }
+}
+
+/// A change's title, draft and labels' changes from `was` to `now`, as timeline events.
+fn meta_events(was: &Change, now: &Change) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    if was.title != now.title {
+        out.push(("renamed", json!({ "from": was.title, "to": now.title })));
+    }
+    if was.draft != now.draft {
+        out.push((if now.draft { "draft" } else { "ready" }, json!({})));
+    }
+    for l in now.labels.iter().filter(|l| !was.labels.contains(l)) {
+        out.push(("labeled", json!({ "label": l })));
+    }
+    for l in was.labels.iter().filter(|l| !now.labels.contains(l)) {
+        out.push(("unlabeled", json!({ "label": l })));
+    }
+    out
 }
