@@ -2533,9 +2533,8 @@ impl<'a> Resolver<'a> {
     /// for approved reveals, and the caller is a person with no approved reveal request covering it
     /// (docs/secrets.md, "Approved reveals"). Asked of every value a reveal hands out, wherever it
     /// lives: the folder read, an import, the base, a reference's target, another project's share.
-    /// A person's own personal value never waits.
     pub(crate) fn approval_needed(&self, e: &Entry) -> Option<String> {
-        let g = self.caller.reveal_gate().filter(|_| self.reveals && e.row.owner.is_empty())?;
+        let g = self.caller.reveal_gate().filter(|_| self.reveals)?;
         g.pass_at(self.caller, &e.row.project_id, &e.env, Some(&e.row.path), Some(&e.row.key)).err().map(|err| err.to_string())
     }
 

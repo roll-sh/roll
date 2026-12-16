@@ -9925,7 +9925,6 @@ reads any key there alone.
   reference, another project's share): it's asked where the value lives. A backup, or a rule over
   every environment, of a project with such an environment is refused outright (no request covers a
   whole project): the deployment's operator token makes those, or the rule names the environments.
-  A person's own personal values never wait (they're theirs).
 - **Who waits:** a person, through their session (a member's, or an admin account's), or a token of
   theirs (`rlt_…` they made, `roll login`'s connection): their token acts as them, as step-up's
   maker rules count it. **Never a machine**, which can't wait on anyone: roll's runtimes (roll apps'
