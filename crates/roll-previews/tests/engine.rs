@@ -1871,6 +1871,27 @@ async fn the_seed_base_check_says_what_would_stop_it() {
     assert_eq!(said(no_data).await.1, ["no_data", "no_head acme/api"]);
     assert_eq!(said(json!({ "enabled": true, "seed": seed(json!({})) })).await, (false, vec!["off".to_string()], none.clone()));
     assert_eq!(said(json!({ "enabled": true })).await, (false, vec!["no_seed".to_string()], none));
+
+    // A person's project is told only of the repos it stands for: one anyone put on their canvas
+    // isn't read (acme/api, with no head, would be a stop).
+    struct Ada;
+    impl roll_workspace::Owners for Ada {
+        fn trusts(&self, user: &str, _: roll_workspace::Kind, r: &str) -> bool {
+            user == "usr_ada" && r == "acme/web"
+        }
+        fn owns(&self, user: &str, kind: roll_workspace::Kind, r: &str) -> bool {
+            self.trusts(user, kind, r)
+        }
+    }
+    e.ws.set_owners(Arc::new(Ada));
+    let hers = e.ws.create("usr_ada", "ada-shop", "", None).unwrap();
+    for r in ["acme/web", "acme/api"] {
+        e.ws.place(roll_workspace::Scope::All, &hers.id, roll_workspace::Kind::Repo, r, 0.0, 0.0).unwrap();
+    }
+    e.engine.store.put_settings(&hers.id, &roll_previews::Settings::default().patched(&on).unwrap()).unwrap();
+    let check = e.engine.seed_base_check(&hers.id).await.unwrap();
+    assert_eq!(check.repos.iter().map(|r| r.repo.as_str()).collect::<Vec<_>>(), ["acme/web"]);
+    assert_eq!(check.stops.iter().map(|s| s.code).collect::<Vec<_>>(), ["no_data"], "{:?}", check.stops);
 }
 
 #[tokio::test]
