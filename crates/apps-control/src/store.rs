@@ -2206,6 +2206,11 @@ impl Store {
         db.add_column("query_results", "version", "INTEGER")?;
         // When the result a link's last read answered stale was read (none: its last read was fresh).
         db.add_column("query_links", "stale_from", "INTEGER")?;
+        // Since when a link reads for nobody because its maker can't any more, why (`service`,
+        // `database`), and when its maker was last told (`template_saved::Stopped`).
+        db.add_column("query_links", "stopped_at", "INTEGER")?;
+        db.add_column("query_links", "stopped_reason", "TEXT")?;
+        db.add_column("query_links", "stopped_told_at", "INTEGER")?;
         // Where a saved query, its versions and kept results, and a person's history run
         // (`data_source.rs`): `template`, or `pg:<ref>` for a linked roll Postgres. Rows from before
         // are the template's.
