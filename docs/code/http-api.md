@@ -945,7 +945,8 @@ GET   /v1/code/{changes|work}/{id}/reactions → {subject: Reaction[], comments:
       Reaction = {emoji, count, mine: bool, people: string[] /* the first 10 names */}, in the order below
 PUT|DELETE /v1/code/{changes|work}/{id}[/comments/{cid}]/reactions/{emoji} → 204    a signed-in person who reads the repo
       (GitHub's reactions): emoji one of +1, -1, laugh, hooray, confused, heart, rocket, eyes; once per person per thing,
-      both ways idempotent; a comment of another conversation is a 404; anyone else (an agent's token) gets 403 `not_a_person`
+      both ways idempotent; a pull request's comments are its conversation's and its threads' (a comment on its lines),
+      listed together under `comments`; a comment of another conversation is a 404; anyone else (an agent's token) gets 403 `not_a_person`
 GET   /v1/code/me/changes → Change[]    a signed-in person's open pull requests (open, queued or conflicting) across the repos
       they read now, the ones they opened (`opened_by`: through the API, or a push of theirs), most recently moved first,
       100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
