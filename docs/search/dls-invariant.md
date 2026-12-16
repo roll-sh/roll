@@ -119,9 +119,12 @@ and a pass-through leaf whose bare name the restriction names.
   document is refused instead when the restrictions' strings map differently (`"x"` and
   `"2026-01-01"`), when the mapping the index makes copies its values elsewhere, when the
   restriction names a sub-field (`owner.keyword`, which only `owner`'s own mapping makes),
-  and **on an index with a pass-through object the field is under none of**: a field
+  **on an index with a pass-through object the field is under none of** (a field
   answers its own path before any leaf's bare name, so the operator's later
-  `attributes.owner` would never answer `owner` again.
+  `attributes.owner` would never answer `owner` again), and **when the write makes an
+  object above the field another way than the index's own rules do**: a bulk item's named
+  dynamic template makes the parent `nested`, and a `term` outside a `nested` query matches
+  no nested document, so `must_not term meta.cls secret` would hide nothing (review 4, M2).
 
   #2838 mapped such a field as a plain `keyword` instead. That was the writer's choice of
   type after all (`keyword` when it wrote first, `text` when the operator did), and it is
@@ -147,13 +150,33 @@ a restricted writer typed it.
 
 So the index keeps the paths whose mapper a document of a writer under a restriction added
 by its own value (`IndexMeta::typed_by_restricted`: fields, their multi-fields, runtime
-fields; not a field mapped as a restriction's literal says). **A restriction that names one
-matches nothing**, by the same rule as below, **until a caller under no restriction states
-the field's type**: a mapping update whose body names the field (`PUT <index>/_mapping` with
-the field as it is does). The same body by a caller under a restriction is refused: taking a
-path off the record is part of the fingerprint. The record is stored with the index, goes
-with a snapshot, and is copied to an index made from the mapping (a clone, a shrink, a
-split). A rollover's next index is its templates', so it starts empty.
+fields). **A restriction that names one matches nothing**, by the same rule as below,
+**until a caller under no restriction states the field's type**: a mapping update whose
+body names the field (`PUT <index>/_mapping` with the field as it is does). The same body by
+a caller under a restriction is refused: taking a path off the record is part of the
+fingerprint.
+
+- **What stays off it**: a field mapped as a restriction's literal says, when the
+  restrictions no caller under one writes say it by themselves: the roles and the alias
+  filters. A literal that only an API key's descriptor or a caller's own query holds (a
+  derived key's, a linked cluster's) still types the field, one rule for every reader, but
+  the field is recorded: a writer with `manage_own_api_key` would otherwise name a field in
+  a key of its own for one write, and a role made later would read its type (review 4, M1).
+  Mappers are compared, not sources, so a key that names an operator's field the same way
+  records nothing.
+- **A script reads it too.** A restriction that runs a script (a `script` query, a scripted
+  runtime field of the mapping) on an index with anything on the record matches nothing: a
+  script names no field for the record to be asked about (review 4, M3). It costs a role
+  with a script more than a role with a name: it reads nothing of such an index until every
+  recorded field is stated.
+- **Where it goes with the mapping**: it is stored with the index and goes with a snapshot;
+  a clone, a shrink, a split, `_create_from`, a followed index (with each mapping it takes
+  from its leader) and a downsample's target keep it, for the paths the new mapping has. A
+  rollover's next index is its templates', so it starts empty. A reindex into a new index
+  makes a new mapping from documents: that one isn't carried ("What it doesn't cover").
+- **Stating a type clears only what the body names**, and each path cleared is written to
+  the node's log (the index's uuid and the path): a tool that reads a mapping and puts it
+  back states every field at once, and the record was the only trace.
 
 What it costs: a role written after the fact for a field restricted writers mapped reads
 nothing until the operator puts that field's mapping.
@@ -176,7 +199,10 @@ seed goes by what such a field must look like. A field is marked when all of thi
 
 Each marked field is written to the node's log once, as the index's uuid and the field's
 path, so an operator sees why reads went empty: putting the field's mapping again ends it.
-It runs once per cluster (a marker in the state), so it never undoes that.
+It runs once per cluster (a marker in the state), so it never undoes that. A seed that fails
+writes no marker, so it runs again at the cluster's next load, and the node logs the failure
+at warn each time. An index restored from a snapshot taken before the seed ran comes back
+without its marks: the restore seeds it by the same conditions, in its own update.
 
 - **A known false positive:** an operator's own explicit plain `keyword` (a create body, a
   mapping update) on an index that has restricted writers and whose mapping changed since.
@@ -461,8 +487,8 @@ query changes what the query reads and reads every document.
   can't be told (`api_keys::settle_keys_made_by_keys`). Elasticsearch refuses a key that
   makes a key (400). The twin, by reading: a reindex, a transform
   or a restore run by an operator carries a restricted writer's types from an index where
-  no restriction names the field into one where a restriction does (a clone keeps the
-  record; the others make a new mapping from documents).
+  no restriction names the field into one where a restriction does (a copy of the mapping
+  keeps the record; these make a new mapping from documents).
 - **A lazy rollover** an operator asked for is performed by the next write, whoever sends
   it, as on Elasticsearch: the flag is the operator's request, and only a caller the check
   lets through sets it.

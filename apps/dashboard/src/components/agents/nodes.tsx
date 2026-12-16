@@ -14,6 +14,8 @@ import { openProjectDialog } from "@/lib/agents-project-dialogs";
 import { PullLine } from "./project-settings";
 import { PendingRequest } from "./pending-request";
 import { SandboxPanel } from "./sandbox";
+import { SandboxBot } from "./sandbox-bot";
+import type { TeamRow } from "@/lib/bots-team";
 import { ago, DeliveredText, modelName, providerName, shortPath, StatusDot, ThreadChanges, threadStatusLabel, usageLine } from "./shared";
 import { orchestration, OrchestratorChip, StatusPill, threadDone, threadPill } from "./thread-status";
 import { useCanvasFolds } from "./canvas-folds";
@@ -179,7 +181,7 @@ function useRun() {
 // ── machine ──
 
 
-export function MachineNode({ machine }: { machine: Machine }) {
+export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: readonly TeamRow[] }) {
   const { client, busy, error, run } = useRun();
   const { focus, startNew } = useAgents();
   // Adding a project is one dialog everywhere (project-new.tsx), never a form growing the card.
@@ -190,6 +192,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
   const actions = connectTo ? [connectTo, ...machineMenu] : machineMenu;
   const info = machine.info;
   const sandbox = machine.sandbox;
+  const botHome = bots.length > 0;
   const projects = [...client.data.projects.values()].filter((r) => r.machine === machine.id).length;
   const os = info ? `${osName(info.os)} · ${info.arch} · roll ${info.version}` : sandbox ? null : "Never connected";
   // A sandbox that isn't connected isn't "offline": it's asleep, stopped, or on its way up.
@@ -210,47 +213,51 @@ export function MachineNode({ machine }: { machine: Machine }) {
       const r = await client.run<{ type: "created"; id: string }>(machine.id, { type: "terminal.open", cols: 100, rows: 26 }, "created");
       focus(`x:${r.id}`);
     });
+  const identity = (
+    <>
+      <MachineIcon machine={machine} tile={!botHome} className={botHome ? "size-4" : "size-6"} />
+      <span data-title title={machine.name} className={cn("min-w-0 flex-auto truncate", botHome ? "text-[12.5px] font-medium" : "text-[13.5px] font-semibold tracking-[-0.015em]")}>{machine.name}</span>
+      {/* Its role gives way before its name does. */}
+      <RoleChip machine={machine} className="shrink-[4]" />
+      <span data-line className={`flex shrink-0 items-center gap-1.5 text-[11px] ${state === "offline" ? "text-muted" : "text-subtle"}`}>
+        <StatusDot status={machine.online ? "online" : "offline"} />
+        <span className={coming(state) ? "shimmer" : ""}>{state}</span>
+      </span>
+    </>
+  );
   return (
     <Card width={272} tone={state === "offline" ? "offline" : undefined} tint={machineTint(machine)} label={`Machine ${machine.name}`}>
       <MachinePort machine={machine} />
-      <TintedHeader>
-        <MachineIcon machine={machine} tile className="size-6" />
-        <span data-title className="min-w-0 flex-auto truncate text-[13.5px] font-semibold tracking-[-0.015em]">{machine.name}</span>
-        {/* Its role gives way before its name does. */}
-        <RoleChip machine={machine} className="shrink-[4]" />
-        <span data-line className={`flex shrink-0 items-center gap-1.5 text-[11px] ${state === "offline" ? "text-muted" : "text-subtle"}`}>
-          <StatusDot status={machine.online ? "online" : "offline"} />
-          <span className={coming(state) ? "shimmer" : ""}>{state}</span>
-        </span>
-        <HoverActions>
-          {startNew && reachable(machine) && (
-            <Tool label="New agent on this machine (or drag onto the canvas)" launch={`m:${machine.id}`} onClick={() => startNew(undefined, { machine: machine.id })}>
-              <Plus />
-            </Tool>
-          )}
-          {reachable(machine) && (
-            <Tool label="Add a project" onClick={add}>
-              <FolderPlus />
-            </Tool>
-          )}
-          {machine.online && (
-            <>
-              <Tool label="Open a terminal" disabled={busy !== null} onClick={openTerminal}>
-                <SquareTerminal />
-              </Tool>
-              <Tool label="Check providers again (after a login)" disabled={busy !== null} onClick={() => run("refresh", () => client.run(machine.id, { type: "provider.refresh" }))}>
-                <RefreshCw className={busy === "refresh" ? "animate-spin motion-reduce:animate-none" : ""} />
-              </Tool>
-            </>
-          )}
-          <Tool label="Machine settings" onClick={() => setAgentsView({ kind: "settings", target: `m:${machine.id}` })}>
-            <Settings2 />
+      {botHome ? bots.map((row) => <SandboxBot key={row.bot.id} row={row} asleep={state === "asleep"} />) : <TintedHeader>{identity}</TintedHeader>}
+      <HoverActions>
+        {startNew && reachable(machine) && (
+          <Tool label="New agent on this machine (or drag onto the canvas)" launch={`m:${machine.id}`} onClick={() => startNew(undefined, { machine: machine.id })}>
+            <Plus />
           </Tool>
-          <Menu label="More for this machine" className="[&>button]:size-6" trigger={<MoreHorizontal className="size-3.5" />} items={actions} />
-        </HoverActions>
-      </TintedHeader>
+        )}
+        {reachable(machine) && (
+          <Tool label="Add a project" onClick={add}>
+            <FolderPlus />
+          </Tool>
+        )}
+        {machine.online && (
+          <>
+            <Tool label="Open a terminal" disabled={busy !== null} onClick={openTerminal}>
+              <SquareTerminal />
+            </Tool>
+            <Tool label="Check providers again (after a login)" disabled={busy !== null} onClick={() => run("refresh", () => client.run(machine.id, { type: "provider.refresh" }))}>
+              <RefreshCw className={busy === "refresh" ? "animate-spin motion-reduce:animate-none" : ""} />
+            </Tool>
+          </>
+        )}
+        <Tool label="Machine settings" onClick={() => setAgentsView({ kind: "settings", target: `m:${machine.id}` })}>
+          <Settings2 />
+        </Tool>
+        <Menu label="More for this machine" className="[&>button]:size-6" trigger={<MoreHorizontal className="size-3.5" />} items={actions} />
+      </HoverActions>
       <div className="space-y-2.5 px-3 pt-2.5 pb-3">
-        {os && (
+        {botHome && <div className="flex items-center gap-2">{identity}</div>}
+        {!botHome && os && (
           <p data-detail data-line className="truncate font-mono text-[11px] text-subtle">
             {os}
           </p>
@@ -260,13 +267,13 @@ export function MachineNode({ machine }: { machine: Machine }) {
             {machine.last_seen ? `Last seen ${ago(machine.last_seen)}.` : "Not connected yet."} <span className="whitespace-nowrap">Start it with <code className="font-mono text-fg">roll agent up</code>.</span>
           </p>
         )}
-        {sandbox && <SandboxPanel machine={machine} />}
+        {sandbox && <SandboxPanel machine={machine} botHome={botHome} />}
         <LifetimeLine machine={machine} />
         {setup ? (
           // No provider, or none logged in: an agent can't run here yet; say what to do next.
           <ProviderSetup machine={machine} />
         ) : (
-          listed.length > 0 && (
+          listed.length > 0 && (!botHome || projects > 0 || listed.some((p) => p.auth === "missing" || p.checking)) && (
             // Wrapping, the "+3" went alone onto a line of its own: one line, names give way first.
             <ul data-chips className={cn("flex gap-1", more.length > 0 ? "flex-nowrap" : "flex-wrap")} aria-label="Providers">
               {chips.map((p) => (
@@ -319,7 +326,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
         <ViaChips machine={machine} />
         {!setup && <CardAccountNeeded machine={machine} />}
         {!setup && signIns.map((s) => <SignInPanel key={s.key} s={s} client={client} focus={focus} />)}
-        {reachable(machine) && projects === 0 && (
+        {!botHome && reachable(machine) && projects === 0 && (
           <button data-nodrag onClick={add} className={`${btn} w-full justify-center`}>
             <FolderPlus className="size-3.5" /> Add a project
           </button>

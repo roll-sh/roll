@@ -39,6 +39,10 @@ pub struct CreateRequest {
     /// A system index a plugin makes for itself: no index template applies (their settings,
     /// pipelines and aliases are anyone's who may put a template).
     pub no_templates: bool,
+    /// The record of the index this one's mapping is copied from
+    /// ([`IndexMeta::typed_by_restricted`]: a downsample's source): kept for the paths the
+    /// new mapping has. Never read from a request's body.
+    pub typed_by_restricted: std::collections::BTreeSet<String>,
 }
 
 pub fn parse_create_body(body: Option<Map>) -> EsResult<CreateRequest> {
@@ -303,10 +307,19 @@ pub fn create_backing_index(st: &mut ClusterState, name: &str, backing: BackingO
     create_index_core(st, name, name, req, now_ms, Some(backing))
 }
 
-fn create_index_core(st: &mut ClusterState, provided_name: &str, name: &str, req: CreateRequest, now_ms: i64, backing: Option<BackingOf<'_>>) -> EsResult<Vec<String>> {
+fn create_index_core(st: &mut ClusterState, provided_name: &str, name: &str, mut req: CreateRequest, now_ms: i64, backing: Option<BackingOf<'_>>) -> EsResult<Vec<String>> {
+    let typed = std::mem::take(&mut req.typed_by_restricted);
     // OpenSearch's ISM templates pick new indices up from the cluster state change
     // (`opensearch::ism::reconcile`, run by `Cluster::update`).
-    create_index_unhooked(st, provided_name, name, req, now_ms, backing)
+    let warnings = create_index_unhooked(st, provided_name, name, req, now_ms, backing)?;
+    // The record that comes with a copied mapping, for the paths the new mapping has.
+    if !typed.is_empty()
+        && let Some(idx) = st.metadata.indices.get_mut(name)
+    {
+        let kept: std::collections::BTreeSet<String> = typed.into_iter().filter(|p| idx.mapping.lookup(p).is_some() || idx.mapping.runtime.contains_key(p)).collect();
+        Arc::make_mut(idx).typed_by_restricted = kept;
+    }
+    Ok(warnings)
 }
 
 fn create_index_unhooked(st: &mut ClusterState, provided_name: &str, name: &str, req: CreateRequest, now_ms: i64, backing: Option<BackingOf<'_>>) -> EsResult<Vec<String>> {
@@ -839,6 +852,12 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 // let make a mapping update: it is no longer what a restricted writer typed.
                 let stated = crate::xpack::security::invariant::stated(&body);
                 let typed: std::collections::BTreeSet<String> = idx.typed_by_restricted.iter().filter(|p| !crate::xpack::security::invariant::states(&stated, p)).cloned().collect();
+                // On the node's log, once a field: the record is the only trace that a writer
+                // under a restriction typed it, and a tool that puts a whole mapping back
+                // states every field at once.
+                for path in idx.typed_by_restricted.difference(&typed) {
+                    tracing::info!(cluster = %ctx.cluster.name, index_uuid = %idx.uuid, field = %path, "a mapping update stated the type of a field that a document of a writer under a document restriction mapped: restrictions that name it read it again");
+                }
                 if merged != *idx.mapping || typed != idx.typed_by_restricted {
                     let mut ni = (**idx).clone();
                     if merged != *idx.mapping {

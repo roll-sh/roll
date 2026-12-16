@@ -7,8 +7,9 @@
 //! - an environment's network ([`ENVIRONMENT`], a /24, 254 addresses): one service at
 //!   `max_instances`' cap (100) twice over while a deploy overlaps, plus its jobs, sandboxes,
 //!   runs, relays and peer;
-//! - the node's build network ([`BUILDS`], a /22, 1,022): a running builder per project that
-//!   built here, and each rolld's build proxy;
+//! - a project's builder's ([`BUILDER`], a /28, 14): its builder and its rolld's build proxy and
+//!   layer cache relays, one network a project that built here (a /16 holds 4,096 of them, less
+//!   the environments' /24s);
 //! - every other ([`SMALL`], a /27, 30): a closed build's, a sandbox's own, a peer's way out and
 //!   the metadata probe's hold one or two containers and their link relays.
 //!
@@ -20,7 +21,7 @@ use std::future::Future;
 pub use roll_net::subnets::Pool as NetworkPool;
 
 pub const ENVIRONMENT: u8 = 24;
-pub const BUILDS: u8 = 22;
+pub const BUILDER: u8 = 28;
 pub const SMALL: u8 = 27;
 
 /// The setting naming apps' range.
@@ -33,11 +34,14 @@ pub const NETWORKS: NetworkPool = NetworkPool::of([10, 252, 0, 0], 16);
 /// previews' `runtime::NETWORKS`): apps' must overlap neither.
 const OTHERS: [(&str, &str); 2] = [("ROLL_PG_COMPUTE_NETWORKS", "10.251.0.0/16"), ("ROLL_PREVIEWS_NETWORKS", "10.253.0.0/16")];
 
-/// `ROLL_APPS_NETWORKS`: a range that holds the build network's /22.
+/// The narrowest range apps takes: four environments' networks, or builders' and sandboxes'.
+const NARROWEST: u8 = 22;
+
+/// `ROLL_APPS_NETWORKS`: a range of at least a /22 ([`NARROWEST`]).
 pub fn parse(s: &str) -> Result<NetworkPool, String> {
     let pool: NetworkPool = s.parse()?;
-    if pool.free(BUILDS, None, &[]).is_none() {
-        return Err(format!("{s}: roll apps needs a /{BUILDS} or wider (the node's build network takes a /{BUILDS})"));
+    if pool.free(NARROWEST, None, &[]).is_none() {
+        return Err(format!("{s}: roll apps needs a /{NARROWEST} or wider (an environment's network takes a /{ENVIRONMENT}, and builders and sandboxes take more)"));
     }
     Ok(pool)
 }
@@ -140,7 +144,7 @@ mod tests {
     fn apps_range_holds_its_build_network_and_clears_the_others() {
         assert_eq!(parse("10.252.0.0/16"), Ok(NETWORKS));
         assert!(parse("10.252.0.0/22").is_ok());
-        assert!(parse("10.252.0.0/23").is_err(), "too small for the build network");
+        assert!(parse("10.252.0.0/23").is_err(), "narrower than a /22");
         let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
         assert_eq!(clash(&NETWORKS, env(&[])), Ok(()), "the defaults don't overlap");
         let e = clash(&parse("10.250.0.0/15").unwrap(), env(&[])).unwrap_err();

@@ -964,4 +964,8 @@ fn an_add_of_a_url_is_refused_and_a_local_one_isnt() {
         assert_eq!(ok(allowed), Ok(()), "{allowed}");
     }
     assert_eq!(check_fetches("# syntax=docker/dockerfile:1.7\nFROM node:22\n"), Ok(()));
+    // BuildKit skips a `#!` line, then takes a JSON `syntax` as the frontend.
+    for json in ["#!/bin/sh\n{\"syntax\": \"evil/frontend:1\"}\n", "\u{feff}# x\n\n  {\"syntax\": \"evil/frontend:1\"}"] {
+        assert!(check_fetches(json).is_err(), "{json}");
+    }
 }

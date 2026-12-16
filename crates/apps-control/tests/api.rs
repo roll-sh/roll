@@ -9643,7 +9643,8 @@ async fn a_closed_environments_build_gets_no_secret_values() {
     }
     assert!(live.template().unwrap().spec.vars.iter().any(|(k, _)| k == "SESSION_KEY"), "its instances still get it");
     let nets = w.fake.build_networks.lock().clone();
-    assert_eq!((nets.first(), nets.last()), (Some(&Some("roll-apps-build".to_string())), Some(&Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))))), "{nets:?}");
+    let p = w.project.strip_prefix("prj_").unwrap_or(&w.project);
+    assert_eq!((nets.first(), nets.last()), (Some(&Some(format!("roll-apps-buildkit-{p}"))), Some(&Some(format!("roll-apps-build-{p}")))), "{nets:?}");
     // Open again and no longer runtime-only: the next build has it.
     assert_eq!(call(&w.api, "PUT", &env, Some(json!({"egress": null}))).await.0, StatusCode::OK);
     assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"runtime_only": {"SESSION_KEY": false}}))).await.0, StatusCode::OK);

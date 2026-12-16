@@ -163,7 +163,7 @@ export function sandboxLabel(info: SandboxInfo): string {
  * (`controls`) it has labelled Start, Stop and Delete too; on the canvas those are the card's ⋯
  * (machine-actions.tsx).
  */
-export function SandboxPanel({ machine, controls = false }: { machine: Machine; controls?: boolean }) {
+export function SandboxPanel({ machine, controls = false, botHome = false }: { machine: Machine; controls?: boolean; botHome?: boolean }) {
   const { owner, services, sandboxes } = useAgents();
   const sb = sandboxes?.byMachine.get(machine.id);
   const info = machine.sandbox!;
@@ -202,9 +202,9 @@ export function SandboxPanel({ machine, controls = false }: { machine: Machine; 
   const rateTitle =
     status === "stopped" ? asleepCost && `Stopped, only its disk is billed. Running: ${formatHourly(hourly)}` : asleepCost ? `Running. Asleep, ${asleepCost} for its disk` : undefined;
   return (
-    <div className="space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2" data-nodrag role="group" aria-label="Sandbox">
+    <div className={botHome ? "space-y-1" : "space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2"} data-nodrag role="group" aria-label="Sandbox">
       <div className="flex items-center gap-2 text-[12px]">
-        <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />
+        {!botHome && <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />}
         {/* Running is the machine's "online": then the line is what's rented. */}
         <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && [`${size.name}: ${size.cpu} vCPU`, `${size.memory_gb} GB`, `${size.disk_gb} GB disk`, tierNote(size.tier)].filter(Boolean).join(", "), used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
           {busy === "start"
@@ -217,7 +217,9 @@ export function SandboxPanel({ machine, controls = false }: { machine: Machine; 
                   ? size
                     ? `${size.tier === "vm" ? "Dedicated · " : ""}${size.cpu} vCPU · ${size.memory_gb} GB`
                     : info.size
-                  : sandboxLabel(info)}
+                  : botHome && status === "stopped"
+                    ? rate ? "Disk only" : "No running charges"
+                    : sandboxLabel(info)}
         </span>
         {/* Always there: it pushes the controls right even with no rate to show. */}
         <span className="ml-auto shrink-0 font-mono text-[11px] text-muted" title={rateTitle || undefined}>
@@ -241,7 +243,7 @@ export function SandboxPanel({ machine, controls = false }: { machine: Machine; 
       {status === "running" && !machine.online && !machine.last_seen && (
         <p data-line className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>
       )}
-      {asleep && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : "it isn't billed"}.</p>}
+      {asleep && !botHome && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : "it isn't billed"}.</p>}
       {updateStatus && status !== "deleting" && (
         <div className="text-[11.5px] text-muted">
           <div className="flex items-center justify-between gap-2">

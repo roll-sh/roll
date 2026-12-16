@@ -96,7 +96,8 @@ gives. These calls are refused:
   public (`create_repo` and `create_agent_project` unless `visibility` is `private`, `make_bot`
   unless it's `members`, or a change to `public`: only `visibility` is read, never the text);
 - while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
-  (`delete` when left out).
+  (`delete` when left out), and a request that changes what a bot is told (`set_bot_instructions`:
+  `mcp_flow::HELD`, the catalogue's `flow_holds` rows), whatever the policy's acts.
 
 Actions are roll-access's catalogue's, and the policy is the deployment's (rolld plugs both in):
 `flow_guard: off` turns the guard off here too. A call reads its token's marks once, and a mark is

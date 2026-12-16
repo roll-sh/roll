@@ -800,6 +800,17 @@ impl<'a> QueryCtx<'a> {
     /// Refuses painless for a browser key that doesn't allow scripts: called wherever a query,
     /// sort, highlighter or runtime field compiles one.
     pub fn no_scripts(&self) -> EsResult<()> {
+        // In a security filter's context a script reads fields only its text says. With a
+        // field on the index's record (one a restricted writer's document typed), the
+        // restriction can't be read as written: it matches nothing
+        // ([`Self::restriction_filter`]) until the recorded fields' types are stated.
+        if self.restriction
+            && let Some(field) = self.idx.typed_by_restricted.iter().next()
+        {
+            self.ill_typed.borrow_mut().get_or_insert_with(|| {
+                format!("a document restriction runs a script, and a document of a writer under a restriction mapped [{field}]: put the mapping of the fields such documents mapped to state their types")
+            });
+        }
         match self.browser() {
             Some(p) if !p.allows(crate::xpack::security::browser::Banned::Scripts) => Err(crate::xpack::security::browser::refused(crate::xpack::security::browser::Banned::Scripts.describe())),
             _ => Ok(()),

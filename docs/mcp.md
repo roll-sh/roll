@@ -872,6 +872,14 @@ halves off). A call that is egress with both marks says so instead.
   are taken too, for a strict deployment; `read` and `scan` aren't (a read after reading is the
   trifecta's other half).
 - `[]` holds nothing more: only the trifecta asks, as before.
+
+A few calls are held while `untrusted` is live whatever `flow_guard_acts` says, because what they
+write becomes an agent's standing orders: setting a bot's instructions (`agents_set_bot_instructions`;
+decided 2026-12-15). Their catalogue rows say so (`flow_holds`), the approval's `flow` says what the
+call does ("… and this call changes what a bot is told on every turn (…): words an agent just read
+never become a bot's standing orders"), and the rest goes as above. roll code's own MCP server
+refuses the same calls. Editing and confirming a bot's memory aren't a token's at all: they're a
+person's, in their session.
 - It's the agent's, as the rest of the guard is: calls of the API itself and people's sessions are
   never held, and nor is a hop's owner (decided for already).
 
