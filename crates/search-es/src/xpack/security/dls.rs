@@ -527,6 +527,32 @@ impl ReadSecurity {
         (through, bound)
     }
 
+    /// Whether `entries` (a set's, granting one action on one index) leave every document
+    /// readable. Elasticsearch: one entry without a query lifts the others' (its roles are a
+    /// union of what each reads). OpenSearch Security, with
+    /// `plugins.security.dfm_empty_overrides_all` at its default (false): a role with `dls`
+    /// restricts whatever the user's other roles grant, so only entries that all have none
+    /// do; the filter is then the `dls` roles' union ([`Self::documents`] takes the entries
+    /// that have a query). Checked on OpenSearch 3.9.0 (`os_security_dls.json`): a user with
+    /// a `dls` role and a plain read role reads the `dls` role's documents.
+    fn lifted(&self, entries: &[&IndexGrant]) -> bool {
+        match self.0.eff.dialect {
+            crate::cluster::Dialect::OpenSearch => entries.iter().all(|g| g.query.is_none()),
+            crate::cluster::Dialect::Elasticsearch => entries.is_empty() || entries.iter().any(|g| g.query.is_none()),
+        }
+    }
+
+    /// The same for field level security: whether `entries` leave every field readable. On
+    /// OpenSearch a role with `fls` restricts beside a role with none, as its `dls` does (the
+    /// same setting); the visible fields are then what the `fls` roles show between them.
+    /// Masked fields were never lifted: a field is masked when any entry masks it.
+    fn fields_lifted(&self, entries: &[&IndexGrant]) -> bool {
+        match self.0.eff.dialect {
+            crate::cluster::Dialect::OpenSearch => entries.iter().all(|g| g.field_security.is_none()),
+            crate::cluster::Dialect::Elasticsearch => entries.is_empty() || entries.iter().any(|g| g.field_security.is_none()),
+        }
+    }
+
     /// Whether filtered aliases bound what `action` does on `index`: some set of the reader's
     /// role entries reaches the index only through them (the module's alias rule). What reads
     /// the terms of every document (suggesters, `_terms_enum`) or the shards themselves doesn't
@@ -548,7 +574,7 @@ impl ReadSecurity {
         }
         for set in self.sets() {
             let (entries, _) = self.granting(set, action, &idx.name);
-            if entries.is_empty() || entries.iter().any(|g| g.query.is_none()) {
+            if self.lifted(&entries) {
                 continue;
             }
             let mut any = false;
@@ -581,7 +607,7 @@ impl ReadSecurity {
             if !bound.is_empty() {
                 filters.push(any_of(bound.into_iter().cloned().collect()));
             }
-            if entries.is_empty() || entries.iter().any(|g| g.query.is_none()) {
+            if self.lifted(&entries) {
                 continue;
             }
             let mut should = Vec::new();
@@ -611,7 +637,7 @@ impl ReadSecurity {
         self.0.restricted
             && self.sets().any(|set| {
                 let (entries, _) = self.granting(set, action, index);
-                !entries.is_empty() && entries.iter().all(|g| g.query.is_some())
+                !self.lifted(&entries)
             })
     }
 
@@ -622,7 +648,7 @@ impl ReadSecurity {
         }
         self.sets().any(|set| {
             let (entries, _) = self.granting(set, action, index);
-            !entries.is_empty() && (entries.iter().all(|g| g.query.is_some()) || entries.iter().all(|g| g.field_security.is_some()) || entries.iter().any(|g| !g.masked.is_empty()))
+            !entries.is_empty() && (!self.lifted(&entries) || !self.fields_lifted(&entries) || entries.iter().any(|g| !g.masked.is_empty()))
         })
     }
 
@@ -670,7 +696,7 @@ impl ReadSecurity {
             if masks.is_empty() {
                 masks = entries.iter().filter(|g| !g.masked.is_empty()).map(|g| g.masked.clone()).collect();
             }
-            if entries.is_empty() || entries.iter().any(|g| g.field_security.is_none()) {
+            if self.fields_lifted(&entries) {
                 continue;
             }
             let strs = |v: Option<&Value>| -> Vec<String> { v.and_then(Value::as_array).map(|a| a.iter().map(Value::to_es_string).collect()).unwrap_or_default() };

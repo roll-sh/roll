@@ -442,6 +442,14 @@ impl Moves {
                     None => Some("creates an index its templates alone don't make".into()),
                 },
             };
+            // An index made under the name of another (a restore over a closed index) deletes
+            // the one that was there: by a delete's rule, below. Closing is anyone's, so
+            // without this a caller refused the delete closes the index and restores a bare
+            // one over it (review 5 of #2796, H1).
+            let what = what.or_else(|| {
+                was.filter(|w| w.uuid != made.uuid && made_alone(w).is_none_or(|alone| index_moved(&alone, w, &|_, _| false).is_some()))
+                    .map(|_| "replaces an index its templates alone don't make again as it was".to_string())
+            });
             // Which data stream an index is in decides which role entries reach it.
             let what = what.or_else(|| (!streams_same && parent(p, name) != parent(n, name) && p.indices.contains_key(name)).then(|| "moves the index into or out of a data stream".to_string()));
             if let Some(what) = what {
