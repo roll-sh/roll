@@ -1,7 +1,7 @@
 import { Check, Copy, FileSignature, FileUp, ListChecks, Plus, RotateCw, Router, ShieldCheck, Trash2, Workflow } from "lucide-react";
 import { copyOrSay, showNotice } from "@/lib/notice";
 import { useState } from "react";
-import type { AcmeBinding, Ca, CaRevokeReason, EstBinding, NewAcmeKey, NewEstKey, SignedCertificate } from "@/lib/secrets-api";
+import type { AcmeBinding, AcmeChange, Ca, CaRevokeReason, DeviceAttest, EstBinding, NewAcmeKey, NewEstKey, SignedCertificate } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, saveText, Section, sized, textareaField, useLoad } from "./ui";
 import { copySecret, copyText } from "@/lib/clipboard";
@@ -509,7 +509,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
 
 /**
  * ACME on a CA (docs/secrets.md, "ACME"): its directory URL, External Account Bindings (each
- * key shown once, revoked here) and pre-authorized names.
+ * key shown once, revoked here), pre-authorized names and the device attestations it takes.
  */
 function Acme({ ca }: { ca: Ca }) {
   const { api } = useSecrets();
@@ -519,11 +519,18 @@ function Acme({ ca }: { ca: Ca }) {
   const [made, setMade] = useState<NewAcmeKey | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
   const s = settings.data;
-  const togglePre = (on: boolean) =>
-    api.setCaAcme(ca.id, on).then(
+  const change = (c: AcmeChange) =>
+    api.setCaAcme(ca.id, c).then(
       () => settings.reload(),
       (e) => setError(errorText(e)),
     );
+  const togglePre = (on: boolean) => change({ pre_authorize: on });
+  const setDevices = (d: Partial<DeviceAttest>) => {
+    if (!s) return;
+    const next = { ...s.device_attest, ...d };
+    // StrongBox is Android's: it goes off with it.
+    void change({ device_attest: { ...next, require_strongbox: next.android && next.require_strongbox } });
+  };
   const revoke = (b: AcmeBinding) =>
     api.revokeAcmeBinding(ca.id, b.id).then(
       () => (setConfirm(null), settings.reload()),
@@ -549,6 +556,30 @@ function Acme({ ca }: { ca: Ca }) {
               {!s.pre_authorize && s.challenges.length === 0 && <span className="text-danger"> This server validates no challenges, so nothing can be ordered until it&apos;s on.</span>}
             </span>
           </label>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-muted">
+            <span className="text-subtle" title="device-attest-01: a device's serial number, proven by a hardware attestation of the key it gets a certificate for">
+              Devices
+            </span>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={s.device_attest.apple} onChange={(e) => setDevices({ apple: e.target.checked })} />
+              Apple
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={s.device_attest.android} onChange={(e) => setDevices({ android: e.target.checked })} />
+              Android
+            </label>
+            {s.device_attest.android && (
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={s.device_attest.require_strongbox} onChange={(e) => setDevices({ require_strongbox: e.target.checked })} />
+                StrongBox only
+              </label>
+            )}
+            <span className="text-subtle">
+              {s.device_attest.apple || s.device_attest.android
+                ? "Devices order their serial number with a binding that names nothing, and prove it with a hardware attestation."
+                : "Off: no device is certified."}
+            </span>
+          </div>
           {made ? (
             <NewKey made={made} ca={ca} onDone={() => setMade(null)} />
           ) : adding ? (

@@ -359,7 +359,9 @@ Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[
             change?: {number, title, outside} | null /* GET /changesets/{id}: the change it landed as, where one did (a pull request a host merged: the one whose head it is); outside: an outsider's title (lockdown) */}
 FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
             same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an
-      empty one): one entry, patch "" */,
+      empty one): one entry, patch ""; or a regular file with half its lines kept (git's 50% similarity: the most
+      similar pairs first, files of 1 MB at most and not binary, 400 pairs compared at most): one entry, its patch
+      the old file's against the new one's */,
             mode: string | null, old_mode: string | null, binary: bool,
             additions, deletions, patch: string | null /* unified diff */}
 ```
@@ -575,10 +577,11 @@ GET  /v1/code/changes/{id} → Change (404 when missing)
 GET  /v1/code/changes/{id}/revisions?before= → ChangeRevision[]    newest first, 100 at most; before: numbered below it (the next page). Each push (or revise) is one
 GET  /v1/code/changes/{id}/events?after= → ChangeEvent[]    oldest first, 200 at most; after: a `seq` (the next page). What happened to it
      besides its pushes and comments (the dashboard's timeline): its title, draft and labels as they change (by `PATCH`),
-     the merge queue (`enqueue`, `DELETE …/enqueue`), closing and reopening
+     the merge queue (however it was queued: `enqueue`, `land` on a queue repo, a revert; and taken out: `DELETE
+     …/enqueue`, the queue ejecting it with `data.reason`, marked draft or closed), closing and reopening; 200 a page
 ChangeEvent = {seq, kind /* labeled | unlabeled | renamed | draft | ready | queued | dequeued | closed | reopened */, at,
                by?: string /* who did it by hand, by their name now; absent for an agent, the queue, a host */,
-               data /* {label} | {from, to} | {lane} | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
+               data /* {label} | {from, to} | {lane} | {reason} (the queue took it out) | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
 ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
                   summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */,
                   by?: {name, agent} /* who pushed it: a person by their roll code name, `agent` when their agent did; absent on the first revision, the server's own and older ones */}
@@ -1051,9 +1054,8 @@ POST   /v1/code/review-apps/{id}/deliveries/{did}/redeliver → Delivery
 `repos` lists the repos an app is installed on; leaving it out (or `[]`) installs it on every repo of
 the owner, now and later: `all_repos: true` and `repos: []`.
 
-**Renamed files:** roll doesn't detect renames. A renamed file is a deleted path plus an added one
-(`FileDiff.old_path` is always null), so a thread on the old side (`side: "old"`) uses the old path
-and one on the new side uses the new path; the other combinations are 400.
+**Renamed files:** a thread on the old side (`side: "old"`) uses the old path (`FileDiff.old_path`
+of a renamed file) and one on the new side uses the new path; the other combinations are 400.
 
 Events: `change.opened`, `change.revised`, `thread.comment` (default: those three) and
 `review.requested` (always sent to required apps). A delivery is a POST of

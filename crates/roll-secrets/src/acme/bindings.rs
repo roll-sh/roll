@@ -2,6 +2,7 @@
 //! ACME account is made with, what it may order, revoking it; the CA's pre-authorization; and
 //! ACME's sweep.
 
+use super::attest::DeviceAttest;
 use super::jws::b64;
 use super::{BINDING_NAMES_MAX, BINDINGS_MAX, Checks, KEEP_MS};
 use crate::access::{Action, Caller, Scope};
@@ -58,9 +59,21 @@ pub struct Settings {
     pub directory: String,
     /// Accounts' orders are valid for their binding's names without a challenge.
     pub pre_authorize: bool,
-    /// The challenges this server validates (none without rolld's checks).
+    /// The challenges this server validates for names (none without rolld's checks).
     pub challenges: Vec<&'static str>,
+    /// The device attestations it takes for a device's permanent identifier (device-attest-01).
+    pub device_attest: DeviceAttest,
     pub bindings: Vec<Binding>,
+}
+
+/// `PATCH …/cas/{id}/acme`: either or both.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeChange {
+    #[serde(default)]
+    pub pre_authorize: Option<bool>,
+    #[serde(default)]
+    pub device_attest: Option<DeviceAttest>,
 }
 
 pub(crate) fn eab_aad(project: &str, id: &str) -> String {
@@ -125,17 +138,39 @@ impl Secrets {
         self.project(project)?;
         let (_, _, _, pre_authorize) = self.ca_of(Some(project), ca)?;
         let bindings = self.db.read(|c| c.query(&format!("SELECT {BINDING_COLUMNS} FROM acme_bindings b WHERE b.ca_id = ? ORDER BY b.created_at DESC"), [ca], binding_row))?;
+        let device: Option<String> = self.db.read(|c| c.query_row("SELECT acme_device_attest FROM cas WHERE id = ?", [ca], |r| r.get(0)))?;
         let challenges = if self.acme.checks.get().is_some() { vec!["http-01", "dns-01", "tls-alpn-01"] } else { vec![] };
-        Ok(Settings { directory: format!("{}/directory", self.acme_base(ca)?), pre_authorize, challenges, bindings })
+        Ok(Settings { directory: format!("{}/directory", self.acme_base(ca)?), pre_authorize, challenges, device_attest: DeviceAttest::stored(device.as_deref()), bindings })
     }
 
-    /// Turn pre-authorized names on or off (admin, audited).
-    pub fn set_acme(&self, project: &str, ca: &str, pre_authorize: bool, caller: &Caller) -> Result<Settings> {
+    /// Turn pre-authorized names on or off, and choose the device attestations the CA takes
+    /// (admin, audited).
+    pub fn set_acme(&self, project: &str, ca: &str, change: AcmeChange, caller: &Caller) -> Result<Settings> {
         caller.need(Action::Admin, &Scope::project(project))?;
         self.project(project)?;
         let (_, name, _, _) = self.ca_of(Some(project), ca)?;
+        if change.pre_authorize.is_none() && change.device_attest.is_none() {
+            return Err(Error::BadRequest("PATCH …/acme takes {pre_authorize?, device_attest?: {apple?, android?, require_strongbox?}}".into()));
+        }
+        if let Some(d) = change.device_attest {
+            if d.require_strongbox && !d.android {
+                return Err(Error::BadRequest("require_strongbox is Android's: turn android on with it".into()));
+            }
+            // An Android attestation is checked against Google's revocation list, read over the
+            // network.
+            if d.android && self.deliver.is_none() {
+                return Err(Error::BadRequest("Android attestations are checked against Google's revocation list, which this server can't fetch".into()));
+            }
+        }
         let now = self.db.now_ms()?;
         self.db.write(|c| {
+            if let Some(d) = change.device_attest {
+                let stored = d.on().then(|| crate::json(&d));
+                c.execute("UPDATE cas SET acme_device_attest = ? WHERE id = ?", params![stored, ca])?;
+                let what = format!("{name}: device attestation (device-attest-01) {}", d.describe());
+                audit::record(c, self.keys()?, project, caller, "ca.acme", None, None, &[], &what, now)?;
+            }
+            let Some(pre_authorize) = change.pre_authorize else { return Ok(()) };
             c.execute("UPDATE cas SET acme_preauthorize = ? WHERE id = ?", params![i64::from(pre_authorize), ca])?;
             // Off: the names it took on a binding's word alone (valid, no challenge validated) end
             // now, so no new order reuses them without proving a name.

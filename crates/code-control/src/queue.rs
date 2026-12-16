@@ -457,6 +457,12 @@ impl Code {
         }
         let e = self.db.enqueue(&new_id("qe"), &r.id, &c.id, lane, by, credit.map(Credit::stored).as_deref())?;
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Queued, None, None, None)?;
+        // A line on its timeline, however it was queued (the button, Land on a queue repo, a
+        // revert, a bot), by the person when it was one's doing.
+        if c.state != ChangeState::Queued {
+            let person = credit.filter(|k| !k.agent).map(|k| k.owner_id.as_str());
+            self.db.add_change_events(&c.id, &[("queued", json!({ "lane": lane.as_str() }))], person)?;
+        }
         let change = self.change_or_404(&c.id)?;
         self.emit_kept(&mut promised, &r.id, "change", serde_json::to_value(&change).unwrap_or_default());
         self.emit_queue(r);
@@ -494,6 +500,8 @@ impl Code {
             self.kick(&r.id);
         } else {
             self.db.remove_entry(&c.id)?;
+            // Marked draft or closed: out of the queue, said on its timeline.
+            self.db.add_change_events(&c.id, &[("dequeued", json!({}))], None)?;
         }
         self.emit_queue(r);
         Ok(())
@@ -1264,6 +1272,7 @@ impl Code {
         if !self.db.finish_entry_with(&e.id, EntryState::Ejected, Some(why), output, None)? {
             return Ok(());
         }
+        self.db.add_change_events(&c.id, &[("dequeued", json!({ "reason": why }))], None)?;
         let mut promised = webhooks::Promises::default();
         if c.state == ChangeState::Queued {
             promised = match &conflict {

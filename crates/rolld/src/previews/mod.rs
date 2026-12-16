@@ -289,7 +289,7 @@ pub fn start(
     }
     let domain = args.code_preview_domain.trim_matches('.').to_ascii_lowercase();
     let source = roll_previews::code::CodeSource::new(code.code.clone());
-    source.builds_images(code.isolation.builds_images());
+    source.builds_images(code.isolation.can().images);
     let runtime = roll_previews::runtime::Runtime::new(
         roll_previews::runtime::RuntimeConfig {
             domain: domain.clone(),

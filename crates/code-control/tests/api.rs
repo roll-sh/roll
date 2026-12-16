@@ -534,6 +534,14 @@ async fn history_follows_a_renamed_file() {
     let core = a.ok("GET", &format!("{p}/log?path=src/core.rs&follow=1"), None).await;
     let lib = Some("src/lib.rs".to_string());
     assert_eq!(messages(&core)[..3], [("split".into(), None), ("tweak".into(), lib.clone()), ("lib".into(), lib)], "{core}");
+    // Its changeset shows it as one rename with its edits; the file sharing nothing is a delete and an add.
+    let split = core["items"][0]["id"].as_str().unwrap();
+    let files = a.ok("GET", &format!("{p}/changesets/{split}"), None).await["files"].clone();
+    let by = |path: &str| files.as_array().unwrap().iter().find(|f| f["path"] == path).cloned().unwrap_or_default();
+    let moved = by("src/core.rs");
+    assert_eq!((&moved["change"], &moved["old_path"], &moved["additions"], &moved["deletions"]), (&json!("renamed"), &json!("src/lib.rs"), &json!(1), &json!(3)), "{files}");
+    assert!(moved["patch"].as_str().unwrap().contains("+changed"), "{moved}");
+    assert_eq!((&by("src/new.rs")["change"], &by("src/old.rs")["change"], &by("src/lib.rs")), (&json!("added"), &json!("deleted"), &serde_json::Value::Null), "{files}");
     let new = a.ok("GET", &format!("{p}/log?path=src/new.rs&follow=1"), None).await;
     assert_eq!(messages(&new), [("split".to_string(), None)], "{new}");
     // A page of one stops at the rename, its cursor under the old name.
@@ -630,6 +638,8 @@ async fn readme_is_rendered_and_sanitized() {
     assert!(html.contains("<math") && html.contains("<msup>"), "{html}");
     assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "{html}");
     assert!(html.contains("src=\"https://api.roll.sh/v1/code/repos/acme/docs/blob/main/nb/q.png\""), "{html}");
+    // The revision as it resolves: ` main` is `main` (one rendering, not one per spelling).
+    assert_eq!(a.ok("GET", &format!("{p}/notebook/%20main?path=nb/fit.ipynb"), None).await, v);
     let (s, _) = a.req("GET", &format!("{p}/notebook/main?path=lib.ts"), None, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 

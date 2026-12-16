@@ -947,6 +947,10 @@ impl Secrets {
         // The batch a one-time binding was made in (est.rs): bindings made one at a time have none.
         db.add_column("est_bindings", "batch", "TEXT")?;
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
+        // The device attestations a CA's ACME server takes, and what a device's attestation proved
+        // (acme/attest.rs).
+        db.add_column("cas", "acme_device_attest", "TEXT")?;
+        db.add_column("acme_authz", "attested", "TEXT")?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;
         // A leak's revocation held for an admin (public_certs.rs): why; the job doesn't send it.

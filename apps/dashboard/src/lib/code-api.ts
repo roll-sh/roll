@@ -505,7 +505,8 @@ export interface FileDiff {
   path: string;
   /** A renamed file's old name. */
   old_path: string | null;
-  /** `renamed`: the same bytes under a new name (an exact rename; its patch is empty). */
+  /** `renamed`: under a new name, the same bytes (an exact rename; its patch is empty) or half its
+   *  lines kept (a rename with edits; its patch is the old file's against the new one's). */
   change: "added" | "modified" | "deleted" | "renamed";
   mode: string | null;
   old_mode: string | null;
@@ -1111,7 +1112,8 @@ export interface ChangeHistoryEvent {
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
-  data: { label?: string; from?: string; to?: string; lane?: string };
+  /** `reason`: why the queue took it out (a failed check, a conflict). */
+  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string };
   outside?: boolean;
 }
 
