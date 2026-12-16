@@ -2679,7 +2679,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Decided: a raw file's range is cut from the whole file, as read and cached: blobs are stored as one
   compressed object each, so a range read would read it all anyway.
 
-## Who pushed each revision (#BY)
+## Who pushed each revision (#2851)
 
 - A revision keeps who pushed it (`change_revisions.pushed_by`, the pusher's credit: a git push's
   person, or the API caller's), and the revisions route names them (`by: {name, agent}`): the
