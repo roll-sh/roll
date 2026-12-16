@@ -1127,6 +1127,19 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     let (s, v) = call(&c, "POST", "/wt-dz/_doc", r#"{"gone_level":"1"}"#, Some("wtdz")).await;
     assert_eq!(s, 201, "a field only an expired key's descriptor names: {}", v.to_json());
+    // And a key an API key made, once the key that made it is invalidated: it reads nothing.
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"wt-dz-maker"}"#, None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (maker, encoded) = (v.get("id").and_then(Value::as_str).unwrap_or_default().to_string(), v.get("encoded").and_then(Value::as_str).unwrap_or_default().to_string());
+    let mut req = EsRequest::json("POST", "/_security/api_key", r#"{"name":"wt-dz-made","role_descriptors":{"k":{"indices":[{"names":["wt-dz"],"privileges":["read"],"query":{"range":{"made_level":{"lte":5}}}}]}}}"#.to_string());
+    req.headers.push(("Authorization".into(), format!("ApiKey {encoded}")));
+    let r = search_es::handle(&c, req).await;
+    assert_eq!(r.status, 200, "a key's key: {}", String::from_utf8_lossy(&r.body));
+    let r = call(&c, "POST", "/wt-dz/_doc", r#"{"made_level":"1"}"#, Some("wtdz")).await;
+    assert!(refused(&r), "a field a live key's key's descriptor names: {} {}", r.0, r.1.to_json());
+    set_up(&c, &[("DELETE", "/_security/api_key", &format!(r#"{{"ids":["{maker}"]}}"#))]).await;
+    let (s, v) = call(&c, "POST", "/wt-dz/_doc", r#"{"made_level":"1"}"#, Some("wtdz")).await;
+    assert_eq!(s, 201, "the same field once the key that made its key is invalidated: {}", v.to_json());
 }
 
 /// The one field of a restriction a writer under it may map: a name restrictions use only as
@@ -1417,9 +1430,11 @@ async fn the_fields_the_keyword_exception_may_have_typed_are_marked_once() {
         }
     };
     assert_eq!(counts("sdr").await, [1, 1, 1, 1, 1], "the reader before the seed");
-    let uuid = c.state().metadata.indices["sd-shared"].uuid.clone();
+    let (uuid, version) = (c.state().metadata.indices["sd-shared"].uuid.clone(), c.state().metadata.indices["sd-shared"].mapping_version);
     let marked = seed_typed_by_restricted(&c).await.unwrap();
     assert_eq!(marked, [(uuid, "cls".to_string())], "what the seed marks: the index's uuid and the field's path");
+    // With the mapping's version: a follower copies the record when it moves.
+    assert_eq!(c.state().metadata.indices["sd-shared"].mapping_version, version + 1, "the seed's mark moves the mapping version");
     assert_eq!(counts("sdr").await, [0, 1, 1, 1, 1], "the reader after: nothing of the marked index");
     // Once: the operator's re-put takes the field off the record, and the seed doesn't run again.
     assert!(seed_typed_by_restricted(&c).await.unwrap().is_empty(), "a second run");
@@ -1517,6 +1532,7 @@ async fn the_record_holds_against_a_writers_own_key_a_parents_template_and_a_scr
     // L1. A copy of the mapping by `_create_from` keeps the record.
     set_up(&c, &[("POST", "/_create_from/kl-key/kl-cf", "")]).await;
     assert_eq!(typed("kl-cf"), "level,level.keyword", "the record of an index made from another's mapping");
+    assert!(c.state().metadata.indices["kl-cf"].mapping_version > 1, "and its mapping version moved with the record");
 
     // M2. The operator's mapping has a template that makes an object nested, for a name no
     // document has. A bulk item's own `dynamic_templates` names it for the field's parent.

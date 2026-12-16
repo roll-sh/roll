@@ -490,7 +490,10 @@ ranked in the README's [Next](README.md#next), item 37.
   plugin's super admin, which roll has none of) are pinned by `os_security_api.json` (87 steps),
   `os_security_config.json` (52 steps) and `os_security_auth.json` (46 steps). A user's roles are its `opendistro_security_roles` and
   the mappings naming it or its backend roles (wildcards, `and_backend_roles`); action groups
-  expand to action patterns and `${user.name}`-style variables fill index patterns and DLS. The
+  expand to action patterns and `${user.name}`-style variables fill index patterns and DLS (in a
+`dls` query `${user.roles}` and `${user.securityRoles}` outside a string are a list of quoted
+strings, so `{"terms": {"tenant": [${user.roles}]}}` reads the tenants named by the user's
+backend roles; inside a string they stay the comma-joined text). The
   plugin's authorization: its 403 (`no permissions for [...] and User [...]`), the composite,
   scroll and reindex actions checked as cluster actions (then their items on their indices: a
   reindex's search of its source and each of its writes), no narrowing of wildcards to permitted
@@ -501,7 +504,7 @@ ranked in the README's [Next](README.md#next), item 37.
   rules; over several roles, the restricting roles' union: a role with `dls`, `fls` or
   masked fields restricts whatever the user's other roles grant, as OpenSearch does with
   `plugins.security.dfm_empty_overrides_all` at its default, false, which roll doesn't
-  read) by `os_security_dls.json` (31 steps). Where they restrict an
+  read) by `os_security_dls.json` (35 steps). Where they restrict an
   index, an update is refused (500 `security_exception` "Update is not supported when FLS or
   DLS or Fieldmasking is activated"; in `_bulk`, every item of the shard request holding the
   update), and an update by query writes back only what the user reads, as Elasticsearch's
@@ -2499,7 +2502,10 @@ Checked against Elasticsearch 9.5.5 (captures in
     key as its person's), limited as its maker is: by its owner's roles, by its own
     descriptors, and by what limited every key in the line that made it (their descriptors
     with their role queries, a derived key's filter). So a key held to a role query makes no
-    key that reads past it, and a key with `read` makes none that writes.
+    key that reads past it, and a key with `read` makes none that writes. It lives no longer
+    than they do: once a key in that line is invalidated, expired or deleted, it answers 401
+    ("can no longer act", naming the maker) and its stored jobs fail. Its person lists and
+    invalidates it with `owner=true`, as their own key.
   - **`now` in a role's query.** Elasticsearch refuses it (400, "could not read the current
     timestamp"). roll accepts it and reads the clock at each request, for searches and
     gets alike: `range publish_at lte now` shows a document from the moment it is due.

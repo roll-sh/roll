@@ -336,7 +336,8 @@ pub struct Settled {
 ///   one's limits are on record ([`MADE_BY`] is set too);
 ///
 /// and is **invalidated** otherwise: several other keys of which one had limits (which one
-/// made it isn't known), or none on record.
+/// made it isn't known), none on record, or a key from before [`PAYER_REALM`] (whose keys
+/// its person's are isn't known either).
 pub async fn settle_keys_made_by_keys(cluster: &Cluster) -> EsResult<Settled> {
     /// A settled key's makers' limits, and its maker's id where one key made it.
     type Limits = (Vec<Value>, Option<String>);
@@ -363,7 +364,10 @@ pub async fn settle_keys_made_by_keys(cluster: &Cluster) -> EsResult<Settled> {
         };
         let mut out = Vec::new();
         for (id, k) in keys.iter().filter(|(_, k)| unsettled(k)) {
-            let others: Vec<&(&String, &Value)> = keys.iter().filter(|(mid, m)| mid != id && person(m) == person(k)).collect();
+            // A key older than `PAYER_REALM`, or made in such a key's line: its person's
+            // realm isn't on record, so neither are its person's other keys.
+            let whose = Some(person(k)).filter(|(_, realm)| realm != "_es_api_key");
+            let others: Vec<&(&String, &Value)> = keys.iter().filter(|(mid, m)| mid != id && whose.as_ref() == Some(&person(m))).collect();
             // Nothing among its person's keys has a limit: whichever made it had none, and
             // so had whichever made that one.
             let nothing_to_pass = !others.is_empty() && others.iter().all(|(_, m)| passes_on(m).map_or_else(|| own(m).is_none(), |l| l.is_empty()));

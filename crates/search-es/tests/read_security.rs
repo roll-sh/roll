@@ -945,6 +945,7 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
         ("PUT", "/_security/user/kkq", r#"{"password":"kkq-password-1","roles":["kko"]}"#),
         ("PUT", "/_security/user/kkn", r#"{"password":"kkn-password-1","roles":["kko"]}"#),
         ("PUT", "/_security/user/kkl", r#"{"password":"kkl-password-1","roles":["kko"]}"#),
+        ("PUT", "/_security/user/kkm", r#"{"password":"kkm-password-1","roles":["kko"]}"#),
     ])
     .await;
     // kkp's keys have no descriptors; kkq has one key, narrowed; kkn has none of its own.
@@ -989,6 +990,22 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
     let (later, later_auth) = old("l2", "kkl", READS).await;
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     assert_eq!(call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"late","role_descriptors":{{"r":{tenant_a}}}}}"#), Some("kkl")).await.0, 200);
+    // kkm has a narrowed key, and two keys older still, with no realm of their person on
+    // record: which keys are their person's can't be told, so neither answers for the other.
+    assert_eq!(call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"one","role_descriptors":{{"r":{tenant_a}}}}}"#), Some("kkm")).await.0, 200);
+    let (older, older_auth) = old("m2", "kkm", READS).await;
+    let (oldest, oldest_auth) = old("m3", "kkm", "{}").await;
+    let no_realm = [older.clone(), oldest.clone()];
+    c.update(move |st| {
+        for id in &no_realm {
+            if let Some(Value::Obj(m)) = search_es::xpack::store::family_mut(st, KEYS).get_mut(id) {
+                m.shift_remove(PAYER_REALM);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
     // And one whose own descriptors grant nothing.
     let (nothing, _) = old("o6", "kko", r#"{"r":{}}"#).await;
     assert_eq!(reads(rebuilt_auth.clone()).await, "200 a-only,a2-only,b-only", "before: the key a narrowed key made reads what its maker doesn't");
@@ -999,12 +1016,12 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
         v.sort();
         v
     };
-    assert_eq!(settled, Settled { rebuilt: sorted(vec![rebuilt.clone(), harmless.clone(), nothing.clone()]), invalidated: sorted(vec![ambiguous, orphan, orphans, later]) }, "what was settled");
+    assert_eq!(settled, Settled { rebuilt: sorted(vec![rebuilt.clone(), harmless.clone(), nothing.clone()]), invalidated: sorted(vec![ambiguous, orphan, orphans, later, older, oldest]) }, "what was settled");
     assert_eq!(reads(rebuilt_auth).await, "200 a-only,a2-only", "the key whose one possible maker is narrowed: limited as that maker now");
     assert_eq!(record(&rebuilt).get(MADE_BY).and_then(Value::as_str), Some(one.as_str()), "its maker, on record now");
     assert_eq!(reads(harmless_auth).await, "200 a-only,a2-only,b-only", "the key of a user with no narrowed key: as before");
     assert!(record(&harmless).get(MAKERS).and_then(Value::as_array).is_some_and(|m| m.is_empty()), "with no limit of a maker's");
-    for auth in [ambiguous_auth, orphan_auth, orphans_auth, later_auth] {
+    for auth in [ambiguous_auth, orphan_auth, orphans_auth, later_auth, older_auth, oldest_auth] {
         assert_eq!(reads(auth).await, "401 ", "an invalidated key");
     }
     assert_eq!(reads(k1.clone()).await, "200 a-only,a2-only", "the narrowed key itself, still");
@@ -1035,6 +1052,23 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
     let (s, v) = call(&c, "DELETE", "/_security/api_key", r#"{"owner":true}"#, Some("kko")).await;
     let gone = v.to_json();
     assert!(s == 200 && [&k2_id, &kb_id, &kc_id].iter().all(|id| gone.contains(id.as_str())), "the owner invalidates its keys' keys: {s} {gone}");
+    // A maker's expiry ends its keys as its invalidation does.
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"short"}"#, Some("kkp")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (short_id, short) = (id_of(&v), key_of(&v));
+    let (s, v) = call_with(&c, "POST", "/_security/api_key", r#"{"name":"of-short"}"#, &short).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let of_short = key_of(&v);
+    assert_eq!(reads(of_short.clone()).await, "200 a-only,a2-only,b-only", "a key's key while its maker lives");
+    c.update(move |st| {
+        if let Some(Value::Obj(m)) = search_es::xpack::store::family_mut(st, KEYS).get_mut(&short_id) {
+            m.insert("expiration".into(), 1.into());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(reads(of_short).await, "401 ", "a key's key once its maker has expired");
 }
 
 /// #2722: two multi-term filters of one field and one pattern are one cache identity whatever
@@ -1525,6 +1559,20 @@ async fn a_pattern_past_the_bounds_is_refused_and_answered() {
         let r = search_es::handle(&c, req).await;
         assert_eq!(r.status, wants, "{} bytes of pattern in the header: {:.300}", names.len(), String::from_utf8_lossy(&r.body));
     }
+
+    // A link's key an API key made stops with the key that made it (review 5 of #2796, M1).
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"link-maker"}"#, None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (maker, by) = (v.get("id").and_then(Value::as_str).unwrap().to_string(), vec![("Authorization", format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap()))]);
+    let (s, v) = call_with(&c, "POST", "/_security/cross_cluster/api_key", r#"{"name":"link-made","access":{"search":[{"names":["a*"]}]}}"#, &by).await;
+    assert_eq!(s, 200, "a key makes a link's key: {}", v.to_json());
+    let link = [
+        ("Authorization", format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap())),
+        ("x-roll-remote-access", r#"{"cluster":"home","who":"user [x]","owner":"native:x","roles":[{"r0":{"cluster":[],"indices":[{"names":["a*"],"privileges":["read"]}]}}]}"#.to_string()),
+    ];
+    assert_eq!(call_with(&c, "POST", "/a1/_search", "{}", &link).await.0, 200, "the link's key while its maker lives");
+    assert_eq!(call(&c, "DELETE", "/_security/api_key", &format!(r#"{{"ids":["{maker}"]}}"#), None).await.0, 200);
+    assert_eq!(call_with(&c, "POST", "/a1/_search", "{}", &link).await.0, 401, "the link's key once its maker is invalidated");
 }
 
 /// A role's index names and its field security's fields are Elasticsearch's patterns (9.5.5,
