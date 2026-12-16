@@ -871,7 +871,7 @@ async fn a_passthrough_leaf_under_a_runtime_fields_name_leaves_the_name_its() {
 /// read every document (review 4 of #2796, H1; Elasticsearch refuses such a create).
 #[tokio::test]
 async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
-    use search_es::xpack::security::api_keys::{KEYS, MADE_BY, MAKERS, PAYER_REALM, Settled, authenticate, settle_keys_made_by_keys};
+    use search_es::xpack::security::api_keys::{KEYS, MADE_BY, MAKERS, PAYER_REALM, RESETTLED, Settled, authenticate, resettle_keys_made_by_keys, settle_keys_made_by_keys};
     let c = Cluster::in_memory("rs").await;
     set_up(&c, &[
         ("PUT", "/kk-1", &format!(r#"{{"mappings":{{"properties":{{{TENANT_NOTE}}}}}}}"#)),
@@ -1027,6 +1027,57 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
     assert_eq!(reads(k1.clone()).await, "200 a-only,a2-only", "the narrowed key itself, still");
     assert_eq!(reads(kc.clone()).await, "200 a-only", "a key made with its makers on record, untouched");
     assert_eq!(settle_keys_made_by_keys(&c).await.unwrap(), Settled::default(), "a second load finds nothing");
+
+    // Keys an earlier settlement left with no limit (an empty list of makers' limits and no
+    // maker on record) are settled once more: that one asked the records' clocks which key
+    // came first, and a narrowed maker whose node ran behind read as made later.
+    set_up(&c, &[
+        ("PUT", "/_security/user/kkr", r#"{"password":"kkr-password-1","roles":["kko"]}"#),
+        ("PUT", "/_security/user/kks", r#"{"password":"kks-password-1","roles":["kko"]}"#),
+    ])
+    .await;
+    let unlimited = |ids: Vec<String>| {
+        let c = &c;
+        async move {
+            c.update(move |st| {
+                for id in &ids {
+                    if let Some(Value::Obj(m)) = search_es::xpack::store::family_mut(st, KEYS).get_mut(id) {
+                        m.insert(MAKERS.into(), Value::Arr(Vec::new()));
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap()
+        }
+    };
+    // kkr has a key with no descriptors and a narrowed one: either made this key.
+    assert_eq!(call(&c, "POST", "/_security/api_key", r#"{"name":"plain"}"#, Some("kkr")).await.0, 200);
+    assert_eq!(call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"narrow","role_descriptors":{{"r":{tenant_a}}}}}"#), Some("kkr")).await.0, 200);
+    let (wrong, wrong_auth) = old("r2", "kkr", READS).await;
+    // kks has one other key, narrowed: it made this one.
+    let (s, v) = call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"one","role_descriptors":{{"r":{tenant_a}}}}}"#), Some("kks")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let its_maker = id_of(&v);
+    let (single, single_auth) = old("s2", "kks", READS).await;
+    unlimited(vec![wrong.clone(), single.clone()]).await;
+    assert_eq!(reads(wrong_auth.clone()).await, "200 a-only,a2-only,b-only", "before: a key settled with no limit, beside a narrowed key of its person's");
+    assert_eq!(settle_keys_made_by_keys(&c).await.unwrap(), Settled::default(), "the first settlement passes a settled key by");
+    assert_eq!(resettle_keys_made_by_keys(&c).await.unwrap(), Settled { rebuilt: vec![single.clone()], invalidated: vec![wrong] }, "what was settled again");
+    assert_eq!(reads(wrong_auth).await, "401 ", "the key whose maker can't be told, now");
+    assert_eq!(reads(single_auth).await, "200 a-only,a2-only", "the key whose one possible maker is narrowed: limited as that maker");
+    assert_eq!(record(&single).get(MADE_BY).and_then(Value::as_str), Some(its_maker.as_str()), "its maker, on record now");
+    // Left as they were: the key of a user with no narrowed key, and the key that grants nothing.
+    for (what, id) in [("no narrowed key of its person's", &harmless), ("it grants nothing", &nothing)] {
+        let r = record(id);
+        assert!(r.get("invalidated").and_then(Value::as_bool) == Some(false) && r.get(MADE_BY).is_none(), "a key settled with no limit, {what}: {}", r.to_json());
+    }
+    // Once per cluster: a key shaped so after the note is written is passed by.
+    assert!(c.state().metadata.xpack.get(RESETTLED.0, RESETTLED.1).is_some(), "the cluster's note that it ran");
+    let (after, after_auth) = old("r3", "kkr", READS).await;
+    unlimited(vec![after]).await;
+    assert_eq!(resettle_keys_made_by_keys(&c).await.unwrap(), Settled::default(), "a second run");
+    assert_eq!(reads(after_auth).await, "200 a-only,a2-only,b-only", "and that key reads as before");
 
     // A key's key is its person's own, and lives no longer than the keys that made it (review
     // 5 of #2796, M1). Its person sees it in its own list.
