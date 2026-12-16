@@ -8,11 +8,18 @@
 /// The 403's `code`, from roll code and from the gate alike.
 pub const CODE: &str = "not_a_person";
 
-/// Posting a comment on a change or an issue.
-pub const COMMENTS: &str = "comments are a person's or a bot's: sign in, or use your own token";
+/// A refusal: what the act is, then what the caller (often an agent, which can't sign in) does.
+macro_rules! refusal {
+    ($act:literal) => {
+        concat!($act, ": this token has no person behind it. Tell the user; they can do it themselves, or connect with their own token")
+    };
+}
+
+/// Posting a comment on a change or an issue (a bot's token comments too).
+pub const COMMENTS: &str = refusal!("commenting is a person's or a bot's own act");
 /// Starring a repo, and following an owner.
-pub const FOLLOWING: &str = "following and starring are a person's: sign in, or use your own token";
+pub const FOLLOWING: &str = refusal!("following and starring are a person's own acts");
 /// Reacting to a change, an issue or a comment.
-pub const REACTIONS: &str = "reactions are a signed-in person's";
+pub const REACTIONS: &str = refusal!("reacting is a person's own act");
 /// Watching a repo's releases.
-pub const RELEASE_WATCH: &str = "only a signed-in person watches a repo's releases";
+pub const RELEASE_WATCH: &str = refusal!("watching a repo's releases is a person's own act");

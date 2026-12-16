@@ -82,8 +82,11 @@ the same rules and for the same hour:
   roll code's reads by this same rule (`mcp_flow::Reads`; docs/mcp.md, "Flow guard").
 
 There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
-(`403 flow_guard`, the same `flow` text, saying to connect through `/v1/mcp` with a scoped token,
-where a person can approve it):
+(`403 flow_guard`, with the same `flow` text). An agent can't change its own connection, so the
+refusal tells it to tell the user what it read and what it was about to send. The user can do it
+themselves, or connect the agent through `/v1/mcp` with a scoped token, where they can approve it.
+The refusal also says when the hold ends: an hour after the read that set the mark, at the time it
+gives. These calls are refused:
 
 - while both marks are live, a request that sends data out: a tool that reaches outside roll
   (`openWorldHint` and not read-only) and a write (`write`, `deploy`) to a public repo (its
@@ -106,11 +109,12 @@ tokens, review apps and callers with no token.
 
 - `mcp_lockdown`: every such connection is in lockdown, whatever its URL asks.
 - `mcp_read_only`: `tools/list` lists only the read-only tools, and a call of any other is a
-  tool error naming the policy.
+  tool error naming the policy: "<tool> isn't read-only, and roll's policy holds every agent
+  connection to reading (mcp_read_only): tell the user".
 - `agents_ask`: a request a call makes that the policy's `agents_ask` covers (its product and
   action are the catalogue's) is refused, `403 agents_ask`, since there are no approvals to wait
-  on here. The error says to tell the user, or to connect through `/v1/mcp` with a scoped token,
-  where a person can approve it.
+  on here. The error tells the agent to tell the user what it was about to do. The user can do it
+  themselves, or connect the agent through `/v1/mcp` with a scoped token, where they can approve it.
 - `mcp_require_grant`: every request here, the operator's token's too, is a `401` saying "this
   deployment takes agents only as scoped tokens or OAuth: connect to /v1/mcp". Bots' turns use
   this server, so they stop too.
