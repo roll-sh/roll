@@ -67,7 +67,8 @@ pub struct Job {
     /// publishes nothing, and is reached at its address there; `host.docker.internal` is the
     /// network's gateway (roll's products). On Docker only a check of roll CI's has none (it
     /// joins the checks' network): anything of a preview's without one is refused, never put on
-    /// Docker's default network, where every container reaches every other.
+    /// Docker's default network, where every container reaches every other. One with no route
+    /// out only where the isolation closes one ([`Can::closed_egress`]): any other refuses the job.
     pub network: Option<Network>,
     /// A check of roll CI's: hardened ([`crate::docker::Hardening`]). Others (previews, roll
     /// previews' seeds) get what a preview's containers get ([`crate::docker::preview_hardening`]).
@@ -132,7 +133,34 @@ pub struct Network {
     pub closed: bool,
 }
 
-/// What an isolation keeps of what a preview's `build` left ([`Isolation::keeps_builds`]).
+/// What an isolation can keep of what its callers are asked for ([`Isolation::can`]): one answer,
+/// read before anything is made. A caller whose rule needs something it can't keep refuses the
+/// rule (saved, or at a start); it never runs the job without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Can {
+    /// A job on a network of its own with no route out ([`Job::network`]: a preview whose
+    /// project limits egress). Docker makes one; a Fargate task has the internet.
+    pub closed_egress: bool,
+    /// A browser run inside a running job's own network, by roll's runtime on this host:
+    /// screenshots (and so a visual review), flows, an agent's `try` and notes' crops.
+    pub browser: bool,
+    /// A repo's own Dockerfile built into a kept build ([`Isolation::build_image`]): Docker does,
+    /// on its host; Fargate runs images and can't build one.
+    pub images: bool,
+    /// What it keeps of what a preview's `build` left: a `build` run once per [`BuildRef`] and
+    /// started from (Docker: an image; Fargate: the working directory's files, in object
+    /// storage, when this node and the template's `fetch` image both know how).
+    pub builds: Keeps,
+}
+
+impl Can {
+    /// Everything, as Docker on this host does.
+    pub const ALL: Can = Can { closed_egress: true, browser: true, images: true, builds: Keeps::Image };
+    /// Nothing beyond running a job: what an isolation that says no more can be asked for.
+    pub const NOTHING: Can = Can { closed_egress: false, browser: false, images: false, builds: Keeps::Nothing };
+}
+
+/// What an isolation keeps of what a preview's `build` left ([`Can::builds`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keeps {
     /// Nothing: a start builds again.
@@ -283,6 +311,10 @@ impl std::error::Error for Couldnt {}
 pub trait Isolation: Send + Sync {
     /// `docker` or `fargate`.
     fn name(&self) -> &'static str;
+    /// What it can keep ([`Can`]). No default: an isolation says what it enforces, and a job that
+    /// asks for more ([`Job::network`] where no network can be closed) is refused by
+    /// [`Isolation::prepare`] and [`Isolation::create`], never run without it.
+    fn can(&self) -> Can;
     /// Make the job's container and copy `tree` into its working directory. Nothing runs yet, and
     /// once this returns the tree isn't needed any more. An image the registry refuses, or a size
     /// this isolation can never give, is a [`Couldnt`] about the table.
@@ -322,11 +354,6 @@ pub trait Isolation: Send + Sync {
     async fn remove_cache(&self, _id: &str) -> bool {
         false
     }
-    /// What it keeps of what a preview's `build` left: a `build` run once per [`BuildRef`] and
-    /// started from (Docker: an image; Fargate: the working directory's files, in object storage).
-    fn keeps_builds(&self) -> Keeps {
-        Keeps::Nothing
-    }
     /// Keep what the finished job `name` (one with [`Job::keep`], which exited 0) left as the
     /// build `of`. The environment's values it ran with aren't kept: an image's are reset to its
     /// base's or blank, a bundle holds the files only. A build that isn't kept whole isn't kept;
@@ -340,11 +367,6 @@ pub trait Isolation: Send + Sync {
     }
     /// Whether it keeps a build of `of`.
     async fn has_build(&self, _of: &BuildRef) -> bool {
-        false
-    }
-    /// Whether it builds a repo's own Dockerfile ([`Isolation::build_image`]): Docker does, on its
-    /// host; Fargate runs images and can't build one.
-    fn builds_images(&self) -> bool {
         false
     }
     /// Build `b`'s Dockerfile and keep the image as the build `b.of`, as [`Isolation::keep_build`]

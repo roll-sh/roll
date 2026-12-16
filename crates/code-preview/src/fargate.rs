@@ -60,7 +60,7 @@
 //! The template says its `fetch` image knows how ([`FETCH_CACHES_LABEL`]), as it does of builds.
 
 use crate::docker::Tail;
-use crate::isolation::{BuildRef, CACHE_DIR, CACHE_ENV, Cache, Couldnt, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind, Unkeepable};
+use crate::isolation::{BuildRef, CACHE_DIR, CACHE_ENV, Cache, Can, Couldnt, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind, Unkeepable};
 use code_control::About;
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
@@ -973,7 +973,7 @@ impl Fargate {
     /// Whether a build's task here restores and saves its repo's package cache: where builds are
     /// kept, a cache has a size, and the template's `fetch` image says it knows how.
     fn keeps_caches(&self) -> bool {
-        self.cfg.cache_max_bytes > 0 && self.keeps_builds() == Keeps::Tree && self.template_caches.load(std::sync::atomic::Ordering::Relaxed)
+        self.cfg.cache_max_bytes > 0 && self.can().builds == Keeps::Tree && self.template_caches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Where the caches of `repo` are kept: by the repo's exact name, so no two repos share one.
@@ -1130,6 +1130,15 @@ impl Fargate {
     }
 }
 
+/// A job that asks for a network with no route out ([`Job::network`]) isn't run here: a task has
+/// the internet ([`Can::closed_egress`]), and running it open would be the rule ignored.
+fn closed_refused(job: &Job) -> anyhow::Result<()> {
+    match &job.network {
+        Some(_) => Err(Couldnt::roll(format!("{} asks for a network with no route out, which a Fargate task can't have: it wasn't started", job.name)).into()),
+        None => Ok(()),
+    }
+}
+
 #[async_trait]
 impl Isolation for Fargate {
     fn name(&self) -> &'static str {
@@ -1137,8 +1146,9 @@ impl Isolation for Fargate {
     }
 
     async fn prepare(&self, job: &Job, tree: &Path) -> anyhow::Result<()> {
+        closed_refused(job)?;
         // A build is kept only from a preview's own task, and only where builds are kept.
-        let keep = job.keep && job.kind == Kind::Preview && self.keeps_builds() == Keeps::Tree;
+        let keep = job.keep && job.kind == Kind::Preview && self.can().builds == Keeps::Tree;
         let (template, task_def, cpu, memory) = self.sized(job, if keep { Variant::Build } else { Variant::Run }).await?;
         // The repo's package cache is a build's task's, and only a job that has the repo's
         // (`Cache::repo`: the repo's own code) gets one here: restored before `build`, saved
@@ -1158,9 +1168,13 @@ impl Isolation for Fargate {
         Ok(())
     }
 
-    /// The working directory's files, when this node and the template's `fetch` image both can.
-    fn keeps_builds(&self) -> Keeps {
-        if self.cfg.keeps_builds && self.template_builds.load(std::sync::atomic::Ordering::Relaxed) { Keeps::Tree } else { Keeps::Nothing }
+    /// A task is on the isolated subnets with the internet (docs/cloud/README.md, "Isolated
+    /// work"): no network of a job's own, no browser beside it, no image built. A build's
+    /// working directory's files are kept when this node and the template's `fetch` image both
+    /// can.
+    fn can(&self) -> Can {
+        let builds = if self.cfg.keeps_builds && self.template_builds.load(std::sync::atomic::Ordering::Relaxed) { Keeps::Tree } else { Keeps::Nothing };
+        Can { builds, ..Can::NOTHING }
     }
 
     async fn has_build(&self, of: &BuildRef) -> bool {
@@ -1170,6 +1184,7 @@ impl Isolation for Fargate {
     /// The job's task takes its tree from the build's files: its own bundle carries the env and
     /// where they are (a presigned GET, there with the env's values and never in `RunTask`).
     async fn create(&self, job: &Job, from: &BuildRef) -> anyhow::Result<()> {
+        closed_refused(job)?;
         let files = self.build_key(from).await.context("the build isn't kept any more")?;
         let (template, task_def, cpu, memory) = self.sized(job, Variant::Run).await?;
         let env: BTreeMap<String, String> = job.env.iter().cloned().collect();

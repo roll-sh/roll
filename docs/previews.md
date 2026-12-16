@@ -1723,7 +1723,9 @@ previews' code may reach:
 
 - `egress: "open"` (the default, as before): anything.
 - `egress: "roll"`: only roll's own products (the preview's branches) and roll's proxy in front
-  of it. Nothing on the internet.
+  of it. Nothing on the internet. Only where the runtime closes a network (Docker; not Fargate,
+  roll.sh's): elsewhere saving it is refused, and a preview that has it doesn't start ("What a
+  runtime can keep").
 - A fork's preview's pages carry a Content-Security-Policy (`runtime.rs` `fork_policy`): they
   may load from and send to only the preview's own hosts (`default-src 'self'` and its services'
   origins; inline scripts, `eval`, `data:` and `blob:` still allowed, so its pages run as they
@@ -1742,7 +1744,8 @@ previews' code may reach:
   next converge, which makes their branches again. `a_forks_preview_gets_the_datas_structure_only`.
 - `egress_forks`: what a fork's preview reaches when `egress` is `"open"`. It's `"roll"` by
   default, with `egress_hosts` still allowed through the proxy; `"open"` lets it reach what the
-  project's own previews do. A fork's head runs only once a writer approves it, but an approval
+  project's own previews do. Where the runtime closes no network (Fargate) the default means an
+  approved fork's preview doesn't start: it never runs open unasked ("What a runtime can keep"). A fork's head runs only once a writer approves it, but an approval
   is to run its code, not a read of what it sends out. With open egress, an approved fork could
   post the values it resolved (staging's, since an untrusted preview never gets a protected
   environment's) anywhere. This mirrors roll secrets' split, where untrusted gets less. Asked
@@ -1940,6 +1943,74 @@ whichever way the node has, and passed against all three: watched on ai-server's
 the refusal on ext4, and held by the quota on xfs (its write failed in the container).
 `roll-previews/tests/engine.rs::a_service_over_its_disks_bound_is_stopped_saying_why` covers
 the stop.
+
+### What a runtime can keep
+
+A rule the runtime can't keep is refused, never ignored. Until 2026-12-16 two were ignored on
+Fargate, roll.sh's runtime: `egress: "roll"` (and `egress_forks`' default, so every approved
+fork) ran with the internet, because only Docker made the closed network and nothing said so;
+and `visual_review: "required"` held a change for good, because no screenshot is taken there
+and only an admin's bypass landed it (a gap review, 2026-12-16).
+
+- **One answer.** An isolation says what it enforces (`code_preview::Isolation::can`, a
+  `Can`): a closed network for a job, a browser beside a running job (screenshots and so a
+  visual review, flows, an agent's `try`, notes' crops), building a repo's Dockerfile, and what
+  it keeps of a `build`. It has no default: a new isolation has to say.
+
+  | | Docker | Fargate |
+  |---|---|---|
+  | closed network (`egress: "roll"`) | yes | no |
+  | browser beside a preview | yes | no |
+  | a repo's own Dockerfile | yes | no |
+  | a kept `build` | an image | its tree's files, when the stack says so |
+
+- **Per project.** The engine asks its backend per project (`ports::Apps::can`). On roll's own
+  runtime the answer is the isolation's. A project whose services run on roll apps has their
+  network closed by roll apps itself, so only the commands roll's runtime runs for it (`seed`,
+  `release`, `teardown`) and the browser depend on the isolation. A project's rules and its code
+  change none of it, and an answer that can't be read is never a yes: nothing closed starts, and
+  no rule that holds a change is let go of.
+- **Saving** (`PUT …/settings`) is a 400 that names the rule and why, for `egress: "roll"` where
+  no network can be closed (or where a `seed`, `release` or `teardown` would run on an open one)
+  and for `visual_review: "required"` where no browser runs. Only for a rule the save sets or
+  makes unkeepable: the form sends every rule back, and a project with one saved earlier can
+  still change its other rules, turning its previews off included.
+- **`egress_forks: "roll"` is the default and is not refused at save.** There's no rule that
+  lets forks in or keeps them out to refuse it with (a fork's head runs once a writer approves
+  it), and every project has the default, so refusing it would refuse every save. Where no
+  network can be closed **an approved fork's preview doesn't start**, and the save answers a
+  warning saying so. A fork's code never runs with the internet unless the project chose that:
+  `egress_forks: "open"` is the choice, and it's the project's to make.
+- **Starting.** A preview whose head may run under rules its runtime can't keep (saved before
+  they were refused, or the fork default) doesn't start: nothing is branched or deployed, what
+  ran of it is stopped, it's `failed` with the reason (`not started: egress: "roll" can't be
+  kept here (…)`), its activity says so once, and it waits there until a push or its rules
+  change. roll's runtime refuses the same thing itself, whoever asks (`Runtime::closed_network`:
+  a service, a command, a session's replay, which is always closed), and so does Fargate for a
+  job that asks for a network of its own.
+- **Screenshots.** Where no browser runs no screenshot is asked for, and the activity says what
+  that leaves out, once (`no screenshots: this server's runtime (fargate) runs no browser beside
+  a preview, …`). Before, the head was recorded as tried and nothing was said.
+- **Landing.** What roll code is told to hold (`Settings::required_rules_here`, the engine's
+  `rules_held`) leaves a visual review out where no browser runs, and a review kept from where
+  one ran is reported as not required. The project's other rules hold as before, and where a
+  browser runs the rule holds every change from its first head: only what runs the code decides.
+- **roll.sh's stack can't close a task's network as it is** (`deploy/cloud/aws/roll-cloud.yaml`,
+  read 2026-12-16; not changed here, it's the operator's decision). Tasks run in the isolated
+  subnets, whose one route table sends `0.0.0.0/0` to the internet gateway; there's no NAT, so a
+  public IP (`ROLL_CODE_FARGATE_PUBLIC_IP=1`) is a task's only way anywhere, and the isolated
+  security group allows all egress. A task without a public IP reaches S3 (the gateway
+  endpoint, so its bundle) and nothing else: not its image's registry, and not roll, whose
+  products it reaches at the load balancer's public addresses (the network ACL refuses the
+  fleet's subnets). Closing one would take, in the stack: no public IP and a security group of
+  its own for closed tasks (`RunTask` takes both per task, so `fargate.rs` can choose), ECR and
+  CloudWatch Logs interface endpoints with images pulled through ECR (a pull-through cache for
+  public registries), a way to roll's products and nothing else (an internal load balancer or
+  PrivateLink endpoint the closed group may reach), Route 53 Resolver DNS Firewall (a security
+  group doesn't stop a name lookup carrying data out), and a proxy task for `egress_hosts`.
+
+`roll-previews/tests/engine.rs::closed_egress_is_refused_where_the_runtime_closes_no_network`,
+`::a_required_visual_review_holds_nothing_where_no_browser_runs`.
 
 ### Keys a preview never holds
 
@@ -6227,7 +6298,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/activity` | | `Activity[]`, newest first |
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
-| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
+| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead: an approved fork's preview doesn't start); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
 | `GET /v1/previews/projects/{project}/seed-base` | | `SeedBaseCheck`: whether the saved rules' `seed.base` is on, and what would keep the project's previews from branching from a seeded base as the rules, the canvas and its repos' default branches stand now ("Seeded once, branched many", In the settings). `stops` empty says nothing is known to stop it, never that a preview will use it. Reads the project's repos' default branches (each seed input, 10 s a repo at most); makes, claims and wakes nothing. 404 for a project that isn't the caller's |

@@ -2,7 +2,7 @@
 //! previews as containers on this host (one node and development; the fleet uses
 //! [`crate::fargate`]).
 
-use crate::isolation::{BuildRef, Couldnt, ImageBuild, Isolation, Job, Keeps, KeptBuild, Kind};
+use crate::isolation::{BuildRef, Can, Couldnt, ImageBuild, Isolation, Job, KeptBuild, Kind};
 use code_control::About;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -955,8 +955,8 @@ impl Isolation for Docker {
         Ok(())
     }
 
-    fn keeps_builds(&self) -> Keeps {
-        Keeps::Image
+    fn can(&self) -> Can {
+        Can::ALL
     }
 
     async fn keep_build(&self, name: &str, of: &BuildRef) -> anyhow::Result<()> {
@@ -1039,10 +1039,6 @@ impl Isolation for Docker {
     async fn remove_build(&self, id: &str) -> bool {
         // Never forced: an image a container still uses stays.
         docker(&["image", "rm", id]).await.is_ok()
-    }
-
-    fn builds_images(&self) -> bool {
-        true
     }
 
     /// `docker buildx build` on the caller's builder ([`ImageBuilder`]: a BuildKit of its own,
