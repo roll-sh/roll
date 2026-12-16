@@ -245,6 +245,9 @@ struct Source {
 struct Key {
     /// Its owner's roles when it was made: a key reads no index these don't.
     limited: Vec<Permission>,
+    /// A key an API key made: what limited its makers ([`super::api_keys::MAKERS`]), each one
+    /// more set it reads no index without.
+    makers: Vec<Vec<Permission>>,
     /// A cross-cluster key has no owner's roles: its `access` is all it has.
     cross: bool,
     expiration: Option<i64>,
@@ -291,6 +294,7 @@ impl Sources {
             }
             let reads = Key {
                 limited: super::permissions_of_descriptors(key.get("limited_by").unwrap_or(&Value::Null)),
+                makers: key.get(super::api_keys::MAKERS).and_then(Value::as_array).into_iter().flatten().map(super::permissions_of_descriptors).collect(),
                 cross: key.get("type").and_then(Value::as_str) == Some("cross_cluster"),
                 expiration: key.get("expiration").and_then(Value::as_i64),
             };
@@ -340,7 +344,10 @@ impl Source {
         match &self.key {
             None => reach.iter().any(named),
             Some(key) if key.expiration.is_some_and(|t| t <= now_ms) => false,
-            Some(key) => reach.iter().any(|n| named(n) && (key.cross || super::RESTRICTED_READS.iter().any(|a| key.limited.iter().any(|p| p.allows_index(a, n, false))))),
+            Some(key) => reach.iter().any(|n| {
+                let reads = |set: &Vec<Permission>| super::RESTRICTED_READS.iter().any(|a| set.iter().any(|p| p.allows_index(a, n, false)));
+                named(n) && (key.cross || reads(&key.limited)) && key.makers.iter().all(reads)
+            }),
         }
     }
 }

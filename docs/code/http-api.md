@@ -923,7 +923,7 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
       thread resolved (GitHub's "Add suggestion to batch"). As one: 409 when a thread's lines changed since or two
       threads change the same lines of a file, 422 without a suggestion or on the old side, 404 for a thread of
       another change
-POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
+POST  /v1/code/threads/{id}/apply {comment?, seen?} → {change: Change, thread: Thread}    seen: the comment's `updated_at` as read; edited since: 409
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
 GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "subscribed" | "landed" | "closed" | "failed", read: bool, done: bool,

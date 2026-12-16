@@ -268,6 +268,11 @@ async fn threads_suggestions_and_carry_forward() {
     let v = ok(&t.a, "PATCH", &cm, Some(json!({ "body": "because it is" })), Some(&t.fixer), &[]).await;
     assert_eq!(v["comments"][1]["body"], "because it is");
     assert_eq!(call(&t.a, "PATCH", &cm, Some(json!({ "body": "mine now" })), Some(&t.mallory), &[]).await.0, StatusCode::FORBIDDEN);
+    // Naming the agent in a header proves nothing: X-Roll-Agent says who to post as, not whose it is.
+    for m in ["PATCH", "DELETE"] {
+        let (s, v) = call(&t.a, m, &cm, Some(json!({ "body": "planted" })), Some(&t.mallory), &[("x-roll-agent", "fixer")]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{m} as fixer by header: {v}");
+    }
     assert_eq!(call(&t.a, "DELETE", &cm, None, Some(&t.mallory), &[]).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&t.a, "DELETE", &cm, None, Some(&t.acme), &[]).await.0, StatusCode::NO_CONTENT);
     let v = ok(&t.a, "GET", &format!("/v1/code/threads/{pid}"), None, None, &[]).await;
