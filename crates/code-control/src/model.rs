@@ -1410,6 +1410,9 @@ pub struct Change {
     /// When it landed or was closed; none while it's open (and on changes that ended before it was kept).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
+    /// Who landed or closed it, by name (a person's hand; none for an agent, the queue or the server).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<String>,
     /// Its labels (a GitHub pull request's, or set with `PATCH`); roll previews reads
     /// `preview` and `no-preview`.
     #[serde(default)]

@@ -170,8 +170,10 @@ impl Api {
     /// them (`roll_auth::ActAsPerson`, `roll_auth::ActAs`), so roll-access decides it as it would
     /// their own request, the product audits it as them, and on a fleet the hop to the resource's
     /// owner carries them. Its status and JSON answer. roll apps' rollback with its data calls its
-    /// databases' restore routes so, never with roll apps' rights.
-    pub async fn post_as(&self, path: &str, body: Json, who: &apps_control::integrations::Acting) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
+    /// databases' restore routes so, and its Data tab a linked Postgres' query route, never with
+    /// roll apps' rights. `tool`: the roll apps tool an agent's call stands for, and its arguments
+    /// (never a value: they're in the decision's record).
+    pub async fn post_as(&self, path: &str, body: Json, who: &apps_control::integrations::Acting, tool: (&str, Json)) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
         use apps_control::integrations::Acting as A;
         let content = Body::from(body.to_string());
         let (router, req) = match who {
@@ -185,12 +187,12 @@ impl Api {
                 e.insert(roll_auth::ActAs(id.as_str().into()));
             })?,
             // An agent's: held by the policy's agent rules as its own call would be, and never
-            // waiting on a person (nobody is asked mid-rollback: `unattended`).
+            // waiting on a person (nobody is asked mid-call: `unattended`).
             A::Agent(id) => request(&self.1, Method::POST, path, "application/json", content, |e| {
                 e.insert(roll_auth::ActAs(id.as_str().into()));
                 e.insert(roll_access::evaluate::McpCall {
-                    tool: "apps_rollback".into(),
-                    args: std::sync::Arc::new(serde_json::json!({ "restore": path })),
+                    tool: tool.0.into(),
+                    args: std::sync::Arc::new(tool.1),
                     ip: None,
                     elicits: false,
                     client: None,

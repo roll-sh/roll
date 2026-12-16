@@ -680,6 +680,30 @@ impl Db {
         )?)
     }
 
+    /// Of `change_ids`, the open changes that ask person `reviewer` (a roll code owner's name) for
+    /// a review of their current head and haven't had it, as [`Code::review_requests_for`] reads
+    /// one person's: one read for each 200 changes, so a list of previews says which wait on its
+    /// reader's review without a read per preview (roll previews' `for=me`).
+    ///
+    /// [`Code::review_requests_for`]: crate::Code::review_requests_for
+    pub fn review_requests_of(&self, change_ids: &[String], reviewer: &str) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for chunk in change_ids.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let args: Vec<&str> = std::iter::once(reviewer).chain(chunk.iter().map(String::as_str)).collect();
+            out.extend(self.sql().query(
+                &format!(
+                    "SELECT DISTINCT rr.change_id FROM review_requests rr JOIN changes c ON c.id = rr.change_id \
+                     WHERE rr.reviewer_kind = 'user' AND lower(rr.reviewer_name) = lower(?) AND rr.reviewer_app = '' AND rr.done_at IS NULL \
+                     AND rr.head = c.head AND c.state IN ('open', 'queued', 'conflict') AND rr.change_id IN ({marks})"
+                ),
+                &args[..],
+                |r| r.get::<_, String>(0),
+            )?);
+        }
+        Ok(out)
+    }
+
     // ── review apps ──
 
     pub fn insert_app(&self, a: &AppRow, token_hash: &str) -> Result<bool> {
