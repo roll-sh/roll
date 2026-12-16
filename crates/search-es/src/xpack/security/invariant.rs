@@ -1046,6 +1046,8 @@ pub async fn seed_typed_by_restricted(cluster: &Cluster) -> EsResult<Vec<(String
                 let Some(idx) = st.metadata.indices.get(name).filter(|i| i.uuid == *uuid && matches!(i.mapping.lookup(path), Some(crate::mapping::MapperRef::Field(_)))).cloned() else { continue };
                 let mut ni = (*idx).clone();
                 if ni.typed_by_restricted.insert(path.clone()) {
+                    // With the mapping's version: a follower copies the record when it moves.
+                    ni.mapping_version += 1;
                     ni.version += 1;
                     st.metadata.indices.insert(name.clone(), Arc::new(ni));
                     done.push((uuid.clone(), path.clone()));
@@ -1064,18 +1066,24 @@ pub async fn seed_typed_by_restricted(cluster: &Cluster) -> EsResult<Vec<(String
 /// Called in the restore's own update, on the state with the restored indices in it; marks
 /// by the same conditions and answers what it marked (index uuid, field path). Nothing when
 /// the cluster's seed hasn't run: it will, on the next load, over these too.
-pub fn seed_restored(cluster: &Cluster, st: &mut ClusterState, restored: &[String], snapshot_ms: i64) -> Vec<(String, String)> {
+///
+/// `restored`: each index's name now and its name in the snapshot. A restore under another
+/// name is asked whether a writer under a restriction is known under either: the writers'
+/// role names the old one.
+pub fn seed_restored(cluster: &Cluster, st: &mut ClusterState, restored: &[(String, String)], snapshot_ms: i64) -> Vec<(String, String)> {
     let seeded_at = st.metadata.xpack.get(SEED.0, SEED.1).and_then(|m| m.get("at")).and_then(crate::json::Value::as_i64);
     if restored.is_empty() || seeded_at.is_none_or(|at| snapshot_ms >= at) {
         return Vec::new();
     }
-    let only: std::collections::BTreeSet<&str> = restored.iter().map(String::as_str).collect();
+    let only: BTreeMap<&str, &str> = restored.iter().map(|(now, was)| (now.as_str(), was.as_str())).collect();
     let marked = keyword_typed(cluster, &Arc::new(st.clone()), Some(&only));
     let mut done = Vec::new();
     for (name, uuid, path) in marked {
         let Some(idx) = st.metadata.indices.get(&name).cloned() else { continue };
         let mut ni = (*idx).clone();
         if ni.typed_by_restricted.insert(path.clone()) {
+            ni.mapping_version += 1;
+            ni.version += 1;
             st.metadata.indices.insert(name, Arc::new(ni));
             done.push((uuid, path));
         }
@@ -1085,7 +1093,10 @@ pub fn seed_restored(cluster: &Cluster, st: &mut ClusterState, restored: &[Strin
 
 /// The fields [`seed_typed_by_restricted`] marks in `st` (of the indices `only` names, or
 /// all): index name, uuid, path.
-fn keyword_typed(cluster: &Cluster, st: &Arc<ClusterState>, only: Option<&std::collections::BTreeSet<&str>>) -> Vec<(String, String, String)> {
+///
+/// `only` maps each such index to the name its restricted writers knew it by (a restore
+/// under another name: its name in the snapshot).
+fn keyword_typed(cluster: &Cluster, st: &Arc<ClusterState>, only: Option<&BTreeMap<&str, &str>>) -> Vec<(String, String, String)> {
     use crate::mapping::{Mapper, MapperRef, Mapping, ObjectMapper};
     /// `m` without the mapper at `path` (objects' keys may hold dots).
     fn without(m: &Mapping, path: &str) -> Mapping {
@@ -1131,7 +1142,7 @@ fn keyword_typed(cluster: &Cluster, st: &Arc<ClusterState>, only: Option<&std::c
         by_one_role || principals().iter().any(|(reads, eff)| restricted_on(reads, &reach) && eff.allows_index(AUTO_PUT, &idx.name))
     };
     let mut out = Vec::new();
-    for idx in st.metadata.indices.values().filter(|i| only.is_none_or(|o| o.contains(i.name.as_str()))) {
+    for idx in st.metadata.indices.values().filter(|i| only.is_none_or(|o| o.contains_key(i.name.as_str()))) {
         let ctx = idx.mapping_ctx();
         if idx.mapping_version <= 1 || ctx.ignore_above != i32::MAX as i64 {
             continue;
@@ -1155,7 +1166,16 @@ fn keyword_typed(cluster: &Cluster, st: &Arc<ClusterState>, only: Option<&std::c
             if alone.as_ref().is_some_and(|a| a.mapping.lookup(name).is_some()) {
                 continue;
             }
-            if !*writer.get_or_insert_with(|| restricted_writer(idx)) {
+            // Under its name, or the one it had where its writers wrote to it.
+            let known = || {
+                restricted_writer(idx)
+                    || only.and_then(|o| o.get(idx.name.as_str())).filter(|was| **was != idx.name).is_some_and(|was| {
+                        let mut as_it_was = (**idx).clone();
+                        as_it_was.name = was.to_string();
+                        restricted_writer(&as_it_was)
+                    })
+            };
+            if !*writer.get_or_insert_with(known) {
                 continue;
             }
             out.push((idx.name.clone(), idx.uuid.clone(), name.clone()));

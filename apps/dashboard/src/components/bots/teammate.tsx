@@ -9,10 +9,10 @@ import { blockerOf, type Blocker } from "@/lib/bot-blocker";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { activeTurn, modelLabel, planOf, sessionLine, subjectLine } from "@/lib/bot-state";
 import { routineWhen } from "@/lib/bot-together";
-import { newer, usePollWhenDown, useBotStream } from "@/lib/bots-live";
+import { usePollWhenDown, useBotStream } from "@/lib/bots-live";
 import { useInbox } from "@/lib/bots-inbox";
 import { botAppHref, sessionHref, type PanelPane } from "@/lib/bots-panel";
-import { putTeamBot, teamRow, useTeam, withChat, type TeamRow } from "@/lib/bots-team";
+import { mergeBot, putTeamBot, teamRow, useTeam, type TeamRow } from "@/lib/bots-team";
 import { ago } from "@/lib/time";
 import { errorText, Failed, Rows, useLoad, useWho } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
@@ -63,9 +63,12 @@ export function TeammateBot(p: TeammateProps) {
   const bot = useLoad(who.status === "in" ? () => viewerBots.appBot(owner, handle) : null, [owner, handle, who.status]);
   // The team's copy moves on every page; the bot's own read fills in until it's there.
   const mine = team.bots.find((x) => x.owner.toLowerCase() === owner.toLowerCase() && x.handle.toLowerCase() === handle.toLowerCase());
-  const b = bot.data && mine ? (newer(bot.data, mine) ? mine : withChat(bot.data, mine)) : (bot.data ?? mine ?? null);
+  const b = mine ? mergeBot(bot.data, mine) : bot.data ?? null;
   const live = useBotStream(b ? [b.owner] : [], (ev) => {
-    if (ev.type === "bot" && b && ev.bot.id === b.id && newer(b, ev.bot)) bot.set(withChat(ev.bot, b));
+    if (ev.type === "bot" && b && ev.bot.id === b.id) {
+      const next = mergeBot(b, ev.bot);
+      if (next !== b) bot.set(next);
+    }
   });
   usePollWhenDown(live || !b, () => void bot.reload());
   const ctx = useOwnerContext(b ? b.owner : null, !!b && b.owner !== who.handle);

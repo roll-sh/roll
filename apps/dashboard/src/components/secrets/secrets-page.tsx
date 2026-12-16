@@ -21,6 +21,7 @@ import { EnvView } from "./env-view";
 import { FindKey } from "./find";
 import { OverviewGrid } from "./grid";
 import { PeopleScope } from "./people";
+import { RevealAskNote } from "./reveal-requests";
 import { button, ErrorNote, useLoad } from "./ui";
 import { Dialog } from "../agents/ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
@@ -233,6 +234,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
       >
         <div className="absolute inset-0 flex flex-col">
           <ViewsBar env={env?.slug ?? null} view={env ? null : view} loading={!overview.data && !overview.error} onShortcuts={() => setShortcuts(true)} />
+          <RevealAskNote />
           <div id="secrets-body" tabIndex={-1} className={`relative min-h-0 flex-1 overflow-y-auto outline-none ${overview.data ? "arrive" : ""}`}><Suspense fallback={<BodySkeleton />}>{body}</Suspense></div>
           <Shortcuts open={shortcuts} onClose={() => setShortcuts(false)} />
         </div>

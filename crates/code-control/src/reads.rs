@@ -593,6 +593,41 @@ impl Code {
         Ok(json!({ "path": path, "html": html }))
     }
 
+    /// A Jupyter notebook's markdown cells rendered as a README's are (its pictures, attached or
+    /// beside it, and its math): one entry per cell the dashboard shows, `null` for the others.
+    pub async fn notebook(&self, r: &RepoRow, rev: &str, path: &str) -> Result<Value> {
+        let cs = self.resolve_rev(r, rev)?;
+        let path = path.trim_matches('/').to_string();
+        let key = (r.id.clone(), cs, format!("notebook\0{rev}\0{path}"));
+        let cached = match self.readmes.get(&key) {
+            Some(v) => v,
+            None => {
+                let file = self.store.read_file(&r.id, &cs, &path).await?;
+                let v = match file {
+                    Some(f) if f.data.len() <= NOTEBOOK_MAX_BYTES => {
+                        let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string();
+                        let web = format!("{}/{}", self.config.web_url.trim_end_matches('/'), r.full_name());
+                        let raw = format!("{}/v1/code/repos/{}", self.config.api_url.trim_end_matches('/'), r.full_name());
+                        let rev = rev.to_string();
+                        let cells = tokio::task::spawn_blocking(move || {
+                            let base = LinkBase { web: &web, raw: &raw, rev: &rev, dir: &dir };
+                            notebook_cells(&f.data, &base)
+                        })
+                        .await
+                        .map_err(|e| Error::Internal(e.into()))?;
+                        cells.map(|c| (path.clone(), c.to_string()))
+                    }
+                    _ => None,
+                };
+                self.readmes.put(key, v.clone());
+                v
+            }
+        };
+        let (path, cells) = cached.ok_or_else(|| Error::NotFound(format!("notebook {path}")))?;
+        let cells: Value = serde_json::from_str(&cells).map_err(|e| Error::Internal(e.into()))?;
+        Ok(json!({ "path": path, "cells": cells }))
+    }
+
     pub async fn paths(&self, r: &RepoRow, rev: &str) -> Result<Value> {
         let cs = self.resolve_rev(r, rev)?;
         let (store, repo, max) = (self.store.clone(), r.id.clone(), self.config.max_paths);
@@ -656,7 +691,10 @@ impl Code {
     /// A page of history; `filter` holds the author, text and time filters (its path, limit and
     /// cursor are these arguments'). `cursor` is where the next page starts whenever history goes
     /// on: a page shorter than `limit` with a cursor stopped at the read cap (20,000 changesets).
-    pub fn log_view(&self, r: &RepoRow, rev: Option<&str>, path: Option<&str>, limit: usize, cursor: Option<&str>, filter: LogQuery) -> Result<Value> {
+    /// Following a file, a rename with edits is followed too: where the file was added with no
+    /// file of the same bytes deleted beside it, the deleted files' bytes are compared
+    /// (`Store::similar_source`) and history goes on under the one it came from.
+    pub async fn log_view(&self, r: &RepoRow, rev: Option<&str>, path: Option<&str>, limit: usize, cursor: Option<&str>, filter: LogQuery) -> Result<Value> {
         let from = match rev.filter(|s| !s.is_empty()) {
             Some(rev) => self.resolve_rev(r, rev)?,
             None => match self.head(r)? {
@@ -670,22 +708,41 @@ impl Code {
         };
         let limit = if limit == 0 { 50 } else { limit.min(500) };
         let path = path.map(|p| p.trim_matches('/').to_string()).filter(|p| !p.is_empty());
-        let page = self.store.log_page(&r.id, &from, &LogQuery { path: path.clone(), limit, cursor, ..filter })?;
+        let mut items = Vec::new();
+        let (mut cursor, mut at) = (cursor, path.clone());
+        let (mut next, mut next_path) = (None, None);
+        // A page reads on past a few renames with edits at most (each a store page of its own).
+        for round in 0..=SIMILAR_ROUNDS {
+            let q = LogQuery { path: at.clone(), limit: limit - items.len(), cursor, ..filter.clone() };
+            let (store, repo) = (self.store.clone(), r.id.clone());
+            // A filtered page can read 20,000 changesets (the store's synchronous reads): off the async threads.
+            let page = tokio::task::spawn_blocking(move || store.log_page(&repo, &from, &q)).await.map_err(|e| Error::Internal(e.into()))??;
+            let mut paths = page.paths.into_iter();
+            items.extend(page.items.into_iter().map(|info| (info, paths.next())));
+            (next, next_path) = (page.next, page.next_path);
+            let Some(added) = page.added else { break };
+            if let Some(from) = self.store.similar_source(&r.id, &added.blob, &added.candidates).await? {
+                next_path = Some(from.clone());
+                at = Some(from);
+            }
+            cursor = Some(added.at);
+            if items.len() >= limit || round == SIMILAR_ROUNDS {
+                break;
+            }
+        }
         // Following a file: each item the file had another name in says it, and so does the cursor.
-        let items = page
-            .items
+        let items = items
             .iter()
-            .enumerate()
-            .map(|(i, info)| {
+            .map(|(info, p)| {
                 let mut v = summary(info);
-                if let Some(p) = page.paths.get(i).filter(|p| Some(*p) != path.as_ref()) {
+                if let Some(p) = p.as_ref().filter(|p| Some(*p) != path.as_ref()) {
                     v["path"] = json!(p);
                 }
                 v
             })
             .collect::<Vec<_>>();
-        let mut v = json!({ "items": items, "cursor": page.next.as_ref().map(cs_id) });
-        if let Some(p) = page.next_path.filter(|p| Some(p) != path.as_ref()) {
+        let mut v = json!({ "items": items, "cursor": next.as_ref().map(cs_id) });
+        if let Some(p) = next_path.filter(|p| Some(p) != path.as_ref()) {
             v["cursor_path"] = json!(p);
         }
         Ok(v)
@@ -867,6 +924,49 @@ impl Code {
             "files_truncated": total > MAX_COMPARE_FILES,
         }))
     }
+}
+
+/// Renames with edits a page of a file's history follows at most (it goes on from its cursor).
+const SIMILAR_ROUNDS: usize = 4;
+
+/// A notebook read up to this (its pictures are most of it); the dashboard's limit too.
+const NOTEBOOK_MAX_BYTES: usize = 10_000_000;
+/// Cells past this aren't shown (the dashboard's `NOTEBOOK_MAX_CELLS`).
+const NOTEBOOK_MAX_CELLS: usize = 2000;
+
+/// Each cell the dashboard shows (an object among the first 2,000): a markdown cell's HTML, else
+/// null. `None` when it isn't a notebook.
+fn notebook_cells(data: &[u8], base: &LinkBase) -> Option<Value> {
+    let nb: Value = serde_json::from_slice(data).ok()?;
+    let text = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => String::new(),
+    };
+    let cells = nb.get("cells")?.as_array()?;
+    let out: Vec<Value> = cells
+        .iter()
+        .take(NOTEBOOK_MAX_CELLS)
+        .filter(|c| c.is_object())
+        .map(|c| {
+            if c.get("cell_type").and_then(Value::as_str) != Some("markdown") {
+                return Value::Null;
+            }
+            // `attachments: {"plot.png": {"image/png": "<base64>"}}`: the pictures it holds.
+            let mut attachments = render::Attachments::new();
+            for (name, kinds) in c.get("attachments").and_then(Value::as_object).into_iter().flatten() {
+                for (kind, b64) in kinds.as_object().into_iter().flatten() {
+                    let src = format!("data:{kind};base64,{}", text(b64).split_whitespace().collect::<String>());
+                    if render::picture(&src) {
+                        attachments.insert(name.clone(), src);
+                        break;
+                    }
+                }
+            }
+            Value::String(render::markdown_with(&text(c.get("source").unwrap_or(&Value::Null)), base, &attachments))
+        })
+        .collect();
+    Some(Value::Array(out))
 }
 
 #[cfg(test)]
