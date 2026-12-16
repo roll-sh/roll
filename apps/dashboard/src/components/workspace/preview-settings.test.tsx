@@ -52,6 +52,22 @@ it("saves a sign-in for another service's flows", async () => {
   expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].checks?.logins).toEqual(logins);
 });
 
+/** What a spent budget does is chosen beside the budget: nothing to choose with no budget, and
+ * "Put previews to sleep" saves `budget_action: "sleep"` with it, saying what stops. */
+it("saves what a spent budget does beside the budget", async () => {
+  vi.mocked(previewsApi.putSettings).mockReset().mockResolvedValue(settings);
+  render(<PreviewSettingsDialog projectId="prj_1" resources={[]} names={new Map()} settings={settings} open onClose={() => {}} onSaved={() => {}} />);
+  const action = screen.getByRole("combobox", { name: /^When it's spent/ });
+  expect(action).toBeDisabled();
+  expect(action).toHaveValue("notify");
+  fireEvent.change(screen.getByRole("spinbutton", { name: /^Monthly budget/ }), { target: { value: "50" } });
+  await userEvent.selectOptions(action, "Put previews to sleep");
+  screen.getByText(/^Running previews go to sleep, and flows, other browsers' runs and warm-ups wait/);
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  const sent = vi.mocked(previewsApi.putSettings).mock.calls[0][1];
+  expect([sent.max_usd_month, sent.budget_action]).toEqual([50, "sleep"]);
+});
+
 /** `seed.base` has a switch and its inputs beside the seed, and a save with it on says what roll
  * says would stop it beside the switch, in the form left open on the saved rules: by the
  * resource's name here, and never that a preview will use it. */

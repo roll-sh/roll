@@ -824,6 +824,10 @@ export interface PreviewSettings {
   max_bytes: number;
   /** The month's budget for the project's previews, USD (0: no cap). */
   max_usd_month: number;
+  /** What a spent budget does besides making new previews wait: `notify` (the default) tells the
+   *  project; `sleep` also puts its running previews to sleep and stops its optional runs (flows,
+   *  other browsers' runs, `warm`) until the budget is raised or the month ends. */
+  budget_action?: "notify" | "sleep";
   secrets: { base: string; allow_production: boolean };
   /** A patch replaces the whole map. */
   env: Record<string, string>;
@@ -919,6 +923,10 @@ export interface PreviewUsage {
   spent_usd_month?: number;
   /** The project's monthly budget for previews, USD (0: no cap). */
   max_usd_month?: number;
+  /** The project's rule for a spent budget. */
+  budget_action?: "notify" | "sleep";
+  /** Since when (ms) the spent budget holds the project's previews asleep (`sleep`), if it does. */
+  budget_asleep_since?: number | null;
 }
 
 /** A project's secret for automation: CI sends it in `header` to open private previews. */

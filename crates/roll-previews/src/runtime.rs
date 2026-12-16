@@ -2488,7 +2488,8 @@ impl Runtime {
             return r;
         }
         // Asleep for its project's spent budget: only someone who can write the project starts it.
-        if let Some(r) = self.budget_asleep(preview, service, &req).await {
+        let visitor = req.extensions().get::<SignedIn>().map(|u| u.0.clone());
+        if let Some(r) = self.budget_asleep(preview, service, visitor).await {
             return r;
         }
         let signed_in = req.extensions().get::<SignedIn>().is_some();
@@ -3493,12 +3494,11 @@ impl Runtime {
     /// spent budget (`budget_action: "sleep"`): the page that says so, never a start. `None` when
     /// the service is up or starting already, the preview isn't held, or the visitor is signed in
     /// to roll and can write the project (their visit wakes it, and it stays awake).
-    async fn budget_asleep(&self, preview: &str, service: &str, req: &Request) -> Option<Response> {
+    async fn budget_asleep(&self, preview: &str, service: &str, user: Option<String>) -> Option<Response> {
         let up = self.live.lock().get(&(preview.to_string(), service.to_string())).is_some_and(|l| !matches!(*l.phase.borrow(), Phase::Stopped | Phase::Failed(_)));
         if up {
             return None;
         }
-        let user = req.extensions().get::<SignedIn>().map(|u| u.0.clone());
         let signed_in = user.is_some();
         let (store, engine, id) = (self.store.clone(), self.engine().ok(), preview.to_string());
         let starts = tokio::task::spawn_blocking(move || crate::engine::budget::visit_starts(&store, &id, |project| matches!((&user, &engine), (Some(u), Some(e)) if e.may_write(u, project))));
@@ -5683,6 +5683,27 @@ mod tests {
         rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Public, ..Default::default() }).unwrap();
         let anyone = raw(get("")).await;
         assert!(anyone.starts_with("HTTP/1.1 502") && anyone.contains("<code>web</code> didn't start") && !anyone.contains("roll.test/dashboard"), "{anyone}");
+    }
+
+    /// A preview asleep for its project's spent budget (`budget_action: "sleep"`) says so to a
+    /// visitor, plainly and never as a failure, and starts nothing; once someone who can write
+    /// the project woke it, a visit starts it as any preview's does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preview_asleep_for_a_spent_budget_says_so_and_starts_nothing() {
+        let (rt, row, raw, _dir) = visitor_pages(true, crate::State::Sleeping).await;
+        rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Public, ..Default::default() }).unwrap();
+        let get = || "GET / HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nConnection: close\r\n\r\n".to_string();
+        assert!(rt.store.begin_budget_sleep("prj_1", 0, 10.0).unwrap());
+        let hold = rt.store.budget_sleep("prj_1").unwrap().unwrap();
+        let slept = |woken: bool| serde_json::json!({ "month": hold.month, "at": hold.at, "head": "cs_1", "woken": woken });
+        rt.store.set_runtime_fact(&row.id, "budget_slept", Some(&slept(false))).unwrap();
+        let asleep = raw(get()).await;
+        assert!(asleep.starts_with("HTTP/1.1 503") && asleep.contains("This preview is asleep") && asleep.contains("preview budget for this month is spent"), "{asleep}");
+        assert!(asleep.contains("Its owners and admins can raise the budget") && !asleep.contains("didn't start") && !asleep.contains("roll.test/dashboard"), "who can, and no failure: {asleep}");
+        assert!(rt.live.lock().is_empty(), "nothing of it starts");
+        rt.store.set_runtime_fact(&row.id, "budget_slept", Some(&slept(true))).unwrap();
+        let woken = raw(get()).await;
+        assert!(!woken.contains("This preview is asleep") && !rt.live.lock().is_empty(), "woken by someone who can: a visit starts it: {woken}");
     }
 
     /// A private preview's services reach each other: one calls another through the gate with the

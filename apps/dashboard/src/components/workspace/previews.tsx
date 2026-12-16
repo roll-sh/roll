@@ -168,7 +168,11 @@ export function ProjectPreviews({
                       <span className={(usage.spent_usd_month ?? 0) >= usage.max_usd_month * 0.8 ? "text-danger" : undefined}>
                         {" "}
                         · {money(usage.spent_usd_month ?? 0)} of the {money(usage.max_usd_month)} budget
-                        {(usage.spent_usd_month ?? 0) >= usage.max_usd_month ? ": new previews wait" : ""}
+                        {usage.budget_asleep_since
+                          ? ": previews are asleep until it's raised or the month ends"
+                          : (usage.spent_usd_month ?? 0) >= usage.max_usd_month
+                            ? ": new previews wait"
+                            : ""}
                       </span>
                     )}
                   </>
