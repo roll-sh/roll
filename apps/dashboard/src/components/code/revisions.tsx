@@ -221,10 +221,14 @@ export function DiffParts({
   defaultBranch?: string;
 }) {
   const menu = revisions.length > 1;
-  // A pick the revisions read can't show (an address's `?revisions=99`): back to every change.
+  // A pick the revisions read can't show: older ones are read first (a long list's first page),
+  // and one that still can't be (`?revisions=99`) goes back to every change.
   useEffect(() => {
-    if (pick && revisions.length && !revisionSpan(revisions, pick)) onPick(null);
-  }, [pick, revisions, onPick]);
+    if (!pick || !revisions.length || revisionSpan(revisions, pick)) return;
+    const oldest = revisions.at(-1)!.revision;
+    if (more && pick.from <= oldest) more();
+    else onPick(null);
+  }, [pick, revisions, onPick, more]);
   if (!since && !menu) return null;
   const tab = (on: boolean) => `rounded-md px-2.5 py-1 transition ${on ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`;
   const choose = (on: boolean) => {

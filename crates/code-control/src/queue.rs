@@ -245,7 +245,7 @@ impl Code {
         let mut out = Vec::new();
         match c.state {
             ChangeState::Landed => out.push(Blocker::new("state", "already landed")),
-            ChangeState::Closed => out.push(Blocker::new("state", "closed; reopen it by revising it")),
+            ChangeState::Closed => out.push(Blocker::new("state", "closed; a person reopens it from its page")),
             // A conflict is found again (or not) when it's tried: the branch may have moved on.
             ChangeState::Open | ChangeState::Queued | ChangeState::Conflict => {}
         }
