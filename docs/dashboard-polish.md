@@ -2794,7 +2794,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   formula reads as its source (nothing bounds a macro's expansion), and the MathML passes the same
   sanitizer, its tags and attributes listed.
 
-## Emoji shortcodes in READMEs (#EMOJI)
+## Emoji shortcodes in READMEs (#2893)
 
 - A README's (and a notebook's text cells') `:rocket:` is 🚀, GitHub's shortcodes (comrak's, on
   the `emojis` crate); an unknown one, or one in code, stays as written. Pull request and comment
