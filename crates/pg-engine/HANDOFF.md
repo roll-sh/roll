@@ -35058,6 +35058,14 @@ and `measure` against `minimal_tuple_len_of`, arm by arm.
   a time; the sorts that aren't held so; a column added (the shorter rows made,
   `STORED_MADE`) and dropped; numerics; a table with values out of line (not held so).
   The table is loaded by four statements with flushes between, for storage format 5.
+  And, in a commit after this section's (found writing the hand-in: nothing above sorted
+  such a heap), a table whose small rows went into earlier pages' room, the rows of
+  `counts_over_displaced_rows_match_serial`: held as stored, its displaced rows put in
+  their places for the sort (`DisplacedFill`, `DISPLACED_ROWS`), 2,600 rows a key in the
+  order the sort of rows made one at a time has them, at 64kB and in memory. This is
+  where agent 356's bare count (`start_parallel`'s fills: a key is passed over only when
+  the snapshot sees its row) and this round's batches read the same sources. Green plain
+  and with ROLL_COLBLOCKS; no mutant was run against it.
 - Golden `a362_stored_sort`, from PostgreSQL 18.6: which row of one key comes first, in
   memory and through runs at 64kB and 1MB, where each run's end follows every tuple's
   counted length (strings on both sides of a one-byte header's 126 bytes, numerics, NULLs,
