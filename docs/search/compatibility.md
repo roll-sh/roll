@@ -2548,6 +2548,19 @@ Checked against Elasticsearch 9.5.5 (captures in
     Elasticsearch does; `rewrite` is refused, with Elasticsearch's message.
   - **Refusals' shape.** `suggest` and `profile` answer Elasticsearch's 400
     `security_exception` (roll answered a validation exception before).
+  - **What field level security hides, by every road** (review 6 of #2796). A `flattened`
+    field's key is hidden by an exception on it, by name or by pattern (`flat.k`,
+    `flat.*`), for queries and aggregations; an exception on the root hides its keys too,
+    where 9.5.5 still finds `flat.k`. An alias of a hidden field is hidden with it whatever
+    its own name: `_terms_enum` lists no term through it, field caps doesn't list it, and
+    ES|QL, SQL and EQL answer `Unknown column`. An `index_filter` (field caps,
+    `_terms_enum`) is rewritten on the fields the reader sees, so a range on a hidden field
+    answers the same wherever the field's values end; for a hidden number roll then lists
+    no index, where 9.5.5 lists it. To a script a hidden field is mapped and no document
+    has a value of it, as on 9.5.5: `doc['hidden'].size()` is 0, `doc.containsKey` is true,
+    `.value` is Elasticsearch's 400, and a mapped runtime field whose script reads one has
+    no value while the rest of the request answers (roll answered every such read with a
+    400, wildcard reads of the index included).
   - **A bounding alias and field level security.** A restriction is built on the index's
     fields, never on the ones the reader's field level security leaves it, as Elasticsearch
     builds a role query. That holds for the filter of an alias that bounds the reader too: a
