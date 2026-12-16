@@ -652,6 +652,28 @@ pub fn copy_context(from: &Path, to: &Path, max_bytes: u64) -> std::io::Result<(
     Ok(())
 }
 
+/// The names images are being built under by this process ([`Isolation::build_image`]): between
+/// its load and its kept name an image is nobody's kept build yet, and a sweep that took it for a
+/// stopped build's leftover would remove it under the build. One left by a process that's gone
+/// is in no such list, and goes.
+static BUILDING: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// A name in [`BUILDING`] for as long as its build is held.
+struct Building(String);
+
+impl Building {
+    fn new(name: &str) -> Building {
+        BUILDING.lock().insert(name.to_string());
+        Building(name.to_string())
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        BUILDING.lock().remove(&self.0);
+    }
+}
+
 /// Containers on this host through the `docker` CLI. A tree is copied in (`docker cp`, never
 /// bind-mounted, so a run can't write to the host and leaves nothing root-owned behind); data
 /// URLs on loopback are rewritten to `host.docker.internal`.
@@ -727,6 +749,10 @@ impl Isolation for Docker {
                 let mut parts = l.splitn(4, ' ');
                 let (id, size, names, labels) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
                 let names: Vec<String> = serde_json::from_str::<Option<_>>(names).ok().flatten().unwrap_or_default();
+                // A build of this process's under way: not a kept build yet, nor a leftover.
+                if names.iter().any(|n| BUILDING.lock().contains(n)) {
+                    return None;
+                }
                 let labels: std::collections::BTreeMap<String, String> = serde_json::from_str::<Option<_>>(labels).ok().flatten().unwrap_or_default();
                 let of = |k: &str| labels.get(&build_label(k)).cloned().unwrap_or_default();
                 let build = BuildRef { change: of("change"), service: of("service"), revision: of("revision") };
@@ -765,6 +791,7 @@ impl Isolation for Docker {
         let Some(on) = b.builder else { bail!("a Dockerfile is never built on the daemon's own BuildKit: no builder was given") };
         let image = build_image(b.of);
         let building = format!("roll-previews-building-{}:{}", random_suffix(), image.rsplit(':').next().unwrap_or("none"));
+        let _held = Building::new(&building);
         let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         // Said on the command line, so they win over the Dockerfile's own and its bases' labels.
         // `bytes` isn't a number: the image counts whole ([`Isolation::builds`]).

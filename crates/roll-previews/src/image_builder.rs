@@ -6,12 +6,13 @@
 //! A build gets a builder of its project's and its trust's (`docker buildx`, the
 //! `docker-container` driver, as roll apps' builds have: apps-control's `isolated_builder`), made
 //! for the build and removed after it, its cache kept in its volume:
-//! - on the node's build network, `--internal` with no address of the host's on it, whose one
-//!   way out is roll previews' egress proxy for any public host (`egress.js`, `ANY=1`): BuildKit's
-//!   own fetches and its steps reach public addresses only, never this host, a private network
-//!   or the cloud's metadata service;
-//! - held to a memory, CPU and process limit, its steps with it, and its cache to a size BuildKit
-//!   collects it back under;
+//! - on a network of its own, made and removed with it: `--internal`, with no address of the
+//!   host's on it (checked, not assumed), and nothing else on it but the node's egress proxy for
+//!   any public host (`egress.js`, `ANY=1`), its one way out. BuildKit's own fetches and its
+//!   steps reach public addresses only, never this host, a private network, the cloud's metadata
+//!   service, or another project's builder (a step has `NET_RAW` in its builder's network);
+//! - held to a memory, CPU and process limit, its steps with it; what it writes watched while it
+//!   builds ([`Builders::guard`]), and its cache brought back under its size after each build;
 //! - under a Docker configuration with no registry login.
 //!
 //! Code from outside the repo (a fork's) builds on a builder its project's own code never uses.
@@ -29,11 +30,13 @@ use code_preview::docker::{LABEL, docker, home_label, tenant_cli};
 use code_preview::isolation::ImageBuilder;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-/// The BuildKit a builder runs: the one roll apps' builders run.
-pub const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0";
+/// The BuildKit a builder runs: roll apps' builders' release, by its digest (it runs privileged:
+/// a tag moved under it would run whatever it then named).
+pub const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c";
 /// The most processes a builder and its steps hold.
 pub const BUILDER_PIDS: u32 = 4096;
 /// The egress proxy's port.
@@ -63,6 +66,12 @@ pub struct Config {
     /// The least free space, where Docker keeps its images and where contexts are copied, a
     /// build starts with.
     pub free_disk_min: u64,
+    /// The free space under which a running build is stopped.
+    pub disk_floor: u64,
+    /// The most a build adds to its builder's volume before it's stopped.
+    pub build_disk_max: u64,
+    /// How often a running build's volume is measured.
+    pub usage_every: std::time::Duration,
 }
 
 /// The node's image builders ([module docs](self)).
@@ -74,7 +83,7 @@ pub struct Builders {
     /// One image build a project at a time: a project's burst of pushes queues behind itself,
     /// never behind another project's.
     slots: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// The node's build network and proxy are made by one build at a time.
+    /// The node's proxy is made by one build at a time.
     shared: tokio::sync::Mutex<()>,
 }
 
@@ -172,29 +181,43 @@ impl Builders {
         format!("buildx_buildkit_{builder}0")
     }
 
-    /// Whether there's room to build: where Docker keeps its images (when that's a directory of
-    /// this host) and where contexts are copied.
-    pub async fn room(&self) -> anyhow::Result<()> {
+    /// Where a build's bytes go: where contexts are copied, and where Docker keeps its images
+    /// (when that's a directory of this host).
+    async fn places(&self) -> anyhow::Result<Vec<PathBuf>> {
         let mut places = vec![self.dir()?.to_path_buf()];
         if let Ok(root) = docker(&["info", "--format", "{{.DockerRootDir}}"]).await
             && Path::new(root.trim()).is_dir()
         {
             places.push(PathBuf::from(root.trim()));
         }
-        for at in places {
+        Ok(places)
+    }
+
+    /// Whether there's room to start a build.
+    pub async fn room(&self) -> anyhow::Result<()> {
+        for at in self.places().await? {
             let free = disk_free(&at);
             anyhow::ensure!(free >= self.cfg.free_disk_min, "this node has {} GiB free at {}, less than the {} an image build starts with", free >> 30, at.display(), self.cfg.free_disk_min >> 30);
         }
         Ok(())
     }
 
-    /// The node's build network: `--internal`, and with no address of the host's on it (the
-    /// isolated gateway of Docker 28 and later), so nothing on it reaches this host.
-    async fn network(&self) -> anyhow::Result<String> {
-        let name = format!("{}-build-{}", self.cfg.prefix, self.home()?);
-        if docker(&["network", "inspect", "-f", "{{.Internal}}", &name]).await.is_ok_and(|i| i.trim() == "true") {
-            return Ok(name);
-        }
+    /// A builder's own network. One a previous build left under the name goes first.
+    fn network_name(builder: &str) -> String {
+        format!("{builder}-net")
+    }
+
+    /// The node's proxy's container.
+    pub fn proxy_name(&self) -> anyhow::Result<String> {
+        Ok(format!("{}-build-egress-{}", self.cfg.prefix, self.home()?))
+    }
+
+    /// Make `builder`'s network: `--internal`, and with no address of the host's on it (the
+    /// isolated gateway of Docker 28 and later), so nothing on it reaches this host. That's
+    /// checked on the network Docker made, not taken from the options it was asked with: a
+    /// Docker that doesn't know the option makes a network with the host as its gateway.
+    async fn network(&self, builder: &str) -> anyhow::Result<String> {
+        let name = Self::network_name(builder);
         for _ in 0..3 {
             let used = crate::runtime::used_subnets().await?;
             let subnet = self.cfg.networks.free_for(&name, &used).ok_or_else(|| anyhow::anyhow!("no /{} left in previews' range {} (ROLL_PREVIEWS_NETWORKS)", roll_net::subnets::PREFIX, self.cfg.networks))?;
@@ -207,25 +230,30 @@ impl Builders {
             let argv: Vec<&str> = args.iter().map(String::as_str).collect();
             match docker(&argv).await {
                 Err(e) if e.to_string().contains("overlaps") => continue,
-                Err(e) if !e.to_string().contains("already exists") => return Err(e.context("the image builds' network (Docker 28 or later: its isolated gateway)")),
-                _ => return Ok(name),
+                Err(e) => return Err(e.context("the image builder's network (Docker 28 or later: its isolated gateway)")),
+                Ok(_) => {}
             }
+            let made = docker(&["network", "inspect", "-f", "{{.Internal}} {{range .IPAM.Config}}{{.Gateway}}{{end}}", &name]).await?;
+            if made.trim() != "true" {
+                let _ = docker(&["network", "rm", &name]).await;
+                anyhow::bail!("this Docker gave the image builder's network an address of the host's ({}): image builds need Docker 28 or later (an isolated gateway)", made.trim().trim_start_matches("true").trim());
+            }
+            return Ok(name);
         }
-        anyhow::bail!("couldn't make the image builds' network {name}")
+        anyhow::bail!("couldn't make the image builder's network {name}")
     }
 
-    /// The proxy on the build network, its one way out (it's on Docker's default network too):
-    /// any host, at its public addresses only. Where it answers on the build network.
-    async fn proxy(&self, network: &str) -> anyhow::Result<String> {
-        let name = format!("{}-build-egress-{}", self.cfg.prefix, self.home()?);
-        let address = |name: String, network: String| async move {
-            let ip = docker(&["inspect", "-f", &format!("{{{{.State.Running}}}} {{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"), &name]).await.ok()?;
-            ip.strip_prefix("true ")?.trim().parse::<std::net::IpAddr>().ok()
-        };
-        if address(name.clone(), network.to_string()).await.is_none() {
+    /// The node's proxy (any host, at its public addresses only), on Docker's default network,
+    /// its way out: made again when it isn't running or isn't this `egress.js`.
+    async fn proxy(&self) -> anyhow::Result<String> {
+        use roll_crypto::sha2::{Digest as _, Sha256};
+        let name = self.proxy_name()?;
+        let version = format!("any-{}", hex::encode(&Sha256::digest(crate::runtime::EGRESS_JS.as_bytes())[..8]));
+        let running = docker(&["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"sh.roll.egress\"}}", &name]).await.ok();
+        if running.as_deref().map(str::trim) != Some(format!("true {version}").as_str()) {
             code_preview::docker::remove(&name).await;
-            let mut args: Vec<String> = ["run", "-d", "--name", &name, "--network", network, "--label"].map(String::from).to_vec();
-            args.push(format!("{LABEL}={KIND}"));
+            let mut args: Vec<String> = ["run", "-d", "--name", &name, "--label"].map(String::from).to_vec();
+            args.extend([format!("{LABEL}={KIND}"), "--label".into(), format!("sh.roll.egress={version}")]);
             if let Some(l) = home_label() {
                 args.extend(["--label".into(), l]);
             }
@@ -234,76 +262,150 @@ impl Builders {
             args.extend(["--env".into(), "HOSTS=[]".into(), "--env".into(), "ANY=1".into(), "--env".into(), format!("ROLL_EGRESS_JS={}", crate::runtime::EGRESS_JS), self.cfg.proxy_image.clone(), "sh".into(), "-c".into(), r#"node -e "$ROLL_EGRESS_JS""#.into()]);
             let argv: Vec<&str> = args.iter().map(String::as_str).collect();
             docker(&argv).await.context("the image builds' proxy")?;
-            docker(&["network", "connect", "bridge", &name]).await.context("the image builds' proxy's way out")?;
         }
-        let ip = address(name, network.to_string()).await.ok_or_else(|| anyhow::anyhow!("the image builds' proxy has no address on {network}"))?;
-        Ok(format!("http://{ip}:{PROXY_PORT}"))
+        Ok(name)
     }
 
-    /// Make and start the builder of `project`'s builds at this trust, held to its limits. One
-    /// that a previous build left (a process that stopped mid-build) goes first; its cache stays.
+    /// Make and start the builder of `project`'s builds at this trust, on its own network with
+    /// the proxy, held to its limits. What a previous build left under its name (a process that
+    /// stopped mid-build) goes first; its cache stays.
     pub async fn start(&self, project: &str, untrusted: bool) -> anyhow::Result<ImageBuilder> {
         let name = self.builder_name(project, untrusted)?;
         let config = self.dir()?.join("docker");
-        let (network, proxy) = {
-            let _turn = self.shared.lock().await;
-            let network = self.network().await?;
-            let proxy = self.proxy(&network).await?;
-            (network, proxy)
-        };
-        let builder = ImageBuilder { name: name.clone(), proxy: proxy.clone(), config: config.clone() };
+        let mut builder = ImageBuilder { name: name.clone(), proxy: String::new(), config: config.clone() };
         self.stop(&builder).await;
-        let memory = format!("{}m", self.cfg.memory_mb);
-        let opts = [
-            format!("network={network}"),
-            format!("image={BUILDKIT_IMAGE}"),
-            format!("env.HTTPS_PROXY={proxy}"),
-            format!("env.HTTP_PROXY={proxy}"),
-            format!("memory={memory}"),
-            format!("memory-swap={memory}"),
-            "cpu-period=100000".to_string(),
-            format!("cpu-quota={}", (self.cfg.cpus * 100_000.0) as u64),
-        ];
-        let mut create = tenant_cli(&config).await;
-        create.args(["buildx", "create", "--name", &name, "--driver", "docker-container", "--buildkitd-config"]).arg(config.join("buildkitd.toml"));
-        for o in &opts {
-            create.args(["--driver-opt", o]);
-        }
-        ran(create, "making the image builder").await?;
-        let mut boot = tenant_cli(&config).await;
-        boot.args(["buildx", "inspect", "--bootstrap", &name]);
         let started = async {
+            let network = self.network(&name).await?;
+            let proxy = {
+                let _turn = self.shared.lock().await;
+                let proxy = self.proxy().await?;
+                docker(&["network", "connect", &network, &proxy]).await.context("the proxy on the image builder's network")?;
+                let ip = docker(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"), &proxy]).await?;
+                let ip = ip.trim().parse::<std::net::IpAddr>().map_err(|_| anyhow::anyhow!("the image builds' proxy has no address on {network}"))?;
+                format!("http://{ip}:{PROXY_PORT}")
+            };
+            let memory = format!("{}m", self.cfg.memory_mb);
+            let opts = [
+                format!("network={network}"),
+                format!("image={BUILDKIT_IMAGE}"),
+                format!("env.HTTPS_PROXY={proxy}"),
+                format!("env.HTTP_PROXY={proxy}"),
+                format!("memory={memory}"),
+                format!("memory-swap={memory}"),
+                "cpu-period=100000".to_string(),
+                format!("cpu-quota={}", (self.cfg.cpus * 100_000.0) as u64),
+            ];
+            let mut create = tenant_cli(&config).await;
+            create.args(["buildx", "create", "--name", &name, "--driver", "docker-container", "--buildkitd-config"]).arg(config.join("buildkitd.toml"));
+            for o in &opts {
+                create.args(["--driver-opt", o]);
+            }
+            ran(create, "making the image builder").await?;
+            let mut boot = tenant_cli(&config).await;
+            boot.args(["buildx", "inspect", "--bootstrap", &name]);
             ran(boot, "starting the image builder").await?;
             // The driver takes no process limit: set on its container, before anything builds.
             docker(&["update", "--pids-limit", &BUILDER_PIDS.to_string(), &Self::container(&name)]).await.context("the image builder's process limit")?;
-            anyhow::Ok(())
+            anyhow::Ok(proxy)
         };
-        if let Err(e) = started.await {
-            self.stop(&builder).await;
-            return Err(e);
+        match started.await {
+            Ok(proxy) => {
+                builder.proxy = proxy;
+                Ok(builder)
+            }
+            Err(e) => {
+                self.stop(&builder).await;
+                Err(e)
+            }
         }
-        Ok(builder)
     }
 
-    /// Remove a builder: its container and buildx's record of it. Its cache (its volume) stays
-    /// for the next build.
+    /// Remove a builder: its cache brought back under its size first (BuildKit collects only
+    /// as a builder starts, and this one won't be there), then its container, buildx's record
+    /// of it and its network. Its cache (its volume) stays for the next build.
     pub async fn stop(&self, b: &ImageBuilder) {
+        let mut prune = tenant_cli(&b.config).await;
+        prune.args(["buildx", "prune", "--builder", &b.name, "--force", "--max-used-space", &format!("{}gb", self.cfg.cache_gb)]);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(120), prune.output()).await;
         let mut rm = tenant_cli(&b.config).await;
         rm.args(["buildx", "rm", "--keep-state", "--force", &b.name]);
         let _ = rm.output().await;
         // (`-v` takes a container's anonymous volumes only: its cache is a named one.)
         let _ = docker(&["rm", "-fv", &Self::container(&b.name)]).await;
+        self.remove_network(&Self::network_name(&b.name)).await;
     }
 
-    /// What a previous process of this daemon left running: its builders' containers (their
-    /// caches stay). Once, when the daemon starts.
+    /// Remove a builder's network, the proxy taken off it first.
+    async fn remove_network(&self, network: &str) {
+        if let Ok(proxy) = self.proxy_name() {
+            let _ = docker(&["network", "disconnect", "--force", network, &proxy]).await;
+        }
+        let _ = docker(&["network", "rm", network]).await;
+    }
+
+    /// What a builder's volume holds now (bytes), measured in its container. None: not known.
+    async fn used(&self, b: &ImageBuilder) -> Option<u64> {
+        let container = Self::container(&b.name);
+        let du = ["exec", container.as_str(), "du", "-sk", "/var/lib/buildkit"];
+        let out = tokio::time::timeout(std::time::Duration::from_secs(30), docker(&du)).await.ok()?.ok()?;
+        out.split_whitespace().next()?.parse::<u64>().ok().map(|kib| kib << 10)
+    }
+
+    /// Run `build` (a build on `b`) to its end, stopping it (its future dropped) when `stopped`
+    /// says so, when this node's free space falls under its floor, or when the build has added
+    /// more than a build may to its builder's volume: a step can write for as long as its build
+    /// runs, and the image's own size is known only once it's loaded. Without a builder (an
+    /// isolation that builds elsewhere) only `stopped` is asked.
+    pub async fn guard<F: Future<Output = anyhow::Result<i32>>>(&self, b: Option<&ImageBuilder>, build: F, stopped: impl Fn() -> bool) -> anyhow::Result<i32> {
+        tokio::pin!(build);
+        let places = match b {
+            Some(_) => self.places().await?,
+            None => Vec::new(),
+        };
+        let before = match b {
+            Some(b) => self.used(b).await,
+            None => None,
+        };
+        let mut measured = std::time::Instant::now();
+        loop {
+            tokio::select! {
+                code = &mut build => return code,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                    // A stop (a sleep, a new deploy) isn't held behind a whole build.
+                    anyhow::ensure!(!stopped(), "stopped while building");
+                    let Some(b) = b else { continue };
+                    if let Some((free, at)) = places.iter().map(|p| (disk_free(p), p)).min_by_key(|(free, _)| *free)
+                        && free < self.cfg.disk_floor
+                    {
+                        anyhow::bail!("stopped: this node is down to {} MiB free at {}, under the {} an image build may leave", free >> 20, at.display(), self.cfg.disk_floor >> 20);
+                    }
+                    if measured.elapsed() >= self.cfg.usage_every {
+                        if let (Some(before), Some(now)) = (before, self.used(b).await)
+                            && now.saturating_sub(before) > self.cfg.build_disk_max
+                        {
+                            anyhow::bail!("stopped: it wrote more than the {} MiB an image build may", self.cfg.build_disk_max >> 20);
+                        }
+                        measured = std::time::Instant::now();
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a previous process of this daemon left: its builders' containers and their networks
+    /// (their caches stay). Once, when the daemon starts.
     pub async fn remove_leftovers(&self) {
         let Ok(home) = self.home() else { return };
-        let ours = Self::container(&format!("{}-bk-{home}-", self.cfg.prefix));
-        let ours = ours.trim_end_matches('0');
+        let builders = format!("{}-bk-{home}-", self.cfg.prefix);
+        let ours = format!("buildx_buildkit_{builders}");
         if let Ok(listed) = docker(&["ps", "-a", "--filter", &format!("name={ours}"), "--format", "{{.Names}}"]).await {
-            for name in listed.lines().map(str::trim).filter(|n| n.starts_with(ours)) {
+            for name in listed.lines().map(str::trim).filter(|n| n.starts_with(&ours)) {
                 let _ = docker(&["rm", "-fv", name]).await;
+            }
+        }
+        if let Ok(listed) = docker(&["network", "ls", "--filter", &format!("name={builders}"), "--format", "{{.Name}}"]).await {
+            for name in listed.lines().map(str::trim).filter(|n| n.starts_with(&builders) && n.ends_with("-net")) {
+                self.remove_network(name).await;
             }
         }
     }
@@ -323,11 +425,11 @@ impl Builders {
 
     /// Everything this made on the node, its caches too (a test's end; an operator's by hand).
     pub async fn remove_all(&self) {
-        let Ok(home) = self.home() else { return };
         self.remove_leftovers().await;
         self.sweep(&HashSet::new()).await;
-        code_preview::docker::remove(&format!("{}-build-egress-{home}", self.cfg.prefix)).await;
-        let _ = docker(&["network", "rm", &format!("{}-build-{home}", self.cfg.prefix)]).await;
+        if let Ok(proxy) = self.proxy_name() {
+            code_preview::docker::remove(&proxy).await;
+        }
     }
 }
 
@@ -351,6 +453,9 @@ fn disk_free(path: &Path) -> u64 {
 }
 
 /// Whether a tenant's Dockerfile `file` is one a preview builds, or why not:
+/// - no `#!` first line and no JSON where its instructions start: BuildKit drops a leading `#!`
+///   line and reads JSON after it (or after comments) as a frontend's input, fetching and running
+///   the frontend it names, which reads the file its own way;
 /// - no `# syntax=` line: a frontend is an image BuildKit fetches and runs to read the file, and
 ///   an older one reads it differently from roll (no heredocs), so roll's own reading of the
 ///   file would miss what gets built;
@@ -361,11 +466,18 @@ fn disk_free(path: &Path) -> u64 {
 /// - no base that is one of roll's own images on a node (another preview's kept build).
 pub fn dockerfile_ok(file: &str, text: &str) -> Result<(), String> {
     let text = text.trim_start_matches('\u{feff}');
+    let frontend = "names a frontend for BuildKit to fetch and run; a preview's Dockerfile is built with the builder's own";
+    if text.lines().map(str::trim_start).find(|l| !l.is_empty()).is_some_and(|l| l.starts_with("#!")) {
+        return Err(format!("{file}: its first line is a `#!` line, which BuildKit drops before reading what follows, so what follows {frontend} (remove the line)"));
+    }
+    if text.lines().map(str::trim_start).find(|l| !l.is_empty() && !l.starts_with('#')).is_some_and(|l| l.starts_with('{')) {
+        return Err(format!("{file}: it starts with JSON, a frontend's input, not a Dockerfile's instructions: it {frontend}"));
+    }
     for line in text.lines() {
         let t = line.trim_start();
         let Some(rest) = t.strip_prefix('#').or_else(|| t.strip_prefix("//")) else { continue };
         if rest.trim_start().to_ascii_lowercase().strip_prefix("syntax").is_some_and(|r| r.trim_start().starts_with('=')) {
-            return Err(format!("{file}: a `# syntax=` line names a frontend for BuildKit to fetch and run; a preview's Dockerfile is built with the builder's own (remove the line)"));
+            return Err(format!("{file}: a `# syntax=` line {frontend} (remove the line)"));
         }
     }
     // Its instructions with every continuation joined, whichever escape character it names:

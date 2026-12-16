@@ -5732,8 +5732,9 @@ async fn a_dockerfile_is_built_once_per_revision_and_starts_run_from_its_image()
 
 /// A Dockerfile that would have something built or fetched past its own build isn't built, and
 /// the start says which: an `ONBUILD` (however it's split over continued lines), a `# syntax=`
-/// frontend, a base that is one of roll's own images on the node (another preview's kept build),
-/// an `ADD` of a URL (BuildKit fetches it itself).
+/// frontend, a frontend named in JSON after a `#!` line or after comments (BuildKit reads those
+/// as a frontend's input), a base that is one of roll's own images on the node (another
+/// preview's kept build), an `ADD` of a URL (BuildKit fetches it itself).
 #[tokio::test]
 async fn a_dockerfile_that_reaches_past_its_own_build_is_refused_saying_why() {
     use roll_previews::ports::Apps;
@@ -5746,6 +5747,8 @@ async fn a_dockerfile_that_reaches_past_its_own_build_is_refused_saying_why() {
     for (text, why) in [
         ("FROM node:22 AS base\nONBU\\\n# a comment\nILD RUN --mount=type=cache,id=another,target=/c touch /c/x\nFROM base\n", "ONBUILD isn't built in a preview"),
         ("# syntax=docker/dockerfile:1.2\nFROM node:22\n", "a `# syntax=` line names a frontend"),
+        ("#!/usr/bin/env docker\n{\"syntax\": \"docker/dockerfile:1.2\"}\nFROM node:22\n", "its first line is a `#!` line"),
+        ("# a comment first\n{\"syntax\": \"docker/dockerfile:1.2\"}\nFROM node:22\n", "it starts with JSON, a frontend's input"),
         ("FROM roll-previews-build-pv1-web:cs1\n", "one of roll's own names on a node"),
         ("FROM node:22\nADD https://example.com/install.sh /install.sh\n", "ADD https://example.com/install.sh"),
     ] {

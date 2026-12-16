@@ -1311,6 +1311,9 @@ health = "/healthz"
   - **A `# syntax=` line**, any: a frontend is an image BuildKit fetches and runs to read the
     file, and an older one reads it differently from roll (no heredocs), so roll's reading of
     the file would miss what's built. A preview's Dockerfile is built with the builder's own.
+    The same for the two other ways BuildKit takes a frontend from the file: a `#!` first line
+    (BuildKit drops it, then reads what follows), and JSON where the instructions start, after
+    comments or not (`{"syntax": "…"}`).
   - **`ONBUILD`**: its instruction runs in whatever builds on the stage, unread by roll. The
     word can't appear in the file outside a comment, however it's split over continued lines
     (so `FROM node:onbuild` is refused too).
@@ -1324,23 +1327,33 @@ health = "/healthz"
   that one fetches from the host's network, shares its layers and cache mounts between every
   build on the node, and holds its steps to no limit.
   - **A builder of its project's own** (`image_builder`: `docker buildx`'s `docker-container`
-    driver, BuildKit in a container, as roll apps' builds have): one for the project's own code
-    and another for code from outside its repos (a fork's), made for the build and removed after
-    it, its cache kept in its volume for the next. A fork's build never runs on the builder the
-    project's own code uses, whatever its Dockerfile or its base images do.
-  - **Its network** is the node's build network: `--internal`, with no address of the host's on
-    it (Docker 28's isolated gateway; on an older Docker the build fails saying so), its one way
-    out roll previews' egress proxy for any host at its public addresses, on ports 443 and 80
-    (`egress.js` with `ANY=1`, the proxy a preview's listed hosts go through). BuildKit's own
-    fetches (base images, a base image's `ONBUILD ADD`) and its steps go through it, the steps
-    by the proxy variables every package manager reads: nothing reaches this host, a private
-    network or the cloud's metadata service. In a project whose previews' code has no route out
-    (`egress: "roll"`, or a fork's under `egress_forks`) the steps get no network at all
-    (`--network none`), not even the proxy; base images are still pulled.
+    driver, BuildKit in a container, as roll apps' builds have, its image named by digest: it
+    runs privileged): one for the project's own code and another for code from outside its repos
+    (a fork's), made for the build and removed after it, its cache kept in its volume for the
+    next. A fork's build never runs on the builder the project's own code uses, whatever its
+    Dockerfile or its base images do.
+  - **Its network** is the builder's own, made and removed with it: `--internal`, with no
+    address of the host's on it, and nothing else on it but the node's egress proxy (a build's
+    steps run in their builder's network with `NET_RAW`, so no other project's builder, and not
+    the same project's other one, shares a segment with them). The isolated gateway is Docker
+    28's: after making the network roll reads it back, and one that got a gateway (an older
+    Docker ignores the option) is removed and the build refused, saying Docker 28 is needed. The
+    proxy is roll previews' own for any host at its public addresses, on ports 443 and 80
+    (`egress.js` with `ANY=1`, the proxy a preview's listed hosts go through; made again when
+    `egress.js` changed). BuildKit's own fetches (base images, a base image's `ONBUILD ADD`) and
+    its steps go through it, the steps by the proxy variables every package manager reads:
+    nothing reaches this host, a private network or the cloud's metadata service. In a project
+    whose previews' code has no route out (`egress: "roll"`, or a fork's under `egress_forks`)
+    the steps get no network at all (`--network none`), not even the proxy; base images are
+    still pulled.
   - **Its limits.** A builder, its steps with it, has 4 GiB of memory, 2 CPUs
     (`ROLL_PREVIEWS_BUILDER_MEMORY_MB`, `ROLL_PREVIEWS_BUILDER_CPUS`) and 4,096 processes, and
-    its cache 5 GB, which BuildKit collects it back under. A build starts only with 16 GiB free
-    where Docker keeps its images and where contexts are copied ("this node has 9 GiB free…").
+    its cache 5 GB, which it's brought back under after every build (`buildx prune`, before
+    the builder goes: BuildKit collects by itself only as a builder starts). A build starts only
+    with 16 GiB free where Docker keeps its images and where contexts are copied ("this node has
+    9 GiB free…"), and is watched while it runs (`Builders::guard`): it's stopped once the free
+    space there is under 8 GiB, or once it has added 16 GiB to its builder's volume (measured
+    every 10 s; twice what its image may be), saying which.
     It has `build_timeout` (an hour), and a stop (a sleep, a new push) stops it at once. One
     image build runs per project at a time; another of the same project waits before anything
     is copied, saying so in its output, and isn't billed for the wait.
@@ -1363,15 +1376,16 @@ health = "/healthz"
   - **Its image's size.** The image is loaded under a name of the build's own and gets its kept
     name only once it's whole and within 8 GiB (never more than
     `ROLL_PREVIEWS_IMAGES_MAX_GB`): a build stopped in between leaves nothing a start would run
-    (the sweep removes it), and a larger image fails the start saying its size.
+    (the sweep removes it, never one a build of this daemon's is still loading), and a larger
+    image fails the start saying its size.
   - **Its output** (`docker buildx build`'s plain progress) is the preview's `build:<service>`
     job at the head the start was at, followed while it runs, then kept and masked as a build's
     is, and its time counts as a job's at the service's `memory`, from when its project's slot
     was its. A build that fails fails the start with its exit code and its last 30 lines.
   - **What's left on a node**: each project's two builders' caches (a volume each, at most 5 GB,
     not counted in `ROLL_PREVIEWS_IMAGES_MAX_GB`), removed once the project has no preview left;
-    the build network and its proxy; and builders a daemon that stopped mid-build left, removed
-    when it starts.
+    the node's proxy; and the builders and networks a daemon that stopped mid-build left,
+    removed by their names when it starts.
 - **The image** is kept as a build's is: the same name
   (`roll-previews-build-<preview>-<service>:<revision>`), labels and home, so "Eviction" above
   holds for it unchanged (it goes with its pushes, its service, its preview and from a node the

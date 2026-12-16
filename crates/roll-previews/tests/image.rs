@@ -28,10 +28,13 @@ fn docker_or_skip() -> bool {
 /// A Dockerfile is built on a BuildKit of its project's own, held to its limits, into the image
 /// a kept build has (its name and labels), from a copy of its context in which a link stays a
 /// link; a start from it runs the image's own command in the image's own directory (or `run`
-/// there). The builder has no way out but its proxy: BuildKit's own fetch never reaches this
-/// host's loopback, a closed build's steps reach nothing at all, and nothing of this host's
-/// images is a base (another preview's kept build). An image past its bound is never kept, and
-/// the builder goes with its build. A cache's name is made with the node's secret.
+/// there). The builder is on a network of its own with no address of the host's, alone there
+/// with the proxy, its one way out: the proxy refuses a private address and a port that isn't
+/// 443 or 80, so neither a step nor BuildKit's own fetch reaches this host; a closed build's
+/// steps reach nothing at all; nothing of this host's images is a base (another preview's kept
+/// build). An image past its bound is never kept, a build that writes more than a build may (or
+/// under the node's free space floor) is stopped, and the builder and its network go with its
+/// build. A cache's name is made with the node's secret.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
     if !docker_or_skip() {
@@ -48,6 +51,9 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
         cpus: 1.0,
         cache_gb: 1,
         free_disk_min: 1 << 30,
+        disk_floor: 256 << 20,
+        build_disk_max: 64 << 20,
+        usage_every: Duration::from_secs(1),
     };
     let builders = Builders::new(config("builds"));
     let of = |revision: &str| code_preview::BuildRef { change: format!("test-{id}"), service: "web".into(), revision: revision.into() };
@@ -75,9 +81,20 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
         let container = format!("buildx_buildkit_{}0", builder.name);
         let limits = cli(&["inspect", "-f", "{{.HostConfig.Memory}} {{.HostConfig.CpuQuota}} {{.HostConfig.PidsLimit}}", &container]).await.unwrap();
         assert_eq!(limits, format!("{} 100000 {BUILDER_PIDS}", 512u64 << 20), "its memory, CPU and process limits");
+        // Its own network: internal, no address of the host's, and only it and the proxy there.
+        let (network, proxy_name) = (format!("{}-net", builder.name), builders.proxy_name().unwrap());
+        let on = cli(&["network", "inspect", "-f", "{{.Internal}}|{{range .IPAM.Config}}{{.Gateway}}{{end}}|{{range .Containers}}{{.Name}} {{end}}", &network]).await.unwrap();
+        let mut there: Vec<&str> = on.rsplit('|').next().unwrap().split_whitespace().collect();
+        there.sort_unstable();
+        let mut wanted = [container.as_str(), proxy_name.as_str()];
+        wanted.sort_unstable();
+        assert!(on.starts_with("true||") && there == wanted, "{on}");
+        // This host as a container reaches it: Docker's default bridge's gateway.
+        let host = cli(&["network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"]).await.unwrap();
 
-        // A listener on this host's loopback, as the daemon's own BuildKit would reach it.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // A listener on this host, as the daemon's own BuildKit (or a builder with a route to the
+        // host) would reach it.
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let (port, reached) = (listener.local_addr().unwrap().port(), Arc::new(AtomicUsize::new(0)));
         let count = reached.clone();
         tokio::spawn(async move {
@@ -97,9 +114,10 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
                 (ran, said)
             }
         };
-        // Its steps reach the proxy (their way out), and nothing was given but roll's own argument.
+        // Its steps reach the proxy (their way out), which refuses this host's private address;
+        // nothing was given but roll's own argument.
         let proxy = builder.proxy.trim_start_matches("http://").replace(':', " ");
-        let own = format!("FROM {BASE}\nARG ROLL_LAYERS\nWORKDIR /srv\nCOPY site .\nRUN nc -w 5 {proxy} </dev/null && echo layers=$ROLL_LAYERS > built.txt\nCMD [\"cat\", \"index.html\", \"built.txt\"]\n");
+        let own = format!("FROM {BASE}\nARG ROLL_LAYERS\nWORKDIR /srv\nCOPY site .\nRUN nc -w 5 {proxy} </dev/null && echo layers=$ROLL_LAYERS > built.txt\nRUN wget -q -T 5 -O /dev/null http://{host}/ && exit 9 || true\nCMD [\"cat\", \"index.html\", \"built.txt\"]\n");
         let (ran, said) = build("r1", own.clone(), false, 1 << 30).await;
         assert_eq!(ran.unwrap(), 0, "{said}");
         assert!(Docker.has_build(&of("r1")).await);
@@ -133,9 +151,13 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
         // A closed build's steps have no route at all, not even to the proxy.
         let (ran, said) = build("r2", format!("FROM {BASE}\nRUN nc -w 5 {proxy} </dev/null && exit 9 || true\n"), true, 1 << 30).await;
         assert_eq!(ran.unwrap(), 0, "{said}");
-        // What BuildKit fetches itself never reaches this host.
-        let (ran, said) = build("r3", format!("FROM {BASE}\nADD http://127.0.0.1:{port}/x /x\n"), false, 1 << 30).await;
+        // What BuildKit fetches itself never reaches this host: it goes to the proxy, which
+        // refuses the port (not 443 or 80), as it refused the step's private address above.
+        let (ran, said) = build("r3", format!("FROM {BASE}\nADD http://{host}:{port}/x /x\n"), false, 1 << 30).await;
         assert!(ran.unwrap() != 0 && reached.load(Ordering::SeqCst) == 0 && !Docker.has_build(&of("r3")).await, "{} connections: {said}", reached.load(Ordering::SeqCst));
+        let refused = cli(&["logs", &proxy_name]).await.unwrap();
+        let refused: Vec<&str> = refused.lines().filter(|l| l.starts_with("refused ")).collect();
+        assert!(refused.contains(&format!("refused {host} private").as_str()) && refused.contains(&format!("refused {host}").as_str()), "{refused:?}");
         // Another preview's kept build, on this host only: never a base.
         let (ran, said) = build("r4", format!("FROM {image}\nRUN true\n"), false, 1 << 30).await;
         assert!(ran.unwrap() != 0 && !Docker.has_build(&of("r4")).await, "{said}");
@@ -145,11 +167,21 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
         let left = cli(&["image", "ls", "--format", "{{.Repository}}:{{.Tag}}", "--filter", &format!("label=sh.roll.code.change=test-{id}")]).await.unwrap();
         assert!(left.lines().all(|i| i == image || i == docker::build_image(&of("r2"))), "only kept builds are left: {left}");
         assert_eq!(left.lines().count(), 2, "{left}");
+        // A build that writes more than a build may is stopped while it runs, and so is one on a
+        // node whose free space is under its floor (here: a floor nothing has).
+        let (of6, dockerfile) = (of("r6"), scratch.path().join("Dockerfile.r6"));
+        std::fs::write(&dockerfile, format!("FROM {BASE}\nRUN dd if=/dev/zero of=/big bs=1M count=200 && sleep 40\n")).unwrap();
+        let b = code_preview::ImageBuild { of: &of6, builder: Some(&builder), context: &context, dockerfile: &dockerfile, args: &args, closed: true, timeout: Duration::from_secs(180), max_bytes: 1 << 30 };
+        let wrote = builders.guard(Some(&builder), Docker.build_image(&b, Arc::new(parking_lot::Mutex::new(docker::Tail::new(4096)))), || false).await.unwrap_err().to_string();
+        assert!(wrote.contains("it wrote more than the 64 MiB an image build may"), "{wrote}");
+        let full = Builders::new(Config { disk_floor: u64::MAX, ..config("builds") });
+        let low = full.guard(Some(&builder), async { tokio::time::sleep(Duration::from_secs(20)).await; Ok(0) }, || false).await.unwrap_err().to_string();
+        assert!(low.contains("under the") && low.contains("an image build may leave"), "{low}");
         builders.stop(&builder).await;
-        assert!(cli(&["inspect", "-f", "{{.Id}}", &container]).await.is_err(), "the builder goes with its build");
+        assert!(cli(&["inspect", "-f", "{{.Id}}", &container]).await.is_err() && cli(&["network", "inspect", "-f", "{{.Id}}", &network]).await.is_err(), "the builder and its network go with its build");
     };
     let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
-    for revision in ["r1", "r2", "r3", "r4", "r5"] {
+    for revision in ["r1", "r2", "r3", "r4", "r5", "r6"] {
         Docker.remove_build(&docker::build_image(&of(revision))).await;
     }
     builders.remove_all().await;

@@ -515,6 +515,11 @@ impl Runtime {
             cpus: cfg.builder_cpus,
             cache_gb: 5,
             free_disk_min: cfg.build_free_disk_min_bytes,
+            // A running build is stopped once half of that is gone, or once it has written
+            // twice what its image may be (its layers, and as much again in the stages before).
+            disk_floor: cfg.build_free_disk_min_bytes / 2,
+            build_disk_max: cfg.dockerfile_image_max_bytes.saturating_mul(2),
+            usage_every: Duration::from_secs(10),
         });
         Arc::new_cyclic(|me| Runtime {
             domains: Mutex::new((None, Arc::new(std::collections::HashSet::new()))),
@@ -1306,21 +1311,8 @@ impl Runtime {
             timeout: self.cfg.build_timeout,
             max_bytes: self.cfg.dockerfile_image_max_bytes.min(self.cfg.images_max_bytes),
         };
-        let ran = {
-            let build = self.iso.build_image(&b, tail);
-            tokio::pin!(build);
-            loop {
-                tokio::select! {
-                    code = &mut build => break code,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                        // A stop (a sleep, a new deploy) isn't held behind a whole build.
-                        if live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
-                            break Err(anyhow::anyhow!("stopped while building"));
-                        }
-                    }
-                }
-            }
-        };
+        // Stopped by a stop (a sleep, a new deploy), or by what it writes ([`Builders::guard`]).
+        let ran = self.image_builders.guard(builder.as_ref(), self.iso.build_image(&b, tail), || live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops).await;
         // The builder goes with its build, whatever happened; its cache stays.
         if let Some(builder) = &builder {
             self.image_builders.stop(builder).await;
