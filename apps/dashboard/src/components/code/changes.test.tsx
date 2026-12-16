@@ -261,14 +261,16 @@ describe("CodeChange: the conversation's timeline", () => {
     const sessions = vi.spyOn(viewerBots, "sessions").mockResolvedValue([]);
     api.change.mockResolvedValue(change({ revision: 2 }));
     api.revisions.mockResolvedValue([
-      { revision: 2, base: "cs_base000000", head: "cs_head000000", created_at: T0 + 200 },
+      { revision: 2, base: "cs_base000000", head: "cs_head000000", created_at: T0 + 200, by: { name: "grace", agent: false } },
       { revision: 1, base: "cs_base000000", head: "cs_one", created_at: T0 },
     ]);
     api.reviews.mockResolvedValue([review({ reviewer: user("ada"), verdict: "request_changes", revision: 1, created_at: T0 + 100 })]);
     api.compareTrees.mockResolvedValue({ base: "cs_one", head: "cs_head000000", merge_base: null, merge_base_missing: null, behind: 0, changesets: [], changesets_truncated: false, files: [fileDiff({ path: "src/pushed.ts" })], files_total: 1, files_truncated: false });
     const { u } = await openChange();
     const conv = screen.getByRole("region", { name: "Conversation" });
-    const push = await within(conv).findByText(/Revision 2 pushed/);
+    // Who pushed it, by name.
+    const push = await within(conv).findByText(/pushed revision 2/);
+    expect(push.closest("div")).toHaveTextContent(/^grace pushed revision 2/);
     const asked = within(conv).getByText(/requested changes/);
     // The review came before the push.
     expect(asked.compareDocumentPosition(push) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
