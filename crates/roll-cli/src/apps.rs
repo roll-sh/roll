@@ -4460,9 +4460,15 @@ pub enum DataCmd {
     },
     /// One read in a MySQL or MongoDB template service's live instance (the dashboard's Data tab),
     /// read-only: MySQL takes one statement that reads; MongoDB JSON, `{"find": "users",
-    /// "filter": {...}}` or `{"aggregate": "users", "pipeline": [...]}`. Prints the columns and
+    /// "filter": {...}}` or `{"aggregate": "users", "pipeline": [...]}`. With `--pg <ref>`, SQL on
+    /// a roll Postgres the service links, as a role that can only read. Prints the columns and
     /// rows tab-separated (NULL for a null), and on stderr what was cut.
     Query {
+        /// A roll Postgres the service links (its ref, `roll apps links`) instead of its template
+        /// database: SQL run read-only through roll Postgres' own query route, as you.
+        #[arg(long, value_name = "REF")]
+        pg: Option<String>,
+
         /// The statement, or the MongoDB query as JSON.
         #[arg(required_unless_present = "saved", conflicts_with = "saved")]
         query: Option<String>,
@@ -4480,18 +4486,29 @@ pub enum DataCmd {
         #[arg(long)]
         csv: bool,
     },
-    /// A template service's saved queries (the Data tab's): id, name, version and text,
-    /// tab-separated; or one's earlier versions.
+    /// A template service's saved queries (the Data tab's), or a linked Postgres' (`--pg`): id,
+    /// name, version and text, tab-separated; or one's earlier versions.
     Saved {
         #[command(subcommand)]
         cmd: Option<SavedCmd>,
+        /// A roll Postgres the service links (its ref, `roll apps links`) instead of its template
+        /// database: SQL run read-only through roll Postgres' own query route, as you.
+        #[arg(long, value_name = "REF")]
+        pg: Option<String>,
+
         #[command(flatten)]
         target: Target,
     },
     /// Your own last 50 queries in a template service's environment (the Data tab's Recent, kept
-    /// when you run one as yourself: signed in with `roll login`): when, rows (or failed), ms and
-    /// text, tab-separated, newest first. No one else's, an admin's either.
+    /// when you run one as yourself: signed in with `roll login`), or on a linked Postgres
+    /// (`--pg`): when, rows (or failed), ms and text, tab-separated, newest first. No one else's,
+    /// an admin's either.
     History {
+        /// A roll Postgres the service links (its ref, `roll apps links`) instead of its template
+        /// database: SQL run read-only through roll Postgres' own query route, as you.
+        #[arg(long, value_name = "REF")]
+        pg: Option<String>,
+
         /// Delete your history there instead.
         #[arg(long)]
         clear: bool,
@@ -4599,6 +4616,11 @@ async fn csv_download(mut res: reqwest::Response) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `?source=pg:<ref>` for `--pg <ref>`, else nothing (the template database).
+fn source_query(pg: &Option<String>) -> String {
+    pg.as_deref().map(|r| format!("?source={}", enc(&format!("pg:{r}")))).unwrap_or_default()
+}
+
 /// `roll apps data saved versions|show-version|restore`.
 async fn saved_versions(api: &Api, cmd: SavedCmd, json_out: bool) -> anyhow::Result<()> {
     let when = |v: &Value| v.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
@@ -4656,9 +4678,9 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             return Ok(());
         }
         DataCmd::Saved { cmd: Some(cmd), .. } => return saved_versions(api, cmd, json_out).await,
-        DataCmd::Saved { cmd: None, target } => {
+        DataCmd::Saved { cmd: None, target, pg } => {
             let svc = service(api, &target).await?;
-            let l = api.get(&format!("{}/template/queries", env_path(&svc, &target.env))).await?;
+            let l = api.get(&format!("{}/template/queries{}", env_path(&svc, &target.env), source_query(&pg))).await?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&l)?);
                 return Ok(());
@@ -4668,9 +4690,9 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        DataCmd::History { clear, target } => {
+        DataCmd::History { clear, target, pg } => {
             let svc = service(api, &target).await?;
-            let path = format!("{}/template/history", env_path(&svc, &target.env));
+            let path = format!("{}/template/history{}", env_path(&svc, &target.env), source_query(&pg));
             if clear {
                 let d = api.call(reqwest::Method::DELETE, &path, None).await?;
                 if json_out {
@@ -4727,13 +4749,16 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        DataCmd::Query { query, saved, target, limit, csv } => {
+        DataCmd::Query { query, saved, target, limit, csv, pg } => {
             let svc = service(api, &target).await?;
             let path = format!("{}/template/query", env_path(&svc, &target.env));
             let mut body = match saved {
                 Some(id) => json!({ "saved": id }),
                 None => json!({ "query": query }),
             };
+            if let Some(r) = &pg {
+                body["source"] = json!(format!("pg:{r}"));
+            }
             if csv {
                 body["format"] = json!("csv");
                 if let Some(l) = limit {
