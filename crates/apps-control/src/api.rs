@@ -34,7 +34,7 @@ impl IntoResponse for Error {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Error::Forbidden(_) | Error::StepUpRequired(_) => StatusCode::FORBIDDEN,
+            Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) => StatusCode::FORBIDDEN,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::TooSoon(..) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -47,6 +47,7 @@ impl IntoResponse for Error {
         match &self {
             Error::Refused(code, _) => body["code"] = json!(code.as_str()),
             Error::StepUpRequired(_) => body["code"] = json!("step_up_required"),
+            Error::NotAPerson(_) => body["code"] = json!(roll_auth::person_only::CODE),
             _ => {}
         }
         let mut r = (status, Json(body)).into_response();
@@ -891,9 +892,10 @@ fn download_stale(d: crate::template_stream::Download, f: crate::template_data::
 }
 
 /// Whose history `…/template/history` is: the signed-in person, or the one whose own token it is,
-/// never a name in the request (an admin reads only their own). Anyone else keeps none: 400.
+/// never a name in the request (an admin reads only their own). Anyone else keeps none: 403
+/// `not_a_person`, as rolld's gate answers a grant with no person first (the catalogue's row).
 fn history_person(ext: &Extensions) -> Result<String, Error> {
-    opener(ext).ok_or_else(|| Error::BadRequest("no person: …/template/history is a person's own recent queries (sign in, or use your own token); a token of no one's keeps none".into()))
+    opener(ext).ok_or(Error::NotAPerson(roll_auth::person_only::QUERY_HISTORY))
 }
 
 /// `GET …/template/history`: the caller's own last runs in the environment, newest first, with

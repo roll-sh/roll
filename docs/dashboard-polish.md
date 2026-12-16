@@ -2736,6 +2736,25 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   gaps, find and Viewed with it. The pages hand the viewer the old side's revision (`DiffAt.base`: a
   pull request's merge base, a changeset's parent, a compare's base).
 
+## The thirty-second review's fixes (#2875)
+
+- SECURITY: changing a comment on a diff's lines (#2863) took its owner from the caller's
+  `X-Roll-Agent` header, which names an agent to post as: a reader of a public repo could rewrite
+  or delete any agent's or bot's comment (and plant a suggestion under its name). Whose a comment is
+  now comes from the credential alone (`Code::own_reviewer`: a bound agent's token, a bot, a person,
+  an app), never a header; a test plants one with the header and is refused.
+- An edit marks the comment outside when its author can't push now (MCP's lockdown withholds it). A
+  delete blanks the comment's text (a pasted secret goes with it) and resolves its thread when no
+  comment is left, in one write; a thread whose comments are all gone holds no "resolve
+  conversations" rule (`count_unresolved` counts threads with a comment). Reactions on a deleted
+  comment aren't listed.
+- A comment on the host too (`mirrored`, now said) shows no pencil or bin. Applying a suggestion
+  sends when it was read (`seen`): one edited since isn't applied (409).
+- Load diff: a file over the server's limit that's binary says so (it was diffed as text), the
+  header counts what it shows, a loaded diff is kept with the revisions it was read at, a change of
+  only the last newline is said, and past 20,000 changed lines the file's own page is the way.
+- An address's revisions on a pull request with one revision are dropped (its line link kept).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
