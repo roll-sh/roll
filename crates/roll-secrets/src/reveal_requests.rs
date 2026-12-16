@@ -3,7 +3,9 @@
 //! on another person's approval. The person opens a reveal request naming a folder and its keys
 //! (or every key in it and below), someone who may approve the environment's changes approves it,
 //! and the person's next call that reveals any of them uses it up: one call, within
-//! [`USE_MS`] of the approval.
+//! [`USE_MS`] of the approval, by the session or token that opened it (a request opened in their
+//! session is never spent by a token of theirs, nor one a token opened by another), and never a
+//! call through roll's MCP server: an approval lets a person look, not their agent.
 //!
 //! Who waits: a person, through their session, an admin account's session, or a token of theirs
 //! (one they made, `roll login`'s connection), as step-up's maker rules count a person's token as
@@ -150,11 +152,19 @@ impl RevealGate {
     /// [`RevealGate::pass`] of `key` (or the folder) at `path` (or the whole environment) of `env`.
     pub(crate) fn pass_at(&self, caller: &Caller, project: &str, env: &str, path: Option<&str>, key: Option<&str>) -> Result<()> {
         let Some(env_id) = self.gated(project, env)? else { return Ok(()) };
+        // An agent's tool call never spends a person's approval, whoever's session or token it rides.
+        if caller.through_mcp_server() {
+            return Err(Error::RevealApprovalRequired(format!(
+                "revealing {} in {env} needs another person's approval ({env}'s protection asks for approved reveals), and a call through roll's MCP server never uses one: a person asks for this in the dashboard and reveals it there: tell the user",
+                what(path, key)
+            )));
+        }
         let now = self.db.now_ms()?;
+        // Only what this session or token asked for: a request is spent by whoever opened it.
         let rows: Vec<(String, String, Option<String>, String)> = self.db.read(|c| {
             c.query(
-                "SELECT id, path, keys, state FROM reveal_requests WHERE env_id = ? AND person = ? AND state IN ('approved', 'used') AND decided_at > ? ORDER BY decided_at",
-                params![env_id, self.person, now - USE_MS],
+                "SELECT id, path, keys, state FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND state IN ('approved', 'used') AND decided_at > ? ORDER BY decided_at",
+                params![env_id, self.person, caller.did(), now - USE_MS],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
         })?;

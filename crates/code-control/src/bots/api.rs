@@ -1168,6 +1168,11 @@ async fn show(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
 
 pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(p): Body) -> Result<(StatusCode, Json<Value>)> {
     let target = bot_or_404(&code, &member_owner(&code, &caller, &owner)?, &handle)?;
+    // Instructions have their own route: the one the flow guard holds after outside text
+    // (`mcp_flow::HELD`), and a revision each.
+    if p.get("instructions").is_some() {
+        return Err(Error::Invalid(format!("instructions change with PUT /v1/code/agents/{owner}/bots/{handle}/instructions (set_bot_instructions), not here")));
+    }
     let fields: Vec<String> = p.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
     // A bot asks for another to lead; the person says yes (§4.4).
     if let Some(me) = caller.bot()

@@ -981,6 +981,11 @@ impl Caller {
         self.session && !self.mcp
     }
 
+    /// Whether it's a tool call through roll's MCP server ([`ThroughMcp`]).
+    pub(crate) fn through_mcp_server(&self) -> bool {
+        self.mcp
+    }
+
     /// This caller as a tool call through roll's MCP server made it ([`ThroughMcp`]).
     pub(crate) fn through_mcp(mut self) -> Caller {
         self.mcp = true;

@@ -10065,7 +10065,11 @@ reads any key there alone.
   3. The person's next call that reveals what it names **uses it up**: the call's reveal checks
      and every value it hands out count it, and the next call needs a new approval. An approval
      waits an hour for that call, then it's `expired`. Once is the safer choice: a window would let
-     a request for one look become an afternoon's reading.
+     a request for one look become an afternoon's reading. Only what opened the request spends it:
+     one opened in their session is spent by their session, one a token of theirs opened by that
+     token. **Never a call through roll's MCP server**, whatever session or token it rides: an
+     approval lets a person look, not their agent, which gets 403 `reveal_approval_required` saying
+     a person asks for this in the dashboard.
   4. Every step is an audit row: `reveal_request.open`, `reveal_request.approve` or `.deny`, and
      `reveal_request.use` beside the reveal's own row; key names only, never a value or a reason.
 - **Turning it on or off** is part of the protection: what setting the protection takes (a standing
