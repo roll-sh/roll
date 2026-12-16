@@ -1237,7 +1237,7 @@ fn every_tool() -> Vec<Value> {
             &["change", "lane"],
             false,
         ),
-        tool("close_change", "Close a change", "Close a change without landing it. It can't be reopened: make a new change to try again.", json!({ "change": change }), &["change"], false),
+        tool("close_change", "Close a change", "Close a change without landing it. A writer can reopen it from its page while its branch has no other open change.", json!({ "change": change }), &["change"], false),
         tool(
             "report_check",
             "Report a check on a change",

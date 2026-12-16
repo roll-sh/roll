@@ -2308,6 +2308,8 @@ export function createCodeApi(
     setCiRunnerFallback: (repo: string, fallback: boolean) => call<RepoRunners>("PATCH", `${rp(repo)}/ci/runners`, { fallback }),
     audit: (repo: string) => call<AuditEntry[]>("GET", `${rp(repo)}/audit`),
     closeChange: (id: string) => call<Change>("POST", `${ch(id)}/close`),
+    /** A closed change open again (writers; 409 when its branch has another open change). */
+    reopenChange: (id: string) => call<Change>("POST", `${ch(id)}/reopen`),
     reportCheck: (id: string, check: { name: string; status: CheckStatus; url?: string; summary?: string }) =>
       call<Change>("POST", `${ch(id)}/checks`, check),
     createPreview: (id: string) => call<Change>("POST", `${ch(id)}/preview`),
