@@ -245,7 +245,7 @@ impl std::fmt::Debug for RevealGate {
 /// person does `what` themselves.
 fn mcp_refusal(what: &str, env: &str) -> Error {
     Error::RevealApprovalRequired(format!(
-        "{what} needs another person's approval ({env}'s protection asks for approved reveals), and a call through roll's MCP server never uses one: a person asks for this in the dashboard and does it there: tell the user"
+        "{what} needs another person's approval ({env}'s protection asks for approved reveals), and a call through roll's MCP server never uses one: tell the user; they ask for it themselves, in the dashboard or with `roll secrets reveal-requests open` from their own terminal, and do it there"
     ))
 }
 

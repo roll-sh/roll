@@ -10099,7 +10099,8 @@ reads any key there alone.
      only by that token (`by` says which). **Never by a call through roll's MCP server**, whatever
      session or token it rides: an approval lets a person look, not their agent, so where the
      environment asks, an agent's reveal (or a lasting registration) is 403
-     `reveal_approval_required` saying a person asks for it in the dashboard.
+     `reveal_approval_required` telling the agent to tell its person, who asks for it themselves, in the
+     dashboard or with `roll secrets reveal-requests open` from their own terminal.
   2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
      or with none named its admins and owners; never the requester; names and the reason, never a
      value; the mail names who asked, through which token if one). One of them approves or denies
