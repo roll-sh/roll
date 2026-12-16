@@ -1993,6 +1993,7 @@ impl Secrets {
     /// change; a managed link gets its own credential in `to`.
     pub fn promote(&self, project: &str, to: &str, from: &str, p: Promote, caller: &Caller) -> Result<Applied> {
         let path = names::path(p.path.as_deref().unwrap_or("/"))?;
+        self.no_gated_copy(project, from, to, caller)?;
         caller.need(Action::Reveal, &Scope::at(project, from, &path))?;
         caller.need(Action::Write, &Scope::at(project, to, &path))?;
         if from == to {
@@ -2027,11 +2028,25 @@ impl Secrets {
         self.commit_with(project, to, items, &versions, Via::Promote, &message, None, false, caller)
     }
 
+    /// A person whose reveals wait in `from` (docs/secrets.md, "Approved reveals") never copies its
+    /// values into `to` where they wouldn't: there they'd read them alone, as often as they liked.
+    /// Into another environment that asks, the promote uses an approval as any reveal does; the
+    /// deployment's operator token, which waits on no one, still may.
+    fn no_gated_copy(&self, project: &str, from: &str, to: &str, caller: &Caller) -> Result<()> {
+        let Some(g) = caller.reveal_gate() else { return Ok(()) };
+        if g.asks(project, from)? && !g.asks(project, to)? {
+            return Err(Error::Forbidden(format!("{from} asks another person to approve each reveal you make there, and {to} doesn't: promoting {from}'s values into {to} would let you read them there without one. Promote into an environment that asks too, or have the deployment's operator do it")));
+        }
+        Ok(())
+    }
+
     /// What [`Self::promote`] would do, checked as it is, writing nothing: each key it would add or
     /// change with its fingerprints, and why a key is probably meant to differ.
     pub fn promote_plan(&self, project: &str, to: &str, from: &str, p: &Promote, caller: &Caller) -> Result<PromotePlan> {
         let path = names::path(p.path.as_deref().unwrap_or("/"))?;
-        caller.need(Action::Reveal, &Scope::at(project, from, &path))?;
+        self.no_gated_copy(project, from, to, caller)?;
+        // Fingerprints only: an approved reveal is asked (the promote itself uses it), never used.
+        caller.need_unspent(Action::Reveal, &Scope::at(project, from, &path))?;
         caller.need(Action::Write, &Scope::at(project, to, &path))?;
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));

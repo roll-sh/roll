@@ -423,7 +423,7 @@ impl Secrets {
             // Its rule is the gateway's own (gateways::rule), whatever the identity's scope says.
             Some(_) if n.environments.is_some() || n.paths.is_some() || !n.actions.is_empty() => return Err(bad("an identity that logs a gateway in has no environments, paths or actions")),
             Some(_) => (None, None, vec![]),
-            None => crate::caller::scope(project, n.environments, n.paths, n.actions, caller)?,
+            None => crate::caller::scope(project, &name, n.environments, n.paths, n.actions, caller)?,
         };
         self.project(project)?;
         let now = self.db.now_ms()?;
@@ -595,7 +595,10 @@ impl Secrets {
             let (i, _, jwks) = found.ok_or_else(|| Error::NotFound(format!("no identity {id}")))?;
             self.admit_identity(project, i.kind, i.issuer, i.audience, i.subject, &i.claims, jwks, i.ttl_minutes).map_err(|e| bad(format!("{} can't be enabled: {e}; make it again", i.name)))?;
             if i.created_by.is_empty() && i.gateway.is_none() {
-                crate::caller::scope(project, i.environments, i.paths, i.actions, caller)?;
+                crate::caller::scope(project, &i.name, i.environments, i.paths, i.actions, caller)?;
+            } else if i.gateway.is_none() {
+                // Enabled again, it reveals as its maker once more: lasting access, as making it.
+                crate::caller::identity_lasting(project, &i.name, &i.environments, &i.paths, &i.actions, caller)?;
             }
         }
         let now = self.db.now_ms()?;

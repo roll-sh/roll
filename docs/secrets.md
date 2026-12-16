@@ -6136,7 +6136,9 @@ roll completions bash|zsh|fish|powershell
   - **A refused token ends it.** A 401 (the token revoked, suspended or unknown), or a 403 saying
     it was revoked or expired, from a poll, a read or a lease's renewal stops the command (its
     group) and roll exits non-zero, saying the token was refused: the process it fed doesn't
-    outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
+    outlive it. So does a 403 `reveal_approval_required`: where a person's reveals wait on another
+    person's approval ("Approved reveals"), an approval pays for one read, so a person's watch there
+    stops at the first change after it, and says so when it starts. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
     trying. `roll secrets render --watch` does the same, its file left as it was.
   - **Dynamic credentials end with what used them.** Each lease is renewed at two thirds of the
     life it has left, and a renewal that got no answer, a 429 or a 5xx is tried again with a
@@ -10031,12 +10033,38 @@ person in front of writes and of tokens; without this, a person whose role may r
 reads any key there alone.
 
 - **What waits:** every reveal there (a value, a folder's values, a version's, a TOTP code, a
-  resolve, a diff, a change request's values, a promote or rollback that reads it, a share made from
-  it, a sync made to push it, a workload identity's rules that reveal there), and every value that
-  lives there and reaches a reveal elsewhere (an import, an ephemeral environment's base, a
-  reference, another project's share): it's asked where the value lives. A backup, or a rule over
-  every environment, of a project with such an environment is refused outright (no request covers a
-  whole project): the deployment's operator token makes those, or the rule names the environments.
+  resolve, a diff, a change request's values and the value a move carries from its source, a
+  promote or rollback that reads it, a share made from it, and what roll apps shows of a service's
+  values: `…/variables/values`, a shell, a job's output), and every value that lives there and
+  reaches a reveal elsewhere (an import, an ephemeral environment's base, a reference, another
+  project's share): it's asked where the value lives. A backup of a project with such an
+  environment is refused outright (no request covers a whole project): the deployment's operator
+  token makes those.
+- **Lasting access waits on its own kind of approval.** A registration that reads the environment
+  as its maker later is lasting access, which **a look approval never pays for**: a sync made,
+  edited or resumed (whatever its kind), a `roll://` reference bound for a product (roll apps, roll
+  MCP's gateway…), a workload identity's rule that reveals there (made, enabled again, or brought
+  back by a restore; the rule's own folders are what's asked), hosts a key is bound to, a folder
+  shared with another project, and a gateway (in each environment that asks). It answers 403
+  `lasting_approval_required`, carrying the registration as `lasting: {registration, name,
+  environment, paths, keys?, to}` (names and places, never a credential). The person opens a
+  **lasting** request with it as it is: `POST …/reveal-requests {"kind": "lasting", "lasting": …,
+  reason}` (`roll secrets -e production reveal-requests open --lasting '<it>' --reason …`, or the
+  dashboard). The approver sees what it is in roll's words (`what`: "a github sync pushes
+  production:/ to acme/web until it's removed", "workload identity ci may read, reveal
+  production:/api until it's removed"), made from the definition, not from anything the person
+  wrote. The approval is bound to that definition by a digest computed the same way when it's
+  opened and when the registration is made again: one approval pays for exactly that registration,
+  once, within the hour. A look approval never stands in for it, nor it for a look. A rule over
+  every environment needs one in each environment that asks. Registrations made before the
+  protection was turned on **keep running**: turning it on revokes nothing (its audit row counts
+  them: "reveal approval on (3 registrations made before it keep running)"); remove the ones you
+  don't want.
+- **Copies out of it.** A person whose reveals wait there can't promote its values into an
+  environment that doesn't ask (403): they'd read them there alone. Into another environment that
+  asks, the promote uses an approval as any reveal does; its plan (`dry_run`) shows
+  fingerprints only, so it asks that one covers it and uses none. The deployment's operator token
+  still promotes anywhere.
 - **Who waits:** a person, through their session (a member's, or an admin account's), or a token of
   theirs (`rlt_…` they made, `roll login`'s connection): their token acts as them, as step-up's
   maker rules count it. **Never a machine**, which can't wait on anyone: roll's runtimes (roll apps'
@@ -10053,10 +10081,13 @@ reads any key there alone.
      It names a folder (`/` by default) and its keys, or with no `keys` every key in the folder and
      the folders under it (what a folder's values, `roll run`, need). Only what they may reveal
      already: an approval never widens their access (403 otherwise). At most 10 waiting per person
-     and environment; each waits a day, then it's `expired`.
+     and environment; each waits a day, then it's `expired`. It's bound to the credential that
+     asked: one asked from a session is used only by that person's sessions, one asked by a token
+     only by that token (`by` says which).
   2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
      or with none named its admins and owners; never the requester; names and the reason, never a
-     value). One of them approves or denies it: `POST …/reveal-requests/{id}/approve|deny {note?}`
+     value; the mail names who asked, through which token if one). One of them approves or denies
+     it: `POST …/reveal-requests/{id}/approve|deny {note?}`
      (`roll secrets -e production reveal-requests approve ID`), an admin of its folder on their standing role
      (an elevation never decides for others) named by the environment's approvers or a folder
      policy covering it, from their own signed-in session or the operator's token (403
@@ -10065,13 +10096,24 @@ reads any key there alone.
   3. The person's next call that reveals what it names **uses it up**: the call's reveal checks
      and every value it hands out count it, and the next call needs a new approval. An approval
      waits an hour for that call, then it's `expired`. Once is the safer choice: a window would let
-     a request for one look become an afternoon's reading.
+     a request for one look become an afternoon's reading. It's used last, once the call has
+     values to hand out: a call refused for anything else (429 over the read quota, a sensitive
+     key, a missing one) leaves it unused, and so does a check that hands nothing out (a 304, a
+     delta read with nothing new). Where several cover one reveal, the narrowest goes first (named
+     keys before a folder, a deeper folder before a shallower one), and one this call already used
+     before any. roll apps asks once per request, so one approval covers its whole answer
+     (`…/variables/values` reads the service's folder, the environment's root and what its
+     references reach). In a read region using one is a write, so the request is served at home.
+     `roll run --watch` says at start that it stops at the next change: each read needs its own
+     approval.
   4. Every step is an audit row: `reveal_request.open`, `reveal_request.approve` or `.deny`, and
      `reveal_request.use` beside the reveal's own row; key names only, never a value or a reason.
 - **Turning it on or off** is part of the protection: what setting the protection takes (a standing
   admin's signed-in session, or the operator), audited as `environment.policy` ("reveal approval
-  on" or "off"). Turning it off, or unprotecting while it's on, also asks a recent sign-in where
-  step-up is asked ("Step-up"). Unprotecting ends it; a restore brings it back with the protection.
+  on" or "off"). Turning it off, or unprotecting while it's on, always asks a recent sign-in (403
+  `step_up_required` for a stale session, whether or not step-up is on there), and the
+  environment's approvers are mailed at once, through the same queue as requests' mails.
+  Unprotecting ends it; a restore brings it back with the protection.
   `Environment.reveal_approval` says whether it's asked there now.
 - Why per environment and not per key: an environment's protection is already where who-decides
   lives (approvers, bypass, step-up), and it's set only by a standing admin's own session. A key's
@@ -10577,7 +10619,8 @@ Bodies are JSON and every error is `{"error": string, "code"?: string}`. A signe
 hasn't confirmed it's them lately gets 403 `step_up_required` from any route below that reveals,
 backs up, bypasses, purges or deletes where an environment asks for it ("Step-up"), and a person
 whose reveal waits on an approval gets 403 `reveal_approval_required` from any route below that
-reveals there ("Approved reveals"). Paths below are under
+reveals there, and 403 `lasting_approval_required` (with `lasting`, the registration to ask for)
+from one that registers lasting access there ("Approved reveals"). Paths below are under
 `/v1/secrets/projects/{project}`. `{env}` is an environment slug, `{key}` a secret key, and the folder
 is the `path` query parameter (default `/`). `{project}` is a workspace project id; a project that
 isn't in the workspace is 404.
@@ -10658,7 +10701,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used` or `expired`) ("Approved reveals") |
-| `POST /environments/{env}/reveal-requests` | `{path?, keys?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `keys` 1–100, absent for every key in the folder and under it; `reason` 1–500 characters; its approvers mailed) |
+| `POST /environments/{env}/reveal-requests` | `{kind?, path?, keys?, lasting?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `kind` `look` (default: `path`, `keys` 1–100, absent for every key in the folder and under it) or `lasting` (`lasting` as a `lasting_approval_required` answer gave it, in this environment; no `path` or `keys`); `reason` 1–500 characters; its approvers mailed) |
 | `GET /environments/{env}/reveal-requests/{id}` | | `RevealRequest` (its person, or an admin of its folder; 404 to anyone else) |
 | `POST /environments/{env}/reveal-requests/{id}/approve` | `{note?}` | `RevealRequest` (an approver of the environment's changes who's an admin of its folder on their standing role, from their signed-in session or the operator: 403 `needs_session` for a token or a call through roll MCP, 403 for its own person; 409 unless it's `open`) |
 | `POST /environments/{env}/reveal-requests/{id}/deny` | `{note?}` | `RevealRequest` (as `…/approve`) |
@@ -10876,7 +10919,8 @@ type Environment = {
   branches?: Branch[]; // an ephemeral one's branched resources (absent: none)
   step_up: boolean; reveal_approval: boolean; // a session's recent sign-in asked ("Step-up"); people's reveals wait on an approval ("Approved reveals")
 };
-type RevealRequest = { id: string; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; reason: string; by: string; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
+type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway"; name: string; environment: string; paths: string[]; keys?: string[]; to: string }; // what a lasting approval is for; never a credential
+type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
 type Branch = { kind: string; parent: string }; // a resource a preview branched: links to it aren't followed
 type Linked = { name: string; kind: string; ref: string }; // a linked key and what it links (Values.links)
 type Followed = { name: string; kind: string; parent: string; field: string }; // a key left out for roll previews to set from its branch
