@@ -1469,10 +1469,10 @@ async fn apps_shows_a_staging_reference_to_production_only_to_who_may_reveal_pro
 }
 
 /// roll apps shows a person a service's values from an environment that asks for approved reveals
-/// (docs/secrets.md, "Approved reveals") only as roll secrets would: her token's
-/// `…/variables/values` is 403 `reveal_approval_required` until another person approves her reveal
-/// request, then answers once (the service's folder and the root under one approval), and asks
-/// again after.
+/// (docs/secrets.md, "Approved reveals") only as roll secrets would: an admin account's session
+/// (a person, who waits; roll apps is the admins' for now) gets 403 `reveal_approval_required` from
+/// `…/variables/values` until another person approves her reveal request, then the values once
+/// (the service's folder and the root under one approval), and the refusal again after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn apps_shows_a_gated_persons_values_only_under_an_approval_used_once() {
     const DASHBOARD: &str = "https://roll.sh";
@@ -1483,25 +1483,10 @@ async fn apps_shows_a_gated_persons_values_only_under_an_approval_used_once() {
     let cookie = sign_in(&r, &outbox).await;
     let session = r.http.get(format!("{}/v1/accounts/session", r.api)).header("cookie", &cookie).send().await.unwrap().json::<Value>().await.unwrap();
     let csrf = session["csrf"].as_str().unwrap().to_string();
-    let as_ada = |path: &str, body: Value| {
-        let req = r.http.post(format!("{}{path}", r.api)).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf).json(&body);
-        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
-    };
-    let project = as_ada("/v1/workspace/projects", json!({ "name": "shop" })).await["id"].as_str().unwrap().to_string();
-    let rules = json!([
-        { "product": "secrets", "resources": [{ "project": project }], "actions": { "read": "allow", "reveal": "allow" } },
-        { "product": "apps", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } },
-    ]);
-    let token = as_ada("/v1/access/tokens", json!({ "name": "ada-cli", "rules": rules })).await["token"].as_str().expect("her token").to_string();
-    let secrets = format!("/v1/secrets/projects/{project}/environments/production");
-    let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await;
-    let id = svc["id"].as_str().unwrap().to_string();
-    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{id}/environments/production"), Some(json!({}))).await;
-    r.call(reqwest::Method::PUT, &format!("{secrets}/secrets/DB_PASSWORD"), Some(json!({ "value": "fake-production-password" }))).await;
-    r.call(reqwest::Method::PUT, &format!("{secrets}/secrets/WEB_KEY?path=/services/{id}"), Some(json!({ "value": "fake-web-key" }))).await;
-    r.call(reqwest::Method::PUT, &format!("{secrets}/policy"), Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
-    let as_token = |method: reqwest::Method, path: String, body: Option<Value>| {
-        let mut rb = r.http.request(method, format!("{}{path}", r.api)).bearer_auth(&token);
+    let her = session["user"]["id"].as_str().expect("her id");
+    r.call(reqwest::Method::PATCH, &format!("/v1/accounts/users/{her}"), Some(json!({ "admin": true }))).await;
+    let as_ada = |method: reqwest::Method, path: String, body: Option<Value>| {
+        let mut rb = r.http.request(method, format!("{}{path}", r.api)).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf);
         if let Some(b) = body {
             rb = rb.json(&b);
         }
@@ -1510,20 +1495,28 @@ async fn apps_shows_a_gated_persons_values_only_under_an_approval_used_once() {
             (a.status().as_u16(), a.json::<Value>().await.unwrap_or_default())
         }
     };
+    let project = Project::new(&r).await.id;
+    let secrets = format!("/v1/secrets/projects/{project}/environments/production");
+    let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{id}/environments/production"), Some(json!({}))).await;
+    r.call(reqwest::Method::PUT, &format!("{secrets}/secrets/DB_PASSWORD"), Some(json!({ "value": "fake-production-password" }))).await;
+    r.call(reqwest::Method::PUT, &format!("{secrets}/secrets/WEB_KEY?path=/services/{id}"), Some(json!({ "value": "fake-web-key" }))).await;
+    r.call(reqwest::Method::PUT, &format!("{secrets}/policy"), Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
     let values = format!("/v1/apps/services/{id}/environments/production/variables/values");
     let refused = |(s, v): (u16, Value)| {
         assert_eq!((s, v["code"].as_str()), (403, Some("reveal_approval_required")), "{v}");
         assert!(!v.to_string().contains("fake-"), "never a value: {v}");
     };
-    refused(as_token(reqwest::Method::GET, values.clone(), None).await);
+    refused(as_ada(reqwest::Method::GET, values.clone(), None).await);
 
-    let (s, asked) = as_token(reqwest::Method::POST, format!("{secrets}/reveal-requests"), Some(json!({ "reason": "checking the web service's settings" }))).await;
+    let (s, asked) = as_ada(reqwest::Method::POST, format!("{secrets}/reveal-requests"), Some(json!({ "reason": "checking the web service's settings" }))).await;
     assert_eq!(s, 201, "{asked}");
     let approve = format!("{secrets}/reveal-requests/{}/approve", asked["id"].as_str().unwrap());
     assert_eq!(r.post(&approve, json!({})).await["state"], "approved");
-    let (s, v) = as_token(reqwest::Method::GET, values.clone(), None).await;
+    let (s, v) = as_ada(reqwest::Method::GET, values.clone(), None).await;
     assert_eq!((s, v["DB_PASSWORD"].as_str(), v["WEB_KEY"].as_str()), (200, Some("fake-production-password"), Some("fake-web-key")), "{v}");
-    refused(as_token(reqwest::Method::GET, values, None).await);
+    refused(as_ada(reqwest::Method::GET, values, None).await);
 }
 
 /// roll secrets as apps' env store (docs/apps/README.md): each service reads its environment's root
