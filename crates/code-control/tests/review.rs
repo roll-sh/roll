@@ -360,6 +360,18 @@ async fn threads_suggestions_and_carry_forward() {
     let head = v["change"]["head"].as_str().unwrap();
     let blob = t.a.raw("GET", &format!("/v1/code/repos/acme/api/blob/{head}/b.txt"), None, Some(ROOT)).await.1;
     assert_eq!(String::from_utf8(blob).unwrap(), "1\ntwo\n3\nfour\nfour and a half\nfive\n6\n");
+
+    // On a whole file (GitHub's file comment): line 0, carried while the file is there, no
+    // suggestion to apply; a subject that isn't one is a 400.
+    let (s, whole) = call(&t.a, "POST", &format!("/v1/code/changes/{bid}/threads"), Some(json!({ "path": "b.txt", "subject": "file", "body": "split this file?\n```suggestion\nx\n```" })), Some(ROOT), &[]).await;
+    assert_eq!((s, whole["line"].as_u64(), whole["start_line"].as_u64()), (StatusCode::CREATED, Some(0), Some(0)), "{whole}");
+    let (s, _) = call(&t.a, "POST", &format!("/v1/code/changes/{bid}/threads"), Some(json!({ "path": "b.txt", "subject": "lines", "body": "?" })), Some(ROOT), &[]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = apply(json!([whole["id"]])).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    ok(&t.a, "POST", &format!("/v1/code/changes/{bid}/revise"), Some(json!({ "message": "more", "files": { "b.txt": { "content": "1\n2\n" } } })), Some(ROOT), &[]).await;
+    let carried = ok(&t.a, "GET", &format!("/v1/code/threads/{}", whole["id"].as_str().unwrap()), None, Some(ROOT), &[]).await;
+    assert_eq!((carried["outdated"].as_bool(), carried["line"].as_u64(), carried["revision"].as_i64()), (Some(false), Some(0), Some(revision + 2)), "{carried}");
 }
 
 /// A change too far from the default branch to find its merge base (here a walk of 3 commits):

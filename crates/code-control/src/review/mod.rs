@@ -333,14 +333,30 @@ fn rules_unread() -> Blocker {
     Blocker::new("rules_unread", "couldn't read the review rules (.roll/review.yaml, CODEOWNERS) at the default branch's head: try again in a moment")
 }
 
-/// A thread to open: on `path`, lines `start_line..=line` of `side`.
+/// A thread to open: on `path`, lines `start_line..=line` of `side`, or (`subject: "file"`) the
+/// whole file, kept as line 0.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ThreadInput {
     pub path: String,
+    #[serde(default)]
     pub line: u64,
     pub start_line: Option<u64>,
     pub side: Option<String>,
     pub body: String,
+    /// `"line"` (the default) or `"file"`: a comment on the whole file (GitHub's file comment).
+    #[serde(default)]
+    pub subject: Option<String>,
+}
+
+impl ThreadInput {
+    /// On the whole file rather than lines.
+    pub fn on_file(&self) -> Result<bool> {
+        match self.subject.as_deref() {
+            None | Some("line") => Ok(false),
+            Some("file") => Ok(true),
+            Some(s) => Err(Error::Invalid(format!("subject is line or file, not {s}"))),
+        }
+    }
 }
 
 /// Where a review, thread or comment comes from: `roll` (made in roll, through the API or by
@@ -956,9 +972,9 @@ impl Code {
             "old" | "left" | "LEFT" => "old",
             s => return Err(Error::Invalid(format!("side is new or old, not {s}"))),
         };
-        let end = t.line;
-        let start = t.start_line.unwrap_or(end);
-        if start == 0 || end < start {
+        let file = t.on_file()?;
+        let (start, end) = if file { (0, 0) } else { (t.start_line.unwrap_or(t.line), t.line) };
+        if !file && (start == 0 || end < start) {
             return Err(Error::Invalid("lines are 1-based and start_line ≤ line".into()));
         }
         if t.body.trim().is_empty() {
@@ -978,6 +994,10 @@ impl Code {
                 .read_file(&r.id, &at, path.as_str())
                 .await?
                 .ok_or_else(|| Error::Invalid(format!("{} isn't in the {side} version of the change", path.as_str())))?;
+            // A comment on the whole file needs only the file (a picture's too, as GitHub's).
+            if end == 0 {
+                return Ok((path.as_str().to_string(), 0, 0, c.revision, cs_id(&at)));
+            }
             if file.data.len() as u64 > MAX_THREAD_FILE || code_store::git::is_binary(&file.data) {
                 return Err(Error::Invalid(format!("{} can't have line comments (binary or too large)", path.as_str())));
             }
@@ -1170,6 +1190,9 @@ impl Code {
             if th.side != "new" {
                 return Err(Error::Unprocessable("only suggestions on the change's side of the diff can be applied".into()));
             }
+            if th.line == 0 {
+                return Err(Error::Unprocessable("a comment on the whole file has no lines to change: suggest on lines".into()));
+            }
             if th.outdated || th.revision != c.revision || th.at != c.head {
                 return Err(Error::Conflict("the lines this suggestion is for changed since; suggest again on the current revision".into()));
             }
@@ -1235,6 +1258,12 @@ impl Code {
                 continue;
             };
             let target_id = cs_id(&target);
+            // On the whole file: it goes where the file still is.
+            if t.line == 0 {
+                let there = self.store.entry(&r.id, &target, &t.path)?.is_some_and(|e| !e.is_tree());
+                self.db.move_thread(&t.id, there.then_some((0, 0)), c.revision, if there { &target_id } else { &t.at })?;
+                continue;
+            }
             if target_id == t.at {
                 self.db.move_thread(&t.id, Some((t.start_line, t.line)), c.revision, &t.at)?;
                 continue;

@@ -968,8 +968,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "comment",
             "Comment",
-            "Reply in a thread (thread), or start one on a line of a change (change + path + line).",
-            json!({ "thread": s("Thread id (th_…) to reply in"), "change": change, "path": s("File (new thread)"), "line": int("Line (new thread)"), "start_line": int("First line of a range (new thread)"), "side": json!({ "type": "string", "enum": ["new", "old"] }), "body": s("Comment (markdown; ```suggestion blocks allowed)") }),
+            "Reply in a thread (thread), or start one on a line of a change (change + path + line), or on a whole file (change + path + subject \"file\").",
+            json!({ "thread": s("Thread id (th_…) to reply in"), "change": change, "path": s("File (new thread)"), "line": int("Line (new thread)"), "subject": json!({ "type": "string", "enum": ["line", "file"], "description": "file: on the whole file, no line (new thread)" }), "start_line": int("First line of a range (new thread)"), "side": json!({ "type": "string", "enum": ["new", "old"] }), "body": s("Comment (markdown; ```suggestion blocks allowed)") }),
             &["body"],
             false,
         ),
@@ -2233,7 +2233,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             if let Some(th) = str_arg(args, "thread") {
                 pass(c.post(&format!("/v1/code/threads/{}/comments", seg(th)), json!({ "body": args.get("body") })).await)
             } else if str_arg(args, "change").is_none() {
-                return Err(fail("comment needs a thread to reply in, or a change, path and line"));
+                return Err(fail("comment needs a thread to reply in, or a change, path and line (or subject file)"));
             } else {
                 // A change that doesn't exist (or is malformed) says so.
                 let id = c.change_id(args).await?;
