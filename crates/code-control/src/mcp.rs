@@ -1310,7 +1310,11 @@ fn every_tool() -> Vec<Value> {
             "list_refs",
             "List branches and tags",
             "A repository's refs: each branch's and tag's name, the changeset it points at and its git commit.",
-            json!({ "repo": repo, "at": s("Only the refs at these changesets (cs_… ids, comma-separated, 200 at most)") }),
+            json!({
+                "repo": repo,
+                "at": s("Only the refs at these changesets (cs_… ids, comma-separated, 200 at most)"),
+                "within": s("Only the refs whose name is this path or starts it at a slash (which branch `feature/login/src/a.ts` names)"),
+            }),
             &["repo"],
             true,
         ),
@@ -2489,7 +2493,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "list_refs" => {
             let base = c.repo(args)?;
-            pass(c.get(&format!("{base}/refs{}", query(&[("at", opt(args, "at"))]))).await)
+            pass(c.get(&format!("{base}/refs{}", query(&[("at", opt(args, "at")), ("within", opt(args, "within"))]))).await)
         }
         "list_releases" => {
             let base = c.repo(args)?;
