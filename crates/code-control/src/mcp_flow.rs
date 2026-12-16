@@ -16,8 +16,10 @@
 //!   public (`roll_auth::mcp::PUBLIC_READ`). A public repo's issues and comments mark nothing, so
 //!   a bot that read a stranger's issue still answers on that repo.
 //! - Held while both are live: a request of a tool that reaches outside roll (open world, not
-//!   read-only), a write (`write`, `deploy`, `admin`) to a public repo, and a request whose body
-//!   makes a repo or a bot public ([`publishes`]: a create that doesn't say `private`). Held while
+//!   read-only), a write (`write`, `deploy`, `admin`) to a public repo, a request whose body
+//!   makes a repo or a bot public ([`publishes`]: a create that doesn't say `private`), and a
+//!   request whose text lands somewhere anyone reads ([`LANDS`]: a bot session on a public repo's
+//!   change or issue, its messages and report, a public bot's name, role or face). Held while
 //!   `untrusted` is: a request whose action is one of the policy's `flow_guard_acts` (`delete` by
 //!   default), and a request of a route in [`HELD`] (a bot's instructions), whatever the policy's acts.
 //!
@@ -52,13 +54,52 @@ pub const HELD: &[(&str, &str, &str)] = &[("PUT", "/v1/code/agents/{owner}/bots/
 
 /// What a request of a [`HELD`] route does.
 fn held_route(method: &Method, path: &str) -> Option<&'static str> {
+    HELD.iter().find(|(m, route, _)| matched(m, route, method, path).is_some()).map(|(_, _, what)| *what)
+}
+
+/// Where a request's text lands ([`LANDS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// A bot session on the change or issue the body's `subject` names: its repo.
+    Subject,
+    /// The bot session the path's `{id}` names: its subject's repo.
+    Session,
+    /// The bot the path names, when the body sets what anyone reads of it
+    /// (`roll_auth::mcp::PUBLIC_BOT_FIELDS`) and the bot is public.
+    BotProfile,
+    /// A bot turn's message to a teammate: its answer comes back into the sending turn's session,
+    /// on that session's repo. Only a turn's own token sends one, so the gate has no such row.
+    Turn,
+}
+
+/// Routes whose text lands somewhere anyone reads when the place is public (docs/mcp.md, "Flow
+/// guard"): roll-access's catalogue rows with `lands` on roll code's routes (rolld's tests keep
+/// them equal), and [`Place::Turn`]'s. Only targets and visibility are read, never the text.
+pub const LANDS: &[(&str, &str, Place)] = &[
+    ("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions", Place::Subject),
+    ("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages", Place::Session),
+    ("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report", Place::Session),
+    ("PATCH", "/v1/code/agents/{owner}/bots/{handle}", Place::BotProfile),
+    ("PUT", "/v1/code/agents/{owner}/bots/{handle}", Place::BotProfile),
+    ("POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges", Place::Turn),
+];
+
+/// A request's path parameters, when it's of `route` with `m`.
+fn matched<'p>(m: &str, route: &'static str, method: &Method, path: &'p str) -> Option<Vec<(&'static str, &'p str)>> {
     let segs: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    HELD.iter()
-        .find(|(m, route, _)| {
-            let pattern: Vec<&str> = route.split('/').collect();
-            method.as_str() == *m && pattern.len() == segs.len() && pattern.iter().zip(&segs).all(|(p, s)| p.starts_with('{') && !s.is_empty() || p == s)
-        })
-        .map(|(_, _, what)| *what)
+    let pattern: Vec<&str> = route.split('/').collect();
+    if method.as_str() != m || pattern.len() != segs.len() {
+        return None;
+    }
+    let mut params = Vec::new();
+    for (p, s) in pattern.iter().zip(&segs) {
+        match p.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
+            Some(name) if !s.is_empty() => params.push((name, *s)),
+            None if p == s => {}
+            _ => return None,
+        }
+    }
+    Some(params)
 }
 
 /// The error code of a refused call: roll-access's `flow::REFUSED`.
@@ -114,6 +155,7 @@ pub(crate) fn refusal(why: &str, until: i64) -> String {
 /// One tool call's guard: the caller's token and its marks as the call started.
 pub(crate) struct Guard<'a> {
     code: &'a Code,
+    bearer: &'a str,
     /// sha256 of the bearer token.
     token: String,
     tool: &'a str,
@@ -178,7 +220,7 @@ fn repo_of(code: &Code, path: &str) -> Option<crate::model::RepoRow> {
 
 impl<'a> Guard<'a> {
     /// The guard of a call of `tool` with `bearer` (one read of its marks).
-    pub(crate) fn start(code: &'a Code, bearer: &str, tool: &'a str, definition: Option<&Value>) -> crate::Result<Guard<'a>> {
+    pub(crate) fn start(code: &'a Code, bearer: &'a str, tool: &'a str, definition: Option<&Value>) -> crate::Result<Guard<'a>> {
         let token = crate::hash_token(bearer);
         let marks = code
             .db
@@ -192,7 +234,7 @@ impl<'a> Guard<'a> {
         let a = definition.map(|d| &d["annotations"]);
         let egress = a.is_some_and(|a| a["openWorldHint"] == true && a["readOnlyHint"] != true);
         let read_only = a.is_some_and(|a| a["readOnlyHint"] == true);
-        Ok(Guard { code, token, tool, egress, read_only, marks })
+        Ok(Guard { code, bearer, token, tool, egress, read_only, marks })
     }
 
     fn policy(&self) -> &dyn FlowPolicy {
@@ -219,6 +261,8 @@ impl<'a> Guard<'a> {
                 Some(format!("{}, a tool that reaches outside roll", self.tool))
             } else if let Some(what) = publishes(method, path, body) {
                 Some(roll_auth::mcp::makes_public_call(self.tool, what))
+            } else if let Some(place) = self.lands(method, path, body) {
+                Some(roll_auth::mcp::lands_public_call(self.tool, &place))
             } else if matches!(action, Action::Write | Action::Deploy | Action::Admin) {
                 repo().filter(Code::is_public).map(|r| format!("{}, a write to public repo {}", self.tool, r.full_name()))
             } else {
@@ -236,6 +280,33 @@ impl<'a> Guard<'a> {
         }
         let on = repo().map(|r| format!(" on {}", r.full_name())).unwrap_or_default();
         Some((why_acts(untrusted, &format!("needs {action} ({}{on})", self.tool)), untrusted_until))
+    }
+
+    /// Where a request's text lands, in words, when that's somewhere anyone reads ([`LANDS`]).
+    fn lands(&self, method: &Method, path: &str, body: Option<&Value>) -> Option<String> {
+        let body = body.unwrap_or(&Value::Null);
+        let (place, params) = LANDS.iter().find_map(|(m, route, place)| matched(m, route, method, path).map(|p| (*place, p)))?;
+        let param = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| *v).unwrap_or_default();
+        let code = self.code;
+        let public_repo = |repo: Option<String>| repo.filter(|r| code.repo_is_public(r)).map(|r| format!("a bot session on public repo {r}"));
+        match place {
+            Place::Subject => {
+                let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());
+                public_repo(matches!(kind, "change" | "work").then(|| code.repo_of(kind, id)).flatten())
+            }
+            Place::Session => public_repo(code.bot_session_repo(param("id"))),
+            Place::BotProfile => {
+                let bot = format!("{}/{}", param("owner"), param("handle"));
+                let sets = body.as_object().is_some_and(|b| roll_auth::mcp::PUBLIC_BOT_FIELDS.iter().any(|f| b.contains_key(*f)));
+                (sets && code.bot_is_public(&bot)).then(|| format!("public bot {bot}"))
+            }
+            Place::Turn => {
+                let caller = code.caller(Some(self.bearer)).ok()?;
+                let turn = caller.bot()?.turn.as_deref()?;
+                let session = crate::bots::turn::turn_by_id(code.db.sql(), turn).ok()??.session;
+                public_repo(code.bot_session_repo(&session))
+            }
+        }
     }
 
     /// Set the marks the call's answer sets (docs/mcp.md, "Flow guard": roll-mcp's `mark_flow`

@@ -186,6 +186,29 @@ pub struct Row {
     /// guard counts the request as a write to something public (docs/mcp.md, "Flow guard").
     /// Only `visibility` is read, never the body's text.
     pub publishes: Option<(&'static str, Makes)>,
+    /// Where its request's text lands when that can be somewhere anyone reads whatever the body's
+    /// `visibility` (a bot session on a public repo's issue, a public bot's profile, a status page,
+    /// people outside roll): the flow guard counts the request as sending data out when the place
+    /// is public (docs/mcp.md, "Flow guard"). roll code's own MCP server finds the same places
+    /// (`code_control::mcp_flow`), and roll-mcp marks a tool on an [`Lands::Out`] row open-world.
+    pub lands: Option<Lands>,
+}
+
+/// Where a request's text lands ([`Row::lands`]). Only targets and visibility are read, never the
+/// body's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lands {
+    /// A bot session on the change or issue the body's `subject` (`{kind, id}`) names: public when
+    /// its repo is (resolvers `change`/`work`, then `public-repo`).
+    Subject,
+    /// The bot session the path's `{id}` names: public when its subject's repo is (resolver
+    /// `bot-session`, then `public-repo`).
+    Session,
+    /// The bot the path's `{owner}/{handle}` names, when the body sets what anyone reads of it
+    /// (`roll_auth::mcp::PUBLIC_BOT_FIELDS`): public when the bot is (resolver `public-bot`).
+    BotProfile,
+    /// Always somewhere anyone reads, or people outside roll: in words.
+    Out(&'static str),
 }
 
 /// Whether a request's JSON body makes something public ([`Row::publishes`]).
@@ -432,7 +455,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.publishes.is_some() || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile)) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -471,7 +494,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -628,6 +651,11 @@ impl Row {
     }
     const fn flow_holds(mut self, what: &'static str) -> Row {
         self.flow_holds = Some(what);
+        self
+    }
+    /// See [`Row::lands`].
+    const fn lands(mut self, l: Lands) -> Row {
+        self.lands = Some(l);
         self
     }
 }
@@ -1325,6 +1353,12 @@ fn apps_notification_action(b: &Value) -> Action {
 fn apps_notification_edit_action(b: &Value) -> Action {
     if mails_the_project(b) { Action::Admin } else { Action::Reveal }
 }
+
+/// A project's public status page ([`Row::lands`]).
+const STATUS_PAGE: &str = "a project's public status page";
+/// A notification's target: who it sends to, or whom it mails, is outside the caller's grant
+/// ([`Row::lands`]); changing what it sends, or to whom, sends every later event there.
+const NOTIFIED: &str = "a notification's recipients outside roll";
 
 /// An email notification to the project's admins or members (`to`): it mails people, as a chat
 /// install posts as them, so it's an admin's call.
@@ -2441,7 +2475,7 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/apps/projects/{project}/signing", "apps", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/signing", "apps", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/notifications", "apps", R, one(&["project"], "project")),
-    row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")),
+    row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")).lands(Lands::Out(NOTIFIED)),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
     // A person's own email from the project (docs/apps/README.md, "Notifications"): whoever may
     // read the project may narrow what its email targets send them, never widen it; roll apps
@@ -2450,7 +2484,7 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/apps/projects/{project}/notifications/me", "apps", R, one(&["project"], "project")),
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
     // Making one or changing it to mail the project's admins or members is admin.
-    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")),
+    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")).lands(Lands::Out(NOTIFIED)),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/test", "apps", W, one(&["project"], "project")),
     // A chat install posting the project's events with buttons people answer as themselves: admin,
     // and a person's call besides (roll apps refuses a token: who administers the install is asked).
@@ -2469,11 +2503,12 @@ static ROWS: &[Row] = &[
     // A public page of the project's checks and heartbeats (names and up or down only).
     row("GET", "/v1/apps/projects/{project}/status-page", "apps", R, one(&["project"], "project")),
     // Publishing makes the project's service names public: a person's call (MCP's review).
-    row("PUT", "/v1/apps/projects/{project}/status-page", "apps", ADMIN, one(&["project"], "project")),
+    row("PUT", "/v1/apps/projects/{project}/status-page", "apps", ADMIN, one(&["project"], "project")).lands(Lands::Out(STATUS_PAGE)),
     row("DELETE", "/v1/apps/projects/{project}/status-page", "apps", W, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/status-page/incidents", "apps", R, one(&["project"], "project")),
-    row("POST", "/v1/apps/projects/{project}/status-page/incidents", "apps", W, one(&["project"], "project")),
-    row("POST", "/v1/apps/projects/{project}/status-page/incidents/{iid}/updates", "apps", W, one(&["project"], "project")),
+    // An incident and its updates are on the public page: the flow guard counts them as sending out.
+    row("POST", "/v1/apps/projects/{project}/status-page/incidents", "apps", W, one(&["project"], "project")).lands(Lands::Out(STATUS_PAGE)),
+    row("POST", "/v1/apps/projects/{project}/status-page/incidents/{iid}/updates", "apps", W, one(&["project"], "project")).lands(Lands::Out(STATUS_PAGE)),
     row("GET", "/v1/apps/projects/{project}/board", "apps", R, one(&["project"], "project")),
     row("PUT", "/v1/apps/projects/{project}/board", "apps", W, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/traffic", "apps", R, one(&["project"], "project")),
@@ -2490,7 +2525,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/projects/{project}/drains", "apps", REVEAL, one(&["project"], "project")).lends(Lend::Each(apps_drain_bucket)),
     row("DELETE", "/v1/apps/projects/{project}/drains/{did}", "apps", W, one(&["project"], "project")),
     // An edit can send more out (another source, every environment): reveal, as making one is.
-    row("PATCH", "/v1/apps/projects/{project}/drains/{did}", "apps", REVEAL, one(&["project"], "project")),
+    row("PATCH", "/v1/apps/projects/{project}/drains/{did}", "apps", REVEAL, one(&["project"], "project")).lands(Lands::Out("a log drain outside roll")),
     row("POST", "/v1/apps/projects/{project}/drains/{did}/test", "apps", W, one(&["project"], "project")),
     // A private registry's login (never answered back), and unlinking a database: settings.
     row("PUT", "/v1/apps/services/{id}/registry", "apps", W, one(PG, "service")),
@@ -3064,7 +3099,7 @@ static ROWS: &[Row] = &[
     // and choosing what it may reach are its owner's admins' (they decide what it can do).
     row("GET", "/v1/code/agents/{owner}/bots", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", creates_public),
-    row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", sets_public),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", sets_public).lands(Lands::BotProfile),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}", "agents", R, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
@@ -3116,11 +3151,12 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}", "agents", R, one(&["owner"], "owner")),
     // Asking a bot for work, steering and stopping it are write (its turn runs at no more than
-    // the asker's rights, §4.1); `report` is a turn's own token ending its turn.
-    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", W, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages", "agents", W, one(&["owner"], "owner")),
+    // the asker's rights, §4.1); `report` is a turn's own token ending its turn. A session on a
+    // public repo's change or issue is anyone's to read, its messages and report included.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", W, one(&["owner"], "owner")).lands(Lands::Subject),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages", "agents", W, one(&["owner"], "owner")).lands(Lands::Session),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop", "agents", W, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report", "agents", W, one(&["owner"], "owner")).lands(Lands::Session),
     // A person's chat with a bot (§2.1): reading it is read; saying something, stopping it,
     // starting it fresh and marking it read are write. Only the caller's own chat is reached.
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/chat", "agents", R, one(&["owner"], "owner")),

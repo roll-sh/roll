@@ -840,6 +840,21 @@ impl Code {
         self.find_repo(owner, name).is_ok_and(|r| Self::is_public(&r))
     }
 
+    /// The repo (`owner/name`) of a bot session's change or issue: what's said in the session is
+    /// anyone's to read when that repo is public (both flow guards count it as a write there).
+    pub fn bot_session_repo(&self, id: &str) -> Option<String> {
+        let repo: Option<String> = code_sql::OptionalExtension::optional(self.db.sql().query_row("SELECT repo_id FROM bot_sessions WHERE id = ? AND subject_kind != 'chat'", [id], |r| r.get(0))).ok()??;
+        self.db.repo_by_id(&repo?).ok()?.map(|r| r.full_name())
+    }
+
+    /// Whether a bot (`owner/handle`) is public: what anyone reads of it
+    /// (`roll_auth::mcp::PUBLIC_BOT_FIELDS`) is on public pages.
+    pub fn bot_is_public(&self, full_name: &str) -> bool {
+        let Some((owner, handle)) = full_name.split_once('/') else { return false };
+        let Ok(o) = self.owner_or_404(owner) else { return false };
+        crate::bots::bot_by_handle(self.db.sql(), &o.id, handle).ok().flatten().is_some_and(|b| b.visibility == "public")
+    }
+
     pub fn change_or_404(&self, id: &str) -> Result<Change> {
         let c = self.db.change(id)?.ok_or_else(|| Error::NotFound(format!("change {id}")))?;
         self.change_view(c)
