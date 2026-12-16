@@ -286,6 +286,7 @@ pub(crate) async fn send(State(code): S, caller: Caller, Path((owner, handle)): 
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
             params![made_turn, session, seq, format!("exchange:{id}"), EXCHANGE_ORIGIN, asked_by, principal, attended, message, to.model, at, root, me.id, id],
         )?;
+        crate::mcp_flow::hand(c, &made_turn)?;
         c.execute(
             "INSERT INTO bot_exchanges (id, root_turn, from_turn, from_bot, to_bot, mode, message, hash, state, turn, progress_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sent', ?, ?, ?)",
             params![id, root, t.id, me.id, to.id, mode, message, hash, made_turn, at, at],
