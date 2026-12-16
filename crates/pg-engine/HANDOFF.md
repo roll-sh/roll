@@ -38292,6 +38292,17 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-26`** (plain dist, **r65** on `537f17257a`; a bare count over a modelled heap's displaced
+rows counts them where they lie, lever 3):
+- `count(*)` over agent 362's scout table: format 4 -36.4%, format 5 -38.0%; format 5 now +5.0% against
+  format 4 there (was +8.1% in 362's scout, +7.8% on h32). Every other read of both tables, the 22,
+  point and range reads, the bulk script and TPC-B level (q11 +0.81% / q13 -0.65% in format 4: layout,
+  no changed function on their path).
+- **Left:** the rest of that count unprofiled (building the displaced lists, the sources' counts);
+  format 5's writer encode (`encode_in`: split 15.7%, `val` 12.6%, dictionary 9.7%, `str_body` 5.9%;
+  estimate -0.3 to -0.6% of a load).
+- The default stays off.
+
 **`cand/a356-25`** (plain dist, **r63** on `7be0a48a04`; numerics sized from their stored parts):
 - ANALYZE of TPC-H SF1 -15.0% (format 4) and -25.9% (format 5); format 5's ANALYZE is now 4.3% under
   format 4's (was +9.7%). The quiet load -30.6% / -29.3%, CREATE INDEX -43 to -70%. The bulk script's
@@ -38632,6 +38643,68 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## A bare count over a modelled heap's displaced rows counts them where they lie (`cand/a356-26`, agent 356)
+
+`df6349668c` on `4167fd893d`, measured as **r65** (`286573c3ba`, the same hunks) against **h32**
+(`537f17257a`), plain dist. BENCH "A bare count over a modelled heap's displaced rows, cand/a356-26"
+has every cell. Agent 362 reviewed the `scan.rs` and `parscan.rs` hunks (`~/.cache/a362/
+review-a356-26.md`). Lever 3 of the flip table (the gap under `cand/a356-21` below).
+
+**Where it was.** A parallel scan of a modelled heap whose rows only inserts put out of key order reads
+its chunks through `parscan::DisplacedFill`: the source's rows in key order, the displaced ones
+(`sizing::displaced_inserts`) passed over at their keys (`skip`) and given before their anchors
+(`put`). `DisplacedFill` had no `fill_count`, so a bare `count(*)` took the trait's default: it
+filled every row into batches and counted them. Agent 362's scout table: format 5 +8.1% against
+format 4 there.
+
+**What changed:**
+- `DisplacedFill::fill_count`: the source's own count (a store `Scan`'s rows counted where they lie,
+  none made), less the rows passed over as the source counts them (each is one of its rows), plus the
+  displaced rows still to give once the source is done; first the rows held from fills before the
+  count. State between calls in `count` (held, ahead, give); each call `max` at most.
+- `counts_after_lazy` is the source's: a reader of column blocks takes its first batch through
+  `fill_lazy` and then counts (`Reader::can_count`), so a count can begin after rows were handed up.
+  It begins from the lists where the fills left them (`at`) and the rows still held in `batch`. On
+  format 4 the worker's first run is a fill too (`next_run`, then `next_count`).
+- `scan.rs`: a key is put in `skip` only where the snapshot reads its row (the push moved into the
+  `if let`). A row the snapshot doesn't see (another session's, after a REPEATABLE READ snapshot) is
+  listed by the model but read by no source; before, its key was passed over in `skip` and nothing
+  matched it, which `fill` tolerates (it passes keys below the next row) but a count would have taken
+  out of the source's count.
+- Test counters `DISPLACED_COUNTS` and `DISPLACED_COUNTS_AFTER_FILLS`.
+
+**Tests.** `parallel_scan::counts_over_displaced_rows_match_serial`, both formats: 60,000 rows loaded
+in runs of 400 padded to 300 bytes and 60 small, the small ones mostly into earlier pages' room, so
+the keys passed over lie through every chunk (with 2 workers a scan has 192 chunks of about 313 rows,
+and a worker's first fill of 256 rows passes over every key a chunk holds when they come first: the
+first form of the test never reached the rows still to take out, and mutants (a) and (b) survived it).
+A full read through a filter the stored values don't decide, then the count, each against the serial
+path; then under REPEATABLE READ with another session's 2,300 rows inserted after the snapshot (listed,
+not seen), and the count after COMMIT seeing them. Mutants, each failing it on a count: (a) the rows
+passed over not taken out, (b) the push outside the `if let` (its full read matched serial), (c) the
+displaced rows never given. Prints at the count's start (`~/.cache/a356/logs/lever3-deficit-
+evidence.txt`): 29 counts begin with all their chunk's 13 keys still ahead.
+
+**Measured** (user instructions):
+- `count(*)` over the displaced heap: format 4 -36.4% (56.20 -> 35.76 M), format 5 -38.0% (60.58 ->
+  37.54 M). Format 5 against format 4 there: +5.0% (was +7.8%). Every other read of both tables
+  level (±0.02%), the reads making `wide`'s rows through `DisplacedFill::fill` too.
+- The 22 -0.024% (format 4) and -0.016% (format 5); format 4's q11 +0.81% and q13 -0.65% are layout:
+  neither runs a function the candidate changes, and of the binary's 60,737 symbols only
+  `DisplacedFill`'s differ in size.
+- Point selects -0.48% (h32's own runs differ by 1.4%), range reads +0.05%, the bulk script level.
+- TPC-B-like: format 4 -0.09%; format 5 +1.3%, all in one pass that ran another plan mix with about
+  twice the autovacuum's work; level within that spread.
+
+**Left:**
+- What remains of the displaced heap's count is unprofiled: building the lists (a keyed read of each
+  listed row, `txn.scan_snap` per key in `start_parallel`) and the sources' own counts.
+- Format 5's writer encode (about 2.6% of a load): `encode_in`'s split 15.7%, `val(r, c)` 12.6%, the
+  dictionary 9.7%, `str_body` 5.9%. The dictionary's linear search costs only for columns of 20-32
+  distinct strings (TPC-H's have 2-7); gathering columns first moves `val`'s cost rather than removing
+  it. Estimate -0.3 to -0.6% of a format 5 load; not started.
+- The default stays off.
 
 ## Numerics sized from their stored parts: ANALYZE, VACUUM's measure, index builds and stored INSERTs (`cand/a356-25`, agent 356)
 

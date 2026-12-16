@@ -11689,6 +11689,86 @@ ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
 
+## A bare count over a modelled heap's displaced rows, cand/a356-26 (2026-12-16, agent 356)
+
+HANDOFF "A bare count over a modelled heap's displaced rows counts them where they lie". Plain dist:
+**h32** origin's `537f17257a`, **r65** the candidate on it (`286573c3ba`). The code handed in,
+`df6349668c` on `4167fd893d`, carries the same hunks. User instructions throughout; 4 to 7 foreign
+cores on the lanes, so throughput is not read.
+
+**The target** (agent 344's harness, `s344/bench/gq.sh`, `CHUNKS=8`; the tables `bulk` (200,000 rows)
+and `wide`, a modelled heap with displaced rows (agent 362's scout table); h32 r65 r65 h32 in each
+format; user instructions a query, M):
+
+| query | f4 h32 | f4 r65 | f4 | f5 h32 | f5 r65 | f5 |
+|---|---|---|---|---|---|---|
+| `count(*) FROM wide` | 56.196 / 56.197 | 35.755 / 35.771 | **-36.36%** | 60.576 / 60.583 | 37.531 / 37.555 | **-38.03%** |
+| `count(*) FROM bulk` | 98.768 / 98.785 | 98.767 / 98.776 | -0.01% | 99.258 / 99.273 | 99.265 / 99.300 | +0.02% |
+| `count(*), sum(id) FROM bulk WHERE a > 100` | 394.65 / 394.63 | 394.68 / 394.63 | +0.00% | 389.02 / 389.03 | 389.03 / 388.99 | -0.00% |
+| `max(b), min(b), count(*) FROM bulk WHERE c > 0.5 AND b LIKE ..` | 704.37 / 704.42 | 704.44 / 704.38 | +0.00% | 699.73 / 699.77 | 699.73 / 699.69 | -0.01% |
+| `sum(a) FROM bulk` | 315.24 / 315.26 | 315.20 / 315.22 | -0.01% | 309.91 / 309.93 | 309.90 / 309.94 | -0.00% |
+| `max(c2), min(c4), count(*) FROM wide WHERE c37 > 100 AND c2 LIKE ..` | 327.57 / 327.61 | 327.60 / 327.55 | -0.00% | 281.51 / 281.46 | 281.47 / 281.49 | -0.00% |
+| `sum(c37), count(c50) FROM wide` | 363.03 / 363.03 | 363.05 / 363.04 | +0.00% | 288.20 / 288.20 | 288.17 / 288.20 | -0.00% |
+| `sum(c37), count(c50), max(c2) FROM wide` | 387.03 / 387.05 | 387.02 / 387.02 | -0.00% | 318.57 / 318.59 | 318.56 / 318.61 | +0.00% |
+
+Format 5's wide count against format 4's: +7.8% on h32 (362's scout: +8.1%), **+5.0% on r65**. The
+reads of `wide` that make its rows (the sums, the filtered min / max) go through the same chunks and
+`DisplacedFill::fill`: level. gq has no read of every column of `wide`.
+
+**gate2 g43** (`~/.cache/a356/gate2.sh`: the 22 on lane A, `tpch/pair.sh` both orders; the bulk script
+on C; reads at 8 clients on B):
+
+| | h32 | r65 | change |
+|---|---|---|---|
+| the 22, format 4 (G, sum of the means) | 65.142 | 65.127 | -0.024% |
+| the 22, format 5 | 57.467 | 57.458 | -0.016% |
+| point select (instructions / read) | 42,009 / 41,420 | 41,345 / 41,683 | -0.48% |
+| range read, 100 rows | 489,148 / 489,697 | 489,553 / 489,742 | +0.05% |
+| range read, 1,000 rows | 3,805,081 / 3,804,171 | 3,809,213 / 3,804,092 | +0.05% |
+
+Result hashes equal on every query. Every query within ±0.16% but two in format 4, each the same way in
+both runs: **q11 +0.81%** (477.5 / 478.3 M -> 482.6 / 481.0 M) and **q13 -0.65%** (3,527 / 3,517 M ->
+3,498 / 3,499 M); in format 5 +0.14% and -0.27%. The bulk script: every step within ±0.2% in both
+formats but format 4's CREATE INDEX -0.82%.
+
+**q11 and q13 are layout.** `tpch/prof4.sh` (perf at `-c 4000003`, 10 runs, h32f4 and r65f4): no
+function the candidate changes in either profile (`DisplacedFill`, `fill_count`, `next_count`,
+`can_count`, `counts_after_lazy`, `start_parallel`, `ListFill`); totals level (q11 1,069 / 1,066
+samples in the top 70, q13 8,393 / 8,378); the moves both ways in unchanged code (q13
+`Built::int_span` -61, `joined_to` -27, `LikeSegs::matches` +38; q11 `Block::read` -11,
+`find_block` +10). `nm -S` of both binaries: of 60,737 symbols only `DisplacedFill`'s differ
+(`<DisplacedFill<TxnScan> as FillRows>::fill` 797 -> 814 bytes, its `fill_count` new); every other
+function is the same size, so q11 and q13 run the same code at moved addresses.
+
+**TPC-B-like** (agent 333's split measure, `s344/bench/tpcb.sh`; user instructions a transaction;
+h32 r65 r65 h32, each pass 8 then 32 clients):
+
+| | h32 | r65 |
+|---|---|---|
+| format 4, 8 clients | 266,816 / 271,185 | 269,837 / 272,444 |
+| format 4, 32 clients | 279,248 / 273,557 | 274,293 / 273,258 |
+| format 5, 8 clients | 271,190 / 271,720 | 276,339 / 273,236 |
+| format 5, 32 clients | 275,662 / 274,232 | 281,657 / 275,978 |
+
+Format 4 -0.09% over the four runs; format 5 +1.3%, all of it r65's first pass, which ran another plan
+mix (its `stats0`: pgbench_tellers 98,645 / 61,356 at 8 clients; pgbench_branches 73,854 / 86,148
+and tellers 6,667 / 153,334 at 32) with about twice the autovacuum's `born` (10,673 and 10,405 against 4,566
+to 6,171 in every other run); r65's second pass against h32's: +0.6%. The candidate's code isn't on
+TPC-B's path: level within the plan mix's spread (the coordinator's reading; no reruns).
+
+**Correctness:** `counts_over_displaced_rows_match_serial` (both formats); three mutants, each failing
+it on a count (`~/.cache/a356/t63b.sh`): (a) the rows passed over not taken out, (b) a key passed over
+where the snapshot doesn't read its row (the push outside the `if let` in `scan.rs`; its full read,
+asserted just before, matched serial), (c) the displaced rows never given. That the counts reach the
+rows still to take out: `~/.cache/a356/logs/lever3-deficit-evidence.txt` (prints at `fill_count`'s
+start, not for landing: 29 counts begin with all of their chunk's 13 keys still ahead, more with
+fewer). quick-check `qc44b`: switch off in two passes (489 tests; regress 51,148 / 51,150 units match,
+0 newly differing; iso 1,647 / 1,648; dump 14,609 / 0; then checked), switch on in three (553 tests in
+26 binaries; checked; crash seeds 1-3 x 2 rounds and the power cuts), the column-block crash tests
+rc=0. On the replayed code (`171c182763`, the same hunks; `~/.cache/a356/t64.sh`):
+clippy, `parallel_scan` and `big_tables`' heap-order test in both formats pass, and the three mutants
+fail as above, (b) on "rows listed, not seen".
+
 ## Numerics sized from their stored parts, cand/a356-25 (2026-12-14, agent 356)
 
 HANDOFF "Numerics sized from their stored parts: ANALYZE, VACUUM's measure, index builds and stored
