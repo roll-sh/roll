@@ -3828,6 +3828,13 @@ async fn reactions_on_issues_pull_requests_and_comments() {
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(r["subject"], json!([{ "emoji": "+1", "count": 2, "mine": true, "people": ["ana", "bo"] }]), "{r}");
     assert_eq!(r["comments"][&cid], json!([{ "emoji": "heart", "count": 1, "mine": true, "people": ["ana"] }]), "{r}");
+    // A comment on its lines (a thread's) takes reactions too, listed with the rest.
+    let (s, th) = w.as_person("bo", "POST", &format!("/v1/code/changes/{change}/threads"), Some(json!({ "path": "c.txt", "line": 1, "body": "why c?" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{th}");
+    let lid = th["comments"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(on("ana", "PUT", format!("/v1/code/changes/{change}/comments/{lid}/reactions/eyes")).await, StatusCode::NO_CONTENT);
+    let r = w.as_person("ana", "GET", &format!("/v1/code/changes/{change}/reactions"), None).await.1;
+    assert_eq!(r["comments"][&lid], json!([{ "emoji": "eyes", "count": 1, "mine": true, "people": ["ana"] }]), "{r}");
 
     assert_eq!(on("ana", "DELETE", format!("/v1/code/changes/{change}/reactions/+1")).await, StatusCode::NO_CONTENT);
     let r = w.as_person("ana", "GET", &format!("/v1/code/changes/{change}/reactions"), None).await.1;
@@ -3836,6 +3843,7 @@ async fn reactions_on_issues_pull_requests_and_comments() {
     assert_eq!(on("ana", "PUT", format!("/v1/code/changes/{change}/reactions/smile")).await, StatusCode::BAD_REQUEST);
     let other = w.change("acme/web").await;
     assert_eq!(on("ana", "PUT", format!("/v1/code/changes/{other}/comments/{cid}/reactions/heart")).await, StatusCode::NOT_FOUND, "another conversation's comment");
+    assert_eq!(on("ana", "PUT", format!("/v1/code/changes/{other}/comments/{lid}/reactions/heart")).await, StatusCode::NOT_FOUND, "another pull request's line comment");
     assert_eq!(w.a.req("PUT", &format!("/v1/code/changes/{change}/reactions/eyes"), None, A).await.0, StatusCode::FORBIDDEN, "a token with no person");
     w.reach.by_user.lock().unwrap().remove("usr_bo");
     assert_ne!(on("bo", "PUT", format!("/v1/code/changes/{change}/reactions/eyes")).await, StatusCode::NO_CONTENT, "only readers react");

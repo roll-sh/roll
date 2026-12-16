@@ -244,7 +244,87 @@ struct NewKey {
 /// for (its `realm` is `_es_api_key`).
 pub const PAYER_REALM: &str = "roll_payer_realm";
 
+/// Whether a key's role descriptors grant anything (`TransportCreateApiKeyAction`'s
+/// `grantsAnyPrivileges`): there are none (the key is then its owner's whole), or one holds a
+/// privilege of any kind.
+fn grants_any_privileges(descriptors: &Value) -> bool {
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::Arr(a) => a.is_empty(),
+        Value::Obj(m) => m.is_empty(),
+        _ => false,
+    };
+    let grants = |d: &Value| d.as_object().is_none_or(|m| m.iter().any(|(k, v)| !matches!(k.as_str(), "metadata" | "transient_metadata" | "description") && !empty(v)));
+    descriptors.as_object().is_none_or(|m| m.is_empty() || m.values().any(grants))
+}
+
+/// An API key makes no API key that can do anything, as on Elasticsearch 9.5.5 (400, its
+/// words; `TransportCreateApiKeyAction`): only one whose descriptors grant nothing. The key it
+/// made was limited by its owner's roles alone, never by the maker's own descriptors, so a
+/// key narrowed to a role query made itself a key that read every document (review 4 of
+/// #2796, H1). `owner` is whoever the new key is for: the request's caller, or (a grant) the
+/// user whose credentials it presents, which a token an API key got is not.
+fn refuse_made_by_key(owner: &Principal, descriptors: &Value) -> EsResult<()> {
+    let by_key = matches!(owner.kind, AuthKind::ApiKey(_)) || owner.realm_type == "_es_api_key";
+    if by_key && grants_any_privileges(descriptors) {
+        return Err(EsError::illegal_argument("creating derived api keys requires an explicit role descriptor that is empty (has no privileges)"));
+    }
+    Ok(())
+}
+
+/// Invalidates, when a cluster is loaded, the keys that API keys made before that was
+/// refused ([`refuse_made_by_key`]) and that may be wider than their maker: their records
+/// read `_es_api_key` as their realm. Nothing records which key made one, so a key is kept
+/// only when it can be told harmless:
+///
+/// - its own descriptors grant nothing, or
+/// - every key that could have made it (the same user's, of the same realm, made no later)
+///   has no descriptors of its own. Such a maker is its owner's whole, and what it made is
+///   limited by the same owner's roles: no wider.
+///
+/// Any other is invalidated: one whose possible makers include a key with descriptors (a
+/// role query, fewer indices, fewer privileges), and one with no possible maker on record.
+/// It answers the ids of the keys it invalidated, for the node's log.
+pub async fn invalidate_made_by_narrowed_keys(cluster: &Cluster) -> EsResult<Vec<String>> {
+    fn found(st: &crate::meta::ClusterState) -> Vec<String> {
+        let text = |k: &Value, f: &str| k.get(f).and_then(Value::as_str).unwrap_or_default().to_string();
+        let live = |k: &Value| k.get("invalidated").and_then(Value::as_bool) != Some(true);
+        let made_by_key = |k: &Value| k.get("realm").and_then(Value::as_str) == Some("_es_api_key");
+        // The person a key acts for: its own realm, or the one carried from its maker.
+        let person = |k: &Value| (text(k, "username"), k.get(PAYER_REALM).or_else(|| k.get("realm")).and_then(Value::as_str).unwrap_or_default().to_string());
+        let created = |k: &Value| k.get("creation").and_then(Value::as_i64).unwrap_or(i64::MAX);
+        let plain = |k: &Value| k.get("role_descriptors").and_then(Value::as_object).is_none_or(|m| m.is_empty()) && k.get("type").and_then(Value::as_str) != Some("cross_cluster");
+        let keys: Vec<(&String, &Value)> = st.metadata.xpack.iter(KEYS).collect();
+        keys.iter()
+            .filter(|(_, k)| live(k) && made_by_key(k) && grants_any_privileges(k.get("role_descriptors").unwrap_or(&Value::Null)))
+            .filter(|(id, k)| {
+                let mut makers = keys.iter().filter(|(mid, m)| mid != id && person(m) == person(k) && created(m) <= created(k)).peekable();
+                makers.peek().is_none() || !makers.all(|(_, m)| plain(m))
+            })
+            .map(|(id, _)| (*id).clone())
+            .collect()
+    }
+    if found(&cluster.state()).is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = crate::time::now_millis();
+    cluster
+        .update(move |st| {
+            let ids = found(st);
+            let keys = store::family_mut(st, KEYS);
+            for id in &ids {
+                if let Some(Value::Obj(m)) = keys.get_mut(id) {
+                    m.insert("invalidated".into(), true.into());
+                    m.insert("invalidation".into(), now.into());
+                }
+            }
+            Ok(ids)
+        })
+        .await
+}
+
 async fn store_key(ctx: &Ctx<'_>, owner: &Principal, k: NewKey) -> EsResult<Reply> {
+    refuse_made_by_key(owner, &k.role_descriptors)?;
     let id = crate::meta::names::time_based_id();
     let secret = super::random_b64url(16);
     let st = ctx.state();
