@@ -2693,7 +2693,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `ended_at`; none for an agent, the queue or the server), read as their name now: the timeline
   reads "ada closed this" and "ada landed it as cs_…".
 
-## The thirty-first review's fixes (#R31)
+## The thirty-first review's fixes (#2856)
 
 - Reopening (#2843) is checked in the write that does it (still closed, no other open change for its
   branch: a push between can't leave two), refuses a host's pull request (the next sync would close
