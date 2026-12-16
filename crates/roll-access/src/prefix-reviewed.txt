@@ -116,6 +116,7 @@ GET /v1/code/changes/{id}/ai-jobs
 POST /v1/code/changes/{id}/ai-review
 POST /v1/code/changes/{id}/checks
 POST /v1/code/changes/{id}/close
+POST /v1/code/changes/{id}/reopen
 DELETE /v1/code/changes/{id}/enqueue
 DELETE /v1/code/changes/{id}/preview
 POST /v1/code/changes/{id}/preview

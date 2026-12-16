@@ -93,10 +93,11 @@ export function newFilePath(dir: string, name: string): { path: string } | { why
   return { path: dir ? `${dir}/${n}` : n };
 }
 
-/** What a commit is called when its message is left empty (GitHub's). */
-export function commitTitle(mode: "edit" | "new" | "delete" | "upload", paths: string[]): string {
+/** What a commit is called when its message is left empty (GitHub's); `from`: the file it renames. */
+export function commitTitle(mode: "edit" | "new" | "delete" | "upload", paths: string[], from?: string): string {
   const name = (paths[0] ?? "").split("/").pop();
   if (mode === "upload") return paths.length === 1 ? `Add ${name}` : "Add files via upload";
+  if (mode === "edit" && from && from !== paths[0]) return `Rename ${from.split("/").pop()} to ${name}`;
   return `${mode === "new" ? "Create" : mode === "delete" ? "Delete" : "Update"} ${name}`;
 }
 

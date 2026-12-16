@@ -69,7 +69,8 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   - A change gets a preview when the project's rules match it: its branch matches `branches`
     (globs, `*` by default), it is not a draft unless `drafts`, and it is trusted or its head is
     approved.
-  - With `skip_authors` set (globs on who opened the change: a pull request's GitHub login, so
+  - With `skip_authors` set (globs on who opened the change, as its host names them: a GitHub
+    pull request's login, GitLab's username, and so on, so
     `dependabot[bot]`, or `*[bot]` for every bot account), a change by one of them gets no
     preview, as Netlify's and Vercel's users skip dependency bots with an ignored build step. A
     `[preview]` title or a `preview` label still asks for one (a Git URL service's pull requests carry no labels, so there only the title asks). A Git URL service's pull requests
@@ -112,8 +113,10 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   - **What the project's own filters leave out isn't held.** A change the project's filters
     leave out has no preview coming: its author in `skip_authors` (a dependency bot), or nothing
     it changes since its merge base taken by `paths` and `ignore_paths` (a README). For the
-    rules, an author counts only when the host checked it: a GitHub pull request's `user.login`
-    as roll code's GitHub sync records it (`github_author`, never roll's own App). A change's
+    rules, an author counts only when the host checked it: the account the host says opened the
+    merge request (a GitHub pull request's `user.login`, GitLab's username, …) as roll code's
+    sync records it (`github_author`, any host's despite the name; never roll's own App). It is a
+    name on that host matched by the project's globs, never looked up as a person in roll. A change's
     own `author` is its word (an API body's `author`, which any writer's or agent's token sets;
     a pushed commit's author name), so `skip_authors` still skips its preview but its rules hold
     it, as for `[skip preview]`. Holding it
@@ -970,13 +973,14 @@ A repo's `roll.toml` describes its service in `[preview]` (parsed strictly by co
 [preview]
 name = "web"                 # the service's name (the repo's by default)
 image = "node:22-slim"
-build = "corepack enable && pnpm i --frozen-lockfile && pnpm build"  # once per revision (optional)
-run = "pnpm start --port $PORT"                                      # every start
+build = "npm ci && npm run build"   # once per revision (optional)
+build_keeps = "tree"         # the build writes only inside the repo's folder (optional)
+run = "npm start -- --port $PORT"   # every start
 port = 3000
 health = "/healthz"          # ready once this answers 2xx/3xx (optional)
 memory = 512                 # MiB (default 1024); cpus = 0.5 (default 1)
 env = { NODE_ENV = "production" }
-watch = ["web/**", "package.json", "pnpm-lock.yaml"]  # a push touching none keeps the build it runs
+watch = ["web/**", "package.json", "package-lock.json"]  # a push touching none keeps the build it runs
 skew_protection = true       # a page loaded before a push keeps reaching that push
 pages = ["/pricing"]         # more pages for its screenshots; hide = [".clock"]; [[preview.states]]
 ```
@@ -993,8 +997,11 @@ each in its own folder, instead of `[preview]`:
 name = "web"                 # required, each name once: its host and ROLL_PREVIEW_URL_WEB
 dir = "apps/web"             # build and run here; watch is relative to it (default: the root)
 image = "node:22-slim"
-build = "corepack enable && pnpm i --frozen-lockfile && pnpm --filter web build"
-run = "pnpm --filter web start --port $PORT"
+# pnpm through corepack, put in the repo (/app) rather than the image, and on the path:
+build = "mkdir -p /app/.corepack/bin && export PATH=/app/.corepack/bin:$PATH && corepack enable --install-directory /app/.corepack/bin && pnpm i --frozen-lockfile && pnpm --filter web build"
+build_keeps = "tree"
+run = "export PATH=/app/.corepack/bin:$PATH && pnpm --filter web start --port $PORT"
+env = { COREPACK_HOME = "/app/.corepack" }
 port = 3000
 health = "/"
 watch = ["**", "/packages/ui/**"]
@@ -1003,13 +1010,14 @@ watch = ["**", "/packages/ui/**"]
 name = "api"
 dir = "apps/api"
 image = "python:3.13-slim"
-build = "pip install -r requirements.txt"
-run = "uvicorn main:app --host 0.0.0.0 --port $PORT"
+build = "python -m venv .venv && .venv/bin/pip install -r requirements.txt"
+build_keeps = "tree"         # a venv in the folder, not the image's site-packages
+run = ".venv/bin/uvicorn main:app --host 0.0.0.0 --port $PORT"
 port = 8000
 health = "/healthz"
 ```
 
-- **The keys.** Each service takes `[preview]`'s keys (`image`, `build`, `run`, `port`,
+- **The keys.** Each service takes `[preview]`'s keys (`image`, `build`, `build_keeps`, `run`, `port`,
   `health`, `watch`, `memory`, `cpus`, `env`, `skew_protection`, `pages`, `hide`,
   `[[preview.services.states]]`) plus `name` and `dir`. `postgres`, `redis` and `auto` stay
   `[preview]`'s: they're roll code's own single-container previews', which run one `[preview]`
@@ -1028,10 +1036,11 @@ health = "/healthz"
   that is a link (out of the tree or not), a file, or isn't there fails that service's start
   saying which (`apps/web is a link…`, `apps/web isn't in the tree at this revision`). The
   other services start as they would.
-- **`watch` is relative to `dir`**: `src/**` is `apps/web/src/**`, `/package.json` the folder's
-  own, a bare name (`*.ts`) at any depth under it, and `**` the whole folder. Without `watch`,
-  every push rebuilds every service, as with `[preview]`; a folder's own `watch = ["**"]` keeps
-  a service's build through pushes that only touch another's.
+- **`watch` is relative to `dir`**: `src/**` is `apps/web/src/**`, `./package.json` the folder's
+  own, a bare name (`*.ts`) at any depth under it, and `**` the whole folder; a leading `/` is the
+  repo's root (`/pnpm-lock.yaml`, `/packages/ui/**`: what a folder's build reads outside it).
+  Without `watch`, every push rebuilds every service, as with `[preview]`; a folder's own
+  `watch = ["**"]` keeps a service's build through pushes that only touch another's.
 - **Side by side in one preview.** Each service is one of the preview's services as a repo's
   `[preview]` is: a host of its own (`web-pr482-shop…`, `api-pr482-shop…`), and every service
   gets every other's URL as `ROLL_PREVIEW_URL_<NAME>` (`ROLL_PREVIEW_URL_API`), as roll apps'
@@ -1073,14 +1082,104 @@ runtime runs it once per preview, service and revision, and keeps the result:
   other revision goes when the next build of the service is kept, or when the earlier push it
   belongs to goes. They all go with their service, their preview (and so with their repo), and
   from a node the preview moved away from. A node keeps at most `ROLL_PREVIEWS_IMAGES_MAX_GB`
-  (20 by default) of builds, by the bytes each adds to its base image, the oldest out. An image a
+  (20 by default) of builds, by the bytes each adds to its base image: past it the project
+  holding the most loses its oldest first. An image a
   container still uses is never removed (Docker refuses; it goes at a later sweep). A daemon
   that starts sweeps what a previous one left by label: images of previews that are gone, and
   ones a newer image of the same name replaced.
-- **Runtimes that keep no image** (Fargate) build at every start, as before (`build`, then
-  `run`), said once in the preview's activity ("web builds each start: this runtime keeps no
-  image"). So do roll code's own single-container previews. A roll apps service builds through
-  roll apps, once per deploy.
+- **`build_keeps = "tree"`** is the repo's word that its `build` writes only inside the repo's
+  folder: a `node_modules`, a `.venv`, a `dist`, nothing installed into the image's own
+  directories (`pip install` into site-packages, `corepack enable`'s shims, `apt-get`, `npm -g`,
+  a browser a test runner downloads to the home directory). It's the only value, and an error
+  without `build`. A runtime that keeps the whole filesystem (Docker) doesn't read it: it keeps
+  whatever a build did. One that keeps only the tree (the fleet, below) keeps a build only
+  with it, because anything a build put elsewhere wouldn't be there at the start.
+- **On the fleet** (Fargate, roll.sh's runtime) there's no image to commit, so what's kept is the
+  working directory's files, in object storage, for a service that says `build_keeps = "tree"`.
+  Any other service builds at each start as before, said once in the preview's activity with
+  what to set ("web builds each start: only a build that writes nothing outside the repo's
+  folder is kept on this runtime (roll.toml: build_keeps = "tree" once it does)"). Everything
+  above holds for a kept build; what differs:
+  - **The build's task.** `build` runs in a task of its own, as a start's does: `fetch` unpacks
+    the tree and the env from the run's bundle, the customer's image runs `build` there, and the
+    task's role can do nothing. Two things differ from a start's task, both in a second copy of
+    the preview template that rolld registers per image: `run` isn't essential (the task outlives
+    the build's process) and `guard` reads the working directory. Its `guard` is
+    `roll-fetch pack`, waiting on the preview port: the one port a node reaches a task on.
+  - **Keeping it.** Once `build` has exited 0, the node signs a PUT (15 minutes) for a key of the
+    build's own and sends it to the guard on that port; the guard packs the working directory,
+    uploads it in one PUT (`If-None-Match: *`: a key is written once) and answers with its size,
+    and the task ends. The URL is made only then: it's never in a `RunTask` request and never
+    has to outlive an hour's build. A build that didn't exit 0 is never asked for its files (the
+    isolation refuses, whoever asks).
+  - **Only rolld is obeyed.** The build shares its task's network, so the guard obeys only a
+    line that carries the task's token: 32 random bytes made for that one task, given on the
+    guard's command line (it authorises nothing outside the task, and the build's container
+    doesn't see it), compared in constant time. A connection that sends anything else is
+    dropped and the guard goes on waiting.
+  - **What the bundle holds**: the working directory's files, directories and symlinks, each
+    file's executable bit and time, read with the pushed tree's rules on the way back in (a
+    build's output is as hostile as a tree). The guard reads it by handles, never by path: each
+    directory and file is opened from its parent without following a link and checked as
+    opened, so something swapped for a link while it's packed fails the pack instead of being
+    followed. No env: a bundle that carries one isn't unpacked as a build's files. The
+    environment a build or a start runs with still travels in its own per-run bundle, deleted
+    once it's in, so no value of a start's stays in a kept build unless the build wrote it into
+    a file (as a Docker image's layer would hold it).
+  - **Its size.** A build may leave `ROLL_PREVIEWS_BUILD_MAX_GB` (4 by default, at most 6:
+    a task's 20 GiB of storage holds the image, the files and their bundle), unpacked, in at
+    most 1,000,000 entries. Its time is `build_timeout`'s hour, then 20 minutes to keep it; the
+    task ends by itself past both, and a stop (a sleep, a new push) isn't held behind the keep.
+  - **A build that can't be kept doesn't fail the start.** Past its size, with a name that isn't
+    UTF-8, or a file or folder the guard can't read (named in the reason; the guard runs
+    without capabilities), the build succeeded and there's nothing to start from: that start
+    builds in its own task, as a runtime that keeps nothing would, the activity says why once
+    ("web builds each start: its build can't be kept (the files are larger than 4096 MiB)"),
+    and later starts of that revision go straight there, without a build task that keeps
+    nothing each wake. An upload that failed falls back the same way for that start only; the
+    next start tries again. A build that fails still fails the start.
+  - **Starts** are the usual preview task: the run's bundle carries the env and, in place of a
+    tree, where the build's files are (a presigned GET, there with the env's values, never in
+    `RunTask`). `fetch` unpacks them. `run` is only `run`.
+  - **Where they live**: `s3://<bucket>/code/builds/<preview>/<service>/<revision>/<when>-<random>.tgz`
+    (`ROLL_CODE_FARGATE_BUILDS_PREFIX`; a part that isn't letters, digits, `_` and `-` goes as
+    `x.<hex>`). The listing is the record: what a key is a build of, its bytes, when it was
+    kept. A key is written once and never again (a build kept twice is two keys, the newer the
+    one starts use, the older swept as a leftover), and never under `code/runs/`, which the
+    bucket expires in a day.
+  - **Eviction** is the same sweep over the same store: a build stays while its preview's
+    service runs its revision or keeps it as an earlier push, and goes with its service, preview
+    and repo. Only a build the store says nothing runs from is deleted (a store that can't be
+    read keeps it), only keys of a build's shape under the prefix, and a daemon that starts
+    sweeps what a previous one left: builds of previews that are gone. Builds are every node's,
+    so a preview that moves to another node starts from the same build (on Docker its images go
+    from the node it left).
+  - **The cap** (`ROLL_PREVIEWS_IMAGES_MAX_GB`) is the deployment's here, every project's builds
+    in one bucket (200 on roll.sh; 20 where it isn't set, a node's on Docker), by the bytes each
+    object takes. Past it the project holding the most loses its oldest build first, again
+    until it fits: one project's big pushes take its own builds, never another's while it
+    holds more. A build that went this way is built again at its next start.
+  - **A start that loses the race**: a build swept between a start finding it and its task
+    fetching it (its push went, the cap took it) fails that start saying so ("its kept build
+    went while it started"); the next start builds again.
+  - **Both ends say so.** Keeping needs this node (`ROLL_CODE_FARGATE_BUILDS=1`) and the preview
+    template's `fetch` image, which moves with stack updates and not with deploys, so the
+    template says it itself (the Docker label `sh.roll.fetch.builds = "1"` on its `fetch`
+    container, read with the template). Builds are kept only when both do; otherwise every
+    start builds, as before. `roll-fetch` refuses a flag it doesn't know and a bundle entry it
+    doesn't know, so a task asked for something its `fetch` can't do fails where it's seen
+    instead of starting in an empty folder.
+  - **Not kept yet**: the repo's package cache (`/roll-cache` is Docker's volume; a build on
+    Fargate downloads its packages again: `## Next`), owners and modes past the executable bit,
+    and hard links (pnpm's store beside its `node_modules` is packed as two copies).
+    `a_kept_build_is_what_every_start_of_its_revision_runs_from`,
+    `a_build_that_fails_or_leaves_too_much_keeps_nothing`,
+    `where_only_the_tree_is_kept_a_build_is_kept_only_when_its_repo_says_it_stays_there`,
+    `a_build_that_cant_be_kept_builds_each_start_instead`.
+- **Runtimes that keep no build** (Fargate without both of the above) build at every start, as
+  before (`build`, then `run`), said once in the preview's activity ("web builds each start:
+  this runtime keeps no build"). So do roll code's own single-container previews. A roll apps
+  service builds through roll apps, once per deploy.
 
 ### A repo without `[preview]`
 
@@ -1092,17 +1191,37 @@ has a URL. roll does the same for `roll.toml` services, without writing anything
   detector (`crates/apps-build`'s `plan`: Next.js, Vite, Astro, Remix, Python, Go, Ruby, PHP, a
   static `index.html`…) reads the default branch's head through previews' code port
   (`Source::suggest`, a leased work tree read as a hostile one, `DirTree`). It only reads files:
-  nothing is installed, built or run. A root it can't place falls back to the folders roll apps'
-  monorepo import finds an app in (`candidates`): one is a `[preview]` that `cd`s into it and
-  `watch`es it, and several (a `package.json` with a start script in `apps/web` and in
-  `apps/api`, a Python app beside a Next.js one) are `[[preview.services]]`, one per folder (at
-  most 8), named after it, with its `dir` and `watch = ["**"]`.
+  nothing is installed, built or run. A root it can't place, or a JS workspace's root
+  (pnpm-workspace.yaml, package.json's `workspaces`: the monorepo, not its app, unless none of
+  its folders is one), falls back to the folders roll apps' monorepo import finds an app in
+  (`candidates`): one is a `[preview]` that `cd`s into it, and several (a `package.json` with a
+  start script in `apps/web` and in `apps/api`, a Python app beside a Next.js one) are
+  `[[preview.services]]`, one per folder (at most 8), named after it, with its `dir`.
 - **The section** (`roll_previews::suggest`, or each service): `image` is the image roll apps' build of it starts
-  from (`node:22-slim`; `oven/bun:1` for bun), `run` its install, build and start commands joined
-  (`corepack enable` first for pnpm and yarn), `port` the one roll apps would give it, `health`
-  when its framework declares one (Rails' and Laravel's `/up`), and `watch` for a folder's app. A
-  static build is served by its framework's own preview server (`vite preview`, `astro preview`)
-  or `serve`; plain files by busybox's httpd, as roll apps serves them. A repo that builds from
+  from (`node:22-slim`; `oven/bun:1` for bun); `build` its install and build commands joined, so
+  they run once per revision and every start and wake runs from the kept build ("Build once,
+  start fast"), written to stay in the repo's folder where roll knows how and then said so
+  (`build_keeps = "tree"`, which keeps it on the fleet too): npm and bun as they are, pnpm and
+  yarn through corepack's commands put in the tree and on the path
+  (`corepack enable --install-directory /app/.corepack/bin`, `COREPACK_HOME` beside it: plain
+  `corepack enable` writes into the image, and `corepack pnpm …` leaves a script that calls
+  `pnpm` without one), pip into a `.venv` in the folder; any other build is left as its tools
+  run it, without the key, and its "why" says so; `run` only its start command; `port`
+  the one roll apps would give it; and `health` its framework's path (Rails' and Laravel's `/up`),
+  else `/`, so the preview is `ready` only once the app answers, never while a first start still
+  installs. A static build is served by its framework's own preview server (`vite preview`,
+  `astro preview`) or `serve`; plain files by busybox's httpd, as roll apps serves them, with no
+  `build`.
+- **What it watches.** An app at the repo's root has no `watch`: every push rebuilds it. A
+  folder's app watches its folder and what its build reads outside it, so a push that only bumps
+  the root's lockfile or a shared package rebuilds it and one to another app doesn't: a workspace
+  package (pnpm, npm, yarn or bun workspaces) the workspace packages it depends on, transitively,
+  and the root's manifests, lockfile and task runner's config (`apps_build::workspace_deps`, as
+  roll apps watches one); any other folder the root's `package.json`, `pnpm-workspace.yaml`,
+  lockfiles, `turbo.json` and `nx.json` that are there. Never the workspace's whole globs
+  (`apps/*` would rebuild every app on every app's push). A service writes them from its `dir`
+  (`watch = ["**", "/pnpm-lock.yaml", "/packages/ui/**"]`). A list longer than a service may
+  have (50) is left out, so every push rebuilds it rather than one keeping a stale build. A repo that builds from
   its own Dockerfile gets none (a `[preview]` runs an image, it doesn't build one: a roll apps
   service does), nor does one whose `roll.toml` doesn't parse. Every suggestion is parsed as
   `roll.toml` would be with it added, so it never suggests a file a preview would refuse.
@@ -5333,12 +5452,17 @@ service's: "Notes on every preview", below).
   the head it told of (`previews.failed_told`), moved in the same write that queues the mail (a
   compare-and-swap), so a retry that fails again at the same head, or a second node that saw the
   same failure, queues nothing, and the next push's failure is told again. The author is a roll
-  account: a pull request's author as its host checked it (`verified_author`, a GitHub login one
-  account linked, `Visitors::account_of_github`; a login two accounts claim names nobody), never
-  the name a change gives itself; a roll change's own author (its handle) only when the change is
-  trusted, since a fork's names whoever its pusher wrote, so a fork's preview mails only a person
-  its host vouched for; a preview of no change, the person who made it (`created_by`). These are
-  the names `GET /v1/previews?by=me` matches a person by (`Engine::authored_by`). Nobody else is told (the project's watchers have the `failed` event and the
+  account: a GitHub pull request's author as GitHub checked it (`verified_author` on a change
+  whose `origin.host` is `github`, `ChangeInfo::github_login`: a GitHub login one account linked,
+  `Visitors::account_of_github`; a login two accounts claim names nobody), never the name a
+  change gives itself. Another host's merge request (GitLab, Bitbucket, Gitea, Azure DevOps)
+  names an account on that host, and roll's accounts link no identity there (only GitHub's), so
+  its opener reaches nobody, by its login or by the name the host shows for them (the change's
+  `author` roll code took from the host): GitLab's `alice` is not the person whose GitHub login
+  is `alice`. A roll change's own author (its handle) counts only when the change is trusted,
+  since a fork's names whoever its pusher wrote, so a fork's preview mails only a person its host
+  vouched for; a preview of no change, the person who made it (`created_by`). These are the names
+  `GET /v1/previews?by=me` matches a person by (`Engine::authored_by`). Nobody else is told (the project's watchers have the `failed` event and the
   "Tell me when a pull request's preview fails" automation). The mail says the preview's
   change (`acme/web #4`) and title, its project's name, the head, the error's first 10 lines and
   the end (20 lines) of the newest output kept for that head that didn't come up ("Kept output"),
@@ -5354,7 +5478,8 @@ service's: "Notes on every preview", below).
   default, `GET`/`PUT /v1/previews/mail/me`, the Account page's Failed previews switch), read
   when the mail goes, so turning it off holds back what's queued. There's no project switch: it's
   one mail a push, to the person who pushed. `a_failed_preview_mails_its_changes_author_once_a_head`,
-  `preview_mail_off_sends_nothing`.
+  `preview_mail_off_sends_nothing`, `another_hosts_opener_is_nobody_in_roll`,
+  `a_github_openers_linked_login_is_theirs`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -5481,7 +5606,7 @@ every route rolld serves under `/v1/previews` with one.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/previews?project=&state=&notes=&by=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word); `by=me`: only the previews of the caller's own changes ("Your previews": the change's author by roll handle or a linked GitHub login, roll code's `author` or a pull request's checked opener; a preview made by hand without a change, by who made it), the person signed in or behind their token, in the projects they're on (a person's token: its person's memberships, as their session's); 400 for the operator (no person) and for another word, and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
+| `GET /v1/previews?project=&state=&notes=&by=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word); `by=me`: only the previews of the caller's own changes ("Your previews": the change's author by roll handle or a linked GitHub login, roll code's `author` as the change's own word or a GitHub pull request's checked opener by a linked GitHub login; another host's merge request's opener, by login or by the name the host shows, is nobody's, as roll's accounts link only GitHub; a preview made by hand without a change, by who made it), the person signed in or behind their token, in the projects they're on (a person's token: its person's memberships, as their session's); 400 for the operator (no person) and for another word, and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/health` | | `{reseal: {key, resealed: "all" \| n, unopened, finished_at} \| null}`: the reseal after a deployment-key rotation ("Credentials at rest", "Key rotation"); null with no deployment key. The operator's and an admin account's (roll-access's catalogue: a token or another person gets 403) |
@@ -6416,7 +6541,9 @@ Until 2026-12 the check rules were `github`'s keys (`github.screenshot`). Those 
     It wakes the service once per push, so it's off by default.
 - **Your previews** (`/dashboard/previews`, Vercel's Deployments list filtered by its author):
   the previews of the signed-in person's own changes in every project they're on
-  (`GET /v1/previews?by=me`), newest first, in the Previews tab's rows and filter
+  (`GET /v1/previews?by=me`: by their roll handle, or a GitHub pull request's opener by a GitHub
+  login they linked; another host's merge requests are nobody's, as "Told when your push broke
+  its preview" says), newest first, in the Previews tab's rows and filter
   (`components/workspace/preview-rows.tsx`), each naming its project; a row opens the preview in
   its project's tab. A page rather than a Home section: Home's sections say what waits in each
   project, and this is a list to filter. The project's tab links it ("Yours in every project"),
@@ -7148,33 +7275,38 @@ replay's recorder, a failed flow's recording kept beside its run on a change's p
 Then SQL on a preview's branch: the data sheet's "SQL" runs a person's statements on a Postgres
 branch signed in as its own role, writes and all, bounded, with `previews_branch_query` for agents
 ("A shell, files and ports in a preview"). Then check settings named for what they are: the check
-rules moved from `github` to `checks`, the old names still read ("Checks").
+rules moved from `github` to `checks`, the old names still read ("Checks"). Then a suggestion
+that's ready when it says so: the detected section's install and build in `build`, its `health`,
+and a folder app watching what its build reads outside it ("A repo without `[preview]`"). Then one
+author per host: a merge request's opener is a GitHub login only on GitHub, for failure mail and
+"Your previews" ("Told when your push broke its preview"). Then built once on the fleet: on
+Fargate the files of a `build` that says it stays in its tree (`build_keeps = "tree"`) are kept in
+object storage per preview, service and revision, handed over by the build's task, and a start
+fetches them and runs only `run` ("`[preview]`", "On the fleet").
 
-1. **Built once on the fleet too**: a `build`'s output kept as a bundle in object storage, and a
-   repo's package cache beside it, so a start on Fargate (roll.sh's runtime) runs only `run`
-   instead of installing and building at every wake.
-2. **A suggestion that's ready when it says so**: the detected section splits install and build
-   into `build`, says `health = "/"`, and watches the root lockfile and the workspace's packages.
-3. **One author per host**: a merge request's opener is looked up only on its own host, never as a
-   GitHub login, for failure mail, "Your previews" and `skip_authors`.
-4. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
+1. **A repo's package cache on the fleet**: a build on Fargate downloads its packages again each
+   time (`/roll-cache` is a Docker volume). A cache bundle per repo beside its kept builds,
+   restored into a build's task and saved by its guard after a green build of a trusted change
+   (an untrusted build reads it and never writes it), the newest replacing the last under the
+   same cap.
+2. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
    rules, so a repo that builds from a Dockerfile gets a preview without roll apps.
-5. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
+3. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-6. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
+4. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
    to review, notes that mention you or are assigned to you, across projects.
-7. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
+5. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
    through roll code's comment, with the note's crop, replay and logs as its context.
-8. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+6. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-9. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
+7. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
    each note, mailed and filterable.
-10. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
+8. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
     from applying said when it's saved.
-11. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+9. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-12. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+10. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

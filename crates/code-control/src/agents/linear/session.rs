@@ -479,7 +479,7 @@ impl StepKind for AgentSession {
             });
             let sent = if p.signal.as_deref() == Some("stop") {
                 st.stopped = true;
-                Self::command(ctx, &machine, &format!("stop_{}", p.seq), Command::RunInterrupt { thread: thread_id }).await
+                Self::command(ctx, &machine, &format!("stop_{}", p.seq), Command::RunInterrupt { thread: thread_id, run: None }).await
             } else if let Some(r) = ask {
                 let response = answer(&r, &p.body, p.signal_value.as_deref());
                 ctx.log(LogLevel::Info, format!("{} answered {} in Linear", p.user_name, r.id.0));

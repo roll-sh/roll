@@ -99,6 +99,28 @@ Actions are roll-access's catalogue's, and the policy is the deployment's (rolld
 `flow_guard: off` turns the guard off here too. A call reads its token's marks once, and a mark is
 written the first time and then at most once a minute. The operator's token is never marked.
 
+## The deployment's policy
+
+roll's MCP policy (docs/permissions.md, "Policy": `mcp_lockdown`, `mcp_read_only`,
+`mcp_require_grant`, `agents_ask`) holds this server as it holds `/v1/mcp`. rolld plugs the policy
+in with the flow guard's (`code_control::FlowPolicy`), read on every request from roll-access's
+copy, which is at most 10 seconds old. Grants never reach this server, so every caller but the
+operator's token (or an open daemon's) is held as a token is at `/v1/mcp`: owner tokens, bots'
+tokens, review apps and callers with no token.
+
+- `mcp_lockdown`: every such connection is in lockdown, whatever its URL asks.
+- `mcp_read_only`: `tools/list` lists only the read-only tools, and a call of any other is a
+  tool error naming the policy.
+- `agents_ask`: a request a call makes that the policy's `agents_ask` covers (its product and
+  action are the catalogue's) is refused, `403 agents_ask`, since there are no approvals to wait
+  on here. The error says to tell the user, or to connect through `/v1/mcp` with a scoped token,
+  where a person can approve it.
+- `mcp_require_grant`: every request here, the operator's token's too, is a `401` saying "this
+  deployment takes agents only as scoped tokens or OAuth: connect to /v1/mcp". Bots' turns use
+  this server, so they stop too.
+
+The rules are `code_control::mcp_policy`.
+
 ## Tools
 
 Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work items are `"wi_…"` or

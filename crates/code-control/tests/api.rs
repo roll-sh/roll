@@ -397,6 +397,8 @@ async fn changes_and_work() {
     a.code.start_queues().unwrap();
     let c = a.wait_change(&id, "landed").await;
     assert!(c["landed_as"].as_str().unwrap().starts_with("cs_"));
+    // When it ended (the timeline's last line), kept apart from `updated_at`, which edits move.
+    assert!(c["ended_at"].is_i64(), "{c}");
     // Its changeset names the change it landed from (GitHub's "merged in #N").
     let cs = a.ok("GET", &format!("{p}/changesets/{}", c["landed_as"].as_str().unwrap()), None).await;
     assert_eq!((cs["change"]["number"].clone(), cs["change"]["title"].clone()), (c["number"].clone(), c["title"].clone()));
@@ -422,8 +424,17 @@ async fn changes_and_work() {
     let c = a.ok("GET", &format!("/v1/code/changes/{cid}"), None).await;
     assert_eq!(c["state"], "conflict");
     assert_eq!(c["conflict"]["paths"], json!(["login.rs"]));
+    assert!(c.get("ended_at").is_none(), "an open change hasn't ended: {c}");
     let c = a.ok("POST", &format!("/v1/code/changes/{cid}/close"), None).await;
     assert_eq!(c["state"], "closed");
+    assert!(c["ended_at"].is_i64(), "{c}");
+    assert!(c.get("ended_by").is_none(), "the admin is nobody: {c}");
+    // A writer reopens it (GitHub's Reopen): open again, no longer ended; an open one can't be.
+    let c = a.ok("POST", &format!("/v1/code/changes/{cid}/reopen"), None).await;
+    assert_eq!(c["state"], "open");
+    assert!(c.get("ended_at").is_none(), "{c}");
+    assert_eq!(a.req("POST", &format!("/v1/code/changes/{cid}/reopen"), None, None).await.0, StatusCode::CONFLICT);
+    a.ok("POST", &format!("/v1/code/changes/{cid}/close"), None).await;
 
     let open = a.ok("GET", &format!("{p}/changes?state=landed"), None).await;
     assert_eq!(open.as_array().unwrap().len(), 1);
@@ -583,6 +594,20 @@ async fn readme_is_rendered_and_sanitized() {
     let r = a.router.clone().oneshot(axum::http::Request::get(format!("{p}/blob/main/x.svg")).body(axum::body::Body::empty()).unwrap()).await.unwrap();
     assert_eq!(r.headers()["content-type"], "image/svg+xml");
     assert_eq!(r.headers()["content-disposition"], "attachment");
+    // A range of a file (a video seeking): 206 with its bytes, 416 past its end, the whole file
+    // when `If-Range` names another version.
+    let get = |range: &str, if_range: Option<&str>| {
+        let mut b = axum::http::Request::get(format!("{p}/blob/main/x.html")).header("range", range);
+        if let Some(v) = if_range {
+            b = b.header("if-range", v);
+        }
+        a.router.clone().oneshot(b.body(axum::body::Body::empty()).unwrap())
+    };
+    let r = get("bytes=1-6", None).await.unwrap();
+    assert_eq!((r.status(), r.headers()["content-range"].to_str().unwrap(), r.headers()["accept-ranges"].to_str().unwrap()), (StatusCode::PARTIAL_CONTENT, "bytes 1-6/18", "bytes"));
+    assert_eq!(&axum::body::to_bytes(r.into_body(), 1024).await.unwrap()[..], b"script");
+    assert_eq!(get("bytes=99-", None).await.unwrap().status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(get("bytes=1-6", Some("\"elsewhere\"")).await.unwrap().status(), StatusCode::OK);
 }
 
 /// Postgres text can't hold NUL characters (SQLite's can): there, text with one is the caller's
@@ -824,6 +849,18 @@ async fn contributions_count_for_the_person_and_private_repos_stay_unnamed() {
     common::git(home, &w, &["add", "-A"]);
     common::git(home, &w, &["commit", "-qm", "topic"]);
     common::git(home, &w, &["push", "-q", "origin", "topic"]);
+    // A second push revises it, as hers (the timeline's "ada pushed revision 2"; a push writes as the server).
+    common::write(&w, "j.txt", "x\n");
+    common::git(home, &w, &["add", "-A"]);
+    common::git(home, &w, &["commit", "-qm", "topic 2"]);
+    common::git(home, &w, &["push", "-q", "origin", "topic"]);
+    let (_, open) = a.req("GET", "/v1/code/repos/ada/open/changes", None, ada).await;
+    let topic = open.as_array().unwrap().iter().find(|c| c["branch"] == "topic").unwrap()["id"].as_str().unwrap().to_string();
+    let (_, revs) = a.req("GET", &format!("/v1/code/changes/{topic}/revisions"), None, ada).await;
+    assert_eq!((&revs[0]["revision"], &revs[0]["by"]), (&json!(2), &json!({ "name": "ada", "agent": false })), "{revs}");
+    // She closes it: it says who ended it (the admin's close, above, names nobody).
+    let (_, closed) = a.req("POST", &format!("/v1/code/changes/{topic}/close"), None, ada).await;
+    assert_eq!((closed["state"].as_str(), closed["ended_by"].as_str()), (Some("closed"), Some("ada")), "{closed}");
     let (s, c) = a.req("POST", "/v1/code/repos/bob/pub/changes", change, bob).await;
     assert_eq!(s, StatusCode::CREATED, "{c}");
     let reviews = format!("/v1/code/changes/{}/reviews", c["id"].as_str().unwrap());

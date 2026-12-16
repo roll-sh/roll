@@ -2059,7 +2059,11 @@ on the watchdog's machine, are folded in):
   GeoIP databases), and nothing fails when a new family is added; restore, follow,
   downsample, rollup, a transform's destination, shrink and split are under the check and
   have no test row; documents a restriction's query looks up (a `terms` lookup, an enrich
-  index) are data, which it doesn't see;
+  index) are data, which it doesn't see; a restriction that isn't in the cluster's state (a
+  derived key's narrowing, the roles a linked cluster sends) is counted for the callers of a
+  write only, so a restricted writer can still give a type to a field only such a
+  restriction names; and a document's new field costs a restricted writer two field tables
+  and a read of every role and API key (review 2 of #2796, L4);
 - a by-query that answers 403 for its `refresh` has written by then (review 1 of #2757; not
   compared with Elasticsearch);
 - differences from Elasticsearch 9.5.5 the pass-through fixture ran into

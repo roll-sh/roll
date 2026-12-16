@@ -321,6 +321,22 @@ pub trait Brancher: Send + Sync {
     }
 }
 
+/// The names a person goes by where a change's author is written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Names {
+    /// Their roll handle (empty: not known).
+    pub handle: String,
+    /// The login of each GitHub account linked to them. roll's accounts link no other host's.
+    pub github: Vec<String>,
+}
+
+impl Names {
+    /// All of them: the handle, then the GitHub logins.
+    pub fn all(&self) -> Vec<String> {
+        std::iter::once(self.handle.clone()).filter(|h| !h.is_empty()).chain(self.github.iter().cloned()).collect()
+    }
+}
+
 /// A change (or branch) as previews see it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChangeInfo {
@@ -343,10 +359,19 @@ pub struct ChangeInfo {
     pub approved: bool,
     /// Who opened it (roll code's `author`): not the one to accept its visual change.
     pub author: String,
-    /// Who opened it as its host checked: a GitHub pull request's `user.login` (roll code's
-    /// `github_author`; never roll's own App). `author` is the change's own word (an API body, a
-    /// pushed commit's author name), so only this one lets `skip_authors` release `required` rules.
+    /// Who opened its merge request as its host checked: the login on `host` (roll code's
+    /// `github_author`, any host's despite the name; never roll's own App). `author` is the
+    /// change's own word (an API body, a pushed commit's author name), so only this one lets
+    /// `skip_authors` release `required` rules. A person in roll is this login only on GitHub
+    /// ([`ChangeInfo::github_login`]).
     pub verified_author: Option<String>,
+    /// The host of the merge request it came from (roll code's `origin.host`: `github`, `gitlab`,
+    /// `bitbucket`, …), None for a change made in roll.
+    pub host: Option<String>,
+    /// `author` is the name its host shows for whoever opened its merge request (or the host's
+    /// own name, `gitlab`, before roll read them), a name on that host rather than the change's
+    /// own word ([`ChangeInfo::own_author`]).
+    pub author_from_host: bool,
     pub github_pr: Option<i64>,
     /// Its repo's roll code owner (`own_…`): who may write to it (roll code's bar for a landing
     /// decision, as accepting regressions is).
@@ -357,6 +382,19 @@ impl ChangeInfo {
     /// Whether running this head is allowed: roll code's rule for untrusted changes.
     pub fn may_run(&self) -> bool {
         self.trusted || self.approved
+    }
+
+    /// Its opener's GitHub login: `verified_author` when its merge request is a GitHub pull
+    /// request. Another host's login names someone on that host, who may not be the person
+    /// whose GitHub login is the same, and roll's accounts link no other host: it names nobody.
+    pub fn github_login(&self) -> Option<&str> {
+        self.verified_author.as_deref().filter(|_| self.host.as_deref() == Some("github"))
+    }
+
+    /// Its author as the change's own word (a roll handle, an API body's name, a pushed commit's
+    /// author), not a name its host showed for its opener.
+    pub fn own_author(&self) -> Option<&str> {
+        (!self.author_from_host).then_some(self.author.as_str())
     }
 }
 
@@ -371,6 +409,9 @@ pub struct ServiceSpec {
     /// Run once per revision, its result kept as an image a start runs `run` from (`roll.toml`
     /// `build`; [`crate::runtime::Runtime`]). None: `run` does everything at each start.
     pub build: Option<String>,
+    /// Its repo says the build writes only inside its tree (`roll.toml` `build_keeps = "tree"`):
+    /// what a runtime that keeps only the tree needs to keep it.
+    pub build_in_tree: bool,
     pub run: String,
     pub port: u16,
     pub memory_mb: u32,
@@ -1666,8 +1707,8 @@ pub trait Visitors: Send + Sync {
     /// login of each GitHub account linked to them): how an author is told apart, whichever name
     /// their change carries. It may read a database: it's called off the async workers. An error
     /// refuses the accept (an author isn't let through because their names couldn't be read).
-    fn names_of(&self, _user: &str) -> anyhow::Result<Vec<String>> {
-        Ok(Vec::new())
+    fn names_of(&self, _user: &str) -> anyhow::Result<Names> {
+        Ok(Names::default())
     }
     /// The account (`usr_…`) roll handle `handle` names, if any: whose own settings a note's mail
     /// reads. Called off the async workers.

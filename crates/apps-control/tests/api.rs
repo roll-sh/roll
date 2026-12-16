@@ -222,8 +222,26 @@ static REWINDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static REWIND_DIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static REWIND_DIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The reads `main`'s fake query route ran (`<as> <ref> <sql>`), and whether its makers may still
+/// read it (rolld asks roll-access).
+static PG_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PG_MAY_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 #[async_trait]
 impl apps_control::integrations::Resources for FakeResources {
+    /// `main`'s read-only query route, as rolld calls it through the gate as `who`.
+    async fn pg_read(&self, who: &apps_control::integrations::Acting, r#ref: &str, _branch: Option<&str>, sql: &str, _rows: usize, _bytes: usize) -> apps_control::Result<apps_control::integrations::PgRows> {
+        if r#ref != "main" {
+            return Err(apps_control::Error::NotFound(format!("no Postgres project {ref}")));
+        }
+        PG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
+        Ok(apps_control::integrations::PgRows { columns: vec!["id".into(), "email".into()], rows: vec![vec![Some("1".into()), Some("a@b.c".into())], vec![Some("2".into()), None]], cut: false })
+    }
+
+    async fn pg_may_read(&self, _who: &apps_control::integrations::Acting, r#ref: &str, _branch: Option<&str>) -> bool {
+        r#ref == "main" && PG_MAY_READ.load(Ordering::SeqCst)
+    }
+
     /// `main`'s WAL position and the time for `cache`, as rolld reads them.
     async fn restore_point(&self, kind: apps_control::model::LinkKind, r#ref: &str, branch: Option<&str>) -> anyhow::Result<Option<apps_control::model::RestorePoint>> {
         let at = code_sql::now_ms() / 1000;
@@ -2319,8 +2337,8 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     assert!(!trail.to_string().contains("sk-very-secret"), "a value never reaches the trail");
     // Step-up (roll secrets' rule): an admin's session reveals production only after a recent
     // sign-in, refused as secrets refuses it; the operator above never is.
-    let as_ada = |method: &str, uri: String, fresh_until: i64| {
-        let mut r = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+    let as_ada_with = |method: &str, uri: String, fresh_until: i64, body: Option<Value>| {
+        let mut r = Request::builder().method(method).uri(uri).header("content-type", "application/json").body(body.map_or_else(Body::empty, |b| Body::from(b.to_string()))).unwrap();
         r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until, session: "ses_1".into() });
         r.extensions_mut().insert(roll_auth::Operator);
         let api = w.api.clone();
@@ -2329,6 +2347,7 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
             (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
         }
     };
+    let as_ada = |method: &str, uri: String, fresh_until: i64| as_ada_with(method, uri, fresh_until, None);
     let (st, stale) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() - 1).await;
     assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
     assert!(!stale.to_string().contains("sk-very-secret"));
@@ -2337,6 +2356,17 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     for (method, uri) in [("POST", format!("{prod}/shell/sessions")), ("DELETE", prod.clone())] {
         let (st, stale) = as_ada(method, uri, code_sql::now_ms() - 1).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method}: {stale}");
+    }
+    // Nor copied out into another environment, run with in a job, or opened by its firewall.
+    let envs = format!("/v1/apps/services/{id}/environments");
+    for (method, uri, body) in [
+        ("PATCH", format!("{envs}/staging/variables"), json!({ "copy_from": "production", "copy": ["API_KEY"] })),
+        ("PUT", format!("{envs}/tmp"), json!({ "variables_from": "production" })),
+        ("POST", format!("{prod}/jobs"), json!({ "command": "env" })),
+        ("PUT", prod.clone(), json!({ "firewall": [{ "action": "allow", "ips": ["203.0.113.0/24"] }] })),
+    ] {
+        let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body)).await;
+        assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
     }
     let (st, fresh) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() + 60_000).await;
     assert_eq!((st, fresh["API_KEY"].as_str()), (StatusCode::OK, Some("sk-very-secret")), "{fresh}");
@@ -3289,6 +3319,64 @@ impl apps_control::integrations::LinkMakers for Makers {
     }
 }
 
+/// A linked roll Postgres' saved queries (README, "Data tab"): run as the person who asks through
+/// roll Postgres' own read-only route and kept in their history on that source, saved, and shared
+/// by a link that runs as its maker, which stops at once when its maker can't read the database
+/// any more, its kept result too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_linked_postgres_query_is_saved_run_and_shared_at_its_makers_rights() {
+    let w = world().await;
+    w.apps.set_link_makers(Arc::new(Makers(Arc::new(std::sync::atomic::AtomicBool::new(true)))));
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "api", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "links": [{"kind": "postgres", "ref": "main"}] }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production/template");
+    let as_ada = |method: &str, path: String, body: Option<Value>| {
+        let mut r = Request::builder().method(method).uri(path).header("content-type", "application/json").body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap();
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: i64::MAX, session: "ses_1".into() });
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let text = "SELECT id, email FROM users WHERE note <> 'hunter4'";
+    // Run as Ada, at her rights there, and kept in her history on that source only.
+    let (st, a) = as_ada("POST", format!("{base}/query"), Some(json!({ "query": text, "source": "pg:main" }))).await;
+    assert_eq!((st, &a["template"], &a["rows"][1]), (StatusCode::OK, &json!("postgres"), &json!(["2", null])), "{a}");
+    assert_eq!(PG_READS.lock().last().cloned(), Some(format!("usr_ada main {text}")));
+    assert_eq!(as_ada("POST", format!("{base}/query"), Some(json!({ "query": "SELECT 1", "source": "pg:orders" }))).await.0, StatusCode::NOT_FOUND, "a Postgres it doesn't link");
+    let (_, h) = as_ada("GET", format!("{base}/history?source=pg:main"), None).await;
+    assert_eq!((h.as_array().map(Vec::len), &h[0]["query"]), (Some(1), &json!(text)), "{h}");
+    assert_eq!(as_ada("GET", format!("{base}/history"), None).await.1, json!([]), "the template's is apart");
+    // Saved for that source, listed there only, sealed at rest.
+    let (st, q) = as_ada("POST", format!("{base}/queries"), Some(json!({ "name": "Users", "query": text, "source": "pg:main" }))).await;
+    assert_eq!((st, &q["source"]), (StatusCode::CREATED, &json!("pg:main")), "{q}");
+    let sq = q["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "GET", &format!("{base}/queries?source=pg:main"), None).await.1[0]["id"], json!(sq));
+    assert_eq!(call(&w.api, "GET", &format!("{base}/queries"), None).await.1, json!([]));
+    let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
+    assert!(!raw.windows(7).any(|x| x == b"hunter4"), "sealed at rest");
+    // A link runs it as its maker (here the operator), and keeps its result for max_age.
+    let mut r = Request::builder().method("POST").uri(format!("{base}/queries/{sq}/links")).header("content-type", "application/json").body(Body::from("{}")).unwrap();
+    r.extensions_mut().insert(roll_auth::Operator);
+    let resp = w.api.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let link: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let path = link["path"].as_str().unwrap().to_string();
+    let (st, rows) = call(&w.api, "GET", &path, None).await;
+    assert_eq!((st, &rows["rows"][0]), (StatusCode::OK, &json!(["1", "a@b.c"])), "{rows}");
+    assert_eq!(PG_READS.lock().last().cloned(), Some(format!("operator main {text}")));
+    let ran = PG_READS.lock().len();
+    assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::OK);
+    assert_eq!(PG_READS.lock().len(), ran, "its kept result");
+    // Its maker can't read that database any more: the link is gone for its holder, kept result too.
+    PG_MAY_READ.store(false, Ordering::SeqCst);
+    let (st, e) = call(&w.api, "GET", &path, None).await;
+    PG_MAY_READ.store(true, Ordering::SeqCst);
+    assert_eq!((st, PG_READS.lock().len()), (StatusCode::NOT_FOUND, ran), "{e}");
+}
+
 /// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by
 /// its id as roll_read and audited by it, downloaded as CSV with a formula cell neutralised and a
 /// number left alone, and a link that runs it and nothing else, under its own service, while its
@@ -3771,8 +3859,8 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
             let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { folder: false, binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
             Ok(vec![var("PG_URL", "postgres://app:pw@db.roll.test:5432/main", "postgres", "main"), var("BUCKET_URL", "s3://assets", "bucket", "assets")])
         }
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
-            true
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            Ok(true)
         }
     }
     let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Linked)).await;
@@ -8411,8 +8499,8 @@ async fn a_view_runs_its_deployment_on_its_own_values_shut_in() {
             let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { folder: false, binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
             Ok(vec![var("DATABASE_URL", "postgres://app:pw@127.0.0.1:55432/main", "postgres", "main"), var("REDIS_URL", "redis://default:pw@127.0.0.1:6380", "redis", "cache")])
         }
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
-            true
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            Ok(true)
         }
     }
     let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Linked)).await;
@@ -10460,6 +10548,13 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
         async fn digest_as(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
             Ok(format!("v{}", STAGING.load(Ordering::SeqCst)))
         }
+        // Revealing staging's (a step-up environment) asks the session to confirm it's them.
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, ask: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            match ask.refs.iter().any(|r| r.starts_with("roll://staging/")) {
+                true => Err(apps_control::integrations::StepUp("confirm it's you first: revealing staging's".into()).into()),
+                false => Ok(true),
+            }
+        }
     }
     // The version of staging's folder the bound reference reads.
     static STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -10489,6 +10584,9 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     assert_eq!(call(&w.api, "GET", &base, None).await.1["needs_deploy"], true, "staging's folder moved");
     let (_, vars) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
     assert!(!vars.to_string().contains("postgres://from-secrets"), "never shown: {vars}");
+    // Reading what reveals them (files, a shell) is asked the same step-up, never "you may not".
+    let (st, stale) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
+    assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
     // A rollback across a changed reference puts its maker back with it (roll's own, asking as
     // nobody): read as them again, never as the service, and nothing to re-save.
     let d1 = d["id"].as_str().unwrap().to_string();
@@ -10873,8 +10971,8 @@ async fn secret_values_are_revealed_only_as_roll_secrets_allows() {
                 apps_control::integrations::SecretVar { folder: false, binding: None, name: "SIGNING_KEY".into(), value: "only-for-runtimes".into(), link: None, sensitive: true, plain: false },
             ])
         }
-        async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
-            who.operator
+        async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            Ok(who.operator)
         }
         async fn ensure(&self, _: &str, env: &str) -> anyhow::Result<()> {
             ENSURED.lock().push(env.to_string());
@@ -10935,8 +11033,8 @@ async fn secret_values_are_revealed_only_as_roll_secrets_allows() {
     assert_eq!(call(&w.api, "GET", &format!("{base}/pending"), None).await.1["secrets"], false);
     assert!(w.apps.watch_secrets().await.is_empty(), "nothing moved since: the minute's pass adds nothing");
     assert_eq!(call(&w.api, "POST", &format!("{base}/shell/sessions"), None).await.0, StatusCode::FORBIDDEN);
-    let (_, job) = call(&w.api, "POST", &format!("{base}/jobs"), Some(json!({"command": "exit 0"}))).await;
-    assert_eq!(call(&w.api, "GET", &format!("{base}/jobs/{}/logs", job["id"].as_str().unwrap()), None).await.0, StatusCode::FORBIDDEN);
+    // A job runs a command of their choosing with them: refused before it starts, as a shell is.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/jobs"), Some(json!({"command": "env"}))).await.0, StatusCode::FORBIDDEN);
 }
 
 

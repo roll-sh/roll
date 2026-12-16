@@ -42,30 +42,35 @@ const (
 	templateDir    = "/run/roll-template"
 	agentTokenFile = agentDir + "/agent-token"
 	defaultPort    = 2773
-	// maxInlineTemplate caps secrets.roll.sh/template (a pod's annotations together are 256 KiB).
+	// maxInlineTemplate caps each inline template (a pod's annotations together are 256 KiB).
 	maxInlineTemplate = 16 << 10
+	// maxFiles caps the files a pod has the agent write, its templates' and write's together (the
+	// agent writes 32 at most, and refuses to start with more).
+	maxFiles = 32
 )
 
 // The annotations a pod may set (each validated; any other under the prefix is refused).
 var annotations = map[string]string{
-	"identity":           "the workload identity the sidecar logs in as (idn_…; required)",
-	"environment":        "the environment a read that names none reads, and what's prefetched (required)",
-	"project":            "the project (prj_…, or its name); the identity's own when left out",
-	"path":               "the folder a read that names none reads (default /)",
-	"prefetch":           "folders read before the app starts, ENV:PATH,… (default the environment's path)",
-	"write":              "also write the folder to a file in the agent's memory volume: dotenv or json",
-	"template":           "render the agent's file from this template ({{ .KEY | json }}…; 16 KiB at most)",
-	"template-configmap": "render the agent's file from a template in a ConfigMap of the pod's namespace: NAME/KEY",
-	"template-output":    "the rendered file's name in /run/roll (default secrets)",
-	"file-group":         "the group (a GID) the agent's files are shared through (0640), when its containers run as different users; else the pod's fsGroup, only with a containers list",
-	"containers":         "the containers given the agent (comma-separated; default all)",
-	"run-as-user":        "the user the sidecar runs as, when the pod's securityContext names none (the app's image's user)",
-	"port":               "the agent's port on 127.0.0.1 (default 2773)",
-	"image":              "the agent's image (default the injector's)",
-	"cpu-request":        "the sidecar's CPU request",
-	"cpu-limit":          "the sidecar's CPU limit",
-	"memory-request":     "the sidecar's memory request",
-	"memory-limit":       "the sidecar's memory limit",
+	"identity":                "the workload identity the sidecar logs in as (idn_…; required)",
+	"environment":             "the environment a read that names none reads, and what's prefetched (required)",
+	"project":                 "the project (prj_…, or its name); the identity's own when left out",
+	"path":                    "the folder a read that names none reads (default /)",
+	"prefetch":                "folders read before the app starts, ENV:PATH,… (default the environment's path)",
+	"write":                   "also write the folder to a file in the agent's memory volume: dotenv or json",
+	"template":                "render the agent's file from this template ({{ .KEY | json }}…; 16 KiB at most)",
+	"template-configmap":      "render the agent's file from a template in a ConfigMap of the pod's namespace: NAME/KEY",
+	"template-output":         "the rendered file's name in /run/roll (default secrets)",
+	"template.NAME":           "one more template, inline, rendered to /run/roll/NAME (16 KiB at most; 32 files a pod, write's included)",
+	"template-configmap.NAME": "one more template, from a ConfigMap of the pod's namespace (NAME/KEY), rendered to /run/roll/NAME",
+	"file-group":              "the group (a GID) the agent's files are shared through (0640), when its containers run as different users; else the pod's fsGroup, only with a containers list",
+	"containers":              "the containers given the agent (comma-separated; default all)",
+	"run-as-user":             "the user the sidecar runs as, when the pod's securityContext names none (the app's image's user)",
+	"port":                    "the agent's port on 127.0.0.1 (default 2773)",
+	"image":                   "the agent's image (default the injector's)",
+	"cpu-request":             "the sidecar's CPU request",
+	"cpu-limit":               "the sidecar's CPU limit",
+	"memory-request":          "the sidecar's memory request",
+	"memory-limit":            "the sidecar's memory limit",
 }
 
 // injectorConfig is the injector's own: what every sidecar gets.
@@ -164,12 +169,26 @@ type want struct {
 	write                                string // "", dotenv or json
 	// A template, inline or from a ConfigMap (NAME/KEY), and the file it renders to.
 	template, templateConfigMap, templateOutput string
-	fileGroup                                   *int64
-	containers                                  []string
-	runAsUser                                   *int64
-	port                                        int
-	image                                       string
-	resources                                   map[string]string
+	// More templates (template.NAME, template-configmap.NAME), each rendered to /run/roll/NAME.
+	named      []namedTemplate
+	fileGroup  *int64
+	containers []string
+	runAsUser  *int64
+	port       int
+	image      string
+	resources  map[string]string
+}
+
+// namedTemplate is a template.NAME or template-configmap.NAME annotation: its file's name in
+// /run/roll, and the template inline or as a ConfigMap's NAME/KEY.
+type namedTemplate struct {
+	name, inline, configMap string
+}
+
+// templateSource is one template the sidecar reads: where it is in the template volume, and
+// where it comes from (an annotation, or a ConfigMap's key).
+type templateSource struct {
+	path, annotation, configMap string
 }
 
 // asked reads the pod's annotations strictly: a bad or unknown one is a refusal naming it.
@@ -190,10 +209,29 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 		if k == injectedAnnotation {
 			continue
 		}
-		if _, ok := annotations[name]; !ok {
+		bad := func(why string) error { return refuse("%s: %s (got %q)", k, why, v) }
+		if kind, file, ok := strings.Cut(name, "."); ok && (kind == "template" || kind == "template-configmap") {
+			if !fileNameRe.MatchString(file) || file == "agent-token" {
+				return nil, refuse("%s: a template's file name in /run/roll after the dot: A-Z, a-z, 0-9, ., _ and -, not agent-token", k)
+			}
+			t := namedTemplate{name: file}
+			if kind == "template" {
+				if v == "" || len(v) > maxInlineTemplate || !utf8.ValidString(v) {
+					return nil, refuse("%s: a template, 1 byte to %d KiB of UTF-8 (got %d bytes): a longer one goes in a ConfigMap (%stemplate-configmap.%s)", k, maxInlineTemplate>>10, len(v), annotationPrefix, file)
+				}
+				t.inline = v
+			} else {
+				if !configMapRe.MatchString(v) {
+					return nil, bad("a ConfigMap in the pod's namespace and its key, NAME/KEY")
+				}
+				t.configMap = v
+			}
+			w.named = append(w.named, t)
+			continue
+		}
+		if _, ok := annotations[name]; !ok || strings.Contains(name, ".") {
 			return nil, refuse("%s isn't an annotation the roll secrets injector knows (it reads %s)", k, known())
 		}
-		bad := func(why string) error { return refuse("%s: %s (got %q)", k, why, v) }
 		switch name {
 		case "identity":
 			if !identityRe.MatchString(v) {
@@ -300,6 +338,21 @@ func asked(ann map[string]string, cfg injectorConfig) (*want, error) {
 	if (w.template != "" || w.templateConfigMap != "") && w.templateOutput == "" {
 		w.templateOutput = "secrets"
 	}
+	// Every file in /run/roll is one template's (or write's): named once.
+	seen := map[string]bool{}
+	if out := w.outFile(); out != "" {
+		seen[strings.TrimPrefix(out, agentDir+"/")] = true
+	}
+	for _, t := range w.named {
+		if seen[t.name] {
+			return nil, refuse("/run/roll/%s is named twice (by %stemplate.%s or %stemplate-configmap.%s, and another of them, %stemplate-output or %swrite): name each file once", t.name, annotationPrefix, t.name, annotationPrefix, t.name, annotationPrefix, annotationPrefix)
+		}
+		seen[t.name] = true
+	}
+	// seen holds every file: write's or the pod's template's, and each named template's.
+	if n := len(seen); n > maxFiles {
+		return nil, refuse("the pod names %d files for the agent to write (its templates' and %swrite's): %d at most", n, annotationPrefix, maxFiles)
+	}
 	if w.prefetch == nil {
 		w.prefetch = []string{w.environment + ":" + w.path}
 	}
@@ -317,6 +370,26 @@ func (w *want) outFile() string {
 		return agentDir + "/secrets.env"
 	}
 	return ""
+}
+
+// templateSources are the templates the sidecar reads, in the order it's given them: the pod's
+// template (at template), then each named one (at named/NAME).
+func (w *want) templateSources() []templateSource {
+	var out []templateSource
+	switch {
+	case w.template != "":
+		out = append(out, templateSource{path: "template", annotation: annotationPrefix + "template"})
+	case w.templateConfigMap != "":
+		out = append(out, templateSource{path: "template", configMap: w.templateConfigMap})
+	}
+	for _, t := range w.named {
+		src := templateSource{path: "named/" + t.name, configMap: t.configMap}
+		if t.inline != "" {
+			src.annotation = annotationPrefix + "template." + t.name
+		}
+		out = append(out, src)
+	}
+	return out
 }
 
 func known() string {
@@ -467,16 +540,10 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 		}}},
 		map[string]any{"name": agentVolume, "emptyDir": map[string]any{"medium": "Memory"}},
 	}
-	// A template reaches the sidecar only, read-only, beside (never in) the memory volume.
-	if w.template != "" {
-		volumes = append(volumes, map[string]any{"name": templateVolume, "downwardAPI": map[string]any{"items": []any{
-			map[string]any{"path": "template", "fieldRef": map[string]any{"fieldPath": "metadata.annotations['" + annotationPrefix + "template']"}},
-		}}})
-	} else if w.templateConfigMap != "" {
-		name, key, _ := strings.Cut(w.templateConfigMap, "/")
-		volumes = append(volumes, map[string]any{"name": templateVolume, "configMap": map[string]any{"name": name, "items": []any{
-			map[string]any{"key": key, "path": "template"},
-		}}})
+	// Templates reach the sidecar only, read-only, beside (never in) the memory volume: one projected
+	// volume of the pod's own annotations (downward API) and its ConfigMaps' keys.
+	if v := templateVolumeFor(w.templateSources()); v != nil {
+		volumes = append(volumes, v)
 	}
 	if pod.Spec.Volumes == nil {
 		ops = append(ops, patchOp{"add", "/spec/volumes", volumes})
@@ -500,6 +567,37 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 		ops = append(ops, patchOp{"add", "/metadata/annotations/" + escape(injectedAnnotation), "true"})
 	}
 	return ops, nil
+}
+
+// templateVolumeFor is the projected volume holding the templates, or nil when there are none:
+// the annotations' in one downward API source, then each ConfigMap's keys in a source of its own
+// (in the order first named).
+func templateVolumeFor(sources []templateSource) map[string]any {
+	if len(sources) == 0 {
+		return nil
+	}
+	var inline []any
+	var maps []string
+	keys := map[string][]any{}
+	for _, s := range sources {
+		if s.annotation != "" {
+			inline = append(inline, map[string]any{"path": s.path, "fieldRef": map[string]any{"fieldPath": "metadata.annotations['" + s.annotation + "']"}})
+			continue
+		}
+		name, key, _ := strings.Cut(s.configMap, "/")
+		if _, ok := keys[name]; !ok {
+			maps = append(maps, name)
+		}
+		keys[name] = append(keys[name], map[string]any{"key": key, "path": s.path})
+	}
+	var projected []any
+	if inline != nil {
+		projected = append(projected, map[string]any{"downwardAPI": map[string]any{"items": inline}})
+	}
+	for _, name := range maps {
+		projected = append(projected, map[string]any{"configMap": map[string]any{"name": name, "items": keys[name]}})
+	}
+	return map[string]any{"name": templateVolume, "projected": map[string]any{"sources": projected}}
 }
 
 // sharedGroup is the group the agent's files are shared through, and whether the injector must
@@ -626,6 +724,9 @@ func sidecarFor(w *want, cfg injectorConfig, user, podUser *int64, group *shared
 	case w.write != "":
 		args = append(args, "--write", w.outFile(), "--write-format", w.write)
 	}
+	for _, t := range w.named {
+		args = append(args, "--render", templateDir+"/named/"+t.name+"="+agentDir+"/"+t.name)
+	}
 	if group != nil {
 		args = append(args, "--file-group", strconv.FormatInt(group.gid, 10), "--file-mode", "0640")
 	}
@@ -664,7 +765,7 @@ func sidecarFor(w *want, cfg injectorConfig, user, podUser *int64, group *shared
 		{"name": oidcVolume, "mountPath": oidcDir, "readOnly": true},
 		{"name": agentVolume, "mountPath": agentDir},
 	}
-	if w.template != "" || w.templateConfigMap != "" {
+	if len(w.templateSources()) > 0 {
 		mounts = append(mounts, map[string]any{"name": templateVolume, "mountPath": templateDir, "readOnly": true})
 	}
 	return map[string]any{

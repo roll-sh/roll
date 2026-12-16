@@ -145,13 +145,26 @@ The app gets `ROLL_AGENT_URL` and `ROLL_AGENT_TOKEN_FILE`; with `secrets.roll.sh
 (or `json`) also `ROLL_SECRETS_FILE`, the folder as a file the agent rewrites when it changes. With
 `secrets.roll.sh/template` (inline, 16 KiB at most) or `secrets.roll.sh/template-configmap:
 NAME/KEY` that file is a template rendered (`{{ .DATABASE_URL | yaml }}`; filters `json`, `yaml`,
-`shell`, `dotenv`, `base64`), at `/run/roll/<secrets.roll.sh/template-output>`. Containers that run
+`shell`, `dotenv`, `base64`; `{{ range . }}{{ .Key }}={{ .Value | shell }}{{ end }}` over every key),
+at `/run/roll/<secrets.roll.sh/template-output>`. More templates, `secrets.roll.sh/template.NAME`
+(inline) or `secrets.roll.sh/template-configmap.NAME`, each render to `/run/roll/NAME` (32 files a pod at most,
+`write`'s or `template`'s included; a pod with more is denied).
+The injector runs no command after a render: an annotation can't run one in the app's container,
+and signalling the app would need `shareProcessNamespace`, which shows each container's processes,
+environment and files to the others (docs/secrets.md, "A Kubernetes injector"); have the app watch
+its file or ask the agent. Containers that run
 as different users share the agent's files only when the pod asks: through the group
 `secrets.roll.sh/file-group` names, or the pod's `fsGroup` when `secrets.roll.sh/containers` lists
 the containers that read. The token and the file are 0640 in that group, so anything in the group
 can ask the agent for values, as with Vault Agent Injector. A pod of different users with no group,
 or with an `fsGroup` and no list (a log shipper would get the group too), is denied, saying how to
 opt in. A bad annotation is a denied pod whose message names it.
+
+Anyone who may update `pods/ephemeralcontainers` in a namespace can add a container (`kubectl
+debug`) to a running pod that mounts the agent's volume, whatever the pod's annotations say: treat
+that permission as `pods/exec`. With `--set ephemeralContainersPolicy.enabled=true` (off by default)
+the chart adds a ValidatingAdmissionPolicy that refuses an ephemeral container mounting the
+injector's volumes or targeting the agent's container.
 
 ```
 helm install roll-secrets-injector injector-chart -n roll-system --create-namespace \

@@ -78,9 +78,11 @@ async fn a_preview_with_no_services_says_so() {
 }
 
 /// A repo with only a `package.json` (Next.js) gets a suggested `[preview]` from roll apps'
-/// detector, read on its default branch through real roll code; a monorepo with an app in each of
-/// two folders gets `[[preview.services]]`, one in each; one whose `roll.toml` has a `[preview]`
-/// gets none.
+/// detector, read on its default branch through real roll code: installed and built once
+/// (`build`), started from that (`run`), and ready only once its root page answers. A pnpm
+/// monorepo with an app in each of two folders gets `[[preview.services]]`, one in each, each
+/// rebuilt by a push to the root's lockfile or a workspace package it uses, never by another
+/// app's. One whose `roll.toml` has a `[preview]` gets none.
 #[tokio::test]
 async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let dir = tempfile::tempdir().unwrap();
@@ -90,19 +92,29 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
     let package = r#"{"scripts": {"build": "next build", "start": "next start"}, "dependencies": {"next": "15.0.0", "react": "19.0.0"}}"#;
     let configured = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
-    let server = r#"{"scripts": {"start": "node server.js"}}"#;
+    let server = r#"{"name": "server", "scripts": {"start": "node server.js"}}"#;
+    let site = r#"{"name": "site", "scripts": {"build": "next build", "start": "next start"}, "dependencies": {"next": "15.0.0", "react": "19.0.0", "@acme/ui": "workspace:*"}}"#;
     // The same app in both; only `api` says how its previews run it.
     for (name, files) in [
         ("web", json!({ "package.json": { "content": package } })),
         ("api", json!({ "package.json": { "content": package }, "roll.toml": { "content": configured } })),
-        ("mono", json!({ "apps/site/package.json": { "content": package }, "apps/server/package.json": { "content": server }, "apps/server/server.js": { "content": "" } })),
+        ("pn", json!({ "package.json": { "content": package }, "pnpm-lock.yaml": { "content": "lockfileVersion: '9.0'\n" } })),
+        ("mono", json!({
+            "package.json": { "content": r#"{"name": "mono", "private": true}"# },
+            "pnpm-workspace.yaml": { "content": "packages:\n  - apps/*\n  - packages/*\n" },
+            "pnpm-lock.yaml": { "content": "lockfileVersion: '9.0'\n" },
+            "apps/site/package.json": { "content": site },
+            "apps/server/package.json": { "content": server },
+            "apps/server/server.js": { "content": "" },
+            "packages/ui/package.json": { "content": r#"{"name": "@acme/ui"}"# },
+        })),
     ] {
         let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": name })).await.unwrap();
         code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": files })).unwrap(), None, false).await.unwrap();
     }
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let shop = ws.create("", "shop", "", None).unwrap();
-    for repo in ["acme/web", "acme/api", "acme/mono"] {
+    for repo in ["acme/web", "acme/api", "acme/pn", "acme/mono"] {
         ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, repo, 0.0, 0.0).unwrap();
     }
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
@@ -114,17 +126,44 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let web = of("acme/web");
     let toml = web["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the Next.js repo: {web}"));
     let spec = code_preview::RollToml::parse(toml).unwrap().preview.expect("a [preview] section");
-    // Its own scripts, built then started, in the image roll apps builds it from.
-    assert_eq!((spec.image.as_str(), spec.run.as_str(), spec.port), ("node:22-slim", "npm install && npm run build && npm run start", 8080), "{toml}");
+    // Its own scripts in the image roll apps builds it from: installed and built once per
+    // revision, started from that, and ready once it answers.
+    assert_eq!(
+        (spec.image.as_str(), spec.build.as_deref(), spec.run.as_str(), spec.port, spec.health.as_deref()),
+        ("node:22-slim", Some("npm install && npm run build"), "npm run start", 8080, Some("/")),
+        "{toml}"
+    );
+    assert!(spec.build_in_tree, "npm installs into the folder, and the section says so: {toml}");
+    // pnpm through corepack's commands put in the tree and on the path, at the build and at the
+    // start (a script that calls pnpm finds it), never `corepack enable` into the image.
+    let pn = of("acme/pn");
+    let toml = pn["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the pnpm repo: {pn}"));
+    let spec = code_preview::RollToml::parse(toml).unwrap().preview.expect("a [preview] section");
+    let (build, path) = (spec.build.as_deref().unwrap_or_default(), "export PATH=/app/.corepack/bin:$PATH && ");
+    assert!(build.starts_with(&format!("mkdir -p /app/.corepack/bin && {path}corepack enable --install-directory /app/.corepack/bin && pnpm install")), "{toml}");
+    assert!(build.ends_with(" && pnpm run build"), "{toml}");
+    assert_eq!((spec.run.as_str(), spec.env.get("COREPACK_HOME").map(String::as_str), spec.build_in_tree), (format!("{path}npm run start").as_str(), Some("/app/.corepack"), true), "{toml}");
     assert_eq!(web["base"], code.store.get_ref(&code.find_repo_following("acme", "web").unwrap().id, "main").unwrap().unwrap().to_string());
     assert_eq!(of("acme/api")["toml"], json!(null), "a repo with a [preview] gets none");
     let mono = of("acme/mono");
     let toml = mono["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the monorepo: {mono}"));
     let parsed = code_preview::RollToml::parse(toml).unwrap();
-    let services: Vec<(Option<&str>, Option<&str>, &str)> = parsed.services.iter().map(|s| (s.name.as_deref(), s.dir.as_deref(), s.run.as_str())).collect();
-    assert_eq!(services.len(), 2, "{toml}");
-    assert!(services.contains(&(Some("site"), Some("apps/site"), "npm install && npm run build && npm run start")), "{toml}");
-    assert!(services.contains(&(Some("server"), Some("apps/server"), "npm install && node server.js")), "{toml}");
+    assert_eq!(parsed.services.len(), 2, "{toml}");
+    let service = |name: &str| parsed.services.iter().find(|s| s.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("a {name} service: {toml}"));
+    let (site, server) = (service("site"), service("server"));
+    assert_eq!((site.dir.as_deref(), site.build.as_deref(), site.run.as_str()), (Some("apps/site"), Some("npm install && npm run build"), "npm run start"), "{toml}");
+    assert_eq!((server.dir.as_deref(), server.build.as_deref(), server.run.as_str()), (Some("apps/server"), Some("npm install"), "node server.js"), "{toml}");
+    // What a push rebuilds, read as a preview reads each service's `watch` (relative to its `dir`).
+    let rebuilds = |name: &str, path: &str| {
+        let watch = roll_previews::code::service_of("acme/mono", service(name)).watch;
+        let patterns: Vec<_> = watch.iter().map(|w| code_control::review::pattern::Pattern::new(w).unwrap()).collect();
+        code_control::review::pattern::any_match(&patterns, path)
+    };
+    for path in ["apps/site/app/page.tsx", "pnpm-lock.yaml", "package.json", "packages/ui/button.tsx"] {
+        assert!(rebuilds("site", path), "a push to {path} rebuilds the site: {toml}");
+    }
+    assert!(rebuilds("server", "pnpm-lock.yaml") && !rebuilds("server", "packages/ui/button.tsx"), "the server uses no workspace package: {toml}");
+    assert!(!rebuilds("site", "apps/server/server.js") && !rebuilds("site", "apps/site-old/x.ts"), "another app's push keeps the site's build: {toml}");
 }
 
 /// A roll code event wakes only the previews of the projects whose repo it names: another
@@ -2351,9 +2390,9 @@ async fn by_me_lists_only_your_changes_previews_in_your_projects() {
         fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
             true
         }
-        fn names_of(&self, user: &str) -> anyhow::Result<Vec<String>> {
+        fn names_of(&self, user: &str) -> anyhow::Result<roll_previews::ports::Names> {
             let h = user.trim_start_matches("usr_");
-            Ok(vec![h.to_string(), format!("{h}-gh")])
+            Ok(roll_previews::ports::Names { handle: h.to_string(), github: vec![format!("{h}-gh")] })
         }
     }
     let _ = e.engine.visitors.set(Arc::new(Names));
@@ -3049,6 +3088,11 @@ impl roll_previews::ports::Visitors for FailedMailbox {
 /// A preview whose seed fails, its change by `carol-gh` (GitHub's word) though it calls itself
 /// `mallory`'s, with a secret its seed prints, and mail through [`FailedMailbox`].
 fn failing_preview() -> (Env, Arc<FailedMailbox>) {
+    failing_preview_of(ChangeInfo { author: "mallory".into(), verified_author: Some("carol-gh".into()), ..change("chg_f", 4) })
+}
+
+/// [`failing_preview`] of change `c` (`chg_f`).
+fn failing_preview_of(c: ChangeInfo) -> (Env, Arc<FailedMailbox>) {
     let e = env_with_config(json!({ "enabled": true, "seed": { "image": "node:22", "run": "node seed.js" } }), |c| {
         c.api_url = Some("https://roll.example".into());
         c.web_url = Some("https://roll.example".into());
@@ -3057,8 +3101,60 @@ fn failing_preview() -> (Env, Arc<FailedMailbox>) {
     let mailbox = Arc::new(FailedMailbox::default());
     let _ = e.engine.visitors.set(mailbox.clone());
     e.apps.seed_exit.store(3, Ordering::SeqCst);
-    e.code.open(ChangeInfo { author: "mallory".into(), verified_author: Some("carol-gh".into()), ..change("chg_f", 4) });
+    e.code.open(c);
     (e, mailbox)
+}
+
+/// Change `chg_f` as roll code says it came from a merge request on `host` that `carol-gh`
+/// opened (the host's checked login, the name it shows, a change named after it, as
+/// `hosts::ingest` records one), read through the real `CodeSource` from real roll code.
+async fn opened_on(host: &str) -> ChangeInfo {
+    use roll_previews::ports::Source as _;
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let files = |text: &str| serde_json::from_value::<code_control::WriteFiles>(json!({ "message": text, "files": { "index.html": { "content": text } } })).unwrap();
+    code.land_api(&repo, &admin, &files("one"), None, false).await.unwrap();
+    let main = code.store.get_ref(&repo.id, "main").unwrap().unwrap();
+    let cs = code.write(&repo, &admin, &serde_json::from_value(json!({ "base": main.to_string(), "message": "two", "files": { "index.html": { "content": "two" } } })).unwrap()).await.unwrap();
+    let c = code.create_change_as(&repo, &admin, &json!({ "title": "t", "changeset": cs.to_string(), "author": "carol-gh" }), None, true).await.unwrap();
+    code.db
+        .sql()
+        .execute("UPDATE changes SET github_pr = 7, host = ?, github_author = 'carol-gh', host_author = 'carol-gh' WHERE id = ?", [host, c.id.as_str()])
+        .unwrap();
+    let got = roll_previews::code::CodeSource::new(code).change(&c.id).await.unwrap().unwrap();
+    ChangeInfo { host: got.host, verified_author: got.verified_author, author: got.author, author_from_host: got.author_from_host, ..change("chg_f", 4) }
+}
+
+/// What a failed preview of `c` mails, and whether it's in `by=me` of the member whose roll
+/// handle is `carol` and whose linked GitHub login is `carol-gh`.
+async fn mailed_and_mine(c: ChangeInfo) -> (Vec<String>, bool) {
+    let (e, mailbox) = failing_preview_of(c);
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_f").unwrap().unwrap();
+    assert_eq!(p.state, State::Failed);
+    e.engine.tend_tells().await;
+    let to = mailbox.0.lock().iter().map(|m| m.0.clone()).collect();
+    let carol = roll_previews::ports::Names { handle: "carol".into(), github: vec!["carol-gh".into()] };
+    (to, !e.engine.authored_by(vec![p], &carol).await.unwrap().is_empty())
+}
+
+/// A GitLab merge request opened by `carol-gh`, a login that is also a member's linked GitHub
+/// login: GitLab's account isn't theirs (roll's accounts link no GitLab identity), so its failed
+/// preview mails nobody and it isn't in their `by=me`.
+#[tokio::test]
+async fn another_hosts_opener_is_nobody_in_roll() {
+    assert_eq!(mailed_and_mine(opened_on("gitlab").await).await, (Vec::<String>::new(), false));
+}
+
+/// A GitHub pull request opened by `carol-gh`, the GitHub login a member linked: its failed
+/// preview mails them and it's in their `by=me`.
+#[tokio::test]
+async fn a_github_openers_linked_login_is_theirs() {
+    assert_eq!(mailed_and_mine(opened_on("github").await).await, (vec!["usr_carol".to_string()], true));
 }
 
 /// A failed preview mails its change's author (Vercel's failed-deployment mail): the account the
@@ -5148,14 +5244,18 @@ async fn only_the_last_three_heads_output_is_kept() {
     assert_eq!(lines, ["seed output"]);
 }
 
-/// A fake Docker that keeps images (`[preview] build`): what each container ran, and the images
-/// its builds were kept as. A build exits with `build_exit`; a started service answers at `at`.
+/// A fake isolation that keeps builds (`[preview] build`): what each container ran, and the
+/// builds kept. A build exits with `build_exit`; a started service answers at `at`.
 struct Builder {
     /// Containers made with a tree copied in: (name, command).
     prepared: parking_lot::Mutex<Vec<(String, String)>>,
-    /// Containers made from a kept image: (image, command).
-    created: parking_lot::Mutex<Vec<(String, String)>>,
-    images: parking_lot::Mutex<Vec<code_preview::isolation::KeptImage>>,
+    /// Containers made from a kept build: (the build, command).
+    created: parking_lot::Mutex<Vec<(code_preview::BuildRef, String)>>,
+    images: parking_lot::Mutex<Vec<code_preview::KeptBuild>>,
+    /// Keeps only the working directory's files, as Fargate does (else an image, as Docker).
+    tree_only: std::sync::atomic::AtomicBool,
+    /// A build that succeeds can't be kept, for what it left.
+    unkeepable: std::sync::atomic::AtomicBool,
     build_exit: std::sync::atomic::AtomicI32,
     at: std::net::SocketAddr,
 }
@@ -5192,28 +5292,33 @@ impl code_preview::Isolation for Builder {
     fn reach(&self, url: &str) -> String {
         url.to_string()
     }
-    fn keeps_images(&self) -> bool {
-        true
+    fn keeps_builds(&self) -> code_preview::Keeps {
+        if self.tree_only.load(Ordering::SeqCst) { code_preview::Keeps::Tree } else { code_preview::Keeps::Image }
     }
-    async fn commit(&self, _: &str, image: &str, labels: &[(String, String)]) -> anyhow::Result<()> {
-        let labels = labels.iter().cloned().collect();
-        self.images.lock().push(code_preview::isolation::KeptImage { id: image.to_string(), names: vec![image.to_string()], labels });
+    async fn keep_build(&self, _: &str, of: &code_preview::BuildRef) -> anyhow::Result<()> {
+        if self.unkeepable.load(Ordering::SeqCst) {
+            return Err(code_preview::isolation::Unkeepable("the files are larger than 4096 MiB".into()).into());
+        }
+        let mut images = self.images.lock();
+        let id = format!("{}/{}/{}", of.change, of.service, of.revision);
+        let made_ms = images.len() as u128;
+        images.push(code_preview::KeptBuild { id, of: of.clone(), current: true, bytes: 1, made_ms });
         Ok(())
     }
-    async fn has_image(&self, image: &str) -> bool {
-        self.images.lock().iter().any(|i| i.id == image)
+    async fn has_build(&self, of: &code_preview::BuildRef) -> bool {
+        self.images.lock().iter().any(|i| i.of == *of)
     }
-    async fn create(&self, job: &code_preview::Job) -> anyhow::Result<()> {
-        self.created.lock().push((job.image.clone(), job.run.clone()));
+    async fn create(&self, job: &code_preview::Job, from: &code_preview::BuildRef) -> anyhow::Result<()> {
+        self.created.lock().push((from.clone(), job.run.clone()));
         Ok(())
     }
-    async fn images(&self, label: &str, value: &str) -> Vec<code_preview::isolation::KeptImage> {
-        self.images.lock().iter().filter(|i| i.labels.get(label).map(String::as_str) == Some(value)).cloned().collect()
+    async fn builds(&self, change: Option<&str>) -> Vec<code_preview::KeptBuild> {
+        self.images.lock().iter().filter(|i| change.is_none_or(|c| i.of.change == c)).cloned().collect()
     }
-    async fn remove_image(&self, image: &str) -> bool {
+    async fn remove_build(&self, id: &str) -> bool {
         let mut images = self.images.lock();
         let before = images.len();
-        images.retain(|i| i.id != image);
+        images.retain(|i| i.id != id);
         images.len() < before
     }
 }
@@ -5239,14 +5344,14 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
         }
     });
-    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), build_exit: Default::default(), at });
+    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
     let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees), e.engine.store.clone());
     rt.attach(&e.engine);
     (rt, iso)
 }
 
-/// With `build`, a revision is built once and kept as an image: every later start of it (a wake
-/// after a sleep) runs only `run`, from that image, with no tree copied in.
+/// With `build`, a revision is built once and kept: every later start of it (a wake after a
+/// sleep) runs only `run`, from that build, with no tree copied in.
 #[tokio::test]
 async fn a_build_runs_once_per_revision_and_starts_run_only_run() {
     use roll_previews::ports::Apps;
@@ -5259,7 +5364,7 @@ async fn a_build_runs_once_per_revision_and_starts_run_only_run() {
     rt.wake(&p.id, "web").await.unwrap();
     rt.sleep(&p.id, "web").await;
     rt.wake(&p.id, "web").await.unwrap();
-    let image = roll_previews::runtime::image_name(&p.id, "web", "cs_7a");
+    let image = roll_previews::runtime::build_ref(&p.id, "web", "cs_7a");
     let built: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
     assert_eq!(built, ["npm ci && npm run build"], "built once, the only container a tree went into");
     assert_eq!(*iso.created.lock(), [(image.clone(), "node app.js".to_string()), (image.clone(), "node app.js".to_string())], "both starts ran only run, from the build");
@@ -5288,6 +5393,68 @@ async fn a_failed_build_fails_the_start_with_its_output_kept() {
     assert!(iso.images.lock().is_empty() && iso.created.lock().is_empty(), "nothing kept, nothing started");
 }
 
+/// Where only the working directory is kept (Fargate), a build is kept only for a service whose
+/// repo says its build stays in its tree: without `build_keeps = "tree"` every start builds in
+/// its own task, said once with what to set, and nothing is kept; with it, built once and kept.
+#[tokio::test]
+async fn where_only_the_tree_is_kept_a_build_is_kept_only_when_its_repo_says_it_stays_there() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("pip install -r requirements.txt".into());
+    e.code.open(change("chg_bt", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bt").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    iso.tree_only.store(true, Ordering::SeqCst);
+    rt.wake(&p.id, "web").await.unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let ran: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
+    let each = "{ pip install -r requirements.txt\n} && { node app.js\n}";
+    assert_eq!(ran, [each, each], "each start installs where it runs: what pip put outside the tree is there");
+    assert!(iso.images.lock().is_empty() && iso.created.lock().is_empty(), "nothing kept, nothing started from a build");
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.contains("builds each start")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("web builds each start: ") && said[0].contains("build_keeps = \"tree\""), "{said:?}");
+
+    // A repo that says its build stays in its tree: built once, started from it.
+    *e.code.build_in_tree.lock() = true;
+    e.code.open(change("chg_bt2", 8));
+    e.engine.pass().await.unwrap();
+    let q = e.engine.store.row_by_change("chg_bt2").unwrap().unwrap();
+    rt.wake(&q.id, "web").await.unwrap();
+    rt.sleep(&q.id, "web").await;
+    rt.wake(&q.id, "web").await.unwrap();
+    assert_eq!(iso.prepared.lock().len(), 3, "one build more");
+    assert_eq!(iso.created.lock().iter().map(|(_, run)| run.as_str()).collect::<Vec<_>>(), ["node app.js", "node app.js"]);
+}
+
+/// A build that succeeds and can't be kept (its files are more than a build may leave) doesn't
+/// fail the start: the start builds in its own task, as a runtime that keeps nothing would, the
+/// activity says why once, and the next wake doesn't run a build of its own again.
+#[tokio::test]
+async fn a_build_that_cant_be_kept_builds_each_start_instead() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_bu", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bu").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    iso.unkeepable.store(true, Ordering::SeqCst);
+    rt.wake(&p.id, "web").await.unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let ran: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
+    let each = "{ npm ci && npm run build\n} && { node app.js\n}";
+    assert_eq!(ran, ["npm ci && npm run build", each, each], "one build that couldn't be kept, then each start builds where it runs");
+    assert!(iso.created.lock().is_empty());
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.contains("builds each start")).collect();
+    assert_eq!(said, ["web builds each start: its build can't be kept (the files are larger than 4096 MiB)"]);
+    let (kept, _) = e.engine.kept_lines(&p.id, p.build(), None, "build:web").unwrap();
+    assert!(kept.ok, "the build itself succeeded: {kept:?}");
+}
+
 /// A service's kept builds go with the pushes they belong to: its current head's and its kept
 /// earlier pushes' (the last 3) stay, an older head's image is removed.
 #[tokio::test]
@@ -5308,7 +5475,7 @@ async fn only_the_builds_of_pushes_it_keeps_stay() {
         rt.wake(&p.id, "web").await.unwrap();
     }
     assert_eq!(iso.prepared.lock().len(), 5, "each head built once");
-    let mut revisions: Vec<String> = iso.images.lock().iter().map(|i| i.labels["sh.roll.code.revision"].clone()).collect();
+    let mut revisions: Vec<String> = iso.images.lock().iter().map(|i| i.of.revision.clone()).collect();
     revisions.sort();
     assert_eq!(revisions, ["cs_8b", "cs_8c", "cs_8d", "cs_8e"], "the first head's build went with its push");
 }

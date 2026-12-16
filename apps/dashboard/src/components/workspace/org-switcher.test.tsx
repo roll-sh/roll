@@ -17,7 +17,7 @@ vi.mock("@/lib/workspace-store", async (orig) => {
   return { ...(await orig()), useWorkspace: () => ws, loadWorkspace: vi.fn() };
 });
 // The sidebar's other rows read the agents' relay and the session's elevations: not this test's.
-vi.mock("./agents", () => ({ SidebarAgents: () => null, useAgents: () => null, liveThreads: () => [], threadsOf: () => [] }));
+vi.mock("./agents", () => ({ useAgents: () => null, liveThreads: () => [], threadsOf: () => [] }));
 vi.mock("./account", () => ({ AccountMenu: () => null }));
 vi.mock("./elevation-notes", () => ({ ActiveElevations: () => null, ElevationOfferNote: () => null }));
 

@@ -14,7 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
-use code_preview::isolation::{Isolation, Job, Kind as JobKind};
+use code_preview::isolation::{BuildRef, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
 use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -77,11 +77,15 @@ struct Live {
     wakes: Mutex<std::collections::VecDeque<Duration>>,
 }
 
-/// The image a start runs from ([`Runtime::built`]), and whether this start just built it.
+/// The build a start runs from ([`Runtime::built`]), and whether this start just built it.
 struct Built {
-    image: String,
+    of: BuildRef,
     new: bool,
 }
+
+/// How long keeping a finished build may take (its files packed and uploaded, where that's what
+/// keeping is), past [`RuntimeConfig::build_timeout`].
+const KEEP_TIME: Duration = Duration::from_secs(20 * 60);
 
 /// The cold starts a service's usual time to wake is read from.
 const WAKES_KEPT: usize = 5;
@@ -125,7 +129,8 @@ pub struct RuntimeConfig {
     pub networks: roll_net::subnets::Pool,
     /// How long a service's `build` may run.
     pub build_timeout: Duration,
-    /// The most bytes of kept builds on this node (`ROLL_PREVIEWS_IMAGES_MAX_GB`): the oldest go
+    /// The most bytes of kept builds (`ROLL_PREVIEWS_IMAGES_MAX_GB`), wherever the isolation
+    /// keeps them (a node's images on Docker, the deployment's bundles on Fargate): the oldest go
     /// past it.
     pub images_max_bytes: u64,
 }
@@ -255,11 +260,16 @@ pub struct Runtime {
     oidc_told: Mutex<std::collections::HashSet<(String, &'static str)>>,
     /// Each preview's interception socket being served here: what it covers, and its listener.
     intercepting: Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>,
-    /// One build of each image at a time ([`image_name`]): a second start of the revision waits
-    /// for it, then runs from what it kept.
-    builds: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Previews whose activity said their builds run at each start (a runtime that keeps no image).
-    told_rebuilds: Mutex<std::collections::HashSet<String>>,
+    /// One build of each [`BuildRef`] at a time: a second start of the revision waits for it,
+    /// then runs from what it kept.
+    builds: Mutex<HashMap<BuildRef, Arc<tokio::sync::Mutex<()>>>>,
+    /// What each preview's activity was told about a service's builds running at each start
+    /// (preview, service, why): each once, gone with the service.
+    told_rebuilds: Mutex<std::collections::HashSet<(String, String, String)>>,
+    /// Builds that succeeded and couldn't be kept for what they left ([`Unkeepable`]), and why:
+    /// their revision builds at each start instead of in a task of its own that keeps nothing.
+    /// In memory: a daemon that starts finds out again, once.
+    unkeepable: Mutex<HashMap<BuildRef, String>>,
     /// The latest requests to each preview's services through this node (newest last), at most
     /// [`REQUESTS_KEPT`] a preview, gone with its last service. Each with whose it was, where
     /// its visitor has the feedback button ([`OwnVisit`]): never kept anywhere else.
@@ -412,17 +422,11 @@ pub fn container_name(host: &str) -> String {
     format!("roll-previews-{host}")
 }
 
-/// What a kept build's image is labelled ([`code_preview::docker::LABEL`]), with its preview
-/// (`.change`), service, revision, bytes and when it was made.
-pub const IMAGE_KIND: &str = "preview-image";
-
-/// The image a service's `build` is kept as, per preview, service and revision (an earlier push
-/// `web@<revision>` and a run on a copy `web@flows` share `web`'s): every one roll previews keeps
-/// starts with `roll-previews-build-`.
-pub fn image_name(preview: &str, service: &str, revision: &str) -> String {
+/// The build a service's `build` is kept as, per preview, service and revision (an earlier push
+/// `web@<revision>` and a run on a copy `web@flows` share `web`'s).
+pub fn build_ref(preview: &str, service: &str, revision: &str) -> BuildRef {
     let base = service.split('@').next().unwrap_or(service);
-    let tag = crate::label_part(revision, 100);
-    format!("roll-previews-build-{}-{}:{}", crate::label_part(preview, 40), crate::label_part(base, 40), if tag.is_empty() { "none".into() } else { tag })
+    BuildRef { change: preview.to_string(), service: base.to_string(), revision: revision.to_string() }
 }
 
 /// The end of a job's output: its last `n` lines.
@@ -457,6 +461,7 @@ impl Runtime {
             requests: Mutex::new(HashMap::new()),
             builds: Mutex::new(HashMap::new()),
             told_rebuilds: Mutex::default(),
+            unkeepable: Mutex::default(),
             swaps: Mutex::new(HashMap::new()),
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
@@ -469,7 +474,7 @@ impl Runtime {
         tokio::spawn(async move {
             // What a previous process left of kept builds (a crash, a preview deleted meanwhile).
             if let Some(rt) = this.upgrade() {
-                rt.prune_images().await;
+                rt.prune_builds().await;
             }
             let mut tick = tokio::time::interval(Duration::from_secs(15));
             tick.tick().await;
@@ -509,9 +514,12 @@ impl Runtime {
                     rt.stop(&p, &s, &live, None).await;
                     rt.forget(&(p, s), live);
                 }
-                // Its request log is the new holder's now, and its kept builds go here.
+                // Its request log is the new holder's now, and the builds this node kept of it go
+                // (ones kept for every node are the new holder's to start from).
                 rt.requests.lock().remove(preview);
-                rt.drop_images(preview, None).await;
+                if rt.iso.keeps_builds() == Keeps::Image {
+                    rt.drop_builds(preview, None).await;
+                }
             }
         });
     }
@@ -861,6 +869,7 @@ impl Runtime {
             // The project limits what its previews' code reaches: the preview's own network.
             network: if t.egress == crate::settings::EgressRule::Roll && self.iso.name() == "docker" { Some(preview_network(preview, self.cfg.networks).await?) } else { None },
             hardened: false,
+            keep: false,
         };
         // Hosts outside roll it may still reach: through the preview's egress proxy, the one way
         // out of its network (code that ignores the variables still can't get out).
@@ -886,15 +895,15 @@ impl Runtime {
     /// Make the service's container (from its kept build when there's one, else with the tree
     /// copied in) and start it: where it answers once it does.
     #[allow(clippy::too_many_arguments)]
-    async fn run_container(&self, preview: &str, service: &str, live: &Live, t: &Target, job: Job, image: Option<Built>, stops: u64) -> anyhow::Result<SocketAddr> {
+    async fn run_container(&self, preview: &str, service: &str, live: &Live, t: &Target, job: Job, built: Option<Built>, stops: u64) -> anyhow::Result<SocketAddr> {
         let name = job.name.clone();
-        match image {
+        match built {
             Some(b) => {
-                let job = Job { image: b.image, ..job };
-                self.iso.create(&job).await?;
-                // A new image, now in use (never removed under it): the rest are weighed.
+                self.iso.create(&job, &b.of).await?;
+                // A new build, now in use (an image is never removed under its container): the
+                // rest are weighed.
                 if b.new {
-                    self.prune_images().await;
+                    self.prune_builds().await;
                 }
             }
             None => self.trees.prepare(&*self.iso, &job, &t.repo, &t.revision, t.spec.dir.as_deref()).await?,
@@ -928,41 +937,79 @@ impl Runtime {
         Ok(addr)
     }
 
-    /// The image a start of a service with `build` runs from, built first when it isn't kept
-    /// yet, one build at a time per image (a second start of the revision waits for it, then
-    /// runs from it). None where the isolation keeps no image: the start's own command builds
-    /// first (`job.run`), said once in the preview's activity.
+    /// The build a start of a service with `build` runs from, built first when it isn't kept
+    /// yet, one build at a time per [`BuildRef`] (a second start of the revision waits for it,
+    /// then runs from it). None when the start's own command builds first instead (`job.run`),
+    /// said once in the preview's activity with why: the isolation keeps no build, it keeps only
+    /// the tree and the service doesn't say its build stays there, or this build can't be kept.
     #[allow(clippy::too_many_arguments)]
     async fn built(&self, preview: &str, service: &str, live: &Live, t: &Target, job: &mut Job, build: &str, stops: u64) -> anyhow::Result<Option<Built>> {
-        let base = service.split('@').next().unwrap_or(service);
-        if !self.iso.keeps_images() {
-            job.run = code_preview::config::in_dir(t.spec.dir.as_deref(), &code_preview::config::build_then_run(Some(build), &t.spec.run));
-            if self.told_rebuilds.lock().insert(preview.to_string()) {
-                let _ = self.store.log(preview, &format!("{base} builds each start: this runtime keeps no image"));
-            }
+        let of = build_ref(preview, service, &t.revision);
+        let never = match self.iso.keeps_builds() {
+            Keeps::Nothing => Some("this runtime keeps no build"),
+            // Only the tree is kept here: what a build installed anywhere else would be missing
+            // at the start, so the repo has to say there's nothing of the kind.
+            Keeps::Tree if !t.spec.build_in_tree => Some("only a build that writes nothing outside the repo's folder is kept on this runtime (roll.toml: build_keeps = \"tree\" once it does)"),
+            Keeps::Tree | Keeps::Image => None,
+        };
+        if let Some(why) = never {
+            self.builds_each_start(preview, &of, t, job, build, why);
             return Ok(None);
         }
-        let image = image_name(preview, service, &t.revision);
-        let one = self.builds.lock().entry(image.clone()).or_default().clone();
+        let one = self.builds.lock().entry(of.clone()).or_default().clone();
         let made = {
             let _turn = one.lock().await;
-            match self.iso.has_image(&image).await {
-                true => Ok(false),
-                false => self.build(preview, base, live, t, job, build, &image, stops).await.map(|_| true),
+            let refused = self.unkeepable.lock().get(&of).cloned();
+            match refused {
+                Some(why) => Ok(Err(why)),
+                None => match self.iso.has_build(&of).await {
+                    true => Ok(Ok(false)),
+                    false => self.build(preview, live, t, job, build, &of, stops).await.map(|kept| kept.map(|()| true)),
+                },
             }
         };
         drop(one);
         self.builds.lock().retain(|_, l| Arc::strong_count(l) > 1);
-        Ok(Some(Built { image, new: made? }))
+        match made? {
+            Ok(new) => Ok(Some(Built { of, new })),
+            Err(why) => {
+                self.builds_each_start(preview, &of, t, job, build, &why);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Make the start's own command build first, and say why in the preview's activity (once a
+    /// service and reason).
+    fn builds_each_start(&self, preview: &str, of: &BuildRef, t: &Target, job: &mut Job, build: &str, why: &str) {
+        job.run = code_preview::config::in_dir(t.spec.dir.as_deref(), &code_preview::config::build_then_run(Some(build), &t.spec.run));
+        if self.told_rebuilds.lock().insert((preview.to_string(), of.service.clone(), why.to_string())) {
+            let _ = self.store.log(preview, &format!("{} builds each start: {why}", of.service));
+        }
     }
 
     /// Run `build` in a container of its own (the start's job: its image, tree, cache, network
-    /// and environment) and keep it as `image`. Its output is kept as the preview's
+    /// and environment) and keep what it left as `of`. Its output is kept as the preview's
     /// `build:<service>` job at the head the start was at, its time counted as a job's.
+    ///
+    /// A build that fails fails the start. One that succeeds and isn't kept doesn't: `Ok(Err(why))`,
+    /// and the start builds in its own task as a runtime that keeps nothing would. When it's what
+    /// the build left that can't be kept ([`Unkeepable`]), its revision is remembered, so the next
+    /// wake doesn't pay for a build task that keeps nothing again.
     #[allow(clippy::too_many_arguments)]
-    async fn build(&self, preview: &str, base: &str, live: &Live, t: &Target, job: &Job, build: &str, image: &str, stops: u64) -> anyhow::Result<()> {
+    async fn build(&self, preview: &str, live: &Live, t: &Target, job: &Job, build: &str, of: &BuildRef, stops: u64) -> anyhow::Result<Result<(), String>> {
         let engine = self.engine()?;
-        let b = Job { name: format!("{}-build", job.name), run: code_preview::config::in_dir(t.spec.dir.as_deref(), build), port: None, ..job.clone() };
+        let base = of.service.as_str();
+        let b = Job {
+            name: format!("{}-build", job.name),
+            run: code_preview::config::in_dir(t.spec.dir.as_deref(), build),
+            port: None,
+            keep: true,
+            // What it runs in lasts for the build and for keeping it, not for a service's idle
+            // time: where it ends by itself (Fargate), that's past both.
+            deadline: self.cfg.build_timeout + KEEP_TIME,
+            ..job.clone()
+        };
         self.iso.remove(&b.name).await;
         let head = live.head.lock().clone().unwrap_or_else(|| t.revision.clone());
         let short: String = t.revision.strip_prefix("cs_").unwrap_or(&t.revision).chars().take(10).collect();
@@ -973,28 +1020,44 @@ impl Runtime {
         if let Err(e) = self.store.add_run_usage(preview, b.memory_mb as f64 / 1024.0, started.elapsed().as_millis() as i64) {
             warn!(%preview, error = %e, "previews: a build's cost");
         }
-        let made = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()).to_string();
-        let label = |k: &str| format!("{}.{k}", code_preview::docker::LABEL);
-        let labels = [
-            (code_preview::docker::LABEL.to_string(), IMAGE_KIND.to_string()),
-            (label("change"), preview.to_string()),
-            (label("service"), base.to_string()),
-            (label("revision"), t.revision.clone()),
-            (label("made"), made),
-        ];
+        // None: stopped (a sleep, a new deploy) while it was being kept, which isn't waited out.
         let kept_as = match &ran {
-            Ok(0) => self.iso.commit(&b.name, image, &labels).await,
-            _ => Ok(()),
+            Ok(0) => {
+                let keep = self.iso.keep_build(&b.name, of);
+                tokio::pin!(keep);
+                loop {
+                    tokio::select! {
+                        r = &mut keep => break Some(r),
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            if live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
+                                break None;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => Some(Ok(())),
         };
         self.iso.remove(&b.name).await;
-        let ok = matches!(ran, Ok(0)) && kept_as.is_ok();
-        engine.build_ended(preview, base, &head, &kept, ok, &out).await;
+        engine.build_ended(preview, base, &head, &kept, matches!(ran, Ok(0)), &out).await;
         let tail = last_lines(&out, 30);
-        match ran {
-            Ok(0) => kept_as.map_err(|e| e.context("keeping the build")),
-            Ok(code) => anyhow::bail!("the build failed with exit code {code}\n\n{tail}"),
-            Err(e) if tail.is_empty() => Err(e.context("the build")),
-            Err(e) => Err(anyhow::anyhow!("the build: {e:#}\n\n{tail}")),
+        match (ran, kept_as) {
+            (Ok(0), Some(Ok(()))) => Ok(Ok(())),
+            (Ok(0), None) => anyhow::bail!("stopped while keeping the build"),
+            (Ok(0), Some(Err(e))) => {
+                let why = format!("{e:#}");
+                let lasting = e.downcast_ref::<Unkeepable>().is_some();
+                warn!(%preview, service = %base, lasting, error = %why, "a preview's build wasn't kept");
+                if lasting {
+                    self.unkeepable.lock().insert(of.clone(), format!("its build can't be kept ({why})"));
+                    Ok(Err(format!("its build can't be kept ({why})")))
+                } else {
+                    Ok(Err(format!("its build wasn't kept this time ({why})")))
+                }
+            }
+            (Ok(code), _) => anyhow::bail!("the build failed with exit code {code}\n\n{tail}"),
+            (Err(e), _) if tail.is_empty() => Err(e.context("the build")),
+            (Err(e), _) => Err(anyhow::anyhow!("the build: {e:#}\n\n{tail}")),
         }
     }
 
@@ -1029,52 +1092,59 @@ impl Runtime {
         (ran, out)
     }
 
-    /// A preview's kept builds, all of them or one service's (it went, or the preview moved to
-    /// another node).
-    async fn drop_images(&self, preview: &str, service: Option<&str>) {
-        let label = |k: &str| format!("{}.{k}", code_preview::docker::LABEL);
-        for i in self.iso.images(&label("change"), preview).await {
-            let of = |k: &str| i.labels.get(&label(k)).map(String::as_str);
-            if i.labels.get(code_preview::docker::LABEL).map(String::as_str) == Some(IMAGE_KIND) && service.is_none_or(|s| of("service") == Some(s)) {
-                self.iso.remove_image(&i.id).await;
+    /// A preview's kept builds, all of them or one service's (it went, or the preview moved
+    /// away from the node that keeps them).
+    async fn drop_builds(&self, preview: &str, service: Option<&str>) {
+        for b in self.iso.builds(Some(preview)).await {
+            if service.is_none_or(|s| b.of.service == s) {
+                self.iso.remove_build(&b.id).await;
             }
         }
     }
 
-    /// Kept builds past their pushes, then past the node's cap: an image no push of its service
-    /// runs any more (the service's revision, its kept earlier pushes: they go with the earlier
-    /// pushes they belong to), every one of a preview that's gone or that a newer image of its name
-    /// replaced (a crash's leftovers), then the oldest past [`RuntimeConfig::images_max_bytes`].
-    /// An image a container still uses stays (it's never forced).
-    async fn prune_images(&self) {
-        let label = |k: &str| format!("{}.{k}", code_preview::docker::LABEL);
-        let mut left: Vec<(u128, u64, String)> = Vec::new();
-        for i in self.iso.images(code_preview::docker::LABEL, IMAGE_KIND).await {
-            let of = |k: &str| i.labels.get(&label(k)).cloned().unwrap_or_default();
-            let (preview, service, revision) = (of("change"), of("service"), of("revision"));
-            let kept = !i.names.is_empty()
-                && match self.store.row(&preview) {
+    /// Kept builds past their pushes, then past the cap: a build no push of its service runs any
+    /// more (the service's revision, its kept earlier pushes: they go with the earlier pushes
+    /// they belong to), every one of a preview that's gone or that a newer build of its ref
+    /// replaced (a crash's leftovers), then, past [`RuntimeConfig::images_max_bytes`], the oldest
+    /// of whichever project holds the most.
+    /// Only what the store says nothing runs from goes (a store that can't be read keeps it), and
+    /// an image a container still uses stays (it's never forced).
+    async fn prune_builds(&self) {
+        let mut left: Vec<(String, u128, u64, String)> = Vec::new();
+        for b in self.iso.builds(None).await {
+            let (preview, service, revision) = (&b.of.change, &b.of.service, &b.of.revision);
+            let kept = b.current
+                && match self.store.row(preview) {
                     Err(crate::Error::NotFound(_)) => false,
                     Err(_) => true,
-                    Ok(_) => {
-                        let runs = self.store.services(&preview).ok().and_then(|v| v.into_iter().find(|x| x.name == service)).and_then(|x| x.revision);
-                        runs.as_deref() == Some(revision.as_str()) || self.store.pinned(&preview).unwrap_or_default().iter().any(|p| p.service == service && p.revision == revision)
-                    }
+                    Ok(_) => match (self.store.services(preview), self.store.pinned(preview)) {
+                        (Ok(services), Ok(pinned)) => {
+                            let runs = services.into_iter().find(|x| x.name == *service).and_then(|x| x.revision);
+                            runs.as_deref() == Some(revision.as_str()) || pinned.iter().any(|p| p.service == *service && p.revision == *revision)
+                        }
+                        _ => true,
+                    },
                 };
-            if !kept && self.iso.remove_image(&i.id).await {
+            if !kept && self.iso.remove_build(&b.id).await {
                 continue;
             }
-            left.push((of("made").parse().unwrap_or(0), of("bytes").parse().unwrap_or(0), i.id));
+            let project = self.store.row(preview).map(|r| r.project_id).unwrap_or_default();
+            left.push((project, b.made_ms, b.bytes, b.id));
         }
-        left.sort();
-        let mut total: u64 = left.iter().map(|(_, b, _)| b).sum();
-        for (_, bytes, id) in left {
-            if total <= self.cfg.images_max_bytes {
-                break;
+        // Past the cap, the project holding the most goes first, its oldest build first: one
+        // project's big pushes never push another's builds out while it holds more itself.
+        let mut total: u64 = left.iter().map(|(_, _, b, _)| b).sum();
+        while total > self.cfg.images_max_bytes {
+            let mut held: HashMap<&str, u64> = HashMap::new();
+            for (project, _, bytes, _) in &left {
+                *held.entry(project.as_str()).or_default() += bytes;
             }
-            if self.iso.remove_image(&id).await {
-                total -= bytes;
-            }
+            let Some(most) = held.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0))).map(|(p, _)| p.to_string()) else { break };
+            let Some(at) = left.iter().enumerate().filter(|(_, (p, ..))| *p == most).min_by_key(|(_, (_, made, _, id))| (*made, id.clone())).map(|(i, _)| i) else { break };
+            let (_, _, bytes, id) = left.swap_remove(at);
+            // One that can't go now (an image a container uses) isn't counted against the rest.
+            self.iso.remove_build(&id).await;
+            total -= bytes;
         }
     }
 
@@ -3329,11 +3399,16 @@ impl Apps for Runtime {
         }
         // Its kept builds go with it: all of a service that goes, an earlier push's (or a run on a
         // copy's) with the push it belonged to.
-        if self.iso.keeps_images() {
+        if self.iso.keeps_builds() != Keeps::Nothing {
             match service.contains('@') {
-                false => self.drop_images(preview, Some(service)).await,
-                true => self.prune_images().await,
+                false => self.drop_builds(preview, Some(service)).await,
+                true => self.prune_builds().await,
             }
+        }
+        // What was said and found out about its builds goes with it.
+        if !service.contains('@') {
+            self.told_rebuilds.lock().retain(|(p, s, _)| !(p == preview && s == service));
+            self.unkeepable.lock().retain(|of, _| !(of.change == preview && of.service == service));
         }
         // The preview's own network goes with its last container (refused while one's attached),
         // its egress proxy first when no service of the preview is left.

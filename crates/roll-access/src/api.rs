@@ -1303,8 +1303,10 @@ async fn rotate(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum
     if let Who::Grant(g) = who {
         may_touch(&a, &g, &target).await?;
     }
-    // A new secret is a new token: it meets the policy (set an expiry first if it must expire).
+    // A new secret is a new token: it meets the policy (set an expiry first if it must expire),
+    // and a session hands out one whose rules reveal only while it's fresh, as making one does.
     a.meets_policy(&target.rules, target.expires_at, target.rate_per_minute)?;
+    a.step_up_for(&ext, &target.rules)?;
     let keep = body.keep_old_for_s.map(|s| s * 1000);
     let (grant, token) = blocking(a, move |a| a.store.rotate(&id, keep)).await?;
     Ok(Json(json!({ "grant": grant, "token": token })))
@@ -1478,9 +1480,17 @@ async fn approve(State(a): S, ext: Extensions, Path(id): Path<String>, body: axu
         serde_json::from_slice(&body).map_err(|_| Error::BadRequest("invalid body: expected {\"remember\"?: \"1h\"|…, \"proof\"?: {\"passkey\": {\"id\", \"credential\"}} | {\"totp\": \"123456\"}}".into()))?
     };
     let remembered = remembered(&a, &id, ap.remember.as_deref()).await?;
-    // Remembering it widens the grant for a while: given only as a token's rules are (step-up).
-    if let Some((_, rules, _)) = &remembered {
-        a.step_up_for(&ext, &roll_auth::scope::Scope(rules.clone()))?;
+    // Remembering it, an access request and an elevation widen the grant for a while: given only
+    // as a token's rules are (step-up). Denying never asks.
+    let widened = match &remembered {
+        Some((_, rules, _)) => Some(roll_auth::scope::Scope(rules.clone())),
+        None => {
+            let id2 = id.clone();
+            blocking(a.clone(), move |a| a.widens(&a.store.approval(&id2)?)).await?
+        }
+    };
+    if let Some(rules) = &widened {
+        a.step_up_for(&ext, rules)?;
     }
     let factor = proved_factor(&a, &ext, &id, ap.proof.as_ref()).await?;
     let decided = blocking(a.clone(), move |a| a.decide(&id, true, &by, None, factor)).await?;

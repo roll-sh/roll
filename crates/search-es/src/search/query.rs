@@ -448,9 +448,14 @@ impl<'a> QueryCtx<'a> {
     /// - a `range` reads a string field with a bound that is a number or date math: the
     ///   field would compare as text (`"10" <= "5"`), which isn't what the range says.
     ///
-    /// Not unmapped: a metadata field, an object's path, a runtime field of the mapping. A
-    /// query that fails to build (a value its field can't parse) is an error as before, and
-    /// the reader reads nothing.
+    /// Not unmapped: a metadata field by its exact name, a runtime field of the mapping, and
+    /// (for `exists`) an object's path that has a mapped leaf. A query that fails to build (a
+    /// value its field can't parse) is an error as before, and the reader reads nothing.
+    ///
+    /// These are a second line. The first is that a field a restriction names never gets
+    /// its type from a writer under a restriction
+    /// ([`crate::xpack::security::named`]): what is mapped under a restriction's name was
+    /// mapped by someone who reads every document of the index.
     pub fn restriction_filter(&self, q: &Query) -> EsResult<QueryRef> {
         self.unmapped.borrow_mut().take();
         self.ill_typed.borrow_mut().take();
@@ -465,15 +470,28 @@ impl<'a> QueryCtx<'a> {
     }
 
     /// Whether `name`, which no indexed field answers to, still names something of the index
-    /// a restriction may ask for: a metadata field, an object's path, a runtime field of the
-    /// mapping (evaluated, or noted: [`Self::note_runtime_only`]), a pattern.
+    /// a restriction may ask for: a metadata field, by its exact name (`_flag` is a field
+    /// like any other), or a runtime field of the mapping (evaluated, or noted:
+    /// [`Self::note_runtime_only`]). Not an object's path: `exists` expands one to its
+    /// leaves ([`Self::exists_query`]), and no other query reads one. Not a name with a `*`
+    /// in a query that takes no pattern.
     fn named_otherwise(&self, name: &str) -> bool {
-        name.starts_with('_') || name.contains('*') || self.table.objects.contains_key(name) || self.idx.mapping.runtime.contains_key(name) || self.idx.mapping.runtime_answers(name)
+        crate::mapping::METADATA_FIELDS.contains(&name) || self.idx.mapping.runtime.contains_key(name) || self.idx.mapping.runtime_answers(name)
+    }
+
+    /// Records `name` as something the restriction being built names and the index doesn't
+    /// map ([`Self::restriction_filter`]), for a query that would otherwise let it pass
+    /// (`ignore_unmapped`). Nothing outside a security filter's context.
+    pub(crate) fn unmapped_for_restriction(&self, name: &str) {
+        if self.restriction && self.strict_unmapped.get() && self.unmapped.borrow().is_none() {
+            *self.unmapped.borrow_mut() = Some(name.to_string());
+        }
     }
 
     /// In a security filter's context, records a name or pattern that reaches no field of
-    /// the index, indexed or runtime, as unmapped ([`Self::restriction_filter`]). A pattern
-    /// made of an object's or a field's path (`obj.*`, what `exists` expands) isn't one.
+    /// the index, indexed or runtime, as unmapped ([`Self::restriction_filter`]): an object
+    /// with no mapped leaf under it too (`obj.*`, what `exists` expands), since which leaf
+    /// it gets first is its next writer's to say.
     fn note_unreached(&self, pattern: &str) {
         if !self.restriction || !self.strict_unmapped.get() || self.unmapped.borrow().is_some() {
             return;
@@ -481,7 +499,7 @@ impl<'a> QueryCtx<'a> {
         let unreached = match pattern.contains('*') {
             false => !self.named_otherwise(pattern),
             true => {
-                let below = pattern.strip_suffix(".*").is_some_and(|o| !o.contains('*') && (self.table.objects.contains_key(o) || self.table.get(o).is_some() || self.named_otherwise(o)));
+                let below = pattern.strip_suffix(".*").is_some_and(|o| !o.contains('*') && self.named_otherwise(o));
                 let runtime = self.idx.mapping.runtime.iter().any(|(key, rf)| {
                     let subs = rf.params.get("fields").and_then(Value::as_object).filter(|_| rf.ty == "composite");
                     crate::xcontent::filter::glob_match(pattern, key) || subs.is_some_and(|s| s.keys().any(|sub| crate::xcontent::filter::glob_match(pattern, &format!("{key}.{sub}"))))
@@ -1229,9 +1247,12 @@ impl<'a> QueryCtx<'a> {
         if field == "_tsid" && crate::engine::tsdb::is_time_series(self.idx) {
             return Ok(arc(ConstantScoreQuery::new(arc(FieldExistsQuery { field: crate::engine::fields::TSID_FIELD }))));
         }
-        if let Some(f) = self.field(field) {
+        // Looked at only: an object's path is no unmapped field, and one with no leaf is
+        // noted by the expansion below ([`Self::note_unreached`]).
+        if let Some(f) = self.indexed_field(field) {
             fields.push(f);
         } else {
+            self.note_runtime_only(field, false);
             // An object path or pattern: every leaf below it.
             let pattern = if field.contains('*') { field.to_string() } else { format!("{field}.*") };
             // `getMatchingFieldNames`: multi-fields and search_as_you_type's subfields are field
@@ -1298,7 +1319,7 @@ impl<'a> QueryCtx<'a> {
         };
         // An object's search_as_you_type fields bring their shingle and prefix subfields.
         let mut extra: Vec<QueryRef> = Vec::new();
-        if self.field(field).is_none() {
+        if self.indexed_field(field).is_none() {
             for f in fields.iter().filter(|f| f.kind == Kind::SearchAsYouType) {
                 if f.prefix_field.is_some() {
                     extra.push(super::ids::field_names_term(&format!("{}._index_prefix", f.name)));
@@ -1311,8 +1332,14 @@ impl<'a> QueryCtx<'a> {
         // For a restriction a value the mapping dropped still exists (malformed, longer than
         // `ignore_above`): its field's name is in `_ignored`. A negated `exists` hides the
         // document whose value a field's type refused, whoever picked the type.
+        // Under an object's path, so does a leaf the mapping never took: one past the index's
+        // field limit is recorded there by its path (`ignore_dynamic_beyond_limit`), and a
+        // writer can fill the limit before the document that carries it arrives.
         if self.restriction {
             extra.extend(fields.iter().map(|f| arc(TermQuery::new(IGNORED_FIELD, f.name.as_bytes().to_vec())) as QueryRef));
+            if self.table.objects.contains_key(field) {
+                extra.push(arc(MultiTermQuery::prefix(IGNORED_FIELD, format!("{field}.").into_bytes())));
+            }
         }
         if fields.len() == 1 && extra.is_empty() {
             return Ok(arc(ConstantScoreQuery::new(one(&fields[0]))));
@@ -1566,6 +1593,8 @@ impl<'a> QueryCtx<'a> {
         }
         let Some(o) = self.table.objects.get(&n.path).cloned() else {
             if n.ignore_unmapped {
+                // A restriction on a path the index doesn't map reads nothing, forgiven or not.
+                self.unmapped_for_restriction(&n.path);
                 return Ok(match_none(&format!("[nested] unmapped path [{}]", n.path)));
             }
             return Err(qse(self, format!("[nested] failed to find nested object under path [{}]", n.path)));

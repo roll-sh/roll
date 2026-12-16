@@ -34,6 +34,28 @@ it("edits a file in the browser and lands it on its branch, keeping its mode and
   expect(navigate).toHaveBeenCalledWith({ href: "/acme/web/blob/main/bin/run.sh" });
 });
 
+it("renames a file in the editor: written at its new name and taken from the old in one commit", async () => {
+  vi.spyOn(codeApi, "tree").mockResolvedValue({ rev: "main", changeset: "cs_base", path: "bin", entries: [{ name: "run.sh", path: "bin/run.sh", kind: "file", mode: "100755", size: 8, last_change: null }] });
+  vi.spyOn(codeApi, "blob").mockResolvedValue({ bytes: new TextEncoder().encode("echo a\n"), changeset: "cs_base" });
+  vi.spyOn(codeApi, "refs").mockResolvedValue([{ name: "main", changeset: "cs_base", git: null }]);
+  const head = vi.spyOn(codeApi, "blobHead").mockResolvedValue(null);
+  const land = vi.spyOn(codeApi, "land").mockResolvedValue({ status: "landed", changeset: "cs_new", git_commit: null, ref: "main", generation: 2 });
+  render(<FileEdit repo={repo({ name: "web", full_name: "acme/web" })} rev="main" path="bin/run.sh" mode="edit" />);
+  const name = await screen.findByRole("textbox", { name: "File name (a new one renames it)" });
+  await userEvent.clear(name);
+  await userEvent.type(name, "start.sh");
+  await userEvent.click(screen.getByRole("button", { name: "Commit changes" }));
+  // Never over a file that's there.
+  expect(head).toHaveBeenCalledWith("acme/web", "cs_base", "bin/start.sh");
+  expect(land).toHaveBeenCalledWith("acme/web", {
+    base: "cs_base",
+    message: "Rename run.sh to start.sh",
+    files: { "bin/start.sh": { content: "echo a\n", mode: "100755" }, "bin/run.sh": { delete: true } },
+    ref: "main",
+  });
+  expect(navigate).toHaveBeenCalledWith({ href: "/acme/web/blob/main/bin/start.sh" });
+});
+
 it("deletes a file, and uploads files to a folder keeping a replaced file's mode", async () => {
   vi.spyOn(codeApi, "refs").mockResolvedValue([{ name: "main", changeset: "cs_base", git: null }]);
   const land = vi.spyOn(codeApi, "land").mockResolvedValue({ status: "landed", changeset: "cs_new", git_commit: null, ref: "main", generation: 2 });

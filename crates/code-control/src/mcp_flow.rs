@@ -86,21 +86,6 @@ pub(crate) fn refusal(why: &str) -> String {
     format!("refused by roll's flow guard: {why}. roll code's MCP server has no approvals to wait on: connect through /v1/mcp with a scoped token, where a person can approve it")
 }
 
-/// The policy's defaults, when rolld hasn't plugged roll-access in.
-struct Defaults;
-
-impl FlowPolicy for Defaults {
-    fn on(&self) -> bool {
-        true
-    }
-    fn holds(&self, action: Action) -> bool {
-        action == Action::Delete
-    }
-    fn action(&self, _: &str, _: &str, _: Option<&Value>) -> Option<Action> {
-        None
-    }
-}
-
 /// One tool call's guard: the caller's token and its marks as the call started.
 pub(crate) struct Guard<'a> {
     code: &'a Code,
@@ -186,10 +171,7 @@ impl<'a> Guard<'a> {
     }
 
     fn policy(&self) -> &dyn FlowPolicy {
-        match self.code.flow_policy.get() {
-            Some(p) => p.as_ref(),
-            None => &Defaults,
-        }
+        crate::mcp_policy::policy(self.code)
     }
 
     /// Why a request the call makes is refused, if it is.

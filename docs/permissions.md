@@ -1939,8 +1939,9 @@ Approvals can also go to a Slack or Discord channel, through roll code's chat op
   approvals go to and from one of the approvers: not whoever else can see the channel (a Slack
   Connect guest, an install open to anyone), and not the install's member list, which the roll
   code owner manages rather than the operator. Anyone else is told so. An approval that takes a
-  fresh second factor ("A fresh second factor") is never approved from chat: the press is answered,
-  to whoever pressed, with the approvals page's link (denying still works). `decided_by` is the
+  fresh second factor ("A fresh second factor") is never approved from chat, and nor is an access
+  request or an elevation whose rules take step-up ("Step-up": a press confirms no recent sign-in):
+  the press is answered, to whoever pressed, with the approvals page's link (denying still works). `decided_by` is the
   person (`slack:U123`, `discord:123…`), or the roll account the operator linked them to
   (`"people": {"U123": "usr_…"}`, `--approver U123=usr_…`, `U123=usr_…` on the approvals page):
   a linked approver decides as that person, so they count toward the policy's approval rules
@@ -2383,8 +2384,14 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   within two hours of a sign-in or a confirmation, else 403 `{code: "reauth_required"}`. It's asked
   wherever rules reach a token: a consent (an OAuth client's, an MCP client's connect at
   `/v1/mcp`, a device's), an OAuth step-up widening a connection, a token's change of its rules,
-  lifetime or `ask_otherwise`, an admin's approval of a waiting token, and an approval that's
-  remembered (it widens the grant for a while). `deploy` isn't one: it
+  lifetime or `ask_otherwise`, an admin's approval of a waiting token, an approval that's
+  remembered (it widens the grant for a while), the approval of an access request (`GRANT`) or of
+  an elevation (`ELEVATE`): each widens the grant for a while, by the rule asked for or the role's
+  rules (denying never asks; a chat button has no session to confirm, so such an access request or
+  elevation is approved on the dashboard, and the button answers with its link), and a new secret
+  for rules already given (a token's rotation; a machine client's making and rotation: its secret
+  is a token). An enterprise app's new secret isn't: it gets a token only with a person's assertion
+  from the identity provider. `deploy` isn't one: it
   acts, it doesn't read values. Products that take a token without asking it for a recent sign-in
   (roll apps' production values, review 28) rely on this.
 - `POST /v1/access/tokens` with their session makes a grant with `user: "usr_…"`, and so does the
@@ -2488,7 +2495,12 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   whatever its URL asks (the operator's own connection isn't held). `mcp_require_grant` takes agents only as
   grants: the admin token, an admin's session and an open daemon get a 401 with OAuth's challenge at
   `/v1/mcp` (as Stripe's MCP server refuses full-access keys from 2027-01-11), so no agent connects
-  past these controls. A quiet call (a completion, `roll_find`'s lookups, an MCP Events
+  past these controls. The four hold roll code's own `/v1/code/mcp` too (docs/code/mcp.md, "The
+  deployment's policy"), read as `/v1/mcp` reads them: its owner tokens, bots' tokens and review
+  apps are held to lockdown and to reading as tokens are, what `agents_ask` covers is refused
+  (`403 agents_ask`, since that server has no approvals to wait on), and under `mcp_require_grant`
+  every caller there gets a 401 saying to connect to `/v1/mcp`, bots' turns included. The
+  operator's own token is held there only by `mcp_require_grant`, as at `/v1/mcp`. A quiet call (a completion, `roll_find`'s lookups, an MCP Events
   webhook delivery reading for its grant) that `agents_ask` covers is refused, nobody asked; only
   the credential guard's scan, whose answer reaches nobody, isn't held. `oauth_clients` lists the
   OAuth clients that may connect (empty: any): a host (`claude.ai`, `*.example.com`), an exact

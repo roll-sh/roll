@@ -5,7 +5,7 @@ import { changesetHref } from "@/components/repo/paths";
 import type { ChangeEvent } from "@/lib/change-timeline";
 import { shortId } from "@/lib/code-names";
 import { reviewerName } from "@/lib/review";
-import { ago } from "@/lib/time";
+import { ago, formatDateTime } from "@/lib/time";
 
 const icon = "size-3.5 shrink-0";
 const verdicts = { approve: "approved", request_changes: "requested changes", comment: "reviewed" } as const;
@@ -21,9 +21,18 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
     mark = <GitCommitHorizontal className={`${icon} text-subtle`} strokeWidth={1.5} />;
     text = (
       <>
-        Revision {e.revision} {e.rebased ? "pushed, rebased" : "pushed"} <span className="font-mono text-[11.5px] text-subtle">{shortId(e.head)}</span>
+        {e.by ? (
+          <>
+            <span className="text-fg">{e.by.agent ? `${e.by.name}'s agent` : e.by.name}</span> {e.rebased ? "rebased and pushed" : "pushed"} revision {e.revision}
+          </>
+        ) : (
+          <>
+            Revision {e.revision} {e.rebased ? "pushed, rebased" : "pushed"}
+          </>
+        )}{" "}
+        <span className="font-mono text-[11.5px] text-subtle">{shortId(e.head)}</span>
         {e.summary && <span className="max-w-[28rem] min-w-0 truncate text-fg">{e.summary}</span>}
-        {onShow && (
+        {onShow && e.showable && (
           <button type="button" onClick={() => onShow(e.revision)} className="text-accent hover:underline">
             Show its changes
           </button>
@@ -55,7 +64,13 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
     mark = <GitMerge className={`${icon} text-accent`} strokeWidth={1.5} />;
     text = (
       <>
-        Landed as
+        {e.by ? (
+          <>
+            <span className="text-fg">{e.by}</span> landed it as
+          </>
+        ) : (
+          "Landed as"
+        )}
         <Link href={changesetHref(repo, e.as)} className="font-mono text-[11.5px] text-fg hover:text-accent">
           {shortId(e.as)}
         </Link>
@@ -63,13 +78,24 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
     );
   } else {
     mark = <GitPullRequestClosed className={`${icon} text-subtle`} strokeWidth={1.5} />;
-    text = "Closed";
+    text = e.by ? (
+      <>
+        <span className="text-fg">{e.by}</span> closed this
+      </>
+    ) : (
+      "Closed"
+    );
   }
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 px-4 text-[12.5px] text-muted">
       {mark}
       {text}
-      <span className="text-subtle">· {ago(e.at, now)}</span>
+      <span className="text-subtle">
+        ·{" "}
+        <time dateTime={new Date(e.at * 1000).toISOString()} title={formatDateTime(e.at)}>
+          {ago(e.at, now)}
+        </time>
+      </span>
     </div>
   );
 }

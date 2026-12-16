@@ -756,6 +756,8 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   | `template` | the file rendered from this template instead (below; 16 KiB at most) |
   | `template-configmap` | the template from a ConfigMap in the pod's namespace, `NAME/KEY` |
   | `template-output` | the rendered file's name in `/run/roll` (default `secrets`) |
+  | `template.NAME` | one more template, inline, rendered to `/run/roll/NAME` (16 KiB at most; below) |
+  | `template-configmap.NAME` | one more template from a ConfigMap in the pod's namespace (`NAME/KEY`), rendered to `/run/roll/NAME` |
   | `file-group` | the group (a GID) the agent's files are shared through when its containers run as different users (else the pod's `fsGroup`, only with a `containers` list; below) |
   | `containers` | which containers get the agent (default every one, init containers too) |
   | `run-as-user` | the sidecar's user, when the pod's `securityContext` names none |
@@ -813,7 +815,16 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   whatever its groups (one that names the injector's volumes itself is denied), so list in
   `containers` only those you'd give the values to; `file-group` without a list serves them all.
   The volume stays an in-memory `emptyDir` mounted by the sidecar and, read-only, the containers it
-  serves only.
+  serves only, as the pod was made. **An ephemeral container** (`kubectl debug`) is added to a
+  running pod, after the injector admitted it, by anyone allowed to update
+  `pods/ephemeralcontainers`, and can mount `roll-secrets-agent` (and read the token, and so every
+  value the agent can read) whatever `containers` lists, or target a container and see its
+  processes and files. Treat that permission as `pods/exec`: grant it in a namespace only to those
+  you'd give its pods' values. The injector's chart has a ValidatingAdmissionPolicy for it, off by
+  default (`ephemeralContainersPolicy.enabled=true`, Kubernetes 1.30 or later), that refuses an
+  ephemeral container mounting the injector's volumes (`roll-secrets-agent`, `roll-secrets-oidc`,
+  `roll-secrets-template`) or targeting the agent's container; one that targets an app container
+  the agent serves still reaches what that container can, as exec into it would.
 - **A file, for apps that read only one** (`write`), as Vault's templates are mostly used: the agent
   also writes its folder to `/run/roll/secrets.env` (dotenv, quoted as every `.env` roll writes) or
   `/run/roll/secrets.json`, `ROLL_SECRETS_FILE` in the app's environment, and writes it again (a new
@@ -825,12 +836,33 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   Agent's templates do: `--template` (["A local agent"](#a-local-agent): `{{ .KEY }}`, `{{ .KEY |
   json }}`…, keys of the agent's own folder only), to `/run/roll/<template-output>` (default
   `/run/roll/secrets`), `ROLL_SECRETS_FILE` in the app's environment. An inline template reaches
-  the sidecar as a downward API file of the pod's own annotation, a ConfigMap's as a `configMap`
-  volume of that one key (any ConfigMap in the pod's namespace, as the pod could mount itself),
-  either read-only at `/run/roll-template` in the sidecar only; the rendered file goes in the memory
-  volume. The injector doesn't parse the template: a tag that doesn't parse, or a key the folder
-  hasn't got, stops the agent at start with a message naming it (its log, `kubectl logs -c
+  the sidecar as a downward API file of the pod's own annotation, a ConfigMap's as that one key
+  (any ConfigMap in the pod's namespace, as the pod could mount itself), all of them in one
+  projected volume read-only at `/run/roll-template` in the sidecar only; the rendered files go in
+  the memory volume. The injector doesn't parse a template: a tag that doesn't parse, or a key the
+  folder hasn't got, stops the agent at start with a message naming it (its log, `kubectl logs -c
   roll-secrets-agent`), so the pod doesn't start.
+- **Several templates.** `template.NAME` (inline) and `template-configmap.NAME` (`NAME/KEY`) each
+  add one, rendered to `/run/roll/NAME` (`--render`, ["A local agent"](#a-local-agent)), beside
+  the pod's `template` or `write` file or without one; the app finds them by name (only the pod's
+  own file is `ROLL_SECRETS_FILE`). A pod has 32 files at most, its `write` or `template` file
+  included (the agent writes no more; the pod is denied at admission), each inline template 16 KiB at most
+  (and the pod's annotations 256 KiB together, Kubernetes' limit). A file named twice (two
+  templates of one `NAME`, or a `NAME` that's the `template-output`, `secrets.env` or
+  `secrets.json` too), a `NAME` that isn't a file name, and `agent-token` are denied. Named
+  templates need an agent image with `--render` (this release's or later): an older `image`
+  annotation's agent stops at start saying it doesn't know the flag.
+- **No command after a render.** The injector sets no `--on-render`, and no annotation asks for
+  one. A command runs in the agent's container, whose image (distroless, `roll` alone) has nothing
+  else to run, and it can't reach the app's processes: telling one to reload needs
+  `shareProcessNamespace`, which shows every container's processes to every other one, with
+  their command lines, their environment (`/proc/<pid>/environ`) and their root filesystem to any
+  of the same user, so the app's values and the agent's token to a log shipper beside them, and
+  even then which process is the app's is a guess. An app that loads its file at start reads it
+  again on its own: on a change to the file (it's replaced, so watch the folder), or on a timer;
+  or it asks the agent over HTTP, which always answers the current values. A sidecar you write
+  yourself ([A sidecar](secrets/platforms.md#a-sidecar)) can use `--on-render` with an image of
+  your own.
 - **Idempotent.** The injector marks a pod it changed (`secrets.roll.sh/injected`); a pod with the
   mark and the sidecar (a reinvocation, a copy of an injected pod) is left as it is, and a pod
   re-created by its controller is a new pod from its template, injected once. A pod with the mark
@@ -860,8 +892,9 @@ The webhook's tests (`injector_test.go`, AdmissionReview fixtures in `testdata/`
 and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, containers
 of different users sharing through the pod's `fsGroup` with a `containers` list (the exact patch,
 with a ConfigMap's template; the unlisted container untouched), denied with only the `fsGroup`,
-served through an annotation's group, and denied with no group, an inline template, and the TLS
-bootstrap against a fake API server. The steps: [The
+served through an annotation's group, and denied with no group, an inline template, several
+templates (inline and from a ConfigMap, beside the pod's own and beside `write`, and the files
+named twice, bad names and too many denied), and the TLS bootstrap against a fake API server. The steps: [The
 injector](secrets/platforms.md#the-injector).
 ## AWS Lambda
 `sdk/lambda-extension` is a layer, as AWS's Parameters and Secrets Lambda Extension: it answers a
@@ -955,21 +988,60 @@ to install. An app moves between it and the Lambda extension unchanged:
   are in the file in the clear: put it in memory (a tmpfs, a Kubernetes `emptyDir` with `medium:
   Memory`, as [the injector](#a-kubernetes-injector) does). `/health` answers 503 (`writing`) until
   the file is written.
-- **A template** (`--template FILE` with `--write OUT`), as Vault Agent's and Infisical's agent's
-  templates are used: `OUT` is `FILE` rendered instead of dotenv or JSON, and rendered again each
-  time the folder changes, as above. `FILE` is read once, at start (64 KiB at most, UTF-8). Its tags
-  are `{{ .KEY }}`, the value of `KEY` in the agent's own folder as it is, and `{{ .KEY | filter
-  }}`, the value escaped for where it goes, filters applied left to right: `json` (a JSON string,
-  quoted), `yaml` (a YAML double-quoted scalar, every control character and line separator
-  escaped), `shell` (a single-quoted shell word), `dotenv` (quoted as every `.env` roll writes) and
-  `base64`. That's all of it: no conditions, loops or functions, and nothing that reads a file or
-  the environment or runs anything, so a template can only arrange the folder's values. Every `{{`
-  opens a tag, and a tag that doesn't parse stops the agent at start, naming its line. A key the
-  folder hasn't got (or that isn't given to this login) is an error at start, where the agent
-  exits naming it, and at every render after, where the file keeps what it had and the agent says
-  which key on stderr: never rendered empty. Names that steer programs aren't left out: the
-  template names its keys. (`roll secrets render` is the one-shot `${KEY}` filler for a config
-  file, with `roll://` references to other folders; the agent's template reads only its folder.)
+- **A template** (`--template FILE` with `--write OUT`, or `--render FILE=OUT`), as Vault Agent's and
+  Infisical's agent's templates are used: `OUT` is `FILE` rendered instead of dotenv or JSON, and
+  rendered again each time the folder changes, as above. `FILE` is read once, at start (64 KiB at
+  most, UTF-8). Its tags are `{{ .KEY }}`, the value of `KEY` in the agent's own folder as it is,
+  and `{{ .KEY | filter }}`, the value escaped for where it goes, filters applied left to right:
+  `json` (a JSON string, quoted), `yaml` (a YAML double-quoted scalar, every control character and
+  line separator escaped), `shell` (a single-quoted shell word), `dotenv` (quoted as every `.env`
+  roll writes) and `base64`. `{{ range . }}…{{ end }}` repeats what's between for every key of the
+  folder, sorted, where `{{ .Key }}` is the key's name and `{{ .Value }}` its value, with filters as
+  anywhere: `{{ range . }}export {{ .Key }}={{ .Value | shell }}\n{{ end }}`. Inside a range those
+  two are the only tags, and a range holds no range. That's all of it: no conditions or functions,
+  and nothing that reads a file, another folder or the environment, or runs anything, so a
+  template can only arrange the folder's values. Every `{{` opens a tag, and a tag that doesn't
+  parse stops the agent at start, naming its line. A key the folder hasn't got (or that isn't
+  given to this login) is an error at start, where the agent exits naming it, and at every render
+  after, where that file keeps what it had and the agent says which key on stderr: never rendered
+  empty. A key a tag names is rendered whatever its name: the template names it. A range, which
+  names none, leaves out the names that steer programs (`LD_PRELOAD`, `NODE_OPTIONS`…) as the
+  dotenv format does, and says which on stderr (again when they change); name one in a tag to
+  render it. (`roll secrets render` is the one-shot `${KEY}` filler for a config file, with
+  `roll://` references to other folders; the agent's template reads only its folder.)
+- **Several files.** `--render FILE=OUT` repeats, with `--write` or without, up to 32 files in all
+  (split at the first `=`). Every file is rendered from one read of the agent's own folder, and
+  each is written as `--write`'s is: atomically (a new file renamed over it), 0600 or as
+  `--file-group` and `--file-mode` say, and only when what it holds changed. A file named twice, or
+  named as the token file or the fallback, is refused at start. `/health` answers 503 (`writing`)
+  until every file is written.
+- **A command after a change** (`--on-render COMMAND`), as Vault Agent's `command` and Infisical's
+  agent's `execute`: run after the agent replaced one of its files with something else (one left
+  by an earlier run too), or wrote again one it removed when roll refused the folder; never for a
+  file it makes at start where none was (an app starting after it reads the file anyway), and
+  never when what it would write is what the file holds. A burst of changes runs it once: it waits until the files have been still for 2 s
+  (at most 10 s after the burst's first change), and a command still running delays the next
+  render rather than running twice at once. It runs with **no shell**: its words are split as a
+  shell would (`'…'` literal, `"…"` with `\"`, `\\`, `\$`, `` \` ``, `\` escaping a character), and
+  `$`, `` ` ``, `|`, `&`, `;`, `<`, `>`, `(` or `)` outside quotes are refused at start rather than
+  passed on as words; write the shell yourself for one (`--on-render "sh -c 'kill -HUP \"$(cat
+  /run/app.pid)\"'"`). It's given no value, in its arguments or its environment: it gets the
+  agent's environment without roll's credentials (`ROLL_TOKEN`, `ROLL_AGENT_TOKEN`, every
+  `ROLL_*_TOKEN_FILE` and `_KEY`, as `roll run` drops them) or what a workload identity's login
+  reads (`ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `_URL`, `SYSTEM_ACCESSTOKEN`, `SYSTEM_OIDCREQUESTURI`,
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_WEB_IDENTITY_TOKEN_FILE`
+  and the `AWS_CONTAINER_*` credentials), `ROLL_RENDERED` (the files that changed,
+  listed as `PATH` lists folders), no input, and its output goes nowhere. On Linux the agent is
+  non-dumpable from its start, so the command can't read the agent's `/proc/<pid>/environ` or
+  memory. **It still runs as the agent's user** and can do whatever that user can: read the request
+  token's file (and so every value the agent serves), the files it renders, an OIDC token file, the
+  user's `~/.aws`. Run the agent as a user of its own and have the command only tell the app (a
+  signal, the app's own reload hook), or run what it starts as another user. The agent logs its exit
+  status and how long it took, never its output, and kills it (its process group, so what it
+  started too) after 30 s. **On Windows** a backslash is a path's, never an escape; a bare name is
+  found with `PATHEXT` as `roll run` finds it (`reload.cmd`), but `kill` and signals don't exist
+  (run a program that tells the app, or `cmd /c …` for a batch line); `ROLL_RENDERED` is separated
+  by `;`; and a command that outlives its 30 s is ended alone, not what it started.
 - **Sharing with a group** (Unix). The token file the agent makes and `--write`'s file are 0600,
   for the agent's user. `--file-group GID` makes them the group's too, `0640` (`--file-mode`:
   `0600`, `0640`, `0400` or `0440`; never writable by another, never readable by everyone), for
@@ -1334,10 +1406,14 @@ layer, table read or background work.
   secret is its own. It rotates with the deployment key, in the same two steps across every region
   (a node signs with the current key and accepts the previous and next). The home refuses a hop
   that doesn't check out (401 `bad_hop`) and takes a good one's client address as the request's.
-  Before it reads a hop's body it checks what it can without it: every hop header there, the
-  timestamp within 60 s of its clock, and the sending region one `ROLL_REGIONS` lists; then it
-  hashes the body as it reads it, holding at most 256 MiB of hop bodies at once (the rest wait
-  their turn) and refusing one not read within 30 s.
+  The body's SHA-256 travels as a header the MAC covers (`x-roll-region-body`), so the home checks
+  the whole signature before it reads a byte of the body: every hop header there, the sending
+  region one `ROLL_REGIONS` lists, the MAC, then the timestamp within 60 s of its clock. A forged
+  hop is refused unread. Only then does it read the body, hashing it as it goes and refusing one
+  that isn't the body signed (401 `bad_hop`), holding at most 256 MiB of signed hops' bodies at
+  once (the rest wait their turn) and answering 408 to one not read within 30 s.
+  **Upgrading:** a node from before this signs no `x-roll-region-body`, and a home after it refuses
+  its hops; upgrade the read regions first (a home from before ignores the header).
 - **The beacon.** The home's `secrets:beacon` singleton bumps the one row of `region_beacon` every
   second. The row replicates with everything else, so a replica's copy says how far it has
   replayed, on any Postgres.
@@ -1435,7 +1511,9 @@ layer, table read or background work.
   as a gap: a `retired` break in `spool_broken` per node with batches known to wait (first through
   last) or merged in the last 5 minutes (from the batch after its cursor), an `audit.spool_gap`
   row where that node's batches went, and an `audit.spool_retire` row in every project's log naming
-  them (roll-access: a `spool_gap` row per node and a `spool_retired` row in its log). The region
+  them (roll-access: a `spool_gap` row per node and a `spool_retired` row in its log). roll-access's
+  spool is checked on its own: if it merged within the last 5 minutes it's left alone, and the
+  answer's `access` says so (`"retired": false` and why); retire again once it stops. The region
   then stops holding the reseal back. Merging goes on: if the region comes back, its batches merge
   then, and from its first whole merge after the retirement its own state decides again. A region
   dropped from `ROLL_REGION_SPOOL` while it held batches still holds the reseal back (its state is

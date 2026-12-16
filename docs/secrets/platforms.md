@@ -318,6 +318,20 @@ The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. 
    ```
 
    A longer template goes in a ConfigMap: `secrets.roll.sh/template-configmap: web-templates/config.yaml.tmpl`.
+   `{{ range . }}…{{ end }}` repeats for every key of the folder, sorted, with `{{ .Key }}` and
+   `{{ .Value }}`. For more files, add `secrets.roll.sh/template.NAME` (or
+   `template-configmap.NAME`); each renders to `/run/roll/NAME`:
+
+   ```yaml
+         secrets.roll.sh/template.app.env: |
+           {{ range . }}export {{ .Key }}={{ .Value | shell }}
+           {{ end }}
+         secrets.roll.sh/template-configmap.nginx.conf: web-templates/nginx.conf.tmpl
+   ```
+
+   The agent rewrites the files when the folder changes. The injector runs no command after that
+   (["A Kubernetes injector"](../secrets.md#a-kubernetes-injector) says why), so an app that loads a
+   file at start watches `/run/roll` for it to be replaced, or reads values from the agent.
 
 5. Read values from the app as on a VM ([step 4](#a-vm-or-a-server)), with the token file and
    address the app's environment names:
@@ -375,7 +389,7 @@ spec:
 
 The kubelet's `httpGet` probes come from the node, which can't reach the pod's `127.0.0.1`. To
 probe the agent, use an `exec` probe: `[roll, secrets, agent, --health]`. The app reads values as
-on a VM (next section).
+on a VM (next section), or from files the agent renders (`--render TEMPLATE=OUT`, next section).
 
 ## A VM or a server
 
@@ -412,6 +426,20 @@ local agent"](../secrets.md#a-local-agent).
    ```
 
    `GET /secrets?env=production&path=/` answers a whole folder as JSON.
+
+   For an app that reads only files, the agent renders them and rewrites them when the folder
+   changes, then runs a command once a burst of changes settles (here, asking the app to reload;
+   no shell unless you write one):
+
+   ```ini
+   ExecStart=/usr/local/bin/roll secrets -p shop -e production agent --token-file /run/roll/agent-token \
+     --render /etc/shop/app.env.tmpl=/run/roll/app.env --render /etc/shop/db.yaml.tmpl=/run/roll/db.yaml \
+     --on-render "curl -fsS -X POST http://127.0.0.1:8080/-/reload"
+   ```
+
+   A template's tags name keys with a filter for where the value goes (`{{ .DATABASE_URL | yaml
+   }}`), or repeat for every key (`{{ range . }}export {{ .Key }}={{ .Value | shell }}{{ end }}`).
+   The rules: ["A local agent"](../secrets.md#a-local-agent).
 
 To start a single process with its values instead of running the agent, use `roll run` in the
 process's unit. It logs in the same way.

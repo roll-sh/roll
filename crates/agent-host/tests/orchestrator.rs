@@ -287,14 +287,14 @@ async fn interrupting_stops_the_run_and_holds_the_queue() {
     let thread = w.thread("codex", Some("one"), false).await;
     let session = fake.session(0).await;
     w.send(&thread, "later", SendMode::Queue).await;
-    assert_eq!(w.run(Command::RunInterrupt { thread: thread.clone() }).await, Reply::Ok);
+    assert_eq!(w.run(Command::RunInterrupt { thread: thread.clone(), run: None }).await, Reply::Ok);
     let t = w.wait_thread(&thread, |t| t.status == ThreadStatus::Idle).await;
     assert_eq!(t.queued.len(), 1, "an interrupt holds the queue");
     let runs = w.state().await.runs(&thread);
     assert_eq!(runs[0].status, RunStatus::Interrupted);
     assert_eq!(sends(&session.calls()), vec!["one"]);
     // Interrupting an idle thread is fine.
-    assert_eq!(w.run(Command::RunInterrupt { thread: thread.clone() }).await, Reply::Ok);
+    assert_eq!(w.run(Command::RunInterrupt { thread: thread.clone(), run: None }).await, Reply::Ok);
 }
 
 fn queued_texts(t: &Thread) -> Vec<&str> {
@@ -337,7 +337,7 @@ async fn queued_messages_are_edited_reordered_and_sent_now() {
     assert_eq!(w.state().await.runs(&thread)[0].steers, vec!["three"]);
 
     // Stopped, the queue is held; Send now starts that message, and the rest drains after it.
-    assert_eq!(w.run(Command::RunInterrupt { thread: thread.clone() }).await, Reply::Ok);
+    assert_eq!(w.run(Command::RunInterrupt { thread: thread.clone(), run: None }).await, Reply::Ok);
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Idle).await;
     let Reply::Created { .. } = w.run(promote(&ids[2])).await else { panic!("a run starts") };
     let t = w.wait_thread(&thread, |t| t.run_count == 2).await;
@@ -814,7 +814,7 @@ async fn a_parked_run_can_be_interrupted() {
     let World { host, dirs, .. } = w;
     drop(host);
     let host = open(&home, vec![manual("codex", false)]).await;
-    assert_eq!(run(&host, Command::RunInterrupt { thread: thread.clone() }).await, Reply::Ok);
+    assert_eq!(run(&host, Command::RunInterrupt { thread: thread.clone(), run: None }).await, Reply::Ok);
     let s = state(&host).await;
     let t = s.thread(&thread).unwrap();
     assert_eq!((t.status, t.active_run.clone(), t.pending_requests), (ThreadStatus::Idle, None, 0));
