@@ -742,7 +742,7 @@ export function FileDiffView({
   const compose = review?.compose;
   const fileSide: ThreadSide = file.change === "deleted" ? "old" : "new";
   const composingFile = !!compose?.selection && compose.selection.path === file.path && compose.selection.end === 0;
-  const fileDrafts = compose ? compose.pending.comments.filter((c) => c.line === 0 && (c.path === file.path || c.path === file.old_path)) : [];
+  const fileDrafts = compose ? compose.pending.comments.filter((c) => c.line === 0 && !c.outdated && (c.path === file.path || c.path === file.old_path)) : [];
   const outdated = placement?.outdated ?? [];
 
   return (
