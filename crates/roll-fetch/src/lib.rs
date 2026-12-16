@@ -347,28 +347,30 @@ fn pack_dir(b: &mut tar::Builder<impl Write>, root: &Path, rel: &Path, budget: &
 
 /// The bytes of the files under `tree`, with nothing read (links never followed), looking at
 /// no more than `max_entries` names: what [`pack_files`] of it would count, without packing it.
+#[cfg(unix)]
 pub fn tree_bytes(tree: &Path, max_entries: u64) -> anyhow::Result<u64> {
-    #[cfg(unix)]
-    return walk::bytes(tree, max_entries);
-    #[cfg(not(unix))]
-    {
-        fn measure(dir: &Path, bytes: &mut u64, left: &mut u64, max_entries: u64) -> anyhow::Result<()> {
-            for e in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-                let e = e?;
-                *left = left.checked_sub(1).with_context(|| format!("the tree has more than {max_entries} entries"))?;
-                let meta = fs::symlink_metadata(e.path())?;
-                if meta.is_dir() {
-                    measure(&e.path(), bytes, left, max_entries)?;
-                } else if meta.is_file() {
-                    *bytes = bytes.saturating_add(meta.len());
-                }
+    walk::bytes(tree, max_entries)
+}
+
+/// The same where there are no handles to walk by: by path.
+#[cfg(not(unix))]
+pub fn tree_bytes(tree: &Path, max_entries: u64) -> anyhow::Result<u64> {
+    fn measure(dir: &Path, bytes: &mut u64, left: &mut u64, max_entries: u64) -> anyhow::Result<()> {
+        for e in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let e = e?;
+            *left = left.checked_sub(1).with_context(|| format!("the tree has more than {max_entries} entries"))?;
+            let meta = fs::symlink_metadata(e.path())?;
+            if meta.is_dir() {
+                measure(&e.path(), bytes, left, max_entries)?;
+            } else if meta.is_file() {
+                *bytes = bytes.saturating_add(meta.len());
             }
-            Ok(())
         }
-        let (mut bytes, mut left) = (0u64, max_entries);
-        measure(tree, &mut bytes, &mut left, max_entries)?;
-        Ok(bytes)
+        Ok(())
     }
+    let (mut bytes, mut left) = (0u64, max_entries);
+    measure(tree, &mut bytes, &mut left, max_entries)?;
+    Ok(bytes)
 }
 
 struct Budget {

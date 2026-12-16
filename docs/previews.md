@@ -1165,9 +1165,10 @@ runtime runs it once per preview, service and revision, and keeps the result:
     from the node it left).
   - **The cap** (`ROLL_PREVIEWS_IMAGES_MAX_GB`) is the deployment's here, every project's builds
     in one bucket (200 on roll.sh; 20 where it isn't set, a node's on Docker), by the bytes each
-    object takes, repos' package caches with them. Past it the project holding the most loses its oldest build first, again
-    until it fits: one project's big pushes take its own builds, never another's while it
-    holds more. A build that went this way is built again at its next start.
+    object takes, repos' package caches with them. Past it the project holding the most loses
+    its oldest build first, again until it fits: one project's big pushes take its own builds,
+    never another's while it holds more. A build that went this way is built again at its next
+    start.
   - **A start that loses the race**: a build swept between a start finding it and its task
     fetching it (its push went, the cap took it) fails that start saying so ("its kept build
     went while it started"); the next start builds again.

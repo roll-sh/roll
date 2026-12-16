@@ -330,7 +330,7 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   "On the fleet"), when this node (`ROLL_CODE_FARGATE_BUILDS=1`) and the preview template's
   `fetch` container (the Docker label `sh.roll.fetch.builds = "1"`) both say they can.
   Its task is a second copy of the preview template per image (family
-  `<template>-<hash of template, image and "build-1">`) in which `run` isn't essential and
+  `<template>-<hash of template, image and "build-2">`) in which `run` isn't essential and
   `guard` mounts the working directory read only: the guard is `roll-fetch pack`, which waits on
   the preview port and obeys only a line with the task's token (random, in its command line;
   the one thing in a `RunTask` request that's told apart, and worth nothing outside the task).
@@ -347,9 +347,10 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
 - **A repo's package cache** (docs/previews.md, "The repo's package cache") is one more object
   beside them, `code/builds/repo.caches/<repo>/<when>-<random>.tgz`, when the template's `fetch`
   container also says `sh.roll.fetch.caches = "1"` and `ROLL_PREVIEWS_CACHE_MAX_GB` isn't 0. The
-  build's copy of the template (family `…"build-2"`) has a volume more, `roll-cache` at
-  `/roll-cache`: `fetch` and `run` write it, `guard` reads it. A build's bundle names the repo's
-  newest cache (a presigned GET, with the env); `fetch --cache` unpacks it by the tree's rules
+  build's copy of the template has a volume more for it, `roll-cache` at `/roll-cache` (hence
+  `"build-2"`: a family an older rolld registered is never taken for this one). `fetch` and
+  `run` write it, `guard` reads it. A build's bundle names the repo's newest cache (a presigned
+  GET, with the env); `fetch --cache` unpacks it by the tree's rules
   (`roll_fetch::cache::restore`; one that can't be restored is an empty one). Once the build's
   files are kept the node sends the guard a second line on the same connection, with the same
   token and a presigned PUT for a new key (`roll_fetch::cache::save`: measured first, saved only
