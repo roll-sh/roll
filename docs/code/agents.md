@@ -1970,6 +1970,15 @@ every agents view. It shows how many are live (accent when one waits on you). Th
 `/dashboard/agents/new`. Individual live threads appear on the canvas. The teammate panel
 docks beside the page as it does elsewhere in the dashboard.
 
+A bot appears on its sandbox with its live face, status and a Chat link. The roster's
+`home.id` identifies the machine within the owner, including after a rename or while asleep.
+Running and Waiting on me count each matching bot once and show its machine. The filter
+matches its name or handle and never searches its chat. The agents client keeps the full
+mirror for sync. Its workspace view leaves out the daemon's
+`leads` project, private chat roots (`private_to` without lineage) and their runs, requests and
+terminals. A chat in a real checkout leaves the project and its other threads in place. The
+agents the bot starts still open from the chat.
+
 Back and Forward walk the views. The header's × and ⌘J return to the page that opened the
 agents, or to `/dashboard` for a direct link. The dashboard and the desktop app's dedicated
 Agents window share the route and the history in `lib/agents-surface.ts`. Only the dedicated

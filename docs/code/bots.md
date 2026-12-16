@@ -2612,6 +2612,11 @@ Bots live beside the work, not on a page of their own: a section of the dashboar
 (screen A) and a teammate panel docked at the right of every page (screen B). There's no list of
 bots page; the addresses under `/dashboard/bots/…` are the panel expanded to the window.
 
+On the Agents canvas, Chat on a bot's sandbox opens the viewer's conversation in the same
+panel. The face follows the roster. A sleeping sandbox keeps the shortcut. Its `Home.id`
+is the machine id from the first turn until that machine goes away, and `home_online` reports
+the connection. Public profiles keep only the kind and label of the home.
+
 **A. The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`, on every dashboard page,
 below Projects; the phone's drawer has it too)
 - A messenger's roster: one row per bot the viewer works with (theirs and their orgs'): the

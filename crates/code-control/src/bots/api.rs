@@ -112,7 +112,12 @@ fn home_json(code: &Code, owner_id: &str, home: &str) -> (Value, bool) {
         }
         _ => {
             let size = h["size"].as_str().or_else(|| code.sandboxes.sizes().first().map(|s| s.name.as_str())).unwrap_or_default();
-            (json!({ "kind": "sandbox", "id": null, "size": size, "label": format!("A private sandbox ({size})") }), false)
+            // The first turn saves both ids. The canvas follows the machine, even while it sleeps.
+            let machine = h["machine"].as_str()
+                .and_then(|id| crate::agents::store::machine(code.db.sql(), id).ok().flatten())
+                .filter(|m| m.owner_id == owner_id && !m.revoked && m.sandbox.is_some());
+            let id = machine.as_ref().map(|m| m.id.as_str());
+            (json!({ "kind": "sandbox", "id": id, "size": size, "label": format!("A private sandbox ({size})") }), id.is_some_and(|id| code.agents.online(id)))
         }
     }
 }

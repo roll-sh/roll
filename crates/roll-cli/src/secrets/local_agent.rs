@@ -11,8 +11,9 @@
 //! read is roll's to decide: the agent asks for nothing more.
 //!
 //! With `--write FILE` and `--render TEMPLATE=FILE` (opt-in, `writer`) it writes its own folder to
-//! files, dotenv, JSON or rendered from a template (`agent_template`), for an app that reads only a
-//! file (as Vault Agent's templates are used), writes them again when the folder's digest moves,
+//! files, dotenv, JSON or rendered from a template (`agent_template`, which can name other folders,
+//! each read as this login reads any), for an app that reads only a file (as Vault Agent's
+//! templates are used), writes them again when a folder's digest moves,
 //! and with `--on-render` runs a command after; a Kubernetes injector's sidecar puts them in a
 //! memory volume. The files it writes are 0600, or with `--file-group` readable by a group (0640),
 //! for a pod whose containers run as different users and share its `fsGroup`.
@@ -95,15 +96,18 @@ pub struct LocalAgent {
     write_format: Option<super::mount::Format>,
     /// Render `--write`'s file from this template instead of as dotenv or JSON: read once at start
     /// (64 KiB at most), its tags `{{ .KEY }}` or `{{ .KEY | json }}` (filters json, yaml, shell,
-    /// dotenv, base64), each naming a key of the agent's own folder. A key the folder hasn't got is
-    /// an error at start and at every render, never rendered empty. Nothing in a template reads a
+    /// dotenv, base64), each naming a key of the agent's own folder, or of another inside `{{ with
+    /// folder "ENV" "/PATH" }}…{{ end }}` (16 folders at most, each read as this login reads any,
+    /// and followed). A key a folder hasn't got, a folder roll refuses or one with no keys is an
+    /// error at start; a key missing later keeps the file as it was. Nothing in a template reads a
     /// file or the environment, or runs anything.
     #[arg(long, value_name = "FILE", requires = "write", conflicts_with = "write_format")]
     template: Option<std::path::PathBuf>,
     /// Also render the template `TEMPLATE` to the file `OUT`, as `--template` renders `--write`'s
-    /// (its tags, and `{{ range . }}{{ .Key }}={{ .Value | shell }}{{ end }}` over every key).
-    /// Repeatable, with `--write` or without: every file is rendered from one read of the agent's
-    /// own folder, written again (0600, renamed over) when what it holds changes; 32 files at most.
+    /// (its tags, and `{{ range . }}{{ .Key }}={{ .Value | shell }}{{ end }}` over every key, or
+    /// `{{ range folder "ENV" "/PATH" }}` over another folder's). Repeatable, with `--write` or
+    /// without: every file is rendered from one read of each folder, written again (0600, renamed
+    /// over) when what it holds changes; 32 files and 16 folders (the agent's own counted) at most.
     #[arg(long, value_name = "TEMPLATE=OUT", conflicts_with = "install_service")]
     render: Vec<String>,
     /// Run this command after the agent replaced a file it writes with something else, once a burst
@@ -116,9 +120,11 @@ pub struct LocalAgent {
     /// Keep a certificate from one of the project's CAs in `DIR`: `CA:NAMES=DIR`, the CA's name (or
     /// `ca_…` id), the names it's for (DNS names or IP addresses, comma-separated, within the CA's
     /// policy) and the directory. The agent makes an ECDSA P-256 key here (it never leaves the
-    /// machine), has the CA sign a CSR for it as its own login (`write` on the project), and writes
+    /// machine), has the CA sign a CSR for it as its own login (`write` on the project, or on the
+    /// agent's own environment, `-e`, when the CA lists it), and writes
     /// `cert.pem`, `key.pem` and `chain.pem` (0600, or as `--file-group` and `--file-mode` say),
-    /// each a new file renamed over the old. It renews at two thirds of the certificate's life with
+    /// changed as one set (a symlink, `..data`, switched to a new directory). It renews at two
+    /// thirds of the certificate's own life with
     /// a new key, retrying with backoff while the one on disk is valid, and runs `--on-render`
     /// after. Repeatable, 8 at most; each counts as 3 files toward `--render`'s 32.
     #[arg(long, value_name = "CA:NAMES=DIR", conflicts_with = "install_service")]
@@ -344,25 +350,27 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
     let cert_status = if certs.is_empty() {
         None
     } else {
-        let mut c = certs::Certs::new(api.with_header(None), &project, certs, access, lifetime, on_render.clone());
+        let mut c = certs::Certs::new(api.with_header(None), &project, certs, access, lifetime, defaults.0.clone(), on_render.clone());
         c.first(false).await?;
         let status = c.status();
         tokio::spawn(c.run());
         Some(status)
     };
     let mut served = prefetch;
-    // `--write` and `--render`: the agent's own folder, written before the agent says it's ready.
+    // `--write` and `--render`: the agent's own folder and the folders its templates name, written
+    // before the agent says it's ready, and each followed after.
     let written = if outputs.is_empty() {
         None
     } else {
-        let env = defaults.0.clone().context("--write and --render write the agent's own folder: name its environment with -e (or ROLL_ENV)")?;
-        let f = Folder { env, path: defaults.1.clone() };
-        if !served.contains(&f) {
-            served.push(f.clone());
+        let mut w = writer(store.clone(), &at, outputs, access, on_render)?;
+        for f in w.folders() {
+            if !served.contains(f) {
+                served.push(f.clone());
+            }
         }
-        let mut w = writer::Writer::new(store.clone(), f, outputs, access, on_render);
-        // A template naming a key the folder hasn't got stops the agent at start.
-        let problems = w.pass().await;
+        // A template naming a key a folder hasn't got, or a folder roll refuses, stops the agent
+        // at start.
+        let problems = w.pass(true).await;
         anyhow::ensure!(problems.is_empty(), "{}", problems.join("; "));
         let written = w.written();
         tokio::spawn(async move { w.run().await });
@@ -434,6 +442,19 @@ fn outputs(a: &LocalAgent) -> anyhow::Result<Vec<writer::Output>> {
     Ok(outputs)
 }
 
+/// The writer of `outputs`: the agent's own folder (`-e`, `--path`) when one reads it, and every
+/// folder their templates name, [`writer::MAX_FOLDERS`] at most.
+fn writer(store: Arc<Store>, at: &At, outputs: Vec<writer::Output>, access: Access, on_render: Option<Arc<writer::OnRender>>) -> anyhow::Result<writer::Writer> {
+    let own = match outputs.iter().any(|o| o.reads_own()) {
+        true => Some(Folder { env: defaults(at).0.context("--write and --render write the agent's own folder: name its environment with -e (or ROLL_ENV)")?, path: at.path.clone() }),
+        false => None,
+    };
+    let w = writer::Writer::new(store, own, outputs, access, on_render);
+    let n = w.folders().len();
+    anyhow::ensure!(n <= writer::MAX_FOLDERS, "--write and --render read {n} folders (the agent's own and those the templates name): {} at most", writer::MAX_FOLDERS);
+    Ok(w)
+}
+
 /// `--cert`'s certificates, at most [`certs::MAX_CERTS`], their files counted with `--write`'s and
 /// `--render`'s toward [`writer::MAX_OUTPUTS`], and none of them a file another flag names.
 fn cert_specs(a: &LocalAgent, outputs: &[writer::Output]) -> anyhow::Result<Vec<certs::Spec>> {
@@ -462,16 +483,15 @@ async fn once(api: &Api, args: &super::AtArgs, outputs: Vec<writer::Output>, cer
     anyhow::ensure!(!outputs.is_empty() || !certs.is_empty(), "--once writes files and exits: name them with --write, --render or --cert");
     let (at, project) = locate(api, args).await?;
     if !outputs.is_empty() {
-        let env = defaults(&at).0.context("--write and --render write the agent's own folder: name its environment with -e (or ROLL_ENV)")?;
-        // Read once: nothing is kept, so nothing follows the folder.
+        // Read once: nothing is kept, so nothing follows the folders.
         let store = Arc::new(Store::new("roll secrets agent", api.with_header(None), &project, Duration::ZERO, 0));
-        let mut w = writer::Writer::new(store, Folder { env, path: at.path.clone() }, outputs, access, None);
-        let problems = w.pass().await;
+        let mut w = writer(store, &at, outputs, access, None)?;
+        let problems = w.pass(true).await;
         anyhow::ensure!(problems.is_empty(), "{}", problems.join("; "));
         anyhow::ensure!(w.written().load(std::sync::atomic::Ordering::SeqCst), "not every file was written (above: why)");
     }
     if !certs.is_empty() {
-        certs::Certs::new(api.with_header(None), &project, certs, access, lifetime, None).first(true).await?;
+        certs::Certs::new(api.with_header(None), &project, certs, access, lifetime, defaults(&at).0, None).first(true).await?;
     }
     eprintln!("roll secrets agent: --once: every file is written");
     Ok(())

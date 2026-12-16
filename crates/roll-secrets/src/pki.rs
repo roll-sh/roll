@@ -13,7 +13,9 @@
 //!   default, so a rotation always comes before the end).
 //! - `…/cas/{id}/sign` signs a CSR, for a device or a mesh that keeps its own private key: only
 //!   the request's public key and names are taken (every name within the policy); the usages,
-//!   lifetime and everything else are this CA's, as for a link's certificates.
+//!   lifetime and everything else are this CA's, as for a link's certificates. It asks what
+//!   linking the CA asks: `write` on the project, or on the one of the CA's `environments` the
+//!   request names (`environment`).
 //! - Every certificate a CA signs is listed until it expires (`ca_certs`: serial, names, end), and
 //!   one can be revoked: by hand (`…/revoke`, a lost device), or by roll when its lease ends or a
 //!   managed one's grace runs out. The CA signs a CRL of the revoked ones that haven't expired,
@@ -100,8 +102,9 @@ pub struct Policy {
     #[serde(default = "max_days")]
     pub max_days: u32,
     /// The environments a link to it may be in, each linked by whoever may write that
-    /// environment. None: any environment, linked by whoever may write the whole project, as
-    /// `…/sign` asks (its names are every environment's services').
+    /// environment, and whoever may write one of them may have it sign a CSR (`…/sign`). None: any
+    /// environment, linked (and asked to sign) by whoever may write the whole project (its names are
+    /// every environment's services').
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments: Vec<String>,
 }
@@ -1000,6 +1003,10 @@ pub struct Csr {
     pub days: Option<u32>,
     #[serde(default)]
     pub ttl_minutes: Option<u64>,
+    /// The environment it's signed for, when the CA lists `environments`: one of them, where the
+    /// caller may write (rather than the whole project). Recorded in the audit.
+    #[serde(default)]
+    pub environment: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1344,7 +1351,7 @@ impl Secrets {
     /// Sign a CSR within the CA's policy: the request's own key, its names, this CA's usages and
     /// lifetime. Audited (the names and serial; a certificate is public).
     pub fn sign_csr(&self, project: &str, id: &str, req: Csr, caller: &Caller) -> Result<Signed> {
-        caller.need(Action::Write, &Scope::project(project))?;
+        self.need_to_sign(project, id, req.environment.as_deref(), caller)?;
         self.project(project)?;
         let mine: Option<String> = self.db.read(|c| c.query_row("SELECT name FROM cas WHERE id = ? AND project_id = ?", [id, project], |r| r.get(0)).optional())?;
         let ca_name = mine.ok_or_else(|| Error::NotFound(format!("no CA {id}")))?;
@@ -1356,8 +1363,33 @@ impl Secrets {
         };
         self.sign_read(project, id, csr, names, minutes, "csr", caller.did(), |c, signed, now| {
             let summary = format!("{ca_name} signed a CSR for {} (serial {})", signed.names.join(", "), signed.serial);
-            audit::record(c, self.keys()?, project, caller, "ca.sign", None, None, &[], &summary, now)
+            audit::record(c, self.keys()?, project, caller, "ca.sign", req.environment.as_deref(), None, &[], &summary, now)
         })
+    }
+
+    /// What `…/sign` asks, as linking the CA in an environment does (`link_needs`): `write` on
+    /// the whole project, or, for a CA that lists `environments`, `write` on the one of them the
+    /// request names (`environment`: an identity kept for certificates writes that environment's
+    /// values at most). A request naming an environment the CA doesn't list is refused; a CA that
+    /// lists none takes `write` on the project whatever the request names. rolld's gate decided
+    /// the request by that environment (the catalogue's row), and this asks again with the CA's
+    /// list, which only roll secrets knows. Whether the CA exists changes nothing a caller who may
+    /// not write sees: its refusal is the project's.
+    fn need_to_sign(&self, project: &str, id: &str, env: Option<&str>, caller: &Caller) -> Result<()> {
+        let whole = Scope::project(project);
+        let Some(env) = env.filter(|_| !caller.allows(Action::Write, &whole)) else { return caller.need(Action::Write, &whole) };
+        let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT name, policy FROM cas WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?))).optional()).ok().flatten();
+        let Some((name, policy)) = row else { return caller.need(Action::Write, &whole) };
+        let environments = serde_json::from_str::<Policy>(&policy).map(|p| p.environments).unwrap_or_default();
+        if environments.is_empty() {
+            // Listed nowhere: its names are every environment's, so the whole project's to sign.
+            return caller.need(Action::Write, &whole);
+        }
+        caller.need(Action::Write, &Scope::env(project, env))?;
+        if !environments.iter().any(|e| e == env) {
+            return Err(Error::BadRequest(format!("CA {name} signs for {} only: its admin adds {env} to its environments", environments.join(", "))));
+        }
+        Ok(())
     }
 
     /// Sign a CSR [`read_csr`] read for `names`, every one within the CA's policy, for `minutes`

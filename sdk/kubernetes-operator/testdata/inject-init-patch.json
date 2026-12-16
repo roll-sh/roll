@@ -82,7 +82,9 @@
         "--write-format",
         "dotenv",
         "--cert",
-        "mesh:web.shop.svc.internal,10.0.0.5=/run/roll/tls"
+        "mesh:web.shop.svc.internal,10.0.0.5=/run/roll/tls",
+        "--cert-lifetime",
+        "7d"
       ],
       "env": [
         {

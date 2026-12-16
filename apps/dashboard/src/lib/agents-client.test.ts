@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { State, StreamEvent } from "./agents-api";
 import { AgentsClient, type AgentsTransport } from "./agents-client";
-import { ev, machine, mirrored, node, project, thread } from "@/test/agents";
+import { approval, ev, machine, machineConfig, mirrored, node, project, run, terminal, thread } from "@/test/agents";
 
 function fakeTransport() {
   const streams: { threads: readonly string[]; after: () => number; on: (ev: StreamEvent, id: number | null) => void; stopped: boolean }[] = [];
@@ -70,6 +70,51 @@ describe("agents client", () => {
 
     release();
     expect(f.streams[2].stopped).toBe(true);
+  });
+
+  it("keeps bot chats out of the workspace across snapshots and live updates, retaining real projects and delegated agents", async () => {
+    const f = fakeTransport();
+    const c = new AgentsClient("acme", f.t, (fn) => fn());
+    const internal = project({ id: "prj_home", name: "Bots' leads", path: "/var/lib/roll/leads" });
+    const real = project({ name: internal.name, path: "/work/leads" });
+    const chat = thread({ private_to: "usr_ada", project: real.id, status: "waiting" });
+    const m = machine();
+    f.t.state = async () => ({
+      cursor: 9,
+      machines: [machine({ info: { ...m.info!, settings: machineConfig({}, { config_path: "/var/lib/roll/config.toml" }) } })],
+      entities: [
+        mirrored("project", internal, 1),
+        mirrored("project", real, 2),
+        mirrored("run", run({ prompt: "internal instructions" }), 3),
+        mirrored("thread", chat, 4),
+        mirrored("request", approval(), 5),
+        mirrored("terminal", terminal({ thread: chat.id }), 6),
+        mirrored("thread", thread({ id: "thr_child", private_to: chat.private_to, lineage: { parent: chat.id, relation: "subagent", root: chat.id, from_run: "run_1" } }), 7),
+        mirrored("thread", thread({ id: "thr_work" }), 8),
+        mirrored("terminal", terminal({ id: "trm_work", thread: "thr_work" }), 9),
+        mirrored("node", node({ type: "message", text: "internal instructions" }), 9),
+      ],
+    });
+    // A pin or a deep link saved before the chat moved to the teammate panel.
+    c.follow("saved", [chat.id, "thr_child"]);
+    const release = c.hold();
+    await vi.advanceTimersByTimeAsync(0);
+    expect([...c.data.projects.keys()]).toEqual([real.id]);
+    expect([...c.data.threads.keys()]).toEqual(["thr_child", "thr_work"]);
+    expect([...c.data.terminals.keys()]).toEqual(["trm_work"]);
+    expect(c.data.requests.size).toBe(0);
+    expect(c.data.runs.size).toBe(0);
+    expect([...c.data.detail]).toEqual(["thr_child"]);
+    expect(c.data.nodes.has(chat.id)).toBe(false);
+    const stream = f.streams[0];
+    stream.on(ev("thread", thread({ id: "thr_lead", project: internal.id, cwd: internal.path + "/thr_lead" }), 10), 10);
+    stream.on(ev("run", run({ thread: "thr_lead", id: "run_2" }), 11), 11);
+    stream.on(ev("thread", { ...chat, status: "running" }, 12), 12);
+    stream.on(ev("run", run({ thread: "thr_work", id: "run_3" }), 13), 13);
+    expect([...c.getSnapshot().data.threads.keys()]).toEqual(["thr_child", "thr_work"]);
+    expect([...c.data.runs.keys()]).toEqual(["run_3"]);
+    expect(stream.after()).toBe(13);
+    release();
   });
 
   it("keeps terminal output for a late viewer", () => {
