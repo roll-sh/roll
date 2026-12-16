@@ -20200,7 +20200,9 @@ impl Render<'_> {
             );
         }
         if self.o.analyze {
-            match self.header_stats(n) {
+            // (A node whose figures were kept but which no loop called: never executed, as
+            // PostgreSQL shows a node with nloops 0.)
+            match self.header_stats(n).filter(|s| s.loops > 0) {
                 Some(s) => {
                     let loops = s.loops as f64;
                     let rows = s.rows as f64 / loops;
