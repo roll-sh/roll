@@ -2810,6 +2810,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   store's page stops there for the comparison (it reads blobs) and the page goes on, four such
   renames a page at most.
 
+## Renames with edits in diffs (#DIFFSIM)
+
+- A changeset's and a compare's (a pull request's) diff show a file renamed with edits as one
+  rename, "old → new" with its patch (git's 50% similarity: the most similar pairs first, each file
+  in one pair, files of 1 MB at most, 400 pairs compared at most), as GitHub's "renamed with
+  changes". A comment on its old side names the old file, as the API reads it, and its drafts show
+  there. The bytes are compared off the async threads (a file's history's too, since #2897).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2821,7 +2829,6 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
-   - A diff shows a rename with edits as a delete and an add (history follows one since #2897).
    - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
