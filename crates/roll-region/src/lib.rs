@@ -25,7 +25,7 @@ pub mod spool;
 
 pub use freshness::{Freshness, Position, Refusal};
 pub use serve::{Beacon, Classify, ClientOf, Clock, Home, Region, Replica, Served, layer};
-pub use sign::{Keys, Verified, VerifyError, carries, precheck};
+pub use sign::{Keys, SignedBody, Verified, VerifyError, carries};
 
 use std::time::Duration;
 

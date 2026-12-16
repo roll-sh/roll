@@ -67,6 +67,25 @@ pub fn roll_credentials(given: &dyn Fn(&str) -> bool) -> Vec<std::ffi::OsString>
         .collect()
 }
 
+/// What a workload identity's login reads outside `ROLL_*` that holds a credential or leads to one
+/// (`secrets::identity_login`, `oidc_token`, `aws_login::credentials`): a hook roll runs for itself
+/// (the agent's `--on-render`) gets none of them, with [`roll_credentials`]. Not `roll run`'s app,
+/// whose own AWS or CI credentials can be its to use. `ROLL_*` ones are [`is_roll_credential`]'s.
+pub const IDENTITY_LOGIN_INPUTS: [&str; 12] = [
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "SYSTEM_ACCESSTOKEN",
+    "SYSTEM_OIDCREQUESTURI",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+];
+
 /// A `ROLL_*` variable that holds a credential: named like a token (or a file holding one), a key,
 /// a password or a secret, or any `_URI`/`_URL` but the addresses of roll itself, since a URL can
 /// carry one in its user, path or query (`ROLL_MIGRATE_AMQP_URI`, a webhook's

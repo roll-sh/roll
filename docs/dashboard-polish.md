@@ -2670,6 +2670,23 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - The timeline's times are `<time>`s with the date and hour on hover, and its events read even
   where the conversation keeps no comments.
 
+## A closed pull request reopens (#2843)
+
+- A writer reopens a closed pull request from its page (GitHub's Reopen): open again at its head,
+  its revisions, threads and reviews as they were, no longer ended. `POST /v1/code/changes/{id}/reopen`
+  refuses one that isn't closed (a landed one stays landed) and one whose branch has another open
+  pull request (it has the branch's pushes now). Closing says it can be reopened; MCP's close tool too.
+- Decided: a raw file's range is cut from the whole file, as read and cached: blobs are stored as one
+  compressed object each, so a range read would read it all anyway.
+
+## Who pushed each revision (#2851)
+
+- A revision keeps who pushed it (`change_revisions.pushed_by`, the pusher's credit: a git push's
+  person, or the API caller's), and the revisions route names them (`by: {name, agent}`): the
+  timeline reads "ada pushed revision 3" ("ada's agent" for her agent), and the revisions menu names
+  them beside each message. The first revision is the author's (the pull request's), and the
+  server's own pushes (a mirror's, applied suggestions as the server) name nobody.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2678,10 +2695,9 @@ Ranked by what a person notices first. The top item is in progress.
    since #2719 (releases' `previous` comes from the API), kept until then because the land check
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
-2. **The thirtieth review's rest** (#2816-#2835): a raw file's range is cut from the whole file
-   read (a range read in the store would read only the slice); a
-   pick of a revision older than the first hundred is cleared rather than read; the timeline has no
-   actor on pushes or closes (revisions keep none); notebooks over 2 MB read "too large", and markdown cells lack images and math;
+2. **The thirtieth review's rest** (#2816-#2835): a
+   pick of a revision older than the first hundred is cleared rather than read; the timeline names nobody
+   on a close (the change keeps no closer); notebooks over 2 MB read "too large", and markdown cells lack images and math;
    blame shows no message on a one-line run; a slash branch past four segments isn't found.
 3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
@@ -2697,7 +2713,7 @@ Ranked by what a person notices first. The top item is in progress.
 4. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
    change-events table); an update/rebase from the page (the files both
    changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
-   new revision at stale lines; editing and deleting diff comments, reactions, mentions; Viewed marks across devices; file-level comments; reopening; the linked
+   new revision at stale lines; editing and deleting diff comments, reactions, mentions; Viewed marks across devices; file-level comments; the linked
    issue by number (the change has only its `wi_` id).
 5. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a

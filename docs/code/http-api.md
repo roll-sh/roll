@@ -564,7 +564,8 @@ GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
 GET  /v1/code/changes/{id}/revisions?before= → ChangeRevision[]    newest first, 100 at most; before: numbered below it (the next page). Each push (or revise) is one
 ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
-                  summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */}
+                  summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */,
+                  by?: {name, agent} /* who pushed it: a person by their roll code name, `agent` when their agent did; absent on the first revision, the server's own and older ones */}
 PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
 POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
@@ -577,6 +578,8 @@ PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     w
      the batch being tested moves for the next batch. Recorded in the audit log (`queue_lane`).
 DELETE /v1/code/changes/{id}/enqueue → Change (back to "open"; 409 if it isn't queued)
 POST /v1/code/changes/{id}/close → Change
+POST /v1/code/changes/{id}/reopen → Change     writers; a closed change open again at its head (409 when it isn't closed, landed
+     included, or its branch has another open change, which has the branch's pushes now); its `change` event as a close's
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
      /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
         check of the same name, and its `skipped` passes nothing; source "runner" is refused (400).
