@@ -52,8 +52,14 @@ it("opens the right bot from its sandbox and follows its activity without drawin
     usd_month: 0, last_activity: T0, waiting: null, reports_to: null, team: [],
   };
   const foreign = { ...rev, id: "bot_else", owner: "elsewhere", handle: "foreign" };
-  act(() => resetTeam({ status: "ready", owners: ["acme", "elsewhere"], bots: [foreign, rev] }));
+  const guest: BotRow = {
+    ...rev, id: "bot_guest", handle: "guest", display_name: "Guest", busy: 0, display: "done",
+    home: { kind: "machine", id: M1, label: "renamed" },
+  };
+  act(() => resetTeam({ status: "ready", owners: ["acme", "elsewhere"], bots: [foreign, guest, rev] }));
   const home = () => within(screen.getByRole("group", { name: "Machine renamed" }));
+  expect(home().getAllByRole("link", { name: /Chat with/ })).toHaveLength(2);
+  expect(home().getByRole("link", { name: "Chat with Guest" })).toBeInTheDocument();
   expect(screen.getByText("1 running")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("tab", { name: /Running\s*1 bot/ }));
   const card = home();
@@ -69,6 +75,7 @@ it("opens the right bot from its sandbox and follows its activity without drawin
   expect(screen.getByText("1 bot needs you")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("tab", { name: /Waiting on me\s*1 bot/ }));
   expect(home().getByText("Needs you")).toBeInTheDocument();
+  expect(home().queryByRole("link", { name: "Chat with Guest" })).toBeNull();
   expect(screen.queryByText(/A private question/)).toBeNull();
   await userEvent.click(screen.getByRole("tab", { name: "All" }));
   act(() => {

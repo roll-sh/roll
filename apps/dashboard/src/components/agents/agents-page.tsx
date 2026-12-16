@@ -70,7 +70,7 @@ import { BulkBar, SelectionHost, useBulk, type Bulk } from "./bulk-bar";
 import { ThreadCollection, useCollection } from "./thread-list";
 import { needsMe, nextOf, rowsOf } from "@/lib/agents-collection";
 import { selection } from "@/lib/agents-selection";
-import { botHomesInView, layoutOf, type SandboxBots } from "@/lib/agents-views";
+import { botsInView, layoutOf, type SandboxBots } from "@/lib/agents-views";
 import { useSandboxBots } from "./sandbox-bot";
 import { agentsSurface } from "@/lib/agents-surface";
 import { showInboxToast } from "./threads-sidebar";
@@ -555,7 +555,7 @@ export function AgentsSurface({
   const display = views.current.display;
   const bots = useSandboxBots(demo ? null : client.owner, data.machines, chrome === "window");
   // Count each bot once, just as it appears on its machine. Its requests open in chat.
-  const botCount = (status: "running" | "waiting") => focused ? 0 : botHomesInView(data, bots, { status: [status] }, display, Date.now()).length;
+  const botCount = (status: "running" | "waiting") => focused ? 0 : botsInView(data, bots, { status: [status] }, display, Date.now()).count;
   const running = working.filter((t) => t.status !== "waiting").length + botCount("running");
   const asking = botCount("waiting");
   const direction = directionOf(display, phone);
@@ -1126,14 +1126,14 @@ function CanvasViewBody({
   const hidden = useSignInTerminals();
   const whole = useMemo(() => deriveGraph(graphData, { showArchived, expanded, docked, hidden }), [graphData, showArchived, expanded, docked, hidden]);
   const display = view.display;
+  const visibleBots = useMemo(() => botsInView({ machines: data.machines }, bots, filter, display, Date.now()).byMachine, [data.machines, bots, filter, display]);
   // An explicit reveal (a deep link, ⌘K) can show a project hidden by Display
   // without changing the saved view or putting the canvas into single-project mode.
   const [revealedProject, revealProject] = useState<string | null>(null);
   useEffect(() => revealProject(null), [view.id, display.hide?.includes("emptyProjects")]);
   const viewed = useMemo(() => {
     const now = Date.now();
-    const homes = focused ? [] : botHomesInView(data, bots, filter, display, now);
-    const g = applyView(whole, data, { filter, pins: view.pins }, now, homes);
+    const g = applyView(whole, data, { filter, pins: view.pins }, now, focused ? [] : visibleBots.keys());
     return applyDisplay(g, display, {
       keepProject: (id) => id === focused || id === revealedProject || !!filter.projects?.includes(id) || !!data.projects.get(id)?.value.clone_status,
       // Idle: nothing going on and nothing unseen (a finished run you haven't opened stays).
@@ -1146,7 +1146,7 @@ function CanvasViewBody({
       },
       name: (k) => data.projects.get(k.slice(2))?.value.name ?? k,
     });
-  }, [whole, data, filter, view.pins, display, focused, revealedProject, bots]);
+  }, [whole, data, filter, view.pins, display, focused, revealedProject, visibleBots]);
   const narrowed = useMemo(() => (focused ? focusOn(viewed, `p:${focused}`) : viewed), [viewed, focused]);
   // The canvas at scale (docs/code/agents.md, "Canvas"): the overview shows each project's work
   // that matters now and folds its quiet threads into one card; drilled into a project (its space,
@@ -1326,7 +1326,7 @@ function CanvasViewBody({
   // record renders its own card, and the canvas renders again only when the graph's shape changed:
   // rendering every card's slot on each batch was ~1,700 components (tasks of 20–40 ms at 1000 threads).
   const { resize } = views;
-  const inputs = useMemo<CardInputs>(() => ({ data, bots, facts, view, toggle, resize, folded: folds.folded, inside }), [data, bots, facts, view, toggle, resize, folds.folded, inside]);
+  const inputs = useMemo<CardInputs>(() => ({ data, bots: visibleBots, facts, view, toggle, resize, folded: folds.folded, inside }), [data, visibleBots, facts, view, toggle, resize, folds.folded, inside]);
   const [cardStore] = useState(() => new CardStore(inputs));
   // Set while rendering, so cards rendering in this pass read it; the others hear of it below.
   cardStore.current = inputs;

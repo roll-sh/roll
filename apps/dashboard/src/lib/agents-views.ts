@@ -522,7 +522,7 @@ export function resizePin(doc: CanvasDoc, view: string, kind: PinKind, id: strin
 export const isEmptyFilter = (f: ViewFilter) => !f.machines?.length && !f.roles?.length && !f.tags?.length && !f.projects?.length && !threadFiltered(f);
 
 /** Whether a machine is one the filter's machines, roles and tags pick. */
-function machinePicked(data: AgentsData, f: ViewFilter, machine: string): boolean {
+function machinePicked(data: Pick<AgentsData, "machines">, f: ViewFilter, machine: string): boolean {
   if (f.machines?.length && !f.machines.includes(machine)) return false;
   if (!f.roles?.length && !f.tags?.length) return true;
   const a = data.machines.get(machine)?.value.appearance;
@@ -550,23 +550,25 @@ function botStatusMatches(row: TeamRow, status: StatusFilter, now: number): bool
   }
 }
 
-/** One machine id per matching bot. Its chat is never part of the text search.
+/** Several bots can share a sandbox. Keep only the matching shortcuts on its card.
  * The list, board and project-only canvas have no machine cards to show bots on. */
-export function botHomesInView(data: AgentsData, bots: SandboxBots, f: ViewFilter, display: Display, now: number): string[] {
-  const homes: string[] = [];
-  if (layoutOf(display) !== "canvas" || display.group === "project" || f.projects?.length) return homes;
+export function botsInView(data: Pick<AgentsData, "machines">, bots: SandboxBots, f: ViewFilter, display: Display, now: number) {
+  const byMachine = new Map<string, readonly TeamRow[]>();
+  let count = 0;
+  if (layoutOf(display) !== "canvas" || display.group === "project" || f.projects?.length) return { byMachine, count };
   const q = f.text?.trim().toLowerCase();
   for (const [id, rows] of bots) {
     if (!machinePicked(data, f, id)) continue;
-    for (const row of rows) {
+    const matches = rows.filter((row) => {
       const { bot } = row;
-      if (f.status?.length && !f.status.some((s) => botStatusMatches(row, s, now))) continue;
-      if (f.providers?.length && !f.providers.includes(bot.provider)) continue;
-      if (q && ![bot.display_name, `@${bot.handle}`, data.machines.get(id)?.value.name].some((s) => s?.toLowerCase().includes(q))) continue;
-      homes.push(id);
-    }
+      if (f.status?.length && !f.status.some((s) => botStatusMatches(row, s, now))) return false;
+      if (f.providers?.length && !f.providers.includes(bot.provider)) return false;
+      return !q || [bot.display_name, `@${bot.handle}`, data.machines.get(id)?.value.name].some((s) => s?.toLowerCase().includes(q));
+    });
+    if (matches.length) byMachine.set(id, matches.length === rows.length ? rows : matches);
+    count += matches.length;
   }
-  return homes;
+  return { byMachine, count };
 }
 
 function statusMatches(data: AgentsData, t: Thread, s: StatusFilter, now: number): boolean {
@@ -624,7 +626,7 @@ export function pinOf(view: Pick<ViewLike, "pins">, key: string): Pin | undefine
  * terminal card's place. Cards are only ever children in the tree, so the layout keeps them
  * apart.
  */
-export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "filter" | "pins">, now: number, botHomes: readonly string[] = []): Graph {
+export function applyView(graph: Graph, data: AgentsData, view: Pick<ViewLike, "filter" | "pins">, now: number, botHomes: Iterable<string> = []): Graph {
   const f = view.filter;
   const pins = view.pins.filter((p) => graph.nodes.has(p.kind === "terminal" ? keyOf.terminal(p.id) : keyOf.thread(p.id)));
   if (isEmptyFilter(f) && pins.length === 0) return graph;

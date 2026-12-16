@@ -11,7 +11,7 @@ import {
   defaultDisplay,
   withDirection,
   type Hideable,
-  botHomesInView,
+  botsInView,
   type SandboxBots,
   countView,
   deleteView,
@@ -274,7 +274,7 @@ export function ViewsBar({
   for (const view of views) {
     if (view.id === ALL || !threadFilter(view.filter)) continue;
     const threads = countView(data, view.filter, now);
-    const matches = bots && !(focused && currentId === view.id) ? botHomesInView(data, bots, view.filter, view.display, now).length : 0;
+    const matches = bots && !(focused && currentId === view.id) ? botsInView(data, bots, view.filter, view.display, now).count : 0;
     if (!threads && !matches) continue;
     const label = [threads && `${threads} thread${threads === 1 ? "" : "s"}`, matches && `${matches} bot${matches === 1 ? "" : "s"}`].filter(Boolean).join(", ");
     counts.set(view.id, { count: threads + matches, label });
