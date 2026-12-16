@@ -5529,6 +5529,10 @@ async fn a_worker_starts_and_sleeps_with_its_previews_web_services() {
     use roll_previews::ServiceState::{Failed, Running, Sleeping};
     use roll_previews::ports::Apps;
     use std::time::Duration;
+    // A worker's first wait before it's started again, and the idle time the test gives its
+    // services: long enough that a stalled machine doesn't cross one between two lines.
+    const WAIT: Duration = Duration::from_millis(1000);
+    let past = WAIT + Duration::from_millis(100);
     struct Trees;
     #[async_trait::async_trait]
     impl roll_previews::runtime::Trees for Trees {
@@ -5562,7 +5566,7 @@ async fn a_worker_starts_and_sleeps_with_its_previews_web_services() {
         }
     });
     let iso = Arc::new(Workers { at, made: Default::default(), started: Default::default(), released: Default::default(), exited: Default::default() });
-    let config = roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), worker_backoff: Duration::from_millis(300), ..Default::default() };
+    let config = roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), worker_backoff: WAIT, ..Default::default() };
     let rt = roll_previews::runtime::Runtime::new(config, iso.clone(), Arc::new(Trees), e.engine.store.clone());
     rt.attach(&e.engine);
     // Its host names its container only: no request is routed by it.
@@ -5599,20 +5603,22 @@ async fn a_worker_starts_and_sleeps_with_its_previews_web_services() {
     rt.tick().await;
     assert_eq!((state("jobs"), said("jobs failed: its command exited; starting it again in"), starts()), (Failed, 1, 1), "{:?}", e.engine.store.activity(&id).unwrap());
     rt.tick().await;
+    // (Time for a start to have happened, had the pass begun one.)
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(starts(), 1, "not before its wait is over");
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(past).await;
     rt.tick().await;
     up(2, "the worker is started again after its wait").await;
 
     // It isn't idle by itself: with the web service visited, it stays up past the idle time.
     rt.wake(&id, "api").await.unwrap();
-    rt.idle_after(&id, Duration::from_millis(300));
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    rt.idle_after(&id, WAIT);
+    tokio::time::sleep(past).await;
     rt.hold(&id, "web");
     rt.tick().await;
     assert_eq!((state("web"), state("api"), state("jobs"), starts()), (Running, Sleeping, Running, 2), "the idle web service slept; the worker stays with the one still visited");
     // The last web service goes idle: the worker sleeps with it, and stays asleep.
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(past).await;
     rt.tick().await;
     assert_eq!((state("web"), state("jobs"), e.engine.store.row(&id).unwrap().state), (Sleeping, Sleeping, State::Sleeping));
     assert!(iso.released.lock().contains(&jobs) && said("jobs went to sleep") == 1, "{:?}", iso.released.lock());
@@ -5629,8 +5635,8 @@ async fn a_worker_starts_and_sleeps_with_its_previews_web_services() {
     rt.wake(&id, "jobs").await.unwrap();
     rt.tick().await;
     assert_eq!((state("jobs"), state("web"), e.engine.store.row(&id).unwrap().state, starts()), (Running, Sleeping, State::Sleeping, 4));
-    rt.idle_after(&id, Duration::from_millis(300));
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    rt.idle_after(&id, WAIT);
+    tokio::time::sleep(past).await;
     rt.tick().await;
     assert_eq!((state("jobs"), starts()), (Sleeping, 4));
 

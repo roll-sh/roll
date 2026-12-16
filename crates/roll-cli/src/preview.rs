@@ -984,7 +984,8 @@ fn print_preview(p: &Value) {
     }
     for svc in p["services"].as_array().into_iter().flatten() {
         // The link with the access token when the preview is private: the one that opens it.
-        let url = svc["share_url"].as_str().or(svc["url"].as_str()).unwrap_or("-");
+        // A worker has none.
+        let url = if svc["worker"] == true { "(a worker: nothing to open)" } else { svc["share_url"].as_str().or(svc["url"].as_str()).unwrap_or("-") };
         println!("  service {:<16} {:<10} {url}", s(&svc["name"]), s(&svc["state"]));
     }
     for r in p["resources"].as_array().into_iter().flatten() {
@@ -1692,6 +1693,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                 None => services.first(),
             };
             let Some(svc) = svc else { bail!("the preview has no service {}", service.as_deref().unwrap_or("")) };
+            if svc["worker"] == true {
+                bail!("{} is a worker: it serves nothing, so there's nothing to open (its output: roll preview logs {preview} -s {})", s(&svc["name"]), s(&svc["name"]));
+            }
             let url = svc["share_url"].as_str().or(svc["url"].as_str()).unwrap_or_default().to_string();
             if browser {
                 let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };

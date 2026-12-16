@@ -1186,7 +1186,7 @@ memory = 256
   by itself doesn't make it so.
 - **Asked for by itself.** A wake of the preview wakes its workers too (`POST …/wake`, the
   sheet's Wake, `roll preview wake`), and a terminal in a worker starts it (`roll preview shell
-  --service jobs`). One asked for that way stays up for `sleep_after` after it was last asked
+  <id> -s jobs`). One asked for that way stays up for `sleep_after` after it was last asked
   for, web services awake or not, then sleeps. That is also all a preview with no web service
   at all has: its workers run after a wake, for `sleep_after`, and it's `ready` while one does.
 - **A worker that exits** (any exit code: a worker is meant to keep running) is started again
@@ -1208,7 +1208,8 @@ memory = 256
   into the preview's `active_usd_hour` and month to date ("Cost"), and under `max_usd_month`.
 - **In the dashboard** it's among the preview's services with its state and its last deploy, and
   no link or phone code: the row in the list reads `jobs worker`, the sheet says there's nothing
-  to open.
+  to open (`previews-tab.test.tsx`). `roll preview show` prints its line the same way, and `roll
+  preview open -s jobs` refuses, naming `roll preview logs` instead.
 - **On the fleet** (Fargate) a worker is a task of its own, as each of a preview's services is
   (a service was never a container in another's task). Its task has no port for a node to
   reach, so its guard isn't the proxy that ends an idle preview's task but the task's deadline
@@ -6418,7 +6419,7 @@ Until 2026-12 the check rules were `github`'s keys (`github.screenshot`). Those 
 ## Surfaces
 
 - **roll code change**: `Change.preview` carries the environment: its state, the first URL,
-  `environment: {id, slug, state, services: [{name, url, state}], resources: [{kind, parent, ref}],
+  `environment: {id, slug, state, services: [{name, url, state}] (the ones that answer: never a worker), resources: [{kind, parent, ref}],
   sleeping_usd_month, active_usd_hour, dashboard_url, github}` (docs/code/http-api.md). A change whose repo is in
   a project with previews on gets its preview from here instead of code-preview's single
   container.
