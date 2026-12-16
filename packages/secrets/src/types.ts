@@ -441,11 +441,14 @@ export type Identity = {
   pinned_keys?: number;
   /** The gateway it logs in (its tokens open that gateway's link and nothing else). */
   gateway?: string;
+  /** The CAs (ids) its logins sign CSRs under, and nothing else: no values read or written. */
+  sign_cas?: string[];
   /** When a cut-off disabled it, and why: it doesn't log in until an admin enables it. */
   disabled_at: number | null;
   disabled_why: string | null;
 };
-type IdentityScope = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; ttl_minutes?: number; allowed_ips?: string[]; gateway?: string };
+/** `sign_cas`: a login kept for certificates, signing CSRs under these CAs (ids) and nothing else (no paths, `actions: []`). */
+type IdentityScope = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; ttl_minutes?: number; allowed_ips?: string[]; gateway?: string; sign_cas?: string[] };
 /**
  * `jwks`: the issuer's keys (a JWKS document as text); then the issuer is never fetched. An `aws`
  * identity takes one role or user instead (`arn:aws:iam::<account>:role/<name>`, or

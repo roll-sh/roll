@@ -598,11 +598,11 @@ mod tests {
     const WORKLOAD_LIFE_MS: i64 = 8_000;
 
     impl Tokens {
-        fn add(&self, prefix: &str, name: &str, rule: roll_auth::scope::Rule) -> (String, String) {
+        fn add(&self, prefix: &str, name: &str, rules: roll_auth::scope::Scope) -> (String, String) {
             static N: AtomicUsize = AtomicUsize::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
             let (secret, id) = (format!("rlt_{prefix}test{n}"), format!("{prefix}_{n}"));
-            let g = roll_auth::Grant { ask_otherwise: false, consented: false, user: None, id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
+            let g = roll_auth::Grant { ask_otherwise: false, consented: false, user: None, id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(rules) };
             self.0.lock().unwrap().insert(secret.clone(), g);
             (secret, id)
         }
@@ -615,8 +615,8 @@ mod tests {
     }
 
     impl roll_secrets::Workloads for Tokens {
-        fn mint(&self, name: &str, rule: roll_auth::scope::Rule, _: Option<Vec<String>>, _: u32, _: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
-            let (secret, id) = self.add("workload", name, rule);
+        fn mint(&self, name: &str, rules: roll_auth::scope::Scope, _: Option<Vec<String>>, _: u32, _: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
+            let (secret, id) = self.add("workload", name, rules);
             Ok(roll_secrets::Minted { id, secret, expires_at: chrono::Utc::now().timestamp_millis() + WORKLOAD_LIFE_MS })
         }
         fn revoke(&self, id: &str) -> roll_secrets::Result<()> {
@@ -628,7 +628,7 @@ mod tests {
             Ok(())
         }
         fn token(&self, _: &axum::http::Extensions, name: &str, rule: roll_auth::scope::Rule) -> roll_secrets::Result<roll_secrets::Minted> {
-            let (secret, id) = self.add("tok", name, rule);
+            let (secret, id) = self.add("tok", name, roll_auth::scope::Scope(vec![rule]));
             Ok(roll_secrets::Minted { id, secret, expires_at: 0 })
         }
         fn revoke_token(&self, id: &str, _: &str) -> roll_secrets::Result<()> {
@@ -853,7 +853,7 @@ mod tests {
         // Nor a token with secrets `write` on every resource (an operator's scoped token, an
         // admin's agent): only a rule naming this gateway does.
         let every = roll_auth::scope::Rule { resources: roll_auth::scope::Resources::All, ..roll_secrets::gateways::rule(&gw) };
-        let (wide, _) = r.tokens.add("tok", "wide", every);
+        let (wide, _) = r.tokens.add("tok", "wide", roll_auth::scope::Scope(vec![every]));
         let refused = r.http.get(format!("{}/v1/secrets/gateways/{gw}/connect", r.url)).bearer_auth(&wide).send().await.unwrap();
         assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN, "a grant on every resource doesn't open a project's gateway");
         let echo = echo_server().await;

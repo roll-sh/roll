@@ -140,6 +140,15 @@ pub trait Grants: Send + Sync + std::fmt::Debug {
         let _ = name;
         self.allows(action, &Scope::project(project))
     }
+    /// Whether the caller may have CA `ca` of `project` sign a CSR the request says is for `env`
+    /// (`listed`: the environments the CA lists, docs/secrets.md "A login kept for certificates"):
+    /// `write` on the whole project; `write` on `env` when the CA lists it; or (roll-access's) a
+    /// rule naming the CA, `{id: "prj_…", index: "ca:<id>"}`, which signs under it and nothing
+    /// else, in its own environments and where the CA lists `env`.
+    fn signs(&self, project: &str, env: Option<&str>, ca: &str, listed: &[String]) -> bool {
+        let _ = ca;
+        signs_by_write(self, project, env, listed)
+    }
     /// Whether some rule of it reaches only some secret keys (`keys: [...]`): then what's answered
     /// key by key is asked again per key ([`reaches`]). Others answer the same for every key.
     /// No default: a wrapper that answered `false` for a keyed grant inside it would make
@@ -165,6 +174,13 @@ pub trait Grants: Send + Sync + std::fmt::Debug {
         let _ = f;
         self.everything()
     }
+}
+
+/// [`Grants::signs`] by `write` alone (#2881): the whole project, or the one environment the
+/// request names when the CA lists it. A CA that lists none signs every environment's names, so
+/// it's the whole project's.
+fn signs_by_write<G: Grants + ?Sized>(g: &G, project: &str, env: Option<&str>, listed: &[String]) -> bool {
+    g.allows(Action::Write, &Scope::project(project)) || env.is_some_and(|e| listed.iter().any(|l| l == e) && g.allows(Action::Write, &Scope::env(project, e)))
 }
 
 /// Whether `repo` (`owner/name`) is under a person's own roll code owner.
@@ -276,6 +292,9 @@ impl Grants for Within {
     fn reaches_key(&self, action: Action, project: &str, name: &str) -> bool {
         self.0.reaches_key(action, project, name) && self.1.reaches_key(action, project, name)
     }
+    fn signs(&self, project: &str, env: Option<&str>, ca: &str, listed: &[String]) -> bool {
+        self.0.signs(project, env, ca, listed) && self.1.signs(project, env, ca, listed)
+    }
     fn limits_keys(&self) -> bool {
         self.0.limits_keys() || self.1.limits_keys()
     }
@@ -381,6 +400,16 @@ pub fn rule(project: &str, environments: Option<Vec<String>>, paths: Option<Vec<
     }
 }
 
+/// A rule that signs CSRs under `cas` (CA ids) of `project` and does nothing else: `write` on each
+/// CA as a part of the project (`{id: project, index: "ca:<id>,…"}`, roll-auth's `ca_part`), in
+/// `environments` (all when `None`). What a login kept for certificates holds (docs/secrets.md,
+/// "A login kept for certificates").
+pub fn sign_rule(project: &str, environments: Option<Vec<String>>, cas: &[String]) -> roll_auth::scope::Rule {
+    use roll_auth::scope;
+    let index = cas.iter().map(|c| scope::ca_part(c)).collect::<Vec<_>>().join(",");
+    scope::Rule { resources: scope::Resources::Some(vec![scope::Selector::Id { id: project.into(), index: Some(index) }]), ..rule(project, environments, None, &[Action::Write]) }
+}
+
 fn scope_action(action: Action) -> roll_auth::scope::Action {
     use roll_auth::scope;
     match action {
@@ -422,9 +451,9 @@ pub fn rule_may_name(rule: &roll_auth::scope::Rule, project: &str) -> bool {
 /// The login is the proof, so there's no caller to gate: roll-access checks the rule is within the
 /// identity's scope and that its owner can still sign in.
 pub trait Workloads: Send + Sync {
-    /// A token for `minutes` with `rule`, from `ip_allow` only, owned by `owner` (`None`: the
-    /// operator).
-    fn mint(&self, name: &str, rule: roll_auth::scope::Rule, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> crate::Result<Minted>;
+    /// A token for `minutes` with `rules` (an identity's: its values' rule, its CAs' signing rule,
+    /// or both), from `ip_allow` only, owned by `owner` (`None`: the operator).
+    fn mint(&self, name: &str, rules: roll_auth::scope::Scope, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> crate::Result<Minted>;
     /// End one at once (its identity was deleted).
     fn revoke(&self, id: &str) -> crate::Result<()>;
     /// roll-access's live tokens other than workload logins, as their grants now (reach lists
@@ -539,8 +568,8 @@ pub trait Workloads: Send + Sync {
     }
     /// [`Workloads::mint`] for a machine credential's login (`via`: its grant): the token joins its
     /// chain and goes with it. Blocking.
-    fn mint_via(&self, name: &str, rule: roll_auth::scope::Rule, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>, via: &str) -> crate::Result<Minted> {
-        let _ = (name, rule, ip_allow, minutes, owner, via);
+    fn mint_via(&self, name: &str, rules: roll_auth::scope::Scope, ip_allow: Option<Vec<String>>, minutes: u32, owner: Option<&str>, via: &str) -> crate::Result<Minted> {
+        let _ = (name, rules, ip_allow, minutes, owner, via);
         Err(crate::Error::Unauthorized("machine credentials aren't on this server".into()))
     }
     /// End every credential and token of a chain (its identity deleted or disabled, or an admin
@@ -637,6 +666,33 @@ impl Grants for GrantGrants {
         use roll_auth::scope;
         let r = scope::Resource { product: "secrets".into(), id: Some(project.into()), project: Some(project.into()), index: Some(name.into()), ..Default::default() };
         self.allows(action, &Scope::project(project)) || self.0.allows(&r, scope_action(action)) == scope::Outcome::Allow
+    }
+
+    /// Or a rule naming the CA (`ca:<id>`, `ca:*`), and only such a rule: one about the project
+    /// or an environment of it matches the CA's part too, and is `write`'s to decide.
+    fn signs(&self, project: &str, env: Option<&str>, ca: &str, listed: &[String]) -> bool {
+        use roll_auth::scope::{self, Resources, Selector};
+        if signs_by_write(self, project, env, listed) {
+            return true;
+        }
+        if env.is_some_and(|e| !listed.is_empty() && !listed.iter().any(|l| l == e)) {
+            return false;
+        }
+        let naming = scope::Scope(
+            self.0
+                .scope
+                .0
+                .iter()
+                .filter_map(|r| {
+                    let Resources::Some(sel) = &r.resources else { return None };
+                    let sel: Vec<Selector> = sel.iter().filter(|s| matches!(s, Selector::Id { index: Some(ix), .. } if scope::names_ca(ix))).cloned().collect();
+                    (!sel.is_empty()).then(|| scope::Rule { resources: Resources::Some(sel), ..r.clone() })
+                })
+                .collect(),
+        );
+        let at = env.map_or(Scope::project(project), |e| Scope::env(project, e));
+        let r = scope::Resource { index: Some(scope::ca_part(ca)), ..self.resource(scope::Action::Write, &at) };
+        naming.outcome(&scope::Target::One(r), scope::Action::Write) == scope::Outcome::Allow
     }
 
     fn limits_keys(&self) -> bool {

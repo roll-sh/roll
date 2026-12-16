@@ -129,32 +129,59 @@ impl<'de> Deserialize<'de> for Selector {
 
 /// What a product's selectors can narrow to by name (`{id, index}`), and the catalogue rows that
 /// name it: search's indices (`…/indices/{index}/…`), secrets' encryption keys
-/// (`…/transit/{name}/…`, so signing with one key needn't be write on the whole project), and the
-/// tools of an upstream MCP server roll fronts (`…/tools/{tool}/call`, so a token can be given
-/// some of a server's tools, never all it has or gains).
+/// (`…/transit/{name}/…`, so signing with one key needn't be write on the whole project) and CAs
+/// (`ca:<id>`, `…/cas/{id}/sign`: a login kept for certificates signs under its CA and writes
+/// nothing), and the tools of an upstream MCP server roll fronts (`…/tools/{tool}/call`, so a
+/// token can be given some of a server's tools, never all it has or gains).
 pub fn sub_resources(product: &str) -> Option<&'static str> {
     match product {
         "search" => Some("indices"),
-        "secrets" => Some("encryption keys"),
+        "secrets" => Some("encryption keys and CAs"),
         "mcp" => Some("tools"),
         _ => None,
     }
 }
 
-/// A product whose parts are literal names, one to a request (secrets' encryption keys, an
-/// upstream's tools): what one name is, and whether a name carries a value under it (a call of an
-/// upstream's tool: the argument the operator marked as its resource). `None`: its requests name
-/// an index expression (search).
+/// A product whose parts are literal names, one to a request (secrets' encryption keys and CAs, an
+/// upstream's tools): what one name is, and which names carry a value under it. `None`: its
+/// requests name an index expression (search).
 #[derive(Clone, Copy)]
 struct Literal {
     name: fn(&str) -> bool,
-    valued: bool,
+    valued: Valued,
+}
+
+/// Which of a product's names carry a value after [`VALUE_SEPARATOR`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Valued {
+    /// Every name (an upstream's tools: a call's value of the argument the operator marked as the
+    /// tool's resource). A rule's name reaches every value under it.
+    EveryName,
+    /// Only this one name, as a kind of part of its own (secrets' CAs, `ca:<id>`): what a rule's
+    /// plain name or pattern reaches (`*`, `pay*`: encryption keys) never includes one, so a rule
+    /// reaches a CA only by naming CAs (`ca:<id>`, `ca:*`).
+    Kind(&'static str),
+}
+
+/// What secrets names a CA in a rule's `index` and a request's: `ca:<id>` (the CA's id, as its
+/// routes' `{id}` names it).
+pub const SECRETS_CA: &str = "ca";
+
+/// A secrets CA as a part of its project (`{id: "prj_…", index: "ca:<id>"}`): what `…/cas/{id}/sign`
+/// names, and what a rule names to sign under that CA alone.
+pub fn ca_part(id: &str) -> String {
+    format!("{SECRETS_CA}{VALUE_SEPARATOR}{id}")
+}
+
+/// Whether a secrets rule's `index` names a CA (an entry `ca:…`).
+pub fn names_ca(index: &str) -> bool {
+    literal_part("secrets").and_then(|l| l.entries(index)).is_some_and(|e| e.iter().any(|p| p.value.is_some()))
 }
 
 fn literal_part(product: &str) -> Option<Literal> {
     match product {
-        "secrets" => Some(Literal { name: key_name, valued: false }),
-        "mcp" => Some(Literal { name: tool_name, valued: true }),
+        "secrets" => Some(Literal { name: key_name, valued: Valued::Kind(SECRETS_CA) }),
+        "mcp" => Some(Literal { name: tool_name, valued: Valued::EveryName }),
         _ => None,
     }
 }
@@ -202,8 +229,10 @@ impl Literal {
     /// exactly as sent: whatever it holds (a `,`, a `*`, another separator) is part of that one
     /// value, never another name.
     fn asked(self, s: &str) -> Option<Part<'_>> {
-        let (name, value) = match s.split_once(VALUE_SEPARATOR) {
-            Some((name, value)) if self.valued => (name, Some(value)),
+        let (name, value) = match (s.split_once(VALUE_SEPARATOR), self.valued) {
+            (Some((name, value)), Valued::EveryName) => (name, Some(value)),
+            // A kind's part names one of them (`ca:<id>`): an empty one names none.
+            (Some((kind, value)), Valued::Kind(k)) if kind == k => return (!value.is_empty()).then_some(Part { name: kind, value: Some(value) }),
             _ => (s, None),
         };
         (self.name)(name).then_some(Part { name, value })
@@ -212,10 +241,17 @@ impl Literal {
     /// One entry of a rule: `*`, a name, a `prefix*` pattern, or one name with a value or a
     /// `prefix*` pattern of values under it. A value is always under one name, never a pattern's.
     fn entry(self, e: &str) -> Option<Part<'_>> {
-        match e.split_once(VALUE_SEPARATOR) {
-            Some((name, value)) if self.valued => ((self.name)(name) && rule_value(value)).then_some(Part { name, value: Some(value) }),
+        match (e.split_once(VALUE_SEPARATOR), self.valued) {
+            (Some((name, value)), Valued::EveryName) => ((self.name)(name) && rule_value(value)).then_some(Part { name, value: Some(value) }),
+            (Some((kind, value)), Valued::Kind(k)) if kind == k => rule_value(value).then_some(Part { name: kind, value: Some(value) }),
             _ => (e == "*" || (self.name)(e.strip_suffix('*').unwrap_or(e))).then_some(Part { name: e, value: None }),
         }
+    }
+
+    /// Whether a rule's plain name or pattern reaches the values under a name (an upstream's
+    /// tool's), rather than none of a kind's ([`Valued::Kind`]).
+    fn names_reach_values(self) -> bool {
+        self.valued == Valued::EveryName
     }
 
     /// Literal names in a rule, comma separated. Names are literal: none of an index
@@ -231,9 +267,10 @@ impl Literal {
     fn reaches(self, mine: &str, asked: &str, any_value: bool) -> bool {
         let (Some(mine), Some(asked)) = (self.entries(mine), self.asked(asked)) else { return false };
         mine.iter().any(|m| match (m.value, asked.value) {
-            (None, _) => reaches(m.name, asked.name),
+            (None, None) => reaches(m.name, asked.name),
+            (None, Some(_)) => self.names_reach_values() && reaches(m.name, asked.name),
             (Some(mine), Some(asked_value)) => m.name == asked.name && reaches(mine, asked_value),
-            (Some(_), None) => any_value && m.name == asked.name,
+            (Some(_), None) => any_value && self.names_reach_values() && m.name == asked.name,
         })
     }
 
@@ -243,7 +280,8 @@ impl Literal {
         let (Some(mine), Some(theirs)) = (self.entries(mine), self.entries(theirs)) else { return false };
         theirs.iter().all(|t| {
             mine.iter().any(|m| match (m.value, t.value) {
-                (None, _) => m.name == "*" || within(m.name, t.name),
+                (None, None) => m.name == "*" || within(m.name, t.name),
+                (None, Some(_)) => self.names_reach_values() && (m.name == "*" || within(m.name, t.name)),
                 (Some(mine), Some(theirs)) => m.name == t.name && within(mine, theirs),
                 (Some(_), None) => false,
             })
@@ -334,7 +372,8 @@ pub fn rule_index(product: &str, expr: &str) -> String {
     match literal_part(product) {
         None => index_names(expr).collect::<Vec<_>>().join(","),
         Some(literal) => match literal.asked(expr) {
-            Some(Part { name, value: Some(v) }) if !nameable_value(v) || expr.len() > 200 => name.to_string(),
+            // A kind's name alone is another part (`ca`, an encryption key): never widen to it.
+            Some(Part { name, value: Some(v) }) if literal.names_reach_values() && (!nameable_value(v) || expr.len() > 200) => name.to_string(),
             _ => expr.to_string(),
         },
     }
@@ -986,7 +1025,7 @@ impl Scope {
     /// the tool as a whole), else the values and `prefix*` patterns its rules name under the
     /// tool, each rule's other limits holding. What a grant is told of a tool it's listed.
     pub fn values_reaching(&self, r: &Resource, action: Action) -> Option<Vec<String>> {
-        let literal = literal_part(&r.product).filter(|l| l.valued)?;
+        let literal = literal_part(&r.product).filter(|l| l.names_reach_values())?;
         let Some(tool) = r.index.as_deref().and_then(|ix| literal.asked(ix)).filter(|p| p.value.is_none()) else { return Some(Vec::new()) };
         if self.outcome(&Target::One(Resource { filters_index: false, ..r.clone() }), action) != Outcome::Deny {
             return None;
@@ -1076,13 +1115,17 @@ impl Scope {
                                 };
                                 if !ok || ix.len() > 200 || !plain(ix) {
                                     // A value under a tool is the one more thing an entry may hold.
-                                    let valued = if literal.is_some_and(|l| l.valued) { " (a tool's value as `tool:value` or `tool:prefix*`: no `,`, no space around it, a `*` only at its end)" } else { "" };
+                                    let valued = match literal.map(|l| l.valued) {
+                                        Some(Valued::EveryName) => " (a tool's value as `tool:value` or `tool:prefix*`: no `,`, no space around it, a `*` only at its end)",
+                                        Some(Valued::Kind(_)) => " (a CA as `ca:<id>`, or `ca:*` for every CA: no `,`, no space around it, a `*` only at its end)",
+                                        None => "",
+                                    };
                                     out.push(format!("{at}: `index` is 1-200 characters naming at least one of its {kind} or a pattern{valued}"));
                                 } else if literal.is_none() && excludes(ix) {
                                     out.push(format!("{at}: `index` names {kind} and patterns, never an exclusion (`-logs-old`): name only what it reaches"));
                                 }
                             } else {
-                                out.push(format!("{at}: only search's indices, secrets' encryption keys and an MCP upstream's tools narrow a resource by name"));
+                                out.push(format!("{at}: only search's indices, secrets' encryption keys and CAs, and an MCP upstream's tools narrow a resource by name"));
                             }
                         }
                     }
@@ -1234,6 +1277,17 @@ mod tests {
             assert!(r.covers(&one) && !one.covers(&r));
             assert!(!Scope(vec![rule(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_1", "index": "logs-{now}" }], "actions": { "write": "allow" } }))]).problems().is_empty());
             assert!(super::rememberable_part("secrets", "payments") && !super::rememberable_part("secrets", "pay*") && !super::rememberable_part("secrets", "a,b"));
+            // CAs are a kind of their own (`ca:<id>`): no key name or pattern reaches one, and a
+            // CA's rule reaches no key, not even one named `ca`.
+            let every_key = rule(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_1", "index": "*" }], "actions": { "write": "allow" } }));
+            let ca = rule(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_1", "index": "ca:ca_a" }], "actions": { "write": "allow" } }));
+            let cas = rule(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_1", "index": "ca:*" }], "actions": { "write": "allow" } }));
+            assert!(!every_key.matches(&at("ca:ca_a")) && !r.matches(&at("ca:ca_a")) && !every_key.covers(&ca), "keys never reach a CA");
+            assert!(ca.matches(&at("ca:ca_a")) && !ca.matches(&at("ca:ca_b")) && !ca.matches(&at("ca")) && !ca.matches(&at("ca_a")) && !ca.matches(&at("ca:")));
+            assert!(cas.matches(&at("ca:ca_b")) && !cas.matches(&at("payments")) && cas.covers(&ca) && !ca.covers(&cas));
+            assert!(!ca.matches(&Target::One(Resource { filters_index: true, ..Resource::new("secrets", "prj_1") })), "nor the encryption keys' list");
+            assert!(super::names_ca("payments,ca:ca_a") && !super::names_ca("*") && super::rememberable_part("secrets", &super::ca_part("ca_a")));
+            assert!(!Scope(vec![rule(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_1", "index": "tool:x" }], "actions": { "write": "allow" } }))]).problems().is_empty());
         }
         {
             // An upstream MCP server's tools are literal names too (a call names one): the tool's

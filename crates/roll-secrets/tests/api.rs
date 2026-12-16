@@ -1731,10 +1731,14 @@ impl Gate {
 
     /// A grant's secret and id.
     fn grant(&self, name: &str, rule: roll_auth::scope::Rule, user: Option<&str>) -> (String, String) {
+        self.grant_rules(name, roll_auth::scope::Scope(vec![rule]), user)
+    }
+
+    fn grant_rules(&self, name: &str, rules: roll_auth::scope::Scope, user: Option<&str>) -> (String, String) {
         let mut tokens = self.tokens.lock().unwrap();
         let n = self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (secret, id) = (format!("rlt_test{n}"), format!("tok_{n}"));
-        let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: user.map(Into::into), id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
+        let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: user.map(Into::into), id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(rules) };
         tokens.insert(secret.clone(), grant);
         self.owners.lock().unwrap().insert(id.clone(), user.map(Into::into));
         (secret, id)
@@ -1845,8 +1849,8 @@ impl roll_auth::Grants for Granted {
 }
 
 impl roll_secrets::Workloads for Gate {
-    fn mint(&self, name: &str, rule: roll_auth::scope::Rule, _: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
-        let (secret, id) = self.grant(name, rule, owner);
+    fn mint(&self, name: &str, rules: roll_auth::scope::Scope, _: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
+        let (secret, id) = self.grant_rules(name, rules, owner);
         self.workloads.lock().unwrap().insert(id.clone());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
         Ok(roll_secrets::Minted { id, secret, expires_at: now + minutes as i64 * 60_000 })
@@ -6665,6 +6669,23 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
     assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("signs for staging only"), "{s} {e}");
     let (s, e) = api.req(Method::POST, &format!("/cas/{dev_id}/sign"), Some(json!({ "csr": csr(&["d3.dev.internal"]), "days": 2, "environment": "staging" })), Some(&staging)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a CA for every environment: {e}");
+    // A login kept for certificates holds a rule naming its CA (`sign_cas`, `ca:<id>`): it signs
+    // under that CA, not another, and reads or writes no value anywhere.
+    let staging_id = staging_ca["id"].as_str().unwrap().to_string();
+    let signer = api.gate.issue("signer", roll_secrets::access::sign_rule(&api.project, None, std::slice::from_ref(&staging_id)), None);
+    let (s, e) = api.req(Method::POST, &staging_at, Some(json!({ "csr": csr(&["c.stg.internal"]), "days": 2, "environment": "staging" })), Some(&signer)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let (s, e) = api.req(Method::POST, &format!("/cas/{dev_id}/sign"), Some(json!({ "csr": csr(&["d4.dev.internal"]), "days": 2 })), Some(&signer)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "another CA: {e}");
+    assert_eq!(api.req(Method::GET, "/environments/staging/values", None, Some(&signer)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(api.req(Method::PUT, "/environments/staging/secrets/FAKE_KEY", Some(json!({ "value": "not-a-secret" })), Some(&signer)).await.0, StatusCode::FORBIDDEN);
+    let audit = api.ok(Method::GET, "/audit?action=ca.sign", None).await;
+    assert!(audit.to_string().contains(&format!("staging-mesh ({staging_id}) signed a CSR for c.stg.internal")), "{audit}");
+    // An identity makes such logins (the CA by id), beside reading values or alone.
+    let made = api.ok(Method::POST, "/identities", Some(json!({ "name": "certs", "kind": "machine", "environments": ["staging"], "actions": ["read", "reveal"], "sign_cas": [staging_id] }))).await;
+    assert_eq!(made["sign_cas"], json!([staging_id]));
+    let (s, _) = api.call(Method::POST, "/identities", Some(json!({ "name": "certs2", "kind": "machine", "paths": ["/api"], "actions": [], "sign_cas": [staging_id] }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a signer alone has no folders");
 }
 
 /// One EST request (RFC 7030) through the router: HTTP Basic when given, a base64 body.
