@@ -291,7 +291,8 @@ impl Builders {
         let mut rm = tenant_cli(&b.config).await;
         rm.args(["buildx", "rm", "--keep-state", "--force", &b.name]);
         let _ = rm.output().await;
-        let _ = docker(&["rm", "-f", &Self::container(&b.name)]).await;
+        // (`-v` takes a container's anonymous volumes only: its cache is a named one.)
+        let _ = docker(&["rm", "-fv", &Self::container(&b.name)]).await;
     }
 
     /// What a previous process of this daemon left running: its builders' containers (their
@@ -302,7 +303,7 @@ impl Builders {
         let ours = ours.trim_end_matches('0');
         if let Ok(listed) = docker(&["ps", "-a", "--filter", &format!("name={ours}"), "--format", "{{.Names}}"]).await {
             for name in listed.lines().map(str::trim).filter(|n| n.starts_with(ours)) {
-                let _ = docker(&["rm", "-f", name]).await;
+                let _ = docker(&["rm", "-fv", name]).await;
             }
         }
     }
