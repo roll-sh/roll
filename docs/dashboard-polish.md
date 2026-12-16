@@ -2717,7 +2717,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   hold a "resolve conversations" rule) and a change's threads leave it out. On the page: a pencil
   and a bin beside the comment, the edit in place (⌘↵ saves, Esc leaves), "· edited" after.
 
-## Reactions on a diff's comments (#REACT)
+## Reactions on a diff's comments (#2866)
 
 - A comment on a pull request's lines takes reactions as its conversation's comments do (GitHub's):
   the change's `…/comments/{cid}/reactions/{emoji}` takes its threads' comments too, and its
