@@ -1457,6 +1457,31 @@ impl Shell {
     }
 }
 
+/// What a backend can keep of a project's rules where it runs the project's code ([`Apps::can`];
+/// docs/previews.md, "What a runtime can keep"). A rule that asks for more is refused when it's
+/// saved, and one saved earlier when a preview would start ([`crate::Settings::unkept`],
+/// [`crate::Settings::unkept_at_start`]): never ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Can {
+    /// What runs the project's code here, as a refusal names it (`docker`, `fargate`).
+    pub runtime: String,
+    /// `egress: "roll"` for its services: their code on a network with no route out.
+    pub closed_egress: bool,
+    /// The same for a command roll runs for it (`seed`, `release`, `teardown`): always roll's
+    /// own runtime, whatever runs its services.
+    pub closed_jobs: bool,
+    /// A browser beside a running service: screenshots (and so a visual review), flows, an
+    /// agent's `try` and notes' crops.
+    pub browser: bool,
+}
+
+impl Can {
+    /// What roll's own runtime keeps, on isolation `runtime`.
+    pub fn of(runtime: &str, can: code_preview::Can) -> Can {
+        Can { runtime: runtime.to_string(), closed_egress: can.closed_egress, closed_jobs: can.closed_egress, browser: can.browser }
+    }
+}
+
 /// A seed run: the project's command, on the preview's tree, with its variables. (No `Debug`:
 /// `env` holds passwords.)
 #[derive(Clone)]
@@ -1684,6 +1709,11 @@ pub trait Apps: Send + Sync {
     /// The hosts the preview's egress proxy refused lately (its project's `egress_hosts` don't
     /// list them), each once. No default, as `warm`.
     async fn egress_refused(&self, preview: &str) -> Vec<String>;
+    /// What this backend can keep of `project`'s rules ([`Can`]), from what runs the project's
+    /// code here: nothing a project's own settings or code can change. An error (what runs it
+    /// couldn't be read) is never an answer: a caller then starts nothing closed, and lets go of
+    /// no rule that holds a change. No default: a backend says what it enforces.
+    async fn can(&self, project: &str) -> anyhow::Result<Can>;
     /// What a backend's own egress proxies swapped and refused for the preview's keys, where the
     /// backend resolves its secrets itself (roll apps' `pv-` environments). None: nothing there.
     /// No default, as `warm`.

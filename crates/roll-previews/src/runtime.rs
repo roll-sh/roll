@@ -557,7 +557,7 @@ impl Runtime {
             // What a previous process left of kept builds (a crash, a preview deleted meanwhile)
             // and of image builders (one that stopped mid-build).
             if let Some(rt) = this.upgrade() {
-                if rt.iso.name() == "docker" && rt.iso.builds_images() {
+                if rt.iso.name() == "docker" && rt.iso.can().images {
                     rt.image_builders.remove_leftovers().await;
                 }
                 rt.prune_builds().await;
@@ -603,7 +603,7 @@ impl Runtime {
                 // Its request log is the new holder's now, and the builds this node kept of it go
                 // (ones kept for every node are the new holder's to start from).
                 rt.requests.lock().remove(preview);
-                if rt.iso.keeps_builds() == Keeps::Image {
+                if rt.iso.can().builds == Keeps::Image {
                     rt.drop_builds(preview, None).await;
                 }
             }
@@ -930,6 +930,26 @@ impl Runtime {
         tokio::time::timeout_at(by, self.run_container(preview, service, live, &t, job, image, stops)).await.map_err(|_| late())?
     }
 
+    /// The network of `preview`'s own that code held to roll's products (`egress`: `roll`) runs
+    /// on; none for code that reaches anything. Where this runtime closes no network
+    /// ([`code_preview::Can::closed_egress`]) such code is refused, said once in the preview's
+    /// activity (`what`: the service, or a command of its project's): it never runs open
+    /// instead. The engine refuses the same rules before it gets here (`Engine::refuse_unkept`);
+    /// this is what holds whoever asks.
+    async fn closed_network(&self, preview: &str, what: &str, egress: crate::settings::EgressRule) -> anyhow::Result<Option<code_preview::isolation::Network>> {
+        if egress != crate::settings::EgressRule::Roll {
+            return Ok(None);
+        }
+        if !self.iso.can().closed_egress {
+            let why = format!("its code is held to roll's products (egress: \"roll\"), and this server's runtime ({}) can't close a preview's network", self.iso.name());
+            if self.told_rebuilds.lock().insert((preview.to_string(), what.to_string(), why.clone())) {
+                let _ = self.store.log(preview, &format!("{what} doesn't start: {why}"));
+            }
+            anyhow::bail!("{why}");
+        }
+        Ok(Some(preview_network(preview, self.cfg.networks).await?))
+    }
+
     /// The service's environment, and the job its container is made from (its preview's network
     /// and egress proxy made ready).
     async fn start_job(&self, preview: &str, service: &str, live: &Live) -> anyhow::Result<(Target, Job)> {
@@ -962,8 +982,9 @@ impl Runtime {
             // Package caches shared by every preview of the repo's own code: a second preview
             // installs from what the first downloaded. A fork's preview has one of its own.
             cache: Some(job_cache(&t.repo, preview, t.untrusted)),
-            // The project limits what its previews' code reaches: the preview's own network.
-            network: if t.egress == crate::settings::EgressRule::Roll && self.iso.name() == "docker" { Some(preview_network(preview, self.cfg.networks).await?) } else { None },
+            // The project limits what its previews' code reaches: the preview's own network,
+            // or no start at all where this runtime closes none.
+            network: self.closed_network(preview, service, t.egress).await?,
             hardened: false,
             keep: false,
             own_image: t.spec.dockerfile.is_some(),
@@ -1042,7 +1063,7 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     async fn built(&self, preview: &str, service: &str, live: &Live, t: &Target, job: &mut Job, build: &str, stops: u64) -> anyhow::Result<Option<Built>> {
         let of = build_ref(preview, service, &t.revision);
-        let never = match self.iso.keeps_builds() {
+        let never = match self.iso.can().builds {
             Keeps::Nothing => Some("this runtime keeps no build"),
             // Only the tree is kept here: what a build installed anywhere else would be missing
             // at the start, so the repo has to say there's nothing of the kind.
@@ -1195,7 +1216,7 @@ impl Runtime {
     /// with the reason, the first said once in the preview's activity.
     async fn built_image(&self, preview: &str, service: &str, live: &Live, t: &Target, file: &str, stops: u64) -> anyhow::Result<Built> {
         let of = build_ref(preview, service, &t.revision);
-        if !self.iso.builds_images() {
+        if !self.iso.can().images {
             let why = "this runtime runs images and can't build one from a Dockerfile (roll.toml: image, build and run instead, or a roll apps service)";
             if self.told_rebuilds.lock().insert((preview.to_string(), of.service.clone(), why.to_string())) {
                 let _ = self.store.log(preview, &format!("{} doesn't start: {why}", of.service));
@@ -1393,7 +1414,7 @@ impl Runtime {
         }
         // And the image builders' caches of projects with no preview left.
         if self.iso.name() == "docker"
-            && self.iso.builds_images()
+            && self.iso.can().images
             && let Ok(rows) = self.store.rows(None)
         {
             self.image_builders.sweep(&rows.into_iter().map(|r| r.project_id).collect()).await;
@@ -3576,9 +3597,10 @@ impl Runtime {
 
     /// A running service's container and port, started if it sleeps: where a browser run joins
     /// its network (a screenshot, an agent's run; a flows' run on a copy, `web@flows`). `None`
-    /// off Docker or for a service it doesn't run.
+    /// where no browser runs beside a service ([`code_preview::Can::browser`]: the engine reads
+    /// the same answer first and says so) or for a service it doesn't run.
     async fn running_target(&self, preview: &str, service: &str) -> anyhow::Result<Option<(String, u16)>> {
-        if self.iso.name() != "docker" {
+        if !self.iso.can().browser {
             return Ok(None);
         }
         let Some(host) = self.store.service_host(preview, service)? else { return Ok(None) };
@@ -3685,7 +3707,7 @@ impl Apps for Runtime {
         }
         // Its kept builds go with it: all of a service that goes, an earlier push's (or a run on a
         // copy's) with the push it belonged to.
-        if self.iso.keeps_builds() != Keeps::Nothing {
+        if self.iso.can().builds != Keeps::Nothing {
             match service.contains('@') {
                 false => self.drop_builds(preview, Some(service)).await,
                 true => self.prune_builds().await,
@@ -3915,6 +3937,10 @@ impl Apps for Runtime {
         None
     }
 
+    async fn can(&self, _project: &str) -> anyhow::Result<crate::ports::Can> {
+        Ok(crate::ports::Can::of(self.iso.name(), self.iso.can()))
+    }
+
     async fn egress_refused(&self, preview: &str) -> Vec<String> {
         if self.iso.name() != "docker" {
             return Vec::new();
@@ -3961,7 +3987,7 @@ impl Runtime {
     /// be running and kept so for the run.
     pub async fn screenshot_in(&self, name: &str, port: u16, opts: &crate::ports::ShotOptions) -> anyhow::Result<crate::ports::Shot> {
         use base64::Engine as _;
-        anyhow::ensure!(self.iso.name() == "docker", "screenshots need Docker");
+        anyhow::ensure!(self.iso.can().browser, "this server's runtime ({}) runs no browser beside a preview", self.iso.name());
         // The browser image once, in the background task screenshots run in (a cold pull isn't
         // bounded by the screenshot's 90 s).
         if code_preview::docker::docker(&["image", "inspect", "--format", "{{.Id}}", &self.cfg.screenshot_image]).await.is_err() {
@@ -4459,7 +4485,7 @@ impl Runtime {
         // Held to what the preview's services reach: on its own network under Roll only, the
         // listed hosts through its egress proxy (a fork's migrations can't post its data out).
         let mut env = env;
-        let network = if job.egress == crate::settings::EgressRule::Roll && docker { Some(preview_network(&job.preview, self.cfg.networks).await?) } else { None };
+        let network = self.closed_network(&job.preview, "its command", job.egress).await?;
         if let Some(n) = network.as_ref().filter(|_| !job.egress_hosts.is_empty()) {
             self.egress_proxy(&job.preview, &n.name, &job.egress_hosts).await?;
             let proxy = format!("http://{EGRESS_ALIAS}:3128");
