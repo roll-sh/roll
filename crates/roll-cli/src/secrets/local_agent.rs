@@ -123,7 +123,8 @@ pub struct LocalAgent {
     /// machine), has the CA sign a CSR for it as its own login (`write` on the project, or on the
     /// agent's own environment, `-e`, when the CA lists it), and writes
     /// `cert.pem`, `key.pem` and `chain.pem` (0600, or as `--file-group` and `--file-mode` say),
-    /// each a new file renamed over the old. It renews at two thirds of the certificate's life with
+    /// changed as one set (a symlink, `..data`, switched to a new directory). It renews at two
+    /// thirds of the certificate's own life with
     /// a new key, retrying with backoff while the one on disk is valid, and runs `--on-render`
     /// after. Repeatable, 8 at most; each counts as 3 files toward `--render`'s 32.
     #[arg(long, value_name = "CA:NAMES=DIR", conflicts_with = "install_service")]

@@ -2429,7 +2429,10 @@ Checked against Elasticsearch 9.5.5 (captures in
       the index until a caller under no restriction puts that field's mapping**; on
       Elasticsearch it reads the field as the writer typed it (checked on 9.5.5: a
       `range level lte "5"` role made after reads 10 and 40 on the writer's `text`). A
-      caller under no restriction maps every field as before, a write-only one too;
+      restriction that runs a script (a `script` query, a scripted runtime field) reads
+      nothing of an index with any such field on record, until each is stated: a script
+      names no field to ask about. A caller under no restriction maps every field as
+      before, a write-only one too;
     - **a setting a query or a document's indexing reads**: every index setting but the
       operational ones (replicas, allocation, refresh, translog, merge, blocks, slow logs),
       so `index.query.*`, `index.analysis.*`, `index.mapping.*`, the pipelines, the mode and

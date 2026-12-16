@@ -166,6 +166,12 @@ pub fn why_acts(untrusted: &str, call: &str) -> String {
     format!("this token read outside text ({untrusted}) in the last hour, and this call {call}, one of the policy's flow_guard_acts")
 }
 
+/// Why a call the flow guard always holds after outside text asks (or is refused): what the token
+/// read, and what the call does (a catalogue row's `flow_holds`).
+pub fn why_held(untrusted: &str, call: &str) -> String {
+    format!("this token read outside text ({untrusted}) in the last hour, and this call {call}: words an agent just read never become a bot's standing orders")
+}
+
 /// The error code of a call the guard refused.
 pub const REFUSED: &str = "flow_guard";
 /// The audit row's decision of a call the guard asked about.
