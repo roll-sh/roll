@@ -696,8 +696,12 @@ export type Ca = {
 };
 /** An ACME External Account Binding on a CA: what an account made with it may order (`names`: each takes every name under it; none: the CA's whole policy). */
 export type AcmeBinding = { id: string; label: string; names: string[] | null; expires_at: number | null; created_at: number; created_by: string; revoked_at: number | null; revoked_by: string | null; used_at: number | null; accounts: number };
-/** A CA's ACME directory, whether its bindings' names are pre-authorized (no challenge), the challenges it validates and its bindings (`GET …/cas/{id}/acme`). */
-export type AcmeSettings = { directory: string; pre_authorize: boolean; challenges: ("http-01" | "dns-01")[]; bindings: AcmeBinding[] };
+/** The device attestations a CA's ACME server takes for a device's permanent identifier (`device-attest-01`): Apple's Managed Device Attestation, Android's Key Attestation (a TEE's or StrongBox's; `require_strongbox`: StrongBox only). All off by default. */
+export type DeviceAttest = { apple: boolean; android: boolean; require_strongbox: boolean };
+/** A CA's ACME directory, whether its bindings' names are pre-authorized (no challenge), the challenges it validates for names, the device attestations it takes, and its bindings (`GET …/cas/{id}/acme`). */
+export type AcmeSettings = { directory: string; pre_authorize: boolean; challenges: ("http-01" | "dns-01" | "tls-alpn-01")[]; device_attest: DeviceAttest; bindings: AcmeBinding[] };
+/** `PATCH …/cas/{id}/acme`: either or both. */
+export type AcmeChange = { pre_authorize?: boolean; device_attest?: Partial<DeviceAttest> };
 /** A new binding and its HMAC key (base64url), shown this once. */
 export type NewAcmeKey = AcmeBinding & { key_id: string; hmac_key: string; directory: string };
 /** An EST enrolment binding on a CA: the HTTP Basic credentials a device enrols with (`names`: each takes every name under it; none: the CA's whole policy; `max_uses`: enrolments it makes, none: no cap; `renew_same_key`: a reenroll's CSR carries the key of the certificate it renews, which its signature proves the device holds; off, a new key with the password as the only proof). */

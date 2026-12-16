@@ -29,7 +29,7 @@ Ranked next:
 3. Injector init-only mode for jobs and batch pods: render once, no sidecar (S).
 4. Templates over more than the agent's own folder, each folder checked as a read by the agent's identity (S–M).
 5. Approval-gated reveals: a protected key's reveal waits on a second person, as Vault control groups do (M).
-6. ACME `device-attest-01` for Apple and Android fleets (M); EST through a trusted TLS-terminating proxy, then SCEP and CMP (L).
+6. ACME `device-attest-01`: in review on `secrets-acme-device-attest` (Apple and Android, per draft-ietf-acme-device-attest-10). Open question for the user: Apple's ACME payload sends no External Account Binding, so a stock Apple device can't make an account while every account needs one. The candidate is accounts without a binding that may order only devices, checked against an inventory of the fleet's serials (step-ca checks one with a webhook). Then EST through a trusted TLS-terminating proxy, then SCEP and CMP (L).
 7. Read-your-writes across regions (S–M), and serving through a home outage (L, after phase 3).
 8. The eighty-fifth review (cold, read only): #2848 onward.
 

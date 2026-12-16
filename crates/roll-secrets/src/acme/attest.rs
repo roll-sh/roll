@@ -340,9 +340,10 @@ pub(crate) fn key_id(spki: &x509_parser::x509::SubjectPublicKeyInfo<'_>) -> Resu
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// A device's CSR (DER): its signature checked, and nothing named in it but the order's permanent
-/// identifier (or nothing: the draft lets a client leave it out, and the certificate names it
-/// either way). Its key, for the certificate, and the key's [`key_id`].
+/// A device's CSR (DER): its signature checked, and any permanent identifier it names the order's
+/// (the draft lets a client leave it out). Nothing else it asks for is read: Apple's ACME payload
+/// sends the profile's Subject and SubjectAltName, and the certificate names only what the device
+/// attested. Its key, for the certificate, and the key's [`key_id`].
 pub(crate) fn device_csr(der: &[u8], identifier: &str) -> Result<(rcgen::SubjectPublicKeyInfo, String), String> {
     use x509_parser::extensions::{GeneralName, ParsedExtension};
     use x509_parser::prelude::FromDer;
@@ -353,19 +354,16 @@ pub(crate) fn device_csr(der: &[u8], identifier: &str) -> Result<(rcgen::Subject
     if ["1.2.840.113549.1.1.5", "1.2.840.10045.4.1"].contains(&csr.signature_algorithm.algorithm.to_id_string().as_str()) || csr.verify_signature().is_err() {
         return Err("the CSR's signature doesn't verify (SHA-256 or better)".into());
     }
-    let only = || format!("a device's CSR names nothing but its permanent identifier, {identifier}, if anything");
     for ext in csr.requested_extensions().into_iter().flatten() {
-        match ext {
-            ParsedExtension::SubjectAlternativeName(san) => {
-                for name in &san.general_names {
-                    match name {
-                        GeneralName::OtherName(oid, v) if oid.to_id_string() == "1.3.6.1.5.5.7.8.3" && permanent_identifier(v).as_deref() == Some(identifier.as_bytes()) => {}
-                        _ => return Err(only()),
-                    }
+        if let ParsedExtension::SubjectAlternativeName(san) = ext {
+            for name in &san.general_names {
+                if let GeneralName::OtherName(oid, v) = name
+                    && oid.to_id_string() == "1.3.6.1.5.5.7.8.3"
+                    && permanent_identifier(v).as_deref() != Some(identifier.as_bytes())
+                {
+                    return Err(format!("the CSR names another permanent identifier than the order's, {identifier}"));
                 }
             }
-            ParsedExtension::ParseError { .. } => return Err("an extension the CSR asks for doesn't parse".into()),
-            _ => {}
         }
     }
     let spki = &csr.certification_request_info.subject_pki;
