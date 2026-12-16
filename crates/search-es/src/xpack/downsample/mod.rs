@@ -210,6 +210,8 @@ async fn create_target(ctx: &Ctx<'_>, src: &Arc<IndexMeta>, target: &str, mappin
         }
     }
     req.mappings = Some(mapping);
+    // The fields it keeps are typed as the source's were: with what a restricted writer typed.
+    req.typed_by_restricted = src.typed_by_restricted.clone();
     let (source, target) = (src.clone(), target.to_string());
     let (now, scripts) = (ctx.now_ms, ctx.cluster.scripts.clone());
     let warnings = ctx

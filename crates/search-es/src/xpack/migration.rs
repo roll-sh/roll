@@ -210,6 +210,23 @@ pub async fn create_from(ctx: &Ctx<'_>) -> EsResult<Reply> {
         req.insert("mappings".into(), m.clone());
     }
     let resp = internal::call(ctx.cluster, "PUT", &format!("/{}", enc(&dest)), Some(&Value::Obj(req))).await?;
+    // The copy has the source's mapping, so it has what a writer under a document restriction
+    // typed of it (`IndexMeta::typed_by_restricted`): a create from a body starts with none.
+    let typed = ctx.state().metadata.indices.get(&source).map(|i| i.typed_by_restricted.clone()).unwrap_or_default();
+    if !typed.is_empty() {
+        let name = dest.clone();
+        ctx.cluster
+            .update(move |st| {
+                if let Some(idx) = st.metadata.indices.get_mut(&name) {
+                    let kept: Vec<String> = typed.into_iter().filter(|p| idx.mapping.lookup(p).is_some() || idx.mapping.runtime.contains_key(p)).collect();
+                    let idx = std::sync::Arc::make_mut(idx);
+                    idx.typed_by_restricted.extend(kept);
+                    idx.version += 1;
+                }
+                Ok(())
+            })
+            .await?;
+    }
     if let Some(over @ Value::Obj(m)) = body.get("mappings_override")
         && !m.is_empty()
     {

@@ -38,7 +38,7 @@ use std::sync::Arc;
 const MARK: &str = "\u{e000}var";
 
 /// What the restrictions reaching one index name.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Named {
     /// Why some restriction's fields can't be listed: it names every field of the index.
     pub every: Option<String>,
@@ -47,6 +47,12 @@ pub struct Named {
     /// how the index would map the field ([`super::invariant::typed_by_its_literals`]).
     /// `None`: some restriction names it another way.
     pub names: BTreeMap<String, Option<BTreeSet<String>>>,
+    /// `names` as the restrictions no caller under one writes say it: the roles (native,
+    /// file, OpenSearch's) and the filters of the index's aliases. Not an API key's
+    /// descriptors (its owner writes them) and not a caller's own queries (a derived key's,
+    /// a linked cluster's): a field typed by a literal only those hold is on the record
+    /// like any other ([`super::invariant::typed_by_its_literals`]).
+    pub by_operators: BTreeMap<String, Option<BTreeSet<String>>>,
 }
 
 impl Named {
@@ -218,15 +224,15 @@ impl Named {
                 of.every.get_or_insert_with(|| "a template whose variable is more than a value".into());
             }
         }
-        self.merge(of);
+        self.merge(&of);
     }
 
-    fn merge(&mut self, other: Named) {
+    fn merge(&mut self, other: &Named) {
         if self.every.is_none() {
-            self.every = other.every;
+            self.every = other.every.clone();
         }
-        for (n, literals) in other.names {
-            self.name(&n, literals);
+        for (n, literals) in &other.names {
+            self.name(n, literals.clone());
         }
     }
 }
@@ -234,20 +240,24 @@ impl Named {
 /// One index entry with a query, as a record keeps it: a role descriptor's (`names`,
 /// `query`) or an OpenSearch role's (`index_patterns`, `dls`).
 struct Source {
-    patterns: Vec<String>,
-    raw: Raw,
+    /// Its names, as an index of [`Sources::patterns`]: many entries hold the same ones.
+    pattern: usize,
     query: Value,
+    /// What the query names, read once ([`Named::add_role_query`]).
+    named: std::sync::OnceLock<Named>,
     /// The API key whose record holds it (`None`: a role's).
     key: Option<Arc<Key>>,
 }
 
-/// What decides where an API key's descriptors count.
+/// What decides where an API key's descriptors count, read from its record when an index
+/// its names reach first asks (a cluster has thousands of keys, most reaching few indices).
 struct Key {
+    id: String,
     /// Its owner's roles when it was made: a key reads no index these don't.
-    limited: Vec<Permission>,
+    limited: std::sync::OnceLock<Vec<Permission>>,
     /// A key an API key made: what limited its makers ([`super::api_keys::MAKERS`]), each one
     /// more set it reads no index without.
-    makers: Vec<Vec<Permission>>,
+    makers: std::sync::OnceLock<Vec<Vec<Permission>>>,
     /// A cross-cluster key has no owner's roles: its `access` is all it has.
     cross: bool,
     expiration: Option<i64>,
@@ -258,6 +268,9 @@ struct Key {
 pub struct Sources {
     families: [Option<Arc<crate::xpack::store::Family>>; 3],
     list: Vec<Source>,
+    /// Each distinct list of names the sources hold, with how it is matched: an index is
+    /// asked once of each, not once of each source.
+    patterns: Vec<(Vec<String>, Raw)>,
     /// A record that couldn't be read through: every index's restrictions name every field.
     unread: Option<String>,
 }
@@ -277,28 +290,30 @@ impl Sources {
         if let Some(s) = kept.as_ref().filter(|s| s.families.iter().zip(&families).all(|(a, b)| same(a, b))) {
             return s.clone();
         }
-        let mut out = Sources { families, list: Vec::new(), unread: None };
+        let mut out = Sources { families, list: Vec::new(), patterns: Vec::new(), unread: None };
+        let mut interned = std::collections::HashMap::new();
         for (_, role) in st.metadata.xpack.iter(super::users::ROLES) {
-            out.collect(role, &None, 0);
+            out.collect(role, &None, &mut interned, 0);
         }
         for role in super::file_roles(cluster).values() {
-            out.collect(role, &None, 0);
+            out.collect(role, &None, &mut interned, 0);
         }
         for (_, role) in super::opensearch::entries(st, super::opensearch::Kind::Roles) {
-            out.collect(&role, &None, 0);
+            out.collect(&role, &None, &mut interned, 0);
         }
-        for (_, key) in st.metadata.xpack.iter(super::api_keys::KEYS) {
+        for (id, key) in st.metadata.xpack.iter(super::api_keys::KEYS) {
             // An invalidated key reads nothing; its record stays until it is removed.
             if key.get("invalidated").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
             let reads = Key {
-                limited: super::permissions_of_descriptors(key.get("limited_by").unwrap_or(&Value::Null)),
-                makers: key.get(super::api_keys::MAKERS).and_then(Value::as_array).into_iter().flatten().map(super::permissions_of_descriptors).collect(),
+                id: id.clone(),
+                limited: Default::default(),
+                makers: Default::default(),
                 cross: key.get("type").and_then(Value::as_str) == Some("cross_cluster"),
                 expiration: key.get("expiration").and_then(Value::as_i64),
             };
-            out.collect(key, &Some(Arc::new(reads)), 0);
+            out.collect(key, &Some(Arc::new(reads)), &mut interned, 0);
         }
         let out = Arc::new(out);
         *kept = Some(out.clone());
@@ -307,9 +322,9 @@ impl Sources {
 
     /// Collects every index entry with a query found anywhere in `v`, at any depth, so a
     /// descriptor is found wherever its record keeps it (a role, an API key's
-    /// `role_descriptors` and `limited_by`). A record that happens to hold such a pair
-    /// elsewhere adds names, never removes one.
-    fn collect(&mut self, v: &Value, key: &Option<Arc<Key>>, depth: usize) {
+    /// `role_descriptors`, `limited_by` and its makers' limits). A record that happens to
+    /// hold such a pair elsewhere adds names, never removes one.
+    fn collect(&mut self, v: &Value, key: &Option<Arc<Key>>, interned: &mut std::collections::HashMap<(Vec<String>, bool), usize>, depth: usize) {
         if depth > 64 {
             self.unread.get_or_insert_with(|| "a record nested too deep to read".into());
             return;
@@ -325,30 +340,41 @@ impl Sources {
                         Value::Arr(a) => a.iter().map(Value::to_es_string).collect(),
                         other => vec![other.to_es_string()],
                     };
-                    self.list.push(Source { patterns, raw, query: query.clone(), key: key.clone() });
+                    let pattern = *interned.entry((patterns.clone(), raw == Raw::Prefix)).or_insert_with(|| {
+                        self.patterns.push((patterns, raw));
+                        self.patterns.len() - 1
+                    });
+                    self.list.push(Source { pattern, query: query.clone(), named: Default::default(), key: key.clone() });
                 }
-                m.values().for_each(|c| self.collect(c, key, depth + 1));
+                m.values().for_each(|c| self.collect(c, key, interned, depth + 1));
             }
-            Value::Arr(a) => a.iter().for_each(|c| self.collect(c, key, depth + 1)),
+            Value::Arr(a) => a.iter().for_each(|c| self.collect(c, key, interned, depth + 1)),
             _ => {}
         }
     }
-}
 
-impl Source {
-    /// Whether it restricts some reader of an index reached by `reach`: its names reach the
-    /// index, and (an API key's) the key is live and reads the index by its owner's roles.
-    fn reaches(&self, reach: &[String], now_ms: i64) -> bool {
-        // A name with a substitution is the user's to fill in.
-        let named = |name: &String| self.patterns.iter().any(|p| p.contains("${") || privileges::index_pattern_matches(p, name, self.raw));
-        match &self.key {
-            None => reach.iter().any(named),
-            Some(key) if key.expiration.is_some_and(|t| t <= now_ms) => false,
-            Some(key) => reach.iter().any(|n| {
-                let reads = |set: &Vec<Permission>| super::RESTRICTED_READS.iter().any(|a| set.iter().any(|p| p.allows_index(a, n, false)));
-                named(n) && (key.cross || reads(&key.limited)) && key.makers.iter().all(reads)
-            }),
+    /// For each list of names the sources hold, which of `reach` (an index's names) it
+    /// reaches. A name with a substitution is the user's to fill in: it reaches them all.
+    fn reached<'a>(&self, reach: &'a [String]) -> Vec<Vec<&'a String>> {
+        self.patterns.iter().map(|(patterns, raw)| reach.iter().filter(|name| patterns.iter().any(|p| p.contains("${") || privileges::index_pattern_matches(p, name, *raw))).collect()).collect()
+    }
+
+    /// Whether `source` restricts some reader of an index reached by the names `named` (the
+    /// ones its own names reach: [`Self::reached`]): any of them for a role's; for an API
+    /// key's, the key is live and reads one of them by its owner's roles and by every set
+    /// that limited its makers.
+    fn counts(&self, source: &Source, named: &[&String], now_ms: i64) -> bool {
+        let Some(key) = &source.key else { return !named.is_empty() };
+        if named.is_empty() || key.expiration.is_some_and(|t| t <= now_ms) {
+            return false;
         }
+        let record = || self.families[1].as_ref().and_then(|keys| keys.get(&key.id));
+        let limited = key.limited.get_or_init(|| super::permissions_of_descriptors(record().and_then(|k| k.get("limited_by")).unwrap_or(&Value::Null)));
+        let makers = key.makers.get_or_init(|| record().and_then(|k| k.get(super::api_keys::MAKERS)).and_then(Value::as_array).into_iter().flatten().map(super::permissions_of_descriptors).collect());
+        named.iter().any(|n| {
+            let reads = |set: &Vec<Permission>| super::RESTRICTED_READS.iter().any(|a| set.iter().any(|p| p.allows_index(a, n, false)));
+            (key.cross || reads(limited)) && makers.iter().all(reads)
+        })
     }
 }
 
@@ -373,10 +399,19 @@ pub fn reaching(cluster: &Cluster, st: &ClusterState, idx: &IndexMeta, callers: 
     let sources = Sources::of(cluster, st);
     named.every = sources.unread.clone();
     let now_ms = crate::time::now_millis();
-    for source in sources.list.iter().filter(|s| s.reaches(&reach, now_ms)) {
-        named.add_role_query(&source.query);
-    }
-    // The filters of the aliases the index is read through.
+    let reached = sources.reached(&reach);
+    let add = |named: &mut Named, of_keys: bool| {
+        for source in sources.list.iter().filter(|s| s.key.is_some() == of_keys && sources.counts(s, &reached[s.pattern], now_ms)) {
+            named.merge(source.named.get_or_init(|| {
+                let mut of = Named::default();
+                of.add_role_query(&source.query);
+                of
+            }));
+        }
+    };
+    // The roles, then the filters of the aliases the index is read through: the restrictions
+    // no caller under one writes.
+    add(&mut named, false);
     for filter in idx.aliases.values().filter_map(|a| a.filter.as_ref()) {
         named.add_json(filter);
     }
@@ -385,6 +420,9 @@ pub fn reaching(cluster: &Cluster, st: &ClusterState, idx: &IndexMeta, callers: 
             named.add_json(filter);
         }
     }
+    named.by_operators = named.names.clone();
+    // The API keys' descriptors.
+    add(&mut named, true);
     // The callers' own, as rendered for them: what the state doesn't hold is here too.
     for caller in callers {
         for q in caller.queries_reaching(cluster, &reach) {
