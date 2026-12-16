@@ -2046,14 +2046,22 @@ async fn over_its_budget(action: &str) -> (Env, String, Arc<BudgetMail>) {
     let mail = Arc::new(BudgetMail(Default::default()));
     let _ = e.engine.visitors.set(mail.clone());
     let (id, ..) = flow_on_runtime(&e, "chg_bud").await;
-    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "max_usd_month": 0.01, "budget_action": action })).unwrap();
-    e.engine.store.put_settings(&e.project, &s).unwrap();
+    let s = e.engine.store.settings(&e.project).unwrap();
+    assert!(matches!(s.patched(&json!({ "budget_action": "pause" })), Err(roll_previews::Error::BadRequest(_))), "notify or sleep, nothing else");
+    e.engine.store.put_settings(&e.project, &s.patched(&json!({ "max_usd_month": 0.01, "budget_action": action })).unwrap()).unwrap();
     e.engine.reconverge(&e.project).unwrap();
     passes_until(&e, "the project told its budget is spent", || e.code.budgets.lock().iter().any(|(_, a)| a.percent == 100)).await;
-    for _ in 0..3 {
+    converged_again(&e).await;
+    (e, id, mail)
+}
+
+/// Every preview of the project converges once more, and what that asked for is done.
+async fn converged_again(e: &Env) {
+    for _ in 0..2 {
+        e.engine.reconverge(&e.project).unwrap();
         e.engine.pass().await.unwrap();
     }
-    (e, id, mail)
+    passes_until(e, "nothing still running", || true).await;
 }
 
 fn said(e: &Env, id: &str, what: &str) -> usize {
@@ -2081,14 +2089,16 @@ async fn a_spent_budget_puts_previews_to_sleep_and_stops_optional_runs_only_unde
         let sent = e.code.budgets.lock().clone();
         assert!(sent.iter().all(|(_, a)| serde_json::json!(a.action) == action && a.lifted.is_none()), "{action}: {sent:?}");
         assert_eq!(e.engine.store.budget_sleep(&e.project).unwrap().is_some(), sleeps, "{action}");
+        // Kept down where a visit would wake it by itself (roll apps), converge after converge.
+        let kept_down = |e: &Env| e.apps.held.lock().iter().filter(|(p, ..)| *p == id).map(|(.., down)| *down).collect::<Vec<_>>();
+        assert_eq!(kept_down(&e), vec![true; if sleeps { services.len() } else { 0 }], "{action}");
         // A wake by someone who can write the project: awake, and the same hold never puts it
         // back to sleep.
         e.engine.wake(&id).await.unwrap();
-        for _ in 0..3 {
-            e.engine.pass().await.unwrap();
-        }
+        converged_again(&e).await;
         assert_eq!(slept(&e), if sleeps { services.clone() } else { Vec::new() }, "{action}: no second sleep after a wake");
         assert_eq!(said(&e, &id, "woken while the project's preview budget is spent"), sleeps as usize, "{action}");
+        assert_eq!(kept_down(&e).iter().filter(|down| !**down).count(), if sleeps { services.len() } else { 0 }, "{action}: let up by the wake");
         // A push: its screenshots in Chromium, and under `sleep` nothing optional beside them.
         e.apps.woken.lock().clear();
         e.apps.flow_runs.lock().clear();
@@ -2099,6 +2109,11 @@ async fn a_spent_budget_puts_previews_to_sleep_and_stops_optional_runs_only_unde
         let warmed = e.apps.woken.lock().iter().any(|(p, _)| *p == id);
         assert_eq!((flows > 0, firefox, warmed), (!sleeps, !sleeps, !sleeps), "{action}: flows replayed, Firefox's run, warmed");
         assert_eq!(said(&e, &id, "its flows and other browsers' runs wait at this head"), sleeps as usize, "{action}");
+        // And nothing is taken again at that head while the budget holds.
+        let shots = |e: &Env| e.apps.shots.lock().iter().filter(|p| **p == id).count();
+        let taken = shots(&e);
+        converged_again(&e).await;
+        assert_eq!(shots(&e), taken, "{action}: no screenshot run again at the same head");
     }
 }
 
@@ -2111,15 +2126,14 @@ async fn raising_the_budget_lifts_a_spent_budgets_sleep() {
     e.code.edit("chg_bud", |c| c.head = "cs_bud2".into());
     passes_until(&e, "the push's screenshots", || shot_at(&e, &id, "cs_bud2")).await;
     e.apps.flow_runs.lock().clear();
+    assert_eq!(said(&e, &id, "a push woke it while the project's preview budget is spent"), 1, "a push by someone who can is a wake");
     assert!(e.engine.store.budget_sleep(&e.project).unwrap().is_some() && !e.engine.store.page_checks(&id).unwrap().iter().any(|p| p.path == "browser:firefox"));
     let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "max_usd_month": 100.0 })).unwrap();
     e.engine.store.put_settings(&e.project, &s).unwrap();
     e.engine.reconverge(&e.project).unwrap();
     let optional = |e: &Env| e.apps.flow_runs.lock().iter().any(|(p, ..)| *p == id) && e.engine.store.page_checks(&id).unwrap().iter().any(|p| p.path == "browser:firefox");
     passes_until(&e, "its flows and Firefox's run at the same head", || optional(&e)).await;
-    for _ in 0..3 {
-        e.engine.pass().await.unwrap();
-    }
+    converged_again(&e).await;
     assert_eq!(e.engine.store.row(&id).unwrap().head, "cs_bud2");
     assert!(e.engine.store.budget_sleep(&e.project).unwrap().is_none(), "the hold is over");
     assert_eq!(said(&e, &id, "the project's preview budget holds it no longer"), 1, "its activity says so once");

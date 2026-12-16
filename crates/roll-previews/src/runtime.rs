@@ -5687,7 +5687,8 @@ mod tests {
 
     /// A preview asleep for its project's spent budget (`budget_action: "sleep"`) says so to a
     /// visitor, plainly and never as a failure, and starts nothing; once someone who can write
-    /// the project woke it, a visit starts it as any preview's does.
+    /// the project woke it, or the budget holds no longer, a visit starts it as any preview's
+    /// does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_preview_asleep_for_a_spent_budget_says_so_and_starts_nothing() {
         let (rt, row, raw, _dir) = visitor_pages(true, crate::State::Sleeping).await;
@@ -5704,6 +5705,11 @@ mod tests {
         rt.store.set_runtime_fact(&row.id, "budget_slept", Some(&slept(true))).unwrap();
         let woken = raw(get()).await;
         assert!(!woken.contains("This preview is asleep") && !rt.live.lock().is_empty(), "woken by someone who can: a visit starts it: {woken}");
+        // The budget raised before the preview's next converge: its own fact decides nothing.
+        rt.store.set_runtime_fact(&row.id, "budget_slept", Some(&slept(false))).unwrap();
+        assert!(raw(get()).await.contains("This preview is asleep"));
+        assert!(rt.store.lift_budget_sleep("prj_1", 0).unwrap());
+        assert!(!raw(get()).await.contains("This preview is asleep"), "lifted: a visit starts it");
     }
 
     /// A private preview's services reach each other: one calls another through the gate with the
