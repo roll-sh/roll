@@ -1115,6 +1115,8 @@ export interface ChangeRevision {
   summary?: string;
   /** A fork's pull request (MCP's lockdown withholds `summary`). */
   outside?: boolean;
+  /** Who pushed it (a person, or their agent); absent on the first revision and on older ones. */
+  by?: { name: string; agent: boolean };
 }
 
 export interface Change {

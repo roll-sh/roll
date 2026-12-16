@@ -981,6 +981,12 @@ impl Code {
     }
 
     pub async fn revise_change(&self, r: &RepoRow, caller: &Caller, c: &Change, input: &Value) -> Result<Change> {
+        self.revise_change_by(r, caller, c, input, None).await
+    }
+
+    /// [`Code::revise_change`] with who pushed it when the caller isn't them (a git push writes as
+    /// the server); without, the caller's credit.
+    pub async fn revise_change_by(&self, r: &RepoRow, caller: &Caller, c: &Change, input: &Value, credit: Option<&crate::profile::Credit>) -> Result<Change> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
             return Err(Error::Conflict(format!("change {} is {}", c.number, c.state.as_str())));
         }
@@ -989,7 +995,8 @@ impl Code {
         if !c.trusted {
             self.db.mark_outside(&r.id, &[cs_id(&cs)])?;
         }
-        self.db.revise_change(&c.id, &self.base_of(r, &cs)?, &cs_id(&cs))?;
+        let by = credit.cloned().or_else(|| self.credit(caller)).map(|c| c.stored());
+        self.db.revise_change(&c.id, &self.base_of(r, &cs)?, &cs_id(&cs), by.as_deref())?;
         // A queued change stays queued, but whatever batch it was in tested the old head.
         self.queued_change_moved(r, c, true)?;
         let c = self.change_or_404(&c.id)?;

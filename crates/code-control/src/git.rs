@@ -498,7 +498,7 @@ impl GitAdapter {
             Some(c) if c.head == head => c,
             Some(c) => self
                 .code
-                .revise_change(r, &Caller::Admin, &c, &json!({ "changeset": head }))
+                .revise_change_by(r, &Caller::Admin, &c, &json!({ "changeset": head }), credit)
                 .await
                 .map_err(|e| e.to_string())?,
             None => {
