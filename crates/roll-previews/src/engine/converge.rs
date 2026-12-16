@@ -884,7 +884,7 @@ impl Engine {
                         },
                         None => String::new(),
                     };
-                    let spec = ServiceSpec { name: c.name.clone(), dir: None, image: String::new(), dockerfile: None, build: None, build_in_tree: false, run: String::new(), port: 0, memory_mb: c.memory_mb, cpus: 0.0, env: Vec::new(), health: None, skew_protection: false, states: Vec::new(), pages: Vec::new(), hide: Vec::new(), watch: Vec::new() };
+                    let spec = ServiceSpec { name: c.name.clone(), dir: None, image: String::new(), dockerfile: None, build: None, build_in_tree: false, run: String::new(), port: 0, worker: false, memory_mb: c.memory_mb, cpus: 0.0, env: Vec::new(), health: None, skew_protection: false, states: Vec::new(), pages: Vec::new(), hide: Vec::new(), watch: Vec::new() };
                     wanted.push((spec, c.repo.unwrap_or_default(), rev, true));
                 }
             }
@@ -934,7 +934,11 @@ impl Engine {
             }
             // What it costs is what it runs with: a backend's preview size when it has one.
             let memory_mb = if on_apps { self.apps.memory_mb(&r.id, &spec.name).await.unwrap_or(spec.memory_mb) } else { spec.memory_mb };
-            let svc = self.store.want_service(&r.id, &spec.name, &repo, &rev, memory_mb, &|h| self.cfg.url_in(domain.as_ref(), h))?;
+            // A worker has a row (its state, its running time) and no URL.
+            let svc = match spec.worker {
+                true => self.store.want_worker(&r.id, &spec.name, &repo, &rev, memory_mb)?,
+                false => self.store.want_service(&r.id, &spec.name, &repo, &rev, memory_mb, &|h| self.cfg.url_in(domain.as_ref(), h))?,
+            };
             // A redeploy when the revision moved, or what it's deployed with did (its variables:
             // a reset's new URLs, changed overrides; on roll apps its access): the runtime
             // restarts it on its next request, roll apps redeploys it.
@@ -969,8 +973,10 @@ impl Engine {
             // Moved only by a rebuild (or with one): the same head built again, nothing cached.
             let fresh = rebuilds > 0 && was.as_deref().and_then(|w| w.rsplit_once("#r")).is_none_or(|(_, n)| n != rebuilds.to_string());
             // The head it ran stays reachable at a URL of its own (Vercel's per-push URLs): the
-            // change's own services on the runtime, a trusted change's.
+            // change's own services on the runtime, a trusted change's. Never a worker's: an
+            // earlier push is a URL to visit, and it has none.
             if !on_apps
+                && !spec.worker
                 && repo == r.repo
                 && r.trusted
                 && let Some(old) = svc.deployed.as_deref().filter(|d| *d != rev && !d.is_empty())
@@ -1139,7 +1145,7 @@ impl Engine {
         // (roll search: a page that searches from the browser). Best effort: a branch that
         // couldn't be told is a problem on the preview, the pass goes on.
         let pinned = self.store.pinned(&r.id)?;
-        let urls: Vec<String> = self.store.services(&r.id)?.into_iter().map(|s| s.url).chain(pinned.iter().map(|p| p.url.clone())).collect();
+        let urls: Vec<String> = self.store.web_services(&r.id)?.into_iter().map(|s| s.url).chain(pinned.iter().map(|p| p.url.clone())).collect();
         for res in self.store.resources(&r.id)? {
             let (Some(branch), Ok(b)) = (&res.r#ref, self.brancher(res.kind)) else { continue };
             if let Err(e) = b.serve(&res.parent, branch, res.kept.as_deref(), &urls).await {
@@ -1221,7 +1227,7 @@ impl Engine {
             }
         }
         // 5. Settled.
-        let running = self.store.services(&r.id)?.iter().any(|x| x.state == ServiceState::Running);
+        let running = crate::awake(&self.store.services(&r.id)?);
         let error = (!problems.is_empty()).then(|| problems.join("; "));
         let was = r.state;
         let row = self.store.update(&r.id, |row| {
@@ -1391,7 +1397,8 @@ impl Engine {
     /// The first service's screenshot at `r`'s head: `true` when one was kept. Not taken (a
     /// backend that can't, a failure) is remembered for the head, and the last one taken stays.
     pub(super) async fn take_screenshot(&self, r: &Row) -> bool {
-        let Ok(Some(first)) = self.store.services(&r.id).map(|v| v.into_iter().next()) else { return false };
+        // The first service that answers: a worker has no page.
+        let Ok(Some(first)) = self.store.web_services(&r.id).map(|v| v.into_iter().next()) else { return false };
         let (mut entries, mut hide, widths, openapi, endpoints, mut states, browsers, storybook, modes) = self
             .store
             .settings(&r.project_id)

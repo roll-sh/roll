@@ -173,7 +173,7 @@ impl Source for FakeCode {
         let name = repo.rsplit('/').next().unwrap().to_string();
         let dockerfile = self.dockerfile.lock().clone();
         let (image, run) = if dockerfile.is_some() { (String::new(), String::new()) } else { ("node:22".to_string(), "node app.js".to_string()) };
-        Ok(vec![ServiceSpec { name, dir: None, image, dockerfile, build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), run, port: 3000, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
+        Ok(vec![ServiceSpec { name, dir: None, image, dockerfile, build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), run, port: 3000, worker: false, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
     }
     async fn report(&self, p: &Preview, _s: &Settings) {
         self.reports.lock().push(p.clone());

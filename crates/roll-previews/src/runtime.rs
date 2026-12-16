@@ -83,7 +83,30 @@ struct Live {
     /// How long its last [`WAKES_KEPT`] cold starts on this node took, newest last: the waking
     /// page's usual time.
     wakes: Mutex<std::collections::VecDeque<Duration>>,
+    /// A worker (`roll.toml` `worker = true`): no request reaches it, so the reaper never counts
+    /// it idle. It's started and slept with its preview's web services ([`Runtime::tend_workers`]).
+    worker: std::sync::atomic::AtomicBool,
+    /// When it was last asked for by itself (a wake, a terminal). What keeps a worker up for
+    /// `sleep_after` with none of its preview's web services awake; a web service doesn't read it.
+    asked: Mutex<Option<Instant>>,
+    /// A worker's exits and failed starts in a row, and when it's started again.
+    exits: Mutex<(u32, Option<Instant>)>,
 }
+
+impl Live {
+    fn is_worker(&self) -> bool {
+        self.worker.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Where a running worker "answers": nowhere. Its phase carries an address like any service's,
+/// and nothing ever connects to it (no host names a worker).
+const NOWHERE: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
+
+/// How long a worker's container may live. On Fargate its task ends by itself then (its guard is
+/// a deadline: a worker has no port for the proxy guard to watch, and nothing else would stop
+/// one whose node went away); it's started again as one that exited is. Docker reads no deadline.
+const WORKER_LIFE: Duration = Duration::from_secs(6 * 3600);
 
 /// The build a start runs from ([`Runtime::built`]), and whether this start just built it.
 struct Built {
@@ -156,6 +179,10 @@ pub struct RuntimeConfig {
     pub builder_cpus: f64,
     /// The least free disk an image build starts with.
     pub build_free_disk_min_bytes: u64,
+    /// How long a worker that exited (or didn't start) waits before it's started again, the
+    /// first time: doubled at each exit in a row, up to 30 times this (10 s, 20, 40… 5 minutes).
+    /// A run that lasted six times this starts the count again.
+    pub worker_backoff: Duration,
 }
 
 /// Previews' range by default: `10.253.0.0/16`, 1,024 previews' networks on a node (Postgres takes
@@ -245,6 +272,7 @@ impl Default for RuntimeConfig {
             builder_memory_mb: 4096,
             builder_cpus: 2.0,
             build_free_disk_min_bytes: 16 << 30,
+            worker_backoff: Duration::from_secs(10),
         }
     }
 }
@@ -630,6 +658,9 @@ impl Runtime {
                     lifecycle: tokio::sync::Mutex::new(()),
                     waking: Mutex::new(None),
                     wakes: Mutex::new(Default::default()),
+                    worker: Default::default(),
+                    asked: Mutex::new(None),
+                    exits: Mutex::new((0, None)),
                 })
             })
             .clone()
@@ -654,7 +685,17 @@ impl Runtime {
         }
     }
 
+    /// Stop a service. When it was the preview's last web service awake here, its workers stop
+    /// with it ([`Runtime::rest_workers`]).
     async fn stop(&self, preview: &str, service: &str, live: &Live, why: Option<String>) {
+        self.halt(preview, service, live, why).await;
+        if !live.is_worker() {
+            self.rest_workers(preview).await;
+        }
+    }
+
+    /// Stop one service's container, and nothing else.
+    async fn halt(&self, preview: &str, service: &str, live: &Live, why: Option<String>) {
         live.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _turn = live.lifecycle.lock().await;
         let name = live.container.lock().take();
@@ -695,7 +736,8 @@ impl Runtime {
         for (key, live) in all {
             let phase = live.phase.borrow().clone();
             match phase {
-                Phase::Running { .. } if live.last_request.lock().elapsed() > *live.sleep_after.lock() => idle.push((key, live)),
+                // A worker has no requests to count: it's never idle by itself (below).
+                Phase::Running { .. } if !live.is_worker() && live.last_request.lock().elapsed() > *live.sleep_after.lock() => idle.push((key, live)),
                 Phase::Frozen { since, .. } => frozen.push((since, key, live)),
                 _ => {}
             }
@@ -716,6 +758,179 @@ impl Runtime {
             }
             info!(preview = %p, service = %s, "preview service idle; stopping");
             self.stop(&p, &s, &live, None).await;
+        }
+        self.tend_workers().await;
+    }
+
+    /// What the timer does every 15 s, once: idle services sleep, and workers follow their
+    /// preview's web services (a test's way to make that pass now).
+    #[doc(hidden)]
+    pub async fn tick(&self) {
+        self.reap().await;
+    }
+
+    /// Count the preview's services here idle after `after` without a request, until their next
+    /// start reads the project's `sleep_after` again (a test's: a project's is a minute at least).
+    #[doc(hidden)]
+    pub fn idle_after(&self, preview: &str, after: Duration) {
+        for (_, live) in self.live.lock().iter().filter(|((p, _), _)| p == preview) {
+            *live.sleep_after.lock() = after;
+        }
+    }
+
+    /// Whether one of the preview's web services is awake here (running or starting): what its
+    /// workers run beside. Never a worker, and never a run at a tag (`web@<revision>`, an earlier
+    /// push or a run on a copy of the data: those aren't the preview's services).
+    fn web_awake(&self, preview: &str) -> bool {
+        self.live.lock().iter().any(|((p, s), l)| p == preview && !s.contains('@') && !l.is_worker() && matches!(*l.phase.borrow(), Phase::Running { .. } | Phase::Starting))
+    }
+
+    /// A worker asked for by itself (a wake, a terminal) within its `sleep_after`: it stays up
+    /// that long with no web service awake, as a preview woken by hand does.
+    fn held(live: &Live) -> bool {
+        live.asked.lock().is_some_and(|at| at.elapsed() <= *live.sleep_after.lock())
+    }
+
+    /// Start the preview's workers beside `by`, a service of its that is waking. A worker wakes
+    /// none, and neither does a run at a tag.
+    fn wake_workers(self: &Arc<Self>, preview: &str, by: &str) {
+        if by.contains('@') {
+            return;
+        }
+        let Ok(services) = self.store.services(preview) else { return };
+        if services.iter().any(|s| s.name == by && s.worker) {
+            return;
+        }
+        for w in services.iter().filter(|s| s.worker) {
+            self.start_beside(preview, &w.name);
+        }
+    }
+
+    /// Start a worker that isn't up, unless it exited lately and its wait isn't over. Nothing
+    /// asked for it: neither its own clock nor its preview's is touched, so a worker that keeps
+    /// exiting never reads as someone using the preview.
+    fn start_beside(self: &Arc<Self>, preview: &str, service: &str) {
+        let live = self.live(preview, service);
+        live.worker.store(true, std::sync::atomic::Ordering::Relaxed);
+        if live.exits.lock().1.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        let begins = live.phase.send_if_modified(|p| {
+            let down = matches!(p, Phase::Stopped | Phase::Failed(_));
+            if down {
+                *p = Phase::Starting;
+            }
+            down
+        });
+        if begins {
+            let (this, p, s) = (self.clone(), preview.to_string(), service.to_string());
+            tokio::spawn(async move { this.start(&p, &s, &live).await });
+        }
+    }
+
+    /// The preview's workers stop once none of its web services is awake here: they sleep with
+    /// them. One asked for by itself lately stays for its `sleep_after` ([`Runtime::held`]).
+    /// Stopped, never frozen: a paused worker would hold its queue's connection and its jobs'
+    /// locks for as long as its preview slept.
+    async fn rest_workers(&self, preview: &str) {
+        if self.web_awake(preview) {
+            return;
+        }
+        let workers: Vec<(String, Arc<Live>)> = self.live.lock().iter().filter(|((p, _), l)| p == preview && l.is_worker()).map(|((_, s), l)| (s.clone(), l.clone())).collect();
+        for (s, live) in workers {
+            let up = matches!(*live.phase.borrow(), Phase::Running { .. } | Phase::Starting);
+            if up && !Self::held(&live) {
+                info!(%preview, service = %s, "the preview's web services sleep; stopping its worker");
+                self.halt(preview, &s, &live, None).await;
+            }
+        }
+    }
+
+    /// Each worker here against its preview's web services: one that runs with none awake (and
+    /// wasn't asked for by itself lately) stops; one whose command exited is noted, and started
+    /// again after its wait ([`RuntimeConfig::worker_backoff`]); one that's down while a web
+    /// service is awake (a redeploy, an exit whose wait is over) starts.
+    async fn tend_workers(&self) {
+        let Some(me) = self.me.upgrade() else { return };
+        let workers: Vec<((String, String), Arc<Live>)> = self.live.lock().iter().filter(|(_, l)| l.is_worker()).map(|(k, l)| (k.clone(), l.clone())).collect();
+        for ((p, s), live) in workers {
+            let phase = live.phase.borrow().clone();
+            let wanted = self.web_awake(&p) || Self::held(&live);
+            match phase {
+                Phase::Running { .. } if !wanted => {
+                    info!(preview = %p, service = %s, "nothing of the preview is awake; stopping its worker");
+                    self.halt(&p, &s, &live, None).await;
+                }
+                Phase::Running { .. } => {
+                    let name = live.container.lock().clone();
+                    if let Some(name) = name
+                        && !self.iso.running(&name).await
+                    {
+                        self.worker_exited(&p, &s, &live).await;
+                    }
+                }
+                Phase::Stopped | Phase::Failed(_) if wanted => {
+                    // Still one of the preview's workers (a push may have dropped it, or made it
+                    // a web service): one that isn't is forgotten, never started.
+                    match self.store.services(&p).map(|v| v.iter().any(|x| x.name == s && x.worker)) {
+                        Ok(true) => me.start_beside(&p, &s),
+                        Ok(false) => {
+                            live.worker.store(false, std::sync::atomic::Ordering::Relaxed);
+                            self.forget(&(p, s), live);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// How long a worker that just exited (after running `ran`) or didn't start waits before
+    /// its next start, counted from now.
+    fn again_in(&self, live: &Live, ran: Duration) -> Duration {
+        let base = self.cfg.worker_backoff;
+        let mut exits = live.exits.lock();
+        // A run that lasted is a new start, not the same crash again.
+        if ran >= base * 6 {
+            exits.0 = 0;
+        }
+        exits.0 += 1;
+        let wait = (base * 2u32.pow(exits.0.min(6) - 1)).min(base * 30);
+        exits.1 = Some(Instant::now() + wait);
+        wait
+    }
+
+    /// A running worker's command exited: its output is kept as a failed start's is, its running
+    /// time counted, and the preview's activity says so and when it's started again.
+    async fn worker_exited(&self, preview: &str, service: &str, live: &Live) {
+        let turn = live.lifecycle.lock().await;
+        if !matches!(*live.phase.borrow(), Phase::Running { .. }) {
+            return;
+        }
+        // Looked at again in its turn: a stop and a start may have gone by since.
+        let Some(name) = live.container.lock().clone() else { return };
+        if self.iso.running(&name).await {
+            return;
+        }
+        live.container.lock().take();
+        let (output, tail) = (self.iso.logs_tail(&name, KEEP_LINES).await, self.iso.logs_tail(&name, 30).await);
+        self.iso.release(&name).await;
+        self.keep_output(preview, service, live, false, &output).await;
+        let ran = live.started.lock().take().map(|t| t.elapsed()).unwrap_or_default();
+        let wait = self.again_in(live, ran);
+        let e = format!("its command exited; starting it again in {} s", wait.as_secs().max(1));
+        let error = if tail.trim().is_empty() { e.clone() } else { format!("{e}\n\n{}", tail.trim_end()) };
+        // Its output's tail is its code's words: masked as its logs are, or left out.
+        let error = match self.engine() {
+            Ok(en) => en.mask_text(preview, &error).await.unwrap_or(e),
+            Err(_) => e,
+        };
+        warn!(%preview, %service, "the preview's worker exited");
+        live.phase.send_replace(Phase::Failed(error.clone()));
+        drop(turn);
+        if let Ok(en) = self.engine() {
+            en.observed(preview, service, ServiceState::Failed, Some(error.chars().take(4000).collect()), ran.as_millis() as i64).await;
         }
     }
 
@@ -750,6 +965,8 @@ impl Runtime {
         if let Ok(e) = self.engine() {
             e.observed(preview, service, ServiceState::Sleeping, None, ran).await;
         }
+        // Frozen is asleep: its workers sleep with it (stopped; `rest_workers` says why).
+        self.rest_workers(preview).await;
         true
     }
 
@@ -778,6 +995,10 @@ impl Runtime {
         if let Ok(e) = self.engine() {
             e.observed(preview, service, ServiceState::Running, None, 0).await;
         }
+        // Its workers were stopped when it froze: they start again beside it.
+        if let Some(me) = self.me.upgrade() {
+            me.wake_workers(preview, service);
+        }
         Some(addr)
     }
 
@@ -799,6 +1020,7 @@ impl Runtime {
     pub fn hold(&self, preview: &str, service: &str) {
         if let Some(live) = self.live.lock().get(&(preview.to_string(), service.to_string())) {
             *live.last_request.lock() = Instant::now();
+            *live.asked.lock() = Some(Instant::now());
         }
         if let Ok(e) = self.engine() {
             e.touched(preview);
@@ -809,6 +1031,7 @@ impl Runtime {
     async fn ready(self: &Arc<Self>, preview: &str, service: &str, wait: Duration) -> Result<SocketAddr, Unavailable> {
         let live = self.live(preview, service);
         *live.last_request.lock() = Instant::now();
+        *live.asked.lock() = Some(Instant::now());
         if let Ok(e) = self.engine() {
             e.touched(preview);
         }
@@ -833,6 +1056,9 @@ impl Runtime {
         if start {
             let (this, p, s, l) = (self.clone(), preview.to_string(), service.to_string(), live.clone());
             tokio::spawn(async move { this.start(&p, &s, &l).await });
+            // A visit that wakes the preview wakes its workers too, beside the service it asked
+            // for, not after it.
+            self.wake_workers(preview, service);
         }
         let waited = tokio::time::timeout(wait, async {
             loop {
@@ -876,8 +1102,24 @@ impl Runtime {
                     e.observed(preview, service, ServiceState::Running, None, 0).await;
                 }
             }
+            // A worker's start a stop overtook (its web services slept, a redeploy): it's down,
+            // which isn't a failure to say or to wait out.
+            Err(e) if live.is_worker() && superseded(&format!("{e:#}")) => {
+                let name = live.container.lock().take();
+                if let Some(name) = name {
+                    self.iso.release(&name).await;
+                }
+                live.started.lock().take();
+                live.head.lock().take();
+                live.phase.send_replace(Phase::Stopped);
+            }
             Err(e) => {
                 let e = format!("{e:#}");
+                // A worker that didn't start is started again, after a wait that grows.
+                let e = match live.is_worker() {
+                    true => format!("{e}; starting it again in {} s", self.again_in(live, Duration::ZERO).as_secs().max(1)),
+                    false => e,
+                };
                 let name = live.container.lock().take();
                 // Its whole output (kept, below) and its last 30 lines (the error).
                 let (output, tail) = match name {
@@ -936,6 +1178,7 @@ impl Runtime {
         let engine = self.engine()?;
         let (t, env) = engine.env(preview, service).await?;
         *live.sleep_after.lock() = t.sleep_after;
+        live.worker.store(t.spec.worker, std::sync::atomic::Ordering::Relaxed);
         let name = container_name(&t.host);
         self.iso.remove(&name).await;
         *live.container.lock() = Some(name.clone());
@@ -954,11 +1197,13 @@ impl Runtime {
             env: env.into_iter().map(|(k, v)| (k, reach(&v))).collect(),
             memory_mb: t.spec.memory_mb,
             cpus: t.spec.cpus,
-            port: Some(t.spec.port),
+            // A worker listens nowhere: nothing is published or proxied.
+            port: (!t.spec.worker).then_some(t.spec.port),
             change: Some(preview.to_string()),
             // A service lives while it's visited: on Fargate it stops by itself a little after
-            // `sleep_after` without a byte, if this node is gone and can't stop it.
-            deadline: t.sleep_after + Duration::from_secs(120),
+            // `sleep_after` without a byte, if this node is gone and can't stop it. A worker has
+            // no bytes to count: its task has [`WORKER_LIFE`].
+            deadline: if t.spec.worker { WORKER_LIFE } else { t.sleep_after + Duration::from_secs(120) },
             // Package caches shared by every preview of the repo's own code: a second preview
             // installs from what the first downloaded. A fork's preview has one of its own.
             cache: Some(job_cache(&t.repo, preview, t.untrusted)),
@@ -1004,6 +1249,17 @@ impl Runtime {
                 }
             }
             None => self.trees.prepare(&*self.iso, &job, &t.repo, &t.revision, t.spec.dir.as_deref()).await?,
+        }
+        // A worker answers nowhere: it's up once its container runs, and it counts as up while
+        // its command does (`tend_workers` looks).
+        if t.spec.worker {
+            self.iso.start_worker(&name).await?;
+            if live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
+                self.iso.release(&name).await;
+                anyhow::bail!("stopped while starting");
+            }
+            info!(%preview, %service, "preview worker running");
+            return Ok(NOWHERE);
         }
         let addr = self.iso.start(&name, t.spec.port).await?;
         // Stopped (slept, redeployed, removed) while it was starting: don't leave it running.
@@ -3607,6 +3863,10 @@ impl Apps for Runtime {
         // new one.
         let live = self.live(&t.preview, &t.service);
         *live.sleep_after.lock() = t.sleep_after;
+        // A worker that's stopped here starts again at the timer's next look, while one of its
+        // preview's web services is awake (`tend_workers`); a new deploy starts its wait afresh.
+        live.worker.store(t.spec.worker, std::sync::atomic::Ordering::Relaxed);
+        *live.exits.lock() = (0, None);
         let running = !matches!(*live.phase.borrow(), Phase::Stopped);
         if running {
             self.stop(&t.preview, &t.service, &live, None).await;
