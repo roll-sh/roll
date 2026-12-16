@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import { BotChip } from "../bots/bot-chip";
 import { LiveBotAvatar } from "../bots/live-avatar";
+import { Connecting } from "../loading";
 import { useDismiss } from "../menu-keys";
 import { previewsApi, type Askable, type BotAsked } from "@/lib/previews-api";
 import { errorText } from "./previews-common";
@@ -72,7 +73,11 @@ export function AskBot({ previewId, note, outside = false, onAsked }: { previewI
       </button>
       {open && (
         <div role="dialog" aria-label="Ask a bot" className="pop pop-in absolute top-[calc(100%+6px)] right-0 z-30 w-80 max-w-[calc(100vw-32px)] origin-top-right rounded-xl p-1.5 text-left motion-reduce:animate-none">
-          {list === null && !error && <p className="px-2 py-1.5 text-[12px] text-subtle">Reading who you can ask…</p>}
+          {list === null && !error && (
+            <div className="px-2 py-1.5">
+              <Connecting shape="lines" rows={2} label="Reading who you can ask…" />
+            </div>
+          )}
           {list?.why && <p className="px-2 py-1.5 text-[12px] text-muted">Nobody to ask here: {list.why}.</p>}
           {list && !list.why && list.bots.length === 0 && <p className="px-2 py-1.5 text-[12px] text-muted">No bot you can ask on this change.</p>}
           {list && list.bots.length > 0 && (
