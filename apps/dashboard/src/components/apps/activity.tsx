@@ -191,6 +191,8 @@ export function describe(e: AppEvent, all = false): string {
       return d.outcome === "put_back"
         ? `put back what copy ${String(d.copy ?? "")}'s stopped cutover had stopped; it follows its source again`
         : `${d.outcome === "redeployed" ? "finished" : "couldn't finish"} copy ${String(d.copy ?? "")}'s stopped cutover onto postgres ${String(d.database ?? "")}: ${String(d.said ?? "")}`;
+    case "data.link_stopped":
+      return `stopped a link to saved query ${String(d.name ?? "")}: its maker ${String(d.maker ?? "")} can no longer ${d.why === "database" ? `read postgres ${String(d.database ?? "")}` : "make links to it"}`;
     case "data.copy_slot_left":
       return `couldn't drop copy ${String(d.copy ?? "")}'s slot on its source: run ${String(d.sql ?? "")} there`;
     case "volume.backup_failed":

@@ -1537,6 +1537,9 @@ export interface QueryLink {
   max_age: number;
   /** When the result its last read answered in place of an error (the database waking, a 429) was read; null when its last read was fresh. */
   stale_from: number | null;
+  /** Since when it reads for nobody because its maker can't any more (null while it reads), and why: `service`, they may no longer make links to the query; `database`, they may no longer read the linked Postgres. Its maker's told through the project's notifications (`data.link_stopped`). */
+  stopped_at: number | null;
+  stopped_reason: "service" | "database" | null;
   path?: string;
 }
 
@@ -2058,6 +2061,8 @@ export type NotifyEvent =
   | "data.copy_expiring"
   /** A followed copy's end keeps failing to drop the source's slot (data.sql: what to run there). */
   | "data.copy_slot_left"
+  /** A saved query's link stopped reading because its maker can't any more (data: link, saved, name, maker, why, database), once a day a link. */
+  | "data.link_stopped"
   | "check.down"
   | "check.slow"
   | "heartbeat.missed"
@@ -2528,7 +2533,7 @@ export const appsApi = {
   templateQuery: (id: string, e: string, ask: QueryAsk, limit?: number) => call<TemplateQuery>("POST", `${env(id, e)}/template/query`, { ...ask, limit }),
   /** `source`: a linked roll Postgres' (`pg:<ref>`), else the template database's. */
   savedQueries: (id: string, e: string, source?: `pg:${string}`) => call<SavedQuery[]>("GET", `${env(id, e)}/template/queries${qs({ source })}`),
-  /** Your own last 50 runs there on `source`, newest first (400 for a caller that's no person). */
+  /** Your own last 50 runs there on `source`, newest first (403 `not_a_person` for a caller that's no person). */
   queryHistory: (id: string, e: string, source?: `pg:${string}`) => call<QueryRun[]>("GET", `${env(id, e)}/template/history${qs({ source })}`),
   clearQueryHistory: (id: string, e: string, source?: `pg:${string}`) => call<{ deleted: number }>("DELETE", `${env(id, e)}/template/history${qs({ source })}`),
   saveQuery: (id: string, e: string, name: string, query: string, source?: `pg:${string}`) => call<SavedQuery>("POST", `${env(id, e)}/template/queries`, { name, query, source }),
