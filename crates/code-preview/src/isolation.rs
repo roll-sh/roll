@@ -72,6 +72,30 @@ pub struct Job {
     /// A preview's `build`: once it exits 0 its files may be kept ([`Isolation::keep_build`]), so
     /// what it ran in has to last until then.
     pub keep: bool,
+    /// Its image is the service's own, built from its repo's Dockerfile
+    /// ([`Isolation::build_image`]): it runs in the image's working directory, with the image's
+    /// own command when `run` is empty (else `sh -c <run>`), and no cache is mounted in it.
+    pub own_image: bool,
+}
+
+/// A repo's own Dockerfile built into the kept build `of` ([`Isolation::build_image`]). Nothing of
+/// the preview's environment is in it: the build gets no variable, secret or SSH agent.
+pub struct ImageBuild<'a> {
+    pub of: &'a BuildRef,
+    /// The build's context: the caller's own copy of the service's folder, never a leased tree
+    /// (the build reads it for as long as it runs).
+    pub context: &'a Path,
+    /// The Dockerfile to build, already checked and rewritten by the caller (outside `context`).
+    pub dockerfile: &'a Path,
+    /// roll's own build arguments, by name: a value goes in the build tool's environment, never
+    /// on its command line.
+    pub args: &'a [(String, String)],
+    /// Its preview's code has no route out (a network of its own): its steps get no network.
+    pub closed: bool,
+    /// How long the build may run once it has started.
+    pub timeout: Duration,
+    /// The largest image it may leave: a larger one isn't kept.
+    pub max_bytes: u64,
 }
 
 /// A job's own network ([`Job::network`]).
@@ -249,6 +273,19 @@ pub trait Isolation: Send + Sync {
     /// Whether it keeps a build of `of`.
     async fn has_build(&self, _of: &BuildRef) -> bool {
         false
+    }
+    /// Whether it builds a repo's own Dockerfile ([`Isolation::build_image`]): Docker does, on its
+    /// host; Fargate runs images and can't build one.
+    fn builds_images(&self) -> bool {
+        false
+    }
+    /// Build `b`'s Dockerfile and keep the image as the build `b.of`, as [`Isolation::keep_build`]
+    /// keeps one (the same name, labels and eviction), its output going into `tail`: the build
+    /// tool's exit code (0: built and kept). Base images are always resolved at their registry,
+    /// never from this host's own images (another preview's kept build is never a base). Dropping
+    /// this stops the build.
+    async fn build_image(&self, _b: &ImageBuild<'_>, _tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32> {
+        anyhow::bail!("{} builds no image", self.name())
     }
     /// Make a job's container from the build of `from` it keeps, as [`Isolation::prepare`] does
     /// but with no tree copied in (the build holds it, and what `build` made of it).

@@ -14,7 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
-use code_preview::isolation::{BuildRef, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
+use code_preview::isolation::{BuildRef, ImageBuild, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
 use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -34,6 +34,13 @@ pub trait Trees: Send + Sync {
     /// be a real folder of the tree first ([`code_preview::config::dir_in`]): its error fails the
     /// start.
     async fn prepare(&self, iso: &dyn Isolation, job: &Job, repo: &str, revision: &str, dir: Option<&str>) -> anyhow::Result<()>;
+    /// A copy of the service's folder (`dir`; the whole tree without one) at `revision` made in
+    /// `into`, as the context its `dockerfile` is built with, and that Dockerfile's text. The
+    /// file is checked to be a real one of the tree first
+    /// ([`code_preview::config::dockerfile_in`]); the tree is leased only while it's copied.
+    async fn context(&self, _repo: &str, _revision: &str, _dir: Option<&str>, _dockerfile: &str, _into: &std::path::Path) -> anyhow::Result<String> {
+        anyhow::bail!("no trees to build a Dockerfile from here")
+    }
     /// Run a check-like job on a revision's tree (seeds): a pooled work tree, leased while the
     /// job's container is made.
     /// On `network` (the preview's own) when one is given; its whole output to `watch` as it
@@ -133,6 +140,9 @@ pub struct RuntimeConfig {
     /// keeps them (a node's images on Docker, the deployment's bundles on Fargate): the oldest go
     /// past it.
     pub images_max_bytes: u64,
+    /// The largest image a service's own Dockerfile may build (never more than
+    /// `images_max_bytes`): a larger one isn't kept, and its start fails saying so.
+    pub dockerfile_image_max_bytes: u64,
 }
 
 /// Previews' range by default: `10.253.0.0/16`, 1,024 previews' networks on a node (Postgres takes
@@ -216,6 +226,7 @@ impl Default for RuntimeConfig {
             networks: NETWORKS,
             build_timeout: Duration::from_secs(3600),
             images_max_bytes: 20 << 30,
+            dockerfile_image_max_bytes: 8 << 30,
         }
     }
 }
@@ -287,6 +298,20 @@ const BROWSERS_RETRY: Duration = Duration::from_secs(3600);
 /// A repo's cache volume.
 pub fn cache_name(repo: &str) -> String {
     format!("roll-previews-cache-{}", crate::label_part(repo, 40))
+}
+
+/// Whose a Dockerfile build's cache mounts and cached layers are (BuildKit's are its daemon's,
+/// every project's on the node): a repo's trusted previews share them, and a fork's preview
+/// (`fork`, its id) has its own, so code from outside the repo never leaves a layer or a cached
+/// file that another build starts from.
+fn image_cache_ns(project: &str, repo: &str, fork: Option<&str>) -> String {
+    use roll_crypto::sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    for part in [project, repo, fork.unwrap_or("")] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    format!("rp{}", hex::encode(&h.finalize()[..12]))
 }
 
 /// The longest line [`Runtime::timed_lines`] keeps (bytes of its text; a stamp is ~31 more).
@@ -828,13 +853,18 @@ impl Runtime {
         let late = || anyhow::anyhow!("didn't answer within {}s", self.cfg.start_timeout.as_secs());
         let mut by = tokio::time::Instant::now() + self.cfg.start_timeout;
         let (t, mut job) = tokio::time::timeout_at(by, self.start_job(preview, service, live)).await.map_err(|_| late())??;
-        let image = match t.spec.build.clone() {
-            Some(build) => {
+        let image = match (t.spec.dockerfile.clone(), t.spec.build.clone()) {
+            (Some(file), _) => {
+                let image = self.built_image(preview, service, live, &t, &file, stops).await?;
+                by = tokio::time::Instant::now() + self.cfg.start_timeout;
+                Some(image)
+            }
+            (None, Some(build)) => {
                 let image = self.built(preview, service, live, &t, &mut job, &build, stops).await?;
                 by = tokio::time::Instant::now() + self.cfg.start_timeout;
                 image
             }
-            None => None,
+            (None, None) => None,
         };
         tokio::time::timeout_at(by, self.run_container(preview, service, live, &t, job, image, stops)).await.map_err(|_| late())?
     }
@@ -854,7 +884,12 @@ impl Runtime {
             kind: JobKind::Preview,
             name: name.clone(),
             image: t.spec.image.clone(),
-            run: code_preview::config::in_dir(t.spec.dir.as_deref(), &t.spec.run),
+            // An image built from the repo's own Dockerfile runs where the image says (`dir` is
+            // where its build's context was), with its own command unless the service has `run`.
+            run: match t.spec.dockerfile {
+                Some(_) => t.spec.run.clone(),
+                None => code_preview::config::in_dir(t.spec.dir.as_deref(), &t.spec.run),
+            },
             env: env.into_iter().map(|(k, v)| (k, reach(&v))).collect(),
             memory_mb: t.spec.memory_mb,
             cpus: t.spec.cpus,
@@ -870,6 +905,7 @@ impl Runtime {
             network: if t.egress == crate::settings::EgressRule::Roll && self.iso.name() == "docker" { Some(preview_network(preview, self.cfg.networks).await?) } else { None },
             hardened: false,
             keep: false,
+            own_image: t.spec.dockerfile.is_some(),
         };
         // Hosts outside roll it may still reach: through the preview's egress proxy, the one way
         // out of its network (code that ignores the variables still can't get out).
@@ -1090,6 +1126,105 @@ impl Runtime {
         };
         let out = tail.lock().text();
         (ran, out)
+    }
+
+    /// The image a start of a service with `dockerfile` runs from, built first when it isn't kept
+    /// yet, one build at a time per [`BuildRef`] as [`Runtime::built`]'s are. There's nothing to
+    /// fall back to: where no image can be built (Fargate) or this one can't, the start fails
+    /// with the reason, the first said once in the preview's activity.
+    async fn built_image(&self, preview: &str, service: &str, live: &Live, t: &Target, file: &str, stops: u64) -> anyhow::Result<Built> {
+        let of = build_ref(preview, service, &t.revision);
+        if !self.iso.builds_images() {
+            let why = "this runtime runs images and can't build one from a Dockerfile (roll.toml: image, build and run instead, or a roll apps service)";
+            if self.told_rebuilds.lock().insert((preview.to_string(), of.service.clone(), why.to_string())) {
+                let _ = self.store.log(preview, &format!("{} doesn't start: {why}", of.service));
+            }
+            anyhow::bail!("{why}");
+        }
+        let one = self.builds.lock().entry(of.clone()).or_default().clone();
+        let made = {
+            let _turn = one.lock().await;
+            match self.iso.has_build(&of).await {
+                true => Ok(false),
+                false => self.build_dockerfile(preview, live, t, file, &of, stops).await.map(|()| true),
+            }
+        };
+        drop(one);
+        self.builds.lock().retain(|_, l| Arc::strong_count(l) > 1);
+        Ok(Built { of, new: made? })
+    }
+
+    /// Build the service's own Dockerfile into the build `of`, under a build's rules: its output
+    /// is the preview's `build:<service>` job at the head the start was at (kept and masked as a
+    /// build's), its time counted as a job's, within [`RuntimeConfig::build_timeout`]. A build
+    /// that fails, runs out of time or leaves too large an image fails the start.
+    async fn build_dockerfile(&self, preview: &str, live: &Live, t: &Target, file: &str, of: &BuildRef, stops: u64) -> anyhow::Result<()> {
+        let engine = self.engine()?;
+        let base = of.service.as_str();
+        let head = live.head.lock().clone().unwrap_or_else(|| t.revision.clone());
+        let short: String = t.revision.strip_prefix("cs_").unwrap_or(&t.revision).chars().take(10).collect();
+        let _ = self.store.log(preview, &format!("building {base} at {short}: {file}"));
+        let (kept, watch) = engine.build_started(preview, base);
+        let started = Instant::now();
+        let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(64 << 10).watching(Some(watch))));
+        let ran = self.dockerfile_built(preview, t, file, of, tail.clone(), live, stops).await;
+        if let Err(e) = self.store.add_run_usage(preview, t.spec.memory_mb as f64 / 1024.0, started.elapsed().as_millis() as i64) {
+            warn!(%preview, error = %e, "previews: a build's cost");
+        }
+        let out = tail.lock().text();
+        engine.build_ended(preview, base, &head, &kept, matches!(ran, Ok(0)), &out).await;
+        let tail = last_lines(&out, 30);
+        match ran {
+            Ok(0) => Ok(()),
+            Ok(code) => anyhow::bail!("the build failed with exit code {code}\n\n{tail}"),
+            Err(e) if tail.is_empty() => Err(e.context("the build")),
+            Err(e) => Err(anyhow::anyhow!("the build: {e:#}\n\n{tail}")),
+        }
+    }
+
+    /// The Dockerfile checked, then built from a copy of its folder: the build tool's exit code.
+    /// What the file would have BuildKit fetch or pull by itself is refused first, as roll apps
+    /// refuses it ([`apps_build::check_fetches`], [`apps_build::check_base`]), and its cache
+    /// mounts and layers are kept its repo's own ([`apps_build::isolate_caches`]): a fork's are
+    /// its preview's alone.
+    #[allow(clippy::too_many_arguments)]
+    async fn dockerfile_built(&self, preview: &str, t: &Target, file: &str, of: &BuildRef, tail: Arc<Mutex<code_preview::docker::Tail>>, live: &Live, stops: u64) -> anyhow::Result<i32> {
+        use anyhow::Context as _;
+        let scratch = tempfile::Builder::new().prefix("roll-previews-image-").tempdir().context("a directory for the build's context")?;
+        let context = scratch.path().join("context");
+        let text = self.trees.context(&t.repo, &t.revision, t.spec.dir.as_deref(), file, &context).await?;
+        apps_build::check_fetches(&text).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+        for image in apps_build::build_images(&text) {
+            apps_build::check_base(file, &image).map_err(anyhow::Error::msg)?;
+            let name = image.split('@').next().unwrap_or(&image).rsplit('/').next().unwrap_or(&image).to_ascii_lowercase();
+            anyhow::ensure!(!name.starts_with("roll-previews-"), "{file}: {image} is one of roll previews' own images, never a base");
+        }
+        let ns = image_cache_ns(&t.project, &t.repo, t.untrusted.then_some(preview));
+        let dockerfile = scratch.path().join("Dockerfile");
+        std::fs::write(&dockerfile, apps_build::isolate_caches(text.as_bytes(), &ns)).context("writing the build's Dockerfile")?;
+        let args = [(apps_build::LAYERS_ARG.to_string(), ns)];
+        let b = ImageBuild {
+            of,
+            context: &context,
+            dockerfile: &dockerfile,
+            args: &args,
+            closed: t.egress == crate::settings::EgressRule::Roll,
+            timeout: self.cfg.build_timeout,
+            max_bytes: self.cfg.dockerfile_image_max_bytes.min(self.cfg.images_max_bytes),
+        };
+        let build = self.iso.build_image(&b, tail);
+        tokio::pin!(build);
+        loop {
+            tokio::select! {
+                code = &mut build => break code,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    // A stop (a sleep, a new deploy) isn't held behind a whole build.
+                    if live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
+                        anyhow::bail!("stopped while building");
+                    }
+                }
+            }
+        }
     }
 
     /// A preview's kept builds, all of them or one service's (it went, or the preview moved

@@ -2,7 +2,7 @@
 //! previews as containers on this host (one node and development; the fleet uses
 //! [`crate::fargate`]).
 
-use crate::isolation::{BuildRef, Couldnt, Isolation, Job, Keeps, KeptBuild, Kind};
+use crate::isolation::{BuildRef, Couldnt, ImageBuild, Isolation, Job, Keeps, KeptBuild, Kind};
 use code_control::About;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -382,7 +382,8 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
     if pull {
         ensure_image(&job.image).await?;
     }
-    let workdir = job.kind.workdir();
+    // Where the tree is; an image built from the repo's own Dockerfile keeps its own.
+    let workdir: Vec<String> = if job.own_image { Vec::new() } else { vec!["--workdir".into(), job.kind.workdir().into()] };
     let mut args: Vec<String> = vec!["create".into(), "--name".into(), job.name.clone(), "--label".into(), format!("{LABEL}={}", job.kind.as_str())];
     if !pull {
         args.extend(["--pull".into(), "never".into()]);
@@ -405,29 +406,21 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
         // network's own names, and an outside name (`<secret>.attacker.example`) is never
         // forwarded anywhere it could be read, whatever the Docker version (from 26 Docker
         // doesn't forward from an internal network; before, it did, from the host).
-        Some(n) => args.extend([
-            "--network".into(),
-            n.name.clone(),
-            "--dns".into(),
-            "192.0.2.1".into(),
-            "--workdir".into(),
-            workdir.into(),
-            "--add-host".into(),
-            format!("host.docker.internal:{}", n.gateway),
-        ]),
+        Some(n) => args.extend(["--network".into(), n.name.clone(), "--dns".into(), "192.0.2.1".into(), "--add-host".into(), format!("host.docker.internal:{}", n.gateway)]),
         None => {
             if let (Kind::Preview, Some(port)) = (job.kind, job.port) {
                 args.extend(["--publish".into(), format!("127.0.0.1::{port}")]);
             }
-            args.extend(["--workdir".into(), workdir.into(), "--add-host".into(), "host.docker.internal:host-gateway".into()]);
+            args.extend(["--add-host".into(), "host.docker.internal:host-gateway".into()]);
         }
     }
+    args.extend(workdir);
     if job.hardened {
         args.extend(Hardening::current().args(job.network.is_none()).await?);
     }
     args.extend(limits(job.memory_mb, job.cpus));
     let mut env: Vec<(String, String)> = Vec::new();
-    if let Some(cache) = &job.cache {
+    if let Some(cache) = job.cache.as_ref().filter(|_| !job.own_image) {
         ensure_cache(cache).await?;
         args.extend(["--volume".into(), format!("{cache}:{}", crate::isolation::CACHE_DIR)]);
         // The cache's variables first: the job's own env wins.
@@ -449,7 +442,12 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
         args.push("--env".into());
         args.push(k.clone());
     }
-    args.extend(["--entrypoint".into(), "sh".into(), job.image.clone(), "-c".into(), job.run.clone()]);
+    if job.own_image && job.run.trim().is_empty() {
+        // The image's own ENTRYPOINT and CMD.
+        args.push(job.image.clone());
+    } else {
+        args.extend(["--entrypoint".into(), "sh".into(), job.image.clone(), "-c".into(), job.run.clone()]);
+    }
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     // The name can still be taken by a container whose removal is under way (a stop just
     // before this start: `rm -f` returns while Docker is still removing it): removed again
@@ -530,6 +528,37 @@ pub fn build_image(of: &BuildRef) -> String {
     format!("roll-previews-build-{}-{}:{}", name_part(&of.change, 40), name_part(&of.service, 40), if tag.is_empty() { "none".into() } else { tag })
 }
 
+/// What `docker build` reads of this process's environment: where the daemon is and how to reach
+/// it, nothing else (roll's own variables never reach a build).
+const BUILD_CLI_ENV: [&str; 8] = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "XDG_RUNTIME_DIR"];
+
+/// Dockerfile builds at once on this host. BuildKit's steps are the daemon's, not a container of
+/// the service's size: a burst of pushes queues instead of taking the node.
+static IMAGE_BUILDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// `from` copied into `to` (made here) as a Dockerfile build's context: folders, regular files
+/// (with their modes) and links as links, never followed. A pushed tree is hostile, and a link
+/// followed here would put a file of the host in the context.
+pub fn copy_context(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    let mut dirs = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((src, dst)) = dirs.pop() {
+        for entry in std::fs::read_dir(&src)? {
+            let entry = entry?;
+            let (kind, at) = (entry.file_type()?, dst.join(entry.file_name()));
+            if kind.is_symlink() {
+                std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &at)?;
+            } else if kind.is_dir() {
+                std::fs::create_dir(&at)?;
+                dirs.push((entry.path(), at));
+            } else if kind.is_file() {
+                std::fs::copy(entry.path(), &at)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Containers on this host through the `docker` CLI. A tree is copied in (`docker cp`, never
 /// bind-mounted, so a run can't write to the host and leaves nothing root-owned behind); data
 /// URLs on loopback are rewritten to `host.docker.internal`.
@@ -597,13 +626,13 @@ impl Isolation for Docker {
         if ids.is_empty() {
             return Vec::new();
         }
-        let mut argv = vec!["image", "inspect", "--format", "{{.Id}} {{json .RepoTags}} {{json .Config.Labels}}"];
+        let mut argv = vec!["image", "inspect", "--format", "{{.Id}} {{.Size}} {{json .RepoTags}} {{json .Config.Labels}}"];
         argv.extend(&ids);
         let Ok(out) = docker(&argv).await else { return Vec::new() };
         out.lines()
             .filter_map(|l| {
-                let mut parts = l.splitn(3, ' ');
-                let (id, names, labels) = (parts.next()?, parts.next()?, parts.next()?);
+                let mut parts = l.splitn(4, ' ');
+                let (id, size, names, labels) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
                 let names: Vec<String> = serde_json::from_str::<Option<_>>(names).ok().flatten().unwrap_or_default();
                 let labels: std::collections::BTreeMap<String, String> = serde_json::from_str::<Option<_>>(labels).ok().flatten().unwrap_or_default();
                 let of = |k: &str| labels.get(&build_label(k)).cloned().unwrap_or_default();
@@ -612,7 +641,9 @@ impl Isolation for Docker {
                     of: BuildRef { change: of("change"), service: of("service"), revision: of("revision") },
                     // No name left: a later image of the same name replaced it.
                     current: !names.is_empty(),
-                    bytes: of("bytes").parse().unwrap_or(0),
+                    // What a build added to its base image; an image built from a Dockerfile
+                    // counts whole (which of its layers another image shares isn't known).
+                    bytes: of("bytes").parse().unwrap_or_else(|_| size.parse().unwrap_or(0)),
                     made_ms: of("made").parse().unwrap_or(0),
                 })
             })
@@ -622,6 +653,73 @@ impl Isolation for Docker {
     async fn remove_build(&self, id: &str) -> bool {
         // Never forced: an image a container still uses stays.
         docker(&["image", "rm", id]).await.is_ok()
+    }
+
+    fn builds_images(&self) -> bool {
+        true
+    }
+
+    /// `docker build` with BuildKit: the context sent to the daemon (a copy, nothing mounted), no
+    /// secret, SSH agent or entitlement (`RUN --network=host` and `--security=insecure` are
+    /// refused), every base image pulled from its registry (`--pull`: a local image, another
+    /// preview's build, is never a base).
+    async fn build_image(&self, b: &ImageBuild<'_>, tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32> {
+        let _slot = match IMAGE_BUILDS.try_acquire() {
+            Ok(s) => s,
+            Err(_) => {
+                tail.lock().push(b"waiting for another image build on this node to finish\n");
+                IMAGE_BUILDS.acquire().await?
+            }
+        };
+        let image = build_image(b.of);
+        let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        // Said on the command line, so they win over the Dockerfile's own and its bases' labels.
+        // `bytes` isn't a number: the image counts whole ([`Isolation::builds`]).
+        let mut labels = vec![
+            format!("{LABEL}={BUILD_KIND}"),
+            format!("{}={}", build_label("change"), b.of.change),
+            format!("{}={}", build_label("service"), b.of.service),
+            format!("{}={}", build_label("revision"), b.of.revision),
+            format!("{}={made}", build_label("made")),
+            format!("{}=image", build_label("bytes")),
+        ];
+        labels.extend(home_label());
+        let mut cmd = Command::new("docker");
+        cmd.env_clear();
+        for k in BUILD_CLI_ENV {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        cmd.env("DOCKER_BUILDKIT", "1").env("BUILDX_NO_DEFAULT_ATTESTATIONS", "1");
+        cmd.args(["build", "--progress", "plain", "--pull", "--network", if b.closed { "none" } else { "default" }, "--tag", &image, "--file"]).arg(b.dockerfile);
+        for l in &labels {
+            cmd.args(["--label", l]);
+        }
+        // `--build-arg K` (no `=`) reads the value from the CLI's environment.
+        for (k, v) in b.args {
+            cmd.env(k, v).args(["--build-arg", k]);
+        }
+        let mut child = cmd.arg(b.context).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().context("running docker build")?;
+        let out = tokio::spawn(drain(child.stdout.take().expect("piped"), tail.clone()));
+        let err = tokio::spawn(drain(child.stderr.take().expect("piped"), tail));
+        let status = match tokio::time::timeout(b.timeout, child.wait()).await {
+            Ok(s) => s?,
+            Err(_) => {
+                let _ = child.kill().await;
+                bail!("it didn't finish within {}s", b.timeout.as_secs());
+            }
+        };
+        let _ = (out.await, err.await);
+        if !status.success() {
+            return Ok(status.code().unwrap_or(-1));
+        }
+        let bytes: u64 = docker(&["image", "inspect", "--format", "{{.Size}}", &image]).await?.trim().parse().context("the built image's size")?;
+        if bytes > b.max_bytes {
+            let _ = docker(&["image", "rm", &image]).await;
+            bail!("its image is {} MiB, more than a preview's image may be ({} MiB)", bytes >> 20, b.max_bytes >> 20);
+        }
+        Ok(0)
     }
 
     async fn attach(&self, name: &str, tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32> {

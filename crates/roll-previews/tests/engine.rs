@@ -5506,7 +5506,13 @@ struct Builder {
     /// Containers made from a kept build: (the build, command).
     created: parking_lot::Mutex<Vec<(code_preview::BuildRef, String)>>,
     images: parking_lot::Mutex<Vec<code_preview::KeptBuild>>,
-    /// Keeps only the working directory's files, as Fargate does (else an image, as Docker).
+    /// Dockerfiles built into an image: (the build, the Dockerfile it was given, its build
+    /// arguments' names, whether its steps had no network).
+    image_builds: parking_lot::Mutex<Vec<(code_preview::BuildRef, String, Vec<String>, bool)>>,
+    /// Containers made to run a Dockerfile's image (its own command and directory).
+    own_images: parking_lot::Mutex<Vec<String>>,
+    /// Keeps only the working directory's files and builds no image, as Fargate does (else an
+    /// image, as Docker).
     tree_only: std::sync::atomic::AtomicBool,
     /// A build that succeeds can't be kept, for what it left.
     unkeepable: std::sync::atomic::AtomicBool,
@@ -5564,7 +5570,21 @@ impl code_preview::Isolation for Builder {
     }
     async fn create(&self, job: &code_preview::Job, from: &code_preview::BuildRef) -> anyhow::Result<()> {
         self.created.lock().push((from.clone(), job.run.clone()));
+        if job.own_image {
+            self.own_images.lock().push(job.name.clone());
+        }
         Ok(())
+    }
+    fn builds_images(&self) -> bool {
+        !self.tree_only.load(Ordering::SeqCst)
+    }
+    async fn build_image(&self, b: &code_preview::ImageBuild<'_>, tail: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+        tail.lock().push(b"#1 building\n");
+        let given = std::fs::read_to_string(b.dockerfile)?;
+        anyhow::ensure!(b.context.is_dir(), "a context of its own");
+        self.image_builds.lock().push((b.of.clone(), given, b.args.iter().map(|(k, _)| k.clone()).collect(), b.closed));
+        self.keep_build("", b.of).await?;
+        Ok(0)
     }
     async fn builds(&self, change: Option<&str>) -> Vec<code_preview::KeptBuild> {
         self.images.lock().iter().filter(|i| change.is_none_or(|c| i.of.change == c)).cloned().collect()
@@ -5586,6 +5606,10 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
         async fn prepare(&self, iso: &dyn code_preview::Isolation, job: &code_preview::Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
             iso.prepare(job, std::path::Path::new("/nonexistent")).await
         }
+        async fn context(&self, _: &str, _: &str, _: Option<&str>, _: &str, into: &std::path::Path) -> anyhow::Result<String> {
+            std::fs::create_dir_all(into)?;
+            Ok("FROM node:22\nCOPY . .\nRUN --mount=type=cache,target=/root/.npm npm ci\nCMD [\"node\", \"app.js\"]\n".into())
+        }
         async fn run(&self, _: &Arc<dyn code_preview::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
             anyhow::bail!("not in this test")
         }
@@ -5598,7 +5622,7 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
         }
     });
-    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
+    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), image_builds: Default::default(), own_images: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
     let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees), e.engine.store.clone());
     rt.attach(&e.engine);
     (rt, iso)
@@ -5624,6 +5648,74 @@ async fn a_build_runs_once_per_revision_and_starts_run_only_run() {
     assert_eq!(*iso.created.lock(), [(image.clone(), "node app.js".to_string()), (image.clone(), "node app.js".to_string())], "both starts ran only run, from the build");
     let (kept, lines) = e.engine.kept_lines(&p.id, p.build(), None, "build:web").unwrap();
     assert!(kept.ok && lines == ["installing"], "{kept:?} {lines:?}");
+}
+
+/// With `dockerfile`, a revision's image is built once from the repo's own Dockerfile and kept as
+/// a build is: every later start of it (a wake after a sleep) runs the image's own command from
+/// it, with no tree copied into a container. The build gets no variable of the preview's, only
+/// roll's own argument that keeps its layers and cache mounts its repo's; its output is the
+/// head's `build:<service>` job. A fork's Dockerfile isn't built before its head is approved to
+/// run, and then with layers and caches of its own.
+#[tokio::test]
+async fn a_dockerfile_is_built_once_per_revision_and_starts_run_from_its_image() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
+    *e.code.dockerfile.lock() = Some("Dockerfile".into());
+    e.code.open(change("chg_df", 7));
+    e.code.open(ChangeInfo { trusted: false, ..change("chg_dfork", 8) });
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_df").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    rt.wake(&p.id, "web").await.unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let image = roll_previews::runtime::build_ref(&p.id, "web", "cs_7a");
+    let built = iso.image_builds.lock().clone();
+    assert_eq!(built.iter().map(|b| &b.0).collect::<Vec<_>>(), [&image], "built once");
+    let (_, given, args, closed) = &built[0];
+    assert_eq!((args.as_slice(), *closed), (&["ROLL_LAYERS".to_string()][..], false), "no variable of the preview's is a build argument");
+    assert!(given.contains("ARG ROLL_LAYERS") && given.contains("target=/root/.npm,id=rp") && !given.contains("sk_test_51Hx9"), "its layers and cache mounts are its repo's own: {given}");
+    assert!(iso.prepared.lock().is_empty(), "no tree goes into a container");
+    assert_eq!(*iso.created.lock(), [(image.clone(), String::new()), (image, String::new())], "both starts ran the image's own command, from the build");
+    assert_eq!(iso.own_images.lock().len(), 2);
+    let (kept, lines) = e.engine.kept_lines(&p.id, p.build(), None, "build:web").unwrap();
+    assert!(kept.ok && lines == ["#1 building"], "{kept:?} {lines:?}");
+
+    // A fork's Dockerfile: nothing is built until a writer approves its head.
+    let fork = e.engine.store.row_by_change("chg_dfork").unwrap().unwrap();
+    let err = rt.wake(&fork.id, "web").await.unwrap_err().to_string();
+    assert!(err.contains("awaiting_approval") || err.contains("approve"), "{err}");
+    assert_eq!(iso.image_builds.lock().len(), 1, "an unapproved head's Dockerfile is never built");
+    e.code.edit("chg_dfork", |c| c.approved = true);
+    e.engine.pass().await.unwrap();
+    rt.wake(&fork.id, "web").await.unwrap();
+    let built = iso.image_builds.lock().clone();
+    assert_eq!(built.len(), 2);
+    let ns = |text: &str| text.split(",id=").nth(1).and_then(|r| r.split('-').next()).map(str::to_string);
+    assert!(ns(&built[1].1).is_some() && ns(&built[1].1) != ns(&built[0].1), "a fork's layers and cache mounts are its preview's alone");
+}
+
+/// Where no image can be built (Fargate runs images), a `dockerfile` service doesn't start and
+/// says why, once in the preview's activity: never a start from something else.
+#[tokio::test]
+async fn where_no_image_can_be_built_a_dockerfile_service_says_so_and_doesnt_start() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.dockerfile.lock() = Some("Dockerfile".into());
+    e.code.open(change("chg_dg", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_dg").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    iso.tree_only.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let err = rt.wake(&p.id, "web").await.unwrap_err().to_string();
+        assert!(err.contains("this runtime runs images and can't build one from a Dockerfile"), "{err}");
+    }
+    assert!(iso.image_builds.lock().is_empty() && iso.created.lock().is_empty() && iso.prepared.lock().is_empty(), "nothing built, nothing started");
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.contains("doesn't start")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("web doesn't start: this runtime runs images"), "{said:?}");
 }
 
 /// A build that fails fails the start: its output is kept (masked) as the head's `build:<service>`

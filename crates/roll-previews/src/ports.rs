@@ -410,6 +410,10 @@ pub struct ServiceSpec {
     /// `watch` already made relative to the repo's root). None: the root.
     pub dir: Option<String>,
     pub image: String,
+    /// The repo's own Dockerfile (`roll.toml` `dockerfile`, relative to `dir`), built once per
+    /// revision into the image its starts run from, instead of `image` and `build`: `image` is
+    /// empty then, and `run` may be (the image's own command).
+    pub dockerfile: Option<String>,
     /// Run once per revision, its result kept as an image a start runs `run` from (`roll.toml`
     /// `build`; [`crate::runtime::Runtime`]). None: `run` does everything at each start.
     pub build: Option<String>,
