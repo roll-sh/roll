@@ -226,7 +226,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         links: false,
         modern: false,
         toolsets: None,
-        readonly: false,
+        readonly: None,
         metadata: false,
         search: false,
         lockdown: false,
@@ -269,7 +269,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     }
     let person = ext.get::<roll_auth::SignedIn>();
     let (upstream, items, held) = offered(&m, &Wants::All, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, held, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
+    let ctx = Ctx { m, upstream, items, held, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -392,6 +392,29 @@ fn readonly(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<bool, String> 
     flag(uri, headers, "readonly", "x-mcp-readonly")
 }
 
+/// Why a connection lists and runs only read-only tools: its refusal names the cause, since only
+/// the connection's own ask goes away by connecting without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadOnly {
+    /// The connection asked (`?readonly=1`).
+    Asked,
+    /// The connection is metadata only (`?metadata=1`).
+    Metadata,
+    /// roll's policy holds every agent connection to reading (roll-access's `mcp_read_only`).
+    Policy,
+}
+
+impl ReadOnly {
+    /// The refusal of `tool`, which isn't read-only.
+    fn refusal(self, tool: &str) -> String {
+        match self {
+            ReadOnly::Asked => format!("{tool} isn't read-only, and this connection is (?readonly=1): connect without it to change things"),
+            ReadOnly::Metadata => format!("{tool} isn't read-only, and this connection is metadata only (?metadata=1): connect without it to change things"),
+            ReadOnly::Policy => format!("{tool} isn't read-only, and roll's policy holds every agent connection to reading (mcp_read_only): tell the user"),
+        }
+    }
+}
+
 /// An on/off switch of a connection, `?<key>=1|true` or its header: on when either asks; any other
 /// value, or the key spelled another way, is an error (a typo never turns a safeguard off).
 fn flag(uri: &axum::http::Uri, headers: &HeaderMap, key: &str, header: &str) -> Result<bool, String> {
@@ -443,7 +466,11 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         Err(e) => return http_error(StatusCode::BAD_REQUEST, &e),
     };
     // Metadata only is reading only, less what's stored.
-    let readonly = readonly || metadata;
+    let readonly = if readonly {
+        Some(ReadOnly::Asked)
+    } else {
+        metadata.then_some(ReadOnly::Metadata)
+    };
     let lockdown = match flag(&uri, &headers, "lockdown", "x-mcp-lockdown") {
         Ok(l) => l,
         Err(e) => return http_error(StatusCode::BAD_REQUEST, &e),
@@ -485,7 +512,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     let (lockdown, readonly) = match (&principal, &m.config.access) {
         (Principal::Grant(_), Some(a)) => {
             let p = a.policy_now();
-            (lockdown || p.mcp_lockdown, readonly || p.mcp_read_only)
+            (lockdown || p.mcp_lockdown, if p.mcp_read_only { Some(ReadOnly::Policy) } else { readonly })
         }
         _ => (lockdown, readonly),
     };
@@ -858,8 +885,8 @@ struct Ctx {
     modern: bool,
     /// The products whose tools are listed (`None`: every product's).
     toolsets: Option<Vec<String>>,
-    /// Only read-only tools are listed and run (`?readonly=1`).
-    readonly: bool,
+    /// Only read-only tools are listed and run, and why.
+    readonly: Option<ReadOnly>,
     /// No tool that answers stored data is listed or run (`?metadata=1`; read-only too).
     metadata: bool,
     /// `tools/list` answers the search and run tools instead of every tool (`?tools=search`).
@@ -1045,7 +1072,7 @@ impl Ctx {
             }
             out.push(std::borrow::Cow::Owned(listed));
         }
-        if self.readonly {
+        if self.readonly.is_some() {
             out.retain(|t| t["annotations"]["readOnlyHint"].as_bool() == Some(true));
         }
         if self.metadata {
@@ -1316,9 +1343,9 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                     rpc_error(id, modern::HEADER_MISMATCH, format!("Header mismatch: {why}"))
                 } else if ctx.metadata && tools::reads_data(&name) {
                     rpc_result(id, json!({ "content": [{ "type": "text", "text": format!("{name} answers stored data (rows, values, objects, logs), and this connection is metadata only (?metadata=1): plans, schemas, metrics and usage. Connect without it to read data.") }], "isError": true }))
-                } else if ctx.readonly && !tool_names(ctx).contains(&name) && tools::by_name(&name).is_none_or(|t| t.definition_ref()["annotations"]["readOnlyHint"] != true) {
+                } else if let Some(why) = ctx.readonly.filter(|_| !tool_names(ctx).contains(&name) && tools::by_name(&name).is_none_or(|t| t.definition_ref()["annotations"]["readOnlyHint"] != true)) {
                     // A read-only tool of roll's own that the rules hide isn't refused here: the gate says why.
-                    rpc_result(id, json!({ "content": [{ "type": "text", "text": format!("{name} isn't read-only, and this connection is (?readonly=1): connect without it to change things") }], "isError": true }))
+                    rpc_result(id, json!({ "content": [{ "type": "text", "text": why.refusal(&name) }], "isError": true }))
                 } else if ctx.pick.picks() && !ctx.pick.keeps(&name) {
                     rpc_result(id, json!({ "content": [{ "type": "text", "text": format!("{name} isn't on this connection (it picks its tools with tools= or drops some with exclude_tools=): connect with it listed") }], "isError": true }))
                 } else if let Some(r) = ask_for_missing(ctx, &name, &mut args, &params).await {
@@ -2922,6 +2949,12 @@ fn refused(called: &Called<'_>, status: StatusCode, body: Value) -> Value {
             "client_changed" => format!("{msg}. Reconnecting won't help: the user decides at that page"),
             "invalid_dpop_proof" => format!("{msg}. Send a fresh DPoP proof made with the token's key with every request"),
             _ => format!("{msg}: the token isn't valid any more (reconnect)"),
+        },
+        // A person's own call in their signed-in session: the page where they make it goes in the
+        // text (the gate's answer has it only in `url`; roll code's and secrets' have it in the text).
+        StatusCode::FORBIDDEN if code == "needs_session" => match body["url"].as_str().filter(|u| !msg.contains(u)) {
+            Some(url) => format!("not allowed: {msg}: {url}. Tell the user; it's theirs to do there"),
+            None => format!("not allowed: {msg}. Tell the user; it's theirs to do there"),
         },
         // Where the person can allow it, when roll says (the token's page, the rule proposed).
         // And what the agent can ask for itself, for a while (an access request).

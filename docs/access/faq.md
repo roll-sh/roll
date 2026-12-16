@@ -134,7 +134,7 @@ An agent that read text from outside roll tried a delete (or another action the 
 > <what> needs your signed-in session
 
 Some things only a person signed in does, never a token. Open the `url` in the answer in your
-browser.
+browser. Through MCP, the text ends with that page and "Tell the user; it's theirs to do there".
 
 ### `over_quota`
 
@@ -251,6 +251,9 @@ These come back as a tool result with `isError`, not an HTTP error.
 | Text | Fix |
 | --- | --- |
 | <tool> isn't read-only, and this connection is (?readonly=1): connect without it to change things | Connect without `--readonly` ([Read-only](../mcp.md#read-only)). |
+| <tool> isn't read-only, and roll's policy holds every agent connection to reading (mcp_read_only): tell the user | The operator turned on `mcp_read_only` ([Read-only](../mcp.md#read-only)). Do it yourself, or ask the operator. |
+| not allowed: … is a person's own act: this token has no person behind it. Tell the user; … | `not_a_person`: the token was made by the operator, and a comment, reaction, star, follow or release watch is a person's. Do it yourself, or connect with your own token. |
+| not allowed: refused by roll's flow guard: … The hold ends an hour after the read (<time>) | On `/v1/code/mcp`: the agent read outside text and private data, then tried to send data out. Do it yourself, wait until that time, or connect the agent through `/v1/mcp` with a scoped token, where you can approve it ([Flow guard](../mcp.md#flow-guard)). |
 | <tool> answers stored data (rows, values, objects, logs), and this connection is metadata only (?metadata=1): … | Connect without `?metadata=1` ([Metadata only](../mcp.md#metadata-only)). |
 | <tool> isn't on this connection (it picks its tools with tools= or drops some with exclude_tools=): connect with it listed | Connect with that product in `--toolsets`, or without toolsets ([Toolsets](../mcp.md#toolsets)). |
 | <tool> changes things: run it with roll_run | Search mode: the agent called `roll_run_read` for a tool that changes things. It calls `roll_run` instead. |

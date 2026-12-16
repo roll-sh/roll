@@ -101,6 +101,6 @@ pub(crate) fn asks(code: &Code, tool: &str, method: &Method, path: &str, body: O
         (product, action)
     });
     p.agents_ask(product, action).then(|| {
-        format!("refused by roll's policy: {AGENTS_ASK_WHY} ({AGENTS_ASK}: {tool} needs {action} on {product}). roll code's MCP server has no approvals to wait on: tell the user, or connect through /v1/mcp with a scoped token, where a person can approve it")
+        format!("refused by roll's policy: {AGENTS_ASK_WHY} ({AGENTS_ASK}: {tool} needs {action} on {product}). roll code's MCP server has no approvals to wait on. Tell the user what you were about to do; they can do it themselves, or connect you through /v1/mcp with a scoped token, where they can approve it")
     })
 }
