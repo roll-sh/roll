@@ -2736,7 +2736,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   gaps, find and Viewed with it. The pages hand the viewer the old side's revision (`DiffAt.base`: a
   pull request's merge base, a changeset's parent, a compare's base).
 
-## The thirty-second review's fixes (#R32)
+## The thirty-second review's fixes (#2875)
 
 - SECURITY: changing a comment on a diff's lines (#2863) took its owner from the caller's
   `X-Roll-Agent` header, which names an agent to post as: a reader of a public repo could rewrite
