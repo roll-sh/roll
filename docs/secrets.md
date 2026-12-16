@@ -864,12 +864,12 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   (`cert.pem`, `key.pem`, `chain.pem`), its key made in the pod, the certificate renewed before it
   ends (`--cert`, ["A local agent"](#a-local-agent)). Three files of the pod's 32, eight
   certificates at most; a `NAME` another file has is denied. The names are checked against the
-  CA's policy by roll, so a name outside it stops the agent at start, naming it. Signing takes
-  `write` on the whole project ([Certificates](#certificates)), so the identity the pod names needs
-  a rule with `write` and every environment, which also lets the pod write the project's values
-  (["A local agent"](#a-local-agent) says how to keep that narrow: a pod of its own, or a sidecar
-  you write, for the certificates). Needs an agent image with `--cert` (this release's
-  or later).
+  CA's policy by roll, so a name outside it stops the agent at start, naming it. Give the identity
+  the pod names the CA (`roll secrets identities add … --for-env production --action read --action
+  reveal --sign-ca mesh`, ["A login kept for certificates"](#certificates)): every pod gets a login
+  that signs under that CA and reads its values, and writes no value. Not `write`: it would let
+  every pod with the annotation overwrite the environment's values. Needs an agent image with
+  `--cert` (this release's or later).
 - **Init mode** (`mode: init`), as Vault's `agent-pre-populate-only`, for jobs and batch pods that
   read their files once: the agent is a plain init container (no `restartPolicy: Always`, no probe),
   the first one, running `roll secrets agent --once` with the pod's `write`, templates and
@@ -1128,18 +1128,15 @@ to install. An app moves between it and the Lambda extension unchanged:
   issues before it answers. `--on-render` runs after a renewal (never after the first issue into an
   empty directory) with `ROLL_RENDERED` naming the three. Eight at most, each counting as three files toward the
   32 of `--write` and `--render`; each needs a directory no other flag writes in.
-  **Who may sign.** `…/sign` asks what linking the CA asks, of the agent's own login: `write` on
-  the whole project (a certificate for `api.svc.internal` is good wherever that name is served),
-  or, for a CA that lists `environments` (`roll secrets cas add … --environment production`),
-  `write` on the agent's own environment (`-e`), which it signs for, when the CA lists it (one the
-  CA doesn't list stops the agent at start, naming the CA's). Give the CA the environment its
-  services run in, and the agent an identity whose rule is `write` on that one environment (`roll
-  secrets identities add … --for-env production --action read --action reveal --action write`, the
-  `read` for finding the CA by its name): it signs, and writes no other environment's values. Without `environments` on the
-  CA, that takes `write` on every environment, which also lets the login write every environment's
-  values; where that's too much, run a second agent for the certificates alone as an identity of
-  its own (no `--for-env`, `--action read --action write`: nothing revealed), beside the one that
-  reads values as a narrower one.
+  **Who may sign.** Give the agent's identity the CA (`--sign-ca`, ["A login kept for
+  certificates"](#certificates)): `roll secrets identities add … --for-env production --action
+  read --action reveal --sign-ca mesh` reads production's values and signs under `mesh`, and writes
+  no value anywhere. That's the login to use: `…/sign` also takes what linking the CA takes
+  (`write` on the whole project, or, for a CA that lists `environments`, `write` on the agent's own
+  environment, `-e`, when the CA lists it), but `write` also writes that environment's values. The
+  agent signs for its own environment (`-e`): one the CA lists, if it lists any (one it doesn't
+  stops the agent at start, naming the CA's). A login that only signs can't list the CAs: name the
+  CA by its `ca_…` id in `--cert` (`roll secrets cas ls` prints it).
 - **Once** (`--once`), for a Kubernetes init container ([the injector's init
   mode](#a-kubernetes-injector)), a job or a batch run: the agent writes every `--write`, `--render`
   and `--cert` file from one read, says so, and exits 0; anything it can't write (roll's refusal, a
@@ -4968,10 +4965,11 @@ TLS certificates for services (mTLS between them), with no CA to run.
   who may links the key again.
   Certificates are for servers and clients both (`serverAuth`, `clientAuth`; the key only signs),
   with a random 128-bit serial.
-- `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?, environment?}` (`write` on the project;
-  or, for a CA that lists `environments`, `write` on the one of them `environment` names, as
-  linking it there: one it doesn't list is a 400, and a CA that lists none takes the project's
-  whatever `environment` says; audited with the environment; `roll secrets cas sign NAME req.csr
+- `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?, environment?}` (`write` on the CA, a
+  rule naming it, below; or `write` on the project; or, for a CA that lists `environments`,
+  `write` on the one of them `environment` names, as linking it there: one it doesn't list is a
+  400, and a CA that lists none takes the project's whatever `environment` says; audited with the
+  environment and the CA's name and id; `roll secrets cas sign NAME req.csr
   [--days N] [--chain] [--environment E]`) signs a CSR, for a device or a service mesh that keeps
   its own private key. The request's signature is checked, then only its public key and its
   subjectAltName names (DNS names and IP addresses, each within the policy; the subject's CN isn't
@@ -4983,6 +4981,21 @@ TLS certificates for services (mTLS between them), with no CA to run.
   certificate on a machine or in a pod, made, written and renewed before it ends, use the local
   agent's `--cert` (["A local agent"](#a-local-agent)) or the injector's `cert.NAME` (["A
   Kubernetes injector"](#a-kubernetes-injector)): it calls this route with a key it makes itself.
+- **A login kept for certificates** signs under its CA and does nothing else, as Vault's
+  `pki/issue/<role>` policy or a cert-manager Issuer: a rule naming the CA as a part of the
+  project, `{product: "secrets", resources: [{id: "<project>", index: "ca:<id>"}], actions:
+  {write: "allow"}}` (`ca:*` every CA of the project, a few as `ca:a,ca:b`; docs/permissions.md,
+  "Secrets' CAs"). `write` on a CA reaches only `…/cas/{id}/sign` (its other routes stay the
+  project's), never a value, an encryption key or another CA, and no encryption key's rule (`*`,
+  `pay*`) reaches a CA. It signs in the rule's environments (none: any), for an `environment` the
+  CA lists if it lists any, and with none named only if the rule has no environments. Make one as
+  an identity (`POST …/identities {…, sign_cas: ["ca_…"]}`, `roll secrets identities add …
+  --sign-ca mesh`: 1–10 of the project's CAs by id, the CLI takes names; its logins get this rule
+  in the identity's environments beside the rule of its `actions`, if it has any, and with none
+  it has no folders), or a token (`roll secrets tokens create … --sign-ca mesh`, `POST
+  /v1/access/tokens` with the rule). Its maker needs `write` where it signs, and keeps needing it
+  (`maker_reaches`). An `ask` rule asks for each signing, and the approval names the CA
+  (`prj_…/ca:<id>`).
 - Every certificate a CA signs is listed until it expires (`GET …/cas/{id}/certificates`: serial,
   names, `csr`, `link` or `acme`, its end, who asked, when it was revoked; `roll secrets cas certs NAME`).
   `…/cas/{id}/revoke {serial, reason?}` (`write`, audited; `roll secrets cas revoke NAME SERIAL
@@ -8988,8 +9001,8 @@ that follow from it:
   never a key; `roll_auth::scope::keys_only`, from the gate and from `Caller::need`).
   `Scope::key` and `Scope::by_key` carry it to `Grants::allows`;
   `access::reaches` asks it per key, and `Grants::limits_keys` skips that for every other caller.
-  `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys are another
-  thing: `{id, index}`, below.)
+  `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys and CAs are another
+  thing: `{id, index}`, below and in [Certificates](#certificates).)
 - **Fingerprints** are shown only to a caller who may reveal the value: a reader or a writer could
   otherwise test guesses against values it can't read (write a guess to a key it may write, and
   compare). It is one rule, decided key by key (a rule limited to some keys shows theirs alone),
@@ -10842,7 +10855,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/crl/{id}` | | the CA's CRL, DER (`application/pkix-crl`) or `?format=pem`; `?g=<generation>`: signed by that key of a root renewed with a new key (the first key's without it); no token |
 | `POST /v1/secrets/ocsp/{id}` | an OCSP request (DER) | an OCSP response (`application/ocsp-response`); no token |
 | `GET /v1/secrets/ocsp/{id}/{request}` | | the same, the request base64 and URL-encoded (RFC 6960 A.1); no token |
-| `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write`, audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, or a pending CA |
+| `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?, environment?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write` on the CA, `index: "ca:<id>"`, or as linking it; audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, an environment the CA doesn't list, or a pending CA |
 | `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
 | `PATCH /cas/{id}/acme` | `{pre_authorize}` | the same (`admin`, audited) |
 | `POST /cas/{id}/acme/eab` | `{label?, names?, days?}` | 201 `AcmeBinding` with `key_id`, `hmac_key` (base64url, this answer only) and `directory` (`admin`, audited) |
@@ -11009,9 +11022,9 @@ type Lease = { id: string; environment: string; path: string; key: string; kind:
 type Hosts = { hosts: string[]; header?: string; query?: string; untrusted?: boolean }; // untrusted: a sensitive key's placeholder also for readers that couldn't read it; header: "Authorization: Bearer {}"; query: a parameter name; not both. Secret has hosts? when bound
 type Placeholder = { key: string; id: string; hosts: string[]; expires_at: number };
 type PlaceholderRecord = { id: string; environment: string; path: string; key: string; consumer: string; issued_by: string; maker: string | null; issued_at: number; expires_at: number; revoked_at: number | null };
-type Identity = { id: string; name: string; kind: "oidc" | "aws"; arn?: string; server_id?: string; issuer: string; audience: string; subject: string; claims: Record<string, string>; environments: string[] | null; paths: string[] | null; actions: Action[]; ttl_minutes: number; created_at: number; created_by: string; last_used_at: number | null; last_subject: string | null; allowed_ips: string[] | null; pinned_keys?: number; gateway?: string }; // gateway: it logs that gateway in (no environments, paths or actions)
+type Identity = { id: string; name: string; kind: "oidc" | "aws"; arn?: string; server_id?: string; issuer: string; audience: string; subject: string; claims: Record<string, string>; environments: string[] | null; paths: string[] | null; actions: Action[]; ttl_minutes: number; created_at: number; created_by: string; last_used_at: number | null; last_subject: string | null; allowed_ips: string[] | null; pinned_keys?: number; gateway?: string; sign_cas?: string[] }; // gateway: it logs that gateway in (no environments, paths or actions); sign_cas: its logins also sign under these CAs (Certificates, "A login kept for certificates")
 type Gateway = { id: string; name: string; token_id?: string; created_at: number; created_by: string; status: { online: boolean; node?: string; version?: string; allow: string[]; connected_at?: number; last_seen_at?: number } };
-type NewIdentity = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; ttl_minutes?: number; allowed_ips?: string[]; gateway?: string } & ({ kind?: "oidc"; issuer: string; audience: string; subject: string; claims?: Record<string, string>; jwks?: string } | { kind: "aws"; arn: string }); // claims: a name or a JSON pointer ("/realm_access/roles") → a value or a * pattern (workload identities, "Claims")
+type NewIdentity = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; ttl_minutes?: number; allowed_ips?: string[]; gateway?: string; sign_cas?: string[] } & ({ kind?: "oidc"; issuer: string; audience: string; subject: string; claims?: Record<string, string>; jwks?: string } | { kind: "aws"; arn: string }); // claims: a name or a JSON pointer ("/realm_access/roles") → a value or a * pattern (workload identities, "Claims")
 type Token = { id: string; name: string; environments: string[] | null; paths: string[] | null; actions: Action[]; expires_at: number | null; created_at: number; created_by: string; last_used_at: number | null; prefix: string; allowed_ips: string[] | null };
 type NewToken = { name: string; environments?: string[]; paths?: string[]; actions: Action[]; expires_at?: number; ttl_days?: number; allowed_ips?: string[] };
 type Action = "read" | "reveal" | "write" | "delete" | "admin";

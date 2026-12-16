@@ -2801,6 +2801,23 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   text, which the page renders itself, still print them as written (the table would weigh on every
   page).
 
+## A file's history past a rename with edits (#2897)
+
+- A file's history (Follow renames, `GET /log?follow=1`) goes on past a rename that changed the
+  file, as `git log --follow` does: where the file was added with no file of the same bytes deleted
+  beside it, the deleted files' bytes are compared (a few, the same name first, then extension,
+  each 1 MB at most) and history goes on under the one sharing at least half of its lines. The
+  store's page stops there for the comparison (it reads blobs) and the page goes on, four such
+  renames a page at most.
+
+## Renames with edits in diffs (#2904)
+
+- A changeset's and a compare's (a pull request's) diff show a file renamed with edits as one
+  rename, "old → new" with its patch (git's 50% similarity: the most similar pairs first, each file
+  in one pair, files of 1 MB at most, 400 pairs compared at most), as GitHub's "renamed with
+  changes". A comment on its old side names the old file, as the API reads it, and its drafts show
+  there. The bytes are compared off the async threads (a file's history's too, since #2897).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2812,8 +2829,6 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
-   - A file's history follows exact renames only (a rename with edits stops it, as the diff's
-     renames do).
    - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.

@@ -151,8 +151,10 @@ at `/run/roll/<secrets.roll.sh/template-output>`. More templates, `secrets.roll.
 `write`'s or `template`'s included; a pod with more is denied). `secrets.roll.sh/cert.NAME: CA:NAMES`
 (`mesh:web.shop.svc.internal`) keeps a certificate from one of the project's CAs in
 `/run/roll/NAME/` (`cert.pem`, `key.pem`, `chain.pem`; three of the 32), its key made in the pod and
-the certificate renewed before it ends; the identity's rule needs `write` on the whole project
-(docs/secrets.md, "A local agent").
+the certificate renewed before it ends. Give the pod's identity the CA, not `write`: `roll secrets
+identities add … --action read --action reveal --sign-ca mesh` signs under `mesh` and writes no
+value, where `write` would let every annotated pod overwrite the environment's values
+(docs/secrets.md, "Certificates", "A login kept for certificates").
 
 `secrets.roll.sh/mode: init` (Vault's `agent-pre-populate-only`, for jobs and batch pods) adds the
 agent as a plain init container instead (`roll secrets agent --once`): it writes the files once,

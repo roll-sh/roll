@@ -1911,6 +1911,19 @@ impl Node {
             }
             Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "settling the API keys that API keys made failed"),
         }
+        // Once per cluster: the keys an earlier settlement left with no limit are settled
+        // again, by the rule that asks no clock which key came first.
+        match Box::pin(search_es::xpack::security::api_keys::resettle_keys_made_by_keys(&cluster)).await {
+            Ok(settled) => {
+                for key_id in &settled.rebuilt {
+                    tracing::info!(cluster = spec.name, key_id, "gave an API key that an API key made its maker's limits: it was settled with none before");
+                }
+                for key_id in &settled.invalidated {
+                    tracing::info!(cluster = spec.name, key_id, "invalidated an API key that an API key made: it was settled with no limit before, a key of its person's has limits, and which key made it can't be told");
+                }
+            }
+            Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "settling again the API keys that API keys made failed"),
+        }
         // Once per cluster: the fields a writer under a document restriction may have typed
         // while #2838's keyword exception was live are marked, and a restriction that names one
         // reads nothing until its operator puts the field's mapping again (docs/search/dls-invariant.md).
