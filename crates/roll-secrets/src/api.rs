@@ -2170,15 +2170,11 @@ async fn acme_settings(State(s): S, Who(c): Who, Path((project, id)): Path<(Stri
     Ok(ok(blocking(s, move |s| s.acme_settings(&project, &id, &c)).await?))
 }
 
-/// `{pre_authorize}`: names in an account's binding are valid without a challenge.
+/// `{pre_authorize?, device_attest?}`: names in an account's binding are valid without a
+/// challenge; the device attestations the CA takes for device-attest-01.
 async fn set_acme(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Set {
-        pre_authorize: bool,
-    }
-    let v: Set = body(&b)?;
-    Ok(ok(blocking(s, move |s| s.set_acme(&project, &id, v.pre_authorize, &c)).await?))
+    let v: crate::acme::AcmeChange = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.set_acme(&project, &id, v, &c)).await?))
 }
 
 /// A new External Account Binding: its HMAC key is in this answer only.
