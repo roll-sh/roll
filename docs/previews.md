@@ -1187,8 +1187,8 @@ memory = 256
 - **Asked for by itself.** A wake of the preview wakes its workers too (`POST …/wake`, the
   sheet's Wake, `roll preview wake`), and a terminal in a worker starts it (`roll preview shell
   <id> -s jobs`). One asked for that way stays up for `sleep_after` after it was last asked
-  for, web services awake or not, then sleeps. That is also all a preview with no web service
-  at all has: its workers run after a wake, for `sleep_after`, and it's `ready` while one does.
+  for, web services awake or not, then sleeps; put to sleep by hand before that, it stays asleep.
+  That is also all a preview with no web service at all has: its workers run after a wake, for `sleep_after`, and it's `ready` while one does.
 - **A worker that exits** (any exit code: a worker is meant to keep running) is started again
   with a wait that doubles: 10 s, 20, 40, 80, 160, then 5 minutes each time, counted afresh after
   a run of a minute or more and after a new deploy. The preview's activity says so each time

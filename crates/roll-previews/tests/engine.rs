@@ -5468,13 +5468,15 @@ async fn a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak
     assert!(review().pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && review().state == VisualState::Changed, "it holds again: {:?}", review());
 }
 
+/// A container [`Workers`] made: its name, the port it publishes and its environment.
+type Made = (String, Option<u16>, Vec<(String, String)>);
+
 /// A fake Docker for a preview with a worker: what each container was made with, which were
 /// started as workers, and which stopped; a web service answers at `at`, and a worker's command
 /// can be made to exit.
 struct Workers {
     at: std::net::SocketAddr,
-    /// Containers made: (name, the port published, environment).
-    made: parking_lot::Mutex<Vec<(String, Option<u16>, Vec<(String, String)>)>>,
+    made: parking_lot::Mutex<Vec<Made>>,
     /// Containers started with no port to reach, in order.
     started: parking_lot::Mutex<Vec<String>>,
     released: parking_lot::Mutex<Vec<String>>,
@@ -5635,10 +5637,16 @@ async fn a_worker_starts_and_sleeps_with_its_previews_web_services() {
     rt.wake(&id, "jobs").await.unwrap();
     rt.tick().await;
     assert_eq!((state("jobs"), state("web"), e.engine.store.row(&id).unwrap().state, starts()), (Running, Sleeping, State::Sleeping, 4));
+    // Put to sleep by hand it stays asleep, however lately it was woken.
+    rt.sleep(&id, "jobs").await;
+    rt.tick().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!((state("jobs"), starts()), (Sleeping, 4));
+    rt.wake(&id, "jobs").await.unwrap();
     rt.idle_after(&id, WAIT);
     tokio::time::sleep(past).await;
     rt.tick().await;
-    assert_eq!((state("jobs"), starts()), (Sleeping, 4));
+    assert_eq!((state("jobs"), starts()), (Sleeping, 5));
 
     // A push: an earlier push is a URL to visit, so only the web services keep one.
     e.code.edit("chg_wk", |c| c.head = "cs_7b".into());

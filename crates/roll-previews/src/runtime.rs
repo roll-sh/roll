@@ -696,6 +696,9 @@ impl Runtime {
 
     /// Stop one service's container, and nothing else.
     async fn halt(&self, preview: &str, service: &str, live: &Live, why: Option<String>) {
+        // Stopped on purpose: whatever asked for it by itself no longer holds it up (a worker put
+        // to sleep by hand stays asleep, however lately it was woken).
+        live.asked.lock().take();
         live.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _turn = live.lifecycle.lock().await;
         let name = live.container.lock().take();

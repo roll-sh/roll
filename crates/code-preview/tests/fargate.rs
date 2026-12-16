@@ -974,6 +974,7 @@ fn service_job(name: &str, run: &str, port: Option<u16>) -> code_preview::Job {
 /// in its bundle as a service's does, and it runs until it's released.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_is_a_task_of_its_own_that_nothing_reaches() {
+    use code_preview::Isolation;
     let e = env().await;
     let tree = tempfile::tempdir().unwrap();
     std::fs::write(tree.path().join("jobs.js"), "work\n").unwrap();
