@@ -3967,6 +3967,12 @@ impl ScanNode {
         let cols = (ctx.sess.db.store.colblocks() && !s.with_key)
             .then(|| read_mask(s, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some()))
             .flatten();
+        // (A scan returning its rows' keys writes or locks them whole: never a partial mask, whatever
+        // `need` a caller gives it. Its `need` is None today, so the gate above is defence in depth.)
+        debug_assert!(
+            !s.with_key || cols.as_deref().is_none_or(|m| m.iter().all(|&c| c)),
+            "a scan returning its rows' keys would fetch its bitmap's rows with some columns"
+        );
         let (keys, rows) = bitmap_rows(s, q, cols.as_deref(), &mut notes, ctx)?;
         #[cfg(debug_assertions)]
         if rows.is_some() {
