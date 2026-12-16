@@ -981,6 +981,12 @@ impl Code {
     }
 
     pub async fn revise_change(&self, r: &RepoRow, caller: &Caller, c: &Change, input: &Value) -> Result<Change> {
+        self.revise_change_by(r, caller, c, input, None).await
+    }
+
+    /// [`Code::revise_change`] with who pushed it when the caller isn't them (a git push writes as
+    /// the server); without, the caller's credit.
+    pub async fn revise_change_by(&self, r: &RepoRow, caller: &Caller, c: &Change, input: &Value, credit: Option<&crate::profile::Credit>) -> Result<Change> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
             return Err(Error::Conflict(format!("change {} is {}", c.number, c.state.as_str())));
         }
@@ -989,7 +995,8 @@ impl Code {
         if !c.trusted {
             self.db.mark_outside(&r.id, &[cs_id(&cs)])?;
         }
-        self.db.revise_change(&c.id, &self.base_of(r, &cs)?, &cs_id(&cs))?;
+        let by = credit.cloned().or_else(|| self.credit(caller)).map(|c| c.stored());
+        self.db.revise_change(&c.id, &self.base_of(r, &cs)?, &cs_id(&cs), by.as_deref())?;
         // A queued change stays queued, but whatever batch it was in tested the old head.
         self.queued_change_moved(r, c, true)?;
         let c = self.change_or_404(&c.id)?;
@@ -1096,6 +1103,25 @@ impl Code {
             self.queued_change_moved(&r, c, false)?;
         }
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None, by)?;
+        let c = self.change_or_404(&c.id)?;
+        self.emit_change_kept(&mut promised, &c);
+        Ok(c)
+    }
+
+    /// Reopen a closed change (GitHub's Reopen): open again at its head, its revisions and threads as
+    /// they were. Refused when it isn't closed (a landed change stays landed) and when its branch
+    /// has another open change, which has the branch's pushes now.
+    pub fn reopen_change(&self, c: &Change, by: Option<&str>) -> Result<Change> {
+        if c.state != ChangeState::Closed {
+            return Err(Error::Conflict(format!("change {} isn't closed", c.number)));
+        }
+        if let Some(branch) = &c.branch
+            && let Some(other) = self.db.change_by_branch(&c.repo_id, branch)?
+            && other.id != c.id
+        {
+            return Err(Error::Conflict(format!("#{} is open for {branch}: it has the branch's pushes now", other.number)));
+        }
+        let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Open, None, None, by)?;
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         Ok(c)

@@ -4,6 +4,35 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-16 02:30 CET.** The eighty-fourth review is done (#2789 to #2833, read together), and every finding from it is fixed on main (#2848). It found nothing high. Since #2821:
+- #2829: EST bindings are one-time codes by default.
+  - A batch of up to 1000 is made in one call, and delivered by the CLI (`--out`, 0600) or a dashboard download, never displayed.
+  - Spent codes keep renewing their devices.
+  - The CLI no longer prints passwords into a pipe.
+- #2833: agent templates.
+  - `--render TEMPLATE=OUT` repeats, up to 32 files from one read.
+  - `{{ range . }}` over the folder's keys.
+  - `--on-render COMMAND`: no shell, debounced, 30 s, never a value.
+  - The injector takes `template.NAME`.
+- #2848, the 84th's fixes:
+  - Medium: a read region's forwarded hop now carries its body's digest under the MAC, and the home verifies the MAC before reading any body, so forged hops can't hold the body pool. Upgrade read regions before their home.
+  - Low:
+    - a region that merged under the previous key can't be retired right after a rotation;
+    - retire checks roll-access's own spool;
+    - `--on-render`'s child loses the identity-login variables, and the agent is non-dumpable on Linux;
+    - the injector counts every file toward 32;
+    - an optional policy refuses ephemeral containers that mount the token or target the agent.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh. These are **waiting on the operator's answers to multi-region.md §7**.
+2. The agent keeps certificates on disk: issue from a project CA, write cert and key, and renew before expiry with `--on-render`, as Vault Agent's `pkiCert` and `step ca renew --daemon` do (M).
+3. Injector init-only mode for jobs and batch pods: render once, no sidecar (S).
+4. Templates over more than the agent's own folder, each folder checked as a read by the agent's identity (S–M).
+5. Approval-gated reveals: a protected key's reveal waits on a second person, as Vault control groups do (M).
+6. ACME `device-attest-01` for Apple and Android fleets (M); EST through a trusted TLS-terminating proxy, then SCEP and CMP (L).
+7. Read-your-writes across regions (S–M), and serving through a home outage (L, after phase 3).
+8. The eighty-fifth review (cold, read only): #2848 onward.
+
 **State, 2026-12-15 18:30 CET.** The eighty-third review is done (#2713 to #2787, read together), and every finding from it is fixed on main. Step-up now covers writes, and key rotation waits for read regions' audit spools. Since #2788:
 - #2789: the injector shares a group with a pod's containers only when the pod asks (`file-group`, or an explicit `containers` list). A container that already mounts one of the injector's volume names is refused.
 - #2790: SPDX SBOMs for every release asset and image, built from the crates compiled into the shipped binary (`cargo auditable` plus syft) and attested. release-cli's actions are pinned, and tag builds no longer use the Rust cache.

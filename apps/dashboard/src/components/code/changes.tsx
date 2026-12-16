@@ -746,6 +746,14 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     ))}
                   </dl>
                 </Part>
+                {/* Closed: a writer opens it again (GitHub's Reopen). */}
+                {c.state === "closed" && writer && (
+                  <div className="px-4 py-3.5">
+                    <button onClick={() => run("reopen", () => codeApi.reopenChange(c.id))} disabled={busy !== null} className={btn}>
+                      {busy === "reopen" ? <span className="shimmer">Reopening…</span> : "Reopen pull request"}
+                    </button>
+                  </div>
+                )}
                 {c.state !== "landed" && c.state !== "closed" && (
                   <div className="space-y-3 px-4 py-3.5">
                     <div className="flex flex-wrap gap-2">
@@ -754,11 +762,11 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           Mark as draft
                         </button>
                       )}
-                      {/* A writer's (the API refuses anyone else), asked first: there's no reopening. */}
+                      {/* A writer's (the API refuses anyone else), asked first. */}
                       {writer && (
                         <button
                           onClick={async () => {
-                            if (await confirmAction(`Close #${c.number}? It can't be reopened: its branch pushed again opens a new pull request.`, { action: "Close", danger: true })) run("close", () => codeApi.closeChange(c.id));
+                            if (await confirmAction(`Close #${c.number}? A writer can reopen it while its branch has no other open pull request.`, { action: "Close", danger: true })) run("close", () => codeApi.closeChange(c.id));
                           }}
                           disabled={busy !== null}
                           className={btn}

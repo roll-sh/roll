@@ -37,11 +37,11 @@ const BEACON_TIMEOUT: Duration = Duration::from_secs(2);
 const BEACON_MAX: usize = 16 << 10;
 /// Spool runs a beacon ask names at most (a node has one per product that spools).
 const MARKS_MAX: usize = 8;
-/// Bytes of hop bodies the home holds at once before their signatures are checked: eight of the
-/// largest. A hop's headers are checked first ([`roll_region::precheck`]), but they're no secret,
-/// so this is what bounds the memory a forged hop can take; past it, bodies wait their turn.
+/// Bytes of hop bodies the home holds at once: eight of the largest. Only a hop whose signature
+/// checked out is read ([`Keys::verify_head`]: the body's digest is a signed header), so a forged
+/// one never takes from it; past it, signed bodies wait their turn.
 const HOP_BODIES_MAX: usize = 8 * BODY_MAX;
-/// A hop's body is read within this, or the hop is refused (and lets go of what it held).
+/// A hop's body is read within this, or the hop is refused with 408 (and lets go of what it held).
 const HOP_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Args, Clone, Default)]
@@ -436,19 +436,30 @@ fn too_large() -> Response {
     (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(serde_json::json!({ "error": "the request body is larger than a region forwards", "code": "too_large" }))).into_response()
 }
 
+fn body_failed(status: StatusCode, error: &str) -> Response {
+    (status, axum::Json(serde_json::json!({ "error": error, "code": "hop_body" }))).into_response()
+}
+
+/// Why a hop's body wasn't read.
+enum Unread {
+    TooLarge,
+    Failed,
+}
+
 /// A hop's body, hashed as it's read, each chunk's bytes taken from `bodies` first (held until
-/// the request is answered). `None`: larger than [`BODY_MAX`], or the body failed.
-async fn read_hashed(body: Body, bodies: &Arc<tokio::sync::Semaphore>) -> Option<(Bytes, [u8; 32], Option<tokio::sync::OwnedSemaphorePermit>)> {
+/// the request is answered).
+async fn read_hashed(body: Body, bodies: &Arc<tokio::sync::Semaphore>) -> Result<(Bytes, [u8; 32], Option<tokio::sync::OwnedSemaphorePermit>), Unread> {
     use futures::StreamExt;
     use roll_crypto::sha2::{Digest, Sha256};
     let mut stream = body.into_data_stream();
     let (mut out, mut hash, mut held) = (bytes::BytesMut::new(), Sha256::new(), None::<tokio::sync::OwnedSemaphorePermit>);
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.ok()?;
+        let chunk = chunk.map_err(|_| Unread::Failed)?;
         if out.len() + chunk.len() > BODY_MAX {
-            return None;
+            return Err(Unread::TooLarge);
         }
-        let permit = bodies.clone().acquire_many_owned(u32::try_from(chunk.len()).ok()?).await.ok()?;
+        let n = u32::try_from(chunk.len()).map_err(|_| Unread::TooLarge)?;
+        let permit = bodies.clone().acquire_many_owned(n).await.map_err(|_| Unread::Failed)?;
         match held.as_mut() {
             Some(h) => h.merge(permit),
             None => held = Some(permit),
@@ -456,29 +467,36 @@ async fn read_hashed(body: Body, bodies: &Arc<tokio::sync::Semaphore>) -> Option
         hash.update(&chunk);
         out.extend_from_slice(&chunk);
     }
-    Some((out.freeze(), hash.finalize().into(), held))
+    Ok((out.freeze(), hash.finalize().into(), held))
 }
 
 async fn accept_hop(State(hops): State<Arc<Hops>>, req: Request, next: Next) -> Response {
     if !roll_region::carries(req.headers()) {
         return next.run(req).await;
     }
-    // Everything that can be checked before the body: a hop that fails it is refused unread.
-    if let Err(e) = roll_region::precheck(req.headers(), |r| hops.regions.iter().any(|n| n == r)) {
-        return bad_hop(&e);
-    }
+    // The signature first, over the body's digest its header carries: a hop that fails it is
+    // refused before a byte of its body is read.
     let (mut parts, body) = req.into_parts();
-    if parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > BODY_MAX as u64) {
-        return too_large();
-    }
-    let Ok(Some((body, digest, _held))) = tokio::time::timeout(HOP_BODY_TIMEOUT, read_hashed(body, &hops.bodies)).await else {
-        return too_large();
-    };
     let pq = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
-    let verified = match hops.keys.verify_digest(&parts.headers, &parts.method, &pq, &digest) {
+    let (verified, signed) = match hops.keys.verify_head(&parts.headers, &parts.method, &pq, |r| hops.regions.iter().any(|n| n == r)) {
         Ok(v) => v,
         Err(e) => return bad_hop(&e),
     };
+    if parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > BODY_MAX as u64) {
+        return too_large();
+    }
+    let body = match tokio::time::timeout(HOP_BODY_TIMEOUT, read_hashed(body, &hops.bodies)).await {
+        Err(_) => return body_failed(StatusCode::REQUEST_TIMEOUT, "the hop's body wasn't read in time"),
+        Ok(Err(Unread::TooLarge)) => return too_large(),
+        Ok(Err(Unread::Failed)) => return body_failed(StatusCode::BAD_REQUEST, "the hop's body couldn't be read"),
+        Ok(Ok((body, digest, held))) => {
+            if !signed.body_matches(&digest) {
+                return bad_hop(&roll_region::VerifyError::BodyMismatch);
+            }
+            (body, held)
+        }
+    };
+    let (body, _held) = body;
     if let Some(ip) = verified.client.as_deref().and_then(|c| c.parse::<std::net::IpAddr>().ok()) {
         parts.extensions.insert(roll_auth::ClientIp(ip));
         parts.extensions.insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(ip, 0)));
@@ -638,38 +656,48 @@ mod tests {
         assert_eq!(served(&Method::GET, BEACON_PATH), Served::NotFound, "the home's beacon isn't reached through a read region");
     }
 
-    /// A hop's headers are checked before its body is read (it's buffered only for a hop from a
-    /// listed region, in time): a forged one with a large body is refused unread.
+    /// A hop's signature is checked before its body is read (the body's digest is a signed
+    /// header): a forged one, even from a listed region, in time and with a well-formed digest
+    /// and signature, is refused before its body is polled, so it never holds the home's bodies.
     #[tokio::test]
     async fn a_hop_that_fails_its_headers_is_refused_before_its_body_is_read() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tower::ServiceExt;
         let keys = || Keys::derive(&roll_keyring::DeploymentKeys::new("k".repeat(32).into(), None, None).unwrap());
         let app = accept_hops(Router::new().route("/v1/x", axum::routing::post(|| async { "ok" })), keys(), vec!["us-east-1".into(), "us-west-2".into()]);
-        let send = |headers: HeaderMap, read: Arc<AtomicBool>| {
+        let send = |headers: HeaderMap, body: Vec<u8>, read: Arc<AtomicBool>| {
             let body = futures::stream::once(async move {
                 read.store(true, Ordering::SeqCst);
-                Ok::<_, std::io::Error>(Bytes::from(vec![0u8; 1 << 20]))
+                Ok::<_, std::io::Error>(Bytes::from(body))
             });
             let mut req = Request::post("/v1/x").body(Body::from_stream(body)).unwrap();
             *req.headers_mut() = headers;
             app.clone().oneshot(req)
         };
-        let signed = keys().sign("us-west-2", &Method::POST, "/v1/x", None, &[0u8; 1 << 20]);
-        let mut forged = signed.clone();
-        forged.insert(roll_region::sign::FROM_HEADER, "eu-west-1".parse().unwrap());
+        let body = vec![0u8; 1 << 20];
+        let signed = keys().sign("us-west-2", &Method::POST, "/v1/x", None, &body);
+        let mut elsewhere = signed.clone();
+        elsewhere.insert(roll_region::sign::FROM_HEADER, "eu-west-1".parse().unwrap());
         let mut stale = signed.clone();
         stale.insert(roll_region::sign::TS_HEADER, "1".parse().unwrap());
         let mut unsigned = signed.clone();
         unsigned.remove(roll_region::sign::SIG_HEADER);
-        for (what, h) in [("another region", forged), ("an old timestamp", stale), ("no signature", unsigned)] {
+        let mut undigested = signed.clone();
+        undigested.remove(roll_region::sign::BODY_HEADER);
+        // Everything a forger can make without the key: a listed region, the time now, the body's
+        // own digest and 64 hex characters.
+        let mut forged = signed.clone();
+        forged.insert(roll_region::sign::SIG_HEADER, "ab".repeat(32).parse().unwrap());
+        for (what, h) in [("another region", elsewhere), ("an old timestamp", stale), ("no signature", unsigned), ("no body digest", undigested), ("a forged signature", forged)] {
             let read = Arc::new(AtomicBool::new(false));
-            let r = send(h, read.clone()).await.unwrap();
+            let r = send(h, body.clone(), read.clone()).await.unwrap();
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{what}");
             assert!(!read.load(Ordering::SeqCst), "{what}: its body wasn't read");
         }
         let read = Arc::new(AtomicBool::new(false));
-        assert_eq!(send(signed, read.clone()).await.unwrap().status(), StatusCode::OK, "a good hop is read and taken");
+        assert_eq!(send(signed.clone(), vec![1u8; 1 << 20], read.clone()).await.unwrap().status(), StatusCode::UNAUTHORIZED, "another body than the one signed");
+        let read = Arc::new(AtomicBool::new(false));
+        assert_eq!(send(signed, body, read.clone()).await.unwrap().status(), StatusCode::OK, "a good hop is read and taken");
         assert!(read.load(Ordering::SeqCst));
     }
 }

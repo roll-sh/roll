@@ -21,6 +21,8 @@
 //! output is cut in the instance (`head -c`), so a big table stops streaming there, and parsed
 //! only as far as it goes.
 
+use crate::data_source::Source;
+use crate::integrations::Acting;
 use crate::template::{READER, Template};
 use crate::template_saved::SavedQuery;
 use crate::{Apps, Error, Result};
@@ -50,12 +52,14 @@ const _: () = assert!(FIELD_SAMPLE == 100, "MONGO_FIELDS' limit(100)");
 /// The longest table or database name taken (MySQL's are 64 characters, MongoDB's namespace 255 bytes).
 const MAX_NAME: usize = 256;
 
-/// `POST …/template/query`'s body: a query, or a saved one's id ([`crate::template_saved`]).
+/// `POST …/template/query`'s body: a query, or a saved one's id ([`crate::template_saved`]), on
+/// `source` (the template database by default, or `pg:<ref>`: [`crate::data_source`]).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryAsk {
     pub query: Option<String>,
     pub saved: Option<String>,
+    pub source: Option<String>,
     pub limit: Option<usize>,
     /// A download: the answer as a CSV or JSON file (api.rs), streamed up to
     /// [`crate::template_stream::STREAM_ROWS`] rows (all of them by default) and
@@ -291,15 +295,25 @@ impl Apps {
     /// answered or failed (`failed`), never with the query or the server's words (they can echo
     /// it); one refused before it runs isn't.
     /// A run of `person`'s (none: a token of no one's) is kept in their history
-    /// ([`crate::template_history`]), failed or not.
-    pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>, person: Option<String>) -> Result<Answer> {
+    /// ([`crate::template_history`]), failed or not. A linked Postgres' runs as `who`
+    /// ([`crate::data_source`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>, person: Option<String>, who: Option<Acting>) -> Result<Answer> {
         let limit = ask.limit.unwrap_or(DEFAULT_ROWS);
-        let (query, saved) = self.asked(service, env, ask).await?;
+        let (query, saved, source) = self.asked(service, env, ask).await?;
         let began = Instant::now();
-        let ran = self.run_query(service, env, &query, limit, actor, &saved_audit(&saved)).await;
-        // Not for an environment that isn't there.
-        if let Some(p) = person.filter(|_| !matches!(ran, Err(Error::NotFound(_)))) {
-            self.keep_query_run(service, env, &p, &query, ran.as_ref().ok().map(|a| a.rows.len()), began.elapsed()).await;
+        let ran = match &source {
+            Source::Template => self.run_query(service, env, &query, limit, actor, &saved_audit(&saved)).await,
+            Source::Pg(r) => {
+                if !(1..=MAX_ROWS).contains(&limit) {
+                    return Err(Error::BadRequest(format!("limit is 1–{MAX_ROWS}")));
+                }
+                self.pg_query(service, env, r, &query, limit, MAX_BYTES, &pg_asker(who)?, actor, &saved_audit(&saved)).await
+            }
+        };
+        // Not for an environment (or a link) that isn't there, or a caller it refused.
+        if let Some(p) = person.filter(|_| !matches!(ran, Err(Error::NotFound(_) | Error::Forbidden(_)))) {
+            self.keep_query_run(service, env, &source, &p, &query, ran.as_ref().ok().map(|a| a.rows.len()), began.elapsed()).await;
         }
         let a = ran?;
         if let Some(saved) = &saved {
@@ -311,11 +325,14 @@ impl Apps {
     /// `POST …/template/query {format}`: the rows as a download, streamed past its first
     /// [`crate::template_stream::HEAD`] ([`crate::template_stream`]), all of them by default up
     /// to [`crate::template_stream::STREAM_ROWS`].
-    pub async fn template_download(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>) -> Result<crate::template_stream::Download> {
+    pub async fn template_download(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>, who: Option<Acting>) -> Result<crate::template_stream::Download> {
         use crate::template_stream::{HEAD, STREAM_ROWS};
         let limit = ask.limit.unwrap_or(STREAM_ROWS);
-        let (query, saved) = self.asked(service, env, ask).await?;
-        let d = self.stream_query(service, env, &query, limit, HEAD, actor, saved_audit(&saved), Box::new(())).await?;
+        let (query, saved, source) = self.asked(service, env, ask).await?;
+        let d = match &source {
+            Source::Template => self.stream_query(service, env, &query, limit, HEAD, actor, saved_audit(&saved), Box::new(())).await?,
+            Source::Pg(r) => self.pg_download(service, env, r, &query, limit, &pg_asker(who)?, actor, saved_audit(&saved)).await?,
+        };
         if let Some(saved) = &saved {
             // Streamed past its head: too big to stand for its links' results.
             let whole = match &d {
@@ -327,15 +344,21 @@ impl Apps {
         Ok(d)
     }
 
-    /// What a run asked for runs: its query, or its saved query (its text, id and version). Running
-    /// a saved query here is its links' refresh ([`Apps::refreshed`]).
-    async fn asked(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk) -> Result<(String, Option<SavedQuery>)> {
+    /// What a run asked for runs: its query on its `source`, or its saved query (its text, id,
+    /// version and source; a `source` beside it must be its own). Running a saved query here is its
+    /// links' refresh ([`Apps::refreshed`]).
+    async fn asked(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk) -> Result<(String, Option<SavedQuery>, Source)> {
+        let source = Source::parse(ask.source.as_deref())?;
         match (ask.query, ask.saved) {
-            (Some(query), None) => Ok((query, None)),
+            (Some(query), None) => Ok((query, None, source)),
             (None, Some(id)) => {
                 let (sid, e) = (service.to_string(), env.to_string());
                 let saved = self.db(move |s| s.saved_query(&sid, &e, &id)).await?;
-                Ok((saved.query.clone(), Some(saved)))
+                let its = Source::parse(Some(&saved.source))?;
+                if ask.source.is_some() && its != source {
+                    return Err(Error::BadRequest(format!("saved query {} runs on {}, not {}", saved.id, saved.source, source.key())));
+                }
+                Ok((saved.query.clone(), Some(saved), its))
             }
             _ => Err(Error::BadRequest("query is the read to run, or saved a saved query's id: one of them".into())),
         }
@@ -437,8 +460,13 @@ impl Apps {
     }
 }
 
+/// Who a linked Postgres' read runs as: the caller, or the 403 for a caller roll can't run it as.
+fn pg_asker(who: Option<Acting>) -> Result<Acting> {
+    who.ok_or_else(|| Error::Forbidden("a read on a linked roll Postgres runs as you, at your rights there: sign in, or use a token".into()))
+}
+
 /// A saved query's run's audit: its id and the version that ran.
-fn saved_audit(saved: &Option<SavedQuery>) -> Vec<(&'static str, Value)> {
+pub(crate) fn saved_audit(saved: &Option<SavedQuery>) -> Vec<(&'static str, Value)> {
     saved.iter().flat_map(|s| [("saved", serde_json::json!(s.id)), ("version", serde_json::json!(s.version))]).collect()
 }
 
