@@ -10,6 +10,7 @@ import { shortId } from "@/lib/code-names";
 import { checkRows } from "@/lib/ci";
 import { ChangeChecks } from "./ci-runs";
 import { canWrite, isAdmin, landSummary, landVerb } from "@/lib/queue";
+import { canManageRepo } from "@/lib/code-perms";
 import { addDraft, draftFor, emptyPending, removeDraft, reviewHeadline, reviewPayload, updateDraft, type LineSelection } from "@/lib/review";
 import { CodeShell } from "./shell";
 import { MuteToggle } from "./mute-toggle";
@@ -316,6 +317,14 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
           batch: { picked: batch, toggle: (t, comment) => setBatch((b) => (b[t] === comment ? omit(b, t) : { ...b, [t]: comment })) },
           replying,
           onReplyDone: () => setReplying(null),
+          // Their author edits and deletes their own; the repo's admins delete anyone's. roll's own
+          // comments only: a host's are changed on the host.
+          may: (cm) => {
+            const own = cm.source === "roll" && cm.author.kind === "user" && !!me && cm.author.name === me;
+            return { edit: own, remove: cm.source === "roll" && (own || canManageRepo(info, r)) };
+          },
+          edit: (t, cm, body) => run(`edit-${cm}`, () => codeApi.editThreadComment(t, cm, body)),
+          remove: (t, cm) => run(`delete-${cm}`, () => codeApi.deleteThreadComment(t, cm)),
         };
         const diffReview: DiffReview = {
           threads: review.threads ?? [],
