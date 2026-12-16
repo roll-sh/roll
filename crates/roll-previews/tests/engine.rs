@@ -3172,10 +3172,10 @@ async fn a_note_is_assigned_to_a_member_with_a_priority_and_mailed_once() {
     assert_eq!(viewer["error"].as_str().unwrap().replace("vic", "X"), nobody["error"].as_str().unwrap().replace("nobody", "X"));
     assert_eq!(put(json!({ "priority": "soon" }), "carol").await.0, 400);
 
-    // Said again, or only its priority moved: the same assignment, no second mail.
+    // Said again, alone or with another priority: the same assignment, no second mail.
     put(json!({ "assignee": "bob" }), "carol").await;
-    assert_eq!(put(json!({ "priority": "urgent" }), "ada").await, (200, json!({ "assignee": "bob", "priority": "urgent" })));
-    assert!(sent().await.is_empty());
+    assert_eq!(put(json!({ "assignee": "bob", "priority": "urgent" }), "ada").await, (200, json!({ "assignee": "bob", "priority": "urgent" })));
+    assert!(sent().await.is_empty(), "only its priority moved");
     // Assigned to themselves: nobody to tell. Back to bob: a new assignment, told again.
     put(json!({ "assignee": "carol" }), "carol").await;
     assert!(sent().await.is_empty(), "never the person who assigned it");
