@@ -1488,7 +1488,7 @@ pub use points::MAX_POINTS;
 pub mod shell;
 pub mod traces;
 pub use masks::ErrorMasks;
-pub use requests::{NoteRecording, error_span};
+pub use requests::{NoteRecording, NotesFilter, error_span};
 mod requests;
 mod sessions;
 pub use sessions::{Funnel, SESSIONS_SCANNED, SessionsPage};
