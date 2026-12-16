@@ -978,8 +978,10 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
     let (rebuilt, rebuilt_auth) = old("q2", "kkq", READS).await;
     // kkp's only key has no descriptors: this one is no wider than its maker.
     let (harmless, harmless_auth) = old("p2", "kkp", "{}").await;
-    // kkn has no other key on record.
+    // kkn has no other key on record. And its next key's one possible maker is that key,
+    // whose own limits can't be told: neither can this one's.
     let (orphan, orphan_auth) = old("n2", "kkn", READS).await;
+    let (orphans, orphans_auth) = old("n3", "kkn", READS).await;
     // And one whose own descriptors grant nothing.
     let (nothing, _) = old("o6", "kko", r#"{"r":{}}"#).await;
     assert_eq!(reads(rebuilt_auth.clone()).await, "200 a-only,a2-only,b-only", "before: the key a narrowed key made reads what its maker doesn't");
@@ -990,12 +992,12 @@ async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
         v.sort();
         v
     };
-    assert_eq!(settled, Settled { rebuilt: sorted(vec![rebuilt.clone(), harmless.clone(), nothing.clone()]), invalidated: sorted(vec![ambiguous, orphan]) }, "what was settled");
+    assert_eq!(settled, Settled { rebuilt: sorted(vec![rebuilt.clone(), harmless.clone(), nothing.clone()]), invalidated: sorted(vec![ambiguous, orphan, orphans]) }, "what was settled");
     assert_eq!(reads(rebuilt_auth).await, "200 a-only,a2-only", "the key whose one possible maker is narrowed: limited as that maker now");
     assert_eq!(record(&rebuilt).get(MADE_BY).and_then(Value::as_str), Some(one.as_str()), "its maker, on record now");
     assert_eq!(reads(harmless_auth).await, "200 a-only,a2-only,b-only", "the key of a user with no narrowed key: as before");
     assert!(record(&harmless).get(MAKERS).and_then(Value::as_array).is_some_and(|m| m.is_empty()), "with no limit of a maker's");
-    for auth in [ambiguous_auth, orphan_auth] {
+    for auth in [ambiguous_auth, orphan_auth, orphans_auth] {
         assert_eq!(reads(auth).await, "401 ", "an invalidated key");
     }
     assert_eq!(reads(k1).await, "200 a-only,a2-only", "the narrowed key itself, still");
