@@ -264,7 +264,7 @@ toml = "1"
 http-body-util = "0.1"
 ignore = "0.4"
 http-body = "1"
-comrak = { version = "0.56", default-features = false }
+comrak = { version = "0.56", default-features = false, features = ["shortcodes"] }
 entities = "1.0.1"
 ammonia = "4"
 # TeX math in markdown (`$…$`) to MathML, which browsers draw themselves.
