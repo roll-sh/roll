@@ -176,6 +176,13 @@ function Today({ now }: { now: number }) {
 }
 
 function Said({ item, said }: { item: InboxItem; said: string }) {
+  if (item.request.sandbox)
+    return (
+      <div role="status" className={`${sheet} px-4 py-3 text-[13px] wrap-anywhere`}>
+        <p className="font-medium">{item.request.title.replace(/\?$/, "")}</p>
+        <p className="text-muted">{said}</p>
+      </div>
+    );
   return (
     <div role="status" className={`${sheet} flex items-center gap-3 px-4 py-3 text-[13px]`}>
       <span className="grid size-5 place-items-center rounded-full border border-line-2 text-ok">

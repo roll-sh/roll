@@ -7,13 +7,9 @@ import { colorVars, seedOf, useBotLook } from "@/lib/bot-color";
 import { Head, type HeadSpec } from "@/lib/bot-head";
 import { hexPath, type HexProfile } from "@/lib/bot-hex";
 import { type Behaviour, behaviourOf, frameOf, restPose, rigOf, temperament } from "@/lib/bot-motion";
-import { STATES } from "@/lib/bot-state";
 
-/** The ring's or dot's colour for a state; none when Done (and Thinking reads as Working's). */
+/** Only an interruption gets a marker. The face itself shows the work. */
 const TONE: Partial<Record<DisplayState, string>> = {
-  thinking: "text-accent",
-  working: "text-accent",
-  needs_you: "text-accent",
   blocked: "text-muted",
   failed: "text-danger",
 };
@@ -72,11 +68,8 @@ function useHead(root: React.RefObject<HTMLSpanElement | null>, spec: HeadSpec, 
  * nods once; on hold, head down and eyes half shut; failed, one small shake, then eyes shut; done,
  * one nod. At rest it blinks now and then and turns a little toward a pointer that comes near (with
  * `look`, on from 96 px, wherever the pointer is). `asleep` (off or paused): head down, eyes shut,
- * dimmed. Reduced motion holds each state's pose, still. With `state`, from 24 px up a 1.5 px ring
- * says it (accent while busy or asking, muted while blocked, danger when failed, none when done)
- * and breathes only while busy; below 24 px it's a 6 px dot at the lower right. The ring and dot
- * are the frame: they never move with the head. The "bot" chip goes beside its name wherever it's
- * named.
+ * dimmed. Reduced motion holds each state's pose, still. A blocked or failed bot has a quiet
+ * outline (below 24 px, a dot). The "bot" chip goes beside its name wherever it's named.
  *
  * `waiting`: a part that hasn't started (a goal's child before its turn): dimmed, the head at rest
  * and still, and no ring or dot whatever `state` says.
@@ -128,8 +121,7 @@ export function BotAvatar({
   const frame = useMemo(() => frameOf(restPose(first, tm), rig), [first, tm, rig]);
 
   const tone = state && !waiting ? TONE[state] : undefined;
-  // A ring or dot stays while the picture shows a state at all, so one that starts (Done →
-  // Working) or ends fades rather than pops, in the colour it last had.
+  // Fade an interruption's marker out in its last colour when work resumes.
   const kept = useRef(tone);
   if (tone) kept.current = tone;
   const marked = !!state && !waiting && !!kept.current;
@@ -138,7 +130,6 @@ export function BotAvatar({
   // The ring sits 2 px outside the hexagon (3 px from 64 px up), 1.5 px wide, drawn past the box
   // (the svg's overflow shows), so a ring never moves what's around the avatar.
   const gap = s >= 64 ? 3 : 2;
-  const busy = state && !waiting ? STATES[state].busy : false;
   const px = (n: number) => (n * s).toFixed(2);
   const outline = hexPath(s, face?.design.body ? 0 : -0.5, face?.design.profile);
   const plateScale = `scale(${s / 100})`;
@@ -235,8 +226,7 @@ export function BotAvatar({
               stroke="currentColor"
               strokeWidth={1.5}
               vectorEffect="non-scaling-stroke"
-              className={`${tone ?? kept.current} transition-colors duration-200 ease-out ${busy ? "pulse-dot" : ""}`}
-              style={{ transformOrigin: "center" }}
+              className={`${tone ?? kept.current} transition-colors duration-200 ease-out`}
               data-ring={tone ? state : undefined}
             />
           </g>
@@ -248,7 +238,7 @@ export function BotAvatar({
           className={`absolute block transition-opacity duration-200 ease-out motion-reduce:transition-none ${tone ? "" : "opacity-0"}`}
           style={{ right: s < 20 ? -1 : 0, bottom: s < 20 ? -1 : 0 }}
         >
-          <span className={`block size-1.5 rounded-full bg-current shadow-[0_0_0_1.5px_var(--bg)] transition-colors duration-200 ease-out ${tone ?? kept.current} ${busy ? "pulse-dot" : ""}`} />
+          <span className={`block size-1.5 rounded-full bg-current shadow-[0_0_0_1.5px_var(--bg)] transition-colors duration-200 ease-out ${tone ?? kept.current}`} />
         </span>
       )}
     </span>

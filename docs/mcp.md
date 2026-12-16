@@ -64,6 +64,14 @@ results kept to its repos by the gate), each with an id and its roll URL; `fetch
 withholds it. `?tools=search,fetch` gives a connection just those two (`?tools=search` alone is
 search mode).
 
+`code_get_bot_access` reads a bot's repository grants, limited by the caller's own reach for bot
+tokens. `agents_list_sandboxes` and `agents_get_sandbox_usage` show inventory, rates and usage.
+`agents_create_sandbox` requires a size and accepts an optional name. `agents_start_sandbox`, `agents_stop_sandbox`,
+`agents_update_sandbox` and `agents_delete_sandbox` target a sandbox ID. Updating changes the
+image and discards running processes or a sleep checkpoint. Deleting also discards the disk.
+The access gate applies to every call. In a bot's direct chat a change requires the signed-in
+admin's approval on the specific card. See [the tool list](code/mcp.md).
+
 ## Connect
 
 Use the API's address: `https://api.roll.sh/v1/mcp` on roll cloud, or `http://127.0.0.1:7070/v1/mcp`

@@ -4,6 +4,9 @@
 //! real Docker (skipped without it).
 
 mod common;
+#[path = "common/instances.rs"]
+mod instances;
+use instances::Instances;
 
 use agent_proto::{DaemonFrame, Delta, Entity, RelayFrame, Reply, Stamped, TerminalId};
 use axum::extract::{Path, State};
@@ -13,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use code_control::agents::sandbox::docker::{Docker, DockerConfig, Runtime};
 use code_control::agents::sandbox::machines::{Machines, MachinesConfig, list_price};
-use code_control::agents::sandbox::{BackendConfig, BackendError, BackendImage, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Size, Tagged, Tier, default_sizes, machines_sizes};
+use code_control::agents::sandbox::{BackendConfig, BackendError, BackendImage, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Size, Tier, default_sizes, machines_sizes};
 use common::daemon::Daemon;
 use common::{App, app_with};
 use parking_lot::Mutex;
@@ -1019,53 +1022,6 @@ fn each_look_is_charged_at_its_rate_plus_the_markup() {
     assert_eq!((u.running_ms, u.stopped_ms), (3 * hour, hour));
     let cost = 3_600_000 + 2 * 18_000_000 + 1_000_000;
     assert_eq!((u.cost_nanos, u.price_nanos), (Some(cost), cost * 6 / 5));
-}
-
-/// A backend in memory that can start an instance with its env changed (as docker and fargate
-/// can): each instance's state and env.
-#[derive(Default)]
-struct Instances(Mutex<BTreeMap<String, Instance>>);
-
-/// An instance's state and env.
-type Instance = (BackendState, BTreeMap<String, String>);
-
-#[async_trait::async_trait]
-impl SandboxBackend for Instances {
-    fn name(&self) -> &'static str {
-        "docker"
-    }
-    fn hourly_cost(&self, _: &Size) -> HourlyCost {
-        HourlyCost::default()
-    }
-    async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
-        self.0.lock().entry(spec.id.clone()).or_insert((BackendState::Running, spec.env.clone()));
-        Ok(spec.id.clone())
-    }
-    async fn tagged(&self) -> Result<Vec<Tagged>, BackendError> {
-        Ok(self.0.lock().keys().map(|id| Tagged { backend_id: id.clone(), sandbox_id: id.clone() }).collect())
-    }
-    async fn status(&self, id: &str) -> Result<BackendState, BackendError> {
-        Ok(self.0.lock().get(id).map_or(BackendState::Gone, |i| i.0.clone()))
-    }
-    async fn start(&self, id: &str) -> Result<(), BackendError> {
-        self.0.lock().get_mut(id).ok_or_else(|| BackendError::Permanent("gone".into()))?.0 = BackendState::Running;
-        Ok(())
-    }
-    async fn start_with(&self, id: &str, _: &SandboxSpec, change: &EnvChange) -> Result<bool, BackendError> {
-        let mut m = self.0.lock();
-        let i = m.get_mut(id).ok_or_else(|| BackendError::Permanent("gone".into()))?;
-        change.apply(&mut i.1);
-        i.0 = BackendState::Running;
-        Ok(true)
-    }
-    async fn stop(&self, id: &str) -> Result<(), BackendError> {
-        self.0.lock().get_mut(id).ok_or_else(|| BackendError::Permanent("gone".into()))?.0 = BackendState::Stopped;
-        Ok(())
-    }
-    async fn delete(&self, id: &str) -> Result<(), BackendError> {
-        self.0.lock().remove(id);
-        Ok(())
-    }
 }
 
 /// Values copied from roll secrets go to a sandbox's code only while their copier may reveal

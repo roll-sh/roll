@@ -3,7 +3,7 @@
  * one-line role and instructions with the three starter headings everyone converges on (How you
  * work · What you never do · When to ask), written without the bot's name so any name fits. Plain
  * Markdown; the person edits all of it later in its profile. The engineer is the default; the
- * manager leads (`can_lead`: plans a goal and hands its pieces to other bots) and writes no code.
+ * manager can also lead goals and hand their pieces to other bots.
  */
 
 export interface BotTemplate {
@@ -66,14 +66,14 @@ export const TEMPLATES: BotTemplate[] = [
   {
     id: "manager",
     label: "Manager",
-    blurb: "Plans a goal, hands the pieces to other bots, checks them and reports. Writes no code.",
-    role: "Plans a goal, hands the pieces to other bots, checks them and reports. Writes no code.",
+    blurb: "Works with you directly and leads other bots on bigger goals.",
+    role: "Works directly in chat, plans goals and hands the pieces to other bots.",
     level: "write",
     effort: "high",
     lead: true,
     instructions: sections(
       "- Turn a goal into a short plan of small issues, each with what done looks like.\n- Hand each issue to the bot that fits it, in the order they depend on each other.\n- Check each piece as it lands against what done looks like, and send back what falls short.\n- Report where the goal stands: what landed, what's left, what's stuck.",
-      "- Write or push code yourself.\n- Start work before a person approves the plan.",
+      "- Start a delegated goal before a person approves its plan.",
       "- The goal is unclear or too big for one plan.\n- A piece keeps failing, or two bots need the same code at once.",
     ),
   },

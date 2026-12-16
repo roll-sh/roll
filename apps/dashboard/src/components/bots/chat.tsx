@@ -14,7 +14,7 @@ import { manageOutcome, turnStart } from "@/lib/bot-together";
 import { BotAvatar } from "./bot-avatar";
 import { AgentsRan, AgentsStrip, AnswersBack, Exchanges, FromBot, ProgressCard, Receipts } from "./chat-together";
 import { useFollowEnd } from "./follow";
-import { answerText, confirmedAnswer, DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
+import { answerText, confirmedAnswer, DenialNote, RequestChoices, RequestWords, RequestWordsBox, sandboxOutcome, useAnswer } from "./request-answer";
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { Clock } from "./clock";
 
@@ -117,7 +117,7 @@ export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext;
   return (
     <>
       {start}
-      <ol className="space-y-6">
+      <ol className="bot-transcript space-y-6">
         {lines.map((l) => {
           const Line = LINES[l.kind] as (p: { line: ChatLine; ctx: ChatContext }) => ReactNode;
           const turn = l.kind === "turn" ? l.turn.id : undefined;
@@ -155,7 +155,7 @@ const timeWord = (at: number) => {
 function Mine({ children }: { children: ReactNode }) {
   return (
     <div className="bot-arrive flex justify-end" role="group" aria-label="You said">
-      <p className="max-w-[85%] rounded-2xl rounded-br-md bg-fg/[0.07] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{children}</p>
+      <p className="max-w-[85%] rounded-2xl rounded-br-md bg-fg/[0.07] px-3.5 py-2 text-[14px] leading-relaxed wrap-anywhere whitespace-pre-wrap text-fg">{children}</p>
     </div>
   );
 }
@@ -218,6 +218,15 @@ function TurnLines({ turn: t, ctx }: { turn: Turn; ctx: ChatContext }) {
         ))}
       {/* A yes or a no to its change to bots: no turn follows, so the line is the record. */}
       {requests.map(manageOutcome).map((line, i) => line && <Quiet key={i}>{line}</Quiet>)}
+      {requests.map((r) => {
+        const outcome = sandboxOutcome(r);
+        return outcome && (
+          <div key={r.id} role="status" className="ml-9 border-l-2 border-line-2 pl-3 text-[13px] wrap-anywhere">
+            <p className="font-medium">{r.title.replace(/\?$/, "")}</p>
+            <p className={r.answer?.sandbox?.error ? "text-danger" : "text-muted"}>{outcome}</p>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -249,7 +258,7 @@ function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatCon
     );
   }
   return (
-    <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-accent/30 bg-accent/[0.04] px-3.5 py-3">
+    <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-line bg-fg/[0.02] px-3.5 py-3">
       <RequestWords request={r} handle={handle} owner={owner} size="inline" />
       {r.options.length > 0 && (
         <div className="mt-3">
