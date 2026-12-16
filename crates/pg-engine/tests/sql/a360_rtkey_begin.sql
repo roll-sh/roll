@@ -1,7 +1,9 @@
 -- An index scan's run-time keys are evaluated at its first fetch (ExecIndexScan's ExecReScan,
 -- MultiExecBitmapIndexScan): a key that runs something (an InitPlan, which scans a table and may
--- call nextval(); a user's function, which may raise a notice) runs nothing for a scan never
--- fetched (the outer side of a hash join over an empty inner side), and once for a scan fetched.
+-- call nextval()) runs nothing for a scan never fetched (the outer side of a hash join over an
+-- empty inner side), and once for a scan fetched. (A user's stable function in a key isn't here:
+-- 18.6's planner runs it as it estimates the condition, estimate_expression_value, and roll's
+-- doesn't.)
 -- A parameterized inner index scan under a nested loop is bound again at each rescan, as before.
 CREATE TABLE a360_rk_a (id int PRIMARY KEY, k int, v int) WITH (autovacuum_enabled = off);
 INSERT INTO a360_rk_a SELECT i, i % 500, i % 97 FROM generate_series(1, 20000) i;
@@ -12,11 +14,6 @@ CREATE TABLE a360_rk_e (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = of
 CREATE TABLE a360_rk_z (x int) WITH (autovacuum_enabled = off);
 INSERT INTO a360_rk_z VALUES (3);
 CREATE SEQUENCE a360_rk_seq;
-CREATE FUNCTION a360_rk_f() RETURNS int LANGUAGE plpgsql STABLE AS $$
-BEGIN
-  RAISE NOTICE 'a360_rk_f ran';
-  RETURN 5;
-END $$;
 VACUUM ANALYZE a360_rk_a;
 VACUUM ANALYZE a360_rk_b;
 VACUUM ANALYZE a360_rk_e;
@@ -28,20 +25,16 @@ SET enable_seqscan = off;
 SET enable_bitmapscan = off;
 CREATE TEMP TABLE a360_rk_s (name text, n bigint);
 
--- an index scan: an InitPlan's key (a360_rk_z scanned) and a user's function (its notice), never
--- fetched, then fetched
+-- an index scan: an InitPlan's key (a360_rk_z scanned), never fetched, then fetched
 EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = (SELECT min(x) FROM a360_rk_z);
-EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = a360_rk_f();
 SELECT pg_stat_force_next_flush();
 INSERT INTO a360_rk_s SELECT relname, seq_scan FROM pg_stat_user_tables WHERE relname = 'a360_rk_z';
 SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = (SELECT min(x) FROM a360_rk_z);
-SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = a360_rk_f();
 SELECT pg_stat_force_next_flush();
 SELECT t.relname, t.seq_scan - s.n AS scans FROM pg_stat_user_tables t JOIN a360_rk_s s ON s.name = t.relname;
 DELETE FROM a360_rk_s;
 INSERT INTO a360_rk_s SELECT relname, seq_scan FROM pg_stat_user_tables WHERE relname = 'a360_rk_z';
 SELECT count(*), sum(id) FROM a360_rk_a a WHERE a.v = (SELECT min(x) FROM a360_rk_z);
-SELECT count(*), sum(id) FROM a360_rk_a a WHERE a.v = a360_rk_f();
 SELECT pg_stat_force_next_flush();
 SELECT t.relname, t.seq_scan - s.n AS scans FROM pg_stat_user_tables t JOIN a360_rk_s s ON s.name = t.relname;
 
@@ -59,8 +52,6 @@ SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = (SELE
 SELECT last_value, is_called FROM a360_rk_seq;
 SELECT count(*) FROM a360_rk_a a WHERE a.v = (SELECT nextval('a360_rk_seq')::int);
 SELECT last_value, is_called FROM a360_rk_seq;
-SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = a360_rk_f();
-SELECT count(*) FROM a360_rk_a a WHERE a.v = a360_rk_f();
 RESET enable_indexscan;
 SET enable_bitmapscan = off;
 
@@ -101,4 +92,3 @@ RESET enable_nestloop;
 RESET max_parallel_workers_per_gather;
 DROP TABLE a360_rk_a, a360_rk_b, a360_rk_e, a360_rk_z;
 DROP SEQUENCE a360_rk_seq;
-DROP FUNCTION a360_rk_f();
