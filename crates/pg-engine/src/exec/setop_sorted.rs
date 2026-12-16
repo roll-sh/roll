@@ -461,7 +461,7 @@ mod tests {
 
     /// The first row of each run of equal numbers of the arms merged.
     fn firsts(arms: &[&[(i32, char)]]) -> Vec<(i32, char)> {
-        let mut next: Vec<std::vec::IntoIter<(i32, char)>> = arms.iter().map(|a| a.to_vec().into_iter()).collect();
+        let mut next: Vec<_> = arms.iter().map(|a| a.iter().copied()).collect();
         let mut merge = Merge::new(next.len());
         let mut out: Vec<(i32, char)> = Vec::new();
         loop {

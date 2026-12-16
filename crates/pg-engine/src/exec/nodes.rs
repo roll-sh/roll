@@ -6587,9 +6587,14 @@ impl SetOpNode {
         let mut table = self.hashed_union(plan, ctx)?;
         super::setop_sorted::sorted(
             order,
-            &mut || match &mut table {
-                Some(t) => t.next_row(ctx),
-                None => Ok(None),
+            &mut || {
+                let Some(t) = &mut table else { return Ok(None) };
+                let r = t.next_row(ctx)?;
+                // (Its last row out: the table goes before the Sort sorts.)
+                if r.is_none() {
+                    table = None;
+                }
+                Ok(r)
             },
             ctx,
         )

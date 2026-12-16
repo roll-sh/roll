@@ -2115,6 +2115,54 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## REINDEX builds each index again (2026-12-16, agent 351)
+
+HANDOFF "REINDEX builds each index again from its table's rows, a valid one too" has what it is.
+`bench/reindex.sh`: ri (id int PK, k int of 1,000 values, t text = md5), 300,000 rows, an index on k and
+on t, VACUUM ANALYZE, CHECKPOINT; each statement five times, user instructions of the server's cgroup
+(the flushes the statement's writes start, when they fall in the window) and its time, the median of ten
+(B/N/N/B) or five (18.6). b53 = origin `f2aef75d6b`, n102 = `0626a536a5` (the code of the hand-in); pg =
+PostgreSQL 18.6.
+
+| statement | 18.6 | b53 | n102 [range] | n102 / b53 | n102 / 18.6 |
+|---|---:|---:|---:|---:|---:|
+| REINDEX INDEX ri_k (int) | 955.5 M, 264 ms | 1,849.3 M, 464 ms | 2,093.9 M [1,821, 2,439], 439 ms | 1.13x | 2.19x |
+| REINDEX INDEX ri_t (text) | 1,127.9 M, 341 ms | 2,360.2 M, 727 ms | 3,950.6 M [3,169, 5,484], 723 ms | 1.67x | 3.50x |
+| REINDEX TABLE ri (three) | 2,741.6 M, 1,028 ms | 5,663.5 M, 1,485 ms | 11,576.0 M [11,182, 12,301], 1,590 ms | 2.04x | 4.22x |
+
+Foreign load 1.9 to 2.8 (b53 2.55 / 2.76, n102 1.90 / 2.08; 18.6's 3.37). n102's spread is the flushes:
+whether a statement's entries are flushed inside its window or the next's.
+
+**By thread** (`bench/riprof.sh`: REINDEX TABLE three times under perf record, 5 s after; M a statement):
+b53 roll-conn 5,675 (the btree model's key sort 587, decoding the rows 490, `sizing::ensure` 165); n102
+roll-conn 5,009 (the key sort 603, zstd of the build's runs 435, `put_index_run` 234), the parallel
+build's thread 1,275, roll-flush 5,511 (zstd 837, the merge 627 + 278, cursors 405, `SstWriter::add_from`
+344, the range deletion's `covering` 275).
+
+## merge_l0 weighing live versions, profiled (2026-12-15, agent 351)
+
+HANDOFF "The flush thread: `merge_l0` weighing live versions, measured: not worth it". TPC-B 32 on b52 =
+origin `4ac15dc251`, 160,000 warmed, 1,440,000 counted (2,114 tps, 329.8 k instructions a transaction,
+foreign 2.57, a batch train running: bytes, not instructions); the engine's `merged L0` / `compacted`
+lines and the MANIFEST every second (`bench/l0watch.py`). L0's cap: 32 MiB counted (files x 4/5);
+`L0_MERGE_RATIO` 2.
+
+| L0 merge | files in | bytes in | bytes out | kept |
+|---:|---:|---:|---:|---:|
+| 1 | 3 | 18.42 MB | 16.77 MB | 91.1% |
+| 2 | 3 | 21.32 MB | 16.97 MB | 79.6% |
+| 3 | 3 | 28.24 MB | 25.69 MB | 91.0% |
+| 4 | 3 | 14.25 MB | 10.71 MB | 75.2% |
+| 5 | 3 | 20.21 MB | 17.75 MB | 87.8% |
+| 6 | 3 | 26.58 MB | 24.60 MB | 92.6% |
+| 7 | 3 | 33.98 MB | 31.37 MB | 92.3% |
+
+| merge declined (then a compaction) | L0 | L1 beside it | declined by | at 91% live |
+|---|---|---:|---|---|
+| 1 | 3 files, 30.2 MB (24.2 counted) | 46.1 MB | ratio, 48.3 >= 46.1 | 44.0 < 46.1: merged |
+| 2 | 3 files, 46.7 MB (37.4 counted) | | cap | 34.0: still over |
+| 3 | 3 files, 40.8 MB (32.7 counted) | 57.1 MB | ratio, 65.3 >= 57.1 | 60.1: still declined |
+
 ## A commit takes the shards whose estimates changed, alone (2026-12-15, agent 351)
 
 HANDOFF "Tables past the model: a commit takes the shards whose estimates changed, alone" has what it is.
@@ -4142,6 +4190,92 @@ within 0.2%.
 | `Scan::fill_batch_rows` (both range reads) | 10.3% |
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
+
+## A sorted UNION's memory: its Sorts', and work_mem's (2026-12-16, agent 361)
+
+cand/a361-35 (HANDOFF "A sorted UNION reads its arms into its Sorts: work_mem, then disk"). The sorted forms of
+a UNION (cand/a361-34) held every row before sorting and the whole output before giving a row out; they now
+feed the plan's Sorts a row at a time and are read off them. The cell that showed it is the numeric UNION of
+60 values at three scales each, 2,000,000 rows, whose form really runs (the groups' rows differ).
+
+Builds: verify, c0 = origin 4ac15dc251's sources, c2 = the candidate (77e1b267b2's sources; c1, one change
+earlier, for the instruction counts), all `cargo build --profile verify --bin roll-engine`; cd1 = a plain dist
+build of the candidate (`tools/dist.sh`) for the comparison with PostgreSQL 18.6 (the reference container,
+default settings but work_mem and max_parallel_workers_per_gather = 0). Tables as in the section below.
+
+**Peak memory.** The server's RssAnon sampled every 50 ms while the statement runs once in a fresh server, MB
+over its RssAnon before; PostgreSQL's the same from its container's cgroup (`anon`). One or two passes:
+
+| statement (`... ORDER BY 1`) | origin | the candidate | PostgreSQL 18.6 |
+|---|---|---|---|
+| numerics, 60 values at three scales each, work_mem 256MB | 376.8 384.6 | 346.1 346.1 | 65.9 68.1 |
+| the same, 4MB | 322.4 310.7 | 84.4 81.8 | 16.4 16.3 |
+| numerics, 60 values at one scale each, 256MB | 34.8 | 31.1 | 68.6 |
+| the same, 4MB | 25.4 | 32.0 | 16.5 |
+| numerics, 1,000,000 values, 256MB | 287.8 | 267.0 | 43.7 |
+| the same, 4MB | 233.8 233.3 | 78.4 76.9 | 15.6 |
+| ints, 1,000,000 values, 256MB | 159.8 186.6 | 165.7 171.1 | |
+| the same, 4MB | 114.8 105.4 | 66.6 70.9 | |
+| text, 1,000,000 values, 4MB | 137.3 136.9 | 78.7 66.5 | |
+| ints, 60 values, 256MB | 74.3 74.2 | 74.2 74.1 | |
+| the int UNION with no ORDER BY | 135.4 | 135.5 | |
+| the numeric UNION with no ORDER BY | 237.6 | 237.1 | 56.9 |
+| control: `SELECT m FROM a361n_t ORDER BY 1`, a plain Sort of 1,000,000 numerics, 256MB | 199.0 | 177.8 | 37.4 |
+| the control at 4MB | 52.4 | 46.2 | 12.3 |
+
+The bar set for the three-scale cell was the form holding no more than two of roll's own Sorts hold for those
+rows, within 10%: the control puts that at 356 to 398 MB at 256MB and 92 to 105 MB at 4MB, and the cell reads
+346 and 82 to 84. What is left to PostgreSQL's 66 and 16 MB is the control's own gap, a Sort's footprint a row
+(178 to 199 MB for PostgreSQL's 37; 46 to 52 for 12 once spilled): the sort's row store, not this form.
+At 4MB the mostly distinct UNIONs hold a third of what they did, on origin too before cand/a361-33 (the
+hashed form's rows under a Sort node: 76.5 MB for the numerics); the UNIONs that don't come this way are
+unchanged.
+
+**Instructions**, M user instructions a statement, verify, two passes of each build (c0, c1):
+
+| statement (`... ORDER BY 1`) | origin | the candidate | |
+|---|---|---|---|
+| numerics, 2,000,000 rows of 60 values at three scales each, work_mem 256MB | 12,965.1 12,965.4 | 12,649.6 12,646.6 | -2.4% |
+| the same, 4MB | 17,205.4 17,210.9 | 16,806.9 16,805.3 | -2.3% |
+| numerics, 60 values at one scale each, 256MB | 6,359.8 6,359.9 | 6,356.9 6,358.8 | level |
+| the same, 4MB | 6,353.4 6,353.6 | 6,350.6 6,348.5 | level |
+| numerics, 1,200,000 rows, 1,000,000 values, 256MB | 7,426.0 7,425.9 | 7,249.6 7,248.3 | -2.4% |
+| the same, 4MB | 9,810.2 9,810.4 | 9,595.0 9,594.7 | -2.2% |
+| ints, 2,000,000 rows of 60 values, 256MB | 5,205.6 5,202.5 | 5,202.4 5,200.6 | level |
+| two int columns, 2,000,000 rows, 256MB | 6,086.6 6,087.8 | 6,087.6 6,087.9 | level |
+| ints, 1,200,000 rows, 1,000,000 values, 256MB | 5,824.3 5,824.7 | 5,889.2 5,887.3 | +1.1% |
+| the same, 4MB | 8,139.0 8,137.8 | 8,191.4 8,187.3 | +0.6% |
+| text, 1,200,000 rows, 1,000,000 values, 256MB | 7,626.6 7,627.0 | 7,691.4 7,688.8 | +0.8% |
+| the same, 4MB | 10,955.9 10,965.1 | 10,991.7 11,002.8 | level |
+| the int UNION with no ORDER BY | 4,746.7 4,747.1 | 4,746.8 4,746.9 | level |
+| the numeric UNION with no ORDER BY | 5,949.4 5,949.8 | 5,949.0 5,947.7 | level |
+| UNION ALL of the ints | 5,531.2 5,531.5 | 5,531.2 5,568.1 | level |
+| INTERSECT of the ints | 5,266.4 5,266.7 | 5,269.3 5,277.5 | level |
+| INTERSECT of the numerics | 6,283.1 6,283.3 | 6,282.8 6,282.8 | level |
+
+The numeric forms cost 2% less (their rows go into the Sorts as they come, where they were collected and
+handed over); the plain types' distinct rows cost 0.6 to 1.1% more where there are a million of them (a
+row at a time into the Sort, and pulled out of it, where the Sort took a vector), and nothing where there
+are few.
+
+**Against PostgreSQL 18.6**, the dist build, two passes each:
+
+| statement (`... ORDER BY 1`) | the candidate, dist | PostgreSQL 18.6 | |
+|---|---|---|---|
+| numerics, 60 values at three scales each, work_mem 256MB | 11,160.7 11,163.7 | 7,269.7 7,269.7 | +54% |
+| the same, 4MB | 14,671.8 14,671.8 | 7,640.2 7,640.2 | +92% |
+| numerics, 60 values at one scale each, 256MB | 5,530.0 5,522.2 | 7,174.0 7,174.0 | -23% |
+| the same, 4MB | 5,526.5 5,518.7 | 7,548.0 7,543.9 | -27% |
+| numerics, 1,000,000 values, 256MB | 6,368.7 6,368.8 | 3,506.4 3,506.4 | +82% |
+| the same, 4MB | 8,350.5 8,350.8 | 4,853.0 4,857.0 | +72% |
+| control: a plain Sort of 1,000,000 numerics, 256MB | 3,458.9 3,458.8 | 3,093.7 3,092.1 | +12% |
+| the control at 4MB | 5,224.9 5,224.9 | 3,036.4 3,043.9 | +72% |
+
+Where no group's rows differ roll sorts 60 rows and PostgreSQL 2,000,000: ahead by a quarter. Where the form
+runs, roll is behind by half at 256MB and nearly twice at 4MB; the control gives the Sort's own share of
+that (+12% within work_mem, +72% spilled, for one Sort of 1,000,000 numerics), and the form is two such Sorts, a
+merge and a Unique over 2,000,000 rows. The mostly distinct UNION is behind by 72 to 82% for the same
+reason. The Sort's footprint and its spilled speed are agent 362's item, with these figures as its start.
 
 ## A UNION under an ORDER BY in its plan's form (2026-12-15, agent 361)
 

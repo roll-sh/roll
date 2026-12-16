@@ -1,0 +1,172 @@
+> CREATE TABLE a351r_t (id int PRIMARY KEY, a int, b text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a351r_t SELECT g, g % 100, 'v' || g FROM generate_series(1, 4000) g
+-- INSERT 0 4000
+
+> CREATE FUNCTION a351r_f(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1 * 2; END$$
+-- CREATE FUNCTION
+
+> CREATE INDEX a351r_a ON a351r_t (a)
+-- CREATE INDEX
+
+> CREATE INDEX a351r_fx ON a351r_t (a351r_f(a))
+-- CREATE INDEX
+
+> ANALYZE a351r_t
+-- ANALYZE
+
+> CREATE TEMP TABLE a351r_files AS SELECT relname, relfilenode FROM pg_class WHERE relname LIKE 'a351r_%' AND relkind = 'i'
+-- SELECT 3
+
+> CREATE OR REPLACE FUNCTION a351r_f(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1 * 3; END$$
+-- CREATE FUNCTION
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT seq_scan FROM pg_stat_user_tables WHERE relname = 'a351r_t'
+seq_scan:int8
+3
+-- SELECT 1
+
+> REINDEX INDEX a351r_fx
+-- REINDEX
+
+> EXPLAIN (COSTS OFF) SELECT min(a), max(a), count(*) FROM a351r_t WHERE a351r_f(a) = 30
+QUERY PLAN:text
+Aggregate
+  ->  Index Scan using a351r_fx on a351r_t
+        Index Cond: (a351r_f(a) = 30)
+-- EXPLAIN
+
+> SELECT min(a), max(a), count(*) FROM a351r_t WHERE a351r_f(a) = 30
+min:int4 | max:int4 | count:int8
+10 | 10 | 40
+-- SELECT 1
+
+> SELECT count(*) FROM a351r_t WHERE a351r_f(a) = 20
+count:int8
+0
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT seq_scan FROM pg_stat_user_tables WHERE relname = 'a351r_t'
+seq_scan:int8
+4
+-- SELECT 1
+
+> DELETE FROM a351r_t WHERE id % 10 <> 0
+-- DELETE 3600
+
+> SELECT relname, pg_relation_size(oid) FROM pg_class WHERE relname IN ('a351r_t_pkey', 'a351r_a', 'a351r_fx') ORDER BY 1
+relname:name | pg_relation_size:int8
+a351r_a | 49152
+a351r_fx | 49152
+a351r_t_pkey | 106496
+-- SELECT 3
+
+> REINDEX TABLE a351r_t
+-- REINDEX
+
+> SELECT relname, pg_relation_size(oid) FROM pg_class WHERE relname IN ('a351r_t_pkey', 'a351r_a', 'a351r_fx') ORDER BY 1
+relname:name | pg_relation_size:int8
+a351r_a | 16384
+a351r_fx | 16384
+a351r_t_pkey | 32768
+-- SELECT 3
+
+> SELECT f.relname, c.relfilenode <> f.relfilenode AS new_file FROM a351r_files f JOIN pg_class c USING (relname) ORDER BY 1
+relname:name | new_file:bool
+a351r_a | t
+a351r_fx | t
+a351r_t_pkey | t
+-- SELECT 3
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT seq_scan FROM pg_stat_user_tables WHERE relname = 'a351r_t'
+seq_scan:int8
+8
+-- SELECT 1
+
+> SELECT min(a), max(a), count(*) FROM a351r_t WHERE a351r_f(a) = 30
+min:int4 | max:int4 | count:int8
+10 | 10 | 40
+-- SELECT 1
+
+> SELECT id, a FROM a351r_t WHERE id = 1230
+id:int4 | a:int4
+1230 | 30
+-- SELECT 1
+
+> SELECT count(*) FROM a351r_t WHERE a = 30
+count:int8
+40
+-- SELECT 1
+
+> CREATE SCHEMA a351rs
+-- CREATE SCHEMA
+
+> CREATE TABLE a351rs.t (a int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a351rs.t SELECT g % 50 FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> CREATE INDEX a351rs_fx ON a351rs.t (a351r_f(a))
+-- CREATE INDEX
+
+> CREATE OR REPLACE FUNCTION a351r_f(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1 * 5; END$$
+-- CREATE FUNCTION
+
+> REINDEX SCHEMA a351rs
+-- REINDEX
+
+> SELECT min(a), max(a), count(*) FROM a351rs.t WHERE a351r_f(a) = 50
+min:int4 | max:int4 | count:int8
+10 | 10 | 20
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION a351r_f(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1 * 7; END$$
+-- CREATE FUNCTION
+
+> REINDEX INDEX CONCURRENTLY a351rs.a351rs_fx
+-- REINDEX
+
+> SELECT min(a), max(a), count(*) FROM a351rs.t WHERE a351r_f(a) = 70
+min:int4 | max:int4 | count:int8
+10 | 10 | 20
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> DROP SCHEMA a351rs CASCADE
+NOTICE 00000: drop cascades to table a351rs.t
+-- DROP SCHEMA
+
+> DROP TABLE a351r_t
+-- DROP TABLE
+
+> DROP FUNCTION a351r_f(int)
+-- DROP FUNCTION
+
