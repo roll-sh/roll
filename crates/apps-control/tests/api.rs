@@ -12858,6 +12858,10 @@ async fn a_private_git_url_fetches_with_its_login() {
             assert_eq!((env, reference, maker), ("production", "roll://production/git/TOKEN", "usr_ada@runtime:production"));
             Ok(TOKEN.lock().clone())
         }
+        // Whoever moves its source may reveal production's (changing what it runs asks).
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
     }
     let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Tokens)).await;
     let git = Arc::new(GitHost::default());

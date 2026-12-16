@@ -65,9 +65,12 @@ person's session that hasn't signed in or confirmed it's them in the last two ho
   `…/files` (`GET` and `PUT`), `POST …/shell/sessions`, a job's `…/logs`, a sandbox's
   `POST …/sandboxes`, `…/exec` and `…/files`, `…/deploys/{dep}/image`, `DELETE` of the
   environment, a `PUT` of it that lowers a gate (fewer `approvals`, a `freeze` lifted or changed,
-  any `access`, `wait_for_ci` off, `egress` opened), `POST …/hook`, `…/config/rotate` and
-  `…/template/rotate`, and a `…/volume/backups/{bid}/restore` of production's backup (`from`
-  production, or none into production); streams ask before the upgrade;
+  any `access`, `wait_for_ci` off, `egress` opened, a `mirror` or `split` set, moved or widened),
+  `POST …/hook`, `…/config/rotate` and `…/template/rotate`, a `…/volume/backups/{bid}/restore` of
+  production's backup (`from` production, or none into production), a `PATCH
+  /v1/apps/services/{id}` that changes the code production runs, and a production deploy of a
+  `revision` other than its branch's head (README, "Permissions and MCP": these two also need
+  `reveal` on production, a 403 `forbidden` without it); streams ask before the upgrade;
 - anywhere: `POST …/template/queries/{q}/links`, a `PATCH …/template/queries/{q} {query}` or a
   version's `…/restore` of a query with live links, `POST …/links/{kind}/{ref}/rotate`,
   `DELETE /v1/apps/services/{id}` and `POST …/transfer`.
