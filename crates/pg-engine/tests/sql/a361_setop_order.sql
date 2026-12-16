@@ -24,7 +24,11 @@ CREATE TABLE a361s_n1 (a int, b int) WITH (autovacuum_enabled = off);
 CREATE TABLE a361s_n2 (a int, b int) WITH (autovacuum_enabled = off);
 INSERT INTO a361s_n1 SELECT CASE WHEN g % 7 = 0 THEN NULL ELSE g % 50 END, g % 11 FROM generate_series(1, 2000) g;
 INSERT INTO a361s_n2 SELECT CASE WHEN g % 5 = 0 THEN NULL ELSE g % 60 END, g % 13 FROM generate_series(1, 3000) g;
-ANALYZE a361s_a; ANALYZE a361s_b; ANALYZE a361s_big; ANALYZE a361s_big2; ANALYZE a361s_c; ANALYZE a361s_p; ANALYZE a361s_n1; ANALYZE a361s_n2;
+CREATE TABLE a361s_i1 (id int, y text COLLATE "en-x-icu", n numeric, c char(6)) WITH (autovacuum_enabled = off);
+CREATE TABLE a361s_i2 (id int, y text COLLATE "en-x-icu", n numeric, c char(6)) WITH (autovacuum_enabled = off);
+INSERT INTO a361s_i1 SELECT g, CASE g % 4 WHEN 0 THEN 'b' WHEN 1 THEN 'B' WHEN 2 THEN 'a' ELSE 'C' END || (g % 500), (g % 700) + CASE g % 3 WHEN 0 THEN 0.0 WHEN 1 THEN 0.00 ELSE 0.000 END, CASE g % 2 WHEN 0 THEN 'x' ELSE 'x  ' END || (g % 90) FROM generate_series(1, 4000) g;
+INSERT INTO a361s_i2 SELECT g, CASE g % 4 WHEN 0 THEN 'B' WHEN 1 THEN 'b' WHEN 2 THEN 'a' ELSE 'c' END || (g % 450), (g % 650) + CASE g % 3 WHEN 0 THEN 0.000 WHEN 1 THEN 0.0 ELSE 0.00 END, CASE g % 2 WHEN 0 THEN 'x ' ELSE 'x' END || (g % 80) FROM generate_series(1, 5000) g;
+ANALYZE a361s_a; ANALYZE a361s_b; ANALYZE a361s_big; ANALYZE a361s_big2; ANALYZE a361s_c; ANALYZE a361s_p; ANALYZE a361s_n1; ANALYZE a361s_n2; ANALYZE a361s_i1; ANALYZE a361s_i2;
 SET max_parallel_workers_per_gather = 0;
 -- The row order: an ORDER BY on the first of two columns; the Unique's rows are in both columns' order.
 EXPLAIN (COSTS OFF) SELECT id % 5 AS a, id % 7 AS b FROM a361s_big UNION SELECT id % 5, id % 6 FROM a361s_big2 ORDER BY 1;
@@ -120,4 +124,34 @@ EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_
 (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY b DESC, a LIMIT 20;
 EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY a;
 (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY a OFFSET 380;
+-- A sorted INTERSECT / EXCEPT reads its inputs into its Sorts past work_mem, and counts the second into the
+-- first's groups within it: the same rows either way (a numeric's scale, a bpchar's spaces, an ICU collation's
+-- order), and at 64kB each Sort's rows and Disk as the plan's.
+SELECT md5(string_agg(y, ',')), count(*) FROM (SELECT y FROM a361s_i1 INTERSECT SELECT y FROM a361s_i2 ORDER BY 1) s;
+SELECT md5(string_agg(n::text, ',')), count(*) FROM (SELECT n FROM a361s_i1 INTERSECT SELECT n FROM a361s_i2 ORDER BY 1) s;
+SELECT md5(string_agg(n::text, ',')), count(*) FROM (SELECT n FROM a361s_i2 EXCEPT SELECT n FROM a361s_i1 WHERE n < 300 ORDER BY 1) s;
+SELECT md5(string_agg(n::text, ',')), count(*) FROM (SELECT n FROM a361s_i1 INTERSECT ALL SELECT n FROM a361s_i2 ORDER BY 1) s;
+SELECT md5(string_agg(n::text, ',')), count(*) FROM (SELECT n FROM a361s_i2 EXCEPT ALL SELECT n FROM a361s_i1 WHERE n < 300 ORDER BY 1) s;
+SELECT md5(string_agg(c || octet_length(c), ',')), count(*) FROM (SELECT c FROM a361s_i1 INTERSECT SELECT c FROM a361s_i2 ORDER BY 1) s;
+SET work_mem = '64kB';
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT y FROM a361s_i1 INTERSECT SELECT y FROM a361s_i2 ORDER BY 1;
+SELECT md5(string_agg(y, ',')), count(*) FROM (SELECT y FROM a361s_i1 INTERSECT SELECT y FROM a361s_i2 ORDER BY 1) s;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT n FROM a361s_i1 INTERSECT SELECT n FROM a361s_i2 ORDER BY 1;
+SELECT md5(string_agg(n::text, ',')), count(*) FROM (SELECT n FROM a361s_i1 INTERSECT SELECT n FROM a361s_i2 ORDER BY 1) s;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT n FROM a361s_i2 EXCEPT SELECT n FROM a361s_i1 WHERE n < 300 ORDER BY 1;
+SELECT md5(string_agg(n::text, ',')), count(*) FROM (SELECT n FROM a361s_i2 EXCEPT SELECT n FROM a361s_i1 WHERE n < 300 ORDER BY 1) s;
+SELECT md5(string_agg(n::text, ',')), count(*) FROM (SELECT n FROM a361s_i1 INTERSECT ALL SELECT n FROM a361s_i2 ORDER BY 1) s;
+SELECT md5(string_agg(n::text, ',')), count(*) FROM (SELECT n FROM a361s_i2 EXCEPT ALL SELECT n FROM a361s_i1 WHERE n < 300 ORDER BY 1) s;
+SELECT md5(string_agg(c || octet_length(c), ',')), count(*) FROM (SELECT c FROM a361s_i1 INTERSECT SELECT c FROM a361s_i2 ORDER BY 1) s;
+RESET work_mem;
 RESET enable_hashagg;
+-- A hashed INTERSECT / EXCEPT keeps a row a group of its first input and counts the second: the first row read
+-- of a group, as many times as the operation keeps it.
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT n FROM a361s_i1 INTERSECT SELECT n FROM a361s_i2;
+SELECT count(*), sum(length(n::text)), sum(n) FROM (SELECT n FROM a361s_i1 INTERSECT SELECT n FROM a361s_i2) s;
+SELECT count(*), sum(length(n::text)), sum(n) FROM (SELECT n FROM a361s_i2 EXCEPT SELECT n FROM a361s_i1 WHERE n < 300) s;
+SELECT count(*), sum(length(n::text)), sum(n) FROM (SELECT n FROM a361s_i1 INTERSECT ALL SELECT n FROM a361s_i2) s;
+SELECT count(*), sum(length(n::text)), sum(n) FROM (SELECT n FROM a361s_i2 EXCEPT ALL SELECT n FROM a361s_i1 WHERE n < 300) s;
+SELECT count(*), sum(octet_length(c)) FROM (SELECT c FROM a361s_i1 INTERSECT SELECT c FROM a361s_i2) s;
+SELECT id % 7 AS g FROM a361s_i1 INTERSECT ALL SELECT id % 5 FROM a361s_i2 WHERE id < 40;
+SELECT n FROM a361s_i1 WHERE id < 0 INTERSECT SELECT n / (id - id) FROM a361s_i2;
