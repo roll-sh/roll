@@ -848,6 +848,15 @@ async fn contributions_count_for_the_person_and_private_repos_stay_unnamed() {
     common::git(home, &w, &["add", "-A"]);
     common::git(home, &w, &["commit", "-qm", "topic"]);
     common::git(home, &w, &["push", "-q", "origin", "topic"]);
+    // A second push revises it, as hers (the timeline's "ada pushed revision 2"; a push writes as the server).
+    common::write(&w, "j.txt", "x\n");
+    common::git(home, &w, &["add", "-A"]);
+    common::git(home, &w, &["commit", "-qm", "topic 2"]);
+    common::git(home, &w, &["push", "-q", "origin", "topic"]);
+    let (_, open) = a.req("GET", "/v1/code/repos/ada/open/changes", None, ada).await;
+    let topic = open.as_array().unwrap().iter().find(|c| c["branch"] == "topic").unwrap()["id"].as_str().unwrap().to_string();
+    let (_, revs) = a.req("GET", &format!("/v1/code/changes/{topic}/revisions"), None, ada).await;
+    assert_eq!((&revs[0]["revision"], &revs[0]["by"]), (&json!(2), &json!({ "name": "ada", "agent": false })), "{revs}");
     let (s, c) = a.req("POST", "/v1/code/repos/bob/pub/changes", change, bob).await;
     assert_eq!(s, StatusCode::CREATED, "{c}");
     let reviews = format!("/v1/code/changes/{}/reviews", c["id"].as_str().unwrap());

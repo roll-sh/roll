@@ -660,6 +660,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "host_author", "TEXT"),
     // When it landed or was closed (the timeline's last line): set once as it ends, cleared on reopen.
     ("changes", "ended_at", "INTEGER"),
+    // Who pushed a revision (a `Credit` as stored): the timeline's "ada pushed revision 3".
+    ("change_revisions", "pushed_by", "TEXT"),
 ];
 
 /// An owner token as a request resolves it.
@@ -1360,9 +1362,9 @@ impl Db {
     /// A change's revisions, newest first: `limit` of them, below `before` when given.
     pub fn change_revisions(&self, id: &str, before: Option<i64>, limit: i64) -> Result<Vec<ChangeRevision>> {
         Ok(self.sql.query(
-            "SELECT revision, base, head, created_at FROM change_revisions WHERE change_id = ? AND revision < ? ORDER BY revision DESC LIMIT ?",
+            "SELECT revision, base, head, created_at, pushed_by FROM change_revisions WHERE change_id = ? AND revision < ? ORDER BY revision DESC LIMIT ?",
             params![id, before.unwrap_or(i64::MAX), limit],
-            |r| Ok(ChangeRevision { revision: r.get(0)?, base: r.get(1)?, head: r.get(2)?, created_at: r.get(3)?, summary: String::new(), outside: false }),
+            |r| Ok(ChangeRevision { revision: r.get(0)?, base: r.get(1)?, head: r.get(2)?, created_at: r.get(3)?, summary: String::new(), outside: false, by: None, pushed_by: r.get(4)? }),
         )?)
     }
 
@@ -1370,7 +1372,8 @@ impl Db {
         Ok(self.sql.query("SELECT id FROM changes WHERE work_item = ? ORDER BY number", [work_id], |r| r.get(0))?)
     }
 
-    pub fn revise_change(&self, id: &str, base: &str, head: &str) -> Result<()> {
+    /// `by`: who pushed it, a `Credit` as stored.
+    pub fn revise_change(&self, id: &str, base: &str, head: &str, by: Option<&str>) -> Result<()> {
         self.write(|c| {
             let t = now();
             let rev: i64 = c.query_row(
@@ -1379,7 +1382,7 @@ impl Db {
                 params![base, head, t, id],
                 |r| r.get(0),
             )?;
-            c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, ?, ?, ?, ?)", params![id, rev, base, head, t])?;
+            c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at, pushed_by) VALUES (?, ?, ?, ?, ?, ?)", params![id, rev, base, head, t, by])?;
             // Checks belong to a revision: a new one starts without results.
             c.execute("DELETE FROM checks WHERE change_id = ?", [id])?;
             c.execute("DELETE FROM check_reports WHERE change_id = ?", [id])?;
