@@ -173,7 +173,7 @@ const MAILED_MAX: usize = 20;
 /// admins and owners. Never the author nor anyone who isn't a member now, at most [`MAILED_MAX`].
 /// Tokens and identities aren't mailed. Who may still read what it changes is asked again as each
 /// mail goes ([`Secrets::send_request_mails`]).
-fn mailed(gates: &[crate::folder_policy::Gate], author: &str, st: &Standing) -> Vec<String> {
+pub(crate) fn mailed(gates: &[crate::folder_policy::Gate], author: &str, st: &Standing) -> Vec<String> {
     use roll_auth::roles::Role;
     let mut who = BTreeSet::new();
     let at_least = |role: Role| st.roles.iter().filter(move |(_, r)| **r >= role).map(|(u, _)| u.clone());
@@ -199,7 +199,7 @@ fn mail_approvers(c: &Conn<'_>, env: &EnvRow, row: &RequestRow, author: &str, st
 }
 
 /// Queue the mails of request `id`'s `round`, in the caller's transaction.
-fn queue_mails(c: &Conn<'_>, env: &EnvRow, id: &str, round: i64, to: &[String], now: i64) -> Result<()> {
+pub(crate) fn queue_mails(c: &Conn<'_>, env: &EnvRow, id: &str, round: i64, to: &[String], now: i64) -> Result<()> {
     for u in to {
         c.wake("roll_secrets_notifications");
         c.execute(
@@ -1184,6 +1184,23 @@ impl Secrets {
             let now = self.db.now_ms()?;
             let claimed = self.db.write(|c| c.execute("UPDATE request_mails SET sent_at = ? WHERE request_id = ? AND round = ? AND user_id = ? AND sent_at IS NULL", params![now, id, round, user]))?;
             if claimed != 1 {
+                continue;
+            }
+            // A reveal request (reveal_requests.rs) waits on its approvers the same way.
+            if id.starts_with("rvr_") {
+                let mail = match self.mail_reader(&user) {
+                    Ok(Some(reader)) => self.reveal_request_mail(&id, &env_id, &project, &reader),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                match mail {
+                    Ok(Some((subject, text))) => match notifier.mail(&user, &subject, &text) {
+                        Ok(()) => sent += 1,
+                        Err(e) => tracing::warn!(%project, request = %id, "mailing a reveal request's approver failed: {e}"),
+                    },
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(%project, request = %id, "looking up a reveal request's approver before mailing them failed, so they aren't mailed: {e}"),
+                }
                 continue;
             }
             let Some((env, r)) = self.db.read(|c| {
