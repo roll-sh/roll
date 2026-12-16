@@ -1350,6 +1350,8 @@ export interface ReviewComment {
   suggestion: string | null;
   /** On comments roll wrote for a finding; null otherwise (and on older servers, absent). */
   finding?: CommentFinding | null;
+  /** On the pull request's host too (posted there, or from there): changed there. */
+  mirrored?: boolean;
   source: ReviewSource;
   /** Its author can't push to the repo (MCP's lockdown withholds it). */
   outside?: boolean;
@@ -2335,11 +2337,16 @@ export function createCodeApi(
     createThread: (id: string, body: NewReviewComment) => call<Thread>("POST", `${ch(id)}/threads`, body),
     thread: (thread: string) => call<Thread>("GET", `/v1/code/threads/${enc(thread)}`),
     reply: (thread: string, body: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/comments`, { body }),
+    /** A comment's author edits it (roll's own comments; 409 for a host's). */
+    editThreadComment: (thread: string, comment: string, body: string) => call<Thread>("PATCH", `/v1/code/threads/${enc(thread)}/comments/${enc(comment)}`, { body }),
+    /** Its author, or the repo's admins, delete it; the thread's last comment gone resolves it. */
+    deleteThreadComment: (thread: string, comment: string) => call<unknown>("DELETE", `/v1/code/threads/${enc(thread)}/comments/${enc(comment)}`),
     resolveThread: (thread: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/resolve`),
     unresolveThread: (thread: string) => call<Thread>("POST", `/v1/code/threads/${enc(thread)}/unresolve`),
     /** Applies a comment's suggestion (default: the latest) as a new revision of the change. */
-    applySuggestion: (thread: string, comment?: string) =>
-      call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment } : {}),
+    /** `seen`: the comment's `updated_at` as read (edited since: 409, nothing applied). */
+    applySuggestion: (thread: string, comment?: string, seen?: number) =>
+      call<{ change: Change; thread: Thread }>("POST", `/v1/code/threads/${enc(thread)}/apply`, comment ? { comment, ...(seen ? { seen } : {}) } : {}),
     /** Several threads' suggestions as one revision (GitHub's "Add suggestion to batch"). */
     applySuggestions: (change: string, threads: { thread: string; comment?: string }[]) =>
       call<{ change: Change; threads: Thread[] }>("POST", `${ch(change)}/suggestions/apply`, { threads }),
@@ -2437,6 +2444,8 @@ export function createCodeApi(
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>
       call<WorkItem | null>("POST", `${rp(repo)}/work/claim`, { agent, ...opts }),
     workItem: (repo: string, number: number) => call<WorkItem>("GET", `${rp(repo)}/work/${number}`),
+    /** An issue by its id (`wi_…`): a pull request's linked issue. */
+    workById: (id: string) => call<WorkItem>("GET", wk(id)),
     updateWork: (id: string, patch: Partial<WorkInput> & { state?: WorkState; duplicate_of?: number | null }) => call<WorkItem>("PATCH", wk(id), patch),
     /** Every issue this one waits on, done or not (readers). */
     blockers: (id: string) => call<{ blocked_by: WorkRef[] }>("GET", `${wk(id)}/blockers`),

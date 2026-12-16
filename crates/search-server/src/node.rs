@@ -1898,6 +1898,19 @@ impl Node {
             }
             Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "sealing secrets stored in the clear failed"),
         }
+        // Keys that API keys made before such keys carried their makers' limits get them, or
+        // (where their maker can't be told) stop working.
+        match Box::pin(search_es::xpack::security::api_keys::settle_keys_made_by_keys(&cluster)).await {
+            Ok(settled) => {
+                for key_id in &settled.rebuilt {
+                    tracing::info!(cluster = spec.name, key_id, "gave an API key that an API key made its maker's limits");
+                }
+                for key_id in &settled.invalidated {
+                    tracing::info!(cluster = spec.name, key_id, "invalidated an API key that an API key made: which key made it, and so what limits it, can't be told");
+                }
+            }
+            Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "settling the API keys that API keys made failed"),
+        }
         // Once per cluster: the fields a writer under a document restriction may have typed
         // while #2838's keyword exception was live are marked, and a restriction that names one
         // reads nothing until its operator puts the field's mapping again (docs/search/dls-invariant.md).

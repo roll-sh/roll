@@ -1,4 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { previewsApi, type PreviewSettings } from "@/lib/previews-api";
@@ -7,7 +8,7 @@ import { PreviewSettingsDialog } from "./preview-settings";
 vi.mock("@/lib/previews-api", async (orig) => {
   const real = await orig<typeof import("@/lib/previews-api")>();
   const never = () => new Promise<never>(() => {});
-  return { ...real, previewsApi: { ...real.previewsApi, putSettings: vi.fn(), bypass: vi.fn(never), hooks: vi.fn(never), maskSuggestions: vi.fn(never), suggest: vi.fn(never), flows: vi.fn(never), subsetEstimate: vi.fn(never) } };
+  return { ...real, previewsApi: { ...real.previewsApi, putSettings: vi.fn(), bypass: vi.fn(never), hooks: vi.fn(never), maskSuggestions: vi.fn(never), suggest: vi.fn(never), flows: vi.fn(never), subsetEstimate: vi.fn(never), seedBase: vi.fn() } };
 });
 
 const settings = {
@@ -49,4 +50,41 @@ it("saves a sign-in for another service's flows", async () => {
   fireEvent.change(field, { target: { value: JSON.stringify(logins) } });
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].checks?.logins).toEqual(logins);
+});
+
+/** `seed.base` has a switch and its inputs beside the seed, and a save with it on says what roll
+ * says would stop it beside the switch, in the form left open on the saved rules: by the
+ * resource's name here, and never that a preview will use it. */
+it("says what would stop a seeded base when it's saved", async () => {
+  const seed = { image: "postgres:18-alpine", run: "psql -f seed/data.sql", timeout_s: 600, memory_mb: 1024 };
+  // What roll answers a save with: the rules as it keeps them (here, its own word on the branches).
+  const based = { ...settings, branches: ["main"], seed: { ...seed, base: true, inputs: ["seed/data.sql"] } };
+  vi.mocked(previewsApi.putSettings).mockReset().mockResolvedValue(based);
+  vi.mocked(previewsApi.seedBase).mockResolvedValue({
+    on: true,
+    stops: [{ code: "kind", resource: "redis:rdb_1", why: "redis:rdb_1's branches can't be branched from a seeded base" }],
+    notes: [{ code: "input_missing", repo: "acme/web", path: "seed/data.sql", why: "seed/data.sql isn't a file" }],
+    repos: [{ repo: "acme/web", head: "cs_1" }],
+  });
+  const onClose = vi.fn();
+  const redis = { kind: "redis", ref: "rdb_1" } as Parameters<typeof PreviewSettingsDialog>[0]["resources"][number];
+  function Page() {
+    const [saved, setSaved] = useState<PreviewSettings>({ ...settings, seed });
+    return <PreviewSettingsDialog projectId="prj_1" resources={[redis]} names={new Map([["redis:rdb_1", "cache"]])} settings={saved} open onClose={onClose} onSaved={setSaved} />;
+  }
+  render(<Page />);
+  expect(screen.queryByRole("textbox", { name: "Seed inputs" })).toBeNull();
+  await userEvent.click(screen.getByRole("switch", { name: /Seed once, branch many/ }));
+  await userEvent.type(screen.getByRole("textbox", { name: "Seed inputs" }), "seed/data.sql");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].seed).toEqual(based.seed);
+
+  const said = within(await screen.findByRole("status"));
+  said.getByText(/^Saved\. As the saved rules stand, no preview would branch from a seeded base:/);
+  said.getByText(/^cache \(Redis\) can't be branched from a seeded base .* Set it to Skip under Data/);
+  said.getByText(/^seed\/data\.sql isn't a file at the head of acme\/web's default branch/);
+  expect(onClose).not.toHaveBeenCalled();
+  // The form stays, starting again on the rules as roll saved them.
+  expect(screen.getByRole("switch", { name: /Seed once, branch many/ })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("textbox", { name: /^Branches/ })).toHaveValue("main");
 });

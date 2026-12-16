@@ -219,6 +219,7 @@ fn comment_row(r: &Row<'_>) -> code_sql::Result<Comment> {
         source: r.get(6)?,
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
+        mirrored: r.get::<_, Option<String>>(9)?.is_some(),
         external_id: r.get(9)?,
         outside: r.get::<_, i64>(10)? != 0,
     })
@@ -530,12 +531,15 @@ impl Db {
 
     pub fn threads(&self, change_id: &str) -> Result<Vec<Thread>> {
         let rows = self.sql().query(&format!("SELECT {THREAD_COLS} FROM review_threads WHERE change_id = ? ORDER BY rowid"), [change_id], thread_row)?;
-        rows.into_iter().map(|t| self.with_comments(t)).collect()
+        // A thread whose comments were all deleted is gone from the change.
+        Ok(rows.into_iter().map(|t| self.with_comments(t)).collect::<Result<Vec<_>>>()?.into_iter().filter(|t| !t.comments.is_empty()).collect())
     }
 
     pub fn count_unresolved(&self, change_id: &str) -> Result<u64> {
         Ok(self.sql().query_row(
-            "SELECT COUNT(*) FROM review_threads WHERE change_id = ? AND resolved_at IS NULL",
+            // A thread whose comments are all deleted is gone (the threads' list leaves it out).
+            "SELECT COUNT(*) FROM review_threads WHERE change_id = ? AND resolved_at IS NULL \
+             AND EXISTS (SELECT 1 FROM review_comments rc WHERE rc.thread_id = review_threads.id AND rc.deleted = 0)",
             [change_id],
             |r| r.get::<_, i64>(0),
         )? as u64)
@@ -594,6 +598,29 @@ impl Db {
     pub fn set_thread_external(&self, id: &str, external_id: &str) -> Result<()> {
         self.sql().execute("UPDATE review_threads SET external_id = ? WHERE id = ?", params![external_id, id])?;
         Ok(())
+    }
+
+    /// A person's edit of their comment: its body, and outside from now on when they can't push
+    /// now (MCP's lockdown withholds it), never the other way.
+    pub fn edit_own_comment(&self, id: &str, body: &str, outside: bool) -> Result<()> {
+        self.sql().execute(
+            "UPDATE review_comments SET body = ?, updated_at = ?, outside = CASE WHEN ? THEN 1 ELSE outside END WHERE id = ?",
+            params![body, now(), outside, id],
+        )?;
+        Ok(())
+    }
+
+    /// A person's delete of a comment, in one write with what follows: its text gone (a pasted
+    /// secret goes with it), and the thread resolved by `by` when no comment of it is left.
+    pub fn delete_own_comment(&self, id: &str, thread_id: &str, by: &str) -> Result<()> {
+        self.write(|c| {
+            c.execute("UPDATE review_comments SET deleted = 1, body = '', updated_at = ? WHERE id = ?", params![now(), id])?;
+            let left: i64 = c.query_row("SELECT COUNT(*) FROM review_comments WHERE thread_id = ? AND deleted = 0", [thread_id], |r| r.get(0))?;
+            if left == 0 {
+                Self::thread_resolved_in(c, thread_id, Some(by))?;
+            }
+            Ok(())
+        })
     }
 
     pub fn edit_comment(&self, id: &str, body: &str) -> Result<()> {

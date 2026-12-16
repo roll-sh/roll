@@ -159,6 +159,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `comment` | reply in a thread, or start one on a line of a change | `POST /threads/{id}/comments`, `POST /changes/{id}/threads` |
 | `comment_change`, `comment_work` | post in a change's conversation or an issue's comments; an `@bot` in it summons that bot when the caller may write the repo (the answer's `acks`), and the same `key` answers the comment it made (docs/code/bots.md) | `POST /changes/{id}/comments`, `POST /work/{id}/comments` |
 | `list_comments` | an issue's (`work`) or a pull request's (`change`) conversation, oldest first, 100 a page (`next` is the `after` of the page that follows); each comment `outside` when its author couldn't push when they wrote it or can't now, which lockdown withholds | `GET /changes/{id}/comments`, `GET /work/{id}/comments` |
+| `get_bot_access`, `set_bot_access` | inspect or replace the repository grants. A bot sees only its current reach and changes need the person's approval | `GET`, `PUT /agents/{owner}/bots/{handle}/access` |
 | `list_bots`, `bot_session` | an owner's bots (its members'); one bot's session on a subject, with its turns | `GET /agents/{owner}/bots`, `GET …/bots/{handle}/sessions/{id}` |
 | `ask_bot`, `message_bot`, `stop_bot_session` | open a session with a bot (a chat, or on a change or an issue the caller may write), message it (a steer while the caller's own turn runs, else a new turn), stop it | `POST …/bots/{handle}/sessions`, `…/sessions/{id}/messages`, `…/sessions/{id}/stop` |
 | `report` | a bot's terminal call, with its turn's own token: the turn's answer (`done`, `failed`, `needs_input`); a turn that ends without it fails (docs/code/bots.md §7.6) | `POST …/sessions/{id}/report` |
@@ -187,7 +188,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `start_preview`, `stop_preview` | make a change's preview (it starts on its first visit), or remove it with its database (`destructiveHint`) | `POST`/`DELETE /changes/{id}/preview` |
 | `list_agent_machines` | the owner's machines running `roll agent up` (online, providers) | `GET /agents/{owner}/machines` |
 | `list_agent_threads` | agent threads (with their machine and project name), each machine's projects (with the repo each clones) and the requests waiting for an answer | `GET /agents/{owner}/state` |
-| `create_agent_thread` | start a coding agent in a project on a machine | `POST /agents/{owner}/machines/{m}/commands` (`thread.create`) |
+| `create_agent_thread` | start a coding agent in a project on a machine. Agent callers default to `auto_edit` and can choose `ask` | `POST /agents/{owner}/machines/{m}/commands` (`thread.create`) |
 | `send_agent_message` | message a thread: start a run, queue after it, or steer it | `POST …/commands` (`message.send`) |
 | `respond_agent_request` | answer an approval (`decision`) or questions (`answers`) | `POST …/commands` (`request.respond`) |
 | `interrupt_agent_thread` | stop a thread's running turn | `POST …/commands` (`run.interrupt`) |
@@ -206,7 +207,9 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `delete_agent_automation` | delete one for good (by id or name; its secrets and webhook dropped, its runs going on cancelled; destructive) | `DELETE …/automations/{id}` |
 | `get_agent_automation_catalog` | every trigger and step kind, with each config's JSON Schema | `GET …/automations/catalog` |
 | `test_agent_automation` | what a spec would do with an event, saving and running nothing | `POST …/automations/test` |
-| `list_agent_sandboxes`, `stop_agent_sandbox`, `get_agent_sandbox_usage` | the owner's sandboxes; stop one (its billing stops); a month's running hours and price | `GET /agents/{owner}/sandboxes`, `POST …/{id}/stop`, `GET …/usage` |
+| `list_agent_sandboxes`, `get_agent_sandbox_usage` | the owner's sandboxes, sizes, rates, limits and a month's usage | `GET /agents/{owner}/sandboxes`, `GET …/usage` |
+| `create_agent_sandbox`, `start_agent_sandbox`, `stop_agent_sandbox` | create with an explicit size and optional name, start or stop one. Storage charges can continue while stopped | `POST /agents/{owner}/sandboxes`, `POST …/{id}/start`, `POST …/{id}/stop` |
+| `update_agent_sandbox`, `delete_agent_sandbox` | change the image (discarding running processes or a sleep checkpoint), or delete the machine and disk | `POST …/{id}/update`, `DELETE …/{id}` |
 | `get_change_runs` | a change's CI runs at its head: each check's decision, outcome (exit code, or why it couldn't run and whose), summary, timings and cost; the failed ones listed | `GET /changes/{id}/runs` |
 | `list_ci_runs`, `get_ci_run` | a repo's runs, newest first, by change, check, status or stage; one run | `GET /repos/{owner}/{repo}/ci/runs`, `GET …/ci/runs/{number}` |
 | `read_ci_log` | a run's whole output, masked, a piece at a time (offset and limit, or the last `tail` bytes); call again from `next` to follow it | `GET …/ci/runs/{number}/log` |
@@ -221,6 +224,8 @@ the machine is offline or didn't answer in 30 s); only the route refusing is a t
 Agent tokens may use them to orchestrate agents, within what an agent's commands may do
 (docs/code/agents.md, "Machines, login and tokens"): `create_agent_thread` in `ask` or
 `auto_edit` only, and `respond_agent_request` and `create_agent_project` are the owner's.
+A bot in a signed-in admin's direct chat can read sandbox inventory and usage. Its sandbox
+changes return an approval card. A pending card means the action still needs a decision.
 
 `tools/list` returns each tool's JSON Schema. Every schema is closed (`additionalProperties: false`).
 

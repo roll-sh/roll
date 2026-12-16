@@ -209,6 +209,8 @@ GET /v1/code/review-apps/{id}/deliveries
 POST /v1/code/review-apps/{id}/deliveries/{did}/redeliver
 POST /v1/code/threads/{id}/apply
 POST /v1/code/threads/{id}/comments
+PATCH /v1/code/threads/{id}/comments/{cid}
+DELETE /v1/code/threads/{id}/comments/{cid}
 POST /v1/code/threads/{id}/resolve
 POST /v1/code/threads/{id}/unresolve
 POST /v1/code/work/{id}/complete

@@ -10,6 +10,7 @@ import { shortId } from "@/lib/code-names";
 import { checkRows } from "@/lib/ci";
 import { ChangeChecks } from "./ci-runs";
 import { canWrite, isAdmin, landSummary, landVerb } from "@/lib/queue";
+import { canManageRepo } from "@/lib/code-perms";
 import { addDraft, draftFor, emptyPending, removeDraft, reviewHeadline, reviewPayload, updateDraft, type LineSelection } from "@/lib/review";
 import { CodeShell } from "./shell";
 import { MuteToggle } from "./mute-toggle";
@@ -50,6 +51,8 @@ import {
   useRepoEvents,
 } from "./shared";
 import { RepoConversation } from "@/components/bots/comments";
+import { LinkedIssue } from "./linked-issue";
+import { useReactions } from "@/components/bots/reactions";
 import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
 
 /** `o` without `k`. */
@@ -237,8 +240,10 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     return mine && mine.head !== head ? mine : null;
   }, [review.reviews, me, head]);
   const [since, setSince] = useState(false);
+  // Reactions on the threads' comments (the conversation reads its own).
+  const lineReactions = useReactions("change", change?.id ?? "", info?.auth.caller.kind === "owner");
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
-  const [pick, setPick, pickWaiting] = usePick(change?.id);
+  const [pick, setPick, pickWaiting] = usePick(change?.id, change?.revision);
   const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
   // Another pull request (the same page, a link followed) starts on all its changes.
   const changeKey = change?.id;
@@ -311,11 +316,22 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
           busy,
           reply: (t, body) => run(`reply-${t}`, () => codeApi.reply(t, body)),
           setResolved: (t, resolved) => run(`resolve-${t}`, () => (resolved ? codeApi.resolveThread(t) : codeApi.unresolveThread(t))),
-          apply: (t, comment) => run(`apply-${comment}`, () => codeApi.applySuggestion(t, comment)),
+          apply: (t, comment, seen) => run(`apply-${comment}`, () => codeApi.applySuggestion(t, comment, seen)),
           // One suggestion per thread: picking another of the same thread replaces it.
           batch: { picked: batch, toggle: (t, comment) => setBatch((b) => (b[t] === comment ? omit(b, t) : { ...b, [t]: comment })) },
           replying,
           onReplyDone: () => setReplying(null),
+          // Their author edits and deletes their own; the repo's admins delete anyone's. roll's own
+          // comments only: a host's are changed on the host.
+          may: (cm) => {
+            // A comment on the host too (mirrored) is changed there.
+            const ours = cm.source === "roll" && !cm.mirrored;
+            const own = ours && cm.author.kind === "user" && !!me && cm.author.name === me;
+            return { edit: own, remove: ours && (own || canManageRepo(info, r)) };
+          },
+          reactions: lineReactions,
+          edit: (t, cm, body) => run(`edit-${cm}`, () => codeApi.editThreadComment(t, cm, body)),
+          remove: (t, cm) => run(`delete-${cm}`, () => codeApi.deleteThreadComment(t, cm)),
         };
         const diffReview: DiffReview = {
           threads: review.threads ?? [],
@@ -583,13 +599,13 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                             files={partDiff.files}
                             review={span.to === head ? { ...diffReview, compose: diffReview.compose && { ...diffReview.compose, newSideOnly: true }, threads: partThreads } : { threads: [] }}
                             viewedScope={pick ? `${c.id}:${span.from}..${span.to}` : `${c.id}:since`}
-                            at={repo ? { repo: repo.full_name, rev: partDiff.head } : undefined}
+                            at={repo ? { repo: repo.full_name, rev: partDiff.head, base: partDiff.base } : undefined}
                           />
                         ) : (
                           <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label={pick ? `Loading ${pickLabel(pick)}…` : "Loading what changed since your review…"} /></div>
                         )
                       ) : (
-                        <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
+                        <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head, base: diff.merge_base ?? diff.base } : undefined} />
                       )}
                       <Truncated diff={span ? partDiff : diff} />
                     </>
@@ -734,7 +750,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         ["Base", <span className="font-mono text-[12px]">{shortId(c.base)}</span>],
                         ["Head", <span className="font-mono text-[12px]">{shortId(c.head)}</span>],
                         ["Revision", c.revision],
-                        ...(c.work_item ? [["Issue", <span className="font-mono text-[12px]">{c.work_item}</span>] as const] : []),
+                        ...(c.work_item ? [["Issue", <LinkedIssue id={c.work_item} repo={c.repo} />] as const] : []),
                         ["Opened", ago(c.created_at)],
                         ["Updated", ago(c.updated_at)],
                       ] as const

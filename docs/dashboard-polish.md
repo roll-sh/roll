@@ -2708,6 +2708,53 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   first), and refuses a name a folder has.
 - The timeline's hover times say UTC.
 
+## A diff comment is edited and deleted (#2863)
+
+- A comment on a diff's lines is edited by its author and deleted by its author or the repo's
+  admins (GitHub's), as a conversation's comments are: `PATCH`/`DELETE
+  /v1/code/threads/{id}/comments/{cid}`, roll's own comments only (a host's, or one roll mirrored to
+  a host, is changed there: 409). A thread's last comment deleted resolves it (an empty thread would
+  hold a "resolve conversations" rule) and a change's threads leave it out. On the page: a pencil
+  and a bin beside the comment, the edit in place (⌘↵ saves, Esc leaves), "· edited" after.
+
+## Reactions on a diff's comments (#2866)
+
+- A comment on a pull request's lines takes reactions as its conversation's comments do (GitHub's):
+  the change's `…/comments/{cid}/reactions/{emoji}` takes its threads' comments too, and its
+  reactions list holds theirs with the rest; on the page each thread comment has the reaction bar.
+
+## A pull request's issue by number (#2872)
+
+- A pull request's linked issue reads as GitHub's does: `#12` and its title, a link to it, done or
+  open by its mark (`LinkedIssue`, read by its id), on both pages; its id until it's read.
+
+## Load diff (#2874)
+
+- A file the server doesn't diff by default ("Diff too large to show") has GitHub's "Load diff": both
+  sides read as the viewer (their sizes asked first: over 4 MB, the file's own page is the way), and
+  diffed here (`diffLines`, its common start and end trimmed), shown as any other file's diff, its
+  gaps, find and Viewed with it. The pages hand the viewer the old side's revision (`DiffAt.base`: a
+  pull request's merge base, a changeset's parent, a compare's base).
+
+## The thirty-second review's fixes (#2875)
+
+- SECURITY: changing a comment on a diff's lines (#2863) took its owner from the caller's
+  `X-Roll-Agent` header, which names an agent to post as: a reader of a public repo could rewrite
+  or delete any agent's or bot's comment (and plant a suggestion under its name). Whose a comment is
+  now comes from the credential alone (`Code::own_reviewer`: a bound agent's token, a bot, a person,
+  an app), never a header; a test plants one with the header and is refused.
+- An edit marks the comment outside when its author can't push now (MCP's lockdown withholds it). A
+  delete blanks the comment's text (a pasted secret goes with it) and resolves its thread when no
+  comment is left, in one write; a thread whose comments are all gone holds no "resolve
+  conversations" rule (`count_unresolved` counts threads with a comment). Reactions on a deleted
+  comment aren't listed.
+- A comment on the host too (`mirrored`, now said) shows no pencil or bin. Applying a suggestion
+  sends when it was read (`seen`): one edited since isn't applied (409).
+- Load diff: a file over the server's limit that's binary says so (it was diffed as text), the
+  header counts what it shows, a loaded diff is kept with the revisions it was read at, a change of
+  only the last newline is said, and past 20,000 changed lines the file's own page is the way.
+- An address's revisions on a pull request with one revision are dropped (its line link kept).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2732,9 +2779,8 @@ Ranked by what a person notices first. The top item is in progress.
    - No fork for a reader of a public repo; clone is HTTPS only.
 4. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
    change-events table); an update/rebase from the page (the files both
-   changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
-   new revision at stale lines; editing and deleting diff comments, reactions, mentions; Viewed marks across devices; file-level comments; the linked
-   issue by number (the change has only its `wi_` id).
+   changed are said since #2797); auto-land when checks pass; a persistent file tree; a pending review's drafts kept on a
+   new revision at stale lines; mentions; Viewed marks across devices; file-level comments.
 5. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
    fork's blame in lockdown.

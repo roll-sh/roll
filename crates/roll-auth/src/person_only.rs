@@ -1,5 +1,5 @@
-//! roll code's calls that only a person makes (or a bot, for comments), and the 403 they get from
-//! anyone else. A grant with no person behind it (a token the operator made) reaches roll code as
+//! roll code's calls that only a person makes (or a bot, for comments), and roll apps' (a person's
+//! own recent queries), and the 403 they get from anyone else. A grant with no person behind it (a token the operator made) reaches roll code as
 //! the operator, who is nobody to comment, react, star, follow or watch as, so the product always
 //! refuses it. rolld's gate refuses the same grant with the same answer before it asks anyone
 //! (`roll_access::catalog::Row::refuses_without_person`): a person is never asked to approve a
@@ -23,3 +23,5 @@ pub const FOLLOWING: &str = refusal!("following and starring are a person's own 
 pub const REACTIONS: &str = refusal!("reacting is a person's own act");
 /// Watching a repo's releases.
 pub const RELEASE_WATCH: &str = refusal!("watching a repo's releases is a person's own act");
+/// Reading or clearing one's recent queries in a roll apps Data tab (`…/template/history`).
+pub const QUERY_HISTORY: &str = refusal!("recent queries are a person's own");

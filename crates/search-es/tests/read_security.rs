@@ -865,6 +865,146 @@ async fn a_passthrough_leaf_under_a_runtime_fields_name_leaves_the_name_its() {
     assert!(s == 200 && t.contains("a-only") && t.contains("w-only") && !t.contains("b-only"), "zero-count buckets: {s} {t}");
 }
 
+/// A key an API key makes is limited as its maker is: by its owner's roles, and by what
+/// limited every one of its makers (their own descriptors, with their queries). It was
+/// limited by its owner's roles alone, so a key held to a role query made itself one that
+/// read every document (review 4 of #2796, H1; Elasticsearch refuses such a create).
+#[tokio::test]
+async fn a_key_an_api_key_makes_is_limited_as_its_maker_is() {
+    use search_es::xpack::security::api_keys::{KEYS, MADE_BY, MAKERS, PAYER_REALM, Settled, settle_keys_made_by_keys};
+    let c = Cluster::in_memory("rs").await;
+    set_up(&c, &[
+        ("PUT", "/kk-1", &format!(r#"{{"mappings":{{"properties":{{{TENANT_NOTE}}}}}}}"#)),
+        ("PUT", "/kk-1/_doc/a?refresh=true", DOC_A),
+        ("PUT", "/kk-1/_doc/a2?refresh=true", r#"{"tenant":"a","note":"a2-only"}"#),
+        ("PUT", "/kk-1/_doc/b?refresh=true", DOC_B),
+        ("PUT", "/_security/role/kko", r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["kk*"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/user/kko", r#"{"password":"kko-password-1","roles":["kko"]}"#),
+    ])
+    .await;
+    let key_of = |v: &Value| vec![("Authorization", format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap_or_default()))];
+    let id_of = |v: &Value| v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    // What a caller reads of the index: the notes, sorted.
+    let reads = |auth: Vec<(&'static str, String)>| {
+        let c = &c;
+        async move {
+            let (s, v) = call_with(c, "POST", "/kk-1/_search", MATCH_ALL, &auth).await;
+            let t = v.to_json();
+            let seen: Vec<&str> = ["a-only", "a2-only", "b-only"].into_iter().filter(|n| t.contains(&format!(r#""note":"{n}""#))).collect();
+            format!("{s} {}", seen.join(","))
+        }
+    };
+    let record = |id: &str| c.state().metadata.xpack.get(KEYS, id).cloned().unwrap_or(Value::Null);
+    let tenant_a = r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["kk*"],"privileges":["read","write","auto_configure"],"query":{"term":{"tenant":"a"}}}]}"#;
+    let (s, v) = call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"k1","role_descriptors":{{"r":{tenant_a}}}}}"#), Some("kko")).await;
+    assert_eq!(s, 200, "the owner's key: {}", v.to_json());
+    let (k1_id, k1) = (id_of(&v), key_of(&v));
+    assert_eq!(reads(k1.clone()).await, "200 a-only,a2-only", "the narrowed key");
+    assert!(record(&k1_id).get(MAKERS).is_none() && record(&k1_id).get(MADE_BY).is_none(), "a user's key has no maker");
+
+    // A key of the key's: with descriptors of its own that say no query, and with none.
+    let (s, v) = call_with(&c, "POST", "/_security/api_key", r#"{"name":"k2","role_descriptors":{"r":{"indices":[{"names":["kk*"],"privileges":["read","write","auto_configure"]}]}}}"#, &k1).await;
+    assert_eq!(s, 200, "a key makes a key with a descriptor: {}", v.to_json());
+    let (k2_id, k2) = (id_of(&v), key_of(&v));
+    assert_eq!(reads(k2.clone()).await, "200 a-only,a2-only", "the key's key with a descriptor of its own");
+    let (s, v) = call_with(&c, "PUT", "/_security/api_key", r#"{"name":"k3"}"#, &k1).await;
+    assert_eq!(s, 200, "a key makes a key with no descriptor: {}", v.to_json());
+    assert_eq!(reads(key_of(&v)).await, "200 a-only,a2-only", "the key's key with no descriptor");
+    assert_eq!(call_with(&c, "GET", "/kk-1/_doc/b", "", &k2).await.0, 404, "the hidden document by id, for the key's key");
+    // Its maker is on record, and so is what limited it.
+    let r = record(&k2_id);
+    assert_eq!(r.get(MADE_BY).and_then(Value::as_str), Some(k1_id.as_str()), "the maker's id");
+    assert!(r.get(MAKERS).and_then(Value::as_array).is_some_and(|m| m.len() == 1 && m[0].to_json().contains("tenant")), "the maker's descriptors: {}", r.to_json());
+    // The key's key is a writer under a restriction: what it types is on record.
+    let (s, v) = call_with(&c, "PUT", "/kk-1/_doc/w", r#"{"tenant":"a","level":"1"}"#, &k2).await;
+    assert_eq!(s, 201, "the key's key writes a new field: {}", v.to_json());
+    assert!(c.state().metadata.indices["kk-1"].typed_by_restricted.contains("level"), "the field the key's key typed is recorded");
+
+    // Three keys deep, each narrower: the third does nothing any of the two before couldn't.
+    let not_a2 = r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["kk*"],"privileges":["read"],"query":{"bool":{"must_not":{"term":{"note":"a2-only"}}}}}]}"#;
+    let (s, v) = call_with(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"kb","role_descriptors":{{"r":{not_a2}}}}}"#), &k1).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (kb_id, kb) = (id_of(&v), key_of(&v));
+    assert_eq!(reads(kb.clone()).await, "200 a-only", "the second key: its maker's query and its own");
+    let (s, v) = call_with(&c, "POST", "/_security/api_key", r#"{"name":"kc"}"#, &kb).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (kc_id, kc) = (id_of(&v), key_of(&v));
+    assert_eq!(reads(kc.clone()).await, "200 a-only", "the third key: both its makers' queries");
+    let r = record(&kc_id);
+    assert!(r.get(MADE_BY).and_then(Value::as_str) == Some(kb_id.as_str()) && r.get(MAKERS).and_then(Value::as_array).is_some_and(|m| m.len() == 2), "the third key's makers: {}", r.to_json());
+    // A privilege a maker didn't hold is not the key's key's to hold: the second key has no
+    // write, so neither has the third, whatever the owner's roles grant.
+    assert_eq!(call_with(&c, "PUT", "/kk-1/_doc/x", r#"{"tenant":"a"}"#, &kc).await.0, 403, "the third key writes");
+    // A key whose maker can't make keys makes none.
+    assert_eq!(call_with(&c, "POST", "/_security/api_key", r#"{"name":"no"}"#, &k2).await.0, 403, "a key with no key-making privilege of its own");
+
+    // Keys an API key made before their makers' limits were carried, as their records were
+    // written: the realm reads `_es_api_key`, and nothing says which key made them.
+    set_up(&c, &[
+        ("PUT", "/_security/user/kkp", r#"{"password":"kkp-password-1","roles":["kko"]}"#),
+        ("PUT", "/_security/user/kkq", r#"{"password":"kkq-password-1","roles":["kko"]}"#),
+        ("PUT", "/_security/user/kkn", r#"{"password":"kkn-password-1","roles":["kko"]}"#),
+    ])
+    .await;
+    // kkp's keys have no descriptors; kkq has one key, narrowed; kkn has none of its own.
+    assert_eq!(call(&c, "POST", "/_security/api_key", r#"{"name":"plain"}"#, Some("kkp")).await.0, 200);
+    let (s, v) = call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"one","role_descriptors":{{"r":{tenant_a}}}}}"#), Some("kkq")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let one = id_of(&v);
+    let old = |name: &'static str, user: &'static str, descriptors: &'static str| {
+        let c = &c;
+        async move {
+            let (s, v) = call(c, "POST", "/_security/api_key", &format!(r#"{{"name":"{name}","role_descriptors":{descriptors}}}"#), Some(user)).await;
+            assert_eq!(s, 200, "{}", v.to_json());
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let key = id.clone();
+            c.update(move |st| {
+                if let Some(Value::Obj(m)) = search_es::xpack::store::family_mut(st, KEYS).get_mut(&key) {
+                    m.insert("realm".into(), "_es_api_key".into());
+                    m.insert("realm_type".into(), "_es_api_key".into());
+                    m.insert(PAYER_REALM.into(), "default_native".into());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            (id, vec![("Authorization", format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap_or_default()))])
+        }
+    };
+    const READS: &str = r#"{"r":{"indices":[{"names":["kk*"],"privileges":["read"]}]}}"#;
+    // kko has several keys with descriptors (k1, k2's, kb): which made this one isn't known.
+    let (ambiguous, ambiguous_auth) = old("o2", "kko", READS).await;
+    // kkq has one: it made this one.
+    let (rebuilt, rebuilt_auth) = old("q2", "kkq", READS).await;
+    // kkp's only key has no descriptors: this one is no wider than its maker.
+    let (harmless, harmless_auth) = old("p2", "kkp", "{}").await;
+    // kkn has no other key on record. And its next key's one possible maker is that key,
+    // whose own limits can't be told: neither can this one's.
+    let (orphan, orphan_auth) = old("n2", "kkn", READS).await;
+    let (orphans, orphans_auth) = old("n3", "kkn", READS).await;
+    // And one whose own descriptors grant nothing.
+    let (nothing, _) = old("o6", "kko", r#"{"r":{}}"#).await;
+    assert_eq!(reads(rebuilt_auth.clone()).await, "200 a-only,a2-only,b-only", "before: the key a narrowed key made reads what its maker doesn't");
+    let mut settled = settle_keys_made_by_keys(&c).await.unwrap();
+    settled.rebuilt.sort();
+    settled.invalidated.sort();
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    assert_eq!(settled, Settled { rebuilt: sorted(vec![rebuilt.clone(), harmless.clone(), nothing.clone()]), invalidated: sorted(vec![ambiguous, orphan, orphans]) }, "what was settled");
+    assert_eq!(reads(rebuilt_auth).await, "200 a-only,a2-only", "the key whose one possible maker is narrowed: limited as that maker now");
+    assert_eq!(record(&rebuilt).get(MADE_BY).and_then(Value::as_str), Some(one.as_str()), "its maker, on record now");
+    assert_eq!(reads(harmless_auth).await, "200 a-only,a2-only,b-only", "the key of a user with no narrowed key: as before");
+    assert!(record(&harmless).get(MAKERS).and_then(Value::as_array).is_some_and(|m| m.is_empty()), "with no limit of a maker's");
+    for auth in [ambiguous_auth, orphan_auth, orphans_auth] {
+        assert_eq!(reads(auth).await, "401 ", "an invalidated key");
+    }
+    assert_eq!(reads(k1).await, "200 a-only,a2-only", "the narrowed key itself, still");
+    assert_eq!(reads(kc).await, "200 a-only", "a key made with its makers on record, untouched");
+    assert_eq!(settle_keys_made_by_keys(&c).await.unwrap(), Settled::default(), "a second load finds nothing");
+}
+
 /// #2722: two multi-term filters of one field and one pattern are one cache identity whatever
 /// their rewrite method, and a top-terms rewrite matches fewer documents. A reader's own wider
 /// filter never answers for its restriction.

@@ -1,5 +1,7 @@
 import { HorizonMark } from "@roll/brand";
-import { AtSign, Check, ChevronRight, CornerDownRight, Wand2 } from "lucide-react";
+import { AtSign, Check, ChevronRight, CornerDownRight, Pencil, Trash2, Wand2 } from "lucide-react";
+import { confirmAction } from "@/components/confirm-dialog";
+import { ReactionBar, type Reactions } from "@/components/bots/reactions";
 import { useEffect, useRef, useState } from "react";
 import { useDraft } from "@/lib/drafts";
 import type { Reviewer, ReviewComment, ReviewSource, Thread } from "@/lib/code-api";
@@ -7,7 +9,7 @@ import { applyState, reviewerBadges, reviewerName, stripSuggestion, suggestionDi
 import { findingOf } from "@/lib/ai-review";
 import { ago } from "@/lib/time";
 import { Portrait } from "../repo/avatar";
-import { btn, input } from "../ui";
+import { btn, input, primary } from "../ui";
 import { Confidence, SeverityChip } from "./ai";
 import { hostName } from "@/lib/hosts";
 import { HostIcon } from "./host-mark";
@@ -24,9 +26,18 @@ export interface ThreadActions {
   /** Resolves to `undefined` when it failed. */
   reply: (thread: string, body: string) => Promise<unknown>;
   setResolved: (thread: string, resolved: boolean) => Promise<unknown>;
-  apply: (thread: string, comment: string) => Promise<unknown>;
+  /** `seen`: the comment's `updated_at` as shown (edited since, nothing is applied). */
+  apply: (thread: string, comment: string, seen?: number) => Promise<unknown>;
   /** Suggestions picked to apply together (thread → comment), and picking one or putting it back. */
   batch?: { picked: Record<string, string>; toggle: (thread: string, comment: string) => void };
+  /** Which of a comment's own changes the viewer may make: its author edits and deletes it, the
+   *  repo's admins delete it (roll's own comments only: a host's are changed there). */
+  may?: (comment: ReviewComment) => { edit: boolean; remove: boolean };
+  /** Reactions on the comments (GitHub's), the pull request's. */
+  reactions?: Reactions;
+  /** Resolve to `undefined` when they failed. */
+  edit?: (thread: string, comment: string, body: string) => Promise<unknown>;
+  remove?: (thread: string, comment: string) => Promise<unknown>;
   /** The thread whose reply box should open (the `r` key). */
   replying?: string | null;
   onReplyDone?: () => void;
@@ -123,6 +134,14 @@ function CommentView({
   const body = finding?.severity ? finding.body : raw;
   const state = applyState({ thread, suggestion: comment.suggestion, writer: !!actions?.writer, open: !!actions?.open });
   const key = `apply-${comment.id}`;
+  const may = actions?.may?.(comment) ?? { edit: false, remove: false };
+  const [editing, setEditing] = useState<string | null>(null);
+  const save = async () => {
+    if (!actions?.edit || editing === null || !editing.trim()) return;
+    // `undefined` means it failed (the page shows why): what was written stays.
+    if ((await actions.edit(thread.id, comment.id, editing)) !== undefined) setEditing(null);
+  };
+  const icon = "grid size-6 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40";
   return (
     <div className="flex gap-2.5">
       <ReviewerAvatar reviewer={comment.author} />
@@ -130,7 +149,63 @@ function CommentView({
         <p className="flex items-center gap-2">
           <ReviewerName reviewer={comment.author} source={comment.source} />
           <Ago ts={comment.created_at} />
+          {comment.updated_at > comment.created_at && <span className="text-[11px] text-subtle">· edited</span>}
+          {(may.edit || may.remove) && editing === null && (
+            <span className="ml-auto flex items-center">
+              {may.edit && actions?.edit && (
+                <button type="button" onClick={() => setEditing(comment.body)} disabled={actions.busy !== null} aria-label="Edit this comment" title="Edit" className={icon}>
+                  <Pencil className="size-3.5" strokeWidth={1.5} />
+                </button>
+              )}
+              {may.remove && actions?.remove && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (await confirmAction("Delete this comment? It can't be brought back.", { action: "Delete", danger: true })) void actions.remove!(thread.id, comment.id);
+                  }}
+                  disabled={actions.busy !== null}
+                  aria-label="Delete this comment"
+                  title="Delete"
+                  className={`${icon} hover:text-danger`}
+                >
+                  <Trash2 className="size-3.5" strokeWidth={1.5} />
+                </button>
+              )}
+            </span>
+          )}
         </p>
+        {editing !== null && (
+          <form
+            className="space-y-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void save();
+            }}
+          >
+            <textarea
+              value={editing}
+              onChange={(e) => setEditing(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  void save();
+                } else if (e.key === "Escape") setEditing(null);
+              }}
+              rows={3}
+              aria-label="Edit the comment"
+              autoFocus
+              className={`${input} w-full resize-y font-sans`}
+            />
+            <div className="flex gap-2">
+              <button type="submit" disabled={!editing.trim() || actions?.busy !== null} className={primary}>
+                {actions?.busy === `edit-${comment.id}` ? <span className="shimmer">Saving…</span> : "Save"}
+              </button>
+              <button type="button" onClick={() => setEditing(null)} className={btn}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
         {finding?.severity && (
           <p className="flex flex-wrap items-center gap-2">
             <SeverityChip severity={finding.severity} />
@@ -138,14 +213,15 @@ function CommentView({
             {finding.confidence != null && <Confidence value={finding.confidence} />}
           </p>
         )}
-        <Markdown source={body} />
+        {editing === null && <Markdown source={body} />}
+        {editing === null && actions?.reactions && <ReactionBar reactions={actions.reactions} comment={comment.id} />}
         {comment.suggestion != null && (
           <div className="space-y-2">
             <SuggestionView original={original} suggestion={comment.suggestion} />
             {actions && (state.can || state.reason) && (
               <div className="flex items-center gap-2">
                 {state.can && (
-                  <button onClick={() => actions.apply(thread.id, comment.id)} disabled={actions.busy !== null} className={btn}>
+                  <button onClick={() => actions.apply(thread.id, comment.id, comment.updated_at)} disabled={actions.busy !== null} className={btn}>
                     {actions.busy === key ? <span className="shimmer">Applying…</span> : "Apply suggestion"}
                   </button>
                 )}

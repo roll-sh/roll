@@ -276,6 +276,12 @@ pub(super) fn mint(code: &Code, m: &MachineRow, g: &Granted, asked: &RepoRef, pu
     Ok(CodeGrant { repo: asked.clone(), url: code.clone_url(r), token, write: push.is_some(), branch: push.map(str::to_string), expires_at: expires_at.max(0) as u64, github })
 }
 
+/// An existing project may predate a change to the org's machine policy. Check the same
+/// rules as a clone without minting another grant just to continue the conversation.
+pub(crate) fn check_project_home(code: &Code, caller: &Caller, m: &MachineRow, repo: &RepoRef) -> Result<()> {
+    granted_repo(code, caller, m, repo, false).map(|_| ())
+}
+
 /// The repo a command works on and the grant for it, when it needs one. A clone's grant only
 /// fetches, as does a pull's (`project.pull`, and `project.update` turning auto-pull on, which
 /// pulls at once); a publish's pushes the thread's own branch (`refs/heads/<worktree branch>`)
