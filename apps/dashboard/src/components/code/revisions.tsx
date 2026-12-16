@@ -343,7 +343,16 @@ export function useChangeHistory(changeId: string | undefined, updated: number |
   useEffect(() => {
     if (!changeId) return;
     let alive = true;
-    codeApi.changeEvents(changeId).then(
+    // Every page of it, oldest first (a page is 200; a long-lived pull request has more).
+    (async () => {
+      const list: ChangeHistoryEvent[] = [];
+      for (let page = 0; page < HISTORY_PAGES; page++) {
+        const more = await codeApi.changeEvents(changeId, list.at(-1)?.seq);
+        list.push(...more);
+        if (more.length < HISTORY_PAGE) break;
+      }
+      return list;
+    })().then(
       (list) => alive && setRead({ id: changeId, list }),
       () => {},
     );
@@ -354,3 +363,6 @@ export function useChangeHistory(changeId: string | undefined, updated: number |
   return read && read.id === changeId ? read.list : NONE;
 }
 const NONE: ChangeHistoryEvent[] = [];
+/** The API's page of a change's events, and the pages read at most (2,000 lines). */
+const HISTORY_PAGE = 200;
+const HISTORY_PAGES = 10;
