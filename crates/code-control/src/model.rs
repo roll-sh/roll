@@ -1368,6 +1368,22 @@ pub struct ChangeRevision {
     pub pushed_by: Option<String>,
 }
 
+/// Something that happened to a change besides its pushes and comments (its timeline's lines):
+/// `labeled`/`unlabeled` {label}, `renamed` {from, to}, `draft`, `ready`, `queued` {lane},
+/// `dequeued`, `closed`, `reopened`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChangeEvent {
+    pub seq: i64,
+    pub kind: String,
+    pub at: i64,
+    /// Who did it, by their roll code name now (a person; none for an agent, the queue, a host).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    pub data: serde_json::Value,
+    /// The change is an outsider's (a fork's pull request): MCP's lockdown withholds its text.
+    pub outside: bool,
+}
+
 /// Who pushed a revision: their roll code name, and whether their agent did it.
 #[derive(Clone, Debug, Serialize)]
 pub struct RevisionBy {
