@@ -174,9 +174,10 @@ pub enum Error {
     StepUpRequired(String),
     /// 403 with roll secrets' code (`reveal_approval_required`, `lasting_approval_required`): a
     /// person whose reveals there wait on another person's approval, told how to ask
-    /// ([`integrations::Approval`]); a lasting one carries its registration.
-    #[error("{1}")]
-    ApprovalRequired(&'static str, String, Option<serde_json::Value>),
+    /// ([`integrations::Approval`]); a lasting one carries its registration. Boxed: the error stays
+    /// as small as its other variants (each `Result` in a deep future carries it).
+    #[error("{0}")]
+    ApprovalRequired(Box<integrations::Approval>),
     /// 403 `not_a_person` (`roll_auth::person_only`): a person's own call from a caller that's no
     /// one (the operator's token, a project's), as rolld's gate answers it first for a grant.
     #[error("{0}")]

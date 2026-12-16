@@ -246,7 +246,7 @@ impl StepUp {
     /// [`crate::Error::ApprovalRequired`] when it carries an [`Approval`]), else `other(e)`.
     pub fn or(e: anyhow::Error, other: impl FnOnce(anyhow::Error) -> crate::Error) -> crate::Error {
         if let Some(a) = e.chain().find_map(|c| c.downcast_ref::<Approval>()) {
-            return crate::Error::ApprovalRequired(a.code, a.why.clone(), a.lasting.clone());
+            return crate::Error::ApprovalRequired(Box::new(Approval { code: a.code, why: a.why.clone(), lasting: a.lasting.clone() }));
         }
         match Self::of(&e) {
             Some(why) => crate::Error::StepUpRequired(why),

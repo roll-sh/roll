@@ -48,9 +48,9 @@ impl IntoResponse for Error {
             Error::Refused(code, _) => body["code"] = json!(code.as_str()),
             Error::StepUpRequired(_) => body["code"] = json!("step_up_required"),
             Error::NotAPerson(_) => body["code"] = json!(roll_auth::person_only::CODE),
-            Error::ApprovalRequired(code, _, lasting) => {
-                body["code"] = json!(code);
-                if let Some(l) = lasting {
+            Error::ApprovalRequired(a) => {
+                body["code"] = json!(a.code);
+                if let Some(l) = &a.lasting {
                     body["lasting"] = l.clone();
                 }
             }
