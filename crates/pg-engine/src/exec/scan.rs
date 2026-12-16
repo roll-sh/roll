@@ -1651,6 +1651,17 @@ pub(super) fn predicate_locked(t: &Table, ctx: &ExecCtx) -> bool {
     !t.temporary && ctx.txn.borrow().takes_predicate_locks()
 }
 
+thread_local! {
+    /// `column_end`'s reads of every row (no index served), on this thread.
+    static ENDS_BY_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Testing: how many times `column_end` read every row on this thread, no index serving.
+#[doc(hidden)]
+pub fn column_ends_by_rows_for_test() -> usize {
+    ENDS_BY_ROWS.with(|n| n.get())
+}
+
 /// get_actual_variable_range for one end of column `col`: its least (`min`) or greatest
 /// non-NULL value among the rows the snapshot sees (None: none), read from the end of a
 /// btree index on it when one serves, as PostgreSQL reads only the end it was asked for.
@@ -1659,6 +1670,7 @@ pub fn column_end(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Opt
     if let Some(r) = column_end_by_index(t, col, min, ctx)? {
         return Ok(r);
     }
+    ENDS_BY_ROWS.with(|n| n.set(n.get() + 1));
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
     let rows: Vec<(Vec<u8>, bytes::Bytes)> = {
@@ -1685,8 +1697,10 @@ pub fn column_end(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Opt
 
 /// `column_end` from the end of a btree index on the column, as get_actual_variable_range
 /// reads it, instead of every row: its entries are stored in the order of the values'
-/// encoding, which for these types is the order `cmp_total` gives. None (outer) when no
-/// index serves.
+/// encoding, which for these types is the order `cmp_total` gives; a bpchar's is bpcharcmp's,
+/// PostgreSQL's, its key without trailing spaces (index key format 4: the indexes keyed
+/// before it, `Catalog::bpchar_legacy_keys`, are INVALID until rebuilt, and no INVALID index
+/// is read here). None (outer) when no index serves.
 fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Option<Option<Value>>> {
     use crate::types::DataType as T;
     let Some(c) = t.columns.get(col) else {
@@ -1706,6 +1720,7 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
             | T::Timestamptz(_)
             | T::Text
             | T::Varchar(_)
+            | T::Bpchar(_)
     ) {
         return Ok(None);
     }

@@ -265,6 +265,35 @@ fn bpchar_index_keys_are_upgraded() {
     assert_eq!(rows(&mut s, "SELECT id FROM u WHERE b = 'ab '"), ["Int4(1)"]);
 }
 
+#[test]
+fn a_bpchar_columns_planner_end_is_read_from_its_index() {
+    // A bound past the statistics has the planner read the column's actual end
+    // (get_actual_variable_range): from a format-4 index's end for bpchar, as for text, not
+    // from every row. (A time column's end is still read from every row: that the count
+    // sees those reads.)
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE e (k char(10), b bpchar, t time); \
+         INSERT INTO e SELECT 'k' || lpad(g::text, 4, '0'), 'k' || g || repeat(' ', g % 3), '00:00'::time + g * interval '1 second' \
+           FROM generate_series(1, 1000) g; \
+         ANALYZE e; \
+         INSERT INTO e SELECT 'm' || g, 'm' || g, '01:00'::time + g * interval '1 second' FROM generate_series(1, 100) g; \
+         CREATE INDEX e_k ON e (k); CREATE INDEX e_b ON e (b DESC); CREATE INDEX e_t ON e (t)",
+    )
+    .unwrap();
+    let by_rows = |s: &mut Session, conds: &[&str]| {
+        let at = pg_engine::exec::scan::column_ends_by_rows_for_test();
+        for q in conds {
+            s.query(&format!("EXPLAIN SELECT * FROM e WHERE {q}")).unwrap();
+        }
+        pg_engine::exec::scan::column_ends_by_rows_for_test() - at
+    };
+    assert_eq!(by_rows(&mut s, &["k > 'k1000'", "k < 'k0001'", "b > 'k999'", "b < 'k1'"]), 0);
+    assert!(by_rows(&mut s, &["t > '00:16:40'", "t < '00:00:01'"]) > 0);
+}
+
 /// The warnings an upgrade logs (`tracing`), for the tests that look for one: a subscriber for
 /// the test binary writing into a buffer.
 fn logged() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {

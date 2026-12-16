@@ -6063,6 +6063,22 @@ TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): u
 308,478 → 310,345 / 311,223, inside TPC-B's spread (b131 is cand/a352-34's n130 code, which measured 312,446 / 311,066).
 TPC-H SF1's 22 (lane C, hashes equal): 65.126 / 65.093 G → 65.095 / 65.101 G; peak anon+shmem 1,594-1,610 MB both.
 
+## A bpchar column's planner end read from its index: the plain dist pair (2026-12-16, agent 352)
+
+HANDOFF "A bpchar column's planner end read from its index" has what changed. Plain dist builds (`tools/dist.sh`):
+**b136** = origin `f2aef75d6b` (cand/a352-35's code), **n136** = cand/a352-36's code on it (`e09c9cc7c6`). Lane A,
+`l2prof.sh` with counts only (user instructions of the server's cgroup), B N N B:
+
+| cell | b136 | n136 |
+|---|---|---|
+| char(12) primary key, 200,000 10-row range sums (`crng`) | 9,450 / 9,258 G (lane held 890 / 926 s) | 99.86 / 99.82 G (46 / 38 s, the table's load included) |
+| char(12) primary key, 200,000 point selects (`cpsel`) | 37.099 / 37.148 G | 37.127 / 37.127 G |
+| point selects (`pgbench -S`, scale 8, 8 clients, 200,000) | 6.515 / 6.509 G | 6.534 / 6.504 G |
+
+- `crng`: 94 times fewer instructions. Its plans read the column's end from the primary key's end instead of decoding
+  its 400,000 rows (a profile of such plans before: `Planner::endpoint` 91% inclusive, `l2prof.sh cplan`).
+- TPC-H SF1's 22 (lane C, hashes equal): 65.110 / 65.099 G → 65.091 / 65.149 G; peak anon+shmem 1,605-1,610 MB both.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
@@ -7232,7 +7248,7 @@ Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0
 ## An extension AM's index scan begins at its first read (B2, candidate 3b) (2026-12-16, agent 360)
 
 HANDOFF "An extension AM's index scan begins at its first read" has what it means. Plain dist builds: **c40b** =
-`2db995d53a` (3a), **c40n** = + this (`cand/a360-28`'s code, replayed onto `f9455043e6` unchanged).
+`2db995d53a` (3a), **c40n** = + this (`cand/a360-28`'s code, replayed onto `bede26ab03` unchanged).
 
 ### Point reads: agent 361's `pi-bsel` (3 x c40b / c40n / c40n / c40b)
 

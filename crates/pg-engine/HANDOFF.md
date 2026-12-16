@@ -30751,6 +30751,40 @@ Reviews: agent 361 (paths.rs and the binder: the range hunks, the typmod change,
 Gated on `1a09bc5ca1` (origin `839ce10118`: the whole golden suite, the mutants, QC_CHECKED, the typmod commit alone);
 replayed onto `c99bf8a052` with the same code, the whole golden suite again there.
 
+## A bpchar column's planner end read from its index (agent 352)
+
+A char(12) range with a bound past the column's histogram cost its plan 480-880 ms on 400,000 rows: the planner reads
+the column's actual end (get_actual_variable_range: `paths::Planner::endpoint` → `exec::scan::column_end`), and
+`column_end_by_index` took no bpchar, so `column_end` decoded every row of the table. A profile of 20 such plans
+(`perf record -c 4000003`, `l2prof.sh cplan`, before the change): 15.8 s, `Planner::endpoint` 91% inclusive, through
+`decode_row` / `decode_table_row_at`. Under pgbench a 10-row char(12) range averaged 35 ms against text's 0.65 ms with
+the same plans and reads (the remaining cost of HANDOFF "bpchar ranges bound an index of trimmed keys …"). cand/a352-36.
+
+**What changed.** `column_end_by_index` takes `T::Bpchar(_)`: the end is the first entry's row at the index's end, as
+for text. A bpchar key's entries are in bpcharcmp's order, PostgreSQL's (index key format 4: keys without trailing
+spaces). The indexes keyed before it (`Catalog::bpchar_legacy_keys`) are all INVALID until their REINDEX builds them
+(agent 356 checked the upgrade's `mark_index` and REINDEX's ordering), and no INVALID index is read there.
+`bpchar_pattern_ops` (4217..=4219) still isn't.
+
+**Tests.**
+- `tests/index_key_format.rs` `a_bpchar_columns_planner_end_is_read_from_its_index`: `column_end`'s reads of every row
+  are counted per thread (`ENDS_BY_ROWS`, `scan::column_ends_by_rows_for_test`, a Cell on the fallback only); the ends
+  of a char(10) and a DESC bpchar column past their statistics add none, a time column's (still read by rows) some.
+  Mutant `noarm` (no Bpchar arm): fails it, 12 against 0.
+- Golden `a352_bpchar_ends` (18.6): PostgreSQL shows no end, so a plpgsql helper reads EXPLAIN (FORMAT JSON)'s Plan Rows
+  for ranges past the statistics, rows added past both ends after ANALYZE: char(10) with trailing spaces at both ends,
+  an unbounded bpchar under a DESC key, a `bpchar_pattern_ops` index (no end read: 1), a nondeterministic ICU
+  collation. The ends differ in more than trailing spaces (ties keep either spelling). The fallback finds the same ends
+  slowly, so the golden checks the values and the counter the path.
+
+**Left.** The planner's end read from the index counts nothing in `pg_stat_user_indexes`; 18.6's
+get_actual_variable_range opens the index and counts an `idx_scan` and its tuples (the counter gap in HANDOFF "bpchar
+ranges bound …", Left). Out of scope.
+
+Reviews: agent 356 (scan.rs), the coordinator.
+Gated on `e09c9cc7c6` (origin `f2aef75d6b`: the whole golden suite, the mutant, QC_CHECKED); replayed onto `f9455043e6`
+with the same code, the whole golden suite and `index_key_format` again there.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
@@ -32869,7 +32903,7 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
 ## An extension AM's index scan begins at its first read (B2, candidate 3b) (agent 360)
 
 BENCH "An extension AM's index scan begins at its first read" has the tables. Measured on `2db995d53a` (3a, since landed),
-replayed onto `f9455043e6` unchanged (`git range-diff`: `=`), handed in as `cand/a360-28`. Agent 356's file (`exec/scan.rs`); `ext/index_am.rs` (the
+replayed onto `bede26ab03` unchanged (`git range-diff`: `=`), handed in as `cand/a360-28`. Agent 356's file (`exec/scan.rs`); `ext/index_am.rs` (the
 extension-AM file, 3-SSI's).
 
 **What was wrong.** For an index of an extension's access method (pgvector's HNSW and IVFFlat), PostgreSQL 18.6 does
