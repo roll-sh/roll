@@ -46,6 +46,7 @@ const EVENTS: { value: NotifyEvent; label: string }[] = [
   { value: "volume.full", label: "Volume 90% full" },
   { value: "data.copy_expiring", label: "Database copy about to stop following" },
   { value: "data.copy_slot_left", label: "Database copy's slot left on its source" },
+  { value: "data.link_stopped", label: "A saved query's link stopped: its maker can't read it" },
   { value: "check.down", label: "Uptime check down" },
   { value: "check.slow", label: "Uptime check slow" },
   { value: "heartbeat.missed", label: "Heartbeat missed" },
@@ -85,7 +86,7 @@ export function NotificationsPanel({ project, projectName, runner, ownOnly = fal
   const [region, setRegion] = useState<"us" | "eu">("us");
   const [to, setTo] = useState<NotifyEmailTo>("owner");
   const oncall = kind === "pagerduty" || kind === "opsgenie";
-  const [events, setEvents] = useState<NotifyEvent[]>(["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left"]);
+  const [events, setEvents] = useState<NotifyEvent[]>(["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left", "data.link_stopped"]);
   const [envs, setEnvs] = useState("");
   const [previews, setPreviews] = useState(false);
   // Only some of the project's services (none chosen: every one).
@@ -708,7 +709,7 @@ const GROUPS: { title: string; events: NotifyEvent[] }[] = [
   { title: "Instances", events: ["instance.crashed", "scale.out", "scale.in"] },
   { title: "Jobs and uptime", events: ["cron.failed", "job.failed", "heartbeat.missed", "check.down", "check.slow"] },
   { title: "Domains", events: ["domain.active", "domain.expiring", "domain.expired", "domain.tls_failed"] },
-  { title: "Data", events: ["volume.backup_failed", "volume.full"] },
+  { title: "Data", events: ["volume.backup_failed", "volume.full", "data.link_stopped"] },
   { title: "Spend", events: ["spend.alert", "spend.spike", "spend.limit"] },
   { title: "Security and access", events: ["alert.csp", "attack.mode", "visit.admitted", "visit.denied", "link.revoke_failed", "audit"] },
 ];

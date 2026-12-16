@@ -237,7 +237,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/changes/{id}/review-requests` | 201 (a bot reviewer's session and `review` turn in the same write), 400, 401, 403, 403 `cannot_summon`, 404 | `reviewer.rs::a_bot_reviewer_never_approves`, `review.rs::every_review_route_answers_every_status`, `review.rs::review_requests_and_pending_reviews`, `review.rs::review_apps_events_scopes_requests_and_failed_deliveries` |
 | `GET /v1/code/threads/{id}` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
 | `POST /v1/code/threads/{id}/comments` | 201, 400, 401, 404 | `review.rs::every_review_route_answers_every_status` |
-| `PATCH /v1/code/threads/{id}/comments/{cid}` | 200, 400, 401, 403, 404, 409 | `review.rs::threads_suggestions_and_carry_forward`, `review.rs::every_review_route_answers_every_status` |
+| `PATCH /v1/code/threads/{id}/comments/{cid}` | 200, 400, 401, 403 (another's, whatever `X-Roll-Agent` says), 404, 409 | `review.rs::threads_suggestions_and_carry_forward`, `review.rs::every_review_route_answers_every_status` |
 | `DELETE /v1/code/threads/{id}/comments/{cid}` | 204, 401, 403, 404, 409 | `review.rs::threads_suggestions_and_carry_forward`, `review.rs::every_review_route_answers_every_status` |
 | `POST /v1/code/threads/{id}/resolve` | 200, 401, 403, 404 | `review.rs::every_review_route_answers_every_status`, `review.rs::threads_suggestions_and_carry_forward` |
 | `POST /v1/code/threads/{id}/unresolve` | 200, 401, 403, 404 | `review.rs::every_review_route_answers_every_status` |

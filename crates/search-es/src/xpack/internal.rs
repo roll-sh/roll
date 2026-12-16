@@ -91,6 +91,10 @@ pub fn stored_user(p: &crate::xpack::security::Principal) -> Option<Value> {
     if let crate::xpack::security::AuthKind::ApiKey(a) = &p.kind {
         let mut k = crate::obj! { "id" => a.id.clone(), "name" => a.name.clone(), "role_descriptors" => a.role_descriptors.clone(), "limited_by" => a.limited_by.clone(), "cross_cluster" => a.cross_cluster };
         // A derived key's narrowing stays with it (browser keys start no jobs; kept regardless).
+        // And what limited the makers of a key an API key made.
+        if let (false, Some(k)) = (a.makers.is_empty(), k.as_object_mut()) {
+            k.insert("makers".into(), Value::Arr(a.makers.clone()));
+        }
         if let (Some(d), Some(k)) = (&a.derived, k.as_object_mut()) {
             k.insert("narrowing".into(), d.narrowing.clone());
             k.insert("derived_id".into(), d.id.clone().into());
@@ -122,6 +126,7 @@ pub fn principal_of(u: &Value) -> Option<crate::xpack::security::Principal> {
                 let generation = a.get("derived_generation").and_then(Value::as_i64).unwrap_or(-1);
                 Box::new(crate::xpack::security::derived::DerivedAuth { id, narrowing: n.clone(), user: None, per_minute: None, origins: Vec::new(), exp, generation })
             }),
+            makers: a.get("makers").and_then(Value::as_array).cloned().unwrap_or_default(),
         })),
         None => crate::xpack::security::AuthKind::Realm,
     };
