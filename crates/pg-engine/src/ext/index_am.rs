@@ -85,6 +85,11 @@ impl ScanState {
         }
     }
 
+    /// Whether it hasn't begun (its first fetch not made).
+    pub fn is_pending(&self) -> bool {
+        self.pending_open.is_some()
+    }
+
     /// What it begins from, taken: Some only before its first fetch.
     pub fn take_pending(&mut self) -> Option<Pending> {
         self.pending_open.take()
