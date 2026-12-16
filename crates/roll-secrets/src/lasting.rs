@@ -100,6 +100,13 @@ pub struct LastingAccess {
     pub active: bool,
 }
 
+/// A sync's id, kind, folder, keys, stored target, when and by whom it was made, and when it was
+/// paused.
+type SyncRow = (String, String, String, Option<String>, String, i64, String, Option<i64>);
+/// An identity's id, name, environments, folders, actions, when and by whom it was made, and when
+/// it was disabled.
+type IdentityRow = (String, String, Option<String>, Option<String>, String, i64, String, Option<i64>);
+
 /// A row before its maker is known to be a person.
 struct Found {
     id: String,
@@ -149,7 +156,7 @@ impl Secrets {
     fn found(&self, c: &Conn<'_>, env: &envs::EnvRow) -> Result<Vec<Found>> {
         let slug = env.slug.as_str();
         let mut out = vec![];
-        let syncs: Vec<(String, String, String, Option<String>, String, i64, String, Option<i64>)> = c.query(
+        let syncs: Vec<SyncRow> = c.query(
             "SELECT id, kind, path, keys, target, created_at, created_by, paused_at FROM syncs WHERE env_id = ? ORDER BY created_at DESC LIMIT ?",
             params![env.id, LIST_MAX],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
@@ -159,7 +166,7 @@ impl Secrets {
             let target: serde_json::Value = serde_json::from_str(&target).unwrap_or_default();
             out.push(Found { lasting: self.sync_lasting_of(&kind, slug, &path, &keys, &target), id, by, made_at, active: paused_at.is_none() });
         }
-        let identities: Vec<(String, String, Option<String>, Option<String>, String, i64, String, Option<i64>)> = c.query(
+        let identities: Vec<IdentityRow> = c.query(
             "SELECT id, name, environments, paths, actions, created_at, created_by, disabled_at FROM identities WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
             params![env.project_id, LIST_MAX],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),

@@ -11058,7 +11058,7 @@ async fn approvers_see_what_reads_an_environment_as_people_and_what_approved_eac
     let api = Api::new().await;
     api.member("ada", "admin", None).await;
     api.member("bob", "admin", None).await;
-    api.member("dev", "developer", None).await;
+    api.member("vic", "developer", None).await;
     api.set("production", "DB_URL", "fake-db-url").await;
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0 }))).await;
     let sync = |name: &str| json!({ "environment": "production", "kind": "fake-store", "target": { "name": name } });
@@ -11081,7 +11081,7 @@ async fn approvers_see_what_reads_an_environment_as_people_and_what_approved_eac
     assert_eq!(rows, [("sync", before["id"].as_str().unwrap(), None, "usr_ada"), ("sync", after["id"].as_str().unwrap(), Some(request.as_str()), "usr_ada")], "made before it first: {list}");
     assert!(list[1]["what"].as_str().unwrap().contains("sync pushes production:/") && !list.to_string().contains("fake-db-url"), "{list}");
 
-    let (s, v) = api.as_member("dev", Method::GET, "/environments/production/lasting-access", None).await;
+    let (s, v) = api.as_member("vic", Method::GET, "/environments/production/lasting-access", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
 }
 
