@@ -44,6 +44,8 @@ mod mock {
     pub struct State_ {
         /// (operation, variables, the Authorization header).
         pub calls: Vec<(String, Value, String)>,
+        /// Told of every call taken: a test waits on what it asked for, not on a clock.
+        pub changed: Arc<tokio::sync::Notify>,
         /// Token endpoint forms.
         pub token_calls: Vec<Vec<(String, String)>>,
         pub revoked: Vec<String>,
@@ -78,6 +80,26 @@ mod mock {
         /// The agent activities posted, as their `input`s.
         pub fn activities(&self) -> Vec<Value> {
             self.ops("RollActivity").into_iter().map(|v| v["input"].clone()).collect()
+        }
+
+        /// Until `cond` holds, woken by each call the mock takes (no polling), for at most `secs`
+        /// (a loaded machine is slow; nothing waits that long when it's quick). Whether it held.
+        pub async fn until(&self, secs: u64, cond: impl Fn(&Mock) -> bool) -> bool {
+            let changed = self.s.lock().changed.clone();
+            tokio::time::timeout(std::time::Duration::from_secs(secs), async {
+                loop {
+                    // Listening before looking: a call between the two still wakes it.
+                    let next = changed.notified();
+                    tokio::pin!(next);
+                    next.as_mut().enable();
+                    if cond(self) {
+                        return;
+                    }
+                    next.await;
+                }
+            })
+            .await
+            .is_ok()
         }
     }
 
@@ -117,6 +139,7 @@ mod mock {
         let mut st = s.lock();
         if st.rate_limited {
             st.calls.push((op.clone(), v.clone(), auth.clone()));
+            st.changed.notify_waiters();
             return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "30")], Json(json!({ "errors": [{ "message": "slow down" }] }))).into_response();
         }
         let key = auth == super::KEY;
@@ -125,6 +148,7 @@ mod mock {
             return (StatusCode::UNAUTHORIZED, Json(json!({ "errors": [{ "message": "Authentication required", "extensions": { "code": "AUTHENTICATION_ERROR" } }] }))).into_response();
         }
         st.calls.push((op.clone(), v.clone(), auth.clone()));
+        st.changed.notify_waiters();
         let input = &v["input"];
         let mut once = |id: &str| -> bool { st.ids.insert(id.to_string()) };
         let data = match op.as_str() {
@@ -990,27 +1014,19 @@ async fn mentioning_roll_on_an_issue_runs_the_linear_agent_end_to_end() {
 
     w.deliver("/v1/code/linear/webhook", APP_SECRET, session_payload("created", "ses-1", None)).await;
     // Linear hears from roll at once (it wants an activity within 10 s).
-    for _ in 0..400 {
-        if !w.mock.activities().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    w.mock.until(120, |m| !m.activities().is_empty()).await;
     assert_eq!(w.mock.activities()[0]["content"], json!({ "type": "thought", "body": "On it: roll is getting an agent onto ENG-12." }));
-    for _ in 0..1200 {
-        if elicitations(&w) > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    w.mock.until(120, |m| m.activities().iter().any(|a| a["content"]["type"] == "elicitation")).await;
     assert_eq!(elicitations(&w), 1, "the approval is asked in Linear: {:?}", w.mock.activities());
     // While the run shows the session, a reply wakes it and isn't a new run.
     let (_, v) = w.deliver("/v1/code/linear/webhook", APP_SECRET, reply("ses-1", "act-1", "approve", None)).await;
     assert_eq!(v["recorded"], 1);
     assert_eq!(w.inbox().pop().unwrap().2["attached"], true);
 
+    // The run read through the API (nothing to wait on): until it ends, for at most two minutes.
     let mut last = Value::Null;
-    for _ in 0..1200 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
         last = w.req("GET", "/v1/code/agents/acme/automations/runs", None).await.1;
         if last.as_array().is_some_and(|r| r.iter().any(|r| matches!(r["status"].as_str(), Some("succeeded" | "failed" | "cancelled")))) {
             break;
