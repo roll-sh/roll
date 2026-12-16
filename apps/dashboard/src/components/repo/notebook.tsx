@@ -5,9 +5,9 @@ import type { Notebook } from "@/lib/notebook";
 /**
  * A Jupyter notebook as it reads (GitHub's): text cells as markdown, code cells highlighted with
  * their count (`[3]`) and what they printed under them, pictures as pictures. Nothing in it runs:
- * `lib/notebook.ts` keeps only text and checked images.
+ * `lib/notebook.ts` keeps only text and checked images; markdown cells come rendered from roll.
  */
-export function NotebookView({ notebook, tokens }: { notebook: Notebook; tokens: (Token[][] | null)[] }) {
+export function NotebookView({ notebook, tokens, html }: { notebook: Notebook; tokens: (Token[][] | null)[]; html?: (string | null)[] | null }) {
   if (!notebook.cells.length) return <p className="px-6 py-16 text-center text-[13px] text-subtle">This notebook has no cells.</p>;
   return (
     <div className="mx-auto w-full max-w-[960px] space-y-4 px-3 py-5 sm:px-6">
@@ -16,7 +16,10 @@ export function NotebookView({ notebook, tokens }: { notebook: Notebook; tokens:
           <span aria-hidden className="pt-2 text-right font-mono text-[11px] text-subtle">
             {c.kind === "code" ? `[${c.count ?? " "}]` : ""}
           </span>
-          {c.kind === "markdown" ? (
+          {c.kind === "markdown" && html?.[i] ? (
+            // Rendered by roll as a README is (its math, its pictures), sanitized there (docs/code/http-api.md).
+            <div className="markdown min-w-0 py-1 text-[14px]" dangerouslySetInnerHTML={{ __html: html[i]! }} />
+          ) : c.kind === "markdown" ? (
             // No `repo`: a notebook's "approach #2" isn't pull request 2.
             <Markdown source={c.source} className="min-w-0 py-1 text-[14px]" />
           ) : (
