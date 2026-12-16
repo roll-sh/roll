@@ -1417,6 +1417,10 @@ async fn every_review_route_answers_every_status() {
         ("POST", format!("/v1/code/threads/{pt}/comments"), Some(json!({ "body": "x" })), anon, none, C::UNAUTHORIZED),
         ("POST", format!("/v1/code/threads/{qt}/comments"), Some(json!({ "body": "x" })), mallory, none, C::NOT_FOUND),
         ("POST", s("/v1/code/threads/th_nope/comments"), Some(json!({ "body": "x" })), root, none, C::NOT_FOUND),
+        ("PATCH", format!("/v1/code/threads/{pt}/comments/cm_nope"), Some(json!({ "body": "x" })), anon, none, C::UNAUTHORIZED),
+        ("PATCH", format!("/v1/code/threads/{pt}/comments/cm_nope"), Some(json!({ "body": "x" })), root, none, C::NOT_FOUND),
+        ("DELETE", format!("/v1/code/threads/{qt}/comments/cm_nope"), None, mallory, none, C::NOT_FOUND),
+        ("DELETE", format!("/v1/code/threads/{pt}/comments/cm_nope"), None, anon, none, C::UNAUTHORIZED),
         // POST /v1/code/threads/{id}/resolve and /unresolve
         ("POST", format!("/v1/code/threads/{pt}/resolve"), None, acme, none, C::OK),
         ("POST", format!("/v1/code/threads/{pt}/resolve"), None, anon, none, C::UNAUTHORIZED),

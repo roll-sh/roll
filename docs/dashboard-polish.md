@@ -2708,6 +2708,15 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   first), and refuses a name a folder has.
 - The timeline's hover times say UTC.
 
+## A diff comment is edited and deleted (#EDITCM)
+
+- A comment on a diff's lines is edited by its author and deleted by its author or the repo's
+  admins (GitHub's), as a conversation's comments are: `PATCH`/`DELETE
+  /v1/code/threads/{id}/comments/{cid}`, roll's own comments only (a host's, or one roll mirrored to
+  a host, is changed there: 409). A thread's last comment deleted resolves it (an empty thread would
+  hold a "resolve conversations" rule) and a change's threads leave it out. On the page: a pencil
+  and a bin beside the comment, the edit in place (⌘↵ saves, Esc leaves), "· edited" after.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2733,7 +2742,7 @@ Ranked by what a person notices first. The top item is in progress.
 4. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
    change-events table); an update/rebase from the page (the files both
    changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
-   new revision at stale lines; editing and deleting diff comments, reactions, mentions; Viewed marks across devices; file-level comments; the linked
+   new revision at stale lines; reactions, mentions; Viewed marks across devices; file-level comments; the linked
    issue by number (the change has only its `wi_` id).
 5. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
