@@ -7844,7 +7844,8 @@ within `max_age` running nothing, an edit dropping it, and a run within the floo
   before changes) or `pg:<ref>`, a roll Postgres the service links. `POST …/template/query
   {query | saved, source: "pg:<ref>"}` runs the SQL through roll Postgres' own `POST
   /v1/endpoints/{id}/query` with `read_only` (a role made for it holding only `pg_read_all_data`:
-  Postgres refuses a write, whatever the SQL does), in process and as the caller
+  Postgres refuses a write, whatever the SQL does; one statement a call, a 400 saying so
+  otherwise), in process and as the caller
   (`Resources::pg_read`: rolld calls the route through its gate as them, so roll-access decides it
   as their own request, `read` on the endpoint). It's never roll's superuser and never a second SQL
   path, and nothing in roll apps parses the SQL: a save checks only its length and that the
