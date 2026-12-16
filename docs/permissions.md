@@ -547,8 +547,15 @@ first, so they can't hide what runs, and anything that makes or changes credenti
 (`CREATE ROLE`, `GRANT`, `SUPERUSER`, …) is `admin`. The routes are:
 
 - Postgres SQL: `{"read_only": true}` is `read`, and the SQL runs as a role made for that one query
-  that holds only `pg_read_all_data`, so Postgres refuses its writes whatever the SQL says (on a
-  branch's primary; a read replica refuses read-only SQL). Anything else is `write`, and a grant
+  that holds only `pg_read_all_data`, in a transaction Postgres keeps read-only (on a branch's
+  primary; a read replica refuses read-only SQL). The SQL is one statement a call: roll opens
+  `BEGIN TRANSACTION READ ONLY` and takes its snapshot first, so `SET TRANSACTION READ WRITE` or
+  `BEGIN READ WRITE` can no longer switch it to read-write. Postgres parses the SQL through the
+  extended protocol, which refuses a second statement (a 400: read-only SQL runs one statement at
+  a time), so a `COMMIT` can't be followed by a transaction of the SQL's own. Then roll always
+  rolls back, so a `NOTIFY` (which Postgres allows in a read-only transaction) is never sent. A
+  function the database's owner made `SECURITY DEFINER` runs in that transaction too, and its
+  writes are refused. roll doesn't parse the SQL itself. Anything else is `write`, and a grant
   that may not `admin` the endpoint runs it as a role made for that one query too: a member of the
   roles that own the database's objects (its `roll_owner`, which takes what the project's superuser
   owns there, and a branch's app role) holding `pg_read_all_data` and `pg_write_all_data`. It
@@ -1589,7 +1596,9 @@ type Approval = {
   403 (`not_a_person` and the same text), before roll's policy or the flow guard could ask anyone
   to approve a call that can't run (decided 2026-12-14, gap review 13). A person's own token is
   unchanged. `ROLL_ADMIN_TOKEN` isn't a grant, so the gate doesn't decide it; roll code refuses it
-  as before.
+  as before. roll apps' recent queries in a Data tab (`…/template/history`, read and cleared) are
+  a person's own the same way: marked so, refused by the gate first, and by roll apps with the
+  same 403 for anyone else.
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that

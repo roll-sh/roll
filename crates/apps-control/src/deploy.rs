@@ -54,6 +54,33 @@ impl Apps {
         self.deploy_as(service, env, body, by, upload, key, false).await
     }
 
+    /// Whether `revision`, a deploy's, is the head of the branch `env` follows (review 30,
+    /// finding 1): any other branch, tag or commit is code that never went through what lands on
+    /// it. A source without revisions (an image, uploads) deploys none: true. Anything that can't
+    /// be resolved is false (the deploy says why).
+    pub async fn is_branch_head(self: &Arc<Self>, service: &str, env: &str, revision: &str) -> bool {
+        let (sid, e) = (service.to_string(), env.to_string());
+        let Ok((svc, Some(row))) = self.db(move |s| Ok((s.service(&sid)?, s.environment_if(&sid, &e)?))).await else { return false };
+        match &svc.source {
+            Source::Repo { repo, .. } => {
+                let Some(sources) = self.deps.sources.as_ref() else { return false };
+                match (sources.revision(repo, revision).await, sources.resolve(repo, row.branch.as_deref()).await) {
+                    (Ok(a), Ok(b)) => a.sha == b.sha,
+                    _ => false,
+                }
+            }
+            Source::Git { url, .. } => {
+                let remote = self.git_remote(service, url).await;
+                let Ok((head, _)) = crate::git_source::head(&remote, row.branch.as_deref()).await else { return false };
+                if revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return revision.eq_ignore_ascii_case(&head);
+                }
+                crate::git_source::named(&remote, revision).await.is_ok_and(|(sha, _)| sha == head)
+            }
+            _ => true,
+        }
+    }
+
     /// [`Self::deploy`]; one that `follows` its branch's head (a landing, a new service's first
     /// deploy) answers the environment's newest queued, building or live deployment when that
     /// one already has the revision, instead of building it again.

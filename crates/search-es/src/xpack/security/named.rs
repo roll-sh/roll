@@ -33,6 +33,10 @@ use crate::query::Query;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+/// Stands where a role template's variable was ([`Named::add_role_query`]): a private-use
+/// character, so no field's name and no written literal holds it.
+const MARK: &str = "\u{e000}var";
+
 /// What the restrictions reaching one index name.
 #[derive(Debug, Default)]
 pub struct Named {
@@ -48,7 +52,7 @@ pub struct Named {
 impl Named {
     fn name(&mut self, field: &str, literals: Option<BTreeSet<String>>) {
         // A name a template or a substitution makes isn't known here.
-        if field.is_empty() || field.contains("{{") || field.contains("${") {
+        if field.is_empty() || field.contains("{{") || field.contains("${") || field.contains(MARK) {
             self.every.get_or_insert_with(|| "a field name that is made when the query is rendered".into());
             return;
         }
@@ -157,10 +161,10 @@ impl Named {
     }
 
     /// Adds what a role's query names, as the role keeps it: JSON, JSON as text, or a template
-    /// (`{"template": {"source": …}}`), which is rendered for nobody: its values come out
-    /// empty, its names as written. A template whose names or structure depend on the user
-    /// (a section, a name between braces) names every field.
-    fn add_role_query(&mut self, cluster: &Cluster, q: &Value) {
+    /// (`{"template": {"source": …}}`), read as text with its variables marked, never
+    /// rendered. A template whose names or structure depend on the user (a section, a
+    /// variable outside a string, one in a field's name) names every field.
+    fn add_role_query(&mut self, q: &Value) {
         let text = match q {
             Value::Str(s) => s.clone(),
             other => other.to_json(),
@@ -192,22 +196,27 @@ impl Named {
             self.every.get_or_insert_with(|| "a template with a section".into());
             return;
         }
-        let nobody = crate::obj! { "username" => "", "full_name" => Value::Null, "email" => Value::Null, "roles" => Value::Arr(Vec::new()), "metadata" => Value::object() };
-        let mut template = crate::json::Map::new();
-        template.insert("source".into(), Value::from(plain.clone()));
-        if let Some(p) = t.get("params") {
-            template.insert("params".into(), p.clone());
+        // Where a variable sits is in the text: no user is needed to see it, and nothing is
+        // rendered. Each one is replaced by a mark. One outside a string breaks the JSON
+        // (a clause of the user's: `{{{_user.metadata.f}}}`), and one in a field's name is a
+        // name that holds the mark: either way the template says more than a value with it,
+        // and names every field. A mark left in a value is a string nobody knows yet.
+        let mut marked = String::new();
+        let mut rest = plain.as_str();
+        while let Some(at) = rest.find("{{") {
+            let close = if rest[at..].starts_with("{{{") { "}}}" } else { "}}" };
+            let Some(end) = rest[at..].find(close) else { break };
+            marked.push_str(&rest[..at]);
+            marked.push_str(MARK);
+            rest = &rest[at + end + close.len()..];
         }
+        marked.push_str(rest);
         let mut of = Named::default();
-        match super::dls::render_role_query(cluster, &crate::obj! { "template" => Value::Obj(template) }, &nobody) {
-            Ok(rendered) => of.add_json(&rendered),
-            Err(_) => {
-                of.every.get_or_insert_with(|| "a template that renders no query without its user".into());
+        match crate::json::parse(marked.as_bytes()) {
+            Ok(Some(v)) if !marked.contains("{{") => of.add_json(&v),
+            _ => {
+                of.every.get_or_insert_with(|| "a template whose variable is more than a value".into());
             }
-        }
-        // A name the template wrote is in its text, between quotes; one it made isn't.
-        if of.every.is_none() && of.names.keys().any(|n| !plain.contains(&format!("\"{n}\""))) {
-            of.every = Some("a template that makes a field's name".into());
         }
         self.merge(of);
     }
@@ -236,6 +245,9 @@ struct Source {
 struct Key {
     /// Its owner's roles when it was made: a key reads no index these don't.
     limited: Vec<Permission>,
+    /// A key an API key made: what limited its makers ([`super::api_keys::MAKERS`]), each one
+    /// more set it reads no index without.
+    makers: Vec<Vec<Permission>>,
     /// A cross-cluster key has no owner's roles: its `access` is all it has.
     cross: bool,
     expiration: Option<i64>,
@@ -282,6 +294,7 @@ impl Sources {
             }
             let reads = Key {
                 limited: super::permissions_of_descriptors(key.get("limited_by").unwrap_or(&Value::Null)),
+                makers: key.get(super::api_keys::MAKERS).and_then(Value::as_array).into_iter().flatten().map(super::permissions_of_descriptors).collect(),
                 cross: key.get("type").and_then(Value::as_str) == Some("cross_cluster"),
                 expiration: key.get("expiration").and_then(Value::as_i64),
             };
@@ -331,7 +344,10 @@ impl Source {
         match &self.key {
             None => reach.iter().any(named),
             Some(key) if key.expiration.is_some_and(|t| t <= now_ms) => false,
-            Some(key) => reach.iter().any(|n| named(n) && (key.cross || super::RESTRICTED_READS.iter().any(|a| key.limited.iter().any(|p| p.allows_index(a, n, false))))),
+            Some(key) => reach.iter().any(|n| {
+                let reads = |set: &Vec<Permission>| super::RESTRICTED_READS.iter().any(|a| set.iter().any(|p| p.allows_index(a, n, false)));
+                named(n) && (key.cross || reads(&key.limited)) && key.makers.iter().all(reads)
+            }),
         }
     }
 }
@@ -358,7 +374,7 @@ pub fn reaching(cluster: &Cluster, st: &ClusterState, idx: &IndexMeta, callers: 
     named.every = sources.unread.clone();
     let now_ms = crate::time::now_millis();
     for source in sources.list.iter().filter(|s| s.reaches(&reach, now_ms)) {
-        named.add_role_query(cluster, &source.query);
+        named.add_role_query(&source.query);
     }
     // The filters of the aliases the index is read through.
     for filter in idx.aliases.values().filter_map(|a| a.filter.as_ref()) {
@@ -379,6 +395,16 @@ pub fn reaching(cluster: &Cluster, st: &ClusterState, idx: &IndexMeta, callers: 
                 }
             }
         }
+    }
+    // A runtime field's script reads fields its name doesn't spell (`doc['visibility.keyword']`):
+    // a restriction that names one, a field under it or a pattern that reaches it names them all.
+    let scripted = |n: &str| {
+        idx.mapping.runtime.iter().any(|(k, rf)| {
+            rf.params.contains_key("script") && (k == n || k.strip_prefix(n).is_some_and(|r| r.starts_with('.')) || n.strip_prefix(k.as_str()).is_some_and(|r| r.starts_with('.')) || (n.contains('*') && crate::xcontent::filter::glob_match(n, k)))
+        })
+    };
+    if let Some(n) = named.names.keys().find(|n| scripted(n)) {
+        named.every.get_or_insert_with(|| format!("[{n}], a runtime field whose script reads fields that can't be listed"));
     }
     named
 }

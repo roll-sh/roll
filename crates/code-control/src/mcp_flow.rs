@@ -7,16 +7,19 @@
 //!
 //! - `untrusted`: an answer holding an outside record (`"outside": true` anywhere in it), unless
 //!   lockdown kept it from the model, or a bot's transcript ([`TRANSCRIPTS`], lockdown or not).
-//! - `private`: an answer of a repo's content ([`DATA`]: files, diffs, matches, history, bot
-//!   transcripts) that isn't public: a private or internal repo's, or one whose repo can't be
-//!   shown public (failing closed: a search across repos, a chat's transcript). The repo is found
-//!   as the guard's egress check finds it, from each request the call made (a bot session's from
-//!   the session). roll's own `/v1/mcp` decides by the same rule ([`Reads`]): its fronted calls
-//!   say when what they read was public (`roll_auth::mcp::PUBLIC_READ`).
+//! - `private`: the answer of any read-only tool (files and diffs, and issues, comments, changes,
+//!   inboxes and review requests alike) that read something that isn't public: a private or
+//!   internal repo's, or one whose repo can't be shown public (failing closed: a search or a list
+//!   across repos, `my_work`, a chat's transcript). The repo is found as the guard's egress check
+//!   finds it, from each request the call made (a bot session's from the session). roll's own
+//!   `/v1/mcp` decides by the same rule ([`Reads`]): its fronted calls say when what they read was
+//!   public (`roll_auth::mcp::PUBLIC_READ`). A public repo's issues and comments mark nothing, so
+//!   a bot that read a stranger's issue still answers on that repo.
 //! - Held while both are live: a request of a tool that reaches outside roll (open world, not
-//!   read-only), and a write (`write`, `deploy`) to a public repo. Held while `untrusted` is: a
-//!   request whose action is one of the policy's `flow_guard_acts` (`delete` by default), and a
-//!   request of a route in [`HELD`] (a bot's instructions), whatever the policy's acts.
+//!   read-only), a write (`write`, `deploy`, `admin`) to a public repo, and a request whose body
+//!   makes a repo or a bot public ([`publishes`]: a create that doesn't say `private`). Held while
+//!   `untrusted` is: a request whose action is one of the policy's `flow_guard_acts` (`delete` by
+//!   default), and a request of a route in [`HELD`] (a bot's instructions), whatever the policy's acts.
 //!
 //! A call reads the token's marks once; a mark is written the first time and then at most once a
 //! minute. The operator's token, and no token, are never marked.
@@ -34,7 +37,9 @@ pub const WINDOW_MS: i64 = 3_600_000;
 const REWRITE_MS: i64 = 60_000;
 
 /// roll code's tools whose answer is a repo's content or a bot's transcript: roll-mcp's
-/// `tools::CODE_DATA` by roll code's own names (rolld's tests keep them equal).
+/// `tools::CODE_DATA` (what a metadata-only connection hides) by roll code's own names (rolld's
+/// tests keep them equal). Every read-only tool's answer marks `private` by [`Reads`], not only
+/// these.
 pub const DATA: &[&str] = &["read_file", "search_code", "blame", "compare", "get_changeset", "log", "search", "fetch", "bot_session", "bot_chat", "teammate_replies"];
 /// roll code's tools that answer a bot's transcript, anyone's text: roll-mcp's
 /// `tools::CODE_TRANSCRIPTS` by roll code's own names.
@@ -110,6 +115,8 @@ pub(crate) struct Guard<'a> {
     tool: &'a str,
     /// The tool reaches outside roll and isn't read-only.
     egress: bool,
+    /// The tool is read-only (`readOnlyHint`): what it answers is what it read.
+    read_only: bool,
     marks: Marks,
 }
 
@@ -142,6 +149,24 @@ impl Reads {
     }
 }
 
+/// What a request makes public, when its body does (`roll_auth::mcp::makes_public`, the rule
+/// roll-access's catalogue gives the same routes, `Row::publishes`): a repo or a bot made without
+/// `visibility: private` (`members` for a bot), or changed to `public`.
+fn publishes(method: &Method, path: &str, body: Option<&Value>) -> Option<&'static str> {
+    let body = body.unwrap_or(&Value::Null);
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let public = roll_auth::mcp::makes_public;
+    let (what, made) = match (method.as_str(), parts.as_slice()) {
+        ("POST", ["v1", "code", "repos"]) => ("repo", public(body, true)),
+        ("PATCH", ["v1", "code", "repos", _, _]) => ("repo", public(body, false)),
+        ("POST", ["v1", "code", "agents", _, "machines", _, "projects"]) => ("repo", public(&body["repo"], true)),
+        ("POST", ["v1", "code", "agents", _, "bots"]) => ("bot", public(body, true)),
+        ("PATCH" | "PUT", ["v1", "code", "agents", _, "bots", _]) => ("bot", public(body, false)),
+        _ => return None,
+    };
+    made.then_some(what)
+}
+
 /// The repo a request's path names, found as cluster routing finds it.
 fn repo_of(code: &Code, path: &str) -> Option<crate::model::RepoRow> {
     code.repo_named_by(path).and_then(|id| code.db.repo_by_id(&id).ok().flatten())
@@ -162,7 +187,8 @@ impl<'a> Guard<'a> {
             .unwrap_or_default();
         let a = definition.map(|d| &d["annotations"]);
         let egress = a.is_some_and(|a| a["openWorldHint"] == true && a["readOnlyHint"] != true);
-        Ok(Guard { code, token, tool, egress, marks })
+        let read_only = a.is_some_and(|a| a["readOnlyHint"] == true);
+        Ok(Guard { code, token, tool, egress, read_only, marks })
     }
 
     fn policy(&self) -> &dyn FlowPolicy {
@@ -187,7 +213,9 @@ impl<'a> Guard<'a> {
         if let Some(private) = live(&self.marks.private, now) {
             let call = if self.egress {
                 Some(format!("{}, a tool that reaches outside roll", self.tool))
-            } else if matches!(action, Action::Write | Action::Deploy) {
+            } else if let Some(what) = publishes(method, path, body) {
+                Some(roll_auth::mcp::makes_public_call(self.tool, what))
+            } else if matches!(action, Action::Write | Action::Deploy | Action::Admin) {
                 repo().filter(Code::is_public).map(|r| format!("{}, a write to public repo {}", self.tool, r.full_name()))
             } else {
                 None
@@ -218,7 +246,7 @@ impl<'a> Guard<'a> {
         let due = |m: &Option<(i64, String)>| m.as_ref().is_none_or(|(at, _)| now - at >= REWRITE_MS);
         let data = TRANSCRIPTS.contains(&self.tool);
         let untrusted = (data || (!lockdown && outside_record(&result["structuredContent"]))) && due(&self.marks.untrusted);
-        let private = DATA.contains(&self.tool) && due(&self.marks.private) && reads.private(self.code, self.tool, args);
+        let private = self.read_only && due(&self.marks.private) && reads.private(self.code, self.tool, args);
         if !(untrusted || private) || !matches!(self.code.caller(Some(bearer)), Ok(Caller::Owner { .. } | Caller::App { .. })) {
             return Ok(false);
         }

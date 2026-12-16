@@ -721,6 +721,12 @@ pub enum Secrets {
         #[command(subcommand)]
         cmd: Option<Requests>,
     },
+    /// Reveal requests, where an environment makes people's reveals wait on another person's
+    /// approval: list (the default), open, approve, deny.
+    RevealRequests {
+        #[command(subcommand)]
+        cmd: Option<RevealRequests>,
+    },
     /// Tokens for CI and services on this project (roll-access's `rlt_…`): list (the default),
     /// create, revoke.
     Tokens {
@@ -1065,7 +1071,7 @@ pub enum Secrets {
 /// template; a test fails on a subcommand with no heading.
 pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Everyday", &["setup", "ls", "get", "set", "rm", "edit", "import", "export", "render", "check", "scan", "doctor", "find", "totp", "mount", "agent"]),
-    ("Environments and changes", &["envs", "history", "diff", "promote", "rollback", "requests", "expire", "required"]),
+    ("Environments and changes", &["envs", "history", "diff", "promote", "rollback", "requests", "reveal-requests", "expire", "required"]),
     ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind", "allow-use", "placeholders"]),
     (
         "Resources and rotation",
@@ -1347,6 +1353,13 @@ pub enum Envs {
         /// Stop asking for a recent sign-in here.
         #[arg(long = "no-step-up", conflicts_with = "folder")]
         no_step_up: bool,
+        /// Each reveal a person makes here waits on another person's approval (`roll secrets
+        /// reveal-requests`; the whole environment only). Not given: kept as it is.
+        #[arg(long = "reveal-approval", conflicts_with_all = ["folder", "no_reveal_approval"])]
+        reveal_approval: bool,
+        /// Stop asking for approved reveals here.
+        #[arg(long = "no-reveal-approval", conflicts_with = "folder")]
+        no_reveal_approval: bool,
     },
     Unprotect {
         slug: String,
@@ -1387,6 +1400,34 @@ pub enum Requests {
     /// Ask the reviewers again after a reject (its author; someone else's, a standing admin signed in):
     /// every review is dropped, approvals too, so each approver decides again.
     Reopen { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum RevealRequests {
+    #[command(alias = "list")]
+    Ls {
+        /// open, approved, denied, used or expired.
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Ask to reveal these keys of the folder (`--path`), or with none every key in it and under it
+    /// (what `roll run` reads). Good for one reveal, within an hour of its approval.
+    Open {
+        keys: Vec<String>,
+        /// Why, for whoever approves it.
+        #[arg(long)]
+        reason: String,
+    },
+    Approve {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Deny {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4079,6 +4120,38 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             println!("{} is {}", s(&v["id"]), s(&v["state"]));
         }
+        Secrets::RevealRequests { cmd } => {
+            let (method, path, body) = match cmd.unwrap_or(RevealRequests::Ls { state: None }) {
+                RevealRequests::Ls { state } => {
+                    let v = c.call(Method::GET, &format!("{env}/reveal-requests{}", state.as_ref().map(|s| format!("?state={}", enc(s))).unwrap_or_default()), None).await?;
+                    if json_out {
+                        return print(&v);
+                    }
+                    for r in v.as_array().into_iter().flatten() {
+                        let keys: Vec<&str> = r["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                        let what = if keys.is_empty() { format!("{} (every key)", s(&r["path"])) } else { format!("{} {}", s(&r["path"]), keys.join(",")) };
+                        let mark = if r["may_decide"] == true { "  waiting on you" } else { "" };
+                        println!("{}  {:<8} {:<14} {}  {}  {}{mark}", s(&r["id"]), s(&r["state"]), s(&r["person"]), ago(r["created_at"].as_i64().unwrap_or(0)), what, s(&r["reason"]));
+                    }
+                    return Ok(());
+                }
+                RevealRequests::Open { keys, reason } => {
+                    let keys = (!keys.is_empty()).then_some(keys);
+                    (Method::POST, format!("{env}/reveal-requests"), json!({ "path": c.at.path, "keys": keys, "reason": reason }))
+                }
+                RevealRequests::Approve { id, note } => (Method::POST, format!("{env}/reveal-requests/{}/approve", enc(&id)), json!({ "note": note })),
+                RevealRequests::Deny { id, note } => (Method::POST, format!("{env}/reveal-requests/{}/deny", enc(&id)), json!({ "note": note })),
+            };
+            let v = c.call(method, &path, Some(body)).await?;
+            if json_out {
+                return print(&v);
+            }
+            match s(&v["state"]).as_str() {
+                "open" => println!("{} is waiting on another person's approval (a day at most); reveal once it's approved", s(&v["id"])),
+                "approved" => println!("{} is approved: {} may reveal it once, within an hour", s(&v["id"]), s(&v["person"])),
+                state => println!("{} is {state}", s(&v["id"])),
+            }
+        }
         Secrets::Databases(d) => match d {
             DatabasesCmd::Ls => {
                 let v = c.call(Method::GET, &format!("{}/outside-databases", c.base()), None).await?;
@@ -6002,7 +6075,7 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             }
             p
         }
-        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers, step_up, no_step_up } => {
+        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers, step_up, no_step_up, reveal_approval, no_reveal_approval } => {
             let mut body = json!({ "protected": true, "approvals": approvals, "approvers": approvers });
             if let Some(d) = approval_ttl_days {
                 body["approval_ttl_days"] = json!(d);
@@ -6012,6 +6085,9 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             }
             if step_up || no_step_up {
                 body["step_up"] = json!(step_up);
+            }
+            if reveal_approval || no_reveal_approval {
+                body["reveal_approval"] = json!(reveal_approval);
             }
             c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(body)).await?
         }

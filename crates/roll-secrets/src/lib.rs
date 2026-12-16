@@ -84,6 +84,7 @@ mod notices;
 pub mod notifications;
 mod purge;
 mod requests;
+pub mod reveal_requests;
 mod required;
 mod shares;
 pub mod value_requests;
@@ -368,6 +369,11 @@ pub enum Error {
     /// "Step-up"). Confirming it's them (`POST /v1/accounts/me/reauth`) and asking again does it.
     #[error("{0}")]
     StepUpRequired(String),
+    /// 403 `reveal_approval_required`: a person (their session or a token of theirs) revealing a
+    /// value in an environment whose protection asks another person to approve each reveal first
+    /// (docs/secrets.md, "Approved reveals"). Opening a reveal request, and its approval, does it.
+    #[error("{0}")]
+    RevealApprovalRequired(String),
     #[error("{0}")]
     NotFound(String),
     /// 409 with a code: `conflict`, `approval_required`, `stale`, `last_environment`.
@@ -496,6 +502,9 @@ pub fn open_db(target: &Target, pg: code_sql::PgOptions) -> Result<Db> {
 pub struct Secrets {
     db: Db,
     keys: std::result::Result<Keyring, String>,
+    /// The same keys, shared with each person's [`reveal_requests::RevealGate`], which audits the
+    /// use of an approved reveal request in the write that marks it used.
+    gate_keys: Option<Arc<Keyring>>,
     /// Why the deployment key given opens none of the store's data keys (unseal.rs,
     /// `KeyCheck::Wrong`): every route answers 503 with it, and nothing is sealed or minted.
     key_refused: Option<String>,
@@ -669,6 +678,11 @@ impl Secrets {
         // decide them), re-checked on every read (`Secrets::dead`).
         db.add_column("imports", "created_by", "TEXT")?;
         db.ensure_schema(crate::requests::MAILS)?;
+        // Approved reveals (docs/secrets.md, "Approved reveals"): a protected environment whose
+        // reveals by people wait on another person's approval (NULL or 0: they don't), and the
+        // requests to reveal.
+        db.add_column("environments", "reveal_approval", "INTEGER")?;
+        db.ensure_schema(reveal_requests::SCHEMA)?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;
@@ -1154,7 +1168,8 @@ impl Secrets {
         if let (Some(github), Ok(keys)) = (&opts.github, &opts.keyring) {
             links.register(Arc::new(github_app::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), github: github.clone() }));
         }
-        Ok(Secrets { db, keys: opts.keyring, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), spool: Default::default(), spool_home: Default::default(), region_reads: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
+        let gate_keys = opts.keyring.as_ref().ok().map(|k| Arc::new(k.clone()));
+        Ok(Secrets { db, keys: opts.keyring, gate_keys, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), spool: Default::default(), spool_home: Default::default(), region_reads: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
     }
 
     pub fn links(&self) -> &Links {

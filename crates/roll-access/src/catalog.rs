@@ -181,7 +181,15 @@ pub struct Row {
     /// become its standing orders. roll code's own MCP server holds the same routes
     /// (`code_control::mcp_flow::HELD`; rolld's tests keep them equal).
     pub flow_holds: Option<&'static str>,
+    /// What its JSON body makes public, when it does (a roll code repo or bot made without
+    /// `visibility: private`, or changed to `public`: `roll_auth::mcp::makes_public`): the flow
+    /// guard counts the request as a write to something public (docs/mcp.md, "Flow guard").
+    /// Only `visibility` is read, never the body's text.
+    pub publishes: Option<(&'static str, Makes)>,
 }
+
+/// Whether a request's JSON body makes something public ([`Row::publishes`]).
+pub type Makes = fn(&Value) -> bool;
 
 /// The read form of a request whose body decides its action ([`Row::reads_with`]).
 #[derive(Clone, Copy, Debug)]
@@ -424,7 +432,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.publishes.is_some() || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -463,7 +471,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, flow_holds: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -607,6 +615,11 @@ impl Row {
     }
     const fn standing(mut self) -> Row {
         self.standing = true;
+        self
+    }
+    /// See [`Row::publishes`].
+    const fn publishes(mut self, what: &'static str, f: Makes) -> Row {
+        self.publishes = Some((what, f));
         self
     }
     const fn session_only(mut self, what: &'static str, page: &'static str) -> Row {
@@ -1370,6 +1383,21 @@ fn apps_patch_action(b: &Value) -> Action {
 
 /// A new roll code repo: `admin` when it connects a GitHub repository (any installation's
 /// repositories could be imported that way: listing installations is admin too), else `write`.
+/// A repo or a bot made public: one made that doesn't say otherwise ([`Row::publishes`]).
+fn creates_public(b: &Value) -> bool {
+    roll_auth::mcp::makes_public(b, true)
+}
+
+/// A repo or a bot changed to public ([`Row::publishes`]).
+fn sets_public(b: &Value) -> bool {
+    roll_auth::mcp::makes_public(b, false)
+}
+
+/// A machine's new project's repo (`repo: {name, visibility?}`), made public ([`Row::publishes`]).
+fn project_repo_public(b: &Value) -> bool {
+    roll_auth::mcp::makes_public(&b["repo"], true)
+}
+
 fn code_repo_action(b: &Value) -> Action {
     if b.get("source").is_some_and(Value::is_object) { Action::Admin } else { Action::Write }
 }
@@ -2285,6 +2313,15 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("removing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("reviewing a change request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
+    // Approved reveals (docs/secrets.md, "Approved reveals"): asking and reading are read (roll
+    // secrets asks reveal of whoever asks: an approval never widens what they may reveal); deciding
+    // is another person's call for them, as a review is: their standing admin role and their own
+    // signed-in session, never a token or an agent.
+    row("GET", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    row("GET", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/approve", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("approving a reveal request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/deny", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("denying a reveal request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
@@ -2482,8 +2519,8 @@ static ROWS: &[Row] = &[
     // link's own URL isn't behind the gate (rolld's `RULES`: the token decides it).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // A person's own recent queries (their text): only theirs, whatever the grant.
-    row("GET", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("GET", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).refuses_without_person(person_only::QUERY_HISTORY),
+    row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).refuses_without_person(person_only::QUERY_HISTORY),
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     // Its text is what its links hand out: changing it (or restoring an earlier one) takes what
     // making a link takes, admin; a rename only, reveal.
@@ -2701,6 +2738,10 @@ static ROWS: &[Row] = &[
     // `where` is SQL the parent's planner reads, as a role that can only read). The handler also
     // asks the grant for read on the Postgres resource it estimates.
     row("POST", "/v1/previews/projects/{project}/subset-estimate", "previews", ADMIN, one(&["project"], "project")),
+    // What would stop the saved `seed.base` from applying: read, as the settings it reads are. It
+    // says which of the settings' own seed inputs are files at the project's repos' default
+    // branches' heads (and those heads), nothing of a file's content; it makes and wakes nothing.
+    row("GET", "/v1/previews/projects/{project}/seed-base", "previews", R, one(&["project"], "project")),
     // A project's open notes across its previews: each note is its preview's (`preview`), so a
     // grant that names some previews answers theirs and no others. The handler narrows by the
     // same decision before it pages them; this filters what it answers too.
@@ -2838,11 +2879,11 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/inbox/unread", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/undone", "code", W, Tgt::Product),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
-    row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
+    row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")).publishes("repo", creates_public),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/clone-snapshot", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/clone-files/{owner}/{repo}/{generation}/{file}", "code", R, one(REPO, "repo")),
-    row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")),
+    row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")).publishes("repo", sets_public),
     row("DELETE", "/v1/code/repos/{owner}/{repo}", "code", D, one(REPO, "repo")),
     // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
     // checks the caller manages the new owner too.
@@ -2985,6 +3026,9 @@ static ROWS: &[Row] = &[
     // ── agents (roll code agents, under /v1/code/agents/{owner}) ──
     row("*", "/v1/code/agents/{owner}/", "agents", M, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/machines/{machine}/commands", "agents", Act::Body(agent_command_action), one(&["owner"], "owner")),
+    // A new roll code repo cloned onto the machine as a project: the prefix's write, and the flow
+    // guard's when the repo is public.
+    row("POST", "/v1/code/agents/{owner}/machines/{machine}/projects", "agents", W, one(&["owner"], "owner")).publishes("repo", project_repo_public),
     row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/update", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
     // Adding a machine mints its long-lived machine token, as approving a login does. The token
@@ -3011,8 +3055,8 @@ static ROWS: &[Row] = &[
     // roll bots (docs/code/bots.md §9.4): reading them is read; making, changing and deleting one
     // and choosing what it may reach are its owner's admins' (they decide what it can do).
     row("GET", "/v1/code/agents/{owner}/bots", "agents", R, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/bots", "agents", ADMIN, one(&["owner"], "owner")),
-    row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", creates_public),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", sets_public),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}", "agents", R, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),

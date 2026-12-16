@@ -10,6 +10,7 @@ use super::sessions::{ChatAsk, queue_chat_turn};
 use super::ways::{Queue, queue_turn};
 use super::{bot_by_id, parse_json};
 use crate::agents::automations::registry::wake_run;
+use crate::agents::sandbox::api::chat as sandbox;
 use crate::api::{Body, Via};
 use crate::db::now;
 use crate::webhooks::Promises;
@@ -97,6 +98,15 @@ pub(crate) fn open(
         params![id, session, turn, kind, for_user, payload.to_string(), deadline, on_deadline, key, now()],
     )?;
     Ok(if n == 1 { super::events::request(c, promised, session, "opened", &id)?.into_iter().collect() } else { vec![] })
+}
+
+/// A tool that needs the person's decision returns the same card on every retry.
+pub(crate) fn approval(code: &Code, session: &str, turn: &str, person: &str, payload: &Value, deadline: Option<i64>, key: &str) -> Result<(axum::http::StatusCode, Json<Value>)> {
+    code.in_write(|c, p| open(c, p, session, Some(turn), "approval", Some(person), payload, deadline, deadline.map(|_| "decline"), key))?;
+    code.push_bot_session(session);
+    let id: String = code.db.sql().query_row("SELECT id FROM bot_requests WHERE key = ?", [key], |r| r.get(0))?;
+    let r = by_id(code, &id)?.ok_or_else(|| Error::NotFound(format!("request {id}")))?;
+    Ok((axum::http::StatusCode::ACCEPTED, Json(json!({ "approval": request_json(code, &r) }))))
 }
 
 /// Inside a write: the open requests of a turn past their deadline are expired.
@@ -407,8 +417,12 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     let p = &r.payload;
     let options: Vec<Value> = p["options"].as_array().cloned().unwrap_or_default().into_iter().map(|o| json!({ "id": o["id"], "label": o["label"], "primary": o["primary"].as_bool().unwrap_or(false) })).collect();
     let thread_request = (p["data"]["for"] == "thread").then(|| p["data"]["request"].clone());
+    let sandbox = (p["data"]["for"] == "sandbox").then(|| p["data"]["operation"]["action"].clone());
     let answer = r.answer.as_ref().map(|a| {
         let mut v = json!({ "option": a["option"], "text": a["text"] });
+        if sandbox.is_some() {
+            v["sandbox"] = a["sandbox"].clone();
+        }
         if r.kind == "question" && thread_request.is_none() {
             v["turn"] = json!(r.answer_turn);
         }
@@ -416,7 +430,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
-        "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
+        "sandbox": sandbox, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": answer,
         "answered_by": r.answered_by.as_deref().map(|u| code.owner_name_of(u)), "deadline": r.deadline, "on_deadline": r.on_deadline,
@@ -524,6 +538,17 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     code.person_decides(&caller, via, "Answering a bot's request", "/dashboard/bots/inbox")?;
     let option = b.get("option").and_then(Value::as_str).map(str::to_string);
     let text = b.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let sandbox = r.kind == "approval" && r.payload["data"]["for"] == "sandbox";
+    if sandbox {
+        if kind != "chat" || o.id != bot.owner_id {
+            return Err(not_found());
+        }
+        match option.as_deref() {
+            Some("approve") => sandbox::check(&code, &caller, &o, &bot)?,
+            Some("decline") => {}
+            _ => return Err(Error::Coded(400, "bad_option", "Choose the sandbox action or decline it.".into())),
+        }
+    }
     if text.as_ref().is_some_and(|t| t.len() > 16 << 10) {
         return Err(Error::Coded(413, "too_large", "An answer is at most 16 KiB.".into()));
     }
@@ -576,10 +601,13 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             _ => return Err(Error::Coded(409, "answered", "This request was answered already.".into())),
         }
         let answer = json!({ "option": option, "text": text });
-        c.execute(
+        let changed = c.execute(
             "UPDATE bot_requests SET state = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'open'",
             params![answer.to_string(), me, at, id],
         )?;
+        if changed != 1 {
+            return Err(Error::Coded(409, "answered", "This request was answered already.".into()));
+        }
         let mut kept: Vec<Kept> = Vec::new();
         let turn = cur.turn.as_deref().map(|t| super::turn::turn_on(c, t)).transpose()?.flatten();
         let purpose = cur.payload["data"]["for"].as_str().unwrap_or_default().to_string();
@@ -633,9 +661,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                     kept.extend(super::goals::revise_on(&code, c, &mut promised, repo, work, &bot, rev, &me, text.as_deref(), &key)?.into_iter().flat_map(|q| q.kept));
                 }
             }
-            // A bot's change to bots (§4.4): made after this write on a yes, and no turn either way:
-            // the card says what happened, and the bot has nothing to do with "approve".
-            ("approval", "manage") => {}
+            // Apply the exact change after this write on approval. The card records the
+            // outcome, so answering it doesn't start another model turn.
+            ("approval", "manage" | "sandbox") => {}
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();
@@ -651,7 +679,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                         return Err(not_found());
                     }
                     let ask =
-                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key };
+                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, direct: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key };
                     let (_, event) = queue_chat_turn(c, &mut promised, &cur.session, false, &ask)?;
                     kept.extend(event);
                 } else {
@@ -686,8 +714,26 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
         super::manage::approved(&code, &caller, &r.payload["data"]).await?;
     }
+    if !expired && sandbox && option.as_deref() == Some("approve") {
+        // A person can close the panel while the backend is responding. Keep the outcome
+        // on the card even if their HTTP request goes away. Never retry a claimed operation.
+        let code = code.clone();
+        let request = id.clone();
+        tokio::spawn(async move {
+            let result = match sandbox::apply(&code, &caller, &o, &r.payload["data"]).await {
+                Ok(result) => result,
+                Err(Error::Internal(_) | Error::Unavailable(_)) => json!({ "error": "Couldn't confirm the change. Check the sandbox status before trying again." }),
+                Err(e) => json!({ "error": e.to_string() }),
+            };
+            let answer = json!({ "option": option, "text": text, "sandbox": result });
+            code.db.sql().execute("UPDATE bot_requests SET answer = ? WHERE id = ? AND state = 'answered'", params![answer.to_string(), request])?;
+            code.push_bot_session(&r.session);
+            Ok::<_, Error>(())
+        }).await.map_err(|_| Error::Unavailable("Couldn't confirm the sandbox change.".into()))??;
+    } else {
+        code.push_bot_session(&session);
+    }
     code.wake_automations(&owner);
-    code.push_bot_session(&session);
     if expired {
         return Err(Error::Coded(410, "expired", "This request expired before it was answered.".into()));
     }

@@ -49,7 +49,7 @@ export function PublicShell({ crumb, search, tabs, flush = false, feed = true, c
   return (
     <LucideProvider strokeWidth={1.5}>
       <PanelLinks.Provider value={signedIn}>
-      <div className="flex min-w-0 flex-1 flex-col transition-[padding] duration-[260ms] ease-drawer motion-reduce:transition-none max-[1199px]:!pr-0" style={{ paddingRight: docked ? ROOM : 0 }}>
+      <div className="flex min-w-0 flex-1 flex-col transition-[padding] duration-[var(--teammate-slide,260ms)] ease-drawer motion-reduce:transition-none max-[1199px]:!pr-0" style={{ paddingRight: docked ? ROOM : 0 }}>
       <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[13px] text-fg focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
         Skip to content
       </a>

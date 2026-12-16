@@ -301,6 +301,8 @@ pub struct Comment {
     pub updated_at: i64,
     #[serde(skip)]
     pub external_id: Option<String>,
+    /// It's on the pull request's host too (posted there, or from there): changed there, not here.
+    pub mirrored: bool,
     /// On roll's own finding comments: `{severity, title, confidence}` (the body keeps the text).
     pub finding: Option<serde_json::Value>,
 }
@@ -1067,6 +1069,59 @@ impl Code {
             self.deliver_comment(r, c, &th, cm);
         }
         Ok(th)
+    }
+
+    /// Who `caller` is, for changing their own comments: what its credential says, never a header
+    /// (`X-Roll-Agent` names an agent to post as; it proves nobody's ownership).
+    pub fn own_reviewer(caller: &Caller) -> Result<Reviewer> {
+        Ok(match caller {
+            Caller::Anonymous => return Err(Error::Unauthorized),
+            Caller::App { id, name, .. } => Reviewer { kind: ReviewerKind::App, name: name.clone(), app: Some(id.clone()) },
+            Caller::Owner { .. } if caller.agent().is_some() => Reviewer::agent(caller.agent().unwrap_or_default()),
+            Caller::Owner { name, .. } => Reviewer::user(name),
+            Caller::Admin => Reviewer::user("admin"),
+        })
+    }
+
+    /// A comment roll keeps (not a host's, nor one roll mirrored to one: editing it here wouldn't
+    /// reach the host), its own author's to edit.
+    fn own_comment<'a>(th: &'a Thread, cid: &str, who: &Reviewer, admin: bool) -> Result<&'a Comment> {
+        let cm = th.comments.iter().find(|x| x.id == cid).ok_or_else(|| Error::NotFound(format!("comment {cid}")))?;
+        if !cm.author.same(who) && !admin {
+            return Err(Error::Forbidden("only its author changes a comment".into()));
+        }
+        if cm.source != "roll" || cm.external_id.is_some() {
+            return Err(Error::Conflict("it's on the pull request's host too: change it there".into()));
+        }
+        Ok(cm)
+    }
+
+    /// Edit a comment in a thread (GitHub's): its author's, roll's own comments only.
+    /// `outside`: its author can't push to the repo now (MCP's lockdown withholds the new text).
+    pub fn edit_thread_comment(&self, r: &RepoRow, th: &Thread, cid: &str, who: &Reviewer, body: &str, outside: bool) -> Result<Thread> {
+        if body.trim().is_empty() {
+            return Err(Error::Invalid("a comment needs a body".into()));
+        }
+        if body.len() > MAX_BODY {
+            return Err(Error::Invalid(format!("a comment is longer than {} KiB", MAX_BODY >> 10)));
+        }
+        Self::own_comment(th, cid, who, false)?;
+        self.db.edit_own_comment(cid, body, outside)?;
+        let th = self.db.thread(&th.id)?.ok_or_else(|| Error::NotFound(format!("thread {}", th.id)))?;
+        self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
+        Ok(th)
+    }
+
+    /// Delete a comment in a thread: its author's, or the repo's admins'. The thread's last comment
+    /// gone, the thread is resolved too (an empty one would hold a "resolve conversations" rule).
+    pub fn delete_thread_comment(&self, r: &RepoRow, c: &Change, th: &Thread, cid: &str, who: &Reviewer, admin: bool) -> Result<()> {
+        Self::own_comment(th, cid, who, admin)?;
+        self.db.delete_own_comment(cid, &th.id, &who.display())?;
+        self.emit_change(&self.change_or_404(&c.id)?);
+        if let Some(th) = self.db.thread(&th.id)? {
+            self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
+        }
+        Ok(())
     }
 
     pub fn set_resolved(&self, r: &RepoRow, c: &Change, th: &Thread, by: &Reviewer, resolved: bool) -> Result<Thread> {

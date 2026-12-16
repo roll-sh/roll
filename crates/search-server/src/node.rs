@@ -1898,6 +1898,30 @@ impl Node {
             }
             Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "sealing secrets stored in the clear failed"),
         }
+        // Keys that API keys made before such keys carried their makers' limits get them, or
+        // (where their maker can't be told) stop working.
+        match Box::pin(search_es::xpack::security::api_keys::settle_keys_made_by_keys(&cluster)).await {
+            Ok(settled) => {
+                for key_id in &settled.rebuilt {
+                    tracing::info!(cluster = spec.name, key_id, "gave an API key that an API key made its maker's limits");
+                }
+                for key_id in &settled.invalidated {
+                    tracing::info!(cluster = spec.name, key_id, "invalidated an API key that an API key made: which key made it, and so what limits it, can't be told");
+                }
+            }
+            Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "settling the API keys that API keys made failed"),
+        }
+        // Once per cluster: the fields a writer under a document restriction may have typed
+        // while #2838's keyword exception was live are marked, and a restriction that names one
+        // reads nothing until its operator puts the field's mapping again (docs/search/dls-invariant.md).
+        match Box::pin(search_es::xpack::security::invariant::seed_typed_by_restricted(&cluster)).await {
+            Ok(marked) => {
+                for (index_uuid, field) in &marked {
+                    tracing::info!(cluster = spec.name, index_uuid, field, "a document restriction that names this field reads nothing until the field's mapping is put again: a writer under a restriction may have given it its type");
+                }
+            }
+            Err(e) => tracing::warn!(cluster = spec.name, error = %e.reason(), "marking the fields a restricted writer may have typed failed"),
+        }
         Box::pin(search_es::xpack::entsearch::sync::adopt_existing(&cluster)).await.map_err(|e| anyhow::anyhow!("pausing the connectors from before roll ran syncs: {}", e.reason()))?;
         let fixups_ms = ms(t);
         let t = Instant::now();

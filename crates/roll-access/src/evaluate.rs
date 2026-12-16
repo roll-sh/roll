@@ -1486,7 +1486,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !decided_before
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
-        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, action, &needs, &ctx.grant.taint, policy.flow_guard_acts).await
+        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, action, &needs, json_body.as_ref(), &ctx.grant.taint, policy.flow_guard_acts).await
     {
         let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
         let (a, g, k) = (access.clone(), ctx.grant.id.clone(), key.clone());
@@ -2480,10 +2480,10 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
 /// or it's at one of the policy's `flow_guard_acts` (or its row always holds: `flow_holds`) once the
 /// token read outside text.
 #[allow(clippy::too_many_arguments)]
-async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action, needs: &[Action], taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<String> {
+async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action, needs: &[Action], body: Option<&Value>, taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<String> {
     let now = code_sql::now_ms();
     if let Some((untrusted, private)) = taint.both(now)
-        && let Some(call) = egress(access, m, row, pin, target, action, &taint.from).await
+        && let Some(call) = egress(access, m, row, pin, target, action, body, &taint.from).await
     {
         return Some(crate::flow::why(untrusted, private, &call));
     }
@@ -2499,10 +2499,12 @@ async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&De
 /// What an agent's call sends out, in words, when it does (docs/mcp.md, "Flow guard"): a tool
 /// flagged `egress` (open world and not read-only), an upstream MCP server's tool (whatever it's
 /// sent leaves roll, whether the tool reads or writes there; one pinned `read` doesn't count only
-/// when all the grant's private data came from that upstream itself, `from`), or a write to a
-/// public roll code repo (its comments, work items and changes are anyone's to read). Bodies are
-/// never parsed for it.
-async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action, from: &crate::flow::Sources) -> Option<String> {
+/// when all the grant's private data came from that upstream itself, `from`), a write to a public
+/// roll code repo (its comments, work items, changes and settings are anyone's to read), or a
+/// request whose body makes a repo or a bot public ([`Row::publishes`]: its `visibility` only;
+/// the body's text is never read for it).
+#[allow(clippy::too_many_arguments)]
+async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action, body: Option<&Value>, from: &crate::flow::Sources) -> Option<String> {
     let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
     if let Some(p) = pin {
         if p.action != Action::Read {
@@ -2517,8 +2519,13 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
     if m.egress {
         return Some(format!("{}, a tool that reaches outside roll{on}", m.tool));
     }
+    if let Some((what, makes)) = row.publishes
+        && makes(body.unwrap_or(&Value::Null))
+    {
+        return Some(roll_auth::mcp::makes_public_call(&m.tool, what));
+    }
     if row.product == "code"
-        && matches!(action, Action::Write | Action::Deploy)
+        && matches!(action, Action::Write | Action::Deploy | Action::Admin)
         && let Target::One(r) = target
         && let Some(repo) = r.id.clone()
     {

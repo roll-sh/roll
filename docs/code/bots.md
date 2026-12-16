@@ -82,7 +82,7 @@ These words mean one thing each, everywhere: the code, the API, the dashboard an
 | **bot** | A named teammate under an owner (a person or an org). Record `bots`, id `bot_…`. |
 | **handle** | The bot's name, unique within its owner: `rev`. Written `@rev` in the owner's repos and `@owner/rev` elsewhere. |
 | **personal bot** / **org bot** | A bot whose owner is a person, or an org. |
-| **lead** | A bot allowed to plan goals and delegate (`can_lead`). It writes no code. |
+| **lead** | A manager (`can_lead`) planning a goal or delegating. It can also work directly for a person in chat. |
 | **worker** | Any bot doing a piece of work. Every bot that isn't leading is a worker. |
 | **subject** | What a session is about: a change, an issue (work item), a chat, or a test. |
 | **session** | One bot working on one subject. It lasts as long as the subject: `bot_sessions`, `bss_…`. |
@@ -224,6 +224,7 @@ CREATE TABLE bot_turns (
   asked_by      TEXT,                        -- the asker (usr_…), NULL when unattended
   principal     TEXT NOT NULL,               -- whose rights it acts within (usr_…)
   attended      INTEGER NOT NULL,            -- 1 when a person's message started it
+  direct_chat   INTEGER NOT NULL DEFAULT 0,  -- 1 for a signed-in person's own chat request or reply (§7.5)
   message       TEXT NOT NULL,               -- what was asked, fenced as §7.1 says
   model         TEXT,                        -- a per-turn override, if any
   state         TEXT NOT NULL,               -- §2.2
@@ -411,7 +412,9 @@ closed), a person stops it, or it fails three turns running. A new mention on a 
 subject's bot opens a new session.
 
 **A chat** is the exception, like a direct message: one per (bot, person), and it never ends.
-It needs no repo: a bot with access to none still answers, with no checkout (§8.6). Stop ends
+It needs no repo. A bot with access to none still answers (§8.6). If an allowed repo cannot
+be cloned on the selected machine, the chat can still use the permitted API tools without a
+local checkout. Stop ends
 the turn under way and what's queued behind it, never the chat; a failed or refused turn doesn't
 close it, and `session_closed` can't happen to one. Its turns run one at a time, in
 order; a message from its person while their turn runs steers it (not once its report is in:
@@ -1057,7 +1060,8 @@ A manager is a lead (`can_lead`, §5.7) with bots that report to it.
   writes the issue (`create_work`) and delegates it to itself (`delegate_work`): the issue is a goal
   (§5.7) that the person waiting on the turn answers for (its assignee) and approves the plan of.
   Only attended, only when that person writes the repo, and never an issue another bot has (409
-  `taken`; `Code::lead_takes_goal`). It still writes no code (`refuse_lead_code`).
+  `taken`; `Code::lead_takes_goal`). The goal runs in its own planning session. A manager can
+  still code in its direct chat while it plans and delegates in the goal session (§7.5).
 - **Progress in the chat.** The person who answers for a goal hears in their chat with its lead,
   with no model turn (`goals::tell_person`: a turn of origin `progress`, done at once, unread as
   usual): when a plan is ready to approve, and at each sweep when an issue is newly done or stuck
@@ -1752,7 +1756,18 @@ On a person's own computer nothing changes: the person already trusts their own 
 | Protocol violations per session (a run ending without its report, a refused tool used 3 times) | 3 | "@rev's session ended: it broke its rules 3 times." |
 | Quiet child | 30 min | "Quiet for 30m" on the child; the lead is woken once. |
 
-**A lead writes no code, and that's enforced by grants, not by a prompt:**
+**A manager in direct chat and a manager leading a goal.** A signed-in person's own message or
+answer in their chat records `bot_turns.direct_chat`. With that person still entitled to the repo,
+the manager can work like any other bot, on its own branch and with the usual review requirement.
+Only active, attended turns for the same person in the same open chat qualify. A standing token,
+a relay, a routine, a teammate and a goal never inherit that flag. Steering requires the same
+source of authority. The dashboard's unchanged original Manager starter adapts to this role
+both in the bot's profile and in the prompt. Custom instructions and archived revisions stay
+as written. In **Access**, an admin can choose **Match my repo access** to apply their current
+levels to the listed repositories in one confirmed change. The bot keeps its other grants.
+Custom instructions remain the person's.
+
+When leading a goal or acting outside that chat, `refuse_lead_code` enforces planning only.
 - A lead's session gets no repo checkout, no project with a clone, and no `rlg_` grant.
 - The relay refuses `thread.publish` and `project.add` with `clone` for a lead's thread.
 - Its turn token reaches only:
@@ -1760,7 +1775,15 @@ On a person's own computer nothing changes: the person already trusts their own 
     `comment_work`),
   - reads (code search, file reads through the API, issues, changes).
 
-  It is checked in the API by `BotCaller` with `can_lead` and the turn's origin.
+  The API checks `BotCaller::planning_only` on each request.
+
+**Sandboxes in a chat.** A bot may inspect its owner's sandbox status, prices and usage when the
+person in the direct chat manages the owner. The same check applies to a personal bot's person.
+Create, start, stop, update image and delete each open a ten-minute approval card in that person's
+chat. The server stores only the operation and a fingerprint of the offer. Approval rechecks who
+can act, the target, image and price. Only one answer can claim it. The card records the observed
+result or error without another model turn. A bot receives no sandbox environment, token or
+secrets metadata. See `agents/sandbox/api/chat.rs` and the Sandboxes section of the HTTP API.
 
 ### 7.6 A run must end with a report
 
@@ -2229,11 +2252,10 @@ Where the build differs from this design, both here and in `http-api.md`:
     own whose account was in it. Members with no account in it aren't told. An account without
     quota signals isn't moved to the end of the routing order.
 - Leads (slice 10):
-  - Any bot with `can_lead` is a lead in every turn: no project, no branch (`bot.start.lead`, the
-    daemon gives it an empty folder under `<home>/leads`), and `lead_no_code` (403) on changes,
-    file writes, git grants (clones, publishes, pulls) and pushes (`BotCaller::may_push`). It
-    isn't decided per turn origin.
-  - `bot.start.project` is optional (a lead's has none).
+  - A planning turn has no project or branch (`bot.start.lead`, an empty folder under
+    `<home>/leads`). Code changes, file writes, git grants and pushes are refused with
+    `lead_no_code` (403). Direct chat turns use ordinary bot grants (§7.5).
+  - `bot.start.project` is optional. A conversation that can't get a checkout also omits it.
   - `bot_goals` keeps `swept_at` (when the sweep last looked) and `updated_at`, not `quiet_since`:
     a child's quiet time is read from its issue and its sessions; `work_plans` keeps
     `changes_asked` (the last "Ask for changes" on that revision).
@@ -2456,6 +2478,7 @@ each. A land or a refused turn is a result, not an error.
 | `bot_chat`, `chat_bot` | `GET`, `POST …/bots/{handle}/chat` | people's agents |
 | `message_teammate`, `teammate_replies` | `POST`, `GET …/bots/{handle}/exchanges` | bots (§5.10) |
 | `make_bot`, `change_bot`, `delete_bot` | `POST …/bots`, `PATCH`, `DELETE …/bots/{handle}` | bots within their person's rights (§4.4), admins' agents |
+| `get_bot_access` | `GET …/bots/{handle}/access` | the calling bot sees current effective access |
 | `set_bot_access`, `set_bot_instructions` | `PUT …/bots/{handle}/access`, `…/instructions` | as above (access is the person's yes; instructions are held by the flow guard after outside text) |
 | `pause_bot`, `resume_bot` | `POST …/bots/{handle}/pause`, `…/resume` | as above |
 | `list_routines`, `make_routine`, `change_routine`, `remove_routine` | `GET`, `POST …/schedules`, `PATCH`, `DELETE …/schedules/{id}` | bots for their person (§5.12), admins' agents |
@@ -2538,7 +2561,7 @@ look alike:
   in a list differ; anyone else's bot gets its seed's colour.
 - It says which bot, nothing else. Outward it's used sparingly: the head itself, a faint tint
   behind its sidebar row on hover and while its panel is open, and a hint in the panel's header.
-  Never text, a button or a state. The ring around the head stays the accent, muted or danger,
+  Never text, a button or a state. Only a blocked or failed head gets an outline, muted or danger,
   with a gap so it reads on a blue or red head; a failed head also shuts its eyes and dims, so a
   red bot is never read as failed.
 
@@ -2554,8 +2577,8 @@ lids travel with the eyes.
 | State | What the head does |
 | --- | --- |
 | Idle, Done | almost still: a blink every few seconds, a rare glance, the slightest breathing from 64px; a pointer that comes near turns the head a little toward it (`look`, on from 96px: wherever it is). Done arriving from busy: one nod |
-| Thinking | head tilted to its side, eyes up and away, a slow sway (2.4 s); now and then it looks the other way |
-| Working | by `activity` (`activityOf(live.step)`, `lib/bot-activity.ts`): **reading** (read, web, review) the eyes run along a line and drop to the next, the head following; **searching** left, right, back; **editing** eyes down, small steady nods; **running** (command, test, push) leans in and watches, a small wait-bob; **writing** (comment, its report; or `activity="writing"` while it thinks) head up, the mouth's dots or dash move quietly. A plan or nothing known: the eyes go side to side |
+| Thinking | the eyes look up to one side and then the other, followed by a head tilt, over 2.4 seconds |
+| Working | `activityOf(live.step)` makes the face scan a line while reading, search both sides, nod over edits, lean in to follow a command or nod and move its mouth while writing. The eyes leave the pointer as soon as work begins. |
 | Needs you | turns to face the pointer (else straight out), tilts its head, one small nod as it starts asking; then waits, looking at you |
 | On hold | head a little down, eyes half shut, slow breathing (3.6 s, from 40px) |
 | Failed | one small shake when it happens, then eyes shut, head down |
@@ -2585,8 +2608,8 @@ lids travel with the eyes.
 - The pose model is `lib/bot-motion.ts` (pure); the ticker and springs are `lib/bot-head.ts`.
 
 - From 24px up, a 1.5px ring follows the classic head's outline or frames the whole
-  silhouette, including detached pieces such as the halo (`lib/bot-hex.ts`). It's accent
-  while Working, muted while Blocked, danger when Failed and absent when Done.
+  silhouette, including detached pieces such as the halo (`lib/bot-hex.ts`). It stays still,
+  muted while blocked and danger when failed. All other states have a bare face.
 - Below 24px it's a 6px dot at the lower right.
 - The word "bot" always appears next to its name as a hairline chip (`BotChip`), so the shape is
   never the only signal.
@@ -2631,11 +2654,12 @@ below Projects; the phone's drawer has it too)
 
 **B. The teammate panel** (`components/bots/teammate-host.tsx`, `teammate-panel.tsx`,
 `teammate.tsx`; its store `lib/bots-panel.ts`)
-- A floating sheet at the window's right edge (460 px, a hairline and top highlight, `bg-sheet`),
-  sliding in over 260 ms on the drawer curve. The page makes room for it where it keeps about
-  700 px (the dashboard from 1400 px, a public page from 1200 px); narrower, it floats over the
-  page; on a phone it's the whole screen. Escape or × closes it; focus goes in as it opens and
-  back where it came from as it closes.
+- A floating sheet at the right edge, 540 px by default. Drag the left grip or focus it
+  and use the arrow keys to resize between 380 px and the available width, up to 960 px.
+  Home and End take it to the limits. Enter or a double click restores the default. The
+  browser remembers the preference across reloads. A smaller window temporarily clamps it.
+  The page makes room from 1400 px (public pages from 1200 px). On narrower windows it floats
+  above the page and on a phone it fills the screen. Escape or × closes it and restores focus.
 - It belongs to the document, not a page: it stays open on the same bot while the viewer moves
   around (Home, a project, a repo or pull request page for someone signed in), and the tab
   remembers it across a reload.
@@ -2643,11 +2667,12 @@ below Projects; the phone's drawer has it too)
   `useChat` in `use-chat.ts`): no list of chats, no history, no test chat. The header is one
   line: the head (it opens the profile), the name and the "bot" chip, a state line (what it's
   doing and its clock, else its role), the model chip (a picker of its computer's models for
-  whoever may change it, named as the machine names them), **…** and Shrink or ×. A faint wash of
+  whoever may change it, named as the machine names them), **…**, Open full view or Shrink, and ×. A faint wash of
   its colour sits behind the header.
 - The body is the transcript (`ChatTranscript`, `components/bots/chat.tsx`: one component per
   kind of line, so a new kind is one entry in `LINES`), at the foot like a messenger's, in a
-  column about 760px wide:
+  column up to 960px wide. Tables size columns around whole words and scroll independently
+  when they cannot fit. A conversation at the bottom stays there as text reflows.
   - the person's words in a bubble, the bot's reply beside its head; a routine's turn as roll's
     quiet line with its schedule ("Every weekday at 9:00 · …"), a carry-on and "Started fresh ·
     14:06" quiet too; a day line where the day changes,
@@ -2768,9 +2793,8 @@ over Home)
   - **Face** offers seven builds in the chosen colour (`faceSeeds`), a shuffle and **All 36**
     to pick a specific shape,
   - **Colour**: the ten swatches, starting on one the owner's bots don't have yet,
-  - **Role**: four cards, Engineer (the default), Reviewer, Writer and Manager ("Plans a goal,
-    hands the pieces to other bots, checks them and reports. Writes no code."; made with
-    `can_lead` and a manager's instructions) (`lib/bot-templates.ts`),
+  - **Role** offers Engineer (the default), Reviewer, Writer and Manager. A manager works
+    directly in chat and leads other bots on bigger goals (`lib/bot-templates.ts`),
   - **Reports to**, only when the role isn't Manager and the owner has managers: a row of chips,
     Nobody (the default) and each manager with its head,
   - **Create** (Enter).
@@ -3427,7 +3451,7 @@ a 429." with:
 > the change it was asked on, never approves, lands or resolves another's thread, and its
 > changes are blocked by `bot_authored` until a person approves. Which credential a turn uses is
 > settings (owner, bot, member) read at dispatch, never cached, and every turn records the
-> setting that decided it. A lead writes no code: that's grants, not prompts. Wake-ups are
+> setting that decided it. Planning turns have no code grants. Direct chats may code. Wake-ups are
 > durable (`bot_inbox`, written in the same write as their cause); never drive a bot from the
 > broadcast channel. Tests: `code-control/tests/bots.rs`, pool tests in
 > `agent-host/tests/pool.rs`.

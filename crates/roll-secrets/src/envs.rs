@@ -55,6 +55,9 @@ pub(crate) struct EnvRow {
     pub bypass: Option<Vec<String>>,
     /// Its protection asks a person's session for a recent proof (step-up); only while protected.
     pub step_up: bool,
+    /// Its protection makes each reveal a person makes here wait on another person's approval
+    /// (docs/secrets.md, "Approved reveals"); only while protected.
+    pub reveal_approval: bool,
 }
 
 impl EnvRow {
@@ -111,7 +114,7 @@ fn sets_branches(caller: &Caller) -> bool {
 
 const ENV_COLUMNS: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at";
 /// What reads select: the columns above, and the ones added since.
-const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches, approval_ttl_days, bypass, COALESCE(step_up, 0)";
+const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches, approval_ttl_days, bypass, COALESCE(step_up, 0), COALESCE(reveal_approval, 0)";
 
 fn env_row(r: &code_sql::Row<'_>) -> code_sql::Result<EnvRow> {
     let kind: String = r.get(5)?;
@@ -136,6 +139,7 @@ fn env_row(r: &code_sql::Row<'_>) -> code_sql::Result<EnvRow> {
         approval_ttl_days: r.get::<_, Option<i64>>(17)?.unwrap_or(crate::folder_policy::APPROVAL_TTL_DAYS),
         bypass: r.get::<_, Option<String>>(18)?.map(|s| from_json(&s)),
         step_up: r.get::<_, i64>(19)? != 0,
+        reveal_approval: r.get::<_, i64>(20)? != 0,
     })
 }
 
@@ -175,6 +179,9 @@ pub struct Environment {
     /// says so, or roll secrets' policy does for every protected environment. Never on an
     /// unprotected one.
     pub step_up: bool,
+    /// Each reveal a person makes here waits on another person's approval (docs/secrets.md,
+    /// "Approved reveals"). Never on an unprotected one.
+    pub reveal_approval: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -296,6 +303,11 @@ pub struct Policy {
     /// environment: unprotecting turns it off.
     #[serde(default)]
     pub step_up: Option<bool>,
+    /// Each reveal a person makes here (their session, or a token of theirs) waits on another
+    /// person's approval (docs/secrets.md, "Approved reveals"); absent keeps it. Only on a
+    /// protected environment: unprotecting turns it off.
+    #[serde(default)]
+    pub reveal_approval: Option<bool>,
 }
 
 /// Never the notify URL (a credential).
@@ -309,6 +321,7 @@ impl std::fmt::Debug for Policy {
             .field("approval_ttl_days", &self.approval_ttl_days)
             .field("bypass", &self.bypass)
             .field("step_up", &self.step_up)
+            .field("reveal_approval", &self.reveal_approval)
             .finish()
     }
 }
@@ -414,6 +427,7 @@ pub(crate) fn insert(
         approval_ttl_days: crate::folder_policy::APPROVAL_TTL_DAYS,
         bypass: None,
         step_up: false,
+        reveal_approval: false,
     })
 }
 
@@ -484,6 +498,7 @@ fn view(c: &Conn<'_>, rows: Vec<EnvRow>) -> Result<Vec<Environment>> {
             approval_ttl_days: e.approval_ttl_days,
             bypass: e.bypass,
             step_up: e.protected && (e.step_up || floor),
+            reveal_approval: e.protected && e.reveal_approval,
         })
         .collect())
 }
@@ -832,6 +847,11 @@ impl Secrets {
         if !p.protected || p.step_up == Some(false) {
             caller.need_fresh(project, Some(slug), "unprotecting an environment or turning its step-up off")?;
         }
+        // Turning approved reveals off asks a recent sign-in wherever the protection asks for
+        // one, as unprotecting does; and anywhere, a standing admin's own session (above).
+        if p.reveal_approval == Some(false) {
+            caller.need_fresh(project, Some(slug), "turning approved reveals off")?;
+        }
         let ttl = p.approval_ttl_days.map(crate::folder_policy::approval_ttl).transpose()?;
         let bypass = p.bypass.map(|b| b.map(bypass_list).transpose()).transpose()?;
         if let Some(Some(u)) = &p.notify_url {
@@ -873,9 +893,14 @@ impl Secrets {
                 floors.step_up(false)?;
             }
             let step_up = p.protected && p.step_up.unwrap_or(env.step_up);
+            // Approved reveals are part of the protection too.
+            if p.reveal_approval == Some(true) && !p.protected {
+                return Err(Error::BadRequest("reveal_approval is a protected environment's: protect it too (\"protected\": true)".into()));
+            }
+            let reveal_approval = p.protected && p.reveal_approval.unwrap_or(env.reveal_approval);
             c.execute(
-                "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ?, step_up = ? WHERE id = ?",
-                params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), step_up as i64, env.id],
+                "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ?, step_up = ?, reveal_approval = ? WHERE id = ?",
+                params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), step_up as i64, reveal_approval as i64, env.id],
             )?;
             let mut summary = if p.protected { format!("protected, {approvals} approval{}", if approvals == 1 { "" } else { "s" }) } else { "unprotected".into() };
             if step_up != env.step_up {
@@ -883,10 +908,15 @@ impl Secrets {
             } else if step_up {
                 summary.push_str(", step-up");
             }
+            if reveal_approval != env.reveal_approval {
+                summary.push_str(if reveal_approval { ", reveal approval on" } else { ", reveal approval off" });
+            } else if reveal_approval {
+                summary.push_str(", reveal approval");
+            }
             // Health's `production_unprotected`, as it starts; otherwise who may change what moved.
             let event = if slug == crate::PRODUCTION && env.protected && !p.protected {
                 Some(crate::events::Event::new(crate::events::Kind::ProductionUnprotected, serde_json::json!({})))
-            } else if (env.protected, env.approvals, &env.approvers, env.approval_ttl_days, &env.bypass, env.step_up) != (p.protected, approvals, &approvers, ttl, &bypass, step_up) {
+            } else if (env.protected, env.approvals, &env.approvers, env.approval_ttl_days, &env.bypass, env.step_up, env.reveal_approval) != (p.protected, approvals, &approvers, ttl, &bypass, step_up, reveal_approval) {
                 Some(crate::events::Event::new(crate::events::Kind::AccessChanged, serde_json::json!({ "what": "environment", "protected": p.protected, "approvals": approvals })))
             } else {
                 None

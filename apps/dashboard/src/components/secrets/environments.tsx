@@ -138,7 +138,7 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
   const [ttl, setTtl] = useState(String(e.approval_ttl_days ?? 7));
   const [bypass, setBypass] = useState<string[]>(e.bypass ?? []);
   const { dir, me } = usePeople();
-  const policy = (p: { protected: boolean; approvals?: number; approvers?: string[]; approval_ttl_days?: number; bypass?: string[] | null; step_up?: boolean }) =>
+  const policy = (p: { protected: boolean; approvals?: number; approvers?: string[]; approval_ttl_days?: number; bypass?: string[] | null; step_up?: boolean; reveal_approval?: boolean }) =>
     api.policy(e.slug, p).then(reloadEnvs, (err) => onError(errorText(err)));
   const n = Number(approvals);
   const days = Number(ttl);
@@ -184,6 +184,12 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
             Recent sign-in
             {/* The policy is replaced whole: keep its approvals and approvers. */}
             <Switch size="sm" checked={e.step_up} onCheckedChange={(on) => policy({ protected: true, approvals: e.approvals, approvers: e.approvers, step_up: on })} />
+          </label>
+        )}
+        {e.protected && (
+          <label className="flex items-center gap-2 text-[12px] text-muted" title="Each reveal a person makes here waits on another person's approval (a reveal request, in Requests); roll's runtimes never wait">
+            Approved reveals
+            <Switch size="sm" checked={e.reveal_approval} onCheckedChange={(on) => policy({ protected: true, approvals: e.approvals, approvers: e.approvers, reveal_approval: on })} />
           </label>
         )}
         <button className={iconButton} onClick={() => setRenaming((r) => !r)} aria-label={`Rename ${e.name}`} title="Rename">

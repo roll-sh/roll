@@ -64,6 +64,14 @@ results kept to its repos by the gate), each with an id and its roll URL; `fetch
 withholds it. `?tools=search,fetch` gives a connection just those two (`?tools=search` alone is
 search mode).
 
+`code_get_bot_access` reads a bot's repository grants, limited by the caller's own reach for bot
+tokens. `agents_list_sandboxes` and `agents_get_sandbox_usage` show inventory, rates and usage.
+`agents_create_sandbox` requires a size and accepts an optional name. `agents_start_sandbox`, `agents_stop_sandbox`,
+`agents_update_sandbox` and `agents_delete_sandbox` target a sandbox ID. Updating changes the
+image and discards running processes or a sleep checkpoint. Deleting also discards the disk.
+The access gate applies to every call. In a bot's direct chat a change requires the signed-in
+admin's approval on the specific card. See [the tool list](code/mcp.md).
+
 ## Connect
 
 Use the API's address: `https://api.roll.sh/v1/mcp` on roll cloud, or `http://127.0.0.1:7070/v1/mcp`
@@ -669,8 +677,10 @@ postgres_query answered data from the user's systems, between <untrusted-data-3f
 Any other answer that holds a record marked `outside` at any depth
 (`roll_auth::lockdown::holds_outside`) is fenced the same way: a stranger's issue or comment on a
 public repo (`code_list_comments`, `code_my_work`'s inbox excerpt), a fork's change, a guest's note
-on a preview. This holds on roll's `/v1/mcp` (roll's own tools and roll code's fronted ones) and on
-roll code's own `/v1/code/mcp`. Lockdown withholds such text from the model; without lockdown, the
+on a preview. So is an answer with something in a field its tool names as anyone's to write
+(`Tool::outside`: a search's queries, a chat profile's answer, a service's activity fields), on the
+condition that marks the grant untrusted. This holds on roll's `/v1/mcp` (roll's own tools and roll
+code's fronted ones) and on roll code's own `/v1/code/mcp`. Lockdown withholds such text from the model; without lockdown, the
 fence keeps it from reading as roll's words.
 
 - The tag's random part (128 bits) is new for every call, so nothing stored can name it. The tag's
@@ -684,7 +694,8 @@ fence keeps it from reading as roll's words.
   before an agent's next call sends data out. Lockdown doesn't withhold rows, so a lockdown
   connection's data reads mark it too.
 - The instructions say once what the boundary is, and that an answer holding an outside record
-  comes inside it too. An answer with no outside record that isn't customer data isn't fenced.
+  comes inside it too. An answer with no outside record or field that isn't customer data isn't
+  fenced.
   An upstream's answer through the [gateway](#gateway) has its own boundary and isn't fenced twice.
 
 ### Flow guard
@@ -732,16 +743,19 @@ into the list in the same transaction (on the whole family).
 - `private`, set by an answer that reads data that isn't public:
   - a tool that reads a product's data (`tools::answers_data`: Postgres query results, storage
     objects, search hits and documents, secrets' values, queue and stream messages, logs, …);
-  - roll code's files, diffs, matches, history and bot transcripts (`CODE_DATA`) that aren't
-    public. Both MCP servers decide this by one rule (`code_control::mcp_flow::Reads`): each
-    request the tool made names its repo as cluster routing finds it. A private or internal repo's
-    content marks. So does a request whose repo can't be shown public (a search across repos), and
-    a call that made no request. A public repo's content doesn't mark: anyone could read it
-    already. A bot session's transcript is its session's repo's; a chat's (`code_bot_chat`) and an
+  - any read-only roll code tool's answer that isn't public: files, diffs, matches, history and bot
+    transcripts, and as much a private repo's issues, comments, changes' titles and bodies and
+    review requests (GitHub MCP's toxic flow was a private repo's issue posted on a public one).
+    Both MCP servers decide this by one rule (`code_control::mcp_flow::Reads`): each request the
+    tool made names its repo as cluster routing finds it. A private or internal repo's answer
+    marks. So does a request whose repo can't be shown public (a search or a list across repos,
+    `code_my_work`, a bot's settings), and a call that made no request. A public repo's answer
+    doesn't mark: anyone could read it already. `CODE_DATA` is only what a metadata-only
+    connection hides. A bot session's transcript is its session's repo's; a chat's (`code_bot_chat`) and an
     exchange's (`code_teammate_replies`) always mark. On `/v1/mcp`, roll code says so in the
     answer's `_meta` (`roll_auth::mcp::PUBLIC_READ`, set in process), and roll-mcp takes it out
     before the answer leaves roll; an answer that doesn't say so marks. So a bot that reads a
-    stranger's issue and a public repo's files can answer on that repo without asking;
+    stranger's issue and a public repo's files and issues can answer on that repo without asking;
   - a tool whose route can `reveal`;
   - any answer of an upstream roll signs in to (the operator's credential, or each person's own
     sign-in): a tool's, whatever it was pinned as (a server that leaves out `readOnlyHint` has its
@@ -769,7 +783,7 @@ into the list in the same transaction (on the whole family).
   "Flow guard").
 
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
-are never parsed for it.
+are read for it only for whether they make something public (`visibility`), never for their text.
 - A roll tool that reaches outside roll and isn't read-only (`Tool::egress`: `openWorldHint` and
   not `readOnlyHint`): a webhook or a topic's endpoints, a log drain, a notification and its test,
   a task's URL, an alert's test delivery, a domain check (its DNS lookup names what it's given),
@@ -781,8 +795,15 @@ are never parsed for it.
   arguments, so an agent that read Postgres rows could send them as another upstream's search
   query, and its operator reads them. What an agent read from the upstream it searches goes back
   where it came from.
-- A write (`write`, `deploy`) to a public roll code repo: its comments, work items and changes are
-  anyone's to read. The gate asks rolld's `public-repo` resolver, only once a grant has both marks.
+- A write (`write`, `deploy`, `admin`) to a public roll code repo: its comments, work items,
+  changes and description are anyone's to read. The gate asks rolld's `public-repo` resolver, only
+  once a grant has both marks.
+- A request whose body makes a roll code repo or bot public (`Row::publishes`,
+  `roll_auth::mcp::makes_public`): `code_create_repo` and a machine's new project unless
+  `visibility` is `private`, since a repo is public when it's left out; `code_make_bot` unless it's
+  `members` (an organisation's bot is public when it's left out); and a repo's or a bot's change to
+  `public`. What such a create writes (a description, a bot's name and role) is anyone's to read at
+  once. A private create isn't held.
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
   API's and isn't guarded.
 
@@ -3720,7 +3741,7 @@ previews and packages are listed once those products are on.
 | `postgres_reset_branch` | A branch back to its parent's current state, in place (Neon's reset from parent). | `POST /v1/projects/{id}/branches/{branch}/reset` |
 | `postgres_get_endpoint` | An endpoint's compute state and limits. | `GET /v1/endpoints/{id}` |
 | `postgres_update_endpoint` | An endpoint's autoscaling limits and suspend timeout. | `PATCH /v1/endpoints/{id}` |
-| `postgres_query` | Run read-only SQL on an endpoint: it runs in a read-only transaction, so writes fail. Returns columns and rows. | `POST /v1/endpoints/{endpoint}/query` |
+| `postgres_query` | Run read-only SQL on an endpoint, one statement a call: it runs in a read-only transaction that is always rolled back, so writes fail. Returns columns and rows. | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_execute` | Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint; without `admin` on the endpoint, as a role that owns the database's objects, never the superuser (decision 6). With `admin`, as the superuser on a self-hosted rolld, and as the branch's own role on roll's hosted fleet, where tenants never hold the superuser ([permissions.md](permissions.md), "Postgres SQL"). | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_describe_schema` | Every table's columns and types on an endpoint (read-only). | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_explain` | A statement's plan as JSON, without running it (Neon's explain). | `POST /v1/endpoints/{id}/query` (read-only, `EXPLAIN (FORMAT JSON)`) |
@@ -4256,6 +4277,7 @@ previews and packages are listed once those products are on.
 | `previews_get_trace` | One trace's spans, oldest first (masked). | `GET /v1/previews/{id}/traces/{trace}` |
 | `previews_mask_suggestions` | Columns that look like people's data and aren't masked in previews, with the rule each would take. | `GET /v1/previews/projects/{project}/mask-suggestions` |
 | `previews_suggest` | The roll.toml `[preview]` section roll suggests for each of a project's repos without one, detected on its default branch (nothing applied). | `GET /v1/previews/projects/{project}/suggest` |
+| `previews_seed_base` | What would keep a project's previews from branching from a seeded base (`seed.base`) as its saved rules, canvas and repos stand: stops (no seed, off, no data, a resource that can't take one or isn't branched in full, masks with masked bases off, `data_at`, a default branch with no head) and notes on what its key leaves out; never that a preview will use it (read). | `GET /v1/previews/projects/{project}/seed-base` |
 | `previews_subset_estimate` | How many rows a subset of a project's Postgres would keep under its rules (or a draft), per table and against the cap and deadline, from statistics alone. | `POST /v1/previews/projects/{project}/subset-estimate` |
 | `previews_metrics` | Each of a preview's services' CPU and memory now. | `GET /v1/previews/{id}/metrics` |
 | `previews_logs` | A preview's deploy and service logs. | `GET /v1/previews/{id}/logs` |
