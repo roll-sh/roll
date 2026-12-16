@@ -19,6 +19,8 @@ describe("blame rows", () => {
     const rows = blameRows({ ranges: [range(1, 2, "cs_a"), range(3, 3, "cs_b"), range(4, 5, "cs_a")] }, 5);
     expect(rows.map((r) => r.first)).toEqual([true, false, true, true, false]);
     expect(rows.map((r) => r.band)).toEqual([0, 0, 1, 0, 0]);
+    // A one-line run has no second line for its message.
+    expect(rows.map((r) => r.alone)).toEqual([false, false, true, false, false]);
     expect(rows.map((r) => r.range?.changeset)).toEqual(["cs_a", "cs_a", "cs_b", "cs_a", "cs_a"]);
   });
 

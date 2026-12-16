@@ -15,6 +15,8 @@ export interface BlameRow {
   first: boolean;
   /** Second line of a run: its message's first line goes here (GitHub's blame). */
   second: boolean;
+  /** A run of one line: there's no second line, so its message takes the author's place. */
+  alone: boolean;
   /** 0 or 1, alternating per run. */
   band: 0 | 1;
 }
@@ -39,9 +41,11 @@ export function blameRows(blame: Pick<Blame, "ranges">, lines: number): BlameRow
     const key = r ? r.changeset : null;
     const first = i === 0 || key !== prev;
     if (first) band = band === 0 ? 1 : 0;
-    rows.push({ line: i + 1, range: r, first, second: !first && !!rows[i - 1]?.first, band });
+    if (first && rows.length) rows[rows.length - 1].alone = rows[rows.length - 1].first;
+    rows.push({ line: i + 1, range: r, first, second: !first && !!rows[i - 1]?.first, alone: false, band });
     prev = key;
   }
+  if (rows.length) rows[rows.length - 1].alone = rows[rows.length - 1].first;
   return rows;
 }
 

@@ -94,6 +94,12 @@ export async function revisionExists(repo: Repo, rev: string) {
   return loadRevisionExists({ data: { repo: repo.full_name, rev } });
 }
 
+export async function refsWithin(repo: Repo, path: string) {
+  if (inBrowser(repo)) return read.readRefsWithin(viewerCode(), repo.full_name, path);
+  const { loadRefsWithin } = await import("./repo-server");
+  return loadRefsWithin({ data: { repo: repo.full_name, path } });
+}
+
 // A release's drafts are its writers': read as the viewer whenever the browser is someone's.
 export async function releases(repo: Repo, before?: string) {
   if (inBrowser(repo) || asSomeone()) return read.readReleases(viewerReleases(), repo.full_name, before);

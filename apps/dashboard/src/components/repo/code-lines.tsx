@@ -813,7 +813,11 @@ export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | und
             className="flex min-w-0 flex-1 items-center gap-2 text-subtle transition hover:text-fg"
           >
             <span className="text-muted">{shortId(row.range.changeset)}</span>
-            <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
+            {row.alone && firstLine(row.range.message) ? (
+              <span className="min-w-0 flex-1 truncate font-sans">{firstLine(row.range.message)}</span>
+            ) : (
+              <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
+            )}
             <span className="shrink-0 font-sans">{ago(row.range.time, now)}</span>
           </Link>
           {row.range.before ? (
