@@ -2524,7 +2524,8 @@ async fn build_relay_on(name: &str, network: &str, alias: &str, port: u16, socke
 /// container starts with the host's IPv4 forwarding, and a step or a tunnel that frames a packet to
 /// it for another of its networks would be passed on. Both only ever answer as themselves (a proxy,
 /// `socat`'s forwarders). IPv6's too where this host has IPv6 (the sysctl isn't there without it,
-/// and Docker would refuse the container); roll previews' egress proxy is made the same way.
+/// and Docker would refuse the container); roll previews' egress proxy is made the same way
+/// (`roll_previews::runtime::no_forwarding`).
 pub fn no_forwarding() -> Vec<String> {
     let mut args = vec!["--sysctl".to_string(), "net.ipv4.ip_forward=0".to_string()];
     if std::path::Path::new("/proc/sys/net/ipv6/conf/all/forwarding").exists() {
