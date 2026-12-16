@@ -335,8 +335,11 @@ The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. 
 
    For a TLS certificate from one of the project's CAs (mTLS between services), add
    `secrets.roll.sh/cert.NAME`: the agent makes the key in the pod and keeps `cert.pem`, `key.pem`
-   and `chain.pem` in `/run/roll/NAME/`, renewed before the certificate ends. Signing needs `write`
-   on the whole project, so make the identity with no `--for-env` and `--action write` too:
+   and `chain.pem` in `/run/roll/NAME/`, renewed before the certificate ends. Add the CA to the
+   identity with `--sign-ca mesh` (`roll secrets identities add … --for-env production --action
+   read --action reveal --sign-ca mesh`): its pods sign under that CA and write no value. Don't give
+   it `--action write`, which would let every pod overwrite the environment's values
+   (["A login kept for certificates"](../secrets.md#certificates)):
 
    ```yaml
          secrets.roll.sh/cert.tls: mesh:web.shop.svc.internal   # CA:NAMES, in /run/roll/tls/
@@ -458,8 +461,9 @@ local agent"](../secrets.md#a-local-agent).
 
 5. For a TLS certificate from one of the project's CAs, add `--cert CA:NAMES=DIR`. The agent makes
    the key on the machine, writes `cert.pem`, `key.pem` and `chain.pem` in `DIR`, and renews the
-   certificate before it ends, running `--on-render` after each renewal. Signing needs `write` on
-   the whole project: make the identity with no `--for-env` and `--action write` too.
+   certificate before it ends, running `--on-render` after each renewal. Add the CA to the
+   machine's identity with `--sign-ca mesh` (not `--action write`): it signs under that CA and
+   writes no value (["A login kept for certificates"](../secrets.md#certificates)).
 
    ```ini
    ExecStart=/usr/local/bin/roll secrets -p shop agent --token-file /run/roll/agent-token \
