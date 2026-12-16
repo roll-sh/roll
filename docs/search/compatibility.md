@@ -2560,7 +2560,9 @@ Checked against Elasticsearch 9.5.5 (captures in
     has a value of it, as on 9.5.5: `doc['hidden'].size()` is 0, `doc.containsKey` is true,
     `.value` is Elasticsearch's 400, and a mapped runtime field whose script reads one has
     no value while the rest of the request answers (roll answered every such read with a
-    400, wildcard reads of the index included).
+    400, wildcard reads of the index included). On the OpenSearch dialect a hidden or
+    masked field stays unmapped to a script, which fails (400): what OpenSearch Security
+    hands a script there wasn't checked, so that side stays closed.
   - **A bounding alias and field level security.** A restriction is built on the index's
     fields, never on the ones the reader's field level security leaves it, as Elasticsearch
     builds a role query. That holds for the filter of an alias that bounds the reader too: a
