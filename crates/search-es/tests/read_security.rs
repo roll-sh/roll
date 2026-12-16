@@ -893,12 +893,16 @@ async fn an_api_key_makes_no_api_key() {
         ("with no descriptor", "POST", "/_security/api_key", r#"{"name":"k3"}"#),
         ("with no descriptor, by PUT", "PUT", "/_security/api_key", r#"{"name":"k3"}"#),
         ("with an empty set of descriptors", "POST", "/_security/api_key", r#"{"name":"k3","role_descriptors":{}}"#),
-        ("a cross-cluster key", "POST", "/_security/cross_cluster/api_key", r#"{"name":"k4","access":{"search":[{"names":["kk*"]}]}}"#),
     ] {
         let (s, v) = call_with(&c, method, uri, body, &k1).await;
         let t = v.to_json();
         assert!(s == 400 && t.contains(r#""type":"illegal_argument_exception""#) && t.contains(REFUSAL), "a key makes a key {what}: {s} {t}");
     }
+    // A cross-cluster key too, by a key that may manage security.
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"sec","role_descriptors":{"r":{"cluster":["manage_security"]}}}"#, None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (s, v) = call_with(&c, "POST", "/_security/cross_cluster/api_key", r#"{"name":"k4","access":{"search":[{"names":["kk*"]}]}}"#, &key_of(&v)).await;
+    assert!(s == 400 && v.to_json().contains(REFUSAL), "a key makes a cross-cluster key: {s} {}", v.to_json());
     // One whose descriptors grant nothing is made, as on Elasticsearch, and does nothing.
     let (s, v) = call_with(&c, "POST", "/_security/api_key", r#"{"name":"k5","role_descriptors":{"r":{}}}"#, &k1).await;
     assert_eq!(s, 200, "a key makes a key that grants nothing: {}", v.to_json());
