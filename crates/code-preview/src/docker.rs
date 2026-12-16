@@ -427,7 +427,9 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
     }
     args.extend(limits(job.memory_mb, job.cpus));
     let mut env: Vec<(String, String)> = Vec::new();
-    if let Some(cache) = &job.cache {
+    // The volume the caller named: the repo's for the repo's own code, a preview's own for code
+    // from outside it (docs/previews.md, "Shared images and caches").
+    if let Some(cache) = job.cache.as_ref().map(|c| &c.name) {
         ensure_cache(cache).await?;
         args.extend(["--volume".into(), format!("{cache}:{}", crate::isolation::CACHE_DIR)]);
         // The cache's variables first: the job's own env wins.
@@ -695,8 +697,8 @@ impl Isolation for Docker {
         crate::data::for_container(url)
     }
 
-    async fn drop_cache(&self, name: &str) {
-        let _ = docker(&["volume", "rm", "-f", name]).await;
+    async fn drop_cache(&self, cache: &crate::isolation::Cache) {
+        let _ = docker(&["volume", "rm", "-f", &cache.name]).await;
     }
 
     async fn oom_killed(&self, name: &str) -> bool {
