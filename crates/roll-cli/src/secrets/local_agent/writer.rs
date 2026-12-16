@@ -65,7 +65,7 @@ pub(super) struct Writer {
     access: Access,
     /// Whether every file holds the folder (`/health` waits on it).
     written: Arc<AtomicBool>,
-    on_render: Option<OnRender>,
+    on_render: Option<Arc<OnRender>>,
     /// Files replaced with something else since the command last ran.
     pending: Vec<PathBuf>,
     /// When the pending burst's first and last change were.
@@ -73,7 +73,7 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(store: Arc<Store>, folder: Folder, outputs: Vec<Output>, access: Access, on_render: Option<OnRender>) -> Writer {
+    pub(super) fn new(store: Arc<Store>, folder: Folder, outputs: Vec<Output>, access: Access, on_render: Option<Arc<OnRender>>) -> Writer {
         Writer { store, folder, outputs, access, written: Default::default(), on_render, pending: vec![], burst: None }
     }
 
@@ -208,7 +208,7 @@ fn differs_on_disk(file: &Path, text: &str) -> bool {
 
 /// `text` in `file`: a new file beside it, 0600 or as `access` says (owner-only on Windows), renamed
 /// over the old one, so a reader sees the old file or the new one, never part of one.
-fn write_atomic(file: &Path, text: &str, access: Access) -> anyhow::Result<()> {
+pub(super) fn write_atomic(file: &Path, text: &str, access: Access) -> anyhow::Result<()> {
     use anyhow::Context;
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("writing next to {}", file.display()))?;
@@ -223,9 +223,11 @@ fn write_atomic(file: &Path, text: &str, access: Access) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--on-render`'s command: its words, run with no shell.
+/// `--on-render`'s command: its words, run with no shell, one run at a time (the files' and the
+/// certificates' changes share it).
 pub(super) struct OnRender {
     argv: Vec<String>,
+    running: tokio::sync::Mutex<()>,
 }
 
 impl OnRender {
@@ -240,7 +242,7 @@ impl OnRender {
         if let Err(e) = std::env::join_paths(files) {
             anyhow::bail!("--on-render: the files are listed in {RENDERED} as PATH lists folders, and one of them can't be ({e})");
         }
-        Ok(OnRender { argv })
+        Ok(OnRender { argv, running: Default::default() })
     }
 
     /// Runs the command for `files` (each replaced with something else): `ROLL_RENDERED` lists them,
@@ -250,7 +252,8 @@ impl OnRender {
     /// The agent is non-dumpable on Linux, so it can't read the agent's environment or memory.
     /// Its output goes nowhere; its exit status is logged. Killed (its process group, on Unix)
     /// after [`COMMAND_TIMEOUT`].
-    async fn run(&self, files: &[PathBuf]) {
+    pub(super) async fn run(&self, files: &[PathBuf]) {
+        let _one = self.running.lock().await;
         let name = &self.argv[0];
         let listed = files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ");
         let mut cmd = tokio::process::Command::new(crate::sys::program(name));

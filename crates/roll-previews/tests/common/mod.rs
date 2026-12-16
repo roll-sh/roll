@@ -36,6 +36,8 @@ pub struct FakeCode {
     pub watch: Mutex<Vec<String>>,
     /// The feedback left on changes' preview pages, by change.
     pub feedback: Mutex<HashMap<String, Vec<roll_previews::notes::Note>>>,
+    /// Reviews roll code asks of people at changes' heads: (change, the reviewer's owner).
+    pub asked: Mutex<HashSet<(String, String)>>,
     /// Comments made on changes: (change, body, by, outside).
     pub comments: Mutex<Vec<(String, String, String, bool)>>,
     /// Work items made on changes' repos.
@@ -125,6 +127,9 @@ impl Source for FakeCode {
     }
     async fn feedback(&self, change: &str) -> anyhow::Result<Vec<roll_previews::notes::Note>> {
         Ok(self.feedback.lock().get(change).cloned().unwrap_or_default())
+    }
+    async fn review_asked(&self, changes: &[String], owner: &str) -> anyhow::Result<HashSet<String>> {
+        Ok(changes.iter().filter(|c| self.asked.lock().contains(&((*c).clone(), owner.to_string()))).cloned().collect())
     }
     async fn comment(&self, change: &str, body: &str, by: &str, outside: bool) -> anyhow::Result<Option<String>> {
         let mut all = self.comments.lock();

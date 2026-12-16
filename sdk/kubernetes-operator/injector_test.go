@@ -478,6 +478,100 @@ func TestInjectorRendersSeveralTemplates(t *testing.T) {
 	}
 }
 
+// mode: init (a job, a batch pod) gets exactly this patch: the agent as a plain init container
+// (no restartPolicy, no probe) running `agent --once` with the pod's files and its certificate in
+// /run/roll, so it writes them, exits, and the app starts after; the containers mount the files
+// read-only and are told only where the file is (nothing listens, there's no token). It needs no
+// native sidecars, so a 1.28 cluster takes it. A port or a prefetch (nothing listens), a pod with
+// no file, a bad mode, and a certificate's directory named twice are denied, naming why.
+func TestInjectorInitModeWritesTheFilesOnceBeforeTheApp(t *testing.T) {
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"major":"1","minor":"28","gitVersion":"v1.28.9"}`)
+	}))
+	defer old.Close()
+	in := &injector{cfg: testInjector, ready: nativeSidecars(&kube{api: old.URL, http: old.Client()})}
+	load := func(edit func(ann map[string]any)) (map[string]any, admissionResponse) {
+		var review map[string]any
+		_ = json.Unmarshal(fixture(t, "admission-inject.json"), &review)
+		ann := review["request"].(map[string]any)["object"].(map[string]any)["metadata"].(map[string]any)["annotations"].(map[string]any)
+		ann["secrets.roll.sh/mode"] = "init"
+		ann["secrets.roll.sh/cert.tls"] = "mesh:web.shop.svc.internal,10.0.0.5"
+		edit(ann)
+		b, _ := json.Marshal(review)
+		return review, admit(t, in, b)
+	}
+	review, res := load(func(map[string]any) {})
+	if !res.Allowed || res.PatchType == nil {
+		t.Fatalf("not a patch: %+v", res)
+	}
+	var got, want any
+	_ = json.Unmarshal(res.Patch, &got)
+	if os.Getenv("ROLL_FIXTURES") == "write" {
+		g, _ := json.MarshalIndent(got, "", "  ")
+		_ = os.WriteFile("testdata/inject-init-patch.json", append(g, '\n'), 0o644)
+	}
+	if err := json.Unmarshal(fixture(t, "inject-init-patch.json"), &want); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := json.MarshalIndent(got, "", "  ")
+	w, _ := json.MarshalIndent(want, "", "  ")
+	if !bytes.Equal(g, w) {
+		t.Fatalf("patch:\n%s\nwant (testdata/inject-init-patch.json):\n%s", g, w)
+	}
+	var ops []patchOp
+	_ = json.Unmarshal(res.Patch, &ops)
+	pod := applyPatch(t, review["request"].(map[string]any)["object"], ops).(map[string]any)
+	checkPod(t, pod)
+	spec := pod["spec"].(map[string]any)
+	agent := spec["initContainers"].([]any)[0].(map[string]any)
+	_, restarts := agent["restartPolicy"]
+	_, probed := agent["startupProbe"]
+	if agent["name"] != agentName || restarts || probed || spec["initContainers"].([]any)[1].(map[string]any)["name"] != "migrate" {
+		t.Fatalf("the agent isn't the first init container, a plain one: %v", agent)
+	}
+	if a := fmt.Sprint(agent["args"]); !strings.Contains(a, "agent --once --write /run/roll/secrets.env --write-format dotenv --cert mesh:web.shop.svc.internal,10.0.0.5=/run/roll/tls]") || strings.Contains(a, "--port") || strings.Contains(a, "--token-file") {
+		t.Fatalf("the agent's flags: %s", a)
+	}
+	for _, c := range append(spec["initContainers"].([]any)[1:], spec["containers"].([]any)...) {
+		c := c.(map[string]any)
+		for _, e := range asList(c["env"]) {
+			if n := e.(map[string]any)["name"]; n == "ROLL_AGENT_URL" || n == "ROLL_AGENT_TOKEN_FILE" {
+				t.Fatalf("container %s is told %s, but nothing listens", c["name"], n)
+			}
+		}
+	}
+
+	for _, c := range []struct {
+		edit func(ann map[string]any)
+		says string
+	}{
+		{func(ann map[string]any) { ann["secrets.roll.sh/port"] = "2774" }, "secrets.roll.sh/port: with secrets.roll.sh/mode: init"},
+		{func(ann map[string]any) { ann["secrets.roll.sh/prefetch"] = "production:/" }, "secrets.roll.sh/prefetch: with secrets.roll.sh/mode: init"},
+		{func(ann map[string]any) {
+			delete(ann, "secrets.roll.sh/write")
+			delete(ann, "secrets.roll.sh/cert.tls")
+		}, "name them with"},
+		{func(ann map[string]any) { ann["secrets.roll.sh/mode"] = "daemon" }, "sidecar or init"},
+		{func(ann map[string]any) { ann["secrets.roll.sh/template.tls"] = "{{ .A }}" }, "/run/roll/tls is named twice"},
+		{func(ann map[string]any) { ann["secrets.roll.sh/cert.tls"] = "mesh" }, "CA:NAMES"},
+		{func(ann map[string]any) { ann["secrets.roll.sh/cert.tls"] = "mesh:a b" }, "CA:NAMES"},
+	} {
+		if _, res := load(c.edit); res.Allowed || res.Patch != nil || !strings.Contains(res.Result.Message, c.says) {
+			t.Fatalf("wanted a refusal saying %q: %+v", c.says, res)
+		}
+	}
+	// As a sidecar, the same certificate is kept up to date: the agent listens and renews it.
+	_, res = load(func(ann map[string]any) { delete(ann, "secrets.roll.sh/mode") })
+	if res.Allowed || !strings.Contains(res.Result.Message, "1.29") {
+		t.Fatalf("a sidecar on 1.28 wasn't refused: %+v", res)
+	}
+	in.ready = nil
+	_, res = load(func(ann map[string]any) { ann["secrets.roll.sh/mode"] = "sidecar" })
+	if !res.Allowed || !bytes.Contains(res.Patch, []byte(`"--cert","mesh:web.shop.svc.internal,10.0.0.5=/run/roll/tls"`)) || !bytes.Contains(res.Patch, []byte(`"restartPolicy":"Always"`)) {
+		t.Fatalf("a sidecar with a certificate: %+v %s", res, res.Patch)
+	}
+}
+
 // A pod without the label is left alone, whatever its annotations say; so is anything in
 // kube-system.
 func TestInjectorLeavesAPodThatDidntOptInAlone(t *testing.T) {
