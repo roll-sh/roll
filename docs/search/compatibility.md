@@ -504,7 +504,9 @@ backend roles; inside a string they stay the comma-joined text). The
   rules; over several roles, the restricting roles' union: a role with `dls`, `fls` or
   masked fields restricts whatever the user's other roles grant, as OpenSearch does with
   `plugins.security.dfm_empty_overrides_all` at its default, false, which roll doesn't
-  read) by `os_security_dls.json` (35 steps). Where they restrict an
+  read; the aggregations that answer from `_source`, `significant_text` with `source_fields`
+  and `top_hits` under `nested`, read it as the reader may: no term of an excluded field, a
+  masked field's hashes) by `os_security_dls.json` (43 steps). Where they restrict an
   index, an update is refused (500 `security_exception` "Update is not supported when FLS or
   DLS or Fieldmasking is activated"; in `_bulk`, every item of the shard request holding the
   update), and an update by query writes back only what the user reads, as Elasticsearch's
