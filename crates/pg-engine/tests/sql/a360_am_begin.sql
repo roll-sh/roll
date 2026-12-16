@@ -35,8 +35,9 @@ SELECT pg_stat_force_next_flush();
 SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOIN a360_ab_s s ON s.name = i.indexrelname ORDER BY 1;
 DELETE FROM a360_ab_s;
 INSERT INTO a360_ab_s SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname = 'a360_ab_a';
-SELECT id FROM a360_ab_a ORDER BY v <-> '[3,3]' LIMIT 3;
-SELECT id FROM a360_ab_a ORDER BY w <-> '[3,3]' LIMIT 3;
+-- (LIMIT 1: the nearest row is the only one at distance 0; the next four tie, in the search's order)
+SELECT id FROM a360_ab_a ORDER BY v <-> '[3,3]' LIMIT 1;
+SELECT id FROM a360_ab_a ORDER BY w <-> '[3,3]' LIMIT 1;
 SELECT pg_stat_force_next_flush();
 SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOIN a360_ab_s s ON s.name = i.indexrelname ORDER BY 1;
 
@@ -69,6 +70,7 @@ SELECT locktype, relation::regclass, mode FROM pg_locks WHERE pid = pg_backend_p
 COMMIT;
 
 -- a query of other dimensions: counted, then its error (the check after the count)
+SELECT pg_stat_force_next_flush();
 DELETE FROM a360_ab_s;
 INSERT INTO a360_ab_s SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname = 'a360_ab_a';
 SELECT id FROM a360_ab_a ORDER BY v <-> '[1,2,3]' LIMIT 3;
