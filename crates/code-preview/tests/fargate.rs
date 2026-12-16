@@ -977,7 +977,7 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
     // A revision that isn't a plain key part, as a git host's ref can be.
     let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "feat/x@1".into() };
-    assert_eq!(e.fargate.keeps_builds(), code_preview::Keeps::Tree, "this node and the template's fetch image both say so");
+    assert_eq!(e.fargate.can().builds, code_preview::Keeps::Tree, "this node and the template's fetch image both say so");
     assert!(!e.fargate.has_build(&of).await);
 
     let build = service_job("roll-previews-web-build", "cp index.html built.html && echo \"built with ${SESSION_KEY%%-*}\"", None);
