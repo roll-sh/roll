@@ -2801,7 +2801,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   text, which the page renders itself, still print them as written (the table would weigh on every
   page).
 
-## A file's history past a rename with edits (#FOLLOW)
+## A file's history past a rename with edits (#2897)
 
 - A file's history (Follow renames, `GET /log?follow=1`) goes on past a rename that changed the
   file, as `git log --follow` does: where the file was added with no file of the same bytes deleted
@@ -2821,7 +2821,7 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
-   - A diff shows a rename with edits as a delete and an add (history follows one since #FOLLOW).
+   - A diff shows a rename with edits as a delete and an add (history follows one since #2897).
    - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
