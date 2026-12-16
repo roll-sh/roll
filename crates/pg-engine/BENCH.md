@@ -7245,6 +7245,62 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## An extension AM's index scan begins at its first read (B2, candidate 3b) (2026-12-16, agent 360)
+
+HANDOFF "An extension AM's index scan begins at its first read" has what it means. Plain dist builds: **c40b** =
+`2db995d53a` (3a), **c40n** = + this (`cand/a360-28`'s code, replayed onto `bede26ab03` unchanged).
+
+### Point reads: agent 361's `pi-bsel` (3 x c40b / c40n / c40n / c40b)
+
+| | runs | mean |
+|---|---|---:|
+| c40b | 54.046 / 53.855 / 53.128 / 52.450 / 53.423 / 53.041 | 53.324 |
+| c40n | 53.234 / 53.663 / 52.348 / 51.536 / 51.824 / 53.927 | 52.755 (-1.07%) |
+
+Level: the cell's 4% spread.
+
+### Under SERIALIZABLE: an HNSW nearest-10 search (pi-vser over pi/datavec, c40b / c40n / c40n / c40b)
+
+| | c40b | c40n | c40n | c40b | means |
+|---|---:|---:|---:|---:|---:|
+| vser | 1,162.7 | 1,163.8 | 1,163.6 | 1,171.8 | 1,167.3 -> 1,163.7 (-0.31%) |
+
+### Code size (`nm -S`, c40b -> c40n)
+
+`ScanNode::next_stored` 25,559 -> 29,440 bytes (the begin block inlined); `ScanNode::emit` 15,760 both;
+`ScanState::open` (1,362) gone for `ScanState::pending` (616) and the begin closures; `open_scan` 21,353 -> 20,624.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c40b -> c40n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9129 -> 5.9125 (-0.01%) | 2 / 2 |
+| q02 | 1.5342 -> 1.5335 (-0.05%) | 2 / 2 |
+| q03 | 3.2203 -> 3.2206 (+0.01%) | 2 / 2 |
+| q04 | 0.9196 -> 0.9191 (-0.05%) | 2 / 2 |
+| q05 | 1.7804 -> 1.7802 (-0.01%) | 2 / 2 |
+| q06 | 2.6922 -> 2.6923 (+0.01%) | 2 / 2 |
+| q07 | 2.1669 -> 2.1669 (+0.00%) | 2 / 2 |
+| q08 | 0.9971 -> 0.9972 (+0.01%) | 2 / 2 |
+| q09 | 6.7834 -> 6.7828 (-0.01%) | 2 / 2 |
+| q10 | 4.2208 -> 4.2206 (-0.01%) | 2 / 2 |
+| q11 | 0.4762 -> 0.4766 (+0.08%) | 2 / 2 |
+| q12 | 5.7008 -> 5.7002 (-0.01%) | 2 / 2 |
+| q13 | 3.5246 -> 3.5022 (-0.63%) | 2 / 2 |
+| q14 | 0.9673 -> 0.9674 (+0.01%) | 2 / 2 |
+| q15 | 1.0541 -> 1.0542 (+0.01%) | 2 / 2 |
+| q16 | 1.9651 -> 1.9660 (+0.05%) | 2 / 2 |
+| q17 | 1.3182 -> 1.3187 (+0.03%) | 2 / 2 |
+| q18 | 13.8566 -> 13.8669 (+0.07%) | 2 / 2 |
+| q19 | 0.3583 -> 0.3586 (+0.10%) | 2 / 2 |
+| q20 | 0.5369 -> 0.5371 (+0.04%) | 2 / 2 |
+| q21 | 4.6762 -> 4.6764 (+0.01%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4454 (-0.00%) | 2 / 2 |
+| sum | 65.107 -> 65.096 (-0.02%) | |
+
+No extension AM in the 22. q13 (-0.63%) is within its spread (+0.34% in 3a's pair, -0.39% in 3-SSI's).
+
+
 ## A scan's keys are evaluated at its first read (B2, candidate 3a) (2026-12-15, agent 360)
 
 HANDOFF "A scan's keys are evaluated at its first read" has what it means. Plain dist builds: **c38b** = origin
