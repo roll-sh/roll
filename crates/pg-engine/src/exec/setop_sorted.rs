@@ -343,8 +343,8 @@ fn identical(a: &Value, b: &Value) -> bool {
 
 /// A sorted INTERSECT or EXCEPT [ALL] whose first input fits in work_mem: `first` is the input
 /// the SetOp reads first (EXCEPT's left; INTERSECT's with fewer groups), sorted here as the
-/// Sort below it sorts it; each of its groups comes out as its first row, as many times as the
-/// operation keeps it against the second input's rows of the group. The second input is read
+/// Sort below it sorts it; each of its groups is its first row and how many times the operation
+/// keeps it against the second input's rows of the group. The second input is read
 /// a row at a time (`second`) and only counted, into the first's groups: what is held is the
 /// first input and one entry a group of it.
 pub(super) fn nonunion(
@@ -355,7 +355,7 @@ pub(super) fn nonunion(
     order: &Order,
     norms: &[Option<KeyNorm>],
     ctx: &ExecCtx,
-) -> Result<Vec<Row>> {
+) -> Result<Vec<(Row, usize)>> {
     let first = order.sorted(first, None, ctx)?;
     // (Each group of the first input: its first row in the Sort's order, its rows, the second
     // input's rows of it.)
@@ -388,7 +388,9 @@ pub(super) fn nonunion(
             (false, false) => usize::from(r == 0),
             (false, true) => l.saturating_sub(r),
         };
-        out.extend(std::iter::repeat_n(row, n));
+        if n > 0 {
+            out.push((row, n));
+        }
     }
     Ok(out)
 }

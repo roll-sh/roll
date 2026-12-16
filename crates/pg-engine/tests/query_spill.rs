@@ -991,3 +991,53 @@ fn grouping_sets() {
     drop(s);
     eng.shutdown();
 }
+
+/// A set operation reads its inputs as they come: a hashed INTERSECT or EXCEPT holds a row a
+/// group of its first input and counts the second; a sorted one's inputs go into its Sorts (or,
+/// its first within work_mem, the second is counted into the first's groups); a sorted UNION's
+/// arms go into its Sorts. None of them runs an input to its end with every row held
+/// (`exec::collect`), which is what held 300 MB for a million-row INTERSECT.
+#[test]
+fn set_operations_read_their_inputs_as_they_come() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "postgres").unwrap();
+    for sql in [
+        "CREATE TABLE so_a (id int, k int, n numeric)",
+        "CREATE TABLE so_b (id int, k int, n numeric)",
+        "INSERT INTO so_a SELECT g, g % 40, (g % 700) + CASE g % 3 WHEN 0 THEN 0.0 WHEN 1 THEN 0.00 ELSE 0.000 END FROM generate_series(1, 5000) g",
+        "INSERT INTO so_b SELECT g, g % 50, (g % 650) + CASE g % 3 WHEN 0 THEN 0.000 WHEN 1 THEN 0.0 ELSE 0.00 END FROM generate_series(1, 6000) g",
+        "ANALYZE so_a",
+        "ANALYZE so_b",
+        "SET max_parallel_workers_per_gather = 0",
+    ] {
+        q(&mut s, sql).unwrap();
+    }
+    // (settings, the set operation, its rows.)
+    let cases: [(&[&str], &str, i64); 9] = [
+        (&[], "SELECT k FROM so_a INTERSECT SELECT k FROM so_b", 40),
+        (&[], "SELECT k FROM so_b EXCEPT SELECT k FROM so_a", 10),
+        (&[], "SELECT k FROM so_b EXCEPT ALL SELECT k FROM so_a", 1200),
+        (&[], "SELECT n FROM so_a INTERSECT SELECT n FROM so_b", 650),
+        (&["SET enable_hashagg = off"], "SELECT n FROM so_a INTERSECT SELECT n FROM so_b", 650),
+        (&["SET enable_hashagg = off"], "SELECT n FROM so_a EXCEPT SELECT n FROM so_b", 50),
+        (&["SET enable_hashagg = off", "SET work_mem = '64kB'"], "SELECT n FROM so_a INTERSECT ALL SELECT n FROM so_b", 4650),
+        (&["SET enable_hashagg = off", "SET work_mem = '64kB'"], "SELECT id FROM so_a INTERSECT SELECT id FROM so_b", 5000),
+        (&[], "SELECT n FROM so_a UNION SELECT n FROM so_b ORDER BY 1", 700),
+    ];
+    for (settings, sql, rows) in cases {
+        for set in settings {
+            q(&mut s, set).unwrap();
+        }
+        let at = pg_engine::exec::rows_collected_for_test();
+        let got = int(&mut s, &format!("SELECT count(*) FROM ({sql}) s"));
+        let held = pg_engine::exec::rows_collected_for_test() - at;
+        assert_eq!(got, rows, "{settings:?} {sql}");
+        // (The statement's own row, at most: neither input's 5,000 or 6,000.)
+        assert!(held <= 1, "{held} rows held whole: {settings:?} {sql}");
+        q(&mut s, "RESET enable_hashagg").unwrap();
+        q(&mut s, "RESET work_mem").unwrap();
+    }
+    drop(s);
+    eng.shutdown();
+}
