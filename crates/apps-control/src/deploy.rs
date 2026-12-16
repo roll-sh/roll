@@ -2251,8 +2251,8 @@ impl Apps {
         // metadata. It still gets no secret value: none of what roll's logs hide (sealed and roll
         // secrets values, links' credentials, URL passwords), nor a variable that holds one. Its
         // code can't send what it never has.
-        // Every other build on Docker runs on the node's build network, made alike, on a
-        // builder of its project's own (`Runtime::open_build_egress`): a step, and whatever BuildKit
+        // Every other build on Docker runs on a builder of its project's own, on a network of
+        // its own made alike (`Runtime::open_build_egress`): a step, and whatever BuildKit
         // fetches itself (a base image's `ONBUILD ADD <url>`), reaches public hosts through the
         // same proxy and nothing of the host's or a private network's.
         let build_egress = match env_row.egress.closed() {
