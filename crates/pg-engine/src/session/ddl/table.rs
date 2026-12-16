@@ -9250,6 +9250,8 @@ impl Ddl<'_, '_> {
                 info(self, format!("index \"{name}\" was reindexed"));
             }
         }
+        // (Built again: its size model laid out from the TOAST table's chunks.)
+        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
         self.save()?;
         Ok(Some("REINDEX".into()))
     }
@@ -9711,14 +9713,14 @@ impl Ddl<'_, '_> {
                     .collect();
                 let in_place = !concurrently || t.temporary;
                 for &i in &indexes {
-                    let Some(ix) = self.cat.indexes.get(&i).filter(|x| !x.valid || in_place).cloned() else {
+                    let Some(ix) = self.cat.indexes.get(&i).cloned() else {
                         continue;
                     };
                     let ix = (*ix).clone();
                     let was_valid = ix.valid;
-                    if concurrently && !was_valid {
+                    if concurrently && (!was_valid || !in_place) {
                         // (The copy it builds is committed first: left INVALID when its
-                        // build fails.)
+                        // build fails. A valid index's too, built as its copy below.)
                         let copy_name = self.cat.choose_name(t.schema, &Catalog::object_name(&ix.name, &[], "ccnew"));
                         if let Some(e) = self.index_build_error(&t, &Index {
                             name: copy_name.clone(),
@@ -9741,6 +9743,9 @@ impl Ddl<'_, '_> {
                             self.ctx.sess.commit_on_error.set(true);
                             return Err(e);
                         }
+                    }
+                    if was_valid && !in_place {
+                        continue;
                     }
                     // (One the index key format 4 upgrade left on the bpchar keys before is built
                     // on the new ones: it fails as the upgrade's rebuild did while the rows
@@ -9805,6 +9810,9 @@ impl Ddl<'_, '_> {
                 self.cat.put_storage(t);
                 if toast {
                     self.cat.alloc_oid();
+                    if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
+                        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
+                    }
                 }
                 // (The valid indexes' copies built from the rows, under their new oids: the
                 // entries are the index's id's, which the copy keeps. `build_index` lays each
@@ -9823,6 +9831,9 @@ impl Ddl<'_, '_> {
                 let toast_rel = self.cat.index_table(table).map_or(0, |t| t.toast);
                 if toast && toast_rel != 0 {
                     self.cat.new_filenode(toast_rel + 1);
+                    if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
+                        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
+                    }
                     if verbose {
                         info(self, format!("index \"pg_toast_{table}_index\" was reindexed"));
                     }

@@ -1668,6 +1668,24 @@ impl Heap {
         self.keys.get(key)
     }
 
+    /// The versions an index build takes, with their rows' keys, in heap (TID) order
+    /// (heapam_index_build_range_scan: every normal tuple but a DEAD one, inserted by an
+    /// aborted transaction or deleted by one no snapshot can still see; a RECENTLY_DEAD or
+    /// DELETE_IN_PROGRESS one too, the building transaction's own deletions among them).
+    pub fn build_scan(&self, v: &Vis) -> Vec<(Tid, &[u8])> {
+        let mut out = Vec::new();
+        for (blk, p) in self.pages.iter().enumerate() {
+            for off in 1..=p.lps.len() as u16 {
+                if let Some(t) = p.tup(off).filter(|t| t.status(v) != Htsv::Dead)
+                    && let Some(k) = self.keys.key(t.row)
+                {
+                    out.push(((blk as u32, off), k));
+                }
+            }
+        }
+        out
+    }
+
     /// The rows whose versions are at `tids` (each version's row: `key_at`): (TID, key), in
     /// the order given; a TID of no normal tuple, or of one with no row, has none.
     pub fn keys_at(&self, tids: &[Tid]) -> Vec<(Tid, Vec<u8>)> {

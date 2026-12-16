@@ -905,14 +905,17 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             .into_iter()
             .find(|b| b.index.oid == ix.oid)
             .ok_or_else(|| crate::error::internal("index not found"))?;
-        let mut orderbys = Vec::with_capacity(b.order.len());
-        for k in &b.order {
-            orderbys.push(match &k.expr {
-                crate::sql::expr::Expr::Call(_, args, _) if args.len() == 2 => eval(&args[1], &[], ctx)?,
-                _ => Value::Null,
-            });
-        }
-        let mut state = crate::ext::index_am::ScanState::open(r, &s.table, ix, &bix.keys, &orderbys, ctx)?;
+        // (Its ORDER BY arguments are evaluated, the scan opened and counted at its first fetch:
+        // `next_stored`.)
+        let orderbys = b
+            .order
+            .iter()
+            .map(|k| match &k.expr {
+                crate::sql::expr::Expr::Call(_, args, _) if args.len() == 2 => Some(args[1].clone()),
+                _ => None,
+            })
+            .collect();
+        let mut state = crate::ext::index_am::ScanState::pending(r, ix, &bix.keys, orderbys, searches, ctx);
         // (SSI: the index's relation SIRead-locked at the first fetch, as index_beginscan locks
         // an access method's without predicate locks of its own (ampredlocks false: pgvector's
         // HNSW and IVFFlat); each row as it's fetched, before its recheck, as
@@ -921,18 +924,10 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             state.lock = Some((ix.oid, ranges.clone()));
             state.lock_rows = true;
         }
-        // (Its index searches counted here still, with its scan count: B2's last candidate
-        // moves both to its first read.)
-        ctx.searched(s as *const ScanPlan as usize, searches);
         let mut plan = s.clone();
         plan.access = Access::Seq;
         plan.index = None;
-        let stat = if super::pgstat::scan_counts(ctx) {
-            super::pgstat::count_index_scan(ctx, ix.oid);
-            StatTarget::Index(ix.oid)
-        } else {
-            StatTarget::Off
-        };
+        let stat = if super::pgstat::scan_counts(ctx) { StatTarget::Index(ix.oid) } else { StatTarget::Off };
         return Ok(Box::new(ScanNode {
             stat,
             sample: None,
@@ -1656,6 +1651,17 @@ pub(super) fn predicate_locked(t: &Table, ctx: &ExecCtx) -> bool {
     !t.temporary && ctx.txn.borrow().takes_predicate_locks()
 }
 
+thread_local! {
+    /// `column_end`'s reads of every row (no index served), on this thread.
+    static ENDS_BY_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Testing: how many times `column_end` read every row on this thread, no index serving.
+#[doc(hidden)]
+pub fn column_ends_by_rows_for_test() -> usize {
+    ENDS_BY_ROWS.with(|n| n.get())
+}
+
 /// get_actual_variable_range for one end of column `col`: its least (`min`) or greatest
 /// non-NULL value among the rows the snapshot sees (None: none), read from the end of a
 /// btree index on it when one serves, as PostgreSQL reads only the end it was asked for.
@@ -1664,6 +1670,7 @@ pub fn column_end(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Opt
     if let Some(r) = column_end_by_index(t, col, min, ctx)? {
         return Ok(r);
     }
+    ENDS_BY_ROWS.with(|n| n.set(n.get() + 1));
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
     let rows: Vec<(Vec<u8>, bytes::Bytes)> = {
@@ -1690,8 +1697,10 @@ pub fn column_end(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Opt
 
 /// `column_end` from the end of a btree index on the column, as get_actual_variable_range
 /// reads it, instead of every row: its entries are stored in the order of the values'
-/// encoding, which for these types is the order `cmp_total` gives. None (outer) when no
-/// index serves.
+/// encoding, which for these types is the order `cmp_total` gives; a bpchar's is bpcharcmp's,
+/// PostgreSQL's, its key without trailing spaces (index key format 4: the indexes keyed
+/// before it, `Catalog::bpchar_legacy_keys`, are INVALID until rebuilt, and no INVALID index
+/// is read here). None (outer) when no index serves.
 fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Option<Option<Value>>> {
     use crate::types::DataType as T;
     let Some(c) = t.columns.get(col) else {
@@ -1711,6 +1720,7 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
             | T::Timestamptz(_)
             | T::Text
             | T::Varchar(_)
+            | T::Bpchar(_)
     ) {
         return Ok(None);
     }
@@ -5009,10 +5019,23 @@ impl ScanNode {
     /// Next (data key, stored row bytes) in storage order.
     fn next_stored(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<u8>, bytes::Bytes)>> {
         if let Some(am) = &mut self.am {
-            if let Some((ix, ranges)) = am.lock.take() {
-                let me = ctx.txn.borrow().id;
-                ctx.txn.borrow_mut().predicate_lock(ix, None);
-                ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+            // (It begins at its first fetch, in PostgreSQL's order: ExecIndexScan's ExecReScan
+            // evaluates its ORDER BY arguments; IndexNext's index_beginscan SIRead-locks the
+            // index; amrescan; amgettuple's first call counts the scan and its search
+            // (hnswgettuple, ivfflatgettuple), then checks the query, `AmScan::next`.)
+            if let Some(p) = am.take_pending() {
+                let orderbys = p.orderbys(ctx)?;
+                if let Some((ix, ranges)) = am.lock.take() {
+                    let me = ctx.txn.borrow().id;
+                    ctx.txn.borrow_mut().predicate_lock(ix, None);
+                    ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+                }
+                let searches = p.searches;
+                am.begin(p, &self.plan.table, &orderbys, ctx)?;
+                if let StatTarget::Index(ix) = self.stat {
+                    super::pgstat::count_index_scan(ctx, ix);
+                }
+                ctx.searched(self.key, searches);
             }
             loop {
                 while let Some((check, k, row)) = am.pending.pop_front() {
@@ -6847,11 +6870,14 @@ impl ScanNode {
                         })
                         .collect();
                     let (lo, hi) = (bounds[0].clone(), bounds[bounds.len() - 1].clone());
+                    // (A row the snapshot doesn't see isn't listed at all: the source doesn't
+                    // read it either, so every key passed over is a row the chunk's source
+                    // counts, `DisplacedFill::fill_count`.)
                     for (key, at, anchor) in d.iter().filter(|(k, ..)| *k >= lo && *k < hi).cloned() {
-                        fills[chunk(&key)].skip.push(key.clone());
                         let s = txn.scan_snap(&key, &prefix_end(&key), &snap);
                         let row = if toast.is_some() { s.raw() } else { s }.next().transpose()?;
                         if let Some((k, v)) = row.filter(|(k, _)| *k == key) {
+                            fills[chunk(&key)].skip.push(key.clone());
                             let c = anchor.as_deref().map_or(fills.len() - 1, chunk);
                             fills[c].put.push((at, anchor, k, v));
                         }

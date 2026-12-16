@@ -154,6 +154,120 @@ min:int4 | max:int4 | count:int8
 10 | 10 | 20
 -- SELECT 1
 
+> CREATE FUNCTION a351r_g(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE a351r_c (a int)
+-- CREATE TABLE
+
+> INSERT INTO a351r_c SELECT g FROM generate_series(1, 100) g
+-- INSERT 0 100
+
+> CREATE INDEX a351r_cx ON a351r_c (a351r_g(a))
+-- CREATE INDEX
+
+> CREATE OR REPLACE FUNCTION a351r_g(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN 100 / ($1 - 50); END$$
+-- CREATE FUNCTION
+
+> REINDEX INDEX CONCURRENTLY a351r_cx
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function a351r_g(integer) line 1 at RETURN
+
+> SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'a351r_c'::regclass ORDER BY 1
+relname:name | indisvalid:bool
+a351r_cx | t
+a351r_cx_ccnew | f
+-- SELECT 2
+
+> DROP TABLE a351r_c
+-- DROP TABLE
+
+> DROP FUNCTION a351r_g(int)
+-- DROP FUNCTION
+
+> CREATE TABLE a351r_tp (id int PRIMARY KEY, v text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> ALTER TABLE a351r_tp ALTER COLUMN v SET STORAGE EXTERNAL
+-- ALTER TABLE
+
+> INSERT INTO a351r_tp SELECT g, repeat(md5(g::text), 200) FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> DELETE FROM a351r_tp WHERE id % 10 <> 0
+-- DELETE 1800
+
+> SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_tp'
+pg_relation_size:int8
+196608
+-- SELECT 1
+
+> REINDEX TABLE a351r_tp
+-- REINDEX
+
+> SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_tp'
+pg_relation_size:int8
+40960
+-- SELECT 1
+
+> SELECT count(*), sum(length(v)), md5(string_agg(v, '' ORDER BY id)) FROM a351r_tp
+count:int8 | sum:int8 | md5:text
+200 | 1280000 | 09be8c31c9abbfde2a388df04135a128
+-- SELECT 1
+
+> DELETE FROM a351r_tp WHERE id % 20 <> 0
+-- DELETE 100
+
+> REINDEX TABLE CONCURRENTLY a351r_tp
+-- REINDEX
+
+> SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_tp'
+pg_relation_size:int8
+32768
+-- SELECT 1
+
+> SELECT count(*), sum(length(v)), md5(string_agg(v, '' ORDER BY id)) FROM a351r_tp
+count:int8 | sum:int8 | md5:text
+100 | 640000 | f576cd746ff7683469ee3fcc069d0535
+-- SELECT 1
+
+> DROP TABLE a351r_tp
+-- DROP TABLE
+
+> CREATE TABLE a351r_td (id int PRIMARY KEY, v text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> ALTER TABLE a351r_td ALTER COLUMN v SET STORAGE EXTERNAL
+-- ALTER TABLE
+
+> INSERT INTO a351r_td SELECT g, repeat(md5(g::text), 200) FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> BEGIN
+-- BEGIN
+
+> UPDATE a351r_td SET v = repeat(md5((id + 1)::text), 200) WHERE id % 10 <> 0
+-- UPDATE 1800
+
+> REINDEX TABLE a351r_td
+-- REINDEX
+
+> SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_td'
+pg_relation_size:int8
+360448
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*), sum(length(v)) FROM a351r_td
+count:int8 | sum:int8
+2000 | 12800000
+-- SELECT 1
+
+> DROP TABLE a351r_td
+-- DROP TABLE
+
 > RESET enable_seqscan
 -- RESET
 

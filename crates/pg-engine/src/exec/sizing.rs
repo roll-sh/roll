@@ -1985,6 +1985,36 @@ fn rebuild_toast(rf: &mut RelFiles, t: &Table, rows: Vec<(Vec<u8>, Vec<NewExt>)>
     rf.toast.insert(t.oid, toast);
 }
 
+/// REINDEX of table `t`'s TOAST index (reindex_relation's, or naming it): its model laid out
+/// afresh from the chunks of the TOAST table an index build takes (`Heap::build_scan`, every
+/// version the TOAST heap holds but a DEAD one: a deleted value's chunks until then, which
+/// `Toast::rows` no longer names), as a btree's is (`index_built`). Values are kept under
+/// their ids (`storage::toast`), so the model is all there is to build. Not modelled: nothing.
+pub fn toast_index_rebuilt(t: &Table, ctx: &ExecCtx) {
+    if t.toast == 0 {
+        return;
+    }
+    let db = &ctx.sess.db;
+    let v = vis_of(db.xids(), t, ctx);
+    let mut rf = db.relfiles.of(t.oid).write();
+    let RelFiles { heaps, btrees, .. } = &mut *rf;
+    let Some(heap) = heaps.get(&t.toast) else { return };
+    if !btrees.contains_key(&(t.toast + 1)) {
+        return;
+    }
+    // (A chunk's key is its value's id and its sequence number, `toast_key`.)
+    let ents = heap
+        .build_scan(&v)
+        .into_iter()
+        .filter_map(|(tid, k)| {
+            let id = u64::from_be_bytes(k.get(..8)?.try_into().ok()?);
+            let seq = u32::from_be_bytes(k.get(8..12)?.try_into().ok()?);
+            Some((toast_index_key(id, seq), tid))
+        })
+        .collect();
+    btrees.insert(t.toast + 1, Btree::build(toast_index_opts(), ents));
+}
+
 /// The btree entry of `row` for index `bix`, given its key values: encoded in a buffer
 /// kept per thread, so the key's is the only allocation.
 fn index_key(

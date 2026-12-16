@@ -6164,22 +6164,26 @@ struct SortedSetOpNode {
     done: bool,
     /// The first input fit in work_mem: the operation's rows, made in memory.
     mem: Option<std::vec::IntoIter<Row>>,
+    /// A hashed one's groups, or a sorted one's whose first input fit in work_mem: each group's
+    /// row and how many times it comes out.
+    counted: Option<std::vec::IntoIter<(Row, usize)>>,
     set: SetOpNode,
 }
 
 impl SortedSetOpNode {
     #[inline(never)]
     fn of(kind: SetOpKind, all: bool, left: &Arc<Plan>, right: &Arc<Plan>, nondet: &[Option<String>], plan: &Arc<Plan>) -> Option<BoxNode> {
-        if !matches!(kind, SetOpKind::Intersect | SetOpKind::Except) || nondet.iter().any(Option::is_some) {
+        if !matches!(kind, SetOpKind::Intersect | SetOpKind::Except) {
             return None;
         }
         if matches!(**left, Plan::Context { .. }) || matches!(**right, Plan::Context { .. }) {
             return None;
         }
+        // (Values that can be equal and differ, and nondeterministic collations, too: the keys
+        // compare as the columns' types and collations do, `sort_keys`, and a group's row is
+        // the first input's first in its Sort's order.)
         let types = row_types(left);
-        if types.is_empty()
-            || types.iter().any(|t| *t == crate::types::DataType::Unknown || t.holds_composite() || !equal_is_identical(t))
-        {
+        if types.is_empty() || types.iter().any(|t| *t == crate::types::DataType::Unknown || t.holds_composite()) {
             return None;
         }
         // (Whether EXPLAIN shows it sorted, and which input it reads first, are found as the
@@ -6201,6 +6205,7 @@ impl SortedSetOpNode {
             out: None,
             done: false,
             mem: None,
+            counted: None,
             set: SetOpNode::new(kind, all, left.clone(), right.clone()).nondet(nondet).planned(plan.clone()),
         }))
     }
@@ -6216,9 +6221,14 @@ impl SortedSetOpNode {
         if covered.contains(&false) {
             return None;
         }
+        // (Each column under its collation where that doesn't sort by bytes, as the Sorts below
+        // the SetOp compare: `setop_sorted::Order`'s keys.)
         Some(
             cols.iter()
-                .map(|&c| SortKey { expr: Expr::Col(c, types[c].clone()), desc: false, nulls_first: false, using: None })
+                .map(|&c| {
+                    let expr = Expr::Col(c, types[c].clone());
+                    SortKey { using: super::agg::coll_lt(&expr, Some(&**plan), ctx), expr, desc: false, nulls_first: false }
+                })
                 .collect(),
         )
     }
@@ -6263,6 +6273,11 @@ impl SortedSetOpNode {
             true => Self::sort_keys(plan, types, ctx),
             false => None,
         };
+        // (A hashed one: neither input is held, the first grouped and the second counted as
+        // they are read.)
+        if self.set.order(ctx).is_none() {
+            return self.start_hashed(&first, &second, ctx);
+        }
         let held = match analyzed {
             Some(keys) => Err((None, keys)),
             None => ctx.temp_cleanup.run(|| {
@@ -6306,6 +6321,27 @@ impl SortedSetOpNode {
                     self.done = true;
                     return Ok(());
                 }
+                // (A sorted one: the second input read a row at a time and counted into the
+                // first's groups, none of its rows held.)
+                if let Some(o) = self.set.order(ctx).cloned() {
+                    let order = super::setop_sorted::Order::new(&o.cols, &self.set.col_types(), plan, ctx);
+                    let norms = self.set.key_norms(ctx);
+                    let (intersect, all) = (self.kind == SetOpKind::Intersect, self.all);
+                    let mut n = 0usize;
+                    let mut out = Vec::new();
+                    super::for_rows(&second, ctx, |node| {
+                        let mut next = || {
+                            let r = node.next(ctx)?;
+                            n += usize::from(r.is_some());
+                            Ok(r)
+                        };
+                        out = super::setop_sorted::nonunion(intersect, all, rows, &mut next, &order, &norms, ctx)?;
+                        Ok(())
+                    })?;
+                    note_sorted_input(&second, n, ctx);
+                    self.counted = Some(out.into_iter());
+                    return Ok(());
+                }
                 let b = collect(&second, ctx, None)?;
                 note_sorted_input(&second, b.len(), ctx);
                 let (l, r) = if self.swapped { (b, rows) } else { (rows, b) };
@@ -6330,6 +6366,42 @@ impl SortedSetOpNode {
         // (The first input drives the merge, nodeSetOp's outer one: INTERSECT's with fewer
         // groups. Either side's row of a group is the same value.)
         (self.left, self.l, self.right, self.r) = (Some(a), ra, Some(b), rb);
+        Ok(())
+    }
+
+    /// A hashed one (`first` the input read first): its table filled as the inputs are read; an
+    /// empty first input leaves the other unread.
+    #[inline(never)]
+    fn start_hashed(&mut self, first: &Arc<Plan>, second: &Arc<Plan>, ctx: &ExecCtx) -> Result<()> {
+        let colls = self.set.key_norms(ctx);
+        let key = |r: &Row| -> Row { super::agg::group_key(r, &colls) };
+        let est = crate::sql::explain::setop_shape(&self.set.left, &self.set.right, self.kind == SetOpKind::Intersect, ctx).1;
+        let mut table = HashedSetOp::new(est, ctx);
+        let mut n = 0usize;
+        super::for_rows(first, ctx, |node| {
+            while let Some(r) = node.next(ctx)? {
+                ctx.check()?;
+                n += 1;
+                table.first(r, &key, first, ctx);
+            }
+            Ok(())
+        })?;
+        note_sorted_input(first, n, ctx);
+        if n == 0 {
+            self.done = true;
+            return Ok(());
+        }
+        let mut n = 0usize;
+        super::for_rows(second, ctx, |node| {
+            while let Some(r) = node.next(ctx)? {
+                ctx.check()?;
+                n += 1;
+                table.second(&r, &key);
+            }
+            Ok(())
+        })?;
+        note_sorted_input(second, n, ctx);
+        self.counted = Some(table.finish(self.kind, self.all).into_iter());
         Ok(())
     }
 
@@ -6419,6 +6491,19 @@ impl Node for SortedSetOpNode {
                 return Ok(Some(row.clone()));
             }
             return Ok(self.out.take().map(|(r, _)| r));
+        }
+        if let Some(groups) = &mut self.counted {
+            return Ok(match groups.next() {
+                Some((row, 1)) => Some(row),
+                Some((row, n)) => {
+                    self.out = Some((row.clone(), n - 1));
+                    Some(row)
+                }
+                None => {
+                    self.done = true;
+                    None
+                }
+            });
         }
         match self.group(ctx)? {
             Some((row, 1)) => Ok(Some(row)),
@@ -6688,7 +6773,12 @@ impl SetOpNode {
                     let swapped = intersect && crate::sql::explain::setop_shape(&self.left, &self.right, true, ctx).0;
                     let (first, second) = if swapped { (right, left) } else { (left, right) };
                     let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
-                    return super::setop_sorted::nonunion(intersect, self.all, first, second, &order, &colls, ctx);
+                    let mut second = second.into_iter();
+                    let groups = super::setop_sorted::nonunion(intersect, self.all, first, &mut || Ok(second.next()), &order, &colls, ctx)?;
+                    for (row, n) in groups {
+                        out.extend(std::iter::repeat_n(row, n));
+                    }
+                    return Ok(out);
                 }
                 let mut counts: HashMap<Row, usize> = HashMap::default();
                 for r in right {
@@ -6739,9 +6829,7 @@ impl SetOpNode {
 }
 
 impl SetOpNode {
-    /// HashSetOp (nodeSetOp.c): the left input's rows grouped in a TupleHashTable with
-    /// both inputs' counts; groups come out in the table's order, each as many times as
-    /// the operation keeps it (its first row).
+    /// HashSetOp (nodeSetOp.c) over both inputs' rows collected: `HashedSetOp`.
     fn hashed_setop(
         &self,
         left: Vec<Row>,
@@ -6756,42 +6844,93 @@ impl SetOpNode {
         } else {
             (left, right, &self.left)
         };
-        let types = output_types(lplan, left.first());
-        let mut index: HashMap<Row, usize> = HashMap::default();
-        let mut groups: Vec<(Row, usize, usize)> = Vec::new();
-        let mut order = super::pghash::GroupOrder::new(types, ctx);
+        let mut table = HashedSetOp::new(est, ctx);
         for r in left {
             ctx.check()?;
-            let k = key(&r);
-            let g = match index.get(&k) {
-                Some(g) => *g,
-                None => {
-                    groups.push((r, 0, 0));
-                    index.insert(k.clone(), groups.len() - 1);
-                    groups.len() - 1
-                }
-            };
-            groups[g].1 += 1;
-            order.row(&k, g);
+            table.first(r, key, lplan, ctx);
         }
         for r in right {
             ctx.check()?;
-            if let Some(g) = index.get(&key(&r)) {
-                groups[*g].2 += 1;
-            }
+            table.second(&r, key);
         }
         let mut out = Vec::new();
-        for g in order.order(super::pghash::setop_nbuckets(est, super::pghash::hash_mem(ctx))) {
-            let (row, l, r) = &groups[g];
-            let n = match (self.kind, self.all) {
-                (SetOpKind::Intersect, false) => usize::from(*l > 0 && *r > 0),
-                (SetOpKind::Intersect, true) => (*l).min(*r),
-                (_, false) => usize::from(*l > 0 && *r == 0),
-                (_, true) => l.saturating_sub(*r),
-            };
-            out.extend(std::iter::repeat_n(row.clone(), n));
+        for (row, n) in table.finish(self.kind, self.all) {
+            out.extend(std::iter::repeat_n(row, n));
         }
         Ok(out)
+    }
+}
+
+/// HashSetOp's table (nodeSetOp.c): the first input's rows grouped in a TupleHashTable, a
+/// group its first row and both inputs' counts; the second input's rows are only counted, into
+/// the groups that are there. Fed a row at a time: it holds a row a group.
+struct HashedSetOp {
+    index: HashMap<Row, usize>,
+    groups: Vec<(Row, usize, usize)>,
+    /// The table's order (its first row's types tell how its keys hash).
+    order: Option<super::pghash::GroupOrder>,
+    /// The table's size: the planner's estimate of the groups in hash_mem.
+    nbuckets: u64,
+}
+
+impl HashedSetOp {
+    /// The table for a SetOp of `est` estimated groups.
+    fn new(est: f64, ctx: &ExecCtx) -> HashedSetOp {
+        HashedSetOp {
+            index: HashMap::default(),
+            groups: Vec::new(),
+            order: None,
+            nbuckets: super::pghash::setop_nbuckets(est, super::pghash::hash_mem(ctx)),
+        }
+    }
+
+    /// A row of the first input (`plan`).
+    fn first(&mut self, r: Row, key: &dyn Fn(&Row) -> Row, plan: &Plan, ctx: &ExecCtx) {
+        let HashedSetOp { index, groups, order, nbuckets } = self;
+        // (Sized as it is made: a row's lookup goes into the table, none is kept for later.)
+        let order = order.get_or_insert_with(|| {
+            let mut o = super::pghash::GroupOrder::new(output_types(plan, Some(&r)), ctx);
+            o.size(*nbuckets);
+            o
+        });
+        let k = key(&r);
+        let g = match index.get(&k) {
+            Some(g) => *g,
+            None => {
+                groups.push((r, 0, 0));
+                index.insert(k.clone(), groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        groups[g].1 += 1;
+        order.row(&k, g);
+    }
+
+    /// A row of the second input.
+    fn second(&mut self, r: &Row, key: &dyn Fn(&Row) -> Row) {
+        if let Some(g) = self.index.get(&key(r)) {
+            self.groups[*g].2 += 1;
+        }
+    }
+
+    /// The groups in the table's order, each with how many times the operation keeps it.
+    fn finish(self, kind: SetOpKind, all: bool) -> Vec<(Row, usize)> {
+        let Some(mut order) = self.order else { return Vec::new() };
+        let mut groups: Vec<Option<(Row, usize, usize)>> = self.groups.into_iter().map(Some).collect();
+        let mut out = Vec::new();
+        for g in order.order(self.nbuckets) {
+            let Some((row, l, r)) = groups[g].take() else { continue };
+            let n = match (kind, all) {
+                (SetOpKind::Intersect, false) => usize::from(l > 0 && r > 0),
+                (SetOpKind::Intersect, true) => l.min(r),
+                (_, false) => usize::from(l > 0 && r == 0),
+                (_, true) => l.saturating_sub(r),
+            };
+            if n > 0 {
+                out.push((row, n));
+            }
+        }
+        out
     }
 }
 

@@ -2115,6 +2115,29 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## A linked run left in L0 goes to L1 as it was (2026-12-16, agent 351)
+
+HANDOFF "A linked run left in L0 goes to L1 as it was once it stands alone there" has what it is.
+`bench/reindex2.sh`: reindex.sh's table (300,000 rows, a primary key, an int and a text index), each
+statement three times inside a perf stat window that runs until the server has been quiet 3 s, so its
+flushes and compactions count. Plus a reload: TRUNCATE rl, then INSERT 300,000 rows in a later
+transaction. B/N/N/B, six runs an arm. b54 = origin `4167fd893d`, n103 = `db2d6864ff` (the install as
+handed in on `bede26ab03`; nothing between touches storage or REINDEX). M user instructions; pg is 18.6.
+
+| cell | b54, every run | n103, every run | mean b54 -> n103 | 18.6 |
+|---|---|---|---|---:|
+| REINDEX INDEX ri_k | 1,820 2,533 1,798 1,836 2,530 1,822 | 1,817 1,830 1,815 1,852 1,824 1,849 | 2,057 -> 1,831 (-11%) | 956 |
+| REINDEX INDEX ri_t | 2,910 5,300 2,920 2,893 5,299 2,897 | 2,908 2,896 2,909 2,898 2,905 2,904 | 3,870 -> 2,903 (-25%) | 1,130 |
+| REINDEX TABLE ri | 12,079 12,101 12,113 12,114 12,098 12,117 | 6,619 6,574 6,582 6,590 6,588 6,603 | 12,104 -> 6,593 (-46%) | 2,739 |
+| TRUNCATE, reload | 12,215 9,972 12,199 12,217 9,969 12,215 | 9,971 9,972 9,972 9,966 9,964 9,964 | 11,465 -> 9,968 (-13%) | 5,691 |
+
+Every second single-index REINDEX in b54 pays a compaction of the runs before it (the L0 trigger). n103
+pays none: the runs went to L1 as they were. All the cells' runs: 175,965 -> 127,771 M (-27%). Foreign
+load 2.6 to 3.6.
+
+TPC-B 32 (`bench/tpcb.sh`, instructions a transaction): b54 274,342 / 274,864, n103 273,177 / 274,279:
+level. The 22 (tpch01, G): b54 11.1431 / 11.1470, n103 11.1547 / 11.1568 (+0.10%), hashes equal.
+
 ## REINDEX builds each index again (2026-12-16, agent 351)
 
 HANDOFF "REINDEX builds each index again from its table's rows, a valid one too" has what it is.
@@ -6063,6 +6086,22 @@ TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): u
 308,478 → 310,345 / 311,223, inside TPC-B's spread (b131 is cand/a352-34's n130 code, which measured 312,446 / 311,066).
 TPC-H SF1's 22 (lane C, hashes equal): 65.126 / 65.093 G → 65.095 / 65.101 G; peak anon+shmem 1,594-1,610 MB both.
 
+## A bpchar column's planner end read from its index: the plain dist pair (2026-12-16, agent 352)
+
+HANDOFF "A bpchar column's planner end read from its index" has what changed. Plain dist builds (`tools/dist.sh`):
+**b136** = origin `f2aef75d6b` (cand/a352-35's code), **n136** = cand/a352-36's code on it (`e09c9cc7c6`). Lane A,
+`l2prof.sh` with counts only (user instructions of the server's cgroup), B N N B:
+
+| cell | b136 | n136 |
+|---|---|---|
+| char(12) primary key, 200,000 10-row range sums (`crng`) | 9,450 / 9,258 G (lane held 890 / 926 s) | 99.86 / 99.82 G (46 / 38 s, the table's load included) |
+| char(12) primary key, 200,000 point selects (`cpsel`) | 37.099 / 37.148 G | 37.127 / 37.127 G |
+| point selects (`pgbench -S`, scale 8, 8 clients, 200,000) | 6.515 / 6.509 G | 6.534 / 6.504 G |
+
+- `crng`: 94 times fewer instructions. Its plans read the column's end from the primary key's end instead of decoding
+  its 400,000 rows (a profile of such plans before: `Planner::endpoint` 91% inclusive, `l2prof.sh cplan`).
+- TPC-H SF1's 22 (lane C, hashes equal): 65.110 / 65.099 G → 65.091 / 65.149 G; peak anon+shmem 1,605-1,610 MB both.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
@@ -7228,6 +7267,62 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## An extension AM's index scan begins at its first read (B2, candidate 3b) (2026-12-16, agent 360)
+
+HANDOFF "An extension AM's index scan begins at its first read" has what it means. Plain dist builds: **c40b** =
+`2db995d53a` (3a), **c40n** = + this (`cand/a360-28`'s code, replayed onto `bede26ab03` unchanged).
+
+### Point reads: agent 361's `pi-bsel` (3 x c40b / c40n / c40n / c40b)
+
+| | runs | mean |
+|---|---|---:|
+| c40b | 54.046 / 53.855 / 53.128 / 52.450 / 53.423 / 53.041 | 53.324 |
+| c40n | 53.234 / 53.663 / 52.348 / 51.536 / 51.824 / 53.927 | 52.755 (-1.07%) |
+
+Level: the cell's 4% spread.
+
+### Under SERIALIZABLE: an HNSW nearest-10 search (pi-vser over pi/datavec, c40b / c40n / c40n / c40b)
+
+| | c40b | c40n | c40n | c40b | means |
+|---|---:|---:|---:|---:|---:|
+| vser | 1,162.7 | 1,163.8 | 1,163.6 | 1,171.8 | 1,167.3 -> 1,163.7 (-0.31%) |
+
+### Code size (`nm -S`, c40b -> c40n)
+
+`ScanNode::next_stored` 25,559 -> 29,440 bytes (the begin block inlined); `ScanNode::emit` 15,760 both;
+`ScanState::open` (1,362) gone for `ScanState::pending` (616) and the begin closures; `open_scan` 21,353 -> 20,624.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c40b -> c40n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9129 -> 5.9125 (-0.01%) | 2 / 2 |
+| q02 | 1.5342 -> 1.5335 (-0.05%) | 2 / 2 |
+| q03 | 3.2203 -> 3.2206 (+0.01%) | 2 / 2 |
+| q04 | 0.9196 -> 0.9191 (-0.05%) | 2 / 2 |
+| q05 | 1.7804 -> 1.7802 (-0.01%) | 2 / 2 |
+| q06 | 2.6922 -> 2.6923 (+0.01%) | 2 / 2 |
+| q07 | 2.1669 -> 2.1669 (+0.00%) | 2 / 2 |
+| q08 | 0.9971 -> 0.9972 (+0.01%) | 2 / 2 |
+| q09 | 6.7834 -> 6.7828 (-0.01%) | 2 / 2 |
+| q10 | 4.2208 -> 4.2206 (-0.01%) | 2 / 2 |
+| q11 | 0.4762 -> 0.4766 (+0.08%) | 2 / 2 |
+| q12 | 5.7008 -> 5.7002 (-0.01%) | 2 / 2 |
+| q13 | 3.5246 -> 3.5022 (-0.63%) | 2 / 2 |
+| q14 | 0.9673 -> 0.9674 (+0.01%) | 2 / 2 |
+| q15 | 1.0541 -> 1.0542 (+0.01%) | 2 / 2 |
+| q16 | 1.9651 -> 1.9660 (+0.05%) | 2 / 2 |
+| q17 | 1.3182 -> 1.3187 (+0.03%) | 2 / 2 |
+| q18 | 13.8566 -> 13.8669 (+0.07%) | 2 / 2 |
+| q19 | 0.3583 -> 0.3586 (+0.10%) | 2 / 2 |
+| q20 | 0.5369 -> 0.5371 (+0.04%) | 2 / 2 |
+| q21 | 4.6762 -> 4.6764 (+0.01%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4454 (-0.00%) | 2 / 2 |
+| sum | 65.107 -> 65.096 (-0.02%) | |
+
+No extension AM in the 22. q13 (-0.63%) is within its spread (+0.34% in 3a's pair, -0.39% in 3-SSI's).
+
 
 ## A scan's keys are evaluated at its first read (B2, candidate 3a) (2026-12-15, agent 360)
 
@@ -11774,6 +11869,86 @@ The steps before the DELETE (copy_in, the two index builds, copy_out, insert_sel
 ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632 G) and, with the
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
+
+## A bare count over a modelled heap's displaced rows, cand/a356-26 (2026-12-16, agent 356)
+
+HANDOFF "A bare count over a modelled heap's displaced rows counts them where they lie". Plain dist:
+**h32** origin's `537f17257a`, **r65** the candidate on it (`286573c3ba`). The code handed in,
+`df6349668c` on `4167fd893d`, carries the same hunks. User instructions throughout; 4 to 7 foreign
+cores on the lanes, so throughput is not read.
+
+**The target** (agent 344's harness, `s344/bench/gq.sh`, `CHUNKS=8`; the tables `bulk` (200,000 rows)
+and `wide`, a modelled heap with displaced rows (agent 362's scout table); h32 r65 r65 h32 in each
+format; user instructions a query, M):
+
+| query | f4 h32 | f4 r65 | f4 | f5 h32 | f5 r65 | f5 |
+|---|---|---|---|---|---|---|
+| `count(*) FROM wide` | 56.196 / 56.197 | 35.755 / 35.771 | **-36.36%** | 60.576 / 60.583 | 37.531 / 37.555 | **-38.03%** |
+| `count(*) FROM bulk` | 98.768 / 98.785 | 98.767 / 98.776 | -0.01% | 99.258 / 99.273 | 99.265 / 99.300 | +0.02% |
+| `count(*), sum(id) FROM bulk WHERE a > 100` | 394.65 / 394.63 | 394.68 / 394.63 | +0.00% | 389.02 / 389.03 | 389.03 / 388.99 | -0.00% |
+| `max(b), min(b), count(*) FROM bulk WHERE c > 0.5 AND b LIKE ..` | 704.37 / 704.42 | 704.44 / 704.38 | +0.00% | 699.73 / 699.77 | 699.73 / 699.69 | -0.01% |
+| `sum(a) FROM bulk` | 315.24 / 315.26 | 315.20 / 315.22 | -0.01% | 309.91 / 309.93 | 309.90 / 309.94 | -0.00% |
+| `max(c2), min(c4), count(*) FROM wide WHERE c37 > 100 AND c2 LIKE ..` | 327.57 / 327.61 | 327.60 / 327.55 | -0.00% | 281.51 / 281.46 | 281.47 / 281.49 | -0.00% |
+| `sum(c37), count(c50) FROM wide` | 363.03 / 363.03 | 363.05 / 363.04 | +0.00% | 288.20 / 288.20 | 288.17 / 288.20 | -0.00% |
+| `sum(c37), count(c50), max(c2) FROM wide` | 387.03 / 387.05 | 387.02 / 387.02 | -0.00% | 318.57 / 318.59 | 318.56 / 318.61 | +0.00% |
+
+Format 5's wide count against format 4's: +7.8% on h32 (362's scout: +8.1%), **+5.0% on r65**. The
+reads of `wide` that make its rows (the sums, the filtered min / max) go through the same chunks and
+`DisplacedFill::fill`: level. gq has no read of every column of `wide`.
+
+**gate2 g43** (`~/.cache/a356/gate2.sh`: the 22 on lane A, `tpch/pair.sh` both orders; the bulk script
+on C; reads at 8 clients on B):
+
+| | h32 | r65 | change |
+|---|---|---|---|
+| the 22, format 4 (G, sum of the means) | 65.142 | 65.127 | -0.024% |
+| the 22, format 5 | 57.467 | 57.458 | -0.016% |
+| point select (instructions / read) | 42,009 / 41,420 | 41,345 / 41,683 | -0.48% |
+| range read, 100 rows | 489,148 / 489,697 | 489,553 / 489,742 | +0.05% |
+| range read, 1,000 rows | 3,805,081 / 3,804,171 | 3,809,213 / 3,804,092 | +0.05% |
+
+Result hashes equal on every query. Every query within ±0.16% but two in format 4, each the same way in
+both runs: **q11 +0.81%** (477.5 / 478.3 M -> 482.6 / 481.0 M) and **q13 -0.65%** (3,527 / 3,517 M ->
+3,498 / 3,499 M); in format 5 +0.14% and -0.27%. The bulk script: every step within ±0.2% in both
+formats but format 4's CREATE INDEX -0.82%.
+
+**q11 and q13 are layout.** `tpch/prof4.sh` (perf at `-c 4000003`, 10 runs, h32f4 and r65f4): no
+function the candidate changes in either profile (`DisplacedFill`, `fill_count`, `next_count`,
+`can_count`, `counts_after_lazy`, `start_parallel`, `ListFill`); totals level (q11 1,069 / 1,066
+samples in the top 70, q13 8,393 / 8,378); the moves both ways in unchanged code (q13
+`Built::int_span` -61, `joined_to` -27, `LikeSegs::matches` +38; q11 `Block::read` -11,
+`find_block` +10). `nm -S` of both binaries: of 60,737 symbols only `DisplacedFill`'s differ
+(`<DisplacedFill<TxnScan> as FillRows>::fill` 797 -> 814 bytes, its `fill_count` new); every other
+function is the same size, so q11 and q13 run the same code at moved addresses.
+
+**TPC-B-like** (agent 333's split measure, `s344/bench/tpcb.sh`; user instructions a transaction;
+h32 r65 r65 h32, each pass 8 then 32 clients):
+
+| | h32 | r65 |
+|---|---|---|
+| format 4, 8 clients | 266,816 / 271,185 | 269,837 / 272,444 |
+| format 4, 32 clients | 279,248 / 273,557 | 274,293 / 273,258 |
+| format 5, 8 clients | 271,190 / 271,720 | 276,339 / 273,236 |
+| format 5, 32 clients | 275,662 / 274,232 | 281,657 / 275,978 |
+
+Format 4 -0.09% over the four runs; format 5 +1.3%, all of it r65's first pass, which ran another plan
+mix (its `stats0`: pgbench_tellers 98,645 / 61,356 at 8 clients; pgbench_branches 73,854 / 86,148
+and tellers 6,667 / 153,334 at 32) with about twice the autovacuum's `born` (10,673 and 10,405 against 4,566
+to 6,171 in every other run); r65's second pass against h32's: +0.6%. The candidate's code isn't on
+TPC-B's path: level within the plan mix's spread (the coordinator's reading; no reruns).
+
+**Correctness:** `counts_over_displaced_rows_match_serial` (both formats); three mutants, each failing
+it on a count (`~/.cache/a356/t63b.sh`): (a) the rows passed over not taken out, (b) a key passed over
+where the snapshot doesn't read its row (the push outside the `if let` in `scan.rs`; its full read,
+asserted just before, matched serial), (c) the displaced rows never given. That the counts reach the
+rows still to take out: `~/.cache/a356/logs/lever3-deficit-evidence.txt` (prints at `fill_count`'s
+start, not for landing: 29 counts begin with all of their chunk's 13 keys still ahead, more with
+fewer). quick-check `qc44b`: switch off in two passes (489 tests; regress 51,148 / 51,150 units match,
+0 newly differing; iso 1,647 / 1,648; dump 14,609 / 0; then checked), switch on in three (553 tests in
+26 binaries; checked; crash seeds 1-3 x 2 rounds and the power cuts), the column-block crash tests
+rc=0. On the replayed code (`171c182763`, the same hunks; `~/.cache/a356/t64.sh`):
+clippy, `parallel_scan` and `big_tables`' heap-order test in both formats pass, and the three mutants
+fail as above, (b) on "rows listed, not seen".
 
 ## Numerics sized from their stored parts, cand/a356-25 (2026-12-14, agent 356)
 

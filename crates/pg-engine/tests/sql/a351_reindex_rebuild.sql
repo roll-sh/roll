@@ -43,6 +43,43 @@ SELECT min(a), max(a), count(*) FROM a351rs.t WHERE a351r_f(a) = 50;
 CREATE OR REPLACE FUNCTION a351r_f(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1 * 7; END$$;
 REINDEX INDEX CONCURRENTLY a351rs.a351rs_fx;
 SELECT min(a), max(a), count(*) FROM a351rs.t WHERE a351r_f(a) = 70;
+-- CONCURRENTLY, a valid index whose build fails leaves its copy behind, INVALID, as an
+-- INVALID one's does.
+CREATE FUNCTION a351r_g(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN $1; END$$;
+CREATE TABLE a351r_c (a int);
+INSERT INTO a351r_c SELECT g FROM generate_series(1, 100) g;
+CREATE INDEX a351r_cx ON a351r_c (a351r_g(a));
+CREATE OR REPLACE FUNCTION a351r_g(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN 100 / ($1 - 50); END$$;
+REINDEX INDEX CONCURRENTLY a351r_cx;
+SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'a351r_c'::regclass ORDER BY 1;
+DROP TABLE a351r_c;
+DROP FUNCTION a351r_g(int);
+-- A TOAST table's index is built again too: its size a fresh build's of the chunks left.
+CREATE TABLE a351r_tp (id int PRIMARY KEY, v text) WITH (autovacuum_enabled = off);
+ALTER TABLE a351r_tp ALTER COLUMN v SET STORAGE EXTERNAL;
+INSERT INTO a351r_tp SELECT g, repeat(md5(g::text), 200) FROM generate_series(1, 2000) g;
+DELETE FROM a351r_tp WHERE id % 10 <> 0;
+SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_tp';
+REINDEX TABLE a351r_tp;
+SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_tp';
+SELECT count(*), sum(length(v)), md5(string_agg(v, '' ORDER BY id)) FROM a351r_tp;
+DELETE FROM a351r_tp WHERE id % 20 <> 0;
+REINDEX TABLE CONCURRENTLY a351r_tp;
+SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_tp';
+SELECT count(*), sum(length(v)), md5(string_agg(v, '' ORDER BY id)) FROM a351r_tp;
+DROP TABLE a351r_tp;
+-- A replaced value's chunks are built into the TOAST index until they are dead, beside the
+-- new value's: here the transaction's own UPDATE's (DELETE_IN_PROGRESS).
+CREATE TABLE a351r_td (id int PRIMARY KEY, v text) WITH (autovacuum_enabled = off);
+ALTER TABLE a351r_td ALTER COLUMN v SET STORAGE EXTERNAL;
+INSERT INTO a351r_td SELECT g, repeat(md5(g::text), 200) FROM generate_series(1, 2000) g;
+BEGIN;
+UPDATE a351r_td SET v = repeat(md5((id + 1)::text), 200) WHERE id % 10 <> 0;
+REINDEX TABLE a351r_td;
+SELECT pg_relation_size(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.relname = 'a351r_td';
+ROLLBACK;
+SELECT count(*), sum(length(v)) FROM a351r_td;
+DROP TABLE a351r_td;
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 DROP SCHEMA a351rs CASCADE;
