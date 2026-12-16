@@ -798,7 +798,7 @@ fn every_tool() -> Vec<Value> {
                 "query": s("Only changesets whose message holds this (any case)"),
                 "since": int("Only changesets authored at or after this time (unix seconds)"),
                 "until": int("Only changesets authored before this time (unix seconds)"),
-                "follow": json!({ "type": "boolean", "description": "path is a file: go on past its renames (exact ones); an item it had another name in has `path`, and `cursor_path` is the name the next page goes on with (pass it as path)" }),
+                "follow": json!({ "type": "boolean", "description": "path is a file: go on past its renames (with edits too: half its lines kept); an item it had another name in has `path`, and `cursor_path` is the name the next page goes on with (pass it as path)" }),
                 "limit": int("Most entries (default 30)"),
                 "cursor": s("Continue after this changeset (from the last page)")
             }),
