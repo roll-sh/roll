@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export DOCKER_CONFIG=$tmp/auth
 mkdir -p "$DOCKER_CONFIG" "$tmp/layer/usr/local/bin" "$tmp/layer/etc"
-base=docker.io/library/alpine@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
+base=public.ecr.aws/docker/library/alpine@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
 cd "$tmp"
 crane export "$base" - | tar -xOf - etc/group >layer/etc/group
 echo 'docker:x:995:' >>layer/etc/group

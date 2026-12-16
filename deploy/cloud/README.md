@@ -2,6 +2,15 @@
 
 ## Deploy status
 
+- **Docker Hub refused the build** (2026-12-16, e654ab426 and 66c93a6a6, three runs). With the
+  fleet builder's image not in ECR 12 minutes after the push (the wait counts from the push, so a
+  run that queued behind another build had none left), the build ran on GitHub's runner, and
+  Docker Hub answered its pulls of BuildKit and the base images `429 Too Many Requests: too many
+  failed login attempts for username or IP address`. The workflow logs in to Docker Hub nowhere:
+  it's the shared runners' addresses. BuildKit (`setup-buildx-action`'s `driver-opts`), the
+  Dockerfile's base images (`RUST_IMAGE`, `NODE_IMAGE`, `DEBIAN_IMAGE`) and the fleet builder's
+  (`builder/setup.sh`, `base.sh`) now come from AWS's mirror, `public.ecr.aws`, pinned by digest
+  (#PR_NUMBER). deploy/agent's and deploy/code's Dockerfiles still name Docker Hub (not on this path).
 - **Live:** whatever `deploy/cloud/deploy.sh status` (or `curl https://api.roll.sh/v1/info`, its
   `commit` and `started_at`) says. Merges deploy on their own again since 68c117c (2026-11-28
   18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50. On 2026-12-01
