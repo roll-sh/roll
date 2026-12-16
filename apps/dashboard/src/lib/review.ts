@@ -245,7 +245,8 @@ export function endsSelection(sel: LineSelection | null, path: string, l: Line |
 }
 
 /** A selection as `L12` or `L12–L18`. */
-export const selectionLabel = (sel: Pick<LineSelection, "start" | "end">) => (sel.start === sel.end ? `L${sel.start}` : `L${sel.start}–L${sel.end}`);
+/** A selection's lines, or (line 0) the whole file. */
+export const selectionLabel = (sel: Pick<LineSelection, "start" | "end">) => (sel.end === 0 ? "the whole file" : sel.start === sel.end ? `L${sel.start}` : `L${sel.start}–L${sel.end}`);
 
 export interface DraftComment extends NewReviewComment {
   /** Local only. */
@@ -301,6 +302,8 @@ export function removeDraft(p: PendingReview, id: string): PendingReview {
 
 /** A draft for a selection: `line` is the last line, `start_line` only for ranges. */
 export function draftFor(sel: LineSelection, body: string): NewReviewComment {
+  // Line 0: the whole file.
+  if (sel.end === 0) return { path: sel.path, side: sel.side, line: 0, subject: "file", body };
   return { path: sel.path, side: sel.side, line: sel.end, ...(sel.start < sel.end ? { start_line: sel.start } : {}), body };
 }
 
