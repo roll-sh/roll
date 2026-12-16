@@ -812,6 +812,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetch_calls: 0,
             dscan: None,
             fmask: None,
+            #[cfg(debug_assertions)]
+            kept_cols: None,
             erow: Vec::new(),
             epos: 0,
             owned: false,
@@ -929,6 +931,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetch_calls: 0,
             dscan: None,
             fmask: None,
+            #[cfg(debug_assertions)]
+            kept_cols: None,
             erow: Vec::new(),
             epos: 0,
             owned: false,
@@ -1034,6 +1038,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetch_calls: 0,
             dscan: None,
             fmask: None,
+            #[cfg(debug_assertions)]
+            kept_cols: None,
             erow: Vec::new(),
             epos: 0,
             owned: false,
@@ -1217,6 +1223,8 @@ fn open_scan_as(
         fetch_calls: 0,
         dscan: None,
         fmask: None,
+        #[cfg(debug_assertions)]
+        kept_cols: None,
         erow: Vec::new(),
         epos: 0,
         owned: false,
@@ -2046,7 +2054,7 @@ fn counted_at_init(ix: &Index, quals: &[crate::sql::plan::IndexQual]) -> bool {
 
 /// The data keys of the rows a bitmap selects, each leaf's index conditions checked on
 /// the row; counted per bitmap node for EXPLAIN ANALYZE.
-fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, kept: &mut Option<KeptRows>, notes: &mut BitmapNotes, ctx: &ExecCtx) -> Result<Vec<Vec<u8>>> {
+fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut Option<KeptRows>, notes: &mut BitmapNotes, ctx: &ExecCtx) -> Result<Vec<Vec<u8>>> {
     let key = q as *const BitmapQual as usize;
     let out = match q {
         BitmapQual::Index {
@@ -2202,7 +2210,13 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, kept: &mut Option<KeptRows>, note
                 let mut fetched = match ctx.snapshot().as_deref() {
                     Some(sn) if secondary && entries.len() > 1 => {
                         let dkeys: Vec<Vec<u8>> = entries.iter().map(|(_, v)| v.to_vec()).collect();
-                        let rows = get_sorted(&ctx.txn.borrow(), &dkeys, sn, values.is_none())?;
+                        let rows = match recheck_cols(cols, qneed.as_deref(), values.is_none(), &dkeys) {
+                            Some(m) => {
+                                RECHECK_COLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                ctx.txn.borrow().get_sorted_snap_cols(&dkeys, sn, &m)?
+                            }
+                            None => get_sorted(&ctx.txn.borrow(), &dkeys, sn, values.is_none())?,
+                        };
                         Some(dkeys.into_iter().zip(rows))
                     }
                     _ => None,
@@ -2292,7 +2306,7 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, kept: &mut Option<KeptRows>, note
         BitmapQual::And(list) => {
             let mut acc: Option<Vec<Vec<u8>>> = None;
             for x in list {
-                let ks = bitmap_keys(t, x, kept, notes, ctx)?;
+                let ks = bitmap_keys(t, x, cols, kept, notes, ctx)?;
                 acc = Some(match acc {
                     None => ks,
                     Some(a) => {
@@ -2306,7 +2320,7 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, kept: &mut Option<KeptRows>, note
         BitmapQual::Or(list) => {
             let mut all = Vec::new();
             for x in list {
-                all.extend(bitmap_keys(t, x, kept, notes, ctx)?);
+                all.extend(bitmap_keys(t, x, cols, kept, notes, ctx)?);
             }
             all.sort();
             all.dedup();
@@ -2721,6 +2735,8 @@ fn dense_bitmap_scan(
         fetch_calls: 0,
         dscan: None,
         fmask: None,
+        #[cfg(debug_assertions)]
+        kept_cols: None,
         erow: Vec::new(),
         epos: 0,
         owned: false,
@@ -2811,6 +2827,35 @@ fn qual_row(t: &Table, key: &[u8], bytes: &[u8], need: Option<&[bool]>, values: 
     Ok(row)
 }
 
+/// Fetches of a bitmap's rows to check its index's quals made of some columns (`recheck_cols`;
+/// tests: that the path ran).
+#[doc(hidden)]
+pub static RECHECK_COLS: crate::counter::Counter = crate::counter::Counter::new();
+
+/// The columns `bitmap_keys`' rows fetched to check an index's quals are made of, in a store
+/// writing column blocks (storage format 5: a column block's row made of these alone, the others
+/// NULL, `Txn::get_sorted_snap_cols`): the scan's (`cols`, `read_mask`: what its readers and its
+/// filter read) and the quals'. The rows are checked, then kept for the scan (`KeptRows`), whose
+/// readers read no other column. None, whole rows: no mask (`run_bitmap`: format 4, a scan
+/// returning its rows' keys (an UPDATE's, DELETE's or MERGE's target, a locking level's), a
+/// locked one, a table storing values out of line), the rows read with their out-of-line values
+/// left for the quals (`resolved` false: `qual_row` reads them), quals reading every column, or
+/// keys not ascending (`get_sorted`'s lookups).
+fn recheck_cols(cols: Option<&[bool]>, qneed: Option<&[bool]>, resolved: bool, keys: &[Vec<u8>]) -> Option<Vec<bool>> {
+    let (cols, qneed) = (cols?, qneed?);
+    if !resolved || !keys.windows(2).all(|w| w[0] < w[1]) {
+        return None;
+    }
+    let mut m = cols.to_vec();
+    if m.len() < qneed.len() {
+        m.resize(qneed.len(), false);
+    }
+    for (m, &q) in m.iter_mut().zip(qneed) {
+        *m |= q;
+    }
+    Some(m)
+}
+
 /// The rows a bitmap index scan read to check its conditions on (a GIN, GiST, SP-GiST or
 /// BRIN index's candidates, and a btree or hash index's entries' rows: `bitmap_keys`), by data
 /// key, for the heap scan to take rather than fetch them again. Up to `KEPT_BYTES` of them; past that none are kept.
@@ -2890,14 +2935,14 @@ fn bitmap_checked<'a>(q: &'a BitmapQual, unchecked: &[usize], out: &mut Vec<&'a 
 /// is modelled), the pages they are on counted; with their rows when the bitmap
 /// index scans read each of them (`KeptRows`; only under a snapshot, which the rows read
 /// later would be read at too).
-fn bitmap_rows(s: &ScanPlan, q: &BitmapQual, notes: &mut BitmapNotes, ctx: &ExecCtx) -> Result<(Vec<Vec<u8>>, Option<Vec<bytes::Bytes>>)> {
+fn bitmap_rows(s: &ScanPlan, q: &BitmapQual, cols: Option<&[bool]>, notes: &mut BitmapNotes, ctx: &ExecCtx) -> Result<(Vec<Vec<u8>>, Option<Vec<bytes::Bytes>>)> {
     let mut kept = ctx.snapshot().is_some().then(|| KeptRows {
         rows: Default::default(),
         bytes: 0,
         over: false,
         entries: s.mark.is_none() && !ctx.instrumented(),
     });
-    let mut keys = bitmap_keys(&s.table, q, &mut kept, notes, ctx)?;
+    let mut keys = bitmap_keys(&s.table, q, cols, &mut kept, notes, ctx)?;
     // (Rows stored in heap order are in it by key already, as the bitmap's keys come:
     // looking each one's TID up is for EXPLAIN ANALYZE's pages.)
     let in_order = !ctx.instrumented() && super::sizing::heap_in_key_order(&s.table, ctx);
@@ -3301,6 +3346,11 @@ struct ScanNode {
     dscan: Option<Box<TxnScan>>,
     /// `fetch_mask`, once worked out.
     fmask: Option<Option<Arc<[bool]>>>,
+    /// The columns its bitmap's kept rows were made of at least (`run_bitmap`, `recheck_cols`):
+    /// the debug build checks, as it hands the first of them out, that every column the scan
+    /// reads then is one of them.
+    #[cfg(debug_assertions)]
+    kept_cols: Option<Arc<[bool]>>,
     /// A secondary scan's rows for the entries in `erb` (`next_secondary_ref`): where in
     /// `rb` each entry's row is (`NO_ROW`: none visible), and the next entry to hand out.
     erow: Vec<u32>,
@@ -3979,7 +4029,26 @@ impl ScanNode {
         let s: &ScanPlan = &run.src;
         let Access::Bitmap(q, _) = &s.access else { unreachable!("a bitmap scan's plan") };
         let mut notes = BitmapNotes::default();
-        let (keys, rows) = bitmap_rows(s, q, &mut notes, ctx)?;
+        // (Storage format 5: the rows its index scans fetch to check their quals, kept for it, are
+        // made of the columns it reads, `recheck_cols`. Not through `fetch_mask`, which is worked
+        // out after its filter is cut to what the bitmap left unchecked, below. The mask marks
+        // `s`'s whole filter, uncut: on a rescan, after the first loop's cut narrowed `need`, the
+        // checked conditions' columns are in it still. Not a scan returning its rows' keys (a
+        // DML target's, a locking level's: whole rows) nor a locked one, `read_mask`.)
+        let cols = (ctx.sess.db.store.colblocks() && !s.with_key)
+            .then(|| read_mask(s, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some()))
+            .flatten();
+        // (A scan returning its rows' keys writes or locks them whole: never a partial mask, whatever
+        // `need` a caller gives it. Its `need` is None today, so the gate above is defence in depth.)
+        debug_assert!(
+            !s.with_key || cols.as_deref().is_none_or(|m| m.iter().all(|&c| c)),
+            "a scan returning its rows' keys would fetch its bitmap's rows with some columns"
+        );
+        let (keys, rows) = bitmap_rows(s, q, cols.as_deref(), &mut notes, ctx)?;
+        #[cfg(debug_assertions)]
+        if rows.is_some() {
+            self.kept_cols = cols;
+        }
         let visible = notes.exact() && rows.is_none();
         // (Rows the bitmap index scans read already are taken as they are.)
         self.keys = Some(match rows {
@@ -5187,6 +5256,8 @@ impl ScanNode {
             loop {
                 while let Some((_, k, row)) = self.fetched.pop_front() {
                     if let Some(row) = row {
+                        #[cfg(debug_assertions)]
+                        self.check_kept_cols();
                         return Ok(Some((k, row)));
                     }
                 }
@@ -5891,6 +5962,17 @@ impl ScanNode {
                 ctx.sess.db.store.colblocks().then(|| read_mask(&self.plan, self.need.as_deref(), self.proj.as_deref(), other)).flatten()
             })
             .clone()
+    }
+
+    /// (Debug builds: every column the scan reads now is one its bitmap's kept rows were made of,
+    /// `kept_cols`: checked as it hands the first of them out. A masked row's other columns are
+    /// NULL, so a reader of one would read a wrong NULL.)
+    #[cfg(debug_assertions)]
+    fn check_kept_cols(&mut self) {
+        let Some(made) = self.kept_cols.take() else { return };
+        let now = read_mask(&self.plan, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some());
+        let ok = now.as_deref().is_some_and(|n| n.iter().enumerate().all(|(i, &r)| !r || made.get(i).copied().unwrap_or(false)));
+        assert!(ok, "a bitmap scan's kept rows hand out a column they weren't made of: made {made:?}, read {now:?}");
     }
 
     /// The scan's reader of its rows' out-of-line values (`toast`), made as a scan of the
@@ -8190,6 +8272,8 @@ impl Node for ScanNode {
             fetch_calls,
             dscan,
             fmask: _,
+            #[cfg(debug_assertions)]
+            kept_cols: _,
             erow,
             epos,
             owned,
@@ -9961,6 +10045,8 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, lock: Option
         fetch_calls: 0,
         dscan: None,
         fmask: None,
+        #[cfg(debug_assertions)]
+        kept_cols: None,
         erow: Vec::new(),
         epos: 0,
         owned: false,
