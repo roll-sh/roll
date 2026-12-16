@@ -1,4 +1,5 @@
 import { Check, ChevronDown } from "lucide-react";
+import { useLocation } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { codeApi, type ChangeRevision, type Compare } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
@@ -287,18 +288,22 @@ export function readPick(search: string): RevisionPick | null {
 
 /**
  * The revisions picked, kept in the address (`?revisions=2-3`): a view to share, kept on reload.
- * Read again for each pull request (`key`, its id): another one starts where its address says.
+ * Read again for each pull request (`key`, its id) and as the address moves: a link to another
+ * revision of this one shows it.
  */
 export function usePick(key: string | undefined): [RevisionPick | null, (p: RevisionPick | null) => void, boolean] {
   const [pick, setState] = useState<RevisionPick | null>(null);
   // An address's pick until it's applied (the first render has no window on the server): the
   // whole diff shown meanwhile doesn't follow the address's line link, which is the pick's.
   const [waiting, setWaiting] = useState(() => typeof window !== "undefined" && readPick(window.location.search) !== null);
+  // Read again whenever the address's query moves (a link to another revision of this same pull
+  // request, Back): the router's location, which its history keeps up to date.
+  const search = useLocation({ select: (l) => l.searchStr });
   useEffect(() => {
     if (!key) return;
     setState(readPick(window.location.search));
     setWaiting(false);
-  }, [key]);
+  }, [key, search]);
   const setPick = useCallback((p: RevisionPick | null) => {
     setState(p);
     const u = new URL(window.location.href);
