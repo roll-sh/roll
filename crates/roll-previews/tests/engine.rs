@@ -5506,6 +5506,12 @@ struct Builder {
     /// Containers made from a kept build: (the build, command).
     created: parking_lot::Mutex<Vec<(code_preview::BuildRef, String)>>,
     images: parking_lot::Mutex<Vec<code_preview::KeptBuild>>,
+    /// The cache each container made with a tree was given: (name, cache).
+    job_caches: parking_lot::Mutex<Vec<(String, Option<code_preview::Cache>)>>,
+    /// Repos' package caches kept as objects, as Fargate keeps them.
+    caches: parking_lot::Mutex<Vec<code_preview::KeptCache>>,
+    /// The caches dropped, in order.
+    dropped: parking_lot::Mutex<Vec<code_preview::Cache>>,
     /// Keeps only the working directory's files, as Fargate does (else an image, as Docker).
     tree_only: std::sync::atomic::AtomicBool,
     /// A build that succeeds can't be kept, for what it left.
@@ -5521,7 +5527,20 @@ impl code_preview::Isolation for Builder {
     }
     async fn prepare(&self, job: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
         self.prepared.lock().push((job.name.clone(), job.run.clone()));
+        self.job_caches.lock().push((job.name.clone(), job.cache.clone()));
         Ok(())
+    }
+    async fn caches(&self) -> Vec<code_preview::KeptCache> {
+        self.caches.lock().clone()
+    }
+    async fn drop_cache(&self, cache: &code_preview::Cache) {
+        self.dropped.lock().push(cache.clone());
+    }
+    async fn remove_cache(&self, id: &str) -> bool {
+        let mut caches = self.caches.lock();
+        let before = caches.len();
+        caches.retain(|c| c.id != id);
+        caches.len() < before
     }
     async fn attach(&self, _: &str, tail: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
         let code = self.build_exit.load(Ordering::SeqCst);
@@ -5598,7 +5617,7 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
         }
     });
-    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
+    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), job_caches: Default::default(), caches: Default::default(), dropped: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
     let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees), e.engine.store.clone());
     rt.attach(&e.engine);
     (rt, iso)
@@ -5732,6 +5751,77 @@ async fn only_the_builds_of_pushes_it_keeps_stay() {
     let mut revisions: Vec<String> = iso.images.lock().iter().map(|i| i.of.revision.clone()).collect();
     revisions.sort();
     assert_eq!(revisions, ["cs_8b", "cs_8c", "cs_8d", "cs_8e"], "the first head's build went with its push");
+}
+
+/// Code from outside the repo never touches the repo's package cache: a fork's jobs get a cache of
+/// their preview's own (on Docker a volume named for the repo and the preview; none where caches
+/// are kept by repo), which goes with the preview, while the repo's own code shares the repo's.
+/// A repo's volume is named for its exact name, so two repos that read the same as a label never
+/// share one; what a repo's was named before goes with the repo's cache.
+#[tokio::test]
+async fn code_from_outside_the_repo_never_gets_the_repos_package_cache() {
+    use roll_previews::ports::Apps;
+    use roll_previews::runtime::{cache_name, own_cache_name};
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_pc", 7));
+    e.code.open(ChangeInfo { trusted: false, approved: true, ..change("chg_pf", 8) });
+    e.engine.pass().await.unwrap();
+    let (ours, fork) = (e.engine.store.row_by_change("chg_pc").unwrap().unwrap(), e.engine.store.row_by_change("chg_pf").unwrap().unwrap());
+    let (rt, iso) = building(&e).await;
+    rt.wake(&ours.id, "web").await.unwrap();
+    rt.wake(&fork.id, "web").await.unwrap();
+    // Each preview's build, then its start (from the kept build: no tree, so not counted here).
+    let given: Vec<code_preview::Cache> = iso.job_caches.lock().iter().map(|(_, c)| c.clone().expect("a cache")).collect();
+    let repos = code_preview::Cache { name: cache_name("acme/web"), repo: Some("acme/web".into()) };
+    let forks = code_preview::Cache { name: own_cache_name("acme/web", &fork.id), repo: None };
+    assert_eq!(given, [repos.clone(), forks.clone()], "the repo's own code shares the repo's cache; the fork's has its preview's own");
+    // Names: readable, and exact. Another repo that reads the same as a label, and another
+    // preview of outside code, each have another volume; none is a repo's old name.
+    let digest = |name: &str, prefix: &str| name.strip_prefix(prefix).is_some_and(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(digest(&repos.name, "roll-previews-cache-acme-web-") && digest(&cache_name("acme-web"), "roll-previews-cache-acme-web-"), "{}", repos.name);
+    assert_ne!(repos.name, cache_name("acme-web"));
+    assert!(digest(&forks.name, "roll-previews-own-cache-acme-web-"), "{}", forks.name);
+    assert_ne!(forks.name, own_cache_name("acme/web", &ours.id));
+    assert_ne!(forks.name, own_cache_name("acme-web", &fork.id));
+
+    // The fork's cache goes with its preview; the repo's stays while a preview of the repo does.
+    rt.remove(&fork.id, "web").await.unwrap();
+    assert_eq!(*iso.dropped.lock(), vec![forks.clone()]);
+    // The repo's goes with its last preview's service, and what it was named before with it.
+    e.code.edit("chg_pf", |c| c.open = false);
+    e.engine.pass().await.unwrap();
+    assert!(e.engine.store.row_by_change("chg_pf").unwrap().is_none(), "the fork's preview is gone");
+    rt.remove(&ours.id, "web").await.unwrap();
+    let old = code_preview::Cache { name: "roll-previews-cache-acme-web".into(), repo: None };
+    let ours_own = code_preview::Cache { name: own_cache_name("acme/web", &ours.id), repo: None };
+    assert_eq!(*iso.dropped.lock(), vec![forks, ours_own, repos, old]);
+}
+
+/// Where repos' package caches take room of their own (the fleet) they're swept with the builds:
+/// one a newer save replaced, or whose repo no preview has a service of, goes, and what's left
+/// counts toward the same cap.
+#[tokio::test]
+async fn kept_package_caches_are_swept_with_the_builds() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_pc", 7));
+    e.code.open(change("chg_pd", 8));
+    e.engine.pass().await.unwrap();
+    let (first, second) = (e.engine.store.row_by_change("chg_pc").unwrap().unwrap(), e.engine.store.row_by_change("chg_pd").unwrap().unwrap());
+    let (rt, iso) = building(&e).await;
+    let cache = |id: &str, repo: &str, current: bool, bytes: u64| code_preview::KeptCache { id: id.into(), repo: repo.into(), current, bytes, made_ms: 0 };
+    *iso.caches.lock() = vec![cache("caches/web/1", "acme/web", false, 1), cache("caches/web/2", "acme/web", true, 1), cache("caches/gone/1", "acme/gone", true, 1)];
+    // A new build in use: the kept are weighed. The repo's newest cache stays.
+    rt.wake(&first.id, "web").await.unwrap();
+    let ids = || iso.caches.lock().iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(), ["caches/web/2"], "one a newer save replaced and one of a repo with no preview are gone");
+    // A cache past the cap (20 GiB here, builds and caches together) goes as the project's
+    // oldest kept thing would.
+    *iso.caches.lock() = vec![cache("caches/web/3", "acme/web", true, 21 << 30)];
+    rt.wake(&second.id, "web").await.unwrap();
+    assert_eq!((ids(), iso.images.lock().len()), (Vec::<String>::new(), 2), "the cache went for the cap; both builds stay");
 }
 
 /// A failed preview says how many tries failed in a row and when the next is, on the backoff:

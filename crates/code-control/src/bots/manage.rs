@@ -19,12 +19,10 @@
 //! stop: their routes take `admin_owner`, which refuses a bot.
 
 use super::api::{admin_owner, bot_or_404, member_owner};
-use super::comments::{Kept, emit_comments};
 use super::turn::{TurnRow, turn_by_id};
 use super::{BotRow, audit, bot_by_id, parse_json};
 use crate::db::now;
 use crate::model::Owner;
-use crate::webhooks::Promises;
 use crate::{Caller, Code, Error, Result, new_id};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -177,16 +175,7 @@ pub(crate) fn approval(code: &Code, a: &Acting, target: &BotRow, action: &str, t
         "data": { "for": "manage", "action": action, "bot": target.id, "body": body, "by": a.bot.id, "handles": { "bot": target.handle, "by": a.bot.handle } },
     });
     let key = format!("manage:{}:{action}:{}:{}", a.turn.id, target.id, super::exchanges::hash_of(&body.to_string()));
-    let (kept, mut promised) = code.db.sql().write(|c| -> code_sql::Result<(Vec<Kept>, Promises)> {
-        let mut p = Promises::default();
-        let kept = super::requests::open(c, &mut p, &a.turn.session, Some(&a.turn.id), "approval", Some(&a.turn.principal), &payload, None, None, &key)?;
-        Ok((kept, p))
-    })?;
-    emit_comments(code, &mut promised, kept);
-    code.push_bot_session(&a.turn.session);
-    let id: String = code.db.sql().query_row("SELECT id FROM bot_requests WHERE key = ?", [key.as_str()], |r| r.get(0))?;
-    let r = super::requests::by_id(code, &id)?.ok_or_else(|| Error::NotFound(format!("request {id}")))?;
-    Ok((axum::http::StatusCode::ACCEPTED, Json(json!({ "approval": super::requests::request_json(code, &r) }))))
+    super::requests::approval(code, &a.turn.session, &a.turn.id, &a.turn.principal, &payload, None, &key)
 }
 
 /// After a person approved a request of [`approval`]'s: the change, through its route, as them.

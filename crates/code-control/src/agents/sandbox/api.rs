@@ -1,12 +1,15 @@
 //! `/v1/code/agents/{owner}/sandboxes` (docs/code/http-api.md, "Sandboxes"): list, create, start,
-//! stop, update and delete an owner's sandboxes, and what they were charged. Every route needs
-//! `Code::manages` (the owner or admin, not its agents): sandboxes cost money.
+//! stop, update and delete an owner's sandboxes, and what they were charged. An owner's direct
+//! chat may inspect them and propose changes. Only the person can make those changes.
+
+pub(crate) mod chat;
 
 use super::reconcile::seal_scope;
 use super::store::{self, Created, NewSandbox, SandboxRow};
 use super::{BackendError, BackendState, Desired, Size};
 use crate::pricing::usd;
-use crate::agents::api::{machine_name, manageable, new_machine_token};
+use crate::agents::api::{machine_name, new_machine_token};
+use chat::Action;
 use crate::api::{Body, Q};
 use crate::{Caller, Code, Error, Result, hash_token};
 use axum::extract::{Path, State};
@@ -36,9 +39,9 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/sandboxes/{id}/update", post(update))
 }
 
-/// A sandbox as the API shows it. Its env never leaves the server, nor does where it runs (the
-/// backend) or what it costs roll: only its price.
-fn sandbox_json(code: &Code, s: &SandboxRow) -> Value {
+/// The inventory a bot in a manager's chat may inspect. Its env never leaves the server, nor
+/// does where it runs (the backend) or what it costs roll: only its price.
+fn sandbox_summary(code: &Code, s: &SandboxRow) -> Value {
     let backend = code.sandboxes.backend.as_deref();
     let update_available = backend.is_some_and(|b| s.update_available(b));
     json!({
@@ -57,13 +60,19 @@ fn sandbox_json(code: &Code, s: &SandboxRow) -> Value {
         "created_at": s.created_at,
         "updated_at": s.updated_at,
         "last_active_at": s.last_active_at,
-        "secrets_by": s.secrets_by,
-        "secrets_dropped": s.secrets_dropped,
-        "secrets_unset": s.secrets_unset,
         "project": s.project,
-        "account": s.account,
-        "plan_limit": s.plan_limit,
     })
+}
+
+/// Keep the owner's billing and secret configuration out of the inventory shared with a bot.
+fn sandbox_json(code: &Code, s: &SandboxRow) -> Value {
+    let mut v = sandbox_summary(code, s);
+    v["secrets_by"] = json!(s.secrets_by);
+    v["secrets_dropped"] = json!(s.secrets_dropped);
+    v["secrets_unset"] = json!(s.secrets_unset);
+    v["account"] = json!(s.account);
+    v["plan_limit"] = json!(s.plan_limit);
+    v
 }
 
 /// A sandbox's error as its owner reads it. The reconciler records only roll's own words (and a
@@ -121,11 +130,13 @@ fn size_json(code: &Code, size: &Size) -> Value {
 
 /// `GET …/sandboxes`: the owner's sandboxes, the sizes on offer and the limit.
 async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
-    let o = manageable(&code, &caller, &owner)?;
+    let o = chat::owner(&code, &caller, &owner)?;
     let rows = store::live(code.db.sql(), &o.id)?;
     let max = code.sandbox_max(&o.id);
+    let view = if caller.bot().is_some() { sandbox_summary } else { sandbox_json };
+    let sandboxes: Vec<Value> = rows.iter().map(|s| view(&code, s)).collect();
     Ok(Json(json!({
-        "sandboxes": rows.iter().map(|s| sandbox_json(&code, s)).collect::<Vec<_>>(),
+        "sandboxes": sandboxes,
         "sizes": code.sandboxes.sizes().iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
         "max": max,
         // roll's own (roll billing's `internal`): no limit to show, past what an owner may have of machines.
@@ -135,6 +146,16 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     })))
 }
 
+fn requested_size<'a>(code: &'a Code, value: Option<&Value>) -> Result<&'a Size> {
+    let sizes = code.sandboxes.sizes();
+    match value {
+        None | Some(Value::Null) => sizes.first(),
+        Some(Value::String(s)) => sizes.iter().find(|x| &x.name == s),
+        Some(_) => return Err(Error::Invalid("size is a string".into())),
+    }
+    .ok_or_else(|| Error::Invalid(format!("size is one of {}", sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))))
+}
+
 /// `POST …/sandboxes {name?, size?, env?, secrets?, project?, role?, color?, tags?, temporary?}`: a
 /// machine and its sandbox (with the machine's role, colour, tags and lifetime, as `PATCH
 /// …/machines/{machine}` takes them), created
@@ -142,17 +163,16 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
 /// its project's namespace (one of the owner's own), else the owner's: a 402 `spend_cap_reached`
 /// when that account's spend cap is reached.
 async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Path(owner): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
-    let o = manageable(&code, &caller, &owner)?;
+    let o = chat::owner(&code, &caller, &owner)?;
     let name = machine_name(b.get("name"), "sandbox")?;
     let cfg = &code.config.sandboxes;
-    let sizes = code.sandboxes.sizes();
-    let size = match b.get("size") {
-        None | Some(Value::Null) => sizes.first(),
-        Some(Value::String(s)) => sizes.iter().find(|x| &x.name == s),
-        Some(_) => return Err(Error::Invalid("size is a string".into())),
+    let size = requested_size(&code, b.get("size"))?.clone();
+    if let Some(bot) = caller.bot() {
+        if b.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "name" | "size"))) {
+            return Err(Error::Invalid("A bot can request a sandbox by name and size only.".into()));
+        }
+        return chat::propose(&code, bot, &o, Action::Create { name, size: size.name });
     }
-    .ok_or_else(|| Error::Invalid(format!("size is one of {}", sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))))?
-    .clone();
     let env = parse_env(b.get("env"))?;
     // The machine's role, colour, tags and lifetime, checked before anything is made.
     let mut look = serde_json::Map::new();
@@ -281,25 +301,41 @@ async fn want(code: &Code, owner_id: &str, id: &str, desired: Desired) -> Result
     code.reconcile_now(owner_id, id).await
 }
 
-async fn start(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<Json<Value>> {
-    let o = manageable(&code, &caller, &owner)?;
-    lifecycle(&code, &o.id, &id, Desired::Running).await
+async fn start(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<Response> {
+    let o = chat::owner(&code, &caller, &owner)?;
+    if let Some(bot) = caller.bot() {
+        return chat::propose(&code, bot, &o, Action::Start { id }).map(IntoResponse::into_response);
+    }
+    Ok(lifecycle(&code, &o.id, &id, Desired::Running).await?.into_response())
 }
 
-async fn stop(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<Json<Value>> {
-    let o = manageable(&code, &caller, &owner)?;
-    lifecycle(&code, &o.id, &id, Desired::Stopped).await
+async fn stop(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<Response> {
+    let o = chat::owner(&code, &caller, &owner)?;
+    if let Some(bot) = caller.bot() {
+        return chat::propose(&code, bot, &o, Action::Stop { id }).map(IntoResponse::into_response);
+    }
+    Ok(lifecycle(&code, &o.id, &id, Desired::Stopped).await?.into_response())
 }
 
 /// The owner explicitly accepts losing the running processes or sleep checkpoint. Never
 /// queue that consent for a later image. Serialize with sleep, wake and delete.
-async fn update(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<Json<Value>> {
-    let o = manageable(&code, &caller, &owner)?;
-    let lock = code.sandboxes.lock(&id);
+async fn update(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<Response> {
+    let o = chat::owner(&code, &caller, &owner)?;
+    if let Some(bot) = caller.bot() {
+        return chat::propose(&code, bot, &o, Action::Update { id }).map(IntoResponse::into_response);
+    }
+    Ok(update_image(&code, &o.id, &id, None).await?.into_response())
+}
+
+async fn update_image(code: &Code, owner_id: &str, id: &str, expected: Option<&str>) -> Result<Json<Value>> {
+    let lock = code.sandboxes.lock(id);
     let _one = lock.lock().await;
-    let mut s = find(&code, &o.id, &id)?;
+    let mut s = find(code, owner_id, id)?;
     let b = code.sandboxes.backend.as_deref().ok_or_else(|| Error::Unavailable("sandboxes aren't set up on this server".into()))?;
     let image = b.image().filter(|_| b.name() == s.backend).ok_or_else(|| Error::Conflict("This sandbox can't change images.".into()))?;
+    if expected.is_some_and(|target| target != image) {
+        return Err(Error::Conflict("A different image is now available. Ask for the update again.".into()));
+    }
     let busy = || Error::Conflict("Wait until the sandbox finishes changing state.".into());
     let backend_id = s.backend_id.as_deref().filter(|_| s.desired != Desired::Deleted).ok_or_else(busy)?;
     let failed = |e| match e {
@@ -335,8 +371,8 @@ async fn update(State(code): S, caller: Caller, Path((owner, id)): Path<(String,
     if s.image.as_ref() != Some(&actual.name) || s.image_pending() != actual.pending {
         code.save_sandbox_image(&mut s, actual).await?;
     }
-    code.kick_sandbox(&o.id, &id);
-    Ok(Json(sandbox_json(&code, &find(&code, &o.id, &id)?)))
+    code.kick_sandbox(owner_id, id);
+    Ok(Json(sandbox_json(code, &find(code, owner_id, id)?)))
 }
 
 async fn lifecycle(code: &Code, owner_id: &str, id: &str, desired: Desired) -> Result<Json<Value>> {
@@ -351,7 +387,10 @@ async fn lifecycle(code: &Code, owner_id: &str, id: &str, desired: Desired) -> R
 /// `DELETE …/sandboxes/{id}`: the backend deletes it and its data, and its machine goes. 204 once
 /// done; 202 with the sandbox (`deleting`) while the backend is still at it.
 async fn remove(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<Response> {
-    let o = manageable(&code, &caller, &owner)?;
+    let o = chat::owner(&code, &caller, &owner)?;
+    if let Some(bot) = caller.bot() {
+        return chat::propose(&code, bot, &o, Action::Delete { id }).map(IntoResponse::into_response);
+    }
     find(&code, &o.id, &id)?;
     match want(&code, &o.id, &id, Desired::Deleted).await? {
         Some(s) if s.deleted_at.is_none() => Ok((StatusCode::ACCEPTED, Json(sandbox_json(&code, &s))).into_response()),
@@ -366,7 +405,7 @@ struct MonthQuery {
 
 /// `GET …/sandboxes/usage?month=YYYY-MM`: each sandbox's time and what it's charged.
 async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<MonthQuery>) -> Result<Json<Value>> {
-    let o = manageable(&code, &caller, &owner)?;
+    let o = chat::owner(&code, &caller, &owner)?;
     let month = match q.month.as_deref() {
         Some(m) if m.len() == 7 && m.as_bytes()[4] == b'-' && m.chars().enumerate().all(|(i, c)| i == 4 || c.is_ascii_digit()) => m.to_string(),
         Some(m) => return Err(Error::Invalid(format!("month is YYYY-MM, not {m}"))),

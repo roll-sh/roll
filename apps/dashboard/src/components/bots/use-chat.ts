@@ -25,6 +25,8 @@ const mergeRequests = (a: readonly BotRequest[], b: readonly BotRequest[]) => {
   for (const r of b) {
     const seen = by.get(r.id);
     if (r.state === "open" && seen && seen.state !== "open") continue;
+    // The approval is claimed before the machine responds. Keep the final receipt over that earlier read.
+    if (seen?.answer?.sandbox && !r.answer?.sandbox) continue;
     by.set(r.id, r);
   }
   return [...by.values()].sort((x, y) => x.created_at - y.created_at);

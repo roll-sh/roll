@@ -80,7 +80,7 @@ fn strs(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn principal_of(user: &Value, realm_name: &'static str, realm_type: &'static str) -> Principal {
+pub(super) fn principal_of(user: &Value, realm_name: &'static str, realm_type: &'static str) -> Principal {
     Principal {
         username: user.get("username").map(Value::to_es_string).unwrap_or_default(),
         roles: strs(user.get("roles")),

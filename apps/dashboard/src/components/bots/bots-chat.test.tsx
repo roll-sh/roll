@@ -59,6 +59,24 @@ beforeEach(() => {
 afterEach(() => visibility("visible"));
 
 describe("a bot's one chat", () => {
+  it("applies a sandbox decision on its card and keeps the result through a late read without sending another message", async () => {
+    const r = request({
+      session: "bss_c", turn: "btn_43", kind: "approval", sandbox: "create", title: "Create sandbox docs?", body: "acme · 2 vCPU · $0.04/hour running",
+      options: [{ id: "approve", label: "Create", primary: false }, { id: "decline", label: "Decline", primary: false }],
+    });
+    const claimed = { ...r, state: "answered" as const, answer: { option: "approve", text: null } };
+    bots.chat.mockResolvedValueOnce({ ...chat(), requests: [r] }).mockResolvedValue({ ...chat(), requests: [claimed] });
+    bots.answer.mockResolvedValue({ ...claimed, answer: { ...claimed.answer, sandbox: { id: "sbx_docs", status: "creating" } } });
+    show(true);
+    await screen.findByText(r.title);
+    expect(screen.getByText(r.body)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(bots.chat).toHaveBeenCalledTimes(2));
+    expect(bots.answer).toHaveBeenCalledExactlyOnceWith("acme", r.id, { option: "approve", text: null });
+    expect(await screen.findByText(/sbx_docs.*creating/)).toBeInTheDocument();
+    expect(bots.say).not.toHaveBeenCalled();
+  });
+
   it("reads as one conversation, with a quiet line where the person started fresh", async () => {
     show();
     const items = await screen.findAllByRole("listitem");

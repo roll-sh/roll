@@ -399,7 +399,8 @@ pub async fn resolve_target(cluster: &Cluster, expr: &str, args: &WriteArgs, now
             && t.index.name != name
             && st.metadata.data_streams.get(&ds).is_some_and(|d| d.rollover_on_write)
         {
-            cluster.update(move |st| crate::api::rollover::rollover_on_write(st, &ds, now_ms)).await?;
+            // Asked for before this write, by whoever marked the stream: not this writer's change.
+            crate::xpack::security::invariant::asked_before(cluster.update(move |st| crate::api::rollover::rollover_on_write(st, &ds, now_ms))).await?;
             let st = cluster.state();
             if let Some(t) = write_index_of(&st, &name)? {
                 check_target(&st, &t, args, &name)?;
@@ -814,8 +815,9 @@ pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: cr
     let uuid = idx.uuid.clone();
     // The one change a writer under a document restriction makes to a mapping: a document
     // adds fields, as the mapping's own `dynamic` lets documents (`security::invariant`).
-    // The update is merged as the document made it: nothing here gives a field another type
-    // for such a writer (#2838's keyword did, and is withdrawn: review 3 of #2796, H1).
+    // A field restrictions name by a string of a `term` is mapped for such a writer as the
+    // index itself maps that string, whatever this document's value would make it.
+    let (update, typed) = crate::xpack::security::invariant::typed_by_its_literals(cluster, &cluster.state(), idx, update);
     crate::xpack::security::invariant::document_adds_fields(cluster.update(move |st| {
             let Some(cur) = st.metadata.indices.get(&name).cloned() else { return Err(EsError::index_not_found(&name)) };
             if cur.uuid != uuid {
@@ -832,6 +834,11 @@ pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: cr
             }
             if merged != *cur.mapping {
                 let mut ni = (*cur).clone();
+                // What a writer under a restriction typed by its own value is on record: a
+                // restriction that names it later reads nothing of it until its type is stated.
+                if let Some(by_literal) = &typed {
+                    ni.typed_by_restricted.extend(crate::xpack::security::invariant::typed_now(&cur.mapping, &merged, by_literal));
+                }
                 ni.mapping = Arc::new(merged);
                 ni.mapping_version += 1;
                 ni.version += 1;

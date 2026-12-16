@@ -44,7 +44,7 @@ function renderer(repo?: string) {
                 <tr>
                   {b.head.map((c, j) => (
                     <th key={j} style={b.align[j] ? { textAlign: b.align[j]! } : undefined}>
-                      {inline(c)}
+                      {inline(c, false, true)}
                     </th>
                   ))}
                 </tr>
@@ -54,7 +54,7 @@ function renderer(repo?: string) {
                   <tr key={r}>
                     {row.map((c, j) => (
                       <td key={j} style={b.align[j] ? { textAlign: b.align[j]! } : undefined}>
-                        {inline(c)}
+                        {inline(c, false, true)}
                       </td>
                     ))}
                   </tr>
@@ -87,29 +87,32 @@ function renderer(repo?: string) {
     }
   }
 
-  function inline(nodes: Inline[], inLink = false): ReactNode {
+  function inline(nodes: Inline[], inLink = false, inCell = false): ReactNode {
     return nodes.map((n, i) => {
       switch (n.t) {
         case "text":
           return <Fragment key={i}>{repo && !inLink ? refs(n.v, repo) : n.v}</Fragment>;
-        case "code":
-          return <code key={i}>{n.v}</code>;
+        case "code": {
+          // Prefer the breaks in a tool name to cutting a word in half. Copy still gets the original text.
+          const parts = inCell && n.v.length <= 128 && n.v.includes("_") ? n.v.split(/(?<=_)(?=[a-zA-Z0-9])/) : null;
+          return <code key={i}>{parts ? parts.map((part, j) => <Fragment key={j}>{j > 0 && <wbr />}{part}</Fragment>) : n.v}</code>;
+        }
         case "strong":
-          return <strong key={i}>{inline(n.c)}</strong>;
+          return <strong key={i}>{inline(n.c, inLink, inCell)}</strong>;
         case "em":
-          return <em key={i}>{inline(n.c)}</em>;
+          return <em key={i}>{inline(n.c, inLink, inCell)}</em>;
         case "del":
-          return <del key={i}>{inline(n.c)}</del>;
+          return <del key={i}>{inline(n.c, inLink, inCell)}</del>;
         case "link":
           return (
             <a key={i} href={n.href} target={n.href.startsWith("http") ? "_blank" : undefined} rel="noreferrer nofollow">
-              {inline(n.c, true)}
+              {inline(n.c, true, inCell)}
             </a>
           );
         case "sub":
           return (
             <sub key={i} className="text-[11px] text-subtle">
-              {inline(n.c)}
+              {inline(n.c, inLink, inCell)}
             </sub>
           );
         case "br":

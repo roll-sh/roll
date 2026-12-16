@@ -732,6 +732,7 @@ async fn a_bot_is_refused_what_only_people_do() {
         ("POST", format!("{change}/enqueue"), json!({}), "bot_land"),
         ("PATCH", format!("{change}/enqueue"), json!({ "lane": "urgent" }), "bot_land"),
         ("POST", format!("{change}/approve-run"), json!({}), "bot_approve"),
+        ("POST", format!("{change}/reopen"), json!({}), "person_reopen"),
         ("POST", format!("{change}/reviews"), json!({ "verdict": "approve" }), "bot_approve"),
         ("POST", w.path("pub", &format!("{R}/releases")), json!({ "tag": "v9.9.9" }), "bot_release"),
         ("PATCH", w.path("pub", &format!("{R}/releases/rel_x")), json!({ "draft": false }), "bot_release"),
@@ -1080,6 +1081,8 @@ async fn agents_routes_follow_the_auth_matrix() {
     // reaches past a thread's own work, or raises its mode, is the owner's (agents/policy.rs).
     let cmd = |c: Value| json!({ "id": "c2", "command": c });
     let agents_drive = [
+        // Omitting the mode selects auto_edit for an agent. The explicit higher mode stays owner's only.
+        json!({ "type": "thread.create", "project": "prj_1", "provider": "codex" }),
         json!({ "type": "thread.create", "project": "prj_1", "provider": "codex", "runtime_mode": "auto_edit" }),
         json!({ "type": "thread.configure", "thread": "thr_1", "runtime_mode": "ask" }),
         json!({ "type": "thread.fork", "thread": "thr_1" }),
@@ -1093,7 +1096,7 @@ async fn agents_routes_follow_the_auth_matrix() {
         json!({ "type": "diff.get", "thread": "thr_1" }),
     ];
     let owners_only = [
-        json!({ "type": "thread.create", "project": "prj_1", "provider": "codex" }),
+        json!({ "type": "thread.create", "project": "prj_1", "provider": "codex", "runtime_mode": "full_access" }),
         json!({ "type": "thread.configure", "thread": "thr_1", "runtime_mode": "full_access" }),
         json!({ "type": "thread.delete", "thread": "thr_1" }),
         json!({ "type": "thread.change_ended", "thread": "thr_1", "landed": true }),

@@ -14,12 +14,18 @@ use code_sql::{OptionalExtension, params};
 const WALK: usize = 500;
 
 impl BotCaller {
+    /// A manager works directly for a person in chat. Leading a goal, routine work
+    /// and standing agent credentials retain the planning-only grant.
+    pub(crate) fn planning_only(&self) -> bool {
+        self.bot.can_lead && self.chat.is_none()
+    }
+
     /// Whether this bot may push `refname` in `r` (§4.2): a branch of its own
     /// (`refs/heads/bot/<handle>/…`), or the branch of the change its turn was asked on, when that
     /// change is in `r` and its branch isn't the default branch. Never a tag, a delete's
     /// `refs/land/…` or anything else.
     pub fn may_push(&self, code: &Code, r: &RepoRow, refname: &str) -> bool {
-        if self.bot.can_lead {
+        if self.planning_only() {
             return false;
         }
         let Some(branch) = refname.strip_prefix("refs/heads/") else { return false };
@@ -62,11 +68,20 @@ impl Code {
         }
     }
 
-    /// `403 lead_no_code`: a lead writes no code (§7.5): no change, no clone, no publish, no
+    /// `403 person_reopen`: reopening is a person's call (a closed pull request may be one a person
+    /// turned down): no bot, no agent's token. An agent makes a new change instead.
+    pub(crate) fn refuse_agent_reopen(caller: &Caller) -> Result<()> {
+        if caller.bot().is_some() || caller.agent().is_some() {
+            return Err(Error::Coded(403, "person_reopen", "A person reopens a pull request: an agent makes a new one.".into()));
+        }
+        Ok(())
+    }
+
+    /// `403 lead_no_code`: a planning turn writes no code (§7.5): no change, no clone, no publish, no
     /// git grant. Enforced here and in [`BotCaller::may_push`], not by its prompt.
     pub(crate) fn refuse_lead_code(caller: &Caller) -> Result<()> {
         match caller.bot() {
-            Some(b) if b.bot.can_lead => Err(Error::Coded(403, "lead_no_code", format!("@{} leads: it plans and hands out work, and writes no code.", b.bot.handle))),
+            Some(b) if b.planning_only() => Err(Error::Coded(403, "lead_no_code", format!("Ask @{} directly in your signed-in chat to write code. It only plans and delegates here.", b.bot.handle))),
             _ => Ok(()),
         }
     }

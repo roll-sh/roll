@@ -57,10 +57,6 @@ POST /v1/code/agents/{owner}/lookup/{source}/{kind}                             
 POST /v1/code/agents/{owner}/machines                                           a machine joins with `roll agent up` (device login)
 DELETE /v1/code/agents/{owner}/machines/{machine}                               a person's: removing a machine ends its link
 PATCH /v1/code/agents/{owner}/machines/{machine}                                a person's: naming a machine, its role, colour, tags and lifetime (a lifetime deletes a sandbox)
-POST /v1/code/agents/{owner}/sandboxes                                          a person's: a sandbox is a machine billed while it runs
-DELETE /v1/code/agents/{owner}/sandboxes/{id}                                   a person's: a sandbox's disk goes with it
-POST /v1/code/agents/{owner}/sandboxes/{id}/start                               a person's: a sandbox is a machine billed while it runs
-POST /v1/code/agents/{owner}/sandboxes/{id}/update                              a person's decision to discard running processes or a sleep checkpoint
 GET /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 PUT /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 GET /v1/code/agents/{owner}/shares                                              a credential: a share link reads the thread without signing in
@@ -175,8 +171,9 @@ GET /v1/code/review-apps/{id}/deliveries                                        
 POST /v1/code/review-apps/{id}/deliveries/{did}/redeliver                       an admin's: review apps hold an rla_ token
 POST /v1/code/review-apps/{id}/rotate                                           a credential: the new token is answered once
 GET /v1/code/threads/{id}                                                       get_change answers a change's threads in full
+PATCH /v1/code/threads/{id}/comments/{cid}                                      a person's own words, edited from the page (an agent replies instead)
+DELETE /v1/code/threads/{id}/comments/{cid}                                     a person's own words, or an admin's call, from the page
 GET /v1/code/agents/{owner}/bots/{handle}                                       list_bots answers each bot in full
-GET /v1/code/agents/{owner}/bots/{handle}/access                                the dashboard's bot settings: what a bot may reach
 GET /v1/code/agents/{owner}/bots/{handle}/instructions                          the dashboard's bot settings: the prompt reads them for the bot
 GET /v1/code/agents/{owner}/bots/{handle}/instructions/{rev}                    the dashboard's revision diff
 GET /v1/code/agents/{owner}/bots/{handle}/memory                                the prompt carries what a turn loads; the list is the dashboard's
