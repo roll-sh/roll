@@ -97,18 +97,17 @@ and a pass-through leaf whose bare name the restriction names.
   names match the index, its data stream or an alias of either; the filters of its aliases;
   and whatever restricts the request's own callers. A writer is refused for another reader's
   restriction as for its own.
-- **The one type a literal says.** A name every restriction uses only as a string of a
-  `term` or `terms` is mapped as a plain `keyword` (no parameter, no multi-field), whatever
-  the document's value would have made it, and that one mapping passes. The string says the
-  field is compared whole, a `keyword` compares it whole whoever writes first, and it refuses
-  no later value. This is what Elasticsearch's shared index needs (its role queries are
-  `term` on the stamped field), and **it is the visible difference**: the field is `keyword`
-  where Elasticsearch maps `text` with a `keyword` sub-field, when the first writer is under
-  a restriction. Not on an index with an `ignore_above` of its own (a logs index): a long
-  value would be dropped there, so the document is refused as any other. And not for a
-  sub-field: a restriction on `owner.keyword` names a field that only `owner`'s own mapping
-  makes, as `text`, so the document that would map `owner` is refused. A role written for a
-  shared index names the field itself, or its operator maps it.
+- **No exception, for now.** #2838 let one case through: a name every restriction uses only
+  as a string of a `term` or `terms` was mapped as a plain `keyword` when a restricted
+  writer's document mapped it. That made the first writer choose the type after all
+  (`keyword` when it wrote first, `text` or the operator's dynamic template when the
+  operator did), so `must_not term cls secret` read `"top secret"` and `"Secret"` where it
+  hides them after an operator's first document (review 3 of #2796, H1; Elasticsearch
+  doesn't leak there). **The exception is withdrawn until its replacement lands**
+  (`fix/search-dls-pin-as-index-maps`: the field mapped as the index's own dynamic rules map
+  the restriction's literal). Until then Elasticsearch's shared-index pattern, whose
+  readers' own first documents map the stamped field, is refused on roll: its operator maps
+  the field the role queries name, or sends the first document.
 
 A writer that reads every document maps any field as its value says, as before. An operator
 maps the fields a restriction names, and nothing here is in their way.
@@ -299,8 +298,9 @@ lifecycle; a role that restricts gets alone; the chain (a job's owner changing t
 itself, a spawned task, an operator's request inside a restricted owner's job); an alias's
 routing, and a rollover carrying it; a bulk and a by-query on a multi-threaded runtime;
 `a_field_a_restriction_names_gets_no_type_from_a_restricted_writer` (each shape of the table
-above, what names every field, the `keyword` a string `term` gets, a restriction kept in
-another role, an API key and an alias, and the shared index); and
+above, what names every field, a string `term`'s field refused like any other, a
+restriction kept in another role, an API key and an alias, and the shared index once its
+operator maps the stamped field); and
 `a_restriction_matches_nothing_on_a_field_it_cannot_read_as_written` (the shapes again, with
 the operator sending the first document, then the fail-closed rules one by one, by a search
 and by a k-NN search).
@@ -323,8 +323,8 @@ document restriction. A caller that reads every document does all of it as befor
   refused and nothing is indexed; in a bulk, that item. A document that only adds fields is
   written as before.
 - **A document that maps a field a restriction reaching the index names**, the writer's own
-  restriction or another reader's: refused the same way, unless every restriction names the
-  field only as a string of a `term` or `terms`, where it is mapped as a `keyword`. On an
+  restriction or another reader's: refused the same way (the stamped field of a shared
+  index too, until the exception's replacement lands). On an
   index a restriction with a `query_string`, `kql`, `multi_match` or script query reaches, a
   document that maps any new field. The operator maps those fields, or sends the first
   document.

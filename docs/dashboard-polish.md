@@ -2687,6 +2687,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   them beside each message. The first revision is the author's (the pull request's), and the
   server's own pushes (a mirror's, applied suggestions as the server) name nobody.
 
+## Who ended a pull request (#2853)
+
+- A change keeps who closed or landed it by hand (`ended_by`, the person's owner id beside
+  `ended_at`; none for an agent, the queue or the server), read as their name now: the timeline
+  reads "ada closed this" and "ada landed it as cs_…".
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2696,8 +2702,7 @@ Ranked by what a person notices first. The top item is in progress.
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
 2. **The thirtieth review's rest** (#2816-#2835): a
-   pick of a revision older than the first hundred is cleared rather than read; the timeline names nobody
-   on a close (the change keeps no closer); notebooks over 2 MB read "too large", and markdown cells lack images and math;
+   pick of a revision older than the first hundred is cleared rather than read;  notebooks over 2 MB read "too large", and markdown cells lack images and math;
    blame shows no message on a one-line run; a slash branch past four segments isn't found.
 3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:

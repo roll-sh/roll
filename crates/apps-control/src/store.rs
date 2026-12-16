@@ -2206,6 +2206,12 @@ impl Store {
         db.add_column("query_results", "version", "INTEGER")?;
         // When the result a link's last read answered stale was read (none: its last read was fresh).
         db.add_column("query_links", "stale_from", "INTEGER")?;
+        // Where a saved query, its versions and kept results, and a person's history run
+        // (`data_source.rs`): `template`, or `pg:<ref>` for a linked roll Postgres. Rows from before
+        // are the template's.
+        for t in ["saved_queries", "saved_query_versions", "query_results", "query_history"] {
+            db.add_column(t, "source", "TEXT NOT NULL DEFAULT 'template'")?;
+        }
         db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
         db.migrate("apps:events_project", |c| {
             c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;

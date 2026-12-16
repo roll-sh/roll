@@ -21,9 +21,13 @@ export function firstRows(template: ServiceTemplate, t: TemplateTable): string {
   return JSON.stringify({ find: t.name, database: t.database, limit: FIRST });
 }
 
-/** What running the box asks for: the saved query it holds by its id (audited as that one), or its text. */
-export function askFor(query: string, saved: SavedQuery | null | undefined): QueryAsk {
-  return saved && saved.query === query ? { saved: saved.id } : { query };
+/** Where a read runs: the template database (none) or a roll Postgres the service links (`pg:<ref>`). */
+export type QuerySource = `pg:${string}` | undefined;
+
+/** What running the box asks for: the saved query it holds by its id (audited as that one), or its text, on `source`. */
+export function askFor(query: string, saved: SavedQuery | null | undefined, source?: QuerySource): QueryAsk {
+  const ask: QueryAsk = saved && saved.query === query ? { saved: saved.id } : { query };
+  return source ? { ...ask, source } : ask;
 }
 
 /** A value as the table shows it: MySQL's strings as they are, MongoDB's others as JSON; null is null. */
@@ -45,7 +49,7 @@ export interface LinkedPg {
 export function DataTab({ service, env, template, postgres = [] }: { service: string; env: string; template?: ServiceTemplate; postgres?: readonly LinkedPg[] }) {
   return (
     <div className="space-y-4">
-      {postgres.length > 0 && <LinkedPostgres links={postgres} />}
+      {postgres.length > 0 && <LinkedPostgres service={service} env={env} links={postgres} />}
       {template && <TemplateData service={service} env={env} template={template} />}
     </div>
   );
@@ -58,30 +62,28 @@ export function reachedBranch(project: Project, link: LinkedPg): Branch | null {
 
 /**
  * The service's linked roll Postgres databases, one row each: its name and branch, "Open in
- * Postgres" (the console, on that branch) and "Query (read-only)", which runs through roll
- * postgres' own query route with `read_only` (a role that can only read, at `read` on the
- * endpoint), as the viewer: never roll apps' runner. A database the viewer can't read keeps only
- * its link out.
+ * Postgres" (the console, on that branch) and "Query (read-only)": the template's box (saved
+ * queries, links, history, downloads) on `pg:<ref>`, which roll apps runs through roll postgres'
+ * own query route with `read_only` (a role that can only read, at `read` on the endpoint), as the
+ * viewer. A database the viewer can't read keeps only its link out.
  */
-function LinkedPostgres({ links }: { links: readonly LinkedPg[] }) {
+function LinkedPostgres({ service, env, links }: { service: string; env: string; links: readonly LinkedPg[] }) {
   return (
     <Panel title="Postgres" aside={<span className="text-[12px] text-muted">Linked roll Postgres: its rows are in its console</span>}>
       <ul className="divide-y divide-line">
         {links.map((l) => (
-          <PgRow key={l.ref} link={l} />
+          <PgRow key={l.ref} service={service} env={env} link={l} />
         ))}
       </ul>
     </Panel>
   );
 }
 
-function PgRow({ link }: { link: LinkedPg }) {
+function PgRow({ service, env, link }: { service: string; env: string; link: LinkedPg }) {
   const [project, setProject] = useState<Project | null | "unread">(null);
   const [open, setOpen] = useState(false);
-  const [sql, setSql] = useState("");
-  const [answer, setAnswer] = useState<Shown | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [running, setRunning] = useState(false);
+  const source: QuerySource = `pg:${link.ref}`;
+  const q = useQueries(service, env, source, open);
   useEffect(() => {
     pgApi.project(link.ref).then(setProject, () => setProject("unread"));
   }, [link.ref]);
@@ -89,20 +91,8 @@ function PgRow({ link }: { link: LinkedPg }) {
   const branch = p ? reachedBranch(p, link) : null;
   const href = `/dashboard/databases?project=${encodeURIComponent(link.ref)}${branch ? `&branch=${encodeURIComponent(branch.id)}` : ""}`;
   const ep = branch?.endpoint ?? null;
-  const run = async () => {
-    if (!ep || running || !sql.trim()) return;
-    setRunning(true);
-    setError(null);
-    try {
-      const out = await pgApi.query(ep.id, sql, { read_only: true });
-      const last = out.results.findLast((r) => r.columns.length > 0);
-      setAnswer({ columns: last?.columns ?? [], rows: last?.rows ?? [], cut: null, limit: last?.rows.length ?? 0, took_ms: out.took_ms });
-    } catch (e) {
-      setAnswer(null);
-      setError(message(e));
-    } finally {
-      setRunning(false);
-    }
+  const runBox = () => {
+    if (q.query.trim()) void q.run(askFor(q.query, q.chosen, source), MOST);
   };
   return (
     <li className="px-5 py-3">
@@ -127,52 +117,51 @@ function PgRow({ link }: { link: LinkedPg }) {
         </span>
       </div>
       {open && ep && (
-        <form
-          className="mt-3 space-y-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void run();
-          }}
-        >
-          <textarea
-            className={`${input} min-h-20 w-full resize-y font-mono text-[12.5px]`}
-            value={sql}
-            onChange={(e) => setSql(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                void run();
-              }
-            }}
-            placeholder="SELECT * FROM users LIMIT 10"
-            spellCheck={false}
-            aria-label={`Query ${p?.name ?? link.ref}`}
-          />
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="mr-auto text-[12px] text-subtle">As a role that can only read: Postgres refuses a write. It wakes the branch&apos;s compute if it&apos;s asleep.</span>
-            <button type="submit" className={primary} disabled={running || !sql.trim()}>
-              <Play className="size-3.5" strokeWidth={1.5} /> {running ? "Running…" : "Run"}
-            </button>
+        <div className="mt-3 grid gap-4 lg:grid-cols-[15rem_minmax(0,1fr)]">
+          <div className={`${panel} self-start py-1 empty:hidden`}>
+            <SavedList q={q} service={service} env={env} source={source} />
+            <RecentList q={q} service={service} env={env} source={source} />
           </div>
-          {error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{error}</p>}
-          {answer && <Rows answer={answer} />}
-        </form>
+          <div className="min-w-0 space-y-2 lg:col-start-2">
+            <form
+              className="space-y-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                runBox();
+              }}
+            >
+              <textarea
+                className={`${input} min-h-20 w-full resize-y font-mono text-[12.5px]`}
+                value={q.query}
+                onChange={(e) => q.setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    runBox();
+                  }
+                }}
+                placeholder="SELECT * FROM users LIMIT 10"
+                spellCheck={false}
+                aria-label={`Query ${p?.name ?? link.ref}`}
+              />
+              <QueryActions q={q} hint="As a role that can only read: Postgres refuses a write. It wakes the branch's compute if it's asleep." />
+            </form>
+            {q.error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{q.error}</p>}
+            {q.answer && <Rows answer={q.answer} />}
+          </div>
+        </div>
       )}
     </li>
   );
 }
 
 /**
- * A template database's rows without a client (Railway's Data tab, Heroku's Dataclips): its tables
- * or collections, each opening on its first rows, and a box for one read of your own. RabbitMQ
- * lists its queues. Every read runs in the live instance, woken for it as a shell's is, and says so.
- * "Recent" is the viewer's own last runs there (none for a token of no one's).
+ * The query box's state, shared by a template's and a linked Postgres' (`source`): its text, the
+ * answer, the saved queries there and the one the box was loaded from, the viewer's own recent
+ * runs, and what each button does. Saved and recent are read once `enabled`.
  */
-function TemplateData({ service, env, template }: { service: string; env: string; template: ServiceTemplate }) {
-  const [tables, setTables] = useState<{ list: TemplateTable[]; cut: boolean } | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
+function useQueries(service: string, env: string, source: QuerySource, enabled: boolean) {
   const [query, setQuery] = useState("");
-  const [opened, setOpened] = useState<string | null>(null);
   const [answer, setAnswer] = useState<TemplateQuery | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
@@ -184,25 +173,15 @@ function TemplateData({ service, env, template }: { service: string; env: string
   const [deleting, setDeleting] = useState<string | null>(null);
   // The viewer's own recent runs; null when they keep none (a token of no one's).
   const [recent, setRecent] = useState<QueryRun[] | null>(null);
-  const reread = () => appsApi.queryHistory(service, env).then(setRecent, () => setRecent(null));
+  const reread = () => appsApi.queryHistory(service, env, source).then(setRecent, () => setRecent(null));
   // Only the last read's answer shows (one table opened after another).
   const last = useRef(0);
-  const chosen = saved.find((q) => q.id === current);
-  const readTables = () =>
-    appsApi.templateTables(service, env).then(
-      (t) => {
-        setTables({ list: t.tables, cut: t.cut });
-        setFailed(null);
-      },
-      (e: unknown) => setFailed(message(e)),
-    );
+  const chosen = saved.find((x) => x.id === current);
   useEffect(() => {
-    void readTables();
-    if (template !== "rabbitmq") {
-      appsApi.savedQueries(service, env).then(setSaved, () => setSaved([]));
-      void reread();
-    }
-  }, [service, env]);
+    if (!enabled) return;
+    appsApi.savedQueries(service, env, source).then(setSaved, () => setSaved([]));
+    void reread();
+  }, [service, env, source, enabled]);
   const act = async (f: () => Promise<unknown>) => {
     setError(null);
     try {
@@ -217,12 +196,12 @@ function TemplateData({ service, env, template }: { service: string; env: string
     if (!n) return;
     await act(async () => {
       if (id) {
-        const q = await appsApi.changeQuery(service, env, id, { name: n });
-        setSaved((l) => l.map((x) => (x.id === q.id ? q : x)));
+        const x = await appsApi.changeQuery(service, env, id, { name: n });
+        setSaved((l) => l.map((y) => (y.id === x.id ? x : y)));
       } else {
-        const q = await appsApi.saveQuery(service, env, n, query);
-        setSaved((l) => [...l, q].sort((a, b) => a.name.localeCompare(b.name)));
-        setCurrent(q.id);
+        const x = await appsApi.saveQuery(service, env, n, query, source);
+        setSaved((l) => [...l, x].sort((a, b) => a.name.localeCompare(b.name)));
+        setCurrent(x.id);
       }
       setNaming(null);
     });
@@ -233,12 +212,12 @@ function TemplateData({ service, env, template }: { service: string; env: string
   const update = () =>
     act(async () => {
       if (!chosen) return;
-      const q = await appsApi.changeQuery(service, env, chosen.id, { query });
-      setSaved((l) => l.map((x) => (x.id === q.id ? q : x)));
+      const x = await appsApi.changeQuery(service, env, chosen.id, { query });
+      setSaved((l) => l.map((y) => (y.id === x.id ? x : y)));
     });
   const download = (format: "csv" | "json") =>
     act(async () => {
-      const blob = await appsApi.downloadQuery(service, env, askFor(query, chosen), format);
+      const blob = await appsApi.downloadQuery(service, env, askFor(query, chosen, source), format);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -264,19 +243,189 @@ function TemplateData({ service, env, template }: { service: string; env: string
       void reread();
     }
   };
-  /** A recent run's text in the box (not run), or named to keep it as a saved query. */
+  return { query, setQuery, answer, error, running, saved, setSaved, current, setCurrent, naming, setNaming, deleting, setDeleting, recent, setRecent, chosen, edited, act, name, update, download, run };
+}
+
+type Queries = ReturnType<typeof useQueries>;
+
+/** A box's saved queries: a click loads one and runs it by its id; rename, delete, its history and its links beside the loaded one. */
+function SavedList({ q, service, env, source }: { q: Queries; service: string; env: string; source: QuerySource }) {
+  if (q.saved.length === 0) return null;
+  return (
+    <div className="border-t border-line py-1 first:border-t-0">
+      <p className="px-5 pb-1 pt-2 text-[11px] text-subtle">Saved</p>
+      <ul>
+        {q.saved.map((x) => (
+          <li key={x.id} className="group flex flex-wrap items-center gap-1 pr-3">
+            <button
+              type="button"
+              onClick={() => {
+                q.setCurrent(x.id);
+                q.setQuery(x.query);
+                void q.run(askFor(x.query, x, source), MOST);
+              }}
+              aria-current={q.current === x.id ? "true" : undefined}
+              className={`min-w-0 flex-1 truncate px-5 py-1.5 text-left text-[13px] transition-colors ${q.current === x.id ? "text-fg" : "text-muted hover:text-fg"}`}
+            >
+              {x.name}
+            </button>
+            <button type="button" aria-label={`Rename ${x.name}`} onClick={() => q.setNaming({ id: x.id, name: x.name })} className="text-subtle opacity-0 transition hover:text-fg focus:opacity-100 group-hover:opacity-100">
+              <Pencil className="size-3.5" strokeWidth={1.5} />
+            </button>
+            <button
+              type="button"
+              aria-label={q.deleting === x.id ? `Delete ${x.name} for good` : `Delete ${x.name}`}
+              onClick={() =>
+                q.deleting === x.id
+                  ? void q.act(async () => {
+                      await appsApi.deleteQuery(service, env, x.id);
+                      q.setSaved((l) => l.filter((y) => y.id !== x.id));
+                      if (q.current === x.id) q.setCurrent(null);
+                    })
+                  : q.setDeleting(x.id)
+              }
+              onBlur={() => q.setDeleting(null)}
+              className={`transition ${q.deleting === x.id ? "text-danger" : "text-subtle opacity-0 hover:text-fg focus:opacity-100 group-hover:opacity-100"}`}
+            >
+              <Trash2 className="size-3.5" strokeWidth={1.5} />
+            </button>
+            {q.current === x.id && x.version > 1 && (
+              <History
+                service={service}
+                env={env}
+                saved={x}
+                onRestored={(r) => {
+                  q.setSaved((l) => l.map((y) => (y.id === r.id ? r : y)));
+                  q.setQuery(r.query);
+                }}
+              />
+            )}
+            {q.current === x.id && <Links service={service} env={env} saved={x.id} />}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** The viewer's own recent runs on a box's source: a click loads one's text (not run), its save button names it. */
+function RecentList({ q, service, env, source }: { q: Queries; service: string; env: string; source: QuerySource }) {
+  if (!q.recent || q.recent.length === 0) return null;
   const load = (r: QueryRun, keep: boolean) => {
-    setCurrent(null);
-    setOpened(null);
-    setQuery(r.query);
-    if (keep) setNaming({ id: null, name: "" });
+    q.setCurrent(null);
+    q.setQuery(r.query);
+    if (keep) q.setNaming({ id: null, name: "" });
   };
+  return (
+    <div className="border-t border-line py-1 first:border-t-0">
+      <div className="flex items-baseline px-5 pb-1 pt-2 text-[11px] text-subtle">
+        <p>Recent</p>
+        <SureButton className="ml-auto hover:text-fg" title="Your own runs here: no one else sees them" sure="Clear yours?" onSure={() => void q.act(async () => {
+          await appsApi.clearQueryHistory(service, env, source);
+          q.setRecent([]);
+        })}>
+          Clear
+        </SureButton>
+      </div>
+      <ul className="max-h-64 overflow-y-auto">
+        {q.recent.map((r) => (
+          <li key={r.id} className="group flex items-center gap-1 pr-3">
+            <button type="button" title={r.query} onClick={() => load(r, false)} className="min-w-0 flex-1 px-5 py-1 text-left text-muted transition-colors hover:text-fg">
+              <span className="block truncate font-mono text-[12px]">{r.query.replace(/\s+/g, " ")}</span>
+              <span className="block text-[11px] tabular-nums text-subtle">
+                {clock(r.at, true)} · {r.failed ? <span className="text-danger">failed</span> : `${r.rows} ${r.rows === 1 ? "row" : "rows"}`} · {r.took_ms} ms
+              </span>
+            </button>
+            <button type="button" aria-label="Save as a saved query" title="Save as a saved query" onClick={() => load(r, true)} className="text-subtle opacity-0 transition hover:text-fg focus:opacity-100 group-hover:opacity-100">
+              <Save className="size-3.5" strokeWidth={1.5} />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Under a box: what it runs as (`hint`), naming it to save, Update or Save as… once edited, the downloads, and Run. */
+function QueryActions({ q, hint }: { q: Queries; hint: string }) {
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      <span className="mr-auto text-[12px] text-subtle">{hint}</span>
+      {q.naming ? (
+        <>
+          <input
+            autoFocus
+            className={`${input} w-48 py-1 text-[12px]`}
+            value={q.naming.name}
+            onChange={(e) => q.setNaming({ ...q.naming!, name: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void q.name();
+              } else if (e.key === "Escape") q.setNaming(null);
+            }}
+            placeholder="Its name"
+            aria-label={q.naming.id ? "New name" : "Name"}
+            maxLength={100}
+          />
+          <button type="button" className={btn} disabled={!q.naming.name.trim()} onClick={() => void q.name()}>
+            {q.naming.id ? "Rename" : "Save"}
+          </button>
+        </>
+      ) : (
+        <>
+          {q.edited && (
+            <button type="button" className={btn} onClick={() => void q.update()} title={`Keep this text as ${q.chosen?.name ?? "it"}: its links run it from now on`}>
+              <Save className="size-3.5" strokeWidth={1.5} /> Update
+            </button>
+          )}
+          <button type="button" className={btn} disabled={!q.query.trim() || (!!q.chosen && !q.edited)} onClick={() => q.setNaming({ id: null, name: "" })}>
+            <Save className="size-3.5" strokeWidth={1.5} /> {q.edited ? "Save as…" : "Save"}
+          </button>
+        </>
+      )}
+      {(["csv", "json"] as const).map((f) => (
+        <button key={f} type="button" className={btn} disabled={!q.query.trim()} onClick={() => void q.download(f)} aria-label={`Download as ${f.toUpperCase()}`}>
+          <Download className="size-3.5" strokeWidth={1.5} /> {f.toUpperCase()}
+        </button>
+      ))}
+      <button type="submit" className={primary} disabled={q.running || !q.query.trim()}>
+        <Play className="size-3.5" strokeWidth={1.5} /> {q.running ? "Running…" : "Run"}
+      </button>
+    </div>
+  );
+}
+
+/**
+ * A template database's rows without a client (Railway's Data tab, Heroku's Dataclips): its tables
+ * or collections, each opening on its first rows, and a box for one read of your own. RabbitMQ
+ * lists its queues. Every read runs in the live instance, woken for it as a shell's is, and says so.
+ * "Recent" is the viewer's own last runs there (none for a token of no one's).
+ */
+function TemplateData({ service, env, template }: { service: string; env: string; template: ServiceTemplate }) {
+  const [tables, setTables] = useState<{ list: TemplateTable[]; cut: boolean } | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  // The table opened, while the box still holds what opening it put there.
+  const [opened, setOpened] = useState<{ key: string; text: string } | null>(null);
+  const q = useQueries(service, env, undefined, template !== "rabbitmq");
+  const isOpen = (key: string) => opened?.key === key && opened.text === q.query;
+  const readTables = () =>
+    appsApi.templateTables(service, env).then(
+      (t) => {
+        setTables({ list: t.tables, cut: t.cut });
+        setFailed(null);
+      },
+      (e: unknown) => setFailed(message(e)),
+    );
+  useEffect(() => {
+    void readTables();
+  }, [service, env]);
   const open = (t: TemplateTable) => {
-    const q = firstRows(template, t);
-    setOpened(`${t.database}/${t.name}`);
-    setCurrent(null);
-    setQuery(q);
-    void run({ query: q }, FIRST);
+    const text = firstRows(template, t);
+    setOpened({ key: `${t.database}/${t.name}`, text });
+    q.setCurrent(null);
+    q.setQuery(text);
+    void q.run({ query: text }, FIRST);
   };
   const several = new Set(tables?.list.map((t) => t.database)).size > 1;
   const what = template === "mysql" ? "Tables" : template === "mongodb" ? "Collections" : "Queues";
@@ -319,8 +468,8 @@ function TemplateData({ service, env, template }: { service: string; env: string
                   <button
                     type="button"
                     onClick={() => open(t)}
-                    aria-current={opened === key ? "true" : undefined}
-                    className={`flex w-full items-baseline gap-2 px-5 py-1.5 text-left text-[13px] transition-colors ${opened === key ? "text-fg" : "text-muted hover:text-fg"}`}
+                    aria-current={isOpen(key) ? "true" : undefined}
+                    className={`flex w-full items-baseline gap-2 px-5 py-1.5 text-left text-[13px] transition-colors ${isOpen(key) ? "text-fg" : "text-muted hover:text-fg"}`}
                   >
                     <span className="min-w-0 truncate font-mono">
                       {several && <span className="text-subtle">{t.database}.</span>}
@@ -334,97 +483,15 @@ function TemplateData({ service, env, template }: { service: string; env: string
             {tables.cut && <li className="px-5 py-1.5 text-[12px] text-subtle">The first 1,000.</li>}
           </ul>
         )}
-        {saved.length > 0 && (
-          <div className="border-t border-line py-1">
-            <p className="px-5 pb-1 pt-2 text-[11px] text-subtle">Saved</p>
-            <ul>
-              {saved.map((q) => (
-                <li key={q.id} className="group flex flex-wrap items-center gap-1 pr-3">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCurrent(q.id);
-                      setOpened(null);
-                      setQuery(q.query);
-                      void run({ saved: q.id }, MOST);
-                    }}
-                    aria-current={current === q.id ? "true" : undefined}
-                    className={`min-w-0 flex-1 truncate px-5 py-1.5 text-left text-[13px] transition-colors ${current === q.id ? "text-fg" : "text-muted hover:text-fg"}`}
-                  >
-                    {q.name}
-                  </button>
-                  <button type="button" aria-label={`Rename ${q.name}`} onClick={() => setNaming({ id: q.id, name: q.name })} className="text-subtle opacity-0 transition hover:text-fg focus:opacity-100 group-hover:opacity-100">
-                    <Pencil className="size-3.5" strokeWidth={1.5} />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={deleting === q.id ? `Delete ${q.name} for good` : `Delete ${q.name}`}
-                    onClick={() =>
-                      deleting === q.id
-                        ? void act(async () => {
-                            await appsApi.deleteQuery(service, env, q.id);
-                            setSaved((l) => l.filter((x) => x.id !== q.id));
-                            if (current === q.id) setCurrent(null);
-                          })
-                        : setDeleting(q.id)
-                    }
-                    onBlur={() => setDeleting(null)}
-                    className={`transition ${deleting === q.id ? "text-danger" : "text-subtle opacity-0 hover:text-fg focus:opacity-100 group-hover:opacity-100"}`}
-                  >
-                    <Trash2 className="size-3.5" strokeWidth={1.5} />
-                  </button>
-                  {current === q.id && q.version > 1 && (
-                    <History
-                      service={service}
-                      env={env}
-                      saved={q}
-                      onRestored={(r) => {
-                        setSaved((l) => l.map((x) => (x.id === r.id ? r : x)));
-                        setQuery(r.query);
-                      }}
-                    />
-                  )}
-                  {current === q.id && <Links service={service} env={env} saved={q.id} />}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-        {recent && recent.length > 0 && (
-          <div className="border-t border-line py-1">
-            <div className="flex items-baseline px-5 pb-1 pt-2 text-[11px] text-subtle">
-              <p>Recent</p>
-              <SureButton className="ml-auto hover:text-fg" title="Your own runs here: no one else sees them" sure="Clear yours?" onSure={() => void act(async () => {
-                await appsApi.clearQueryHistory(service, env);
-                setRecent([]);
-              })}>
-                Clear
-              </SureButton>
-            </div>
-            <ul className="max-h-64 overflow-y-auto">
-              {recent.map((r) => (
-                <li key={r.id} className="group flex items-center gap-1 pr-3">
-                  <button type="button" title={r.query} onClick={() => load(r, false)} className="min-w-0 flex-1 px-5 py-1 text-left text-muted transition-colors hover:text-fg">
-                    <span className="block truncate font-mono text-[12px]">{r.query.replace(/\s+/g, " ")}</span>
-                    <span className="block text-[11px] tabular-nums text-subtle">
-                      {clock(r.at, true)} · {r.failed ? <span className="text-danger">failed</span> : `${r.rows} ${r.rows === 1 ? "row" : "rows"}`} · {r.took_ms} ms
-                    </span>
-                  </button>
-                  <button type="button" aria-label="Save as a saved query" title="Save as a saved query" onClick={() => load(r, true)} className="text-subtle opacity-0 transition hover:text-fg focus:opacity-100 group-hover:opacity-100">
-                    <Save className="size-3.5" strokeWidth={1.5} />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+        <SavedList q={q} service={service} env={env} source={undefined} />
+        <RecentList q={q} service={service} env={env} source={undefined} />
       </Panel>
       <div className="min-w-0 space-y-4">
         <form
           className={`${panel} p-3`}
           onSubmit={(e) => {
             e.preventDefault();
-            if (query.trim()) void run(askFor(query, chosen), MOST);
+            if (q.query.trim()) void q.run(askFor(q.query, q.chosen), MOST);
           }}
         >
           <QueryBox
@@ -432,58 +499,15 @@ function TemplateData({ service, env, template }: { service: string; env: string
             env={env}
             dialect={template === "mysql" ? "mysql" : "mongodb"}
             tables={tables?.list ?? []}
-            value={query}
-            onChange={setQuery}
-            onRun={() => void run(askFor(query, chosen), MOST)}
+            value={q.query}
+            onChange={q.setQuery}
+            onRun={() => void q.run(askFor(q.query, q.chosen), MOST)}
             placeholder={template === "mysql" ? "SELECT * FROM users WHERE id = 1" : '{"find": "users", "filter": {"active": true}}'}
           />
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <span className="mr-auto text-[12px] text-subtle">{template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance (woken if it&apos;s asleep, as opening this tab wakes it); at most {MOST} rows here, 50,000 in a download.</span>
-            {naming ? (
-              <>
-                <input
-                  autoFocus
-                  className={`${input} w-48 py-1 text-[12px]`}
-                  value={naming.name}
-                  onChange={(e) => setNaming({ ...naming, name: e.target.value })}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void name();
-                    } else if (e.key === "Escape") setNaming(null);
-                  }}
-                  placeholder="Its name"
-                  aria-label={naming.id ? "New name" : "Name"}
-                  maxLength={100}
-                />
-                <button type="button" className={btn} disabled={!naming.name.trim()} onClick={() => void name()}>
-                  {naming.id ? "Rename" : "Save"}
-                </button>
-              </>
-            ) : (
-              <>
-                {edited && (
-                  <button type="button" className={btn} onClick={() => void update()} title={`Keep this text as ${chosen?.name ?? "it"}: its links run it from now on`}>
-                    <Save className="size-3.5" strokeWidth={1.5} /> Update
-                  </button>
-                )}
-                <button type="button" className={btn} disabled={!query.trim() || (!!chosen && !edited)} onClick={() => setNaming({ id: null, name: "" })}>
-                  <Save className="size-3.5" strokeWidth={1.5} /> {edited ? "Save as…" : "Save"}
-                </button>
-              </>
-            )}
-            {(["csv", "json"] as const).map((f) => (
-              <button key={f} type="button" className={btn} disabled={!query.trim()} onClick={() => void download(f)} aria-label={`Download as ${f.toUpperCase()}`}>
-                <Download className="size-3.5" strokeWidth={1.5} /> {f.toUpperCase()}
-              </button>
-            ))}
-            <button type="submit" className={primary} disabled={running || !query.trim()}>
-              <Play className="size-3.5" strokeWidth={1.5} /> {running ? "Running…" : "Run"}
-            </button>
-          </div>
+          <QueryActions q={q} hint={`${template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance (woken if it's asleep, as opening this tab wakes it); at most ${MOST} rows here, 50,000 in a download.`} />
         </form>
-        {error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{error}</p>}
-        {answer && <Rows answer={answer} />}
+        {q.error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{q.error}</p>}
+        {q.answer && <Rows answer={q.answer} />}
       </div>
     </div>
   );
