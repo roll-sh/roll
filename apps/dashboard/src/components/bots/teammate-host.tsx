@@ -1,7 +1,7 @@
 import { useLocation } from "@tanstack/react-router";
 import { Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { onDemand } from "@/components/on-demand";
-import { closeTeammate, PanelLinks, useDocked, shellPresence, useTeammatePanel } from "@/lib/bots-panel";
+import { closeTeammate, DEFAULT_PANEL_WIDTH, PanelLinks, useDocked, shellPresence, useTeammatePanel } from "@/lib/bots-panel";
 import { useTeamFollow } from "@/lib/bots-team";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
@@ -16,7 +16,7 @@ const LEAVE_MS = 260;
  * The teammate panel's host, at the document's root (docs/code/bots.md §10.2): it outlives every
  * page, so a navigation never closes the panel or drops the team's streams. While a dashboard frame
  * is on the page it follows the viewer's bots (`useTeamFollow`) and shows the panel when it's open:
- * docked at the right edge, beside the page where the page keeps 700 px (the frame makes room for it:
+ * docked at the right edge, beside the page on wide screens (the frame makes room for it:
  * `AppShell` from 1400 px, a public page from 1200), floating over the page below that, the whole screen on a phone. It slides in from the window's edge
  * (260 ms on the drawer curve) and back out the same way, inert as it goes; Escape and its × close
  * it, focus goes into it as it opens and back where it came from as it closes. On the panel's own
@@ -104,7 +104,8 @@ function Frame() {
           closeTeammate();
         }
       }}
-      className={`fixed inset-0 z-[45] flex flex-col overflow-hidden bg-sheet outline-none md:inset-y-2 md:right-2 md:left-auto md:w-[460px] md:rounded-xl md:border md:border-line-2 md:shadow-sheet md:inset-shadow-highlight ${
+      style={{ "--panel-default": `${DEFAULT_PANEL_WIDTH}px` } as React.CSSProperties}
+      className={`fixed inset-0 z-[45] flex flex-col overflow-hidden bg-sheet outline-none md:inset-y-2 md:right-2 md:left-auto md:w-[var(--teammate-width,var(--panel-default))] md:rounded-xl md:border md:border-line-2 md:shadow-sheet md:inset-shadow-highlight ${
         shown ? "translate-x-0 opacity-100 transition-[translate,opacity] duration-[260ms] ease-drawer" : "translate-x-[calc(100%+16px)] opacity-0 transition-[translate,opacity] duration-[260ms] ease-[cubic-bezier(0.4,0,0.2,1)]"
       } motion-reduce:transition-none`}
     >

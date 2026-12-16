@@ -212,6 +212,22 @@ describe("DiffViewer: a link to a folded line", () => {
   });
 });
 
+describe("DiffViewer: Load diff", () => {
+  it("diffs a file the server didn't, from both sides read here, once asked", async () => {
+    const texts: Record<string, string> = { cs_base: "a\nb\nc\n", cs_head: "a\nB\nc\n" };
+    const head = vi.spyOn(codeApi, "blobHead").mockResolvedValue({ size: 6, changeset: "cs_head" });
+    const blob = vi.spyOn(codeApi, "blob").mockImplementation(async (_r, rev) => ({ bytes: new TextEncoder().encode(texts[rev]), changeset: rev }));
+    render(<DiffViewer files={[fileDiff({ path: "gen.json", patch: null, additions: 1, deletions: 1 })]} at={{ repo: "acme/web", rev: "cs_head", base: "cs_base" }} />);
+    expect(screen.queryByText("B")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Load diff" }));
+    expect(await screen.findByText("B")).toBeInTheDocument();
+    expect(row("B").className).toContain("bg-ok/10");
+    expect(blob.mock.calls.map((c) => c[1]).sort()).toEqual(["cs_base", "cs_head"]);
+    head.mockRestore();
+    blob.mockRestore();
+  });
+});
+
 describe("DiffViewer: a link to a comment", () => {
   it("opens at the thread a notification's #<comment id> names", async () => {
     window.history.replaceState(null, "", "#cmt_target");

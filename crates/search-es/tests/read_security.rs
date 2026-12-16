@@ -865,6 +865,109 @@ async fn a_passthrough_leaf_under_a_runtime_fields_name_leaves_the_name_its() {
     assert!(s == 200 && t.contains("a-only") && t.contains("w-only") && !t.contains("b-only"), "zero-count buckets: {s} {t}");
 }
 
+/// An API key makes no API key, as on Elasticsearch 9.5.5 (400): the key it made was limited
+/// by its owner's roles alone, so a key narrowed to a role query made itself one that read
+/// every document (review 4 of #2796, H1). And the keys made that way before are invalidated
+/// when their cluster is next loaded, where they can't be told harmless.
+#[tokio::test]
+async fn an_api_key_makes_no_api_key() {
+    let c = Cluster::in_memory("rs").await;
+    set_up(&c, &[
+        ("PUT", "/kk-1", &format!(r#"{{"mappings":{{"properties":{{{TENANT_NOTE}}}}}}}"#)),
+        ("PUT", "/kk-1/_doc/a?refresh=true", DOC_A),
+        ("PUT", "/kk-1/_doc/b?refresh=true", DOC_B),
+        ("PUT", "/_security/role/kko", r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["kk*"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/user/kko", r#"{"password":"kko-password-1","roles":["kko"]}"#),
+    ])
+    .await;
+    const REFUSAL: &str = "creating derived api keys requires an explicit role descriptor that is empty (has no privileges)";
+    let key_of = |v: &Value| vec![("Authorization", format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap_or_default()))];
+    let narrowed = r#"{"name":"k1","role_descriptors":{"r":{"cluster":["manage_own_api_key"],"indices":[{"names":["kk*"],"privileges":["read","write"],"query":{"term":{"tenant":"a"}}}]}}}"#;
+    let (s, v) = call(&c, "POST", "/_security/api_key", narrowed, Some("kko")).await;
+    assert_eq!(s, 200, "the owner's key: {}", v.to_json());
+    let k1 = key_of(&v);
+    reads_only_a("the narrowed key", call_with(&c, "POST", "/kk-1/_search", MATCH_ALL, &k1).await);
+    // Every way a key asks for a key that could do something.
+    for (what, method, uri, body) in [
+        ("with a descriptor of its own", "POST", "/_security/api_key", r#"{"name":"k2","role_descriptors":{"r":{"indices":[{"names":["kk*"],"privileges":["read","write"]}]}}}"#),
+        ("with no descriptor", "POST", "/_security/api_key", r#"{"name":"k3"}"#),
+        ("with no descriptor, by PUT", "PUT", "/_security/api_key", r#"{"name":"k3"}"#),
+        ("with an empty set of descriptors", "POST", "/_security/api_key", r#"{"name":"k3","role_descriptors":{}}"#),
+    ] {
+        let (s, v) = call_with(&c, method, uri, body, &k1).await;
+        let t = v.to_json();
+        assert!(s == 400 && t.contains(r#""type":"illegal_argument_exception""#) && t.contains(REFUSAL), "a key makes a key {what}: {s} {t}");
+    }
+    // A cross-cluster key too, by a key that may manage security.
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"sec","role_descriptors":{"r":{"cluster":["manage_security"]}}}"#, None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (s, v) = call_with(&c, "POST", "/_security/cross_cluster/api_key", r#"{"name":"k4","access":{"search":[{"names":["kk*"]}]}}"#, &key_of(&v)).await;
+    assert!(s == 400 && v.to_json().contains(REFUSAL), "a key makes a cross-cluster key: {s} {}", v.to_json());
+    // One whose descriptors grant nothing is made, as on Elasticsearch, and does nothing.
+    let (s, v) = call_with(&c, "POST", "/_security/api_key", r#"{"name":"k5","role_descriptors":{"r":{}}}"#, &k1).await;
+    assert_eq!(s, 200, "a key makes a key that grants nothing: {}", v.to_json());
+    let (s, v) = call_with(&c, "POST", "/kk-1/_search", MATCH_ALL, &key_of(&v)).await;
+    assert_eq!(s, 403, "the key that grants nothing: {}", v.to_json());
+    // The owner's own keys are made as before, and a key still grants one to a user who
+    // presents a password: that key is the user's.
+    set_up(&c, &[
+        ("PUT", "/_security/role/kkg", r#"{"cluster":["grant_api_key","manage_own_api_key"]}"#),
+        ("PUT", "/_security/user/kkg", r#"{"password":"kkg-password-1","roles":["kkg"]}"#),
+    ])
+    .await;
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"granter"}"#, Some("kkg")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (s, v) = call_with(&c, "POST", "/_security/api_key/grant", r#"{"grant_type":"password","username":"kko","password":"kko-password-1","api_key":{"name":"granted"}}"#, &key_of(&v)).await;
+    assert_eq!(s, 200, "a key grants a key to a user by the user's password: {}", v.to_json());
+
+    // Keys an API key made before this, as their records were written: the realm reads
+    // `_es_api_key`, and nothing says which key made them. `plain`'s user has only keys with
+    // no descriptors, so its key's key is no wider than its maker; `kko` has the narrowed key.
+    set_up(&c, &[
+        ("PUT", "/_security/user/kkp", r#"{"password":"kkp-password-1","roles":["kko"]}"#),
+    ])
+    .await;
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"plain"}"#, Some("kkp")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let made = |name: &'static str, user: &'static str, descriptors: &'static str| {
+        let c = &c;
+        async move {
+            let (s, v) = call(c, "POST", "/_security/api_key", &format!(r#"{{"name":"{name}","role_descriptors":{descriptors}}}"#), Some(user)).await;
+            assert_eq!(s, 200, "{}", v.to_json());
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let key = id.clone();
+            c.update(move |st| {
+                if let Some(Value::Obj(m)) = search_es::xpack::store::family_mut(st, search_es::xpack::security::api_keys::KEYS).get_mut(&key) {
+                    m.insert("realm".into(), "_es_api_key".into());
+                    m.insert("realm_type".into(), "_es_api_key".into());
+                    m.insert(search_es::xpack::security::api_keys::PAYER_REALM.into(), "default_native".into());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            (id, vec![("Authorization", format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap_or_default()))])
+        }
+    };
+    let (wide, wide_auth) = made("k2", "kko", r#"{"r":{"indices":[{"names":["kk*"],"privileges":["read"]}]}}"#).await;
+    let (whole, whole_auth) = made("k3", "kko", "{}").await;
+    let (nothing, _) = made("k6", "kko", r#"{"r":{}}"#).await;
+    let (harmless, harmless_auth) = made("p2", "kkp", "{}").await;
+    let (s, v) = call_with(&c, "POST", "/kk-1/_search", MATCH_ALL, &wide_auth).await;
+    assert!(s == 200 && v.to_json().contains("b-only"), "before: the key a narrowed key made reads what its maker doesn't: {s} {}", v.to_json());
+    let mut invalidated = search_es::xpack::security::api_keys::invalidate_made_by_narrowed_keys(&c).await.unwrap();
+    invalidated.sort();
+    let mut want = vec![wide, whole];
+    want.sort();
+    assert_eq!(invalidated, want, "the keys a narrowed key may have made, and not [{nothing}] (it grants nothing) or [{harmless}] (its user has no narrowed key)");
+    for auth in [&wide_auth, &whole_auth] {
+        assert_eq!(call_with(&c, "POST", "/kk-1/_search", MATCH_ALL, auth).await.0, 401, "an invalidated key");
+    }
+    assert_eq!(call_with(&c, "POST", "/kk-1/_search", MATCH_ALL, &harmless_auth).await.0, 200, "the key of a user with no narrowed key");
+    reads_only_a("the narrowed key itself, still", call_with(&c, "POST", "/kk-1/_search", MATCH_ALL, &k1).await);
+    assert!(search_es::xpack::security::api_keys::invalidate_made_by_narrowed_keys(&c).await.unwrap().is_empty(), "a second load finds nothing");
+}
+
 /// #2722: two multi-term filters of one field and one pattern are one cache identity whatever
 /// their rewrite method, and a top-terms rewrite matches fewer documents. A reader's own wider
 /// filter never answers for its restriction.

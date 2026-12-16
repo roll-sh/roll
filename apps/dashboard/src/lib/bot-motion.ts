@@ -120,8 +120,6 @@ const wave = (t: number, period: number, at = 0) => Math.sin(TAU * (t / period +
 const frac = (v: number) => v - Math.floor(v);
 /** 1 inside [a, b] of a cycle, easing in and out over `edge`. */
 const within = (u: number, a: number, b: number, edge: number) => smooth((u - a) / edge) * (1 - smooth((u - b + edge) / edge));
-/** A stable coin for the k-th cycle. */
-const coin = (k: number, salt: number) => frac(Math.sin(k * 127.1 + salt * 311.7) * 43758.5453);
 
 /** The still pose that says a behaviour: the server's first paint, reduced motion, and where each loop is centred. */
 export function restPose(b: Behaviour, tm: Temperament): Pose {
@@ -140,9 +138,9 @@ export function restPose(b: Behaviour, tm: Temperament): Pose {
     case "writing":
       return { ...NEUTRAL, y: -0.005, pitch: -0.2, eyeY: -0.15, mouth: 0.5, talk: 1.2 };
     case "busy":
-      return { ...NEUTRAL, pitch: 0.05, eyeX: 0, eyeY: 0.05 };
+      return { ...NEUTRAL, tilt: side * 3, pitch: 0.22, eyeX: side * 0.45, eyeY: 0.2 };
     case "asking":
-      return { ...NEUTRAL, tilt: side * 4.5 * tm.tilt, pitch: -0.05, eyeY: -0.05 };
+      return { ...NEUTRAL, tilt: side * 7 * tm.tilt, pitch: -0.12, eyeY: -0.1 };
     case "blocked":
       return { ...NEUTRAL, tilt: -side * 2, y: 0.012, pitch: 0.35, eyeY: 0.3, open: 0.42 };
     case "failed":
@@ -186,18 +184,18 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
   const k = keeps(size);
   switch (b) {
     case "thinking": {
-      p.tilt += 1.8 * tm.sway * wave(t, 2.4);
-      p.x += 0.004 * tm.sway * wave(t, 2.4, 0.25);
-      p.turn += 0.06 * wave(t, 2.4, 0.1);
-      // Now and then it looks elsewhere: the other side, a moment, and back.
-      const cycle = 5.2;
-      const n = Math.floor(t / cycle);
-      if (coin(n, tm.phase) < 0.5) {
-        const away = within(frac(t / cycle), 0.5, 0.82, 0.08);
-        p.eyeX += (-side * 0.55 - p.eyeX) * away;
-        p.eyeY += (-0.35 - p.eyeY) * away;
-        p.turn += -side * 0.25 * away;
-      }
+      // The eyes lead a curious tilt. Look up to one side, then consider the other.
+      const u = frac(t / 2.4);
+      const look = side * (1 - 2 * within(u, 0.31, 0.93, 0.16));
+      const lift = (1 + wave(t, 1.2, 0.08)) / 2;
+      p.eyeX = look * 0.82;
+      p.eyeY = -0.8 * lift;
+      p.turn = 0.46 * look;
+      p.pitch = -0.42 * lift;
+      p.tilt = 7 * tm.tilt * look;
+      p.x = 0.009 * look;
+      p.y = 0.009 - 0.025 * lift;
+      p.open = 0.72 + 0.28 * lift;
       return p;
     }
     case "reading": {
@@ -208,35 +206,51 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
       const along = u < 0.8 ? -0.65 + 1.3 * (0.25 * (u / 0.8) + 0.75 * smooth(u / 0.8)) : 0.65 - 1.3 * smooth((u - 0.8) / 0.2);
       p.eyeX = along;
       p.eyeY = -0.25 + row * 0.18;
-      p.turn = along * 0.3;
-      p.pitch += row * 0.05;
-      p.tilt += along * 1.1;
+      p.turn = along * 0.75;
+      p.pitch += row * 0.06;
+      p.x = along * 0.014;
+      p.y = 0.014 * within(u, 0.72, 1, 0.13);
+      p.tilt = along * 5;
+      p.open = 0.8;
       return p;
     }
     case "searching": {
       // Left, a look, right, a look, back.
-      const u = frac(t / 2.6);
-      const look = -smooth(u / 0.12) * (1 - smooth((u - 0.4) / 0.15)) + smooth((u - 0.4) / 0.15) * (1 - smooth((u - 0.8) / 0.15)) * 1;
+      const u = frac(t / 2.4);
+      const look = within(u, 0.42, 0.98, 0.14) - within(u, 0, 0.56, 0.14);
       const dir = side * look;
-      p.eyeX = dir * 0.8;
-      p.turn = dir * 0.42;
-      p.tilt = dir * 1.6;
+      p.eyeX = dir * 0.85;
+      p.turn = dir * 0.6;
+      p.tilt = dir * 5;
+      p.x = dir * 0.012;
+      p.y = -0.012 * Math.abs(look);
+      p.open = 1 - 0.4 * within(frac(t / 1.2), 0.42, 0.8, 0.12);
       return p;
     }
     case "editing": {
       // Small steady nods over the keys; the eyes drift along the line it's typing.
-      const tap = Math.max(0, Math.sin((TAU * t) / 0.62)) ** 2;
-      p.y += 0.01 * tm.nod * tap;
-      p.pitch += 0.18 * tap;
-      p.eyeX = 0.35 * wave(t, 3.6);
-      p.turn = 0.06 * wave(t, 3.6);
+      const tap = wave(t, 0.62);
+      const line = wave(t, 1.86);
+      p.y = 0.016 * tm.nod * tap;
+      p.pitch = 0.28 + 0.28 * tap;
+      p.eyeY = 0.42 + 0.25 * tap;
+      p.eyeX = 0.7 * line;
+      p.turn = 0.35 * line;
+      p.tilt = line * 4;
+      p.open = 0.84 - 0.14 * tap;
       return p;
     }
     case "running": {
-      // Leaning in, watching, still but for a small wait-bob.
-      p.y += 0.007 * tm.nod * wave(t, 1.8);
-      p.lean += 0.006 * wave(t, 1.8, 0.25);
-      p.eyeX = 0.25 * wave(t, 3.6);
+      // Lean in to watch the command, then look back up for the result.
+      const watch = wave(t, 1.8);
+      p.y = 0.013 * tm.nod * watch;
+      p.pitch = 0.35 * watch;
+      p.lean = 0.014 - 0.01 * watch;
+      p.eyeY = 0.55 * watch;
+      p.eyeX = side * 0.55 * wave(t, 1.8, 0.2);
+      p.turn = side * 0.28 * wave(t, 1.8, 0.15);
+      p.tilt = side * 4 * watch;
+      p.open = 0.84 - 0.16 * watch;
       return p;
     }
     case "writing": {
@@ -245,15 +259,27 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
       const pause = 1 - within(frac(t / 3.3), 0.78, 0.98, 0.06);
       p.mouth = clamp(say, 0, 1) * pause;
       p.talk = (TAU * t) / 0.42;
-      p.y += 0.003 * tm.nod * wave(t, 2.2);
-      p.turn = 0.08 * wave(t, 4.4);
+      // A face without a mouth still speaks with its head and eyes.
+      const phrase = side * wave(t, 2.1);
+      const nod = wave(t, 1.05) * pause;
+      p.y = 0.014 * tm.nod * nod;
+      p.pitch = 0.3 * nod;
+      p.eyeY = 0.28 * nod;
+      p.eyeX = 0.4 * phrase;
+      p.turn = 0.28 * phrase;
+      p.tilt = 5 * phrase;
+      p.open = 0.84 + 0.16 * nod;
       return p;
     }
     case "busy": {
       // The plain busy pose: the eyes go side to side, the head a little with them.
-      p.eyeX = 0.75 * wave(t, 2.4);
-      p.turn = 0.2 * wave(t, 2.4);
-      p.tilt = side * 0.8 * tm.sway * wave(t, 4.8);
+      const at = side * wave(t, 2);
+      p.eyeX = 0.82 * at;
+      p.turn = 0.5 * at;
+      p.x = 0.012 * at;
+      p.y = 0.012 * wave(t, 1, 0.25);
+      p.pitch = 0.24 * wave(t, 1);
+      p.tilt = 5 * tm.sway * at;
       return p;
     }
     case "blocked":
@@ -280,7 +306,7 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
  * cutting it (a nod, a line, a look): at most `cap` seconds, else 0 and the springs carry it.
  */
 export function beatLeft(b: Behaviour, t: number, cap = 0.45): number {
-  const beat: Partial<Record<Behaviour, number>> = { thinking: 1.2, reading: 1.7, searching: 0.65, editing: 0.62, running: 0.9, writing: 0.42, busy: 1.2 };
+  const beat: Partial<Record<Behaviour, number>> = { thinking: 1.2, reading: 1.7, searching: 0.6, editing: 0.62, running: 0.9, writing: 0.42, busy: 1 };
   const n = beat[b];
   if (!n) return 0;
   const left = n - (t % n);
@@ -294,7 +320,7 @@ export function gestureOf(from: Behaviour | null, to: Behaviour): Gesture | null
   if (!from || from === to) return null;
   if (to === "failed") return "shake";
   if (to === "asking") return "ask";
-  if (to === "done" && isBusy(from)) return "nod";
+  if ((to === "done" || to === "idle") && isBusy(from)) return "nod";
   return null;
 }
 
@@ -467,8 +493,8 @@ export function frameOf(p: Pose, rig: Rig): Frame {
       if (m < 0.01) return mouth.push("");
       if (kind === "dash" || kind === "open") {
         const o = 0.5 + 0.5 * Math.sin(p.talk);
-        const stretch = kind === "dash" ? 1.3 : 0.45;
-        return mouth.push(about(d.cx, d.cy, 1 - 0.14 * m * o, 1 + stretch * m * o));
+        const stretch = kind === "dash" ? 2 : 0.65;
+        return mouth.push(about(d.cx, d.cy, 1 - 0.32 * m * o, 1 + stretch * m * o));
       }
       if (kind === "dots") return mouth.push(move(0, -m * 0.02 * s * Math.max(0, Math.sin(p.talk + i * 1.25))));
       const g = 1 + 0.55 * m * (0.5 + 0.5 * Math.sin(p.talk + i * 1.7));

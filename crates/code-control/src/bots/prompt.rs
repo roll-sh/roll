@@ -7,7 +7,7 @@
 //! instructions (`AGENTS.md`, `CLAUDE.md`, `.roll/bots/<handle>.md`) come from the default
 //! branch's head, never from the change, and what loaded is recorded in `bot_turns.loaded`.
 
-use super::BotRow;
+use super::{BotCaller, BotRow};
 use crate::model::RepoRow;
 use crate::{Code, Result};
 use serde_json::{Value, json};
@@ -136,6 +136,7 @@ pub fn fence(from: &str, kind: &str, text: &str) -> String {
 /// What a turn's prompt is made from.
 pub(crate) struct Ask<'a> {
     pub bot: &'a BotRow,
+    pub rights: &'a BotCaller,
     /// How many agents the turn may run at once on its home (0: none, and no `agents` server).
     pub agents: i64,
     /// A chat's person (their name): the turn is part of their one ongoing chat with the bot.
@@ -202,6 +203,40 @@ fn team_text(code: &Code, lead: &BotRow, person: &str, has_repo: bool) -> Result
     ))
 }
 
+// The original dashboard Manager starter was saved verbatim on creation. Keep the saved
+// revision and any custom instructions intact. Its restriction applies when leading a goal.
+const OLD_MANAGER_ROLE: &str = "Plans a goal, hands the pieces to other bots, checks them and reports. Writes no code.";
+const OLD_MANAGER_INSTRUCTIONS: &str = "## How you work
+
+- Turn a goal into a short plan of small issues, each with what done looks like.
+- Hand each issue to the bot that fits it, in the order they depend on each other.
+- Check each piece as it lands against what done looks like, and send back what falls short.
+- Report where the goal stands: what landed, what's left, what's stuck.
+
+## What you never do
+
+- Write or push code yourself.
+- Start work before a person approves the plan.
+
+## When to ask
+
+- The goal is unclear or too big for one plan.
+- A piece keeps failing, or two bots need the same code at once.
+";
+
+pub(super) fn current_role(bot: &BotRow) -> &str {
+    if bot.can_lead && bot.role == OLD_MANAGER_ROLE { "Works directly in chat, plans goals and hands the pieces to other bots." } else { &bot.role }
+}
+
+/// Show the same starter in the editor that the bot receives. Archived revisions stay verbatim.
+pub(super) fn current_instructions(bot: &BotRow, rev: i64, text: String) -> String {
+    if bot.can_lead && rev == 1 && text == OLD_MANAGER_INSTRUCTIONS {
+        text.replace("- Write or push code yourself.\n- Start work before a person approves the plan.", "- Start a delegated goal before a person approves its plan.")
+    } else {
+        text
+    }
+}
+
 /// The prompt, what it loaded (`Loaded`, §10.6), and whether it holds untrusted text: a message
 /// from someone who can't summon the bot or from another bot, an outside subject (a fork's change,
 /// an issue anyone opened), a comment by someone who can't push or another bot, or a note an
@@ -211,9 +246,11 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
     let mut untrusted = a.message_untrusted || a.relayed.is_some() || a.origin == super::exchanges::REPLIES_ORIGIN;
     let mut budget = LOAD_MAX;
     let mut loaded = json!({ "instructions_rev": 0, "memory": [], "repo_files": [], "skipped": [] });
-    let role = if a.bot.role.is_empty() { String::new() } else { format!(" ({})", a.bot.role) };
+    let manager_chat = a.bot.can_lead && a.rights.chat.is_some();
+    let role = current_role(a.bot);
+    let role = if role.is_empty() { String::new() } else { format!(" ({role})") };
     let lead_in = a.repo.map_or_else(String::new, |r| format!(" in {}", r.full_name()));
-    if a.bot.can_lead {
+    if a.rights.planning_only() {
         // A lead (§5.7, §7.5): no checkout and no way to push; roll enforces that, not this text.
         parts.push(format!(
             "You are @{handle}, a bot of {owner} on roll{role}, and you lead goal issues{lead_in}. You write no code: you have no checkout, and roll refuses your pushes, \
@@ -224,6 +261,17 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
              other than its bot reviewed it: roll checks that, and wakes you when the goal's issues move.",
             handle = a.bot.handle,
             owner = a.owner,
+        ));
+    } else if let Some(repo) = a.repo && a.branch.is_empty() {
+        parts.push(format!(
+            "You are @{}, a bot of {} on roll{role}. This machine has no usable checkout of {}. You have {} access through roll's tools. \
+             Answer directly and use those tools as needed. Do not retry the clone, claim to have run a local command or ask for a repo for unrelated work.",
+            a.bot.handle, a.owner, repo.full_name(), a.rights.repos.get(&repo.id).copied().map_or("no", super::level_name)
+        ));
+    } else if let Some(repo) = a.repo && a.rights.repos.get(&repo.id) == Some(&crate::RepoPermission::Read) {
+        parts.push(format!(
+            "You are @{}, a bot of {} on roll{role}. You have read access to {} for this turn. You can inspect and review it. Writing needs both your own write access and the person's.",
+            a.bot.handle, a.owner, repo.full_name()
         ));
     } else if let Some(repo) = a.repo {
         parts.push(format!(
@@ -237,6 +285,20 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
     } else {
         parts.push(format!("You are @{handle}, a bot of {owner} on roll{role}.", handle = a.bot.handle, owner = a.owner));
     }
+    if manager_chat {
+        parts.push("You can work directly in this chat, including writing code where you have write access. Leading a delegated goal is a separate planning role. You can still organize and delegate work to your team.".into());
+    }
+    if a.rights.chat.is_some() {
+        parts.push("Use `get_bot_access` to check your current repository permissions. You can start agent threads with `create_agent_thread` in auto_edit or ask mode.".into());
+    }
+    if a.rights.chat.as_ref().is_some_and(|chat| chat.manages) && code.sandboxes.backend.is_some() {
+        parts.push(format!(
+            "You can inspect {owner}'s sandboxes, sizes, prices and usage with `list_agent_sandboxes` and `get_agent_sandbox_usage`. \
+             You can request creation, start, stop, image update or deletion through the sandbox tools. An approval means the person must confirm the exact action in chat. \
+             Report it as pending, not completed. Never ask for a second yes in your report. A size is chosen on creation. An image update does not resize a sandbox.",
+            owner = a.owner
+        ));
+    }
     // Instructions: the latest revision.
     let instructions: Option<(i64, String)> = code
         .db
@@ -244,6 +306,7 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
         .query_row("SELECT rev, text FROM bot_instructions WHERE bot_id = ? ORDER BY rev DESC LIMIT 1", [a.bot.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok();
     if let Some((rev, text)) = instructions.filter(|(_, t)| !t.trim().is_empty()) {
+        let text = current_instructions(a.bot, rev, text);
         let text: String = text.chars().take(budget).collect();
         budget = budget.saturating_sub(text.len());
         loaded["instructions_rev"] = json!(rev);
