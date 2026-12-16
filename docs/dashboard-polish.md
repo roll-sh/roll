@@ -2783,7 +2783,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A notebook reads up to 10 MB (its pictures are most of it); its source (Code) and a notebook that
   doesn't parse stay to the 2 MB a text file does.
 
-## A notebook's text cells, and math (#NBMATH)
+## A notebook's text cells, and math (#2891)
 
 - A notebook's markdown cells are rendered by roll as a README is (`GET /notebook/{rev}?path=`):
   its pictures show, attached ones (`attachment:plot.png`, checked base64 PNG, JPEG, GIF or WebP)
