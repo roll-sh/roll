@@ -2505,7 +2505,11 @@ Checked against Elasticsearch 9.5.5 (captures in
     key that reads past it, and a key with `read` makes none that writes. It lives no longer
     than they do: once a key in that line is invalidated, expired or deleted, it answers 401
     ("can no longer act", naming the maker) and its stored jobs fail. Its person lists and
-    invalidates it with `owner=true`, as their own key.
+    invalidates it with `owner=true`, as their own key. **A maker's expiry ends its keys
+    too**, so a key that makes keys for others to hold (one a chat application hands each
+    session, a browser key with its derived keys) wants no expiry of its own, or one past
+    theirs: when it expires, every key it made answers 401, and so does every key derived
+    from a browser key it made.
   - **`now` in a role's query.** Elasticsearch refuses it (400, "could not read the current
     timestamp"). roll accepts it and reads the clock at each request, for searches and
     gets alike: `range publish_at lte now` shows a document from the moment it is due.

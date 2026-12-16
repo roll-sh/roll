@@ -49,6 +49,11 @@ pub(super) fn data_wanted(project: &roll_workspace::Project, s: &Settings, trust
         .collect()
 }
 
+/// The runtime fact of a preview that didn't start for a rule its runtime can't keep (why).
+const UNKEPT: &str = "unkept";
+/// The runtime fact of a preview no screenshot is taken of, for want of a browser (what it said).
+const NO_BROWSER: &str = "no_browser";
+
 impl Engine {
     pub(super) async fn converge_one(&self, r: Row) {
         let id = r.id.clone();
@@ -270,6 +275,40 @@ impl Engine {
         Ok(())
     }
 
+    /// `r` doesn't start: what runs its project's code here can't keep its rules (`why`,
+    /// [`Settings::unkept_at_start`]). Whatever of it ran is stopped, it's `failed` with the
+    /// reason, and it waits there until a push or its rules saved converge it again: it isn't
+    /// retried into the same refusal, and its activity says why once.
+    async fn refuse_unkept(&self, r: &Row, why: &str) -> anyhow::Result<()> {
+        for svc in self.store.services(&r.id)? {
+            self.apps.sleep(&r.id, &svc.name).await;
+            self.store.set_service(&r.id, &svc.name, ServiceState::Sleeping, None, None)?;
+        }
+        let new = self.store.set_runtime_fact(&r.id, UNKEPT, Some(&why.to_string()))?;
+        let row = self.store.update(&r.id, |row| {
+            row.state = State::Failed;
+            row.next_at = if row.generation == r.generation { SETTLED } else { 0 };
+            row.attempts = 0;
+            row.error = Some(why.to_string());
+        })?;
+        if new {
+            self.store.log(&r.id, why)?;
+        }
+        self.report(row).await;
+        Ok(())
+    }
+
+    /// No browser runs beside a preview where `r`'s project's code runs (`can`): nothing is
+    /// taken at its head, and its activity says what that leaves out, once.
+    fn say_no_browser(&self, r: &Row, can: &crate::ports::Can) {
+        let required = self.store.settings(&r.project_id).is_ok_and(|s| s.visual_review == crate::settings::VisualReviewRule::Required);
+        let held = if required { "; visual_review: \"required\" holds no change here" } else { "" };
+        let said = format!("no screenshots: this server's runtime ({}) runs no browser beside a preview, so its pages aren't compared with main's, its flows aren't replayed and its notes get no crop{held}", can.runtime);
+        if self.store.set_runtime_fact(&r.id, NO_BROWSER, Some(&said)).unwrap_or(false) {
+            let _ = self.store.log(&r.id, &said);
+        }
+    }
+
     /// One data resource of a preview brought to what its rules want (branched, reset, masked,
     /// given credentials): `(whether it was reset, a problem to say)`. The resources of a preview
     /// are independent, so a converge runs them together.
@@ -461,6 +500,19 @@ impl Engine {
         if r.state == State::Queued {
             self.store.update(&r.id, |row| row.next_at = if row.generation == r.generation { SETTLED } else { 0 })?;
             return Ok(());
+        }
+        // A head that may run, under rules what runs it here can't keep (code held to roll's
+        // products where no network can be closed: `egress` saved before it was refused at save,
+        // or `egress_forks`' default for an approved fork): nothing of it starts. What can keep
+        // them not being read is never a yes.
+        if s.egress_for(r.trusted) == crate::settings::EgressRule::Roll {
+            let can = self.apps.can(&r.project_id).await.map_err(|e| anyhow::anyhow!("reading what this server's runtime can keep: {e:#}"))?;
+            if let Some(why) = s.unkept_at_start(r.trusted, &can) {
+                return self.refuse_unkept(r, &why).await;
+            }
+        }
+        if self.store.runtime_fact::<String>(&r.id, UNKEPT)?.is_some() {
+            self.store.set_runtime_fact::<String>(&r.id, UNKEPT, None)?;
         }
         if r.state == State::AwaitingApproval {
             self.store.update(&r.id, |row| row.state = State::Creating)?;
@@ -1392,6 +1444,15 @@ impl Engine {
     /// backend that can't, a failure) is remembered for the head, and the last one taken stays.
     pub(super) async fn take_screenshot(&self, r: &Row) -> bool {
         let Ok(Some(first)) = self.store.services(&r.id).map(|v| v.into_iter().next()) else { return false };
+        // Where no browser runs beside a preview nothing is asked for: said, then remembered for
+        // the head as any run that took nothing is.
+        if let Ok(can) = self.apps.can(&r.project_id).await
+            && !can.browser
+        {
+            self.say_no_browser(r, &can);
+            let _ = self.store.set_screenshot_tried(&r.id, r.build());
+            return false;
+        }
         let (mut entries, mut hide, widths, openapi, endpoints, mut states, browsers, storybook, modes) = self
             .store
             .settings(&r.project_id)
@@ -2562,6 +2623,15 @@ impl Engine {
         // stays on its own sheet (`report_on_git`).
         let _ = self.refresh_voice(&row);
         if let Ok(mut p) = self.store.view(row) {
+            // A review kept from where a browser ran (the deployment's runtime changed since) is
+            // required of no change where none runs now: no new head could be compared.
+            if p.visual_review.as_ref().is_some_and(|v| v.required)
+                && let Ok(can) = self.apps.can(&p.project).await
+                && !can.browser
+                && let Some(v) = p.visual_review.as_mut()
+            {
+                v.required = false;
+            }
             // A visual change waiting for review is an event for followers, once a head (the
             // review is worked out as the preview is shown, so here, where every change of it is
             // reported).

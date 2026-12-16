@@ -601,6 +601,13 @@ impl roll_previews::ports::Apps for RollApps {
         out
     }
 
+    /// roll apps runs a project's services, closing an environment's network itself when its
+    /// egress says `roll`. It runs no command of the project's and no browser: those are roll's
+    /// runtime's, which [`Services`] answers for.
+    async fn can(&self, _project: &str) -> anyhow::Result<roll_previews::ports::Can> {
+        Ok(roll_previews::ports::Can { runtime: "roll apps".into(), closed_egress: true, closed_jobs: false, browser: false })
+    }
+
     /// What the preview's environments' egress proxies refused, each host once: `<host>`, or
     /// `<host> private` for a listed one that resolves only to private addresses.
     async fn egress_refused(&self, preview: &str) -> Vec<String> {
@@ -1422,6 +1429,19 @@ impl roll_previews::ports::Apps for Services {
 
     fn screenshots_apps(&self) -> bool {
         self.shots.is_some()
+    }
+
+    /// What roll's runtime keeps on this node's isolation, for everything it runs: a project's
+    /// `roll.toml` services, every project's commands (`seed`, `release`, `teardown`), and the
+    /// browser beside a service, roll apps' instances included (`AppsShots` runs it through the
+    /// runtime). A project whose services are roll apps' (its catalog) has their network closed
+    /// by roll apps instead. A catalog that can't be read is an error, never an answer.
+    async fn can(&self, project: &str) -> anyhow::Result<roll_previews::ports::Can> {
+        let runtime = self.runtime.can(project).await?;
+        Ok(match self.apps.catalog(project).await? {
+            Some(c) if !c.is_empty() => roll_previews::ports::Can { closed_egress: self.apps.can(project).await?.closed_egress, ..runtime },
+            _ => runtime,
+        })
     }
 
     fn status(&self, preview: &str, service: &str) -> Option<roll_previews::ServiceState> {

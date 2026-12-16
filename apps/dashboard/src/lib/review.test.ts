@@ -275,6 +275,10 @@ describe("the pending review", () => {
     expect(draftsOnRow(p, "a.txt", add3).map((d) => d.id)).toEqual(["n"]);
     expect(draftsOnRow(p, "a.txt", add3, "old")).toEqual([]);
     expect(draftsOnRow(p, "b.txt", add3)).toEqual([]);
+    // A renamed file's old side is its old name's: a draft there names it.
+    const moved = addDraft(emptyPending("c", 1), { path: "old.txt", side: "old", line: 3, body: "o" }, "o");
+    expect(draftsOnRow(moved, "a.txt", del3, undefined, "old.txt").map((d) => d.id)).toEqual(["o"]);
+    expect(draftsOnRow(moved, "a.txt", del3)).toEqual([]);
   });
 
   it("round-trips through storage, removes empty drafts, and flags an older revision", () => {
