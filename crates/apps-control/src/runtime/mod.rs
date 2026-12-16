@@ -386,12 +386,12 @@ pub trait Runtime: Send + Sync {
     async fn build_egress(&self, _project: &str) -> anyhow::Result<Option<BuildEgress>> {
         Ok(None)
     }
-    /// Where every other build of `project` runs ([`BuildEgress`]): the node's build network,
-    /// made alike (one for every project: a network takes one of the host's address pools), on
-    /// a builder of the project's own, apart from its closed builds' (a fork's build never
-    /// shares a cache or a network with a trusted one). Neither a step nor what BuildKit fetches
-    /// itself (a base image's `ONBUILD ADD <url>`) reaches the host, a private range or the
-    /// metadata endpoint, and no other tenant's builds share its builder. None: this runtime's
+    /// Where every other build of `project` runs ([`BuildEgress`]): a builder of the project's
+    /// own on a network of its own, made alike, apart from its closed builds' (a fork's build
+    /// never shares a cache or a network with a trusted one), with the node's build proxy on it.
+    /// Neither a step nor what BuildKit fetches itself (a base image's `ONBUILD ADD <url>`)
+    /// reaches the host, a private range or the metadata endpoint, and no other tenant's builds
+    /// share its builder or its network. None: this runtime's
     /// builds run where its builder puts them (CodeBuild's VM, the daemon's default network
     /// without egress proxies).
     async fn open_build_egress(&self, _project: &str) -> anyhow::Result<Option<BuildEgress>> {
@@ -412,9 +412,9 @@ pub trait Runtime: Send + Sync {
     /// Build networks nothing runs on any more (a process that stopped without deleting its
     /// projects left them, its proxy since stopped): gone with their builders, so they don't use
     /// up the host's address pools. A rolld still building has its proxy running on its
-    /// network; one that builds again makes it again. And the builders on the node's build
-    /// network of projects with no service (one moved away, or purged on another node). Never
-    /// one of `projects` (the projects with a service: a build may be setting it up).
+    /// network; one that builds again makes it again. And the open builders of projects with no
+    /// service, with their networks (one moved away, or purged on another node). Never one of
+    /// `projects` (the projects with a service: a build may be setting it up).
     async fn sweep_build_networks(&self, _projects: &std::collections::HashSet<String>) {}
     /// The hosts closed `network`'s egress proxy for `hosts` refused lately (none: it hasn't, or
     /// isn't here).
@@ -730,7 +730,7 @@ pub struct BuildJob {
     /// that keeps its `RUN` steps' cached layers its own. Never in argv or a log.
     pub layers: Option<String>,
     /// The network the build runs on, out only through its proxy: its project's closed builds'
-    /// ([`Runtime::build_egress`]) or the node's ([`Runtime::open_build_egress`]). None
+    /// ([`Runtime::build_egress`]) or its builder's ([`Runtime::open_build_egress`]). None
     /// only where the runtime has neither (CodeBuild, the daemon's default network).
     pub egress: Option<BuildEgress>,
     /// Not a preview's (Vercel's prioritized production builds): a builder with a queue lets it

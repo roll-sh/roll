@@ -28,6 +28,7 @@ pub mod hosts;
 pub mod inbox;
 pub mod mine;
 pub mod reactions;
+pub mod viewed;
 pub mod releases;
 mod secret_leaks;
 mod unstored;

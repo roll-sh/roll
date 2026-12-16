@@ -7,7 +7,10 @@
 # that permission as you treat pods/exec. This policy refuses an ephemeral container that mounts
 # the injector's volumes or targets the agent's container (sharing its processes). One that
 # targets an app container the agent serves reaches what that container can, as exec into it would.
-# Containers already in the pod aren't checked again.
+# In a pod the injector changed it also refuses a privileged one, or one adding SYS_PTRACE (or ALL):
+# with shareProcessNamespace those read the agent's memory through /proc, non-dumpable as it is.
+# (hostPID is the pod's, fixed when it's made: an ephemeral container can't set it.) Containers
+# already in the pod aren't checked again.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -26,6 +29,8 @@ spec:
       expression: oldObject.spec.?ephemeralContainers.orValue([]).map(c, c.name)
     - name: added
       expression: object.spec.?ephemeralContainers.orValue([]).filter(c, !(c.name in variables.before))
+    - name: injected
+      expression: "'secrets.roll.sh/injected' in object.metadata.?annotations.orValue({})"
   validations:
     - expression: >-
         variables.added.all(c, c.?volumeMounts.orValue([]).all(m,
@@ -33,6 +38,10 @@ spec:
       message: an ephemeral container may not mount the roll secrets agent's volumes (roll-secrets-agent, roll-secrets-oidc, roll-secrets-template)
     - expression: variables.added.all(c, c.?targetContainerName.orValue('') != 'roll-secrets-agent')
       message: an ephemeral container may not target the roll secrets agent's container
+    - expression: >-
+        !variables.injected || variables.added.all(c, !c.?securityContext.?privileged.orValue(false) &&
+          !c.?securityContext.?capabilities.?add.orValue([]).exists(a, a.upperAscii() in ['SYS_PTRACE', 'CAP_SYS_PTRACE', 'ALL', 'CAP_ALL']))
+      message: an ephemeral container in a pod the roll secrets injector changed may not be privileged or add SYS_PTRACE (or ALL), which read the agent's memory
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

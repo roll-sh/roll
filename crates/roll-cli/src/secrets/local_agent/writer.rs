@@ -1,12 +1,13 @@
 //! `roll secrets agent --write`, `--render` and `--on-render` (docs/secrets.md, "A local agent"):
-//! the agent's own folder as files, for apps that read only a file, as Vault Agent's and Infisical's
-//! agent's templates are used. Every file is rendered from one read of the folder, written again
-//! (a new file renamed over it) only when what it holds changes, and removed when roll refuses the
-//! folder. `--on-render` runs a command once a burst of changes has settled (Vault Agent's
+//! the agent's own folder, and the folders its templates name, as files, for apps that read only a
+//! file, as Vault Agent's and Infisical's agent's templates are used. Every file is rendered from
+//! one read of each folder it reads, written again (a new file renamed over it) only when what it
+//! holds changes, and removed when roll refuses one of them. `--on-render` runs a command once a burst of changes has settled (Vault Agent's
 //! `command`, Infisical's `execute`), with no shell, no value and only the paths that changed.
 
-use super::{Access, Folder, READ_TIMEOUT, Store, refused, unresolved};
-use crate::secrets::agent_template::Template;
+use super::{Access, Folder, READ_TIMEOUT, Read, Store, refused, unresolved};
+use crate::secrets::agent_template::{Template, Values};
+use std::collections::BTreeMap;
 use crate::secrets::mount::Format;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +17,8 @@ use zeroize::Zeroizing;
 
 /// The most files one agent writes (`--write` and every `--render`).
 pub(super) const MAX_OUTPUTS: usize = 32;
+/// The most folders one agent's files read: its own and every one its templates name.
+pub(super) const MAX_FOLDERS: usize = 16;
 /// `--on-render` waits until the files have been still this long, so a burst of changes runs it once…
 const QUIET: Duration = Duration::from_secs(2);
 /// …but no longer than this after the burst's first change.
@@ -45,22 +48,60 @@ pub(super) struct Output {
     told: AtomicBool,
     /// The names a template's range left out, as last said (said again when they change).
     left_out: Vec<String>,
+    /// Where in [`Writer::folders`] the agent's own folder is, when this file reads it.
+    own: Option<usize>,
+    /// Where each folder its template names is in [`Writer::folders`], in the template's order.
+    named: Vec<usize>,
 }
 
 impl Output {
     pub(super) fn new(file: PathBuf, flag: String, render: Render) -> Output {
-        Output { file, flag, render, last: None, removed: false, told: AtomicBool::new(false), left_out: vec![] }
+        Output { file, flag, render, last: None, removed: false, told: AtomicBool::new(false), left_out: vec![], own: None, named: vec![] }
     }
 
     pub(super) fn file(&self) -> &Path {
         &self.file
     }
+
+    /// Whether it reads the agent's own folder: dotenv and JSON do, a template when a tag does.
+    pub(super) fn reads_own(&self) -> bool {
+        match &self.render {
+            Render::Format(_) => true,
+            Render::Template(t) => t.reads_own(),
+        }
+    }
+
+    /// The folders its template names.
+    pub(super) fn named(&self) -> Vec<Folder> {
+        match &self.render {
+            Render::Format(_) => vec![],
+            Render::Template(t) => t.folders().iter().map(|n| Folder { env: n.env.clone(), path: n.path.clone() }).collect(),
+        }
+    }
+
+    /// Every folder it reads, as indices into [`Writer::folders`].
+    fn reads(&self) -> impl Iterator<Item = usize> + '_ {
+        self.own.into_iter().chain(self.named.iter().copied())
+    }
+}
+
+/// One folder's read in a pass.
+enum Got {
+    Ok(Arc<Read>),
+    /// A key doesn't resolve, or roll gave no answer: why (naming the folder). The files keep what
+    /// they had.
+    Not(String),
+    /// roll refused it: roll's message. The files that read it are removed.
+    Refused(String),
 }
 
 /// The agent's files, and the command run after they change.
 pub(super) struct Writer {
     store: Arc<Store>,
-    folder: Folder,
+    /// Every folder the files read, each once: the agent's own first, when one reads it.
+    folders: Vec<Folder>,
+    /// Which of them is the agent's own.
+    own: Option<usize>,
     outputs: Vec<Output>,
     access: Access,
     /// Whether every file holds the folder (`/health` waits on it).
@@ -73,8 +114,27 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(store: Arc<Store>, folder: Folder, outputs: Vec<Output>, access: Access, on_render: Option<Arc<OnRender>>) -> Writer {
-        Writer { store, folder, outputs, access, written: Default::default(), on_render, pending: vec![], burst: None }
+    /// `own`: the agent's own folder, when a file reads it ([`Output::reads_own`]).
+    pub(super) fn new(store: Arc<Store>, own: Option<Folder>, mut outputs: Vec<Output>, access: Access, on_render: Option<Arc<OnRender>>) -> Writer {
+        let mut folders: Vec<Folder> = own.into_iter().collect();
+        let own = (!folders.is_empty()).then_some(0);
+        let mut at = |f: Folder| match folders.iter().position(|g| *g == f) {
+            Some(i) => i,
+            None => {
+                folders.push(f);
+                folders.len() - 1
+            }
+        };
+        for o in &mut outputs {
+            o.own = if o.reads_own() { own } else { None };
+            o.named = o.named().into_iter().map(&mut at).collect();
+        }
+        Writer { store, folders, own, outputs, access, written: Default::default(), on_render, pending: vec![], burst: None }
+    }
+
+    /// Every folder the files read (`/health` answers for them).
+    pub(super) fn folders(&self) -> &[Folder] {
+        &self.folders
     }
 
     /// Set once every file holds the folder, cleared when roll's refusal removes them.
@@ -82,82 +142,128 @@ impl Writer {
         self.written.clone()
     }
 
-    /// Reads the folder once (from memory while it's fresh) and writes each file whose rendering
-    /// differs from what it holds; removes them all when roll refuses the folder. A template naming
-    /// a key the folder hasn't got is a problem (which file, which keys), and that file keeps what
-    /// it had; the others are written.
-    pub(super) async fn pass(&mut self) -> Vec<String> {
-        let f = &self.folder;
+    /// Reads each folder once (from memory while it's fresh) and writes each file whose rendering
+    /// differs from what it holds; removes the files that read a folder roll refuses. A template
+    /// naming a key a folder hasn't got is a problem (which file, which folder, which keys), and
+    /// that file keeps what it had; the others are written. At `start`, a folder a template names
+    /// that roll refuses, or that holds no key at all (none there, or a typo), is a problem too,
+    /// and nothing is written.
+    pub(super) async fn pass(&mut self, start: bool) -> Vec<String> {
+        let reads = futures::future::join_all(self.folders.iter().map(|f| tokio::time::timeout(READ_TIMEOUT, self.store.read(f)))).await;
+        let got: Vec<Got> = reads
+            .into_iter()
+            .zip(&self.folders)
+            .map(|(r, f)| match r {
+                Ok(Ok(r)) if r.problems.is_empty() => Got::Ok(r),
+                Ok(Ok(r)) => Got::Not(unresolved(f, &r)),
+                Ok(Err(e)) if refused(&e) => Got::Refused(format!("{e:#}")),
+                Ok(Err(e)) => Got::Not(format!("{f}: {e:#}")),
+                Err(_) => Got::Not(format!("{f}: no answer from roll in {} s", READ_TIMEOUT.as_secs())),
+            })
+            .collect();
         let mut problems = vec![];
-        match tokio::time::timeout(READ_TIMEOUT, self.store.read(f)).await {
-            Ok(Ok(r)) if r.problems.is_empty() => {
-                let now = Instant::now();
-                for o in &mut self.outputs {
-                    let text = Zeroizing::new(match &o.render {
-                        Render::Format(format) => crate::secrets::mount::render(&r.values, *format, &[], &o.told),
-                        Render::Template(t) => {
-                            if t.ranges() {
-                                let left: Vec<String> = r.values.keys().filter(|k| crate::sys::steers_here(k)).cloned().collect();
-                                if !left.is_empty() && left != o.left_out {
-                                    eprintln!("roll secrets agent: {}: its range leaves out names that steer this machine's programs (a tag naming one renders it): {}", o.flag, left.join(", "));
-                                }
-                                o.left_out = left;
-                            }
-                            match t.render(&r.values, &r.withheld) {
-                                Ok(text) => text,
-                                Err(why) => {
-                                    problems.push(format!("{}: {why}", o.flag));
-                                    continue;
-                                }
-                            }
-                        }
-                    });
-                    if o.last.as_ref().is_some_and(|l| **l == *text) {
-                        continue;
-                    }
-                    // A change replaces what was there: what this agent wrote, a file it removed, or at
-                    // start one another run left (never a file made where none was).
-                    let changed = o.last.is_some() || o.removed || differs_on_disk(&o.file, &text);
-                    match write_atomic(&o.file, &text, self.access) {
-                        Ok(()) => {
-                            eprintln!("roll secrets agent: wrote {} ({f}, {} keys)", o.file.display(), r.values.len());
-                            o.last = Some(text);
-                            o.removed = false;
-                            if changed && self.on_render.is_some() {
-                                if !self.pending.contains(&o.file) {
-                                    self.pending.push(o.file.clone());
-                                }
-                                self.burst = Some((self.burst.map_or(now, |b| b.0), now));
-                            }
-                        }
-                        Err(e) => eprintln!("roll secrets agent: {}: {e:#}", o.flag),
-                    }
+        if start {
+            for (i, (f, g)) in self.folders.iter().zip(&got).enumerate().filter(|(i, _)| Some(*i) != self.own) {
+                let flags = self.flags_reading(i);
+                match g {
+                    Got::Refused(e) => problems.push(format!("{flags}: roll refused {f} ({e})")),
+                    Got::Ok(r) if r.values.is_empty() && r.withheld.is_empty() => problems.push(format!("{flags}: {f} has no keys (no such folder, or an empty one)")),
+                    _ => {}
                 }
             }
-            Ok(Ok(r)) => eprintln!("roll secrets agent: {}: {}; the files keep what they had", self.flags(), unresolved(f, &r)),
-            Ok(Err(e)) if refused(&e) => {
-                for o in &mut self.outputs {
-                    let file = o.file.display();
-                    match std::fs::remove_file(&o.file) {
-                        Ok(()) => {
-                            eprintln!("roll secrets agent: roll refused {f} ({e:#}); removed {file}");
-                            o.removed = true;
-                        }
-                        Err(x) if x.kind() == std::io::ErrorKind::NotFound => eprintln!("roll secrets agent: {}: roll refused {f} ({e:#})", o.flag),
-                        Err(x) => eprintln!("roll secrets agent: roll refused {f} ({e:#}), and removing {file} failed: {x}"),
-                    }
-                    o.last = None;
-                }
+            if !problems.is_empty() {
+                return problems;
             }
-            Ok(Err(e)) => eprintln!("roll secrets agent: {}: {e:#}; the files keep what they had", self.flags()),
-            Err(_) => eprintln!("roll secrets agent: {}: no answer from roll in {} s; the files keep what they had", self.flags(), READ_TIMEOUT.as_secs()),
+        }
+        for (i, g) in got.iter().enumerate() {
+            if let Got::Not(why) = g {
+                eprintln!("roll secrets agent: {}: {why}; the files keep what they had", self.flags_reading(i));
+            }
+        }
+        let now = Instant::now();
+        let empty = BTreeMap::new();
+        for o in &mut self.outputs {
+            let refused_at = o.reads().find(|i| matches!(got[*i], Got::Refused(_)));
+            if let Some(i) = refused_at {
+                let (f, file) = (&self.folders[i], o.file.display().to_string());
+                let Got::Refused(e) = &got[i] else { unreachable!() };
+                match std::fs::remove_file(&o.file) {
+                    Ok(()) => {
+                        eprintln!("roll secrets agent: roll refused {f} ({e}); removed {file}");
+                        o.removed = true;
+                    }
+                    Err(x) if x.kind() == std::io::ErrorKind::NotFound => eprintln!("roll secrets agent: {}: roll refused {f} ({e})", o.flag),
+                    Err(x) => eprintln!("roll secrets agent: roll refused {f} ({e}), and removing {file} failed: {x}"),
+                }
+                o.last = None;
+                continue;
+            }
+            let reads: Option<Vec<&Read>> = o.reads().map(|i| if let Got::Ok(r) = &got[i] { Some(&**r) } else { None }).collect();
+            let Some(reads) = reads else { continue };
+            fn values(r: &Read) -> Values<'_> {
+                Values { values: &r.values, withheld: &r.withheld }
+            }
+            let (own, named) = match o.own {
+                Some(_) => (values(reads[0]), reads[1..].iter().map(|r| values(r)).collect::<Vec<_>>()),
+                None => (Values { values: &empty, withheld: &[] }, reads.iter().map(|r| values(r)).collect()),
+            };
+            let text = Zeroizing::new(match &o.render {
+                Render::Format(format) => crate::secrets::mount::render(own.values, *format, &[], &o.told),
+                Render::Template(t) => {
+                    let left: Vec<String> = t
+                        .ranges()
+                        .into_iter()
+                        .flat_map(|at| {
+                            let (v, f) = match at {
+                                None => (own, o.own.map(|i| &self.folders[i])),
+                                Some(n) => (named[n], Some(&self.folders[o.named[n]])),
+                            };
+                            let f = f.map(ToString::to_string).unwrap_or_default();
+                            v.values.keys().filter(|k| crate::sys::steers_here(k)).map(move |k| if at.is_none() { k.clone() } else { format!("{k} ({f})") }).collect::<Vec<_>>()
+                        })
+                        .collect();
+                    if !left.is_empty() && left != o.left_out {
+                        eprintln!("roll secrets agent: {}: its range leaves out names that steer this machine's programs (a tag naming one renders it): {}", o.flag, left.join(", "));
+                    }
+                    o.left_out = left;
+                    match t.render(own, &named) {
+                        Ok(text) => text,
+                        Err(why) => {
+                            problems.push(format!("{}: {why}", o.flag));
+                            continue;
+                        }
+                    }
+                }
+            });
+            if o.last.as_ref().is_some_and(|l| **l == *text) {
+                continue;
+            }
+            // A change replaces what was there: what this agent wrote, a file it removed, or at
+            // start one another run left (never a file made where none was).
+            let changed = o.last.is_some() || o.removed || differs_on_disk(&o.file, &text);
+            match write_atomic(&o.file, &text, self.access) {
+                Ok(()) => {
+                    let from = o.reads().map(|i| self.folders[i].to_string()).collect::<Vec<_>>().join(", ");
+                    eprintln!("roll secrets agent: wrote {} ({from})", o.file.display());
+                    o.last = Some(text);
+                    o.removed = false;
+                    if changed && self.on_render.is_some() {
+                        if !self.pending.contains(&o.file) {
+                            self.pending.push(o.file.clone());
+                        }
+                        self.burst = Some((self.burst.map_or(now, |b| b.0), now));
+                    }
+                }
+                Err(e) => eprintln!("roll secrets agent: {}: {e:#}", o.flag),
+            }
         }
         self.written.store(self.outputs.iter().all(|o| o.last.is_some()), Ordering::SeqCst);
         problems
     }
 
-    fn flags(&self) -> String {
-        self.outputs.iter().map(|o| o.flag.as_str()).collect::<Vec<_>>().join(", ")
+    /// The flags of the files that read folder `i`.
+    fn flags_reading(&self, i: usize) -> String {
+        self.outputs.iter().filter(|o| o.reads().any(|j| j == i)).map(|o| o.flag.as_str()).collect::<Vec<_>>().join(", ")
     }
 
     /// When `--on-render` runs next: once the burst has been still for [`QUIET`], or [`MOST`] after
@@ -188,7 +294,7 @@ impl Writer {
     }
 
     async fn pass_logged(&mut self) {
-        for why in self.pass().await {
+        for why in self.pass(false).await {
             eprintln!("roll secrets agent: {why}; the file keeps what it had");
         }
     }
@@ -207,7 +313,8 @@ fn differs_on_disk(file: &Path, text: &str) -> bool {
 }
 
 /// `text` in `file`: a new file beside it, 0600 or as `access` says (owner-only on Windows), renamed
-/// over the old one, so a reader sees the old file or the new one, never part of one.
+/// over the old one, so a reader sees the old file or the new one, never part of one. Synced before
+/// the rename, and on Unix its directory after, so a crash leaves one of them whole.
 pub(super) fn write_atomic(file: &Path, text: &str, access: Access) -> anyhow::Result<()> {
     use anyhow::Context;
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -218,8 +325,10 @@ pub(super) fn write_atomic(file: &Path, text: &str, access: Access) -> anyhow::R
     let _ = access;
     #[cfg(windows)]
     crate::sys::acl::private(tmp.as_file()).with_context(|| format!("making {} private", tmp.path().display()))?;
-    std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+    std::io::Write::write_all(&mut tmp, text.as_bytes()).and_then(|()| tmp.as_file().sync_all()).with_context(|| format!("writing {}", file.display()))?;
     tmp.persist(file).with_context(|| format!("writing {}", file.display()))?;
+    #[cfg(unix)]
+    std::fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))?;
     Ok(())
 }
 

@@ -187,6 +187,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}/enqueue", post(enqueue).delete(dequeue).patch(set_lane))
         .route("/v1/code/changes/{id}/approve-run", post(approve_run))
         .route("/v1/code/changes/{id}/revisions", get(change_revisions))
+        .route("/v1/code/changes/{id}/events", get(change_events))
         .route("/v1/code/changes/{id}/revise", post(revise))
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
@@ -219,6 +220,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::inbox::routes())
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
+        .merge(crate::viewed::routes())
         .merge(crate::releases::routes())
         .merge(crate::archive::routes())
         // Writes carry file contents (base64 for binary): room for a file of MAX_WRITE_FILE.
@@ -1161,7 +1163,8 @@ async fn change_revisions(State(code): S, caller: Caller, Path(id): Path<String>
 
 async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
     let (r, c) = code.writable_change(&caller, &id)?;
-    Ok(Json(code.update_change(&r, &c, &b)?))
+    let by = crate::inbox::person(&code, &caller)?;
+    Ok(Json(code.update_change_by(&r, &c, &b, by.as_deref())?))
 }
 
 async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
@@ -1173,7 +1176,14 @@ async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> 
 async fn enqueue(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
-    Ok(landed_or_queued(code.enqueue(&r, &c, lane(&b)?, &caller).await?))
+    let lane = lane(&b)?;
+    let v = code.enqueue(&r, &c, lane, &caller).await?;
+    // Queued (not landed at once, nor already queued): a line on its timeline.
+    if v["status"] == "queued" && c.state != ChangeState::Queued {
+        let by = crate::inbox::person(&code, &caller)?;
+        code.db.add_change_events(&c.id, &[("queued", json!({ "lane": lane.as_str() }))], by.as_deref())?;
+    }
+    Ok(landed_or_queued(v))
 }
 
 async fn set_lane(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
@@ -1187,7 +1197,10 @@ async fn set_lane(State(code): S, caller: Caller, Path(id): Path<String>, Body(b
 
 async fn dequeue(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
     let (r, c) = code.writable_change(&caller, &id)?;
-    Ok(Json(code.dequeue(&r, &c)?))
+    let out = code.dequeue(&r, &c)?;
+    let by = crate::inbox::person(&code, &caller)?;
+    code.db.add_change_events(&c.id, &[("dequeued", json!({}))], by.as_deref())?;
+    Ok(Json(out))
 }
 
 async fn revise(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
@@ -1220,7 +1233,25 @@ async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) ->
 async fn reopen_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
     let (_, c) = code.writable_change(&caller, &id)?;
     Code::refuse_agent_reopen(&caller)?;
-    Ok(Json(code.reopen_change(&c)?))
+    let by = crate::inbox::person(&code, &caller)?;
+    Ok(Json(code.reopen_change(&c, by.as_deref())?))
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    /// Only events after this one (its `seq`): the next page.
+    after: Option<i64>,
+}
+
+/// What happened to a change besides its pushes and comments, oldest first, 200 a page.
+async fn change_events(State(code): S, caller: Caller, Path(id): Path<String>, Q(q): Q<EventsQuery>) -> Result<Json<Vec<ChangeEvent>>> {
+    let (_, c) = code.readable_change(&caller, &id)?;
+    let mut events = code.db.change_events(&c.id, q.after, 200)?;
+    // An outsider's change (a fork's pull request): MCP's lockdown withholds its events' text.
+    for e in &mut events {
+        e.outside = c.outside;
+    }
+    Ok(Json(events))
 }
 
 async fn report_check(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {

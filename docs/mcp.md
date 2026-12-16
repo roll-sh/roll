@@ -865,6 +865,14 @@ halves off). A call that is egress with both marks says so instead.
   are taken too, for a strict deployment; `read` and `scan` aren't (a read after reading is the
   trifecta's other half).
 - `[]` holds nothing more: only the trifecta asks, as before.
+
+A few calls are held while `untrusted` is live whatever `flow_guard_acts` says, because what they
+write becomes an agent's standing orders: setting a bot's instructions (`agents_set_bot_instructions`;
+decided 2026-12-15). Their catalogue rows say so (`flow_holds`), the approval's `flow` says what the
+call does ("… and this call changes what a bot is told on every turn (…): words an agent just read
+never become a bot's standing orders"), and the rest goes as above. roll code's own MCP server
+refuses the same calls. Editing and confirming a bot's memory aren't a token's at all: they're a
+person's, in their session.
 - It's the agent's, as the rest of the guard is: calls of the API itself and people's sessions are
   never held, and nor is a hop's owner (decided for already).
 
@@ -4269,6 +4277,7 @@ previews and packages are listed once those products are on.
 | `previews_get_trace` | One trace's spans, oldest first (masked). | `GET /v1/previews/{id}/traces/{trace}` |
 | `previews_mask_suggestions` | Columns that look like people's data and aren't masked in previews, with the rule each would take. | `GET /v1/previews/projects/{project}/mask-suggestions` |
 | `previews_suggest` | The roll.toml `[preview]` section roll suggests for each of a project's repos without one, detected on its default branch (nothing applied). | `GET /v1/previews/projects/{project}/suggest` |
+| `previews_seed_base` | What would keep a project's previews from branching from a seeded base (`seed.base`) as its saved rules, canvas and repos stand: stops (no seed, off, no data, a resource that can't take one or isn't branched in full, masks with masked bases off, `data_at`, a default branch with no head) and notes on what its key leaves out; never that a preview will use it (read). | `GET /v1/previews/projects/{project}/seed-base` |
 | `previews_subset_estimate` | How many rows a subset of a project's Postgres would keep under its rules (or a draft), per table and against the cap and deadline, from statistics alone. | `POST /v1/previews/projects/{project}/subset-estimate` |
 | `previews_metrics` | Each of a preview's services' CPU and memory now. | `GET /v1/previews/{id}/metrics` |
 | `previews_logs` | A preview's deploy and service logs. | `GET /v1/previews/{id}/logs` |
@@ -4301,6 +4310,8 @@ previews and packages are listed once those products are on.
 | `previews_resolve_note` | A note from the preview page's feedback button marked dealt with (write). | `POST /v1/previews/{id}/notes/{note}/resolve` |
 | `previews_assign_note` | A preview note assigned to one of the project's members who can open its previews (mailed once), given a priority, or both; `clear` takes either off (write). | `PUT /v1/previews/{id}/notes/{note}/assignment` |
 | `previews_note_to_work` | A note from a preview page made a work item on its change's repo (a GitHub issue on a repo mirrored there, a guest's note excepted), once a note (write; the repo's code too). | `POST /v1/previews/{id}/notes/{note}/work` |
+| `previews_askable_bots` | The bots the token's person may ask about a preview: roll code's mention list for its change, or none with why (a fork's preview, no change, no write on the repo) (read). | `GET /v1/previews/{id}/ask` |
+| `previews_ask_bot` | A bot asked about a preview's note, or about a failed preview's error: the person's own comment on the change through roll code, mentioning the bot, with the note quoted (a team member's only) or the failure's last lines (masked) and links to what the preview serves (write; the repo's code too; a person's token only; never on a fork's preview). | `POST /v1/previews/{id}/ask` |
 | `previews_replay` | A preview's recent GETs asked again of it and of main's preview, in the background; `previews_get`'s `replay` has how each answered (write). | `POST /v1/previews/{id}/replay` |
 | `previews_screenshot` | A preview's page as an image the agent can look at (`diff`, `page`, `view`); accepting a visual change stays a person's (admin, no tool). | `GET /v1/previews/{id}/screenshot` |
 | `previews_fetch` | A preview's page read through roll as a visitor gets it, without a share link (Vercel's `web_fetch_vercel_url`): status, a few headers and the text, masked as its logs are, cut at 256 KiB (`path`, `service`, `head`); reveal, since a page can show copies of production's people. `review_preview` uses it on the pages a change touches. | `GET /v1/previews/{id}/fetch` |

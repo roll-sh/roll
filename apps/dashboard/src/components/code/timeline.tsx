@@ -1,8 +1,9 @@
-import { CircleCheck, CircleX, GitCommitHorizontal, GitMerge, GitPullRequestClosed, MessageSquare } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleX, Eye, GitCommitHorizontal, GitMerge, GitPullRequest, GitPullRequestClosed, ListOrdered, MessageSquare, Pencil, Tag } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { changesetHref } from "@/components/repo/paths";
 import type { ChangeEvent } from "@/lib/change-timeline";
+import type { ChangeHistoryEvent } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { reviewerName } from "@/lib/review";
 import { ago, formatDateTime } from "@/lib/time";
@@ -74,6 +75,29 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
         <Link href={changesetHref(repo, e.as)} className="font-mono text-[11.5px] text-fg hover:text-accent">
           {shortId(e.as)}
         </Link>
+      </>
+    );
+  } else if (e.kind === "history") {
+    const h = e.event;
+    const who = h.by ? <span className="text-fg">{h.by}</span> : null;
+    const said: Record<ChangeHistoryEvent["kind"], [ReactNode, ReactNode]> = {
+      labeled: [<Tag key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, <>added the label <span className="text-fg">{h.data.label}</span></>],
+      unlabeled: [<Tag key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, <>removed the label <span className="text-fg">{h.data.label}</span></>],
+      renamed: [<Pencil key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, <>changed the title from <span className="line-through">{h.data.from}</span> to <span className="text-fg">{h.data.to}</span></>],
+      draft: [<CircleDashed key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "marked this as a draft"],
+      ready: [<Eye key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "marked this as ready for review"],
+      queued: [<ListOrdered key="i" className={`${icon} text-accent`} strokeWidth={1.5} />, <>added this to the merge queue{h.data.lane === "urgent" ? " (urgent)" : ""}</>],
+      dequeued: [<ListOrdered key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "removed this from the merge queue"],
+      closed: [<GitPullRequestClosed key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "closed this"],
+      reopened: [<GitPullRequest key="i" className={`${icon} text-ok`} strokeWidth={1.5} />, "reopened this"],
+    };
+    const [m, what] = said[h.kind] ?? [null, h.kind];
+    mark = m;
+    text = (
+      <>
+        {who}
+        {who ? " " : ""}
+        {who ? what : <span className="first-letter:uppercase">{what}</span>}
       </>
     );
   } else {

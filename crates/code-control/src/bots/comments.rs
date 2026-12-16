@@ -695,6 +695,40 @@ pub(crate) struct MentionQuery {
     q: String,
 }
 
+/// The bots `caller`'s mention in `r` would summon ([`summoner`]), as the mention list's rows: the
+/// repo's owner's, then the caller's own (a person's bots, named `owner/handle`), at most
+/// [`MENTIONABLE_MAX`] of those `hit` keeps.
+fn askable(code: &Code, caller: &Caller, author: &Author, r: &RepoRow, hit: &dyn Fn(&str, &str) -> bool) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut owners = vec![r.owner_id.clone()];
+    if let Caller::Owner { id, .. } = caller
+        && *id != r.owner_id
+    {
+        owners.push(id.clone());
+    }
+    for o in &owners {
+        let bots = code.db.sql().query(&format!("SELECT {} FROM bots WHERE owner_id = ? ORDER BY handle_lower", super::BOT_COLS), [o.as_str()], super::bot_row)?;
+        for b in bots {
+            if out.len() >= MENTIONABLE_MAX || !hit(&b.handle, &b.display_name) || summoner(code, caller, author, &b, r)?.is_none() {
+                continue;
+            }
+            let owner_name = code.owner_name_of(&b.owner_id);
+            let (busy, _) = super::api::bot_activity(code, &b.id)?;
+            out.push(json!({
+                "kind": "bot", "id": b.id, "name": mention_name(code, &b, r), "owner": owner_name, "display_name": b.display_name, "role": b.role,
+                "avatar": super::api::avatar_json(&b.avatar), "busy": busy, "hold": hold_now(code, &b, r)?,
+            }));
+        }
+    }
+    Ok(out)
+}
+
+/// How a comment in `r` names `b`: `handle` for the repo's owner's bot, `owner/handle` for anyone
+/// else's (a person's own).
+fn mention_name(code: &Code, b: &BotRow, r: &RepoRow) -> String {
+    if b.owner_id == r.owner_id { b.handle.clone() } else { format!("{}/{}", code.owner_name_of(&b.owner_id), b.handle) }
+}
+
 /// `GET /v1/code/repos/{owner}/{repo}/mentionable?q=` (§10.5): who typing `@` here can name. The
 /// bots are the ones the caller's mention would summon (the same rule a comment's mention meets:
 /// [`summoner`]), with how busy each is and why it would hold now; nobody else is told which
@@ -703,31 +737,10 @@ pub(crate) async fn mentionable(State(code): S, caller: Caller, Path((owner, rep
     let r = code.readable(&caller, &owner, &repo)?;
     let q = q.q.trim().trim_start_matches('@').to_lowercase();
     let hit = |name: &str, display: &str| q.is_empty() || name.to_lowercase().contains(&q) || display.to_lowercase().contains(&q);
-    let mut out = Vec::new();
-    if let Ok(author) = author(&code, &caller, &r) {
-        // The repo's owner's bots, then the caller's own (a person's bots, named `owner/handle`).
-        let mut owners = vec![r.owner_id.clone()];
-        if let Caller::Owner { id, .. } = &caller
-            && *id != r.owner_id
-        {
-            owners.push(id.clone());
-        }
-        for o in &owners {
-            let bots = code.db.sql().query(&format!("SELECT {} FROM bots WHERE owner_id = ? ORDER BY handle_lower", super::BOT_COLS), [o.as_str()], super::bot_row)?;
-            for b in bots {
-                if out.len() >= MENTIONABLE_MAX || !hit(&b.handle, &b.display_name) || summoner(&code, &caller, &author, &b, &r)?.is_none() {
-                    continue;
-                }
-                let owner_name = code.owner_name_of(&b.owner_id);
-                let name = if b.owner_id == r.owner_id { b.handle.clone() } else { format!("{owner_name}/{}", b.handle) };
-                let (busy, _) = super::api::bot_activity(&code, &b.id)?;
-                out.push(json!({
-                    "kind": "bot", "id": b.id, "name": name, "owner": owner_name, "display_name": b.display_name, "role": b.role,
-                    "avatar": super::api::avatar_json(&b.avatar), "busy": busy, "hold": hold_now(&code, &b, &r)?,
-                }));
-            }
-        }
-    }
+    let mut out = match author(&code, &caller, &r) {
+        Ok(author) => askable(&code, &caller, &author, &r, &hit)?,
+        Err(_) => Vec::new(),
+    };
     let people: Vec<(String, &'static str)> = match code.db.owner_by_id(&r.owner_id)? {
         Some(o) if o.kind == OwnerKind::User => vec![(o.id, "owner")],
         Some(o) => match code.org_reach.get() {
@@ -767,4 +780,89 @@ fn hold_now(code: &Code, bot: &BotRow, r: &RepoRow) -> Result<Option<String>> {
         _ => {}
     }
     Ok(super::api::waiting(code, &bot.id)?["text"].as_str().filter(|t| !t.is_empty()).map(str::to_string))
+}
+
+// ── asked from another product ──
+
+/// What [`Code::ask_bot_on_change`] did: the comment that asks, the bot as the comment names it
+/// (`rev`, or `ada/rev` for a person's own), and the session and turn its acknowledgement names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub comment: String,
+    pub bot: String,
+    pub session: String,
+    pub turn: String,
+    /// The same `key` again: the comment it made then, and nothing new.
+    pub again: bool,
+}
+
+impl Code {
+    /// The bots `asker` may ask on `change`, as the mention list's rows (`GET …/mentionable`,
+    /// the same rule: [`summoner`]). None for someone who can't write the change's repo, as their
+    /// mention would summon none.
+    pub fn askable_bots(&self, asker: &roll_auth::SignedIn, change: &str) -> Result<Vec<Value>> {
+        let caller = self.session_caller(asker)?;
+        let (r, _) = self.readable_change(&caller, change)?;
+        match author(self, &caller, &r) {
+            Ok(author) => askable(self, &caller, &author, &r, &|_, _| true),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// `asker` asks bot `bot` (`rev`, `@rev`, `ada/rev`) on `change`: their comment on its
+    /// conversation, `@bot` then `text`, posted through the conversation's own path ([`post`]), so
+    /// the mention acknowledges, opens the bot's session and writes its `bot_inbox` row in the
+    /// comment's write, as one typed there does. For another product that asks on a person's
+    /// behalf while they wait (roll previews' "Ask a bot", docs/previews.md).
+    ///
+    /// Refused before anything is written unless the comment would summon that bot: only a person
+    /// (never the operator, a token with no person behind it or a bot: `not_a_person`, as a
+    /// comment's), who can write the change's repo now (403), naming a bot their mention summons
+    /// there (404 otherwise, the same for a bot that doesn't exist and one they can't summon, so
+    /// nobody learns which bots there are, §7.2).
+    pub async fn ask_bot_on_change(&self, asker: &roll_auth::SignedIn, change: &str, bot: &str, text: &str, key: Option<&str>) -> Result<Asked> {
+        let caller = self.session_caller(asker)?;
+        let (r, c) = self.readable_change(&caller, change)?;
+        let who = match author(self, &caller, &r)? {
+            who @ Author::Person(_) => who,
+            Author::Bot(..) => return Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::COMMENTS.into())),
+        };
+        if !Code::writes(&caller, &r) {
+            return Err(Error::Forbidden(format!("asking a bot on a change takes write access to {}", r.full_name())));
+        }
+        let named = bot.trim().trim_start_matches('@');
+        let unknown = || Error::NotFound(format!("a bot @{named} to ask on {}", r.full_name()));
+        let (owner_id, handle) = match named.split_once('/') {
+            Some((owner, handle)) => (self.db.owner(owner)?.map(|o| o.id), handle),
+            None => (Some(r.owner_id.clone()), named),
+        };
+        let found = match owner_id {
+            Some(o) => bot_by_handle(self.db.sql(), &o, handle)?,
+            None => None,
+        };
+        let b = found.ok_or_else(unknown)?;
+        if summoner(self, &caller, &who, &b, &r)?.is_none() {
+            return Err(unknown());
+        }
+        let name = mention_name(self, &b, &r);
+        let body = format!("@{name} {}", text.trim());
+        // `@rev stop` stops its session instead of asking it.
+        if stop_command(&body).is_some() {
+            return Err(Error::Invalid("say what you're asking".into()));
+        }
+        let mut input = json!({ "body": body });
+        if let Some(key) = key {
+            input["key"] = json!(key);
+        }
+        let (status, Json(comment)) = post(self, &caller, "change", &c.id, &input).await?;
+        let ack = comment["acks"].as_array().and_then(|acks| acks.iter().find(|a| a["bot"] == b.id.as_str()));
+        let ack = ack.ok_or_else(|| Error::Conflict(format!("@{name} wasn't asked: its access changed as the comment was posted")))?;
+        Ok(Asked {
+            comment: comment["id"].as_str().unwrap_or_default().to_string(),
+            bot: name,
+            session: ack["session"].as_str().unwrap_or_default().to_string(),
+            turn: ack["turn"].as_str().unwrap_or_default().to_string(),
+            again: status == StatusCode::OK,
+        })
+    }
 }

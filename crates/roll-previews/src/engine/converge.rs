@@ -38,6 +38,17 @@ const MASK_BASE_HOLD_MS: i64 = 30 * 60_000;
 /// How long a branch waits for a masked base another converge is making.
 const MASK_BASE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// The data a preview of `project` branches under `s` (`trusted`: not a fork's): every data
+/// resource on its canvas the rules don't skip, with how each is branched.
+pub(super) fn data_wanted(project: &roll_workspace::Project, s: &Settings, trusted: bool) -> Vec<(Kind, String, Mode)> {
+    project
+        .resources
+        .iter()
+        .filter_map(|res| Kind::of_workspace(res.kind).map(|k| (k, res.r#ref.clone())))
+        .filter_map(|(k, parent)| s.mode_for(k, &parent, trusted).map(|m| (k, parent, m)))
+        .collect()
+}
+
 impl Engine {
     pub(super) async fn converge_one(&self, r: Row) {
         let id = r.id.clone();
@@ -465,12 +476,7 @@ impl Engine {
         let name = branch_name(&r.id);
 
         // 1. Data: a branch of every data resource of the project the rules don't skip.
-        let wanted: Vec<(Kind, String, Mode)> = project
-            .resources
-            .iter()
-            .filter_map(|res| Kind::of_workspace(res.kind).map(|k| (k, res.r#ref.clone())))
-            .filter_map(|(k, parent)| s.mode_for(k, &parent, r.trusted).map(|m| (k, parent, m)))
-            .collect();
+        let wanted = data_wanted(&project, &s, r.trusted);
         // A resource whose rule changed (branch ↔ schema) is branched again in its new mode: a
         // project that moves to structure-only stops keeping full copies at once.
         let changed: Vec<ResourceRow> = self

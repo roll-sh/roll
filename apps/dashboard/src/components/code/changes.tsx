@@ -19,8 +19,8 @@ import { ChangeAgent } from "./change-agent";
 import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
 import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, primary } from "../ui";
-import { DiffViewer, type DiffReview } from "./diff";
-import { DiffParts, showRevision, Truncated, usePart, usePick, useRevisions } from "./revisions";
+import { DiffViewer, type DiffReview, type ViewedSync } from "./diff";
+import { DiffParts, showRevision, Truncated, useChangeHistory, usePart, usePick, useRevisions } from "./revisions";
 import { timelineItems } from "./timeline";
 import { changeEvents } from "@/lib/change-timeline";
 import { pickLabel, revisionSpan } from "@/lib/revisions";
@@ -263,9 +263,16 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const { diff: partDiff, error: partError } = usePart(repoName, span?.from, span?.to);
   // The conversation's pushes, reviews and ending, by the fields they read (the change is read again often).
   const [state, landedAs, updatedAt, endedAt, endedBy] = [change?.state, change?.landed_as ?? null, change?.updated_at ?? 0, change?.ended_at, change?.ended_by];
+  const history = useChangeHistory(change?.id, change?.updated_at);
+  // A signed-in person's Viewed marks on the whole diff are kept with roll (another browser has them).
+  const viewedId = info?.auth.caller.kind === "owner" ? change?.id : undefined;
+  const viewedSync = useMemo<ViewedSync | undefined>(
+    () => (viewedId ? { read: () => codeApi.viewed(viewedId), mark: (path, print) => (print ? codeApi.markViewed(viewedId, path, print) : codeApi.unmarkViewed(viewedId, path)) } : undefined),
+    [viewedId],
+  );
   const events = useMemo(
-    () => (state ? timelineItems(changeEvents({ state, landed_as: landedAs, updated_at: updatedAt, ended_at: endedAt, ended_by: endedBy }, revisions, review.reviews), repoName ?? "", (n) => showRevision(setPick, n)) : undefined),
-    [state, landedAs, updatedAt, endedAt, endedBy, revisions, review.reviews, repoName],
+    () => (state ? timelineItems(changeEvents({ state, landed_as: landedAs, updated_at: updatedAt, ended_at: endedAt, ended_by: endedBy }, revisions, review.reviews, history), repoName ?? "", (n) => showRevision(setPick, n)) : undefined),
+    [state, landedAs, updatedAt, endedAt, endedBy, revisions, review.reviews, repoName, history],
   );
   // A part's threads, when it ends at the head: its files' new side only (their lines are the
   // head's), kept the same array while nothing changes (the diff re-reads what it's handed).
@@ -605,7 +612,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label={pick ? `Loading ${pickLabel(pick)}…` : "Loading what changed since your review…"} /></div>
                         )
                       ) : (
-                        <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head, base: diff.merge_base ?? diff.base } : undefined} />
+                        <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={diffReview} viewedScope={c.id} viewedSync={viewedSync} at={repo ? { repo: repo.full_name, rev: diff.head, base: diff.merge_base ?? diff.base } : undefined} />
                       )}
                       <Truncated diff={span ? partDiff : diff} />
                     </>

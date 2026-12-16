@@ -703,9 +703,55 @@ seeded parents are paid for once; with `seed.base` (`"seed": {…, "base": true,
   seeds its own data as without it, and its activity says why. roll apps' `run.preview_seed` runs
   per preview as before.
 
+- **In the settings, with what would stop it.** `seed.base` is the project's settings' (the API's
+  `seed`, never `roll.toml`'s), and the dashboard's preview rules have it beside the seed: a
+  switch, "Seed once, branch many" (off and disabled until the seed has its image and command:
+  it's the seed's), and with it on the seed's inputs, a path a line. `GET
+  /v1/previews/projects/{project}/seed-base` (read; roll MCP's `previews_seed_base`) says what
+  would keep the project's previews from a seeded base as its saved rules, its canvas and its
+  repos' default branches stand now, each decided by the code a preview's converge decides it
+  with (`Engine::seed_base_check`, `seed_base_resource_stop`), for a preview of a trusted change.
+  Its `stops`, each with a `code`, what it's about and roll's `why`:
+  - `no_seed`, `off`: no seed is set, or its `base` is off (`on` false; nothing else is read);
+  - `no_data`: no data resource on the canvas that the rules don't skip;
+  - `kind` (`resource`): a product whose branches can't come from a branch, or that isn't on
+    this node;
+  - `mode` (`resource`): branched as structure only or a subset, not in full;
+  - `no_masked_base` (`resource`): masked, with masked bases off (`ROLL_PREVIEWS_MASK_BASE_HOURS=0`);
+  - `data_at`: the previews' data is as of another time;
+  - `no_head` (`repo`): that repo's default branch has no head, so its previews have no inputs
+    to key a base by. A stop with a `repo` holds for that repo's previews only.
+
+  Its `notes` say what the base's key leaves out, which stops nothing: `input_missing` (`repo`,
+  `path`: an input that isn't a file of 16 MiB or less at that repo's head counts as absent),
+  `no_inputs` (`repo`: no inputs named and its `roll.toml` has no `[preview]` section, so the
+  base is keyed by the seed's image and command alone and a change to what the seed reads makes
+  no new one) and `unread` (`repo`: its default branch or its inputs couldn't be read, within 10
+  s a repo, so what its previews would do isn't known). `repos` are the heads it read. It makes,
+  claims and wakes nothing.
+
+  **It never says a preview will use the base**, because that isn't known until one is made:
+  a head whose seed inputs aren't the default branch's, data that isn't all fresh (a resource
+  added later, one reset alone, a restore point put back), a fork's preview on structure-only
+  data and a masked base that couldn't be made are each preview's own, said in its activity. No
+  stops means only that nothing in the rules, the canvas or the repos stops it.
+
+  The dashboard asks it when the rules are opened with `seed.base` on, and after a save with it
+  on that changes the seed or what its base depends on (`resources`, `data`, `data_at`,
+  `masking`). With a stop or a note to say, the save doesn't close the form: it starts again on
+  the rules as saved, with what roll said beside the switch and brought into view ("Saved. As the
+  saved rules stand, no preview would branch from a seeded base:", or "some previews wouldn't"
+  when every stop is one repo's), each line in the form's own words with the way out (the
+  resource by its name on the canvas: "Set it to Skip under Data", "Clear "Data as of"", "Push to
+  it"; roll's `why` for a code the form has no words for), then the sentence that each preview
+  still decides for itself. With nothing to say the save closes the form as any save does, and a
+  check that couldn't be read says so rather than nothing.
+
 Tests: `engine.rs::with_seed_base_the_seed_runs_once_and_every_preview_branches_its_rows`,
 `a_change_that_edits_the_seeds_inputs_runs_its_own_seed`,
-`concurrent_first_previews_make_one_seeded_base`.
+`concurrent_first_previews_make_one_seeded_base`,
+`the_seed_base_check_says_what_would_stop_it`; the dashboard's
+`preview-settings.test.tsx` ("says what would stop a seeded base when it's saved").
 
 ## Branches per product
 
@@ -5788,6 +5834,77 @@ service's: "Notes on every preview", below).
   each row tagged with why; `previews_list` (`for`) in roll MCP.
   `for_me_lists_what_waits_on_you_across_your_projects`,
   `a_review_request_in_roll_code_waits_on_its_reviewer`.
+- **Ask a bot**. On a note's
+  thread, and on a failed preview's error, a person picks a bot and says what they want; roll
+  posts it as their comment on the preview's change, mentioning the bot, and the bot answers
+  there. `GET /v1/previews/{id}/ask` lists who can be asked, `POST /v1/previews/{id}/ask`
+  `{bot, note?, text?, key?}` asks (no `note`: about the preview's failure, 409 unless it's
+  `failed`).
+  - **roll code decides everything about the bot.** The comment goes through roll code's own
+    conversation path, as the person (`Code::ask_bot_on_change`, which calls the route's own
+    `post`): the mention acknowledges in the comment's write, opens or steers the bot's session
+    on the change and writes its `bot_inbox` row, exactly as one typed on the change does
+    (docs/code/bots.md §5.2). Previews starts, steers and authorises nothing, reads no event to
+    do it, and keeps no record of the ask but a line in the preview's activity and a reply under
+    the note ("Asked rev (a bot) about this note"). The bot then acts at the least of its own
+    access, the asker's rights and its person's, pushes only to `bot/<handle>/…` or this change,
+    and its work waits for a person's approval, all roll code's.
+  - **Who may be asked** is roll code's mention list for the change's repo
+    (`GET /v1/code/repos/{owner}/{repo}/mentionable`, the bots only): the bots this person's
+    mention summons there now (`comments::summoner`), read on every call. Naming any other bot is
+    a 404, the same for one that doesn't exist, so the route tells nobody which bots there are.
+  - **Who may ask**: a person who can write the change's repo now (roll code's rule for whose
+    mention summons a bot; 403 otherwise, and their list is empty). A person means their session
+    or their own token, as roll code's comments take either; the operator and a token with
+    nobody behind it are refused with roll code's own answer (`not_a_person`; rolld's gate
+    refuses the token first). An agent's token (`agent:<name>`) never asks on someone's behalf:
+    it's roll code's own credential, which rolld's gate doesn't take on previews' routes at all,
+    and a bot's turn has roll code's MCP only. A token must write the repo's code as well as the
+    preview (`writes_code`, as a note's work item).
+  - **What the bot is given.** A bot reads its asker's comment as its asker's words, not as
+    data (docs/code/bots.md §7.1), and its turn's credential opens no route of previews'. So the
+    comment is all of its context, and roll chooses what goes in it:
+    - the person's own words (`text`, 2,000 characters; a default sentence when they give none);
+    - a note left by someone on the team: its words quoted (1,500 characters, what can hide
+      instructions removed as roll code removes it from an outsider's text), with its page, its
+      element and who left it as code. A quote and code name nobody: roll code reads no mention
+      in either, so a note that says `@lint` summons no second bot;
+    - a note from outside the team (a share link's guest, a reader who can't push): nothing of
+      it, not its words, its page or its author's name. The comment says a note from outside the
+      team is meant and links to it; the person's own `text` is required (400 without);
+    - a failed preview: the last 20 lines of the error the preview shows (300 characters each),
+      as a code block that says it's the preview's own output;
+    - links to what the preview already serves, never copies: the note's thread in the dashboard
+      (its crop and session replay are there), its crop and its replay where it has them, and
+      the preview's logs. They're for the people reading the change, and for a bot only where
+      its own rights open them.
+
+    What roll takes from the preview (a note's words and place, a failure's lines) is masked as
+    the preview's logs are (`Engine::mask_text`: its secrets, variables and branches'
+    credentials), and an ask whose masks can't be read fails rather than say it unmasked. The
+    links are roll's own ids and stay whole (a preview's id is among what its logs hide, so a
+    mask over them would only break them). What the comment holds is what the asker reads
+    themselves: the note is a review on their change, and the error and the logs are the
+    preview's read routes.
+  - **A fork's preview asks no bot** (403, and its list is empty with why). Everything such a
+    preview shows and prints (its pages, its logs, its error, a replay of its pages) is what code
+    from outside the repo wrote, and the comment would hand it to a bot as the words of a person
+    who may summon it, with rights to push to the change. Masking doesn't help: the risk is what
+    the text says, not what it leaks. Refusing is the safer of the two answers, and it costs
+    little: the person can still mention the bot on the change itself, where roll code treats a
+    fork's change as outside (the turn is marked untrusted) and nothing of the preview's goes
+    along.
+  - **Bounds.** One comment an ask, at most roll code's ten a minute per person on a change
+    (429). The same `key` again answers the comment it made then (200), so a second click posts
+    nothing. A preview of no change (a branch's, main's) has no change to ask on: 409.
+
+  The dashboard has "Ask a bot" on a note's thread and under a failed preview's error
+  (`components/workspace/preview-ask-bot.tsx`): the bots with their faces and the "bot" chip,
+  what a turn of each would wait on, a line for the person's words, and what roll will add.
+  `previews_askable_bots` and `previews_ask_bot` in roll MCP, for an agent working with a
+  person's own token.
+  `asking_a_bot_from_a_note_posts_the_comment_that_wakes_it`,
+  `only_a_person_who_writes_the_change_asks_a_bot`, `a_forks_preview_asks_no_bot`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -5962,6 +6079,8 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the preview's |
 | `PUT /v1/previews/{id}/notes/{note}/assignment` | `{assignee?: string \| null, priority?: "urgent" \| "high" \| "medium" \| "low" \| null}` (one at least; 400 with neither, or for another field) | `{assignee, priority}` as they read now (`null`: none): `assignee` a roll handle of one of the project's members whose own role opens its previews (400 for anyone else, the same whether the handle names nobody or someone who isn't the project's), `null` for nobody; `priority` `null` for none; a field not given stays as it is. A new assignee is mailed once ("Notes assigned, with a priority"). 404 for a note that isn't the preview's, 409 for a resolved one. Write on the preview (kept by previews: nothing is said on its change) |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 409 on a preview of no change; 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the preview's |
+| `GET /v1/previews/{id}/ask` | | `{bots: [{name, owner, display_name, role, avatar, busy, hold?}], why?}`: the bots the caller may ask about this preview, roll code's mention list for its change (`name` as a comment writes it: `rev`, or `ada/rev` for a person's own; `busy`: what it's working on now; `hold`: why a turn of it would wait). None, with `why`, for a caller who is nobody to comment as (the operator, a token with no person behind it), a token that doesn't write the repo's code, a preview of no change, a fork's preview, and someone who can't write the change's repo ("Ask a bot"). Read |
+| `POST /v1/previews/{id}/ask` | `{bot, note?, text?, key?}`: `bot` a `name` from the list; `note` a note's id (without it, the preview's failure); `text` the caller's own words (2,000 characters; required for a note from outside the team); `key` 1 to 200 characters | 201 `{comment, bot, session, turn, url?}`: the caller's comment on the change (`cmt_…`) that asks the bot, the bot's session and turn there, and the change's page; 200 with the same for a `key` asked before. 403 for anyone but a person (`not_a_person` from the gate for a token with nobody behind it), for a person who can't write the change's repo, for a token that doesn't write its code, and on a fork's preview; 404 for a bot they can't ask there and for a note that isn't open on the preview; 409 on a preview of no change, and without `note` on one that hasn't failed; 400 for a `text` or `key` too long, an unknown field, or an outsider's note with no `text`; 429 past roll code's comments a minute. Write on the preview, and on the repo's code |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
 | `GET /v1/previews/{id}/mail/{mail}` | | One caught message as sent, as `text/plain` (never rendered) |
 | `GET /v1/previews/{id}/connect` | | `{branches: [{kind, parent, vars}]}`: each data branch's connection as its services get it, the branch's own credentials (a Postgres branch's role, never the parent's or a superuser's), read from the products each time; 409 while it's being deleted |
@@ -5998,7 +6117,8 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
-| `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile on a runtime that can't build one; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
+| `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
+| `GET /v1/previews/projects/{project}/seed-base` | | `SeedBaseCheck`: whether the saved rules' `seed.base` is on, and what would keep the project's previews from branching from a seeded base as the rules, the canvas and its repos' default branches stand now ("Seeded once, branched many", In the settings). `stops` empty says nothing is known to stop it, never that a preview will use it. Reads the project's repos' default branches (each seed input, 10 s a repo at most); makes, claims and wakes nothing. 404 for a project that isn't the caller's |
 | `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table) or a saved relation it would (said as the subset says it); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
 | `GET /v1/previews/projects/{project}/notes?state=&limit=&after=&assignee=&priority=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else); `assignee`: only those assigned to this roll handle, to the caller (`me`: a person's, 400 for the operator) or to nobody (`none`); `priority`: only those of this one (400 for another word). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, assignee?, priority?, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/sessions?by=&path=&why=&preview=&branch=&since=&until=&q=&did=&then=&limit=&after=` | | `{sessions: ProjectSession[], next, people, funnel, on, days}`: the kept sessions across the project's previews ("A project's sessions in one list"), newest first; `by` a handle, `path` a page exactly, `why` `error`, `request`, `rage` or `sample` (400 for anything else), `preview` an id, `branch` the previews of a branch, `since`/`until` when it was kept (ms), `q` words in the page, its errors, its requests' paths or its console lines as kept (masked; any case, 200 characters at most); `did` what its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`: "Filtered by what people did"), `then` another step after it, given up to 4 times for a funnel, each after the one before ("Funnels"; 400 for a step roll can't read, `then` without `did`, or more than 5 steps); `by` 100, `path` 300, `preview` 64 and `branch` 255 characters at most; `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectSession = {id, by, service, path, why, ms, size, at, link, outside?, preview, title, change, branch, number, github_pr, error?, errors, requests, console}`: a session as `GET …/{id}/sessions` lists it, with its preview, its first error's words, how many errors, requests and console lines its timeline holds, and its `link` at its first error. `people`: the handles the readable previews' sessions are of (100 at most); `funnel`: with `did`, `{read, reached: [n…]}`, how many of the sessions the page read reached each step (each session counted on one page), else `null`; `on`, `days`: the project's rule. Only the previews the caller reads, each asked as its notes are: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each session its `preview`'s). `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_project_sessions` |
@@ -6101,6 +6221,19 @@ type Activity = { at: number; message: string };
 type Job = { image: string; run: string; timeout_s?: number /* 600 */; memory_mb?: number /* 1024 */;
   base?: boolean /* the seed's only: run once into a seeded base previews branch from ("Seeded once, branched many"); false */;
   inputs?: string[] /* the seed's only: the files it reads, at most 32 (none: roll.toml's [preview] section) */ };
+type SeedBaseCheck = {
+  on: boolean;                        // the saved rules have a seed with base on
+  stops: SeedBaseStop[];              // what would keep previews from a seeded base; [] is "nothing known stops it", never "it applies"
+  notes: SeedBaseStop[];              // what its base's key leaves out: input_missing, no_inputs, unread
+  repos: { repo: string; head: string | null }[]; // the project's repos, each at the default branch's head it was read at
+};
+type SeedBaseStop = {
+  code: "no_seed" | "off" | "no_data" | "kind" | "mode" | "no_masked_base" | "data_at" | "no_head" | "input_missing" | "no_inputs" | "unread";
+  resource?: string;                  // "<kind>:<ref>": kind, mode, no_masked_base
+  repo?: string;                      // only this repo's previews: no_head, and every note
+  path?: string;                      // input_missing: the seed input
+  why: string;                        // roll's reason, as a preview's activity says it
+};
 type Settings = {
   enabled: boolean;
   branches: string[];                 // globs on the change's branch; ["*"]
@@ -7605,7 +7738,14 @@ assigned, with a priority, and waiting on you: a note's assignee (a project memb
 opens its previews) and priority, mailed once per assignment and filterable, and
 `GET /v1/previews?for=me` with "Waiting on you" on "Your previews": reviews asked of you, notes
 assigned to you or mentioning you, across your projects ("Notes assigned, with a priority",
-"Waiting on you"). Then a repo's own
+"Waiting on you"). Then `seed.base` in the settings: its switch and inputs beside the seed in the
+dashboard's preview rules, and `GET …/seed-base` saying, when it's saved, what would stop it (a
+resource that can't take a base or isn't branched in full, masks with no masked base, `data_at`,
+a default branch with no head) and what its key leaves out, never that a preview will use it
+("Seeded once, branched many", In the settings). Then ask a bot: on a note or a failed preview, a
+person asks one of the bots their mention summons on the change, as their own comment through roll
+code, with the note quoted or the failure's last lines masked and links to its crop, replay and
+logs; never on a fork's preview ("Ask a bot"). Then a repo's own
 Dockerfile: `[preview] dockerfile` is built once per preview, service and revision into the kept
 image its starts run from, under a build's rules (no secret, its context a copy, a fork's only
 once approved, on a BuildKit of its project's own with no way to this host), refused on Fargate
@@ -7613,16 +7753,12 @@ saying why, and suggested for a repo that has one ("`[preview]`", "A repo's own 
 
 1. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-2. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
-   through roll code's comment, with the note's crop, replay and logs as its context.
-3. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+2. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-4. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
-    from applying said when it's saved.
-5. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+3. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-6. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+4. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

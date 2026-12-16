@@ -8615,6 +8615,7 @@ dependencies = [
  "url",
  "urlencoding",
  "windows-sys 0.61.2",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -10131,6 +10132,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tokio-rustls 0.26.6",
+ "tracing",
  "unicode-segmentation",
  "xxhash-rust",
  "zeroize",

@@ -1,7 +1,7 @@
 import { Check, ChevronDown } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { codeApi, type ChangeRevision, type Compare } from "@/lib/code-api";
+import { codeApi, type ChangeHistoryEvent, type ChangeRevision, type Compare } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { pickLabel, pickRevision, rebased, revisionSpan, type RevisionPick } from "@/lib/revisions";
 import { useDismiss, walkArrows } from "../menu-keys";
@@ -332,3 +332,25 @@ export function usePick(key: string | undefined, revision?: number): [RevisionPi
   }, [pick, revision, write]);
   return [pick, setPick, waiting];
 }
+
+/**
+ * What happened to a change besides its pushes and comments (its timeline's labels, title, draft,
+ * queue, closing and reopening), read again as it's updated (`updated`, its `updated_at`).
+ * Unread: none (the timeline still has its pushes and reviews).
+ */
+export function useChangeHistory(changeId: string | undefined, updated: number | undefined): ChangeHistoryEvent[] {
+  const [read, setRead] = useState<{ id: string; list: ChangeHistoryEvent[] } | null>(null);
+  useEffect(() => {
+    if (!changeId) return;
+    let alive = true;
+    codeApi.changeEvents(changeId).then(
+      (list) => alive && setRead({ id: changeId, list }),
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [changeId, updated]);
+  return read && read.id === changeId ? read.list : NONE;
+}
+const NONE: ChangeHistoryEvent[] = [];
