@@ -2093,7 +2093,8 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
 /// An index scan of a table past the model whose key runs something (an InitPlan:
 /// `deferred_keys`) binds its keys at its first read, before deciding on parallel workers: a
 /// wide range (90% of the rows) reads with workers, a narrow one (20 rows) without, as the
-/// range-size check decides for a scan whose keys were bound as it opened (agent 356's review).
+/// range-size check decides for a scan whose keys were bound as it opened, a constant key's
+/// wide range the control (agent 356's review).
 #[test]
 fn deferred_keys_bind_before_the_parallel_decision() {
     use pg_engine::exec::scan::PAR_INDEX_WORKERS;
@@ -2112,9 +2113,15 @@ fn deferred_keys_bind_before_the_parallel_decision() {
              ANALYZE pz;
              SET enable_seqscan = off;
              SET enable_bitmapscan = off;
-             SET enable_indexonlyscan = off",
+             SET enable_indexonlyscan = off;
+             SET min_parallel_index_scan_size = '8kB'",
         );
+        // (min_parallel_index_scan_size at a page: the wide range is past it, the narrow one
+        // isn't; at its default this table's ranges all read too little for workers.)
         let workers = || PAR_INDEX_WORKERS.with(|c| c.get());
+        let before = workers();
+        assert_eq!(rows(&mut s, "SELECT count(*), sum(id) FROM pd WHERE v < 900").concat(), "[Int8(18000), Int8(179111000)]");
+        assert!(workers() > before, "a constant key's wide range reads with workers");
         let wide = "SELECT count(*), sum(id) FROM pd WHERE v < (SELECT max(x) FROM pz)";
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {wide}")).join("\n");
         assert!(plan.contains("Index Scan using pd_v on pd"), "{plan}");
