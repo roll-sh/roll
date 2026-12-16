@@ -111,6 +111,7 @@ pub fn verified(cluster: &Cluster, v: &VerifiedKey) -> EsResult<Principal> {
     let generation = k.pointer(&["metadata", METADATA, DERIVE]).filter(|d| !d.is_null()).map(|d| d.get("generation").and_then(Value::as_i64).unwrap_or(0));
     if k.get("invalidated").and_then(Value::as_bool) == Some(true)
         || k.get("expiration").and_then(Value::as_i64).is_some_and(|e| e <= now_ms)
+        || super::api_keys::maker_problem(st.metadata.xpack.family(KEYS), k, now_ms).is_some()
         || generation != Some(v.auth.generation)
         || v.auth.exp.saturating_add(SKEW_S) < now_ms / 1000
     {
@@ -249,8 +250,10 @@ pub fn authenticate(cluster: &Cluster, token: &str) -> EsResult<Principal> {
     let st = cluster.state();
     let Some(k) = st.metadata.xpack.get(KEYS, key_id) else { return Err(unverified()) };
     let now_ms = crate::time::now_millis();
+    // Its parent lives no longer than the keys that made it, and neither does it.
     if k.get("invalidated").and_then(Value::as_bool) == Some(true)
         || k.get("expiration").and_then(Value::as_i64).is_some_and(|e| e <= now_ms)
+        || super::api_keys::maker_problem(st.metadata.xpack.family(KEYS), k, now_ms).is_some()
         || k.get("type").and_then(Value::as_str).is_some_and(|t| t != "rest")
     {
         return Err(unverified());
@@ -705,6 +708,38 @@ mod tests {
             }
             assert!(authenticate(&c, &token("other")).is_err(), "named for another cluster");
         }
+    }
+
+    /// A derived key stops with its parent, and its parent with the keys that made it: once
+    /// the API key that made a browser key is invalidated, no key derived from that browser
+    /// key holds, at the node's check or after it.
+    #[tokio::test]
+    async fn a_parent_an_api_key_made_stops_its_derived_keys_with_its_maker() {
+        let mut cfg = crate::ClusterConfig::new("shop");
+        cfg.catalog_id = Some("srch_1".into());
+        cfg.unsealed_secrets = true;
+        let c = Cluster::open(cfg, std::sync::Arc::new(crate::MemoryStore::new())).await.unwrap();
+        let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"maker"}"#).await;
+        assert_eq!(s, 200, "{v}");
+        let (maker, encoded) = (v.get("id").and_then(Value::as_str).unwrap().to_string(), v.get("encoded").and_then(Value::as_str).unwrap().to_string());
+        let body = r#"{"name":"saas","role_descriptors":{"r":{"indices":[{"names":["i"],"privileges":["read"]}]}},"metadata":{"roll_browser":{"cluster":"srch_1","indices":["i"],"rate_limit":{"per_minute":100},"derive":{"secret":"rdks_t","generation":1}}}}"#;
+        let mut req = crate::rest::EsRequest::json("POST", "/_security/api_key", body.to_string());
+        req.headers.push(("Authorization".into(), format!("ApiKey {encoded}")));
+        let r = crate::rest::handle(&c, req).await;
+        let v = crate::json::parse(&r.body).ok().flatten().unwrap_or(Value::Null);
+        assert_eq!(r.status, 200, "a browser key an API key makes: {v}");
+        let id = v.get("id").and_then(Value::as_str).unwrap();
+        assert_eq!(c.state().metadata.xpack.get(KEYS, id).and_then(|k| k.get(super::super::api_keys::MADE_BY)).and_then(Value::as_str), Some(maker.as_str()), "its maker, on record");
+        let exp = crate::time::now_millis() / 1000 + 600;
+        let token = sign("rdks_t", &format!(r#"{{"key":"{id}","cluster":"shop","exp":{exp}}}"#));
+        let p = authenticate(&c, &token).expect("while the key that made its parent lives");
+        let AuthKind::ApiKey(a) = &p.kind else { panic!("an API key") };
+        let seen = VerifiedKey { key: id.to_string(), auth: a.derived.as_deref().expect("narrowed").clone() };
+        assert!(verified(&c, &seen).is_ok(), "as the node verified it");
+        let (s, v) = call(&c, "DELETE", "/_security/api_key", &format!(r#"{{"ids":["{maker}"]}}"#)).await;
+        assert_eq!(s, 200, "{v}");
+        assert!(authenticate(&c, &token).is_err(), "once the key that made its parent is invalidated");
+        assert!(verified(&c, &seen).is_err(), "and for the rest of a request the node had verified");
     }
 
     #[test]
