@@ -519,6 +519,10 @@ impl apps_control::integrations::SecretSource for BindsRefs {
     async fn bind_ref_runtime(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, env: &str) -> anyhow::Result<String> {
         Ok(format!("operator@runtime:{env}"))
     }
+    // The operator reveals what it bound (a write of production's variables asks it).
+    async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+        Ok(true)
+    }
 }
 
 async fn world() -> World {
@@ -10725,6 +10729,10 @@ async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll
         }
         async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
             true
+        }
+        // The operator may reveal the folder (a write of production's variables asks it).
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> anyhow::Result<bool> {
+            Ok(true)
         }
         // Production is protected: the first write opens a request, which is applied by hand.
         async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {
