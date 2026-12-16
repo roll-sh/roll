@@ -2,7 +2,7 @@ import { Check, ChevronDown, Link2, ChevronRight, ChevronsUpDown, ChevronUp, Cop
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { markViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
-import { fileLines, splitRows, type Expansion, type Gap, type Line, type Side } from "@/lib/diff";
+import { diffLines, fileLines, splitRows, toPatch, type Expansion, type Gap, type Line, type Side } from "@/lib/diff";
 import {
   draftsOnRow,
   endsSelection,
@@ -38,7 +38,13 @@ const followed = { at: "" };
 const here = (hash: string) => window.location.pathname + window.location.search + hash;
 
 /** Where a diff's files are: their repo and the revision they're read at (the file links). */
-export type DiffAt = { repo: string; rev: string };
+export type DiffAt = {
+  repo: string;
+  rev: string;
+  /** The old side's revision (a pull request's merge base, a changeset's parent): a file too large to
+   *  diff by default is diffed in the browser from it ("Load diff"). */
+  base?: string;
+};
 
 /** Files over this many diff lines start collapsed (unless they have threads). */
 const COLLAPSE_LINES = 400;
@@ -514,6 +520,66 @@ function Split({ ctx, threads, findLine }: { ctx: FileCtx; threads: Thread[]; fi
   );
 }
 
+/** "Load diff" reads both sides only up to this each: past it the file's own page is the way. */
+const LOAD_DIFF_MAX = 4 * 1024 * 1024;
+
+/**
+ * A file the server didn't diff (GitHub's "Load diff"): both sides read as the viewer, their sizes
+ * asked first, and diffed here; added or deleted, one side whole. Without the old side's revision
+ * (`at.base`) it only says so.
+ */
+type Loaded = { patch: string; additions: number; deletions: number };
+
+/** Rows a loaded diff shows at most: past it, the file's own page (the viewer draws every row). */
+const LOAD_DIFF_ROWS = 20_000;
+
+function LoadDiff({ file, at, onLoaded }: { file: FileDiff; at?: DiffAt; onLoaded: (l: Loaded) => void }) {
+  const [state, setState] = useState<"idle" | "loading" | { error: string }>("idle");
+  const old = file.change === "added" ? null : at?.base ? { rev: at.base, path: file.old_path ?? file.path } : undefined;
+  const now = file.change === "deleted" ? null : at ? { rev: at.rev, path: file.path } : undefined;
+  if (!at || old === undefined || now === undefined) return <p className="px-4 py-3 text-[12px] text-subtle">Diff too large to show</p>;
+  const load = async () => {
+    setState("loading");
+    try {
+      const sides = [old, now];
+      const heads = await Promise.all(sides.map((x) => (x ? codeApi.blobHead(at.repo, x.rev, x.path) : null)));
+      if (heads.some((h) => h && h.size > LOAD_DIFF_MAX)) {
+        return setState({ error: `It's over ${LOAD_DIFF_MAX >> 20} MB: the file's own page shows it whole.` });
+      }
+      const bytes = await Promise.all(
+        sides.map(async (x) => {
+          if (!x) return null;
+          const blob = await codeApi.blob(at.repo, x.rev, x.path);
+          if (!blob) throw new Error("gone");
+          return blob.bytes;
+        }),
+      );
+      // The server diffs no file this big, whatever it holds: a picture or an archive is no text.
+      if (bytes.some((b) => b && b.subarray(0, 8000).includes(0))) return setState({ error: "It's a binary file." });
+      const [rawA, rawB] = bytes.map((b) => (b ? new TextDecoder().decode(b) : null));
+      if (rawA === rawB) return setState({ error: "Its two sides are the same." });
+      const [a, b] = [rawA, rawB].map((t) => (t === null ? null : t.replace(/\n$/, "")));
+      if (a !== null && a === b) return setState({ error: "Only the newline at the end of the file differs." });
+      const whole = (text: string, kind: "add" | "del"): Line[] => text.split("\n").map((t, k) => (kind === "add" ? { kind, text: t, old: null, new: k + 1 } : { kind, text: t, old: k + 1, new: null }));
+      const rows = a === null ? whole(b ?? "", "add") : b === null ? whole(a, "del") : diffLines(a, b);
+      const diff = toPatch(rows);
+      if (diff.additions + diff.deletions > LOAD_DIFF_ROWS) return setState({ error: "Too many lines changed to show here: the file's own page shows it whole." });
+      onLoaded(diff);
+    } catch {
+      setState({ error: "It couldn't be read." });
+    }
+  };
+  return (
+    <p className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-[12px] text-subtle">
+      Large diffs aren&apos;t shown by default.
+      <button type="button" onClick={load} disabled={state === "loading"} className="text-accent hover:underline disabled:opacity-60">
+        {state === "loading" ? <span className="shimmer">Loading…</span> : "Load diff"}
+      </button>
+      {typeof state === "object" && <span className="text-danger">{state.error}</span>}
+    </p>
+  );
+}
+
 /** A patch's row count without parsing it (a collapsed file never parses). */
 function patchRows(patch: string) {
   let n = 1;
@@ -522,7 +588,7 @@ function patchRows(patch: string) {
 }
 
 export function FileDiffView({
-  file,
+  file: given,
   mode = "unified",
   review,
   focused = null,
@@ -562,6 +628,14 @@ export function FileDiffView({
   viewed?: Viewed;
   onViewed?: (on: boolean) => void;
 }) {
+  // A file the server didn't diff (too large by default), diffed here once asked ("Load diff"),
+  // kept with the revisions it was read at (a new one shows the button again).
+  const [loaded, setLoaded] = useState<(Loaded & { at: string }) | null>(null);
+  const at_ = `${at?.base}:${at?.rev}`;
+  const file = useMemo(
+    () => (loaded && loaded.at === at_ && !given.patch ? { ...given, patch: loaded.patch, additions: loaded.additions, deletions: loaded.deletions } : given),
+    [given, loaded, at_],
+  );
   const threads = useMemo(() => (review ? threadsForFile(file, review.threads) : []), [file, review]);
   const [open, setOpen] = useState(() => !file.patch || patchRows(file.patch) <= COLLAPSE_LINES || threads.length > 0);
   // Unchanged lines shown (all, or a gap's twenty at a time): the new file's text, read when first
@@ -714,7 +788,7 @@ export function FileDiffView({
         ) : file.change === "renamed" && !file.patch ? (
           <p className="px-4 py-3 text-[12px] text-subtle">Moved without changes</p>
         ) : !file.patch ? (
-          <p className="px-4 py-3 text-[12px] text-subtle">Diff too large to show</p>
+          <LoadDiff file={file} at={at} onLoaded={(l) => setLoaded({ ...l, at: at_ })} />
         ) : (
           mode === "split" ? <Split ctx={ctx} threads={threads} findLine={pin} /> : <Unified ctx={ctx} placement={placement} findLine={pin} />
         ))}

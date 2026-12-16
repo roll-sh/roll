@@ -3,6 +3,7 @@ import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-re
 import { ChangeChecks } from "@/components/code/ci-runs";
 import { Markdown } from "@/components/code/markdown";
 import { DiffViewer } from "@/components/code/diff";
+import { LinkedIssue } from "@/components/code/linked-issue";
 import { DiffParts, showRevision, Truncated, usePart, usePick, useRevisions } from "@/components/code/revisions";
 import { timelineItems } from "@/components/code/timeline";
 import { changeEvents } from "@/lib/change-timeline";
@@ -73,7 +74,7 @@ function ChangeView() {
   // that ends at the head, their lines being the head's).
   const { revisions, more } = useRevisions(c.id, c.revision);
   // Kept in the address; another pull request starts where its address says.
-  const [pick, setPick, pickWaiting] = usePick(c.id);
+  const [pick, setPick, pickWaiting] = usePick(c.id, c.revision);
   const span = pick ? revisionSpan(revisions, pick) : null;
   const part = usePart(repo, span?.from, span?.to);
   const partThreads = useMemo(() => {
@@ -144,12 +145,12 @@ function ChangeView() {
                 part.error ? (
                   <p className="text-[13px] text-danger">{part.error}</p>
                 ) : part.diff ? (
-                  <DiffViewer lineLinks files={part.diff.files} review={span.to === c.head && partThreads ? { threads: partThreads } : undefined} viewedScope={`${c.id}:${span.from}..${span.to}`} at={{ repo, rev: part.diff.head }} />
+                  <DiffViewer lineLinks files={part.diff.files} review={span.to === c.head && partThreads ? { threads: partThreads } : undefined} viewedScope={`${c.id}:${span.from}..${span.to}`} at={{ repo, rev: part.diff.head, base: part.diff.base }} />
                 ) : (
                   <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the revisions…" /></div>
                 )
               ) : (
-                <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head }} />
+                <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head, base: diff.merge_base ?? diff.base }} />
               )}
               <Truncated diff={span ? part.diff : diff} />
             </div>
@@ -266,7 +267,9 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
       {c.work_item && (
         <section>
           <h2 className="text-[13px] font-semibold">Issue</h2>
-          <p className="mt-2 font-mono text-[12px] text-muted">{c.work_item}</p>
+          <p className="mt-2 min-w-0">
+            <LinkedIssue id={c.work_item} repo={c.repo} />
+          </p>
         </section>
       )}
     </aside>

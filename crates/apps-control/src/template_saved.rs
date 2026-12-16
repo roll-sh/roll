@@ -34,6 +34,11 @@
 //! Postgres the service links (`pg:<ref>`), read through roll Postgres' own `read_only` route as
 //! whoever runs it; a link's as its maker, who must still be able to read that database on every
 //! read, a kept result's too. Everything else here is the same for both.
+//!
+//! A link that stops reading because its maker can't any more (Dataclips' "owner no longer has
+//! access") is marked stopped on its row, and the project's notification targets hear it, as a
+//! `data.link_stopped` event, at most once a link every [`TOLD_EVERY`]; its holder still gets the
+//! 404 of an unknown link.
 
 use crate::data_source::{Source, engine};
 use crate::integrations::Acting;
@@ -126,7 +131,36 @@ pub struct QueryLink {
     /// When its last read answered a kept result in place of an error ([`Stale`]): when that
     /// result was read. None when its last read was fresh.
     pub stale_from: Option<i64>,
+    /// Since when it reads for nobody because its maker can't any more, and why ([`Stopped`]);
+    /// none once a read finds them able again.
+    pub stopped_at: Option<i64>,
+    pub stopped_reason: Option<String>,
+    /// When its maker was last told it stopped (one [`TOLD_EVERY`] at most).
+    #[serde(skip)]
+    pub stopped_told_at: Option<i64>,
 }
+
+/// Why a link stopped reading for its maker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stopped {
+    /// Its maker may no longer make a link to the query (`LinkMakers`).
+    Service,
+    /// Its maker may no longer read the linked Postgres it runs on (`Resources::pg_may_read`).
+    Database,
+}
+
+impl Stopped {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stopped::Service => "service",
+            Stopped::Database => "database",
+        }
+    }
+}
+
+/// A link's maker is told it stopped reading at most this often (a holder reading it in a loop
+/// sends one notification a day, not one a read).
+pub const TOLD_EVERY: i64 = DAY_MS;
 
 /// What a link's read answers: its saved query's name, when its rows were read (milliseconds),
 /// the rows, and why they're older than the link's `max_age`, when they are.
@@ -444,20 +478,53 @@ impl Apps {
             Some(m) => m.reaches(&maker, service, &env, &link.saved).await,
             None => maker == Acting::Operator,
         };
-        let reads = match &source {
-            Source::Template => true,
+        let stopped = match &source {
+            _ if !reaches => Some(Stopped::Service),
+            Source::Template => None,
+            // (No branch to read on is no answer about the maker: the 404, untold.)
             Source::Pg(r) => match self.pg_branch(service, &env, r).await {
-                Ok(branch) => self.deps.resources.pg_may_read(&maker, r, branch.as_deref()).await,
-                Err(_) => false,
+                Ok(branch) => (!self.deps.resources.pg_may_read(&maker, r, branch.as_deref()).await).then_some(Stopped::Database),
+                Err(_) => return Err(none()),
             },
         };
-        if !(reaches && reads) {
+        let expired = link.expires_at <= code_sql::now_ms();
+        if let Some(why) = stopped {
+            if !expired {
+                self.link_stopped(service, &env, &link, &maker, &source, why).await;
+            }
             return Err(none());
         }
-        if link.expires_at <= code_sql::now_ms() {
+        if expired {
             return Err(Error::NotFound("this link has expired: ask for a new one".into()));
         }
+        if link.stopped_at.is_some() {
+            let (sid, id) = (service.to_string(), link.id.clone());
+            if let Err(e) = self.db(move |s| s.query_link_reads_again(&sid, &id)).await {
+                tracing::warn!(link = %link.id, error = %e, "apps: a link reading again stays marked stopped");
+            }
+        }
         Ok((env, link, maker))
+    }
+
+    /// Link `link` stopped reading because its maker can't any more: marked so on its row, and,
+    /// unless they were told in the last [`TOLD_EVERY`] for the same reason, told through the
+    /// project's notification targets (`data.link_stopped`, in the same write). The row read with
+    /// the link says whether to write at all, so a holder reading it in a loop writes once a day,
+    /// past the link's [`READS_A_MINUTE`] already. Its event names the saved query and the maker,
+    /// never the query's text. A failed write is logged: the holder's answer is the 404 either way.
+    async fn link_stopped(self: &Arc<Self>, service: &str, env: &str, link: &QueryLink, maker: &Acting, source: &Source, why: Stopped) {
+        let now = code_sql::now_ms();
+        if link.stopped_reason.as_deref() == Some(why.as_str()) && link.stopped_told_at.is_some_and(|t| now - t < TOLD_EVERY) {
+            return;
+        }
+        let mut data = json!({ "link": link.id, "saved": link.saved, "maker": link.created_by.clone().unwrap_or_else(|| maker.as_kept()), "why": why.as_str() });
+        if let Source::Pg(r) = source {
+            data["database"] = json!(r);
+        }
+        let (sid, e, id) = (service.to_string(), env.to_string(), link.id.clone());
+        if let Err(err) = self.db(move |s| s.query_link_stopped(&sid, &e, &id, why.as_str(), TOLD_EVERY, data)).await {
+            tracing::warn!(link = %link.id, error = %err, "apps: couldn't mark a link stopped");
+        }
     }
 
     /// `GET /v1/apps/query-links/{service}/{token}[?format=…]`: the link's saved query's last
@@ -618,7 +685,7 @@ fn failed(e: Error) -> Error {
         Error::Conflict(_) => Error::Conflict(LINK_FAILED.into()),
         Error::Refused(c, _) => Error::Refused(c, LINK_FAILED.into()),
         Error::TooLarge(_) => Error::TooLarge(LINK_FAILED.into()),
-        Error::Forbidden(_) | Error::StepUpRequired(_) => Error::Forbidden(LINK_FAILED.into()),
+        Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) => Error::Forbidden(LINK_FAILED.into()),
         Error::Unavailable(_) => Error::Unavailable(LINK_FAILED.into()),
         Error::TooSoon(n, _) => Error::TooSoon(n, LINK_FAILED.into()),
         Error::Db(_) | Error::Internal(_) => Error::Internal(LINK_FAILED.into()),

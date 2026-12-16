@@ -3733,7 +3733,7 @@ previews and packages are listed once those products are on.
 | `postgres_reset_branch` | A branch back to its parent's current state, in place (Neon's reset from parent). | `POST /v1/projects/{id}/branches/{branch}/reset` |
 | `postgres_get_endpoint` | An endpoint's compute state and limits. | `GET /v1/endpoints/{id}` |
 | `postgres_update_endpoint` | An endpoint's autoscaling limits and suspend timeout. | `PATCH /v1/endpoints/{id}` |
-| `postgres_query` | Run read-only SQL on an endpoint: it runs in a read-only transaction, so writes fail. Returns columns and rows. | `POST /v1/endpoints/{endpoint}/query` |
+| `postgres_query` | Run read-only SQL on an endpoint, one statement a call: it runs in a read-only transaction that is always rolled back, so writes fail. Returns columns and rows. | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_execute` | Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint; without `admin` on the endpoint, as a role that owns the database's objects, never the superuser (decision 6). With `admin`, as the superuser on a self-hosted rolld, and as the branch's own role on roll's hosted fleet, where tenants never hold the superuser ([permissions.md](permissions.md), "Postgres SQL"). | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_describe_schema` | Every table's columns and types on an endpoint (read-only). | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_explain` | A statement's plan as JSON, without running it (Neon's explain). | `POST /v1/endpoints/{id}/query` (read-only, `EXPLAIN (FORMAT JSON)`) |
@@ -4269,6 +4269,7 @@ previews and packages are listed once those products are on.
 | `previews_get_trace` | One trace's spans, oldest first (masked). | `GET /v1/previews/{id}/traces/{trace}` |
 | `previews_mask_suggestions` | Columns that look like people's data and aren't masked in previews, with the rule each would take. | `GET /v1/previews/projects/{project}/mask-suggestions` |
 | `previews_suggest` | The roll.toml `[preview]` section roll suggests for each of a project's repos without one, detected on its default branch (nothing applied). | `GET /v1/previews/projects/{project}/suggest` |
+| `previews_seed_base` | What would keep a project's previews from branching from a seeded base (`seed.base`) as its saved rules, canvas and repos stand: stops (no seed, off, no data, a resource that can't take one or isn't branched in full, masks with masked bases off, `data_at`, a default branch with no head) and notes on what its key leaves out; never that a preview will use it (read). | `GET /v1/previews/projects/{project}/seed-base` |
 | `previews_subset_estimate` | How many rows a subset of a project's Postgres would keep under its rules (or a draft), per table and against the cap and deadline, from statistics alone. | `POST /v1/previews/projects/{project}/subset-estimate` |
 | `previews_metrics` | Each of a preview's services' CPU and memory now. | `GET /v1/previews/{id}/metrics` |
 | `previews_logs` | A preview's deploy and service logs. | `GET /v1/previews/{id}/logs` |

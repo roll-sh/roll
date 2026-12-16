@@ -116,6 +116,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/mask-suggestions", get(mask_suggestions))
         .route("/v1/previews/projects/{project}/suggest", get(suggest))
         .route("/v1/previews/projects/{project}/subset-estimate", post(subset_estimate))
+        .route("/v1/previews/projects/{project}/seed-base", get(seed_base))
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
         .route("/v1/previews/projects/{project}/hooks", get(hooks).post(create_hook))
         .route("/v1/previews/projects/{project}/hooks/{hook}", axum::routing::delete(delete_hook))
@@ -2319,6 +2320,13 @@ async fn subset_estimate(AxState(e): S, Path(project): Path<String>, grant: Opti
         }
     }
     e.subset_estimate(&project, &resource, rules).await.map(Json)
+}
+
+/// What would keep the project's previews from branching from a seeded base (`seed.base`), as its
+/// saved rules, its canvas and its repos stand now: `{on, stops, notes, repos}` (docs/previews.md,
+/// "Seeded once, branched many"). Read only: nothing is made, claimed or woken.
+async fn seed_base(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<crate::engine::SeedBaseCheck>> {
+    e.seed_base_check(&project).await.map(Json)
 }
 
 /// The rules with `patch` on top: answered as `GET` answers them, with `warnings` when the patch

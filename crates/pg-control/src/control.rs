@@ -836,8 +836,10 @@ impl Control {
     ///
     /// `read_only`: the SQL runs as a login role made for this one query, holding nothing but
     /// `pg_read_all_data` (with `default_transaction_read_only` and a statement timeout), dropped
-    /// with anything it made when the query ends, even if the caller goes away. Postgres itself
-    /// refuses its writes, whatever the SQL does (`SET`, `COMMIT; …`, procedures). A standby can't
+    /// with anything it made when the query ends, even if the caller goes away. The SQL is one
+    /// statement, in a read-only transaction roll opened and rolls back ([`read_only`]): Postgres
+    /// itself refuses its writes, whatever the SQL does (`SET`, `COMMIT`, an owner's `SECURITY
+    /// DEFINER` function), and a second statement is a 400. A standby can't
     /// make the role, and its only user is the superuser: read-only SQL runs on the primary.
     pub async fn query(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs) -> Result<Vec<QueryResult>> {
         Ok(self.query_tagged(endpoint_id, sql, as_, "roll-console").await?.results)
@@ -1295,7 +1297,8 @@ fn decoy_name_ok(role: &str) -> bool {
 pub enum SqlAs {
     /// A role made for the query holding only `pg_read_all_data` and `pg_read_all_stats` (other
     /// sessions' queries and `pg_stat_statements`' text, which slow-query and health tools read),
-    /// in read-only transactions: Postgres refuses its writes.
+    /// running one statement in a read-only transaction that's rolled back ([`read_only`]): Postgres
+    /// refuses its writes.
     ReadOnly,
     /// A role made for the query that is a member of the roles owning the app's objects (the
     /// database's `roll_owner`, a branch's app role) and holds `pg_read_all_data` and
@@ -1436,6 +1439,33 @@ async fn simple(client: &tokio_postgres::Client, sql: &str, bound: Option<Bound>
     Ok((out, cut))
 }
 
+/// `sql` as [`SqlAs::ReadOnly`] runs it on `reader`, a session of this one call's role (dropped
+/// after, so nothing the SQL `SET`s reaches another call): one statement, in a transaction that's
+/// read-only before anything of the caller's runs, rolled back after.
+///
+/// - roll's own first query takes the transaction's snapshot: Postgres lets `SET TRANSACTION READ
+///   WRITE` (or `BEGIN READ WRITE`, `SET transaction_read_only`) make a transaction read-write
+///   only before that, so a function the database's owner made `SECURITY DEFINER` runs read-only too.
+/// - Postgres parses `sql` as a prepared statement first (the extended protocol's Parse, which
+///   refuses a second statement), so a `COMMIT` in it can't be followed by a transaction of its
+///   own. roll never splits or parses it. The same text then runs as a simple query, with nothing
+///   between, so its answer is text as every other mode's is.
+/// - Always rolled back: Postgres sends a `NOTIFY` from a read-only transaction that commits.
+async fn read_only(reader: &tokio_postgres::Client, sql: &str, bound: Option<Bound>) -> Result<(Vec<tokio_postgres::SimpleQueryMessage>, bool)> {
+    if let Err(e) = reader.batch_execute("BEGIN TRANSACTION READ ONLY; SELECT 1").await {
+        return Err(ControlError::Internal(anyhow::anyhow!("opening a read-only transaction: {}", pg_error_text(&e))));
+    }
+    let out = match reader.prepare(sql).await {
+        Err(e) if e.as_db_error().is_some_and(|d| d.message() == "cannot insert multiple commands into a prepared statement") => {
+            Err(ControlError::Invalid("read-only SQL runs one statement at a time: send each statement in a call of its own".into()))
+        }
+        Err(e) => Err(ControlError::Invalid(pg_error_text(&e))),
+        Ok(_) => simple(reader, sql, bound).await,
+    };
+    let _ = reader.batch_execute("ROLLBACK").await;
+    out
+}
+
 /// What [`run_sql`] runs: `sql`, as `as_`, shown as `app`. `first`: a batch run on the same
 /// session before it ([`Control::query_internal_after`]); only roll's own SQL has one. `db`: the
 /// database, `main` but for roll's own SQL in another ([`Control::query_internal_in`]).
@@ -1566,7 +1596,7 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
     };
     let messages = match connect(conn(&role, &pw)).await {
         Ok((reader, reader_conn)) => {
-            let m = simple(&reader, sql, bound).await;
+            let m = if as_ == SqlAs::ReadOnly { read_only(&reader, sql, bound).await } else { simple(&reader, sql, bound).await };
             drop(reader);
             let _ = reader_conn.await;
             m

@@ -1821,6 +1821,79 @@ async fn concurrent_first_previews_make_one_seeded_base() {
     assert!(waited >= 1, "the others waited for it");
 }
 
+/// `GET …/seed-base` says what would keep the project's previews from a seeded base, each as
+/// `seed_plan` decides it for a preview, and what its base would be keyed by that a person may not
+/// mean; with nothing to say it says nothing (never that a preview will use it).
+#[tokio::test]
+async fn the_seed_base_check_says_what_would_stop_it() {
+    use tower::ServiceExt;
+    let e = seeded_base_env("insert into users values ('ada');");
+    let seed = |more: serde_json::Value| {
+        let mut seed = json!({ "image": "postgres:18-alpine", "run": "psql \"$DATABASE_URL\" -f seed/data.sql" });
+        seed.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        seed
+    };
+    // What the check says under `rules` (on the defaults): whether it's on, then each stop and
+    // note as its code and what it's about.
+    let said = |rules: serde_json::Value| {
+        let (engine, project) = (e.engine.clone(), e.project.clone());
+        async move {
+            engine.store.put_settings(&project, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+            let resp = roll_previews::api::router(engine).oneshot(axum::http::Request::get(format!("/v1/previews/projects/{project}/seed-base")).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+            let list = |key: &str| -> Vec<String> {
+                let about = |x: &serde_json::Value| ["resource", "repo", "path"].iter().filter_map(|k| x[*k].as_str()).fold(x["code"].as_str().unwrap().to_string(), |all, part| format!("{all} {part}"));
+                v[key].as_array().unwrap().iter().inspect(|x| assert!(!x["why"].as_str().unwrap().is_empty(), "{x}")).map(about).collect()
+            };
+            (v["on"].as_bool().unwrap(), list("stops"), list("notes"))
+        }
+    };
+    let none: Vec<String> = Vec::new();
+
+    // Nothing stops it: only what its base isn't keyed by is said (acme/api has no such file).
+    let on = json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "seed": seed(json!({ "base": true, "inputs": ["seed/data.sql"] })) });
+    assert_eq!(said(on.clone()).await, (true, none.clone(), vec!["input_missing acme/api seed/data.sql".to_string()]));
+
+    // Each thing a preview's own converge would seed its own data for, and a repo with no head.
+    e.code.heads.lock().remove("acme/api@main");
+    let stopped = json!({ "enabled": true, "resources": { "postgres:prj_db": "schema" }, "data_at": "-1h", "seed": seed(json!({ "base": true, "inputs": ["seed/data.sql"] })) });
+    assert_eq!(said(stopped).await, (true, vec!["mode postgres:prj_db".to_string(), "kind redis:rdb_cache".into(), "data_at".into(), "no_head acme/api".into()], none.clone()));
+
+    // Masks with masked bases off (as this engine is): no masked base to seed on. And no inputs
+    // named where no roll.toml has a [preview]: keyed by the command alone.
+    let masked = json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "masking": { "postgres:prj_db": { "public.users.email": "email" } }, "seed": seed(json!({ "base": true })) });
+    assert_eq!(said(masked).await, (true, vec!["no_masked_base postgres:prj_db".to_string(), "no_head acme/api".into()], vec!["no_inputs acme/web".to_string()]));
+
+    // No data branched at all, the switch off, and no seed.
+    let mut no_data = on.clone();
+    no_data["resources"] = json!({ "redis:rdb_cache": "skip", "postgres:prj_db": "skip" });
+    assert_eq!(said(no_data).await.1, ["no_data", "no_head acme/api"]);
+    assert_eq!(said(json!({ "enabled": true, "seed": seed(json!({})) })).await, (false, vec!["off".to_string()], none.clone()));
+    assert_eq!(said(json!({ "enabled": true })).await, (false, vec!["no_seed".to_string()], none));
+
+    // A person's project is told only of the repos it stands for: one anyone put on their canvas
+    // isn't read (acme/api, with no head, would be a stop).
+    struct Ada;
+    impl roll_workspace::Owners for Ada {
+        fn trusts(&self, user: &str, _: roll_workspace::Kind, r: &str) -> bool {
+            user == "usr_ada" && r == "acme/web"
+        }
+        fn owns(&self, user: &str, kind: roll_workspace::Kind, r: &str) -> bool {
+            self.trusts(user, kind, r)
+        }
+    }
+    e.ws.set_owners(Arc::new(Ada));
+    let hers = e.ws.create("usr_ada", "ada-shop", "", None).unwrap();
+    for r in ["acme/web", "acme/api"] {
+        e.ws.place(roll_workspace::Scope::All, &hers.id, roll_workspace::Kind::Repo, r, 0.0, 0.0).unwrap();
+    }
+    e.engine.store.put_settings(&hers.id, &roll_previews::Settings::default().patched(&on).unwrap()).unwrap();
+    let check = e.engine.seed_base_check(&hers.id).await.unwrap();
+    assert_eq!(check.repos.iter().map(|r| r.repo.as_str()).collect::<Vec<_>>(), ["acme/web"]);
+    assert_eq!(check.stops.iter().map(|s| s.code).collect::<Vec<_>>(), ["no_data"], "{:?}", check.stops);
+}
+
 #[tokio::test]
 async fn the_release_runs_at_each_new_head_before_services_and_its_schema_changes_show() {
     let e = env(json!({ "enabled": true, "release": { "image": "node:22", "run": "npm run migrate" } }));
