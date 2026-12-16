@@ -174,6 +174,13 @@ impl Api {
     /// roll apps' rights. `tool`: the roll apps tool an agent's call stands for, and its arguments
     /// (never a value: they're in the decision's record).
     pub async fn post_as(&self, path: &str, body: Json, who: &apps_control::integrations::Acting, tool: (&str, Json)) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
+        let (status, bytes) = self.post_as_raw(path, body, who, tool).await?;
+        Ok((status, if bytes.is_empty() { Json::Null } else { serde_json::from_slice(&bytes).unwrap_or(Json::Null) }))
+    }
+
+    /// [`Self::post_as`]'s answer as it came, for a caller that reads it straight into its own
+    /// types (a Postgres read's rows, held once).
+    pub async fn post_as_raw(&self, path: &str, body: Json, who: &apps_control::integrations::Acting, tool: (&str, Json)) -> roll_secrets::Result<(axum::http::StatusCode, bytes::Bytes)> {
         use apps_control::integrations::Acting as A;
         let content = Body::from(body.to_string());
         let (router, req) = match who {
@@ -203,7 +210,9 @@ impl Api {
                 });
             })?,
         };
-        answer(router, req).await
+        let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
+        let status = resp.status();
+        Ok((status, resp.into_body().collect().await.map_err(|e| Error::Link(e.to_string()))?.to_bytes()))
     }
 
     /// `method path` as the operator, on the routes as they are (roll's own work): its status and

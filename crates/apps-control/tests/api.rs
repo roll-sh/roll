@@ -226,6 +226,9 @@ static REWIND_DIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// read it (rolld asks roll-access).
 static PG_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PG_MAY_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// While set, `main`'s reads wait (10 s at most), counted in `PG_HELD` while they do.
+static PG_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PG_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[async_trait]
 impl apps_control::integrations::Resources for FakeResources {
@@ -235,6 +238,15 @@ impl apps_control::integrations::Resources for FakeResources {
             return Err(apps_control::Error::NotFound(format!("no Postgres project {ref}")));
         }
         PG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
+        if PG_HOLD.load(Ordering::SeqCst) {
+            PG_HELD.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..1000 {
+                if !PG_HOLD.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         Ok(apps_control::integrations::PgRows { columns: vec!["id".into(), "email".into()], rows: vec![vec![Some("1".into()), Some("a@b.c".into())], vec![Some("2".into()), None]], cut: false })
     }
 
@@ -2364,10 +2376,18 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
         ("PUT", format!("{envs}/tmp"), json!({ "variables_from": "production" })),
         ("POST", format!("{prod}/jobs"), json!({ "command": "env" })),
         ("PUT", prod.clone(), json!({ "firewall": [{ "action": "allow", "ips": ["203.0.113.0/24"] }] })),
+        // Nor its code changed, to run with its values at the next redeploy (review 30).
+        ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
     ] {
         let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body)).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
     }
+    // A token that deploys there but doesn't reveal its values changes none of its code either.
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
+    let mut req = Request::builder().method("PATCH").uri(format!("/v1/apps/services/{id}")).header("content-type", "application/json").body(Body::from(json!({ "run": { "start": "env" } }).to_string())).unwrap();
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_d".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false });
+    req.extensions_mut().insert(roll_auth::Operator);
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "deploy without reveal");
     let (st, fresh) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() + 60_000).await;
     assert_eq!((st, fresh["API_KEY"].as_str()), (StatusCode::OK, Some("sk-very-secret")), "{fresh}");
     assert_eq!(call(&w.api, "PATCH", &base, Some(json!({"set": {"1BAD": "x"}}))).await.0, StatusCode::BAD_REQUEST);
@@ -3375,6 +3395,22 @@ async fn a_linked_postgres_query_is_saved_run_and_shared_at_its_makers_rights() 
     let (st, e) = call(&w.api, "GET", &path, None).await;
     PG_MAY_READ.store(true, Ordering::SeqCst);
     assert_eq!((st, PG_READS.lock().len()), (StatusCode::NOT_FOUND, ran), "{e}");
+    // Two Postgres downloads at once on a node (each holds its rows whole): a third comes back later.
+    PG_HOLD.store(true, Ordering::SeqCst);
+    let download = || as_ada("POST", format!("{base}/query"), Some(json!({ "query": "SELECT 1", "source": "pg:main", "format": "csv", "limit": 10 })));
+    let held = [tokio::spawn(download()), tokio::spawn(download())];
+    for _ in 0..500 {
+        if PG_HELD.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let third = download().await.0;
+    PG_HOLD.store(false, Ordering::SeqCst);
+    for h in held {
+        assert_eq!(h.await.unwrap().0, StatusCode::OK);
+    }
+    assert_eq!(third, StatusCode::TOO_MANY_REQUESTS);
 }
 
 /// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by
@@ -4393,6 +4429,12 @@ async fn an_environment_is_cloned_and_a_live_image_promoted_to_it() {
     assert_eq!((p["status"].as_str(), p["trigger"].as_str(), &p["image"]), (Some("active"), Some("promote"), &d["image"]), "{p}");
     assert_eq!(Fake::count(&w.fake.counts.pulls), pulls, "nothing pulled or built");
     assert_eq!(call(&w.api, "POST", &format!("{base}/staging/promote"), Some(json!({"from": "staging"}))).await.0, StatusCode::BAD_REQUEST);
+    // It copies production's image (what its build baked in): a token that can't reveal there can't (review 30).
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
+    let mut req = Request::builder().method("POST").uri(format!("{base}/staging/promote")).header("content-type", "application/json").body(Body::from(json!({"from": "production"}).to_string())).unwrap();
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false });
+    req.extensions_mut().insert(roll_auth::Operator);
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "promote without reveal on from");
     // Staging's own scale: its next deployment keeps one up, production keeps the service's 0.
     let (st, env) = call(&w.api, "PUT", &format!("{base}/staging"), Some(json!({"run": {"min_instances": 1, "max_instances": 1}}))).await;
     assert_eq!((st, env["run"].clone(), env["needs_deploy"].clone()), (StatusCode::OK, json!({"min_instances": 1, "max_instances": 1}), json!(true)), "{env}");
@@ -4733,6 +4775,10 @@ async fn a_split_test_serves_its_share_from_another_environment() {
     for bad in [json!({"environment": "beta", "percent": 0}), json!({"environment": "production", "percent": 10}), json!({"environment": "nope", "percent": 10})] {
         assert_eq!(call(&w.api, "PUT", &format!("{base}/production"), Some(json!({"split": bad}))).await.0, StatusCode::BAD_REQUEST, "{bad}");
     }
+    // Never production's visitors to a preview, which runs code from outside the repo (review 30).
+    assert_eq!(call(&w.api, "PUT", &format!("{base}/pv-1"), Some(json!({}))).await.0, StatusCode::OK);
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/production"), Some(json!({"mirror": {"environment": "pv-1", "percent": 10}}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("never a preview"), "{e}");
     let (st, env) = call(&w.api, "PUT", &format!("{base}/production"), Some(json!({"split": {"environment": "beta", "percent": 30}}))).await;
     assert_eq!((st, env["split"]["percent"].as_u64()), (StatusCode::OK, Some(30)), "{env}");
     let visit = |cookie: Option<&'static str>| {

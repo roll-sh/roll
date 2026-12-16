@@ -1073,20 +1073,24 @@ impl Resources for RollResources {
         let ms = apps_control::template_data::TIMEOUT.as_millis() as u64;
         let body = serde_json::json!({ "sql": sql, "read_only": true, "bound": { "rows": rows, "bytes": bytes, "ms": ms } });
         let tool = ("apps_template_query", serde_json::json!({ "endpoint": ep, "read_only": true }));
-        let (status, answer) = self.products.post_as(&path, body, who, tool).await.map_err(|e| E::Conflict(format!("the linked Postgres didn't answer: {e}")))?;
-        let why = || answer["error"].as_str().unwrap_or("no reason given").to_string();
-        match status.as_u16() {
-            200 => {}
-            400 => return Err(E::BadRequest(why())),
-            401 | 403 => return Err(E::Forbidden(why())),
-            404 => return Err(E::NotFound(why())),
-            429 => return Err(E::TooSoon(1, why())),
-            s => return Err(E::Conflict(format!("the linked Postgres didn't answer ({s}): {}", why()))),
+        // Read straight into rows from the answer's bytes (review 30, finding 4): its rows are held
+        // once beside them, never as a parsed `Value` and a copy too.
+        let (status, raw) = self.products.post_as_raw(&path, body, who, tool).await.map_err(|e| E::Conflict(format!("the linked Postgres didn't answer: {e}")))?;
+        if status != axum::http::StatusCode::OK {
+            let answer: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let why = || answer["error"].as_str().unwrap_or("no reason given").to_string();
+            return Err(match status.as_u16() {
+                400 => E::BadRequest(why()),
+                401 | 403 => E::Forbidden(why()),
+                404 => E::NotFound(why()),
+                429 => E::TooSoon(1, why()),
+                s => E::Conflict(format!("the linked Postgres didn't answer ({s}): {}", why())),
+            });
         }
-        let last = answer["results"].as_array().and_then(|r| r.iter().rev().find(|r| r["columns"].as_array().is_some_and(|c| !c.is_empty()))).cloned().unwrap_or_default();
-        let columns = last["columns"].as_array().into_iter().flatten().map(|c| c.as_str().unwrap_or_default().to_string()).collect();
-        let rows = last["rows"].as_array().into_iter().flatten().map(|r| r.as_array().into_iter().flatten().map(|v| v.as_str().map(str::to_string)).collect()).collect();
-        Ok(apps_control::integrations::PgRows { columns, rows, cut: answer["cut"] == true })
+        let answer: PgAnswer = serde_json::from_slice(&raw).map_err(|e| E::Conflict(format!("the linked Postgres' answer didn't read: {e}")))?;
+        drop(raw);
+        let last = answer.results.into_iter().rev().find(|r| !r.columns.is_empty()).unwrap_or_default();
+        Ok(apps_control::integrations::PgRows { columns: last.columns, rows: last.rows, cut: answer.cut })
     }
 
     /// roll-access decides it as it would `who`'s own `read_only` request to the branch's query
@@ -2455,4 +2459,22 @@ pub async fn guard_app_role_rotation(axum::extract::State(g): axum::extract::Sta
 /// A path segment as the router reads it (percent-decoded).
 fn decode(s: &str) -> String {
     urlencoding::decode(s).map(|c| c.into_owned()).unwrap_or_else(|_| s.to_string())
+}
+
+/// roll Postgres' query route's answer, as a linked Postgres' read takes it: the statements'
+/// columns and rows (a null is `None`), and whether rows were let go past the bound.
+#[derive(serde::Deserialize)]
+struct PgAnswer {
+    #[serde(default)]
+    results: Vec<PgResult>,
+    #[serde(default)]
+    cut: bool,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct PgResult {
+    #[serde(default)]
+    columns: Vec<String>,
+    #[serde(default)]
+    rows: Vec<Vec<Option<String>>>,
 }
