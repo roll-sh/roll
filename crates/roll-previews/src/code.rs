@@ -78,6 +78,10 @@ pub struct CodeSource {
     /// Who last pushed each branch since the engine last asked, by (repo id, branch)
     /// ([`crate::ports::ReposChanged::pushes`]).
     pushes: Arc<Mutex<HashMap<(String, String), String>>>,
+    /// Whether this deployment's previews build a repo's own Dockerfile
+    /// ([`code_preview::Isolation::builds_images`]): a repo that has one is suggested
+    /// `dockerfile` only then.
+    builds_images: std::sync::atomic::AtomicBool,
 }
 
 /// Name each message's repo for the engine's next pass and nudge it; one that went unheard
@@ -172,7 +176,12 @@ impl CodeSource {
                 }
             }
         });
-        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed, repos_changed, pushes })
+        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed, repos_changed, pushes, builds_images: Default::default() })
+    }
+
+    /// Whether the runtime these previews run on builds images, for what's suggested.
+    pub fn builds_images(&self, yes: bool) {
+        self.builds_images.store(yes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The repo a project's canvas (or a preview's record) names, renamed since or not: the canvas
@@ -476,6 +485,7 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
         name,
         dir: p.dir.clone(),
         image: p.image.clone(),
+        dockerfile: p.dockerfile.clone(),
         build: p.build.clone(),
         build_in_tree: p.build_in_tree,
         run: p.run.clone(),
@@ -583,8 +593,8 @@ impl Source for CodeSource {
         // A leased work tree, only read (`DirTree` follows no link and leaves no root), and let go
         // once read.
         let tree = self.code.checkout(&r.id, &cs).await?;
-        let (repo, base) = (repo.to_string(), cs.to_string());
-        Ok(Some(tokio::task::spawn_blocking(move || crate::suggest::for_tree(&repo, &base, &apps_build::DirTree::new(tree.path()))).await?))
+        let (repo, base, images) = (repo.to_string(), cs.to_string(), self.builds_images.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(Some(tokio::task::spawn_blocking(move || crate::suggest::for_tree(&repo, &base, &apps_build::DirTree::new(tree.path()), images)).await?))
     }
 
     async fn screenshots(&self, repo: &str, revision: &str, root: &str) -> anyhow::Result<Option<code_preview::config::Screenshots>> {
@@ -851,6 +861,31 @@ impl Trees for CodeSource {
             code_preview::config::dir_in(tree.path(), d).map_err(anyhow::Error::msg)?;
         }
         iso.prepare(job, tree.path()).await
+    }
+
+    async fn context(&self, repo: &str, revision: &str, dir: Option<&str>, dockerfile: &str, into: &std::path::Path, max_bytes: u64) -> anyhow::Result<String> {
+        let r = self.repo(repo)?;
+        let cs = self.code.store.resolve_or_404(&r.id, revision)?;
+        // A pooled work tree, leased only while the build's own copy is made.
+        let tree = self.code.checkout(&r.id, &cs).await?;
+        let (root, into, dir, file) = (tree.path().to_path_buf(), into.to_path_buf(), dir.map(str::to_string), dockerfile.to_string());
+        tokio::task::spawn_blocking(move || {
+            // The Dockerfile and its folder, real ones of this tree (a pushed tree is hostile: no
+            // link out of it), before anything is copied; then nothing the build reads by name
+            // from its context is a link either.
+            let (_, text) = code_preview::config::dockerfile_in(&root, dir.as_deref(), &file).map_err(anyhow::Error::msg)?;
+            let from = dir.as_deref().map_or(root.clone(), |d| root.join(d));
+            for ignore in [".dockerignore".to_string(), format!("{file}.dockerignore")] {
+                anyhow::ensure!(!std::fs::symlink_metadata(from.join(&ignore)).is_ok_and(|m| m.file_type().is_symlink()), "{ignore} is a link (a real file of the repo, or none)");
+            }
+            // A context past its bound is the repo's to fix (said as it is); any other error is roll's.
+            code_preview::docker::copy_context(&from, &into, max_bytes).map_err(|e| match e.get_ref().and_then(|i| i.downcast_ref::<code_preview::docker::ContextTooLarge>()) {
+                Some(why) => anyhow::anyhow!("{why}"),
+                None => anyhow::anyhow!("copying the build's context: {e}"),
+            })?;
+            Ok(text)
+        })
+        .await?
     }
 
     async fn run(&self, iso: &Arc<dyn Isolation>, spec: &code_preview::config::CheckSpec, repo: &str, revision: &str, env: &[(String, String)], network: Option<code_preview::isolation::Network>, watch: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {

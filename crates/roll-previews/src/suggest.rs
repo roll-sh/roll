@@ -33,8 +33,9 @@ impl RepoSuggestion {
     }
 }
 
-/// What to suggest for `repo` from its tree at `base` (its default branch's head).
-pub fn for_tree(repo: &str, base: &str, tree: &dyn Tree) -> RepoSuggestion {
+/// What to suggest for `repo` from its tree at `base` (its default branch's head). `images`:
+/// the runtime builds a repo's own Dockerfile, so one is suggested as `dockerfile`.
+pub fn for_tree(repo: &str, base: &str, tree: &dyn Tree, images: bool) -> RepoSuggestion {
     let existing = match tree.read(FILE) {
         None => None,
         Some(bytes) => match String::from_utf8(bytes) {
@@ -49,7 +50,7 @@ pub fn for_tree(repo: &str, base: &str, tree: &dyn Tree) -> RepoSuggestion {
             Err(e) => return RepoSuggestion::none(repo, format!("its {FILE} doesn't parse, so nothing is added to it: {e}")),
         }
     }
-    let (toml, why) = match section(tree) {
+    let (toml, why) = match section(tree, images) {
         Ok(s) => s,
         Err(why) => return RepoSuggestion::none(repo, why),
     };
@@ -81,6 +82,8 @@ struct Fields {
     port: u16,
     health: String,
     why: Vec<String>,
+    /// Its own Dockerfile is its build (`dockerfile`, in its folder): no image or commands.
+    dockerfile: bool,
 }
 
 /// The `[preview]` section for `tree`, and how it was detected; `Err` says why there's none. The
@@ -89,8 +92,9 @@ struct Fields {
 /// (at most [`code_preview::config::MAX_SERVICES`]). A JS workspace's root (pnpm-workspace.yaml,
 /// package.json's `workspaces`) is the monorepo, not its app: its folders first, the root only
 /// when none is an app.
-pub fn section(tree: &dyn Tree) -> Result<(String, String), String> {
+pub fn section(tree: &dyn Tree, images: bool) -> Result<(String, String), String> {
     let overrides = apps_build::Overrides::default();
+    let fields = |plan: &apps_build::Plan, root: Option<&str>| fields(plan, root, images);
     let at_root = match apps_build::plan(tree, &overrides) {
         Ok(plan) if !workspace_root(tree) => return Ok(one(fields(&plan, None)?, None, Vec::new())),
         Ok(plan) => Some(plan),
@@ -119,6 +123,8 @@ pub fn section(tree: &dyn Tree) -> Result<(String, String), String> {
             (None, Some(e)) => Err(e),
             (None, None) => Err("nothing roll recognises at its root or in its folders (a package.json, requirements.txt, go.mod, index.html…)".into()),
         },
+        // A folder's own Dockerfile builds with its folder as the context: a service with a `dir`.
+        1 if found[0].1.dockerfile => Ok(services(found)),
         1 => {
             let (root, f, outside) = found.remove(0);
             Ok(one(f, Some(&root), outside))
@@ -171,6 +177,11 @@ fn services(found: Vec<(String, Fields, Vec<String>)>) -> (String, String) {
 /// A service's image, build, run, port, health and env lines (`build` and `run` as they're run:
 /// from the app's folder).
 fn keys(toml: &mut String, f: &Fields, build: Option<&str>, run: &str) {
+    if f.dockerfile {
+        // The image's own command starts it.
+        toml.push_str(&format!("dockerfile = \"Dockerfile\"\nport = {}\nhealth = {}\n", f.port, quote(&f.health)));
+        return;
+    }
     toml.push_str(&format!("image = {}\n", quote(&f.image)));
     if let Some(b) = build {
         toml.push_str(&format!("build = {}\n", quote(b)));
@@ -219,14 +230,18 @@ fn outside(tree: &dyn Tree, dir: &str) -> Vec<String> {
 }
 
 /// What `plan` (of the app at `root`, or the repo's root) runs as.
-fn fields(plan: &apps_build::Plan, root: Option<&str>) -> Result<Fields, String> {
+fn fields(plan: &apps_build::Plan, root: Option<&str>, images: bool) -> Result<Fields, String> {
     let root = root.map(str::to_string);
     let what = what(plan);
     if plan.provider == Provider::Dockerfile {
-        return Err(format!(
-            "it builds from its own Dockerfile{}, which [preview] doesn't build (it runs an image): a roll apps service does, and becomes each preview's service",
-            root.as_deref().map(|r| format!(" in {r}/")).unwrap_or_default()
-        ));
+        let at = root.as_deref().map(|r| format!(" in {r}/")).unwrap_or_default();
+        if !images {
+            return Err(format!("it builds from its own Dockerfile{at}, which this runtime can't build (it runs images): a roll apps service does, and becomes each preview's service"));
+        }
+        // Built once per revision into the image its starts run, on the port it exposes (roll
+        // apps' reading of its EXPOSE, else $PORT's default).
+        let why = vec![format!("its own Dockerfile{at}, built once per revision and started with the image's own command"), format!("it listens on {} (the Dockerfile's EXPOSE, else $PORT)", plan.port)];
+        return Ok(Fields { image: String::new(), build: None, in_tree: false, run: String::new(), env: Vec::new(), port: plan.port, health: "/".into(), why, dockerfile: true });
     }
     let Some(start) = plan.start.clone().filter(|s| !s.trim().is_empty()) else {
         return Err(format!("{what}, but nothing says how to start it (a start script or command)"));
@@ -297,7 +312,7 @@ fn fields(plan: &apps_build::Plan, root: Option<&str>) -> Result<Fields, String>
     // Ready once the app answers, never while its first start still installs: its framework's own
     // path, else its root page.
     let health = plan.suggest.health_path.clone().unwrap_or_else(|| "/".into());
-    Ok(Fields { image, build, in_tree, run: serve, env, port: plan.port, health, why })
+    Ok(Fields { image, build, in_tree, run: serve, env, port: plan.port, health, why, dockerfile: false })
 }
 
 /// What apps-build found, said for a person: "a Next.js app (node)".

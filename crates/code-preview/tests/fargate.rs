@@ -935,6 +935,7 @@ async fn a_checks_whole_output_is_read_page_by_page() {
         network: None,
         hardened: true,
         keep: false,
+        own_image: false,
     };
     e.fargate.prepare(&job, tree.path()).await.unwrap();
     let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
@@ -962,6 +963,7 @@ fn service_job(name: &str, run: &str, port: Option<u16>) -> code_preview::Job {
         network: None,
         hardened: false,
         keep: port.is_none(),
+        own_image: false,
     }
 }
 
