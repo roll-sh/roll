@@ -11049,6 +11049,42 @@ async fn lasting_access_waits_on_an_approval_for_exactly_that_registration() {
     assert_eq!(api.as_member("ada", Method::GET, &format!("{requests}/{look}"), None).await.1["state"], "approved", "a look is never used by lasting access");
 }
 
+/// What reads production as people (docs/secrets.md, "Reviewing lasting access"): a sync made
+/// before approved reveals were turned on is listed with no approval, one made under a lasting
+/// approval with that request. Only the environment's standing admins see the list (404 for a
+/// developer), and no value is in it.
+#[tokio::test]
+async fn approvers_see_what_reads_an_environment_as_people_and_what_approved_each() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.member("dev", "developer", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0 }))).await;
+    let sync = |name: &str| json!({ "environment": "production", "kind": "fake-store", "target": { "name": name } });
+    let (s, before) = api.as_member("ada", Method::POST, "/syncs", Some(sync("fake-early"))).await;
+    assert_eq!(s, StatusCode::CREATED, "{before}");
+
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let (s, v) = api.as_member("ada", Method::POST, "/syncs", Some(sync("fake-later"))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+    let requests = "/environments/production/reveal-requests";
+    let (_, r) = api.as_member("ada", Method::POST, requests, Some(json!({ "kind": "lasting", "lasting": v["lasting"], "reason": "a fake CI store" }))).await;
+    let request = r["id"].as_str().unwrap().to_string();
+    api.as_member("bob", Method::POST, &format!("{requests}/{request}/approve"), None).await;
+    let (s, after) = api.as_member("ada", Method::POST, "/syncs", Some(sync("fake-later"))).await;
+    assert_eq!(s, StatusCode::CREATED, "{after}");
+
+    let (s, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let rows: Vec<(&str, &str, Option<&str>, &str)> = list.as_array().unwrap().iter().map(|r| (r["lasting"]["registration"].as_str().unwrap(), r["id"].as_str().unwrap(), r["approval"].as_str(), r["person"].as_str().unwrap())).collect();
+    assert_eq!(rows, [("sync", before["id"].as_str().unwrap(), None, "usr_ada"), ("sync", after["id"].as_str().unwrap(), Some(request.as_str()), "usr_ada")], "made before it first: {list}");
+    assert!(list[1]["what"].as_str().unwrap().contains("sync pushes production:/") && !list.to_string().contains("fake-db-url"), "{list}");
+
+    let (s, v) = api.as_member("dev", Method::GET, "/environments/production/lasting-access", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+}
+
 /// A restore comes back within roll secrets' policy: a sync of a kind it rules out isn't restored,
 /// and `leaks.rotate` and `breakglass` come back at their floors.
 #[tokio::test]

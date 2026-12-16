@@ -10071,8 +10071,27 @@ reads any key there alone.
   once, within the hour. A look approval never stands in for it, nor it for a look. A rule over
   every environment needs one in each environment that asks. Registrations made before the
   protection was turned on **keep running**: turning it on revokes nothing (its audit row counts
-  them: "reveal approval on (3 registrations made before it keep running)"); remove the ones you
-  don't want.
+  them: "reveal approval on (3 registrations made before it keep running)"); review them in
+  what reads the environment as people (below) and stop the ones you don't want.
+- **Reviewing lasting access.** `GET …/environments/{env}/lasting-access` (`roll secrets envs
+  lasting-access production`; the dashboard's environment settings, "Reads as people" under the
+  "Approved reveals" switch) lists every registration that reads the environment later as a
+  person: its maker is a person (`usr_…`) or a token of theirs. That's its syncs, the workload
+  identities whose rule reveals there, its keys bound to hosts, its folders shared with other
+  projects, and the project's gateways. Each row is the registration as a lasting request names
+  it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
+  by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and
+  the person behind them, when it was made, whether it reads now (`active`: a paused sync or a
+  disabled identity doesn't), and **the lasting approval it was made under** (`approval`, the
+  reveal request's id) or none: made before approved reveals were turned on there, or while they
+  were off. Those come first. Each registration records its approval in its own write, and a
+  later edit, resume or enable replaces it. Only the environment's standing admins see it, the
+  people who decide its reveal requests (an elevation doesn't show it), and the operator: 404 to
+  anyone else. It changes nothing. Its approvers act on a row through the registration's own
+  route, audited as always: pause a sync, disable an identity, unbind a key's hosts, unshare a
+  folder, remove a gateway. References a product bound (`roll://`, read as its maker) are that
+  product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
+  maker.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an
   environment that doesn't ask (403): they'd read them there alone. Into another environment that
   asks, the promote uses an approval as any reveal does; its plan (`dry_run`) shows
@@ -10714,6 +10733,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used` or `expired`) ("Approved reveals") |
+| `GET /environments/{env}/lasting-access` | | `LastingAccess[]`: what reads the environment later as a person, made-before-the-protection first, then newest first (at most 500 of each kind); its standing admins and the operator, 404 for anyone else ("Reviewing lasting access") |
 | `POST /environments/{env}/reveal-requests` | `{kind?, path?, keys?, lasting?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `kind` `look` (default: `path`, `keys` 1–100, absent for every key in the folder and under it) or `lasting` (`lasting` as a `lasting_approval_required` answer gave it, in this environment; no `path` or `keys`); `reason` 1–500 characters; its approvers mailed) |
 | `GET /environments/{env}/reveal-requests/{id}` | | `RevealRequest` (its person, or an admin of its folder; 404 to anyone else) |
 | `POST /environments/{env}/reveal-requests/{id}/approve` | `{note?}` | `RevealRequest` (an approver of the environment's changes who's an admin of its folder on their standing role, from their signed-in session or the operator: 403 `needs_session` for a token or a call through roll MCP, 403 for its own person; 409 unless it's `open`) |
@@ -10933,6 +10953,7 @@ type Environment = {
   step_up: boolean; reveal_approval: boolean; // a session's recent sign-in asked ("Step-up"); people's reveals wait on an approval ("Approved reveals")
 };
 type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway"; name: string; environment: string; paths: string[]; keys?: string[]; to: string }; // what a lasting approval is for; never a credential
+type LastingAccess = { id: string /* a sync's, an identity's or a gateway's id; the key's secret id (hosts); <project>:<folder> (export) */; lasting: Lasting; what: string; maker: string /* usr_… or token:<id> */; person: string /* usr_… */; made_at: number; approval?: string /* the lasting reveal request it was made under; absent: made before approved reveals were turned on, or while they were off */; active: boolean };
 type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
 type Branch = { kind: string; parent: string }; // a resource a preview branched: links to it aren't followed
 type Linked = { name: string; kind: string; ref: string }; // a linked key and what it links (Values.links)

@@ -1,0 +1,203 @@
+//! What reads an environment as people (docs/secrets.md, "Approved reveals", "Reviewing lasting
+//! access"): every registration that reads it later as its maker, where that maker is a person or a
+//! token of theirs. Syncs, workload identities whose rule reveals there, keys bound to hosts,
+//! folders shared with other projects, and the project's gateways. Each is listed with the lasting
+//! approval it was made under, or none: made before approved reveals were turned on there, or while
+//! they were off. Turning the protection on revokes nothing, so this list is what its approvers
+//! review. They act on a row through that registration's own route (pause a sync, disable an
+//! identity, unbind a key, unshare a folder, remove a gateway), audited as always. Names and places
+//! only, never a value, a credential or a URL's path.
+//!
+//! The approval a registration was made under is recorded in the registration's own write
+//! ([`Lasted::record`]), replacing what an earlier definition of it recorded. References a product
+//! bound (`roll://`, `Secrets::bind_ref`) are kept by that product, so they're not listed here.
+
+use crate::access::{Action, Caller, Scope};
+use crate::caller::Origin;
+use crate::reveal_requests::Lasting;
+use crate::{Error, Result, Secrets, envs, from_json};
+use code_sql::{Conn, params};
+use serde::Serialize;
+use std::collections::HashMap;
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS lasting_approvals (
+    registration TEXT NOT NULL,
+    registration_id TEXT NOT NULL,
+    env_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (registration, registration_id, env_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS lasting_approvals_env ON lasting_approvals (env_id);
+";
+
+/// The most rows of each kind listed.
+const LIST_MAX: i64 = 500;
+
+/// The lasting approvals one registration used, per environment (`env_id`, the reveal request's
+/// id): none where no environment asks, or for a caller who waits on no one. Every registration
+/// that asks for lasting access records it in its own write.
+#[must_use = "record it in the registration's own write (Lasted::record)"]
+#[derive(Debug, Default)]
+pub(crate) struct Lasted(Vec<(String, String)>);
+
+impl Lasted {
+    pub(crate) fn one(env_id: String, request: String) -> Lasted {
+        Lasted(vec![(env_id, request)])
+    }
+
+    pub(crate) fn extend(&mut self, other: Lasted) {
+        self.0.extend(other.0);
+    }
+
+    /// The approvals this definition of registration `id` (of kind `registration`, one of
+    /// [`crate::reveal_requests::REGISTRATIONS`]) was made under, in place of what an earlier one
+    /// recorded: in the write that makes or changes it. `env_id`: the one environment it reads (a
+    /// sync, hosts, a share), else every environment (an identity, a gateway). Only the database.
+    pub(crate) fn record(&self, c: &Conn<'_>, project: &str, registration: &str, id: &str, env_id: Option<&str>, now: i64) -> Result<()> {
+        match env_id {
+            Some(env) => c.execute("DELETE FROM lasting_approvals WHERE registration = ? AND registration_id = ? AND env_id = ?", [registration, id, env])?,
+            None => c.execute("DELETE FROM lasting_approvals WHERE registration = ? AND registration_id = ? AND project_id = ?", [registration, id, project])?,
+        };
+        for (env_id, request) in &self.0 {
+            c.execute(
+                "INSERT INTO lasting_approvals (registration, registration_id, env_id, project_id, request_id, at) VALUES (?, ?, ?, ?, ?, ?)",
+                params![registration, id, env_id, project, request, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Dropped: what it was used for isn't kept here (a reference a product binds, an identity a
+    /// restore brings back disabled and with no maker, which enabling asks for again).
+    pub(crate) fn not_kept(self) {}
+}
+
+/// One registration that reads an environment as a person (`GET …/environments/{env}/lasting-access`).
+#[derive(Debug, Serialize)]
+pub struct LastingAccess {
+    /// Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts: its route
+    /// takes `lasting.paths[0]` and `lasting.name`); `<project>:<folder>` (export: the project
+    /// it's shared with is `lasting.to`).
+    pub id: String,
+    /// What it is, as a lasting request names it: its kind, name, folders and keys, and where the
+    /// values go (a sync's target by host, the hosts, the project) or what it may do.
+    pub lasting: Lasting,
+    /// The same in roll's words.
+    pub what: String,
+    /// Who made it: `usr_…` or a token of theirs (`token:<id>`).
+    pub maker: String,
+    /// The person it reads as (`usr_…`).
+    pub person: String,
+    pub made_at: i64,
+    /// The lasting approval (a reveal request's id) it was made under; absent: made before
+    /// approved reveals were turned on here, or while they were off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
+    /// It reads now: a paused sync or a disabled identity doesn't.
+    pub active: bool,
+}
+
+/// A row before its maker is known to be a person.
+struct Found {
+    id: String,
+    lasting: Lasting,
+    by: String,
+    made_at: i64,
+    active: bool,
+}
+
+impl Secrets {
+    /// What reads `slug` as people, made-before-the-protection first, then newest first: for its
+    /// standing admins (those who decide its reveal requests; an elevation doesn't show it) and the
+    /// operator. 404 to anyone else.
+    pub fn lasting_access(&self, project: &str, slug: &str, caller: &Caller) -> Result<Vec<LastingAccess>> {
+        if !caller.grants.sees(project) {
+            return Err(Error::NotFound(format!("no project {project}")));
+        }
+        self.project(project)?;
+        if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
+            return Err(Error::NotFound(format!("no environment {slug}")));
+        }
+        let (found, approvals) = self.db.read(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            let approvals: HashMap<(String, String), String> =
+                c.query("SELECT registration, registration_id, request_id FROM lasting_approvals WHERE env_id = ?", [&env.id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?.into_iter().collect();
+            Ok::<_, Error>((self.found(c, &env)?, approvals))
+        })?;
+        let mut makers: HashMap<String, Option<String>> = HashMap::new();
+        let mut out = vec![];
+        for f in found {
+            if !makers.contains_key(&f.by) {
+                let person = match self.maker(&f.by)? {
+                    Origin::Person(p) => Some(p),
+                    Origin::Operator | Origin::Gone => None,
+                };
+                makers.insert(f.by.clone(), person);
+            }
+            let Some(person) = makers[&f.by].clone() else { continue };
+            let approval = approvals.get(&(f.lasting.registration.clone(), f.id.clone())).cloned();
+            out.push(LastingAccess { what: f.lasting.what(), id: f.id, lasting: f.lasting, maker: f.by, person, made_at: f.made_at, approval, active: f.active });
+        }
+        out.sort_by(|a, b| (a.approval.is_some(), std::cmp::Reverse(a.made_at), &a.id).cmp(&(b.approval.is_some(), std::cmp::Reverse(b.made_at), &b.id)));
+        Ok(out)
+    }
+
+    /// Every registration that reads `env` as its maker, whoever that is.
+    fn found(&self, c: &Conn<'_>, env: &envs::EnvRow) -> Result<Vec<Found>> {
+        let slug = env.slug.as_str();
+        let mut out = vec![];
+        let syncs: Vec<(String, String, String, Option<String>, String, i64, String, Option<i64>)> = c.query(
+            "SELECT id, kind, path, keys, target, created_at, created_by, paused_at FROM syncs WHERE env_id = ? ORDER BY created_at DESC LIMIT ?",
+            params![env.id, LIST_MAX],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )?;
+        for (id, kind, path, keys, target, made_at, by, paused_at) in syncs {
+            let keys: Option<Vec<String>> = keys.map(|k| from_json(&k));
+            let target: serde_json::Value = serde_json::from_str(&target).unwrap_or_default();
+            out.push(Found { lasting: self.sync_lasting_of(&kind, slug, &path, &keys, &target), id, by, made_at, active: paused_at.is_none() });
+        }
+        let identities: Vec<(String, String, Option<String>, Option<String>, String, i64, String, Option<i64>)> = c.query(
+            "SELECT id, name, environments, paths, actions, created_at, created_by, disabled_at FROM identities WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+            params![env.project_id, LIST_MAX],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )?;
+        for (id, name, environments, paths, actions, made_at, by, disabled_at) in identities {
+            let actions: Vec<Action> = from_json(&actions);
+            let here = environments.as_deref().is_none_or(|e| from_json::<Vec<String>>(e).iter().any(|e| e == slug));
+            if !here || !actions.contains(&Action::Reveal) {
+                continue;
+            }
+            let paths: Vec<String> = paths.map(|p| from_json(&p)).unwrap_or_else(|| vec!["/".into()]);
+            let to = actions.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ");
+            out.push(Found { lasting: Lasting::new("identity", name, slug, paths, None, to), id, by, made_at, active: disabled_at.is_none() });
+        }
+        let hosts: Vec<(String, String, String, String, String, i64)> = c.query(
+            "SELECT h.secret_id, s.key, s.path, h.binding, h.set_by, h.set_at FROM key_hosts h JOIN secrets s ON s.id = h.secret_id WHERE s.env_id = ? ORDER BY h.set_at DESC LIMIT ?",
+            params![env.id, LIST_MAX],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )?;
+        for (id, key, path, binding, by, made_at) in hosts {
+            let to = serde_json::from_str::<crate::placeholders::Hosts>(&binding).map(|h| h.hosts.join(", ")).unwrap_or_default();
+            out.push(Found { lasting: Lasting::new("hosts", key.clone(), slug, [path], Some(vec![key]), to), id, by, made_at, active: true });
+        }
+        let exports: Vec<(String, String, i64, String)> =
+            c.query("SELECT path, to_project, created_at, created_by FROM exports WHERE env_id = ? ORDER BY created_at DESC LIMIT ?", params![env.id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        for (path, to, made_at, by) in exports {
+            out.push(Found { id: export_id(&to, &path), lasting: Lasting::new("export", path.clone(), slug, [path], None, to), by, made_at, active: true });
+        }
+        let gateways: Vec<(String, String, i64, String)> =
+            c.query("SELECT id, name, created_at, created_by FROM gateways WHERE project_id = ? ORDER BY created_at DESC LIMIT ?", params![env.project_id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        for (id, name, made_at, by) in gateways {
+            out.push(Found { lasting: Lasting::new("gateway", name.clone(), slug, ["/".to_string()], None, name), id, by, made_at, active: true });
+        }
+        Ok(out)
+    }
+}
+
+/// A share's id here: the project it's shared with and the folder.
+pub(crate) fn export_id(to: &str, path: &str) -> String {
+    format!("{to}:{path}")
+}

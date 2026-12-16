@@ -190,7 +190,7 @@ impl Secrets {
         caller.need(Action::Admin, &Scope::project(project))?;
         // Lasting access to every environment that asks for approved reveals, each its own approval.
         let l = crate::reveal_requests::Lasting::new("gateway", n.name.clone(), "", ["/".to_string()], None, n.name.clone());
-        caller.need_lasting(&Scope::project(project), "adding a gateway that relays the project's credentials as you", l)?;
+        let lasted = caller.need_lasting(&Scope::project(project), "adding a gateway that relays the project's credentials as you", l)?;
         if n.name.is_empty() || n.name.len() > 64 || !n.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
             return Err(Error::BadRequest("a gateway's name is letters, digits, - and _ (64 at most)".into()));
         }
@@ -218,6 +218,7 @@ impl Secrets {
                 return Err(Error::TooMany(format!("a project has at most {GATEWAYS_MAX} gateways")));
             }
             c.execute("INSERT INTO gateways (id, project_id, name, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![id, project, n.name, now, caller.did()])?;
+            lasted.record(c, project, "gateway", &id, None, now)?;
             audit::record(c, self.keys()?, project, caller, "gateway.add", None, None, &[], &format!("added gateway {} ({id})", n.name), now)
         })?;
         // Issued outside the transaction; a failure takes the record back out.
