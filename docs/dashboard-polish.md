@@ -2841,7 +2841,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   view is marked, and a click goes to it. Files opens and closes it, remembered in the browser; a
   phone keeps the list.
 
-## Mentions in review threads (#MENTION)
+## Mentions in review threads (#2913)
 
 - A review thread's reply, a line comment, a draft's edit and the review's summary offer people as
   `@` is typed, as the conversation's box does (its list, its keys), people only: a review
