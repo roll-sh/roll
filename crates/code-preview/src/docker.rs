@@ -2,7 +2,7 @@
 //! previews as containers on this host (one node and development; the fleet uses
 //! [`crate::fargate`]).
 
-use crate::isolation::{BuildRef, Couldnt, Isolation, Job, Keeps, KeptBuild, Kind};
+use crate::isolation::{BuildRef, Couldnt, ImageBuild, Isolation, Job, Keeps, KeptBuild, Kind};
 use code_control::About;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -317,14 +317,87 @@ pub async fn drain(mut r: impl AsyncRead + Unpin, tail: std::sync::Arc<parking_l
     }
 }
 
-/// The job's image on this host, pulled when it's missing: a pull the registry refuses is the
-/// table's `image` ([`Couldnt`]).
+/// What the `docker` CLI of a tenant's pull or build keeps of rolld's environment: how to reach
+/// the daemon, nothing else (no variable of roll's, and no `HOME` whose `.docker` holds logins).
+const TENANT_CLI_ENV: [&str; 5] = ["PATH", "DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "XDG_RUNTIME_DIR"];
+
+/// A Docker CLI configuration directory with no registry login in it, at `dir` (made here):
+/// what a tenant's pulls and builds run under, so the node's own logins (an ECR login, a
+/// credential helper) never fetch a tenant's image. Only the CLI's plugins are carried over
+/// (buildx, where it's installed for the user rather than the system).
+pub fn config_without_logins(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let own = std::env::var_os("DOCKER_CONFIG").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".docker")));
+    let (plugins, link) = (own.map(|d| d.join("cli-plugins")), dir.join("cli-plugins"));
+    if let Some(p) = plugins.filter(|p| p.is_dir())
+        && std::fs::symlink_metadata(&link).is_err()
+    {
+        std::os::unix::fs::symlink(p, link)?;
+    }
+    Ok(())
+}
+
+/// A configuration without logins of this process's own, for pulls.
+fn no_logins() -> anyhow::Result<&'static Path> {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    if DIR.get().is_none() {
+        let dir = tempfile::Builder::new().prefix("roll-docker-no-logins-").tempdir().context("a Docker configuration without logins")?;
+        config_without_logins(dir.path())?;
+        let _ = DIR.set(dir);
+    }
+    Ok(DIR.get().expect("set above").path())
+}
+
+/// The daemon this process's `docker` reaches, as a `DOCKER_HOST`: the CLI's current context
+/// names it in the configuration a tenant's commands don't read. None: the default socket (or
+/// `DOCKER_HOST`, passed on with its `DOCKER_CERT_PATH`: a context's own TLS material isn't).
+async fn daemon_host() -> Option<String> {
+    static HOST: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+    HOST.get_or_init(|| async {
+        if std::env::var_os("DOCKER_HOST").is_some() {
+            return None;
+        }
+        docker(&["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await.ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty())
+    })
+    .await
+    .clone()
+}
+
+/// `docker` for a tenant's image under `config` ([`config_without_logins`]): the same daemon,
+/// none of rolld's environment, none of the host's registry logins.
+pub async fn tenant_cli(config: &Path) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.env_clear();
+    for k in TENANT_CLI_ENV {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    if let Some(host) = daemon_host().await {
+        cmd.env("DOCKER_HOST", host);
+    }
+    cmd.env("DOCKER_CONFIG", config).env("HOME", config).stdin(Stdio::null());
+    cmd
+}
+
+/// The images this process pulled with no login: the ones a job may run. An image that's only
+/// on this host proves nothing about who may have it (another preview's kept build, an image a
+/// login of the node's once pulled).
+static PULLED: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// The job's image on this host, pulled with no login the first time this process runs it (a
+/// copy that's only here is never trusted): a pull the registry refuses is the table's `image`
+/// ([`Couldnt`]), and so is one of roll's own names.
 async fn ensure_image(image: &str) -> anyhow::Result<()> {
-    if docker(&["image", "inspect", "--format", "{{.Id}}", image]).await.is_ok() {
+    if crate::config::rolls_own_image(image) {
+        return Err(Couldnt::spec(About::Image, format!("{image} is one of roll's own names on a node, never an image to run")).into());
+    }
+    if PULLED.lock().contains(image) && docker(&["image", "inspect", "--format", "{{.Id}}", image]).await.is_ok() {
         return Ok(());
     }
-    let out = Command::new("docker").args(["pull", "--quiet", image]).stdin(Stdio::null()).output().await.context("running docker")?;
+    let out = tenant_cli(no_logins()?).await.args(["pull", "--quiet", image]).output().await.context("running docker")?;
     if out.status.success() {
+        PULLED.lock().insert(image.to_string());
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -382,11 +455,11 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
     if pull {
         ensure_image(&job.image).await?;
     }
-    let workdir = job.kind.workdir();
-    let mut args: Vec<String> = vec!["create".into(), "--name".into(), job.name.clone(), "--label".into(), format!("{LABEL}={}", job.kind.as_str())];
-    if !pull {
-        args.extend(["--pull".into(), "never".into()]);
-    }
+    // Where the tree is; an image built from the repo's own Dockerfile keeps its own.
+    let workdir: Vec<String> = if job.own_image { Vec::new() } else { vec!["--workdir".into(), job.kind.workdir().into()] };
+    // Never pulled here (with the node's logins): the image is on this host already, pulled
+    // with none or built by roll.
+    let mut args: Vec<String> = vec!["create".into(), "--name".into(), job.name.clone(), "--pull".into(), "never".into(), "--label".into(), format!("{LABEL}={}", job.kind.as_str())];
     if let Some(c) = &job.change {
         args.extend(["--label".into(), format!("{LABEL}.change={c}")]);
     }
@@ -405,31 +478,24 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
         // network's own names, and an outside name (`<secret>.attacker.example`) is never
         // forwarded anywhere it could be read, whatever the Docker version (from 26 Docker
         // doesn't forward from an internal network; before, it did, from the host).
-        Some(n) => args.extend([
-            "--network".into(),
-            n.name.clone(),
-            "--dns".into(),
-            "192.0.2.1".into(),
-            "--workdir".into(),
-            workdir.into(),
-            "--add-host".into(),
-            format!("host.docker.internal:{}", n.gateway),
-        ]),
+        Some(n) => args.extend(["--network".into(), n.name.clone(), "--dns".into(), "192.0.2.1".into(), "--add-host".into(), format!("host.docker.internal:{}", n.gateway)]),
         None => {
             if let (Kind::Preview, Some(port)) = (job.kind, job.port) {
                 args.extend(["--publish".into(), format!("127.0.0.1::{port}")]);
             }
-            args.extend(["--workdir".into(), workdir.into(), "--add-host".into(), "host.docker.internal:host-gateway".into()]);
+            args.extend(["--add-host".into(), "host.docker.internal:host-gateway".into()]);
         }
     }
+    args.extend(workdir);
     if job.hardened {
         args.extend(Hardening::current().args(job.network.is_none()).await?);
     }
     args.extend(limits(job.memory_mb, job.cpus));
     let mut env: Vec<(String, String)> = Vec::new();
     // The volume the caller named: the repo's for the repo's own code, a preview's own for code
-    // from outside it (docs/previews.md, "Shared images and caches").
-    if let Some(cache) = job.cache.as_ref().map(|c| &c.name) {
+    // from outside it (docs/previews.md, "Shared images and caches"). None in an image built from
+    // the repo's own Dockerfile.
+    if let Some(cache) = job.cache.as_ref().filter(|_| !job.own_image).map(|c| &c.name) {
         ensure_cache(cache).await?;
         args.extend(["--volume".into(), format!("{cache}:{}", crate::isolation::CACHE_DIR)]);
         // The cache's variables first: the job's own env wins.
@@ -451,7 +517,12 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
         args.push("--env".into());
         args.push(k.clone());
     }
-    args.extend(["--entrypoint".into(), "sh".into(), job.image.clone(), "-c".into(), job.run.clone()]);
+    if job.own_image && job.run.trim().is_empty() {
+        // The image's own ENTRYPOINT and CMD.
+        args.push(job.image.clone());
+    } else {
+        args.extend(["--entrypoint".into(), "sh".into(), job.image.clone(), "-c".into(), job.run.clone()]);
+    }
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     // The name can still be taken by a container whose removal is under way (a stop just
     // before this start: `rm -f` returns while Docker is still removing it): removed again
@@ -532,6 +603,77 @@ pub fn build_image(of: &BuildRef) -> String {
     format!("roll-previews-build-{}-{}:{}", name_part(&of.change, 40), name_part(&of.service, 40), if tag.is_empty() { "none".into() } else { tag })
 }
 
+/// A build context past what one may hold ([`copy_context`]).
+#[derive(Debug)]
+pub struct ContextTooLarge(pub String);
+
+impl std::fmt::Display for ContextTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ContextTooLarge {}
+
+/// The most files, folders and links a build context holds.
+pub const CONTEXT_MAX_ENTRIES: usize = 1_000_000;
+
+/// `from` copied into `to` (made here) as a Dockerfile build's context: folders, regular files
+/// (with their modes) and links as links, never followed. A pushed tree is hostile, and a link
+/// followed here would put a file of the host in the context. At most `max_bytes` of files and
+/// [`CONTEXT_MAX_ENTRIES`] entries: past either it stops, a [`ContextTooLarge`].
+pub fn copy_context(from: &Path, to: &Path, max_bytes: u64) -> std::io::Result<()> {
+    let too_large = |what: String| std::io::Error::other(ContextTooLarge(what));
+    std::fs::create_dir_all(to)?;
+    let (mut bytes, mut entries) = (0u64, 0usize);
+    let mut dirs = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((src, dst)) = dirs.pop() {
+        for entry in std::fs::read_dir(&src)? {
+            let entry = entry?;
+            let (kind, at) = (entry.file_type()?, dst.join(entry.file_name()));
+            entries += 1;
+            if entries > CONTEXT_MAX_ENTRIES {
+                return Err(too_large(format!("its build context holds more than {CONTEXT_MAX_ENTRIES} files")));
+            }
+            if kind.is_symlink() {
+                std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &at)?;
+            } else if kind.is_dir() {
+                std::fs::create_dir(&at)?;
+                dirs.push((entry.path(), at));
+            } else if kind.is_file() {
+                bytes = bytes.saturating_add(entry.metadata()?.len());
+                if bytes > max_bytes {
+                    return Err(too_large(format!("its build context is larger than {} MiB", max_bytes >> 20)));
+                }
+                std::fs::copy(entry.path(), &at)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The names images are being built under by this process ([`Isolation::build_image`]): between
+/// its load and its kept name an image is nobody's kept build yet, and a sweep that took it for a
+/// stopped build's leftover would remove it under the build. One left by a process that's gone
+/// is in no such list, and goes.
+static BUILDING: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// A name in [`BUILDING`] for as long as its build is held.
+struct Building(String);
+
+impl Building {
+    fn new(name: &str) -> Building {
+        BUILDING.lock().insert(name.to_string());
+        Building(name.to_string())
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        BUILDING.lock().remove(&self.0);
+    }
+}
+
 /// Containers on this host through the `docker` CLI. A tree is copied in (`docker cp`, never
 /// bind-mounted, so a run can't write to the host and leaves nothing root-owned behind); data
 /// URLs on loopback are rewritten to `host.docker.internal`.
@@ -599,22 +741,31 @@ impl Isolation for Docker {
         if ids.is_empty() {
             return Vec::new();
         }
-        let mut argv = vec!["image", "inspect", "--format", "{{.Id}} {{json .RepoTags}} {{json .Config.Labels}}"];
+        let mut argv = vec!["image", "inspect", "--format", "{{.Id}} {{.Size}} {{json .RepoTags}} {{json .Config.Labels}}"];
         argv.extend(&ids);
         let Ok(out) = docker(&argv).await else { return Vec::new() };
         out.lines()
             .filter_map(|l| {
-                let mut parts = l.splitn(3, ' ');
-                let (id, names, labels) = (parts.next()?, parts.next()?, parts.next()?);
+                let mut parts = l.splitn(4, ' ');
+                let (id, size, names, labels) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
                 let names: Vec<String> = serde_json::from_str::<Option<_>>(names).ok().flatten().unwrap_or_default();
+                // A build of this process's under way: not a kept build yet, nor a leftover.
+                if names.iter().any(|n| BUILDING.lock().contains(n)) {
+                    return None;
+                }
                 let labels: std::collections::BTreeMap<String, String> = serde_json::from_str::<Option<_>>(labels).ok().flatten().unwrap_or_default();
                 let of = |k: &str| labels.get(&build_label(k)).cloned().unwrap_or_default();
+                let build = BuildRef { change: of("change"), service: of("service"), revision: of("revision") };
+                let name = build_image(&build);
                 Some(KeptBuild {
                     id: id.to_string(),
-                    of: BuildRef { change: of("change"), service: of("service"), revision: of("revision") },
-                    // No name left: a later image of the same name replaced it.
-                    current: !names.is_empty(),
-                    bytes: of("bytes").parse().unwrap_or(0),
+                    // Not under its ref's name: a later image of that name replaced it, or it
+                    // never got it (a build that stopped before its image was checked).
+                    current: names.iter().any(|n| *n == name || n.ends_with(&format!("/{name}"))),
+                    of: build,
+                    // What a build added to its base image; an image built from a Dockerfile
+                    // counts whole (which of its layers another image shares isn't known).
+                    bytes: of("bytes").parse().unwrap_or_else(|_| size.parse().unwrap_or(0)),
                     made_ms: of("made").parse().unwrap_or(0),
                 })
             })
@@ -624,6 +775,76 @@ impl Isolation for Docker {
     async fn remove_build(&self, id: &str) -> bool {
         // Never forced: an image a container still uses stays.
         docker(&["image", "rm", id]).await.is_ok()
+    }
+
+    fn builds_images(&self) -> bool {
+        true
+    }
+
+    /// `docker buildx build` on the caller's builder ([`ImageBuilder`]: a BuildKit of its own,
+    /// on a network whose only way out is a proxy to public hosts), the context sent to it (a
+    /// copy, nothing mounted), no secret, SSH agent or entitlement, every base image pulled from
+    /// its registry with no login (the builder has none of this host's images). The image is
+    /// loaded under a name of the build's own, and gets its kept name only once it's whole and
+    /// within the bound: a build that stops in between leaves no image a start would run.
+    async fn build_image(&self, b: &ImageBuild<'_>, tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32> {
+        let Some(on) = b.builder else { bail!("a Dockerfile is never built on the daemon's own BuildKit: no builder was given") };
+        let image = build_image(b.of);
+        let building = format!("roll-previews-building-{}:{}", random_suffix(), image.rsplit(':').next().unwrap_or("none"));
+        let _held = Building::new(&building);
+        let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        // Said on the command line, so they win over the Dockerfile's own and its bases' labels.
+        // `bytes` isn't a number: the image counts whole ([`Isolation::builds`]).
+        let mut labels = vec![
+            format!("{LABEL}={BUILD_KIND}"),
+            format!("{}={}", build_label("change"), b.of.change),
+            format!("{}={}", build_label("service"), b.of.service),
+            format!("{}={}", build_label("revision"), b.of.revision),
+            format!("{}={made}", build_label("made")),
+            format!("{}=image", build_label("bytes")),
+        ];
+        labels.extend(home_label());
+        let mut cmd = tenant_cli(&on.config).await;
+        cmd.env("BUILDX_NO_DEFAULT_ATTESTATIONS", "1");
+        cmd.args(["buildx", "build", "--builder", &on.name, "--progress", "plain", "--pull", "--load", "--network", if b.closed { "none" } else { "default" }, "--tag", &building, "--file"]).arg(b.dockerfile);
+        for l in &labels {
+            cmd.args(["--label", l]);
+        }
+        // Its steps' only way out, as the variables every package manager reads. A closed
+        // build's steps have no network at all.
+        if !b.closed {
+            for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+                cmd.arg("--build-arg").arg(format!("{k}={}", on.proxy));
+            }
+        }
+        // `--build-arg K` (no `=`) reads the value from the CLI's environment.
+        for (k, v) in b.args {
+            cmd.env(k, v).args(["--build-arg", k]);
+        }
+        let mut child = cmd.arg(b.context).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().context("running docker buildx build")?;
+        let out = tokio::spawn(drain(child.stdout.take().expect("piped"), tail.clone()));
+        let err = tokio::spawn(drain(child.stderr.take().expect("piped"), tail));
+        let status = match tokio::time::timeout(b.timeout, child.wait()).await {
+            Ok(s) => s?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = docker(&["image", "rm", &building]).await;
+                bail!("it didn't finish within {}s", b.timeout.as_secs());
+            }
+        };
+        let _ = (out.await, err.await);
+        if !status.success() {
+            return Ok(status.code().unwrap_or(-1));
+        }
+        let sized = docker(&["image", "inspect", "--format", "{{.Size}}", &building]).await.and_then(|s| s.trim().parse::<u64>().context("the built image's size"));
+        let kept = match sized {
+            Ok(bytes) if bytes > b.max_bytes => Err(anyhow::anyhow!("its image is {} MiB, more than a preview's image may be ({} MiB)", bytes >> 20, b.max_bytes >> 20)),
+            Ok(_) => docker(&["tag", &building, &image]).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        // Its own name goes either way: the image stays only under its kept name.
+        let _ = docker(&["image", "rm", &building]).await;
+        kept.map(|()| 0)
     }
 
     async fn attach(&self, name: &str, tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32> {

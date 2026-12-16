@@ -544,6 +544,8 @@ async fn a_jobs_background_process_is_gone_with_its_container() {
 /// A preview's `build` kept as an image (roll previews' build once): a container made from it
 /// holds the tree and what the build wrote with nothing copied in, and the image keeps none of the
 /// values the build was given (each variable back to the base image's value, or blank).
+/// An image that's only on this host (that kept build, by its name or any other) is never one a
+/// job's `image` runs: an image runs once it was pulled with no login.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     use code_preview::Isolation;
@@ -573,6 +575,7 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
         network: None,
         hardened: false,
         keep: name == build,
+        own_image: false,
     };
     let given = vec![("SECRET_TOKEN".to_string(), "s3cr3t-kept-build".to_string()), ("PATH".to_string(), "/roll-extra:/bin:/usr/bin".to_string())];
     let docker = docker::Docker;
@@ -581,6 +584,16 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     docker.keep_build(&build, &of).await.unwrap();
     assert!(docker.has_build(&of).await);
     docker.remove(&build).await;
+    // An image that's only on this host is never a tenant's to run: not another preview's kept
+    // build by its name, nor any other name no registry gives out with no login.
+    let local = format!("rolltest-local-{id}:1");
+    docker::docker(&["tag", &image, &local]).await.unwrap();
+    for (theirs, why) in [(image.as_str(), "one of roll's own names"), (local.as_str(), "pulling")] {
+        let stolen = code_preview::Job { image: theirs.to_string(), ..job(&format!("roll-check-stolen-{id}"), "cat out.txt", vec![]) };
+        let err = docker.prepare(&stolen, tree.path()).await.unwrap_err().to_string();
+        assert!(err.contains(why), "{theirs}: {err}");
+    }
+    docker::docker(&["image", "rm", &local]).await.unwrap();
     let env = docker::docker(&["image", "inspect", "--format", "{{json .Config.Env}} {{index .Config.Labels \"sh.roll.code\"}} {{index .Config.Labels \"sh.roll.code.revision\"}}", &image]).await.unwrap();
     assert!(!env.contains("s3cr3t") && env.contains("\"SECRET_TOKEN=\"") && !env.contains("/roll-extra") && env.ends_with(" preview-image r1"), "{env}");
     docker.create(&job(&run, "cat out.txt; echo \"[$SECRET_TOKEN]\"", vec![]), &of).await.unwrap();
