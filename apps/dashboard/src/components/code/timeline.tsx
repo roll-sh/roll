@@ -92,7 +92,7 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
       {text}
       <span className="text-subtle">
         ·{" "}
-        <time dateTime={new Date(e.at * 1000).toISOString()} title={formatDateTime(e.at)}>
+        <time dateTime={new Date(e.at * 1000).toISOString()} title={`${formatDateTime(e.at)} UTC`}>
           {ago(e.at, now)}
         </time>
       </span>

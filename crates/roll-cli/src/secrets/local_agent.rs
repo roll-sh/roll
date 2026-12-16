@@ -17,6 +17,10 @@
 //! memory volume. The files it writes are 0600, or with `--file-group` readable by a group (0640),
 //! for a pod whose containers run as different users and share its `fsGroup`.
 //!
+//! With `--cert CA:NAMES=DIR` (`certs`) it keeps a certificate from one of the project's CAs in a
+//! directory, its key made here, renewed before it ends. With `--once` it writes every file once
+//! and exits, listening on nothing (a Kubernetes init container's, a job's).
+//!
 //! With `--fallback FILE` (opt-in) it also keeps each folder's last good read in `FILE`, encrypted
 //! as `roll run --fallback` keeps its (`crate::fallback`), and answers from it when roll can't be
 //! reached, started in an outage too. A folder roll refuses leaves the file at once.
@@ -36,6 +40,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod certs;
 mod writer;
 
 /// Serve an environment's values on 127.0.0.1 from a cache, as the Lambda extension does
@@ -106,8 +111,28 @@ pub struct LocalAgent {
     /// shell would, but no shell runs it (write `sh -c '…'` for one); it gets no value, only
     /// `ROLL_RENDERED` (the files that changed, as `PATH` lists folders), this environment without
     /// roll's credentials, and 30 s before it's killed. Its exit status is logged, never its output.
-    #[arg(long, value_name = "COMMAND", conflicts_with = "install_service")]
+    #[arg(long, value_name = "COMMAND", conflicts_with_all = ["install_service", "once"])]
     on_render: Option<String>,
+    /// Keep a certificate from one of the project's CAs in `DIR`: `CA:NAMES=DIR`, the CA's name (or
+    /// `ca_…` id), the names it's for (DNS names or IP addresses, comma-separated, within the CA's
+    /// policy) and the directory. The agent makes an ECDSA P-256 key here (it never leaves the
+    /// machine), has the CA sign a CSR for it as its own login (`write` on the project), and writes
+    /// `cert.pem`, `key.pem` and `chain.pem` (0600, or as `--file-group` and `--file-mode` say),
+    /// each a new file renamed over the old. It renews at two thirds of the certificate's life with
+    /// a new key, retrying with backoff while the one on disk is valid, and runs `--on-render`
+    /// after. Repeatable, 8 at most; each counts as 3 files toward `--render`'s 32.
+    #[arg(long, value_name = "CA:NAMES=DIR", conflicts_with = "install_service")]
+    cert: Vec<String>,
+    /// How long each `--cert`'s certificate lives: 5m to the CA's longest (24h, 7d). Default: the
+    /// CA's (30 days, or less if the CA allows less).
+    #[arg(long, value_name = "DURATION", requires = "cert")]
+    cert_lifetime: Option<String>,
+    /// Write every `--write`, `--render` and `--cert` file once, then exit: 0 once all are written,
+    /// else 1 (a refusal, a key that doesn't resolve, no answer from roll). Nothing listens, no token
+    /// file is made, and nothing is kept up to date after: no change followed, no certificate
+    /// renewed, no lease renewed. For a Kubernetes init container, a job or a batch pod.
+    #[arg(long, conflicts_with_all = ["install_service", "health", "prefetch", "fallback", "token_file"])]
+    once: bool,
     /// Unix: the group (a number) the files the agent writes belong to, the token file it makes
     /// and `--write`'s, and which may read them (`--file-mode`, 0640 with a group): for apps that
     /// run as other users with this group, as the containers of a Kubernetes pod with an `fsGroup`.
@@ -247,11 +272,22 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
     let access = Access::from(a.file_group, a.file_mode.as_deref())?;
     // Read once, before anything else: a template that doesn't parse stops the agent at start.
     let outputs = outputs(&a)?;
+    let certs = cert_specs(&a, &outputs)?;
+    let mut files: Vec<&std::path::Path> = outputs.iter().map(|o| o.file()).collect();
+    let cert_files: Vec<std::path::PathBuf> = certs.iter().flat_map(|c| c.files()).collect();
+    files.extend(cert_files.iter().map(|f| f.as_path()));
     let on_render = match &a.on_render {
         None => None,
-        Some(_) if outputs.is_empty() => anyhow::bail!("--on-render runs after a file changes: name one with --write or --render"),
-        Some(line) => Some(writer::OnRender::parse(line, &outputs.iter().map(|o| o.file()).collect::<Vec<_>>())?),
+        Some(_) if files.is_empty() => anyhow::bail!("--on-render runs after a file changes: name one with --write, --render or --cert"),
+        Some(line) => Some(Arc::new(writer::OnRender::parse(line, &files)?)),
     };
+    let lifetime = match &a.cert_lifetime {
+        None => None,
+        Some(l) => Some((crate::fallback::duration_ms(l).context("--cert-lifetime")?.max(0) as u64).div_ceil(60_000)),
+    };
+    if a.once {
+        return once(api, args, outputs, certs, access, lifetime).await;
+    }
     let token = request_token(a.token_file.as_deref(), access)?;
     let ttl = Duration::from_millis(crate::fallback::duration_ms(&a.ttl).context("--ttl")?.max(0) as u64);
     let (at, project) = match &a.fallback {
@@ -304,6 +340,16 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
         futures::future::join_all(reads).await;
     }
     let defaults = defaults(&at);
+    // `--cert`: each certificate issued before the agent says it's ready, then renewed when due.
+    let cert_status = if certs.is_empty() {
+        None
+    } else {
+        let mut c = certs::Certs::new(api.with_header(None), &project, certs, access, lifetime, on_render.clone());
+        c.first(false).await?;
+        let status = c.status();
+        tokio::spawn(c.run());
+        Some(status)
+    };
     let mut served = prefetch;
     // `--write` and `--render`: the agent's own folder, written before the agent says it's ready.
     let written = if outputs.is_empty() {
@@ -322,7 +368,7 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
         tokio::spawn(async move { w.run().await });
         Some(written)
     };
-    let agent = Arc::new(Agent { store, token, defaults, written, served, checked: Default::default() });
+    let agent = Arc::new(Agent { store, token, defaults, written, certs: cert_status, served, checked: Default::default() });
     let router = axum::Router::new()
         .route("/secrets", axum::routing::get(folder_values))
         .route("/secrets/{key}", axum::routing::get(key_value))
@@ -386,6 +432,49 @@ fn outputs(a: &LocalAgent) -> anyhow::Result<Vec<writer::Output>> {
         taken.push((at, "written by another --write or --render"));
     }
     Ok(outputs)
+}
+
+/// `--cert`'s certificates, at most [`certs::MAX_CERTS`], their files counted with `--write`'s and
+/// `--render`'s toward [`writer::MAX_OUTPUTS`], and none of them a file another flag names.
+fn cert_specs(a: &LocalAgent, outputs: &[writer::Output]) -> anyhow::Result<Vec<certs::Spec>> {
+    anyhow::ensure!(a.cert.len() <= certs::MAX_CERTS, "{} --cert flags: {} at most", a.cert.len(), certs::MAX_CERTS);
+    let specs = a.cert.iter().map(|c| certs::Spec::parse(c)).collect::<anyhow::Result<Vec<_>>>()?;
+    let n = outputs.len() + specs.len() * certs::FILES_EACH;
+    anyhow::ensure!(n <= writer::MAX_OUTPUTS, "--write, --render and --cert name {n} files (each --cert writes {}): {} at most", certs::FILES_EACH, writer::MAX_OUTPUTS);
+    let absolute = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut taken: Vec<std::path::PathBuf> = outputs.iter().map(|o| absolute(o.file())).collect();
+    taken.extend(a.token_file.clone().or_else(default_token_file).filter(|_| !a.once).map(|t| absolute(&t)));
+    taken.extend(a.fallback.as_deref().map(absolute));
+    for s in &specs {
+        for f in s.files() {
+            let at = absolute(&f);
+            anyhow::ensure!(!taken.contains(&at), "{} is written by another flag, or is the token file or the fallback: give each --cert a directory of its own", f.display());
+            taken.push(at);
+        }
+    }
+    Ok(specs)
+}
+
+/// `--once`: every file written from one read, every certificate issued, then out. Any file that
+/// isn't written is an error, so a Kubernetes init container fails and the pod doesn't start
+/// without its files.
+async fn once(api: &Api, args: &super::AtArgs, outputs: Vec<writer::Output>, certs: Vec<certs::Spec>, access: Access, lifetime: Option<u64>) -> anyhow::Result<()> {
+    anyhow::ensure!(!outputs.is_empty() || !certs.is_empty(), "--once writes files and exits: name them with --write, --render or --cert");
+    let (at, project) = locate(api, args).await?;
+    if !outputs.is_empty() {
+        let env = defaults(&at).0.context("--write and --render write the agent's own folder: name its environment with -e (or ROLL_ENV)")?;
+        // Read once: nothing is kept, so nothing follows the folder.
+        let store = Arc::new(Store::new("roll secrets agent", api.with_header(None), &project, Duration::ZERO, 0));
+        let mut w = writer::Writer::new(store, Folder { env, path: at.path.clone() }, outputs, access, None);
+        let problems = w.pass().await;
+        anyhow::ensure!(problems.is_empty(), "{}", problems.join("; "));
+        anyhow::ensure!(w.written().load(std::sync::atomic::Ordering::SeqCst), "not every file was written (above: why)");
+    }
+    if !certs.is_empty() {
+        certs::Certs::new(api.with_header(None), &project, certs, access, lifetime, None).first(true).await?;
+    }
+    eprintln!("roll secrets agent: --once: every file is written");
+    Ok(())
 }
 
 /// The environment and folder a request that names none reads: `-e`, `ROLL_ENV` or the setup's
@@ -982,6 +1071,8 @@ struct Agent {
     defaults: (Option<String>, String),
     /// With `--write`: whether the file holds the folder (`/health` waits on it).
     written: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// With `--cert`: whether each certificate is written and valid (`/health` waits on them).
+    certs: Option<Arc<certs::Status>>,
     /// What it was asked to serve: `--prefetch`'s folders and `--write`'s (`/health` answers for them).
     served: Vec<Folder>,
     /// `/health`'s last check ([`ready_shared`]): one at a time, reused while nothing changed.
@@ -991,7 +1082,7 @@ struct Agent {
 /// A `/health` check's answer, with when it was made and the state it saw.
 struct Checked {
     at: std::time::Instant,
-    seen: (u64, bool),
+    seen: (u64, bool, u64),
     ready: Ready,
 }
 
@@ -1153,7 +1244,7 @@ async fn health(State(a): State<Arc<Agent>>) -> Response {
 /// decrypted and audited) to one every few seconds however often it's asked.
 async fn ready_shared(a: &Agent) -> Ready {
     let mut last = a.checked.lock().await;
-    let seen = || (*a.store.changes.borrow(), a.store.unreachable());
+    let seen = || (*a.store.changes.borrow(), a.store.unreachable(), a.certs.as_ref().map_or(0, |c| c.moved()));
     if let Some(c) = last.as_ref().filter(|c| c.seen == seen() && c.at.elapsed() < HEALTH_REUSE) {
         return c.ready;
     }
@@ -1166,6 +1257,20 @@ async fn ready(a: &Agent) -> Ready {
     if a.written.as_ref().is_some_and(|w| !w.load(std::sync::atomic::Ordering::SeqCst)) {
         return Ready::Not("writing", "--write's file isn't written yet");
     }
+    let renewing = match a.certs.as_ref().map(|c| c.ready()) {
+        Some(certs::Ready::Writing) => return Ready::Not("writing", "a --cert certificate isn't written yet"),
+        Some(certs::Ready::Expired) => return Ready::Not("expired", "a --cert certificate has ended, and renewing it fails"),
+        Some(certs::Ready::Renewing) => true,
+        Some(certs::Ready::Ok) | None => false,
+    };
+    match ready_values(a).await {
+        Ready::Ok if renewing => Ready::Degraded("renewing a --cert certificate fails; the one on disk is still valid"),
+        r => r,
+    }
+}
+
+/// [`ready`] for the folders it serves.
+async fn ready_values(a: &Agent) -> Ready {
     let store = &a.store;
     // Asked to serve nothing in particular, it can't know which folders will be asked for: ready
     // while its login works, as before. When roll can't be reached to log in, an open fallback

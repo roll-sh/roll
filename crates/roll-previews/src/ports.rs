@@ -328,6 +328,10 @@ pub struct Names {
     pub handle: String,
     /// The login of each GitHub account linked to them. roll's accounts link no other host's.
     pub github: Vec<String>,
+    /// Their own roll code owner (`own_…`), if they have one: whom a review request names
+    /// ([`Source::review_asked`]). Never their handle alone: an owner of that name may be
+    /// someone else's.
+    pub owner: Option<String>,
 }
 
 impl Names {
@@ -761,6 +765,13 @@ pub trait Source: Send + Sync {
     /// `repo`'s default branch (`None`: not known).
     async fn default_branch(&self, _repo: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+    /// Of `changes`, those that ask the person whose roll code owner is `owner` (`own_…`) for a
+    /// review of their current head and haven't had it (roll code's review requests,
+    /// docs/code/reviews.md): what `GET /v1/previews?for=me` lists as waiting on their review. One
+    /// read for them all, never one per change.
+    async fn review_asked(&self, _changes: &[String], _owner: &str) -> anyhow::Result<std::collections::HashSet<String>> {
+        Ok(Default::default())
     }
     /// The feedback left on the change's preview pages (its feedback reviews, not dismissed),
     /// oldest first.
@@ -1734,6 +1745,13 @@ pub trait Visitors: Send + Sync {
     /// Called off the async workers.
     fn mail(&self, _user: &str, _project: &str, _subject: &str, _text: &str, _unsubscribe: Option<&str>) -> anyhow::Result<bool> {
         Ok(false)
+    }
+    /// Whether account `user`'s (`usr_…`) own role in `project` opens its previews now, as
+    /// [`Visitors::mentionable`] asks of a handle: whom a note may be assigned to, and whether an
+    /// assignment still counts (docs/previews.md, "Notes assigned, with a priority"). Being roll's
+    /// admin isn't a role in the project. A failed lookup is a no. Called off the async workers.
+    fn opens(&self, _user: &str, _project: &str) -> bool {
+        false
     }
     /// Whether roll handle `handle` names a person whose own role in `project` opens its previews
     /// now: whom a note's `@handle` mentions. Being roll's admin isn't a role in the project, so

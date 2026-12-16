@@ -70,6 +70,33 @@ function OpenNotes({ preview: p }: { preview: Preview }) {
   );
 }
 
+/** Why it waits on the reader (`GET /v1/previews?for=me`'s rows): a review roll code asks of
+ * them, notes assigned to them, notes that mention them. Quiet: the list they're in says they wait. */
+function WaitingOn({ preview: p }: { preview: Preview }) {
+  const w = p.waiting;
+  if (!w) return null;
+  const tag = "shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-soft";
+  return (
+    <>
+      {w.review && (
+        <span className={tag} title="Its change asks you for a review of its latest push">
+          review asked
+        </span>
+      )}
+      {w.assigned > 0 && (
+        <span className={tag} title={`${w.assigned} open ${w.assigned === 1 ? "note is" : "notes are"} assigned to you`}>
+          <span className="font-mono tabular-nums">{w.assigned}</span> assigned
+        </span>
+      )}
+      {w.mentions > 0 && (
+        <span className={tag} title={`${w.mentions} open ${w.mentions === 1 ? "note mentions" : "notes mention"} you and you haven't answered`}>
+          <span className="font-mono tabular-nums">{w.mentions}</span> {w.mentions === 1 ? "mention" : "mentions"}
+        </span>
+      )}
+    </>
+  );
+}
+
 /** Rows' error counts in flight at once: a long list asks a few at a time, not one request per row together. */
 const COUNTS_AT_ONCE = 3;
 let countsRunning = 0;
@@ -144,6 +171,7 @@ export function PreviewRow({ preview: p, open, onOpen, project }: { preview: Pre
               to review
             </span>
           )}
+          <WaitingOn preview={p} />
           <NewAgainstMain preview={p} />
           <OpenNotes preview={p} />
           <RecentErrors preview={p} />

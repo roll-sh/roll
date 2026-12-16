@@ -579,8 +579,10 @@ PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     w
      the batch being tested moves for the next batch. Recorded in the audit log (`queue_lane`).
 DELETE /v1/code/changes/{id}/enqueue → Change (back to "open"; 409 if it isn't queued)
 POST /v1/code/changes/{id}/close → Change
-POST /v1/code/changes/{id}/reopen → Change     writers; a closed change open again at its head (409 when it isn't closed, landed
-     included, or its branch has another open change, which has the branch's pushes now); its `change` event as a close's
+POST /v1/code/changes/{id}/reopen → Change     writers, people (403 `person_reopen` for a bot or an agent's token); a closed change
+     open again at its head, checked in the write that opens it (409 when it isn't closed, landed included; a host's pull
+     request, which reopens on the host; its branch gone, or moved on since it closed; another change open for its
+     branch, which has its pushes now); its `change` event as a close's. Closing a closed change returns it as it is
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
      /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
         check of the same name, and its `skipped` passes nothing; source "runner" is refused (400).

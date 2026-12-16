@@ -20,6 +20,8 @@ fips = ["roll-tls/fips", "roll-seal/fips"]
 
 [dependencies]
 roll-crypto.workspace = true
+# `roll secrets agent --cert`: a CSR's DER, signed with a roll_crypto key (rcgen only encodes).
+rcgen.workspace = true
 # The TLS provider: the process's default, the FIPS one in a FIPS build.
 roll-tls.workspace = true
 # `keygen` and backups' boxes (seal.rs).
