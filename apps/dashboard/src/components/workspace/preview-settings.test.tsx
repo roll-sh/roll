@@ -57,7 +57,8 @@ it("saves a sign-in for another service's flows", async () => {
  * resource's name here, and never that a preview will use it. */
 it("says what would stop a seeded base when it's saved", async () => {
   const seed = { image: "postgres:18-alpine", run: "psql -f seed/data.sql", timeout_s: 600, memory_mb: 1024 };
-  const based = { ...settings, seed: { ...seed, base: true, inputs: ["seed/data.sql"] } };
+  // What roll answers a save with: the rules as it keeps them (here, its own word on the branches).
+  const based = { ...settings, branches: ["main"], seed: { ...seed, base: true, inputs: ["seed/data.sql"] } };
   vi.mocked(previewsApi.putSettings).mockReset().mockResolvedValue(based);
   vi.mocked(previewsApi.seedBase).mockResolvedValue({
     on: true,
@@ -83,6 +84,7 @@ it("says what would stop a seeded base when it's saved", async () => {
   said.getByText(/^cache \(Redis\) can't be branched from a seeded base .* Set it to Skip under Data/);
   said.getByText(/^seed\/data\.sql isn't a file at the head of acme\/web's default branch/);
   expect(onClose).not.toHaveBeenCalled();
-  // The form stays, on the rules as saved.
+  // The form stays, starting again on the rules as roll saved them.
   expect(screen.getByRole("switch", { name: /Seed once, branch many/ })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("textbox", { name: /^Branches/ })).toHaveValue("main");
 });
