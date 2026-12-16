@@ -4214,6 +4214,95 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## INTERSECT and EXCEPT: a row a group, or two Sorts (2026-12-16, agent 361)
+
+cand/a361-36 (HANDOFF "INTERSECT and EXCEPT read their inputs as they come"). A hashed INTERSECT or EXCEPT
+ran both inputs to their end with every row held before it built its table, for any type; a sorted one of
+numerics or bpchar did the same before sorting. The hashed form now keeps a row a group of its first input
+and counts the second, as PostgreSQL's HashSetOp; the sorted one reads both inputs into the plan's Sorts
+past work_mem and counts the second into the first's groups within it.
+
+Builds: verify, e0 = origin f9455043e6's sources, e1 = the candidate's, both `cargo build --profile verify
+--bin roll-engine`; ed1 = a plain dist build of the candidate (`tools/dist.sh`) for the comparison with
+PostgreSQL 18.6. Tables: `a361g_t` `(id int, k int, t text, f float8)`, 1,000,000 rows, `k = id % 40`,
+`t = 'v' || id`, `f = id / 3.0`; `a361n_t` `(id int, n numeric, m numeric)`, 1,000,000 rows, `n = id` and
+`m = id % 40`, each written with one, two or three zero decimals by `id % 3`. The statements, each ending in
+an OFFSET past its rows: hashed `SELECT k FROM a361g_t INTERSECT (EXCEPT) SELECT k + 20 FROM a361g_t` and
+`SELECT m FROM a361n_t INTERSECT SELECT m + 20 FROM a361n_t`; sorted `SELECT n FROM a361n_t WHERE id <=
+600000 INTERSECT (EXCEPT) SELECT n FROM a361n_t WHERE id > 400000 ORDER BY 1` and the same of `id` over
+`a361g_t`.
+
+**Peak memory.** The server's RssAnon sampled every 50 ms while the statement runs once in a fresh server, MB
+over its RssAnon before; PostgreSQL's from its container's cgroup. Two passes of e0 and e1:
+
+| statement | origin | the candidate | PostgreSQL 18.6 |
+|---|---|---|---|
+| hashed INTERSECT, ints of 40 values | 161.6 164.1 | 42.0 42.3 | 3.6 |
+| hashed EXCEPT, the same | 164.5 154.5 | 42.2 42.2 | 2.5 |
+| hashed INTERSECT, numerics of 40 values | 298.6 306.2 | 31.1 30.8 | 3.7 |
+| control: a bare scan of the int table | 40.3 40.0 | 40.4 40.3 |  |
+| control: a bare scan of the numeric table | 29.3 28.9 | 29.2 29.3 |  |
+| sorted INTERSECT, 600,000 + 600,000 numerics, work_mem 256MB | 348.5 335.3 | 203.0 206.4 | 65.9 |
+| the same, 4MB | 267.6 269.6 | 65.5 65.2 | 16.3 |
+| sorted EXCEPT of them, 256MB | 332.9 349.0 | 220.7 214.7 |  |
+| the same, 4MB | 264.4 262.8 | 71.0 74.6 | 16.3 |
+| sorted INTERSECT, 600,000 + 600,000 ints, 256MB | 218.1 218.4 | 157.5 151.2 |  |
+| the same, 4MB | 63.8 70.9 | 69.0 71.4 | 15.0 |
+| control: a plain Sort of 600,000 numerics, 256MB | 151.8 145.3 | 156.3 147.1 |  |
+| the control at 4MB | 58.6 56.9 | 59.4 53.1 |  |
+| a sorted UNION of ints (unchanged path) | 74.3 74.3 | 74.0 74.2 |  |
+| a sorted UNION of numerics at three scales (unchanged path) | 342.4 352.9 | 356.9 356.8 |  |
+
+The hashed forms come down to what a bare scan of their table holds in roll (40 and 29 MB; PostgreSQL's
+whole statement holds 2.5 to 3.7). The sorted ones are under two of roll's plain Sorts of their inputs at
+256MB and at 4MB; what is left to PostgreSQL there is a Sort's own footprint (the section below).
+
+**Instructions**, M user instructions a statement, two passes of each build:
+
+| statement | origin | the candidate | |
+|---|---|---|---|
+| hashed INTERSECT, ints of 40 values | 5,631.6 5,663.2 | 5,606.6 5,600.9 | level |
+| hashed EXCEPT, the same | 5,623.4 5,629.0 | 5,622.0 5,604.2 | level |
+| hashed INTERSECT, numerics of 40 values | 7,313.7 7,289.6 | 7,251.7 7,310.0 | level |
+| sorted INTERSECT, numerics, work_mem 256MB | 6,283.7 6,283.6 | 6,132.6 6,141.4 | -2.3% |
+| the same, 4MB | 8,216.8 8,210.3 | 9,930.8 9,931.7 | +20.9% |
+| sorted EXCEPT, numerics, 256MB | 6,941.4 6,940.6 | 6,823.2 6,776.4 | -2.0% |
+| the same, 4MB | 8,230.1 8,222.4 | 9,960.7 9,961.2 | +21.1% |
+| sorted INTERSECT, ints, 256MB | 5,356.2 5,267.7 | 5,110.3 5,103.9 | -3.9% |
+| the same, 4MB | 6,429.2 6,428.6 | 6,437.9 6,429.4 | level |
+| UNION of ints under ORDER BY | 5,206.9 5,206.0 | 5,217.4 5,210.6 | level |
+| UNION of numerics at three scales under ORDER BY | 12,728.5 12,658.2 | 12,657.1 12,648.7 | level |
+| UNION of numerics at one scale under ORDER BY | 6,404.4 6,388.6 | 6,345.3 6,346.6 | level |
+| UNION of mostly distinct numerics under ORDER BY | 7,244.3 7,244.2 | 7,245.4 7,244.1 | level |
+| UNION with no ORDER BY | 4,744.9 4,764.3 | 4,745.0 4,741.4 | level |
+| UNION ALL | 5,518.2 5,533.3 | 5,519.0 5,516.0 | level |
+
+**The one cost: a sorted INTERSECT or EXCEPT past work_mem, +21%.** Origin sorted its first input wholly in
+memory whatever work_mem said (the 268 MB above at a 4MB setting) and hashed the second. Both inputs now go
+through Sorts that spill, PostgreSQL 18.6's plan for the statement (a SetOp over two Sorts, `external
+merge`): the second input can't be counted against the first's groups without sorting it or holding those
+groups. The same statement at 256MB, where nothing spills, is 2.3% cheaper than origin, and its peak falls
+from 342 to 205 MB.
+
+**Against PostgreSQL 18.6**, the dist build, two passes each:
+
+| statement | the candidate, dist | PostgreSQL 18.6 | |
+|---|---|---|---|
+| hashed INTERSECT, ints of 40 values | 4,928.7 4,915.6 | 1,874.7 1,865.1 | 2.6x |
+| hashed EXCEPT, the same | 4,924.9 4,916.3 | 1,871.4 1,862.0 | 2.6x |
+| hashed INTERSECT, numerics of 40 values | 6,447.9 6,398.0 | 3,356.3 3,352.8 | 1.9x |
+| sorted INTERSECT, numerics, work_mem 256MB | 5,503.4 5,587.6 | 2,289.8 2,277.3 | 2.4x |
+| the same, 4MB | 8,661.6 8,658.7 | 4,667.3 4,645.4 | 1.9x |
+| sorted EXCEPT, numerics, 4MB | 8,642.1 8,640.1 | 3,849.9 3,838.1 | 2.2x |
+| sorted INTERSECT, ints, 4MB | 5,428.2 5,435.0 | 2,575.7 2,566.0 | 2.1x |
+| control: the two scans alone, `SELECT k FROM a361g_t UNION ALL SELECT k + 20 FROM a361g_t` | 3,986.8 3,996.2 | 1,152.3 1,145.0 | 3.5x |
+
+roll is at about twice PostgreSQL's instructions on every cell, and the control shows where: the two scans
+alone cost 3,990 M against 1,150 (a sequential scan of `a361g_t`, 1,000,000 rows of four columns, giving
+`k`, and one giving `k + 20`). Less the scans, the hashed INTERSECT's own work is about 930 M against 720,
+30% over. The sorted cells carry roll's Sorts on top (1.9 to 2.4 times in all). The scan is its own item,
+routed by the coordinator; the statement and the table above are where to start from.
+
 ## A sorted UNION's memory: its Sorts', and work_mem's (2026-12-16, agent 361)
 
 cand/a361-35 (HANDOFF "A sorted UNION reads its arms into its Sorts: work_mem, then disk"). The sorted forms of
