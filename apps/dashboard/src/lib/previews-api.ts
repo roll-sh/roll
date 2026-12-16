@@ -459,6 +459,32 @@ export interface PreviewJob {
   inputs?: string[];
 }
 
+/** One thing that keeps `seed.base` from applying (a stop) or that its base's key leaves out (a
+ * note), as roll decides it (`GET …/seed-base`): `why` is roll's reason, `code` and what it's
+ * about for the dashboard's own words. */
+export interface SeedBaseStop {
+  /** Stops: `no_seed`, `off`, `no_data`, `kind` (its branches can't come from a base), `mode` (not
+   * branched in full), `no_masked_base`, `data_at`, `no_head`. Notes: `input_missing`, `no_inputs`
+   * (keyed by the command alone), `unread`. */
+  code: string;
+  /** `kind:ref`. */
+  resource?: string;
+  /** Only this repo's previews (none: every preview). */
+  repo?: string;
+  path?: string;
+  why: string;
+}
+
+/** What would keep the project's previews from branching from a seeded base as its saved rules,
+ * canvas and repos stand (docs/previews.md, "Seeded once, branched many"). No stops says nothing
+ * is known to stop it, never that a preview will use it: each preview decides that. */
+export interface SeedBaseCheck {
+  on: boolean;
+  stops: SeedBaseStop[];
+  notes: SeedBaseStop[];
+  repos: { repo: string; head: string | null }[];
+}
+
 /** What of a preview waits on one person (`Preview.waiting`). */
 export interface PreviewWaiting {
   review: boolean;
@@ -1468,6 +1494,8 @@ export const previewsApi = {
    * it, the saved ones). Reads the parent's statistics: only when asked. */
   subsetEstimate: (projectId: string, resource: string, rules?: SubsetRule) =>
     call<SubsetEstimate>("POST", `${project(projectId)}/subset-estimate`, rules ? { resource, rules } : { resource }),
+  /** What would stop the saved `seed.base` from applying, and what its base isn't keyed by. Read only. */
+  seedBase: (projectId: string) => call<SeedBaseCheck>("GET", `${project(projectId)}/seed-base`),
   bypass: (projectId: string) => call<PreviewBypass>("GET", `${project(projectId)}/bypass`),
   /** A new secret (the old one stops working), shown only in this answer. */
   rotateBypass: (projectId: string) => call<PreviewBypass>("POST", `${project(projectId)}/bypass`),
