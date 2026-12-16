@@ -10004,6 +10004,63 @@ rolld's gate resolves the session on every request and carries until when it's f
   with a restore, and under `step_up_protected` it can't be turned off (403 naming the policy).
   `Environment.step_up` says whether it's asked there now, by the protection or the policy.
 
+### Approved reveals
+
+A protected environment's protection can make each reveal a person makes there wait on **another
+person's approval**, as Vault's control groups do for chosen paths: `PUT …/environments/{env}/policy
+{"protected": true, "reveal_approval": true}` (absent keeps it; off by default; `roll secrets envs
+protect production --reveal-approval`). Change requests and roll-access's `ask` rules put a second
+person in front of writes and of tokens; without this, a person whose role may reveal in production
+reads any key there alone.
+
+- **What waits:** every reveal there (a value, a folder's values, a version's, a TOTP code, a
+  resolve, a diff, a change request's values, a promote or rollback that reads it, a share made from
+  it, a sync made to push it, a workload identity's rules that reveal there), and every value that
+  lives there and reaches a reveal elsewhere (an import, an ephemeral environment's base, a
+  reference, another project's share): it's asked where the value lives. A backup, or a rule over
+  every environment, of a project with such an environment is refused outright (no request covers a
+  whole project): the deployment's operator token makes those, or the rule names the environments.
+- **Who waits:** a person, through their session (a member's, or an admin account's), or a token of
+  theirs (`rlt_…` they made, `roll login`'s connection): their token acts as them, as step-up's
+  maker rules count it. **Never a machine**, which can't wait on anyone: roll's runtimes (roll apps'
+  injection, previews, checks), syncs and everything else roll runs as its maker, a workload
+  identity's login (`roll run` in CI), and a token made with no person behind it. Nor the
+  deployment's own operator token: it's the deployment's operator, who can turn the protection off
+  anyway, and each of its reveals is audited as always. This guards people reading, not the code
+  they deploy: a developer who can deploy code that reads production can read through it, as with
+  Vault.
+- **The flow:**
+  1. The reveal answers 403 `reveal_approval_required`, saying how to ask; never a value. The
+     person opens a **reveal request**: `POST …/environments/{env}/reveal-requests {path?, keys?,
+     reason}` (`roll secrets -e production reveal-requests open DB_URL --reason …`, or the dashboard).
+     It names a folder (`/` by default) and its keys, or with no `keys` every key in the folder and
+     the folders under it (what a folder's values, `roll run`, need). Only what they may reveal
+     already: an approval never widens their access (403 otherwise). At most 10 waiting per person
+     and environment; each waits a day, then it's `expired`.
+  2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
+     or with none named its admins and owners; never the requester; names and the reason, never a
+     value). One of them approves or denies it: `POST …/reveal-requests/{id}/approve|deny {note?}`
+     (`roll secrets -e production reveal-requests approve ID`), an admin of its folder on their standing role
+     (an elevation never decides for others) named by the environment's approvers or a folder
+     policy covering it, from their own signed-in session or the operator's token (403
+     `needs_session` for any token or a call through roll MCP). **Never the person it's for**,
+     through any session or token of theirs (403). One approval is enough.
+  3. The person's next call that reveals what it names **uses it up**: the call's reveal checks
+     and every value it hands out count it, and the next call needs a new approval. An approval
+     waits an hour for that call, then it's `expired`. Once is the safer choice: a window would let
+     a request for one look become an afternoon's reading.
+  4. Every step is an audit row: `reveal_request.open`, `reveal_request.approve` or `.deny`, and
+     `reveal_request.use` beside the reveal's own row; key names only, never a value or a reason.
+- **Turning it on or off** is part of the protection: what setting the protection takes (a standing
+  admin's signed-in session, or the operator), audited as `environment.policy` ("reveal approval
+  on" or "off"). Turning it off, or unprotecting while it's on, also asks a recent sign-in where
+  step-up is asked ("Step-up"). Unprotecting ends it; a restore brings it back with the protection.
+  `Environment.reveal_approval` says whether it's asked there now.
+- Why per environment and not per key: an environment's protection is already where who-decides
+  lives (approvers, bypass, step-up), and it's set only by a standing admin's own session. A key's
+  tags are any writer's to change, so a per-key switch would be one a writer could flip off; a
+  request already names the keys a person needs, so the approver decides key by key anyway.
+
 ### Guardrails
 
 Every floor above is a project's own, and each project's admin can lower it. **Guardrails** are
@@ -10501,7 +10558,9 @@ with signed digests, so such a change shows:
 
 Bodies are JSON and every error is `{"error": string, "code"?: string}`. A signed-in session that
 hasn't confirmed it's them lately gets 403 `step_up_required` from any route below that reveals,
-backs up, bypasses, purges or deletes where an environment asks for it ("Step-up"). Paths below are under
+backs up, bypasses, purges or deletes where an environment asks for it ("Step-up"), and a person
+whose reveal waits on an approval gets 403 `reveal_approval_required` from any route below that
+reveals there ("Approved reveals"). Paths below are under
 `/v1/secrets/projects/{project}`. `{env}` is an environment slug, `{key}` a secret key, and the folder
 is the `path` query parameter (default `/`). `{project}` is a workspace project id; a project that
 isn't in the workspace is 404.
@@ -10523,7 +10582,7 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
-| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?, step_up?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. `step_up` ("Step-up"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it), 403 naming the policy when it's off under `step_up_protected`; turning it off or unprotecting where it's asked is 403 `step_up_required` for a stale session. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
+| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?, step_up?, reveal_approval?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. `step_up` ("Step-up"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it), 403 naming the policy when it's off under `step_up_protected`; turning it off or unprotecting where it's asked is 403 `step_up_required` for a stale session. `reveal_approval` ("Approved reveals"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it); turning it off asks a recent sign-in as step-up's off does. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
@@ -10581,6 +10640,11 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
+| `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used` or `expired`) ("Approved reveals") |
+| `POST /environments/{env}/reveal-requests` | `{path?, keys?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `keys` 1–100, absent for every key in the folder and under it; `reason` 1–500 characters; its approvers mailed) |
+| `GET /environments/{env}/reveal-requests/{id}` | | `RevealRequest` (its person, or an admin of its folder; 404 to anyone else) |
+| `POST /environments/{env}/reveal-requests/{id}/approve` | `{note?}` | `RevealRequest` (an approver of the environment's changes who's an admin of its folder on their standing role, from their signed-in session or the operator: 403 `needs_session` for a token or a call through roll MCP, 403 for its own person; 409 unless it's `open`) |
+| `POST /environments/{env}/reveal-requests/{id}/deny` | `{note?}` | `RevealRequest` (as `…/approve`) |
 | `GET /links` | | `LinkTarget[]` |
 | `GET /leases` | | `Lease[]` |
 | `DELETE /leases/{id}` | | 204 (whoever may delete there, or the person it was issued to, from any of their sessions and tokens, while they may still reveal there; 403 for another's) |
@@ -10793,7 +10857,9 @@ type Environment = {
   approval_ttl_days: number; bypass?: string[]; // how long an approval counts (days); who alone may apply without approval (absent: its standing admins)
   max_age_days: number | null; notify: string | null; trusted: boolean; // trusted: an ephemeral one that may read a protected base
   branches?: Branch[]; // an ephemeral one's branched resources (absent: none)
+  step_up: boolean; reveal_approval: boolean; // a session's recent sign-in asked ("Step-up"); people's reveals wait on an approval ("Approved reveals")
 };
+type RevealRequest = { id: string; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; reason: string; by: string; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
 type Branch = { kind: string; parent: string }; // a resource a preview branched: links to it aren't followed
 type Linked = { name: string; kind: string; ref: string }; // a linked key and what it links (Values.links)
 type Followed = { name: string; kind: string; parent: string; field: string }; // a key left out for roll previews to set from its branch

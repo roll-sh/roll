@@ -907,6 +907,10 @@ GET   /v1/code/changes/{id}/threads → Thread[]
 POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "old", body} → 201 Thread    signed in
 GET   /v1/code/threads/{id} → Thread
 POST  /v1/code/threads/{id}/comments {body} → 201 Thread             signed in
+PATCH  /v1/code/threads/{id}/comments/{cid} {body} → Thread           its author (403 others); 409 for a host's comment or one roll
+       mirrored to a host (it's changed there)
+DELETE /v1/code/threads/{id}/comments/{cid} → 204                     its author, or the repo's admins (people); a host's comment: 409.
+       The thread's last comment deleted resolves it, and a change's threads leave out one with none
 POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, or whoever started the thread
 POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comment?})[]} → {change: Change, threads: Thread[]}
       writers; several threads' suggestions (each its `comment`'s, default its latest) as one revision, 1 to 50, every

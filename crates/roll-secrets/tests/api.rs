@@ -10915,6 +10915,63 @@ async fn the_step_up_floor_covers_every_protected_environment() {
     assert_eq!(api.values("production", "/").await["values"]["PROD_KEY"], "fake-prod");
 }
 
+/// Approved reveals (docs/secrets.md, "Approved reveals"), as Vault's control groups: where a
+/// protected environment's protection says `reveal_approval`, a person's reveal there is a 403
+/// `reveal_approval_required` (holding no value) until they open a reveal request and another
+/// person who may approve the environment's changes approves it; never their own approval. The
+/// approval is good for one reveal: the next one asks again. roll's runtimes and the operator's
+/// token never wait. Every step is in the audit log.
+#[tokio::test]
+async fn a_reveal_where_the_environment_asks_waits_on_another_persons_approval_and_is_used_once() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.set("production", "OTHER", "fake-other").await;
+    let value = "/environments/production/secrets/DB_URL/value";
+    let refused = |(s, v): (StatusCode, Value)| {
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("reveal_approval_required")), "{v}");
+        assert!(!v.to_string().contains("fake-db-url") && v["error"].as_str().unwrap().contains("reveal-requests"), "{v}");
+    };
+    let e = api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    assert_eq!(e["reveal_approval"], true, "{e}");
+    refused(api.as_member("ada", Method::GET, value, None).await);
+    refused(api.as_member("ada", Method::GET, "/environments/production/values", None).await);
+
+    let (s, r) = api.as_member("ada", Method::POST, "/environments/production/reveal-requests", Some(json!({ "keys": ["DB_URL"], "reason": "checking the migration's database" }))).await;
+    assert_eq!((s, r["state"].as_str(), r["yours"].as_bool()), (StatusCode::CREATED, Some("open"), Some(true)), "{r}");
+    let decide = |id: &str, verdict: &str| format!("/environments/production/reveal-requests/{id}/{verdict}");
+    let id = r["id"].as_str().unwrap().to_string();
+    let (s, v) = api.as_member("ada", Method::POST, &decide(&id, "approve"), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    refused(api.as_member("ada", Method::GET, value, None).await);
+    let (s, waiting) = api.as_member("bob", Method::GET, "/environments/production/reveal-requests?state=open", None).await;
+    assert_eq!((s, waiting[0]["id"].as_str(), waiting[0]["may_decide"].as_bool()), (StatusCode::OK, Some(id.as_str()), Some(true)), "{waiting}");
+    let (s, v) = api.as_member("bob", Method::POST, &decide(&id, "approve"), Some(json!({ "note": "go ahead" }))).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("approved")), "{v}");
+
+    // Once: the approved key, and only it.
+    refused(api.as_member("ada", Method::GET, "/environments/production/secrets/OTHER/value", None).await);
+    let (s, v) = api.as_member("ada", Method::GET, value, None).await;
+    assert_eq!((s, v["value"].as_str()), (StatusCode::OK, Some("fake-db-url")), "{v}");
+    refused(api.as_member("ada", Method::GET, value, None).await);
+    let (_, r) = api.as_member("ada", Method::GET, &format!("/environments/production/reveal-requests/{id}"), None).await;
+    assert_eq!(r["state"], "used", "{r}");
+
+    // Machines never wait: roll's runtimes, and the deployment's own token.
+    let (s, p) = (api.secrets.clone(), api.project.clone());
+    let got = tokio::task::spawn_blocking(move || s.values(&p, "production", "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
+    assert_eq!(got.values["DB_URL"].expose(), "fake-db-url");
+    assert_eq!(api.values("production", "/").await["values"]["DB_URL"], "fake-db-url");
+
+    let (_, audit) = api.call(Method::GET, "/audit?env=production", None).await;
+    let actions: Vec<&str> = audit.as_array().unwrap().iter().filter_map(|r| r["action"].as_str()).filter(|a| a.starts_with("reveal_request.")).collect();
+    for a in ["reveal_request.open", "reveal_request.approve", "reveal_request.use"] {
+        assert!(actions.contains(&a), "{a}: {actions:?}");
+    }
+    assert!(!audit.to_string().contains("fake-db-url"), "{audit}");
+}
+
 /// A restore comes back within roll secrets' policy: a sync of a kind it rules out isn't restored,
 /// and `leaks.rotate` and `breakglass` come back at their floors.
 #[tokio::test]
