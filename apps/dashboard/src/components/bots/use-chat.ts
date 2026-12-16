@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { newKey, viewerBots, type BotRequest, type BotRow, type Chat, type SessionView, type Turn } from "@/lib/bots-api";
 import { activeTurn, turnGoing } from "@/lib/bot-state";
-import { useBotStream } from "@/lib/bots-live";
+import { readOrder, useBotStream } from "@/lib/bots-live";
 import { dropInboxItem } from "@/lib/bots-inbox";
 import { chatChanged, markChatRead, onChatChanged, putTeamChat } from "@/lib/bots-team";
 import { answerError, confirmedAnswer, submitAnswer } from "./request-answer";
@@ -49,7 +49,7 @@ export function composerQuestion(chat: Pick<Chat, "turns" | "requests" | "fresh"
  */
 export function mergeChat(shown: Chat | null, next: Chat): Chat {
   if (!shown) return next;
-  const fresher = shown.as_of != null && next.as_of != null ? next.as_of >= shown.as_of : (next.updated_at ?? 0) >= (shown.updated_at ?? 0);
+  const fresher = readOrder(next, shown) >= 0;
   const base = fresher ? { ...shown, ...next } : shown;
   return {
     ...base,
@@ -113,7 +113,7 @@ export function useChat(b: BotRow, viewer: string | null) {
   const streamed = useBotStream(viewer ? [viewer] : [], (ev) => {
     if (ev.type !== "bot_session" || ev.session.bot !== b.id) return;
     const next = ev.session;
-    if (isChat(next)) setState((s) => receive(s, next));
+    if (isChat(next)) put(next);
   });
   const chat = state.status === "ready" ? state.chat : null;
   const turn = chat ? activeTurn(chat.turns) : null;

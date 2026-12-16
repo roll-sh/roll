@@ -191,6 +191,10 @@ pub fn principal_problem(cluster: &Cluster, p: &crate::xpack::security::Principa
         if k.get("expiration").and_then(Value::as_i64).is_some_and(|exp| exp <= crate::time::now_millis()) {
             return Some(format!("{key} has expired"));
         }
+        // A key an API key made acts no longer than the keys that made it.
+        if let Some(why) = api_keys::maker_problem(st.metadata.xpack.family(api_keys::KEYS), k, crate::time::now_millis()) {
+            return Some(format!("{key} can no longer act: {why}"));
+        }
         // A key derived from it holds only while it's unexpired and its parent's secret is still
         // the one that signed it.
         if let Some(d) = &a.derived {

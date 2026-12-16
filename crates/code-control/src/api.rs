@@ -154,6 +154,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/tree/{rev}/{*path}"), get(tree))
         .route(&repo("/blob/{rev}/{*path}"), get(blob))
         .route(&repo("/readme/{rev}"), get(readme))
+        .route(&repo("/notebook/{rev}"), get(notebook))
         .route(&repo("/blame/{rev}/{*path}"), get(blame))
         .route(&repo("/leaks"), get(scan_leaks))
         .route(&repo("/webhooks"), get(list_webhooks).post(create_webhook))
@@ -889,6 +890,17 @@ async fn readme(
     Ok(Json(code.readme(&r, &rev, q.path.as_deref()).await?))
 }
 
+async fn notebook(
+    State(code): S,
+    caller: Caller,
+    Path((owner, repo, rev)): Path<(String, String, String)>,
+    Q(q): Q<PathQuery>,
+) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let path = q.path.filter(|p| !p.trim_matches('/').is_empty()).ok_or_else(|| Error::Invalid("path names the notebook".into()))?;
+    Ok(Json(code.notebook(&r, &rev, &path).await?))
+}
+
 async fn paths(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     Ok(Json(code.paths(&r, &rev).await?))
@@ -907,7 +919,7 @@ struct LogQuery {
     /// Authored at or after / before (unix seconds).
     since: Option<i64>,
     until: Option<i64>,
-    /// `1`: a file's history goes on past its renames (exact ones).
+    /// `1`: a file's history goes on past its renames (with edits too: half its lines shared).
     follow: Option<String>,
 }
 
@@ -915,11 +927,7 @@ async fn log(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, 
     let r = code.readable(&caller, &owner, &repo)?;
     let follow = matches!(q.follow.as_deref(), Some("1" | "true"));
     let filter = code_store::LogQuery { author: q.author.clone(), text: q.q.clone(), since: q.since, until: q.until, follow, ..Default::default() };
-    // A filtered page can read 20,000 changesets (the store's synchronous reads): off the async threads.
-    let (c, row, rev, path, cursor) = (code.clone(), r.clone(), q.rev.clone(), q.path.clone(), q.cursor.clone());
-    let mut v = tokio::task::spawn_blocking(move || c.log_view(&row, rev.as_deref(), path.as_deref(), q.limit.unwrap_or(0), cursor.as_deref(), filter))
-        .await
-        .map_err(|e| Error::Internal(e.into()))??;
+    let mut v = code.log_view(&r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref(), filter).await?;
     // A fork's own changesets' messages are its author's (MCP's lockdown); landed ones aren't.
     code.mark_at(&r, q.rev.as_deref(), &mut v, &[], Some(("items", "id")));
     Ok(Json(v))

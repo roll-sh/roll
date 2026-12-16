@@ -1411,9 +1411,15 @@ pub enum RevealRequests {
         state: Option<String>,
     },
     /// Ask to reveal these keys of the folder (`--path`), or with none every key in it and under it
-    /// (what `roll run` reads). Good for one reveal, within an hour of its approval.
+    /// (what `roll run` reads). Good for one reveal, within an hour of its approval. With
+    /// `--lasting`: lasting access for one registration (a sync, a bound reference, an identity's
+    /// rule…), good for making exactly that one, once.
     Open {
+        #[arg(conflicts_with = "lasting")]
         keys: Vec<String>,
+        /// The `lasting` of a `lasting_approval_required` answer, as JSON, as it was given.
+        #[arg(long, value_name = "JSON")]
+        lasting: Option<String>,
         /// Why, for whoever approves it.
         #[arg(long)]
         reason: String,
@@ -2496,6 +2502,10 @@ pub enum Tokens {
         /// value and never sees one, in every environment unless `--for-env` names some.
         #[arg(long, conflicts_with_all = ["actions", "all_environments"])]
         scan_only: bool,
+        /// A certificate signer's token (`agent --cert`): it signs CSRs under this CA (its name or
+        /// id; repeatable) in the environments it reaches, and reads or writes no value.
+        #[arg(long = "sign-ca", value_name = "CA", conflicts_with_all = ["actions", "scan_only", "keys", "paths"])]
+        sign_cas: Vec<String>,
         /// Days until it expires (default: 90).
         #[arg(long)]
         ttl_days: Option<i64>,
@@ -2714,6 +2724,11 @@ pub enum Identities {
         /// only (no --for-env, --for-path or --action).
         #[arg(long, conflicts_with_all = ["envs", "paths", "actions"])]
         gateway: Option<String>,
+        /// A login kept for certificates (`agent --cert`, the injector's `cert.NAME`): it signs
+        /// CSRs under this CA (its name or id; repeatable) and reads or writes no value. `--for-env`
+        /// narrows where it signs; no --for-path or --action.
+        #[arg(long = "sign-ca", value_name = "CA", conflicts_with_all = ["paths", "actions", "gateway"])]
+        sign_cas: Vec<String>,
     },
     /// Replace an identity's pinned keys (the cluster rotated its signing key); its id stays.
     Keys {
@@ -4133,14 +4148,16 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                         return print(&v);
                     }
                     for r in v.as_array().into_iter().flatten() {
-                        let keys: Vec<&str> = r["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                        let what = if keys.is_empty() { format!("{} (every key)", s(&r["path"])) } else { format!("{} {}", s(&r["path"]), keys.join(",")) };
                         let mark = if r["may_decide"] == true { "  waiting on you" } else { "" };
-                        println!("{}  {:<8} {:<14} {}  {}  {}{mark}", s(&r["id"]), s(&r["state"]), s(&r["person"]), ago(r["created_at"].as_i64().unwrap_or(0)), what, s(&r["reason"]));
+                        println!("{}  {:<8} {:<14} {}  {}  {}{mark}", s(&r["id"]), s(&r["state"]), s(&r["by"]), ago(r["created_at"].as_i64().unwrap_or(0)), s(&r["what"]), s(&r["reason"]));
                     }
                     return Ok(());
                 }
-                RevealRequests::Open { keys, reason } => {
+                RevealRequests::Open { lasting: Some(l), reason, .. } => {
+                    let l: Value = serde_json::from_str(&l).context("--lasting is the JSON a lasting_approval_required answer gave (its `lasting`)")?;
+                    (Method::POST, format!("{env}/reveal-requests"), json!({ "kind": "lasting", "lasting": l, "reason": reason }))
+                }
+                RevealRequests::Open { keys, reason, lasting: None } => {
                     let keys = (!keys.is_empty()).then_some(keys);
                     (Method::POST, format!("{env}/reveal-requests"), json!({ "path": c.at.path, "keys": keys, "reason": reason }))
                 }
@@ -4153,7 +4170,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             match s(&v["state"]).as_str() {
                 "open" => println!("{} is waiting on another person's approval (a day at most); reveal once it's approved", s(&v["id"])),
-                "approved" => println!("{} is approved: {} may reveal it once, within an hour", s(&v["id"]), s(&v["person"])),
+                "approved" if v["kind"] == "lasting" => println!("{} is approved: {} may make it once, within an hour ({})", s(&v["id"]), s(&v["by"]), s(&v["what"])),
+                "approved" => println!("{} is approved: {} may reveal it once, within an hour", s(&v["id"]), s(&v["by"])),
                 state => println!("{} is {state}", s(&v["id"])),
             }
         }
@@ -5033,12 +5051,16 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     let rule = t["rules"].as_array().and_then(|r| r.iter().find(|r| r["product"] == "secrets")).cloned().unwrap_or_default();
                     let actions = rule["actions"].as_object().map(|a| a.iter().map(|(k, v)| if v == "ask" { format!("{k}?") } else { k.clone() }).collect::<Vec<_>>().join(",")).unwrap_or_default();
                     let state = if t["revoked_at"].is_null() { t["last_used_at"].as_i64().map(|at| format!("used {}", ago(at))).unwrap_or_else(|| "never used".into()) } else { "revoked".into() };
-                    println!("{}  {:<20} envs {}  paths {}  keys {}  {}  {}", s(&t["id"]), s(&t["name"]), list(&rule["environments"]), list(&rule["paths"]), list(&rule["keys"]), actions, state);
+                    // A signer's rule names its CAs (`ca:<id>`) where others name the project.
+                    let signs = rule["resources"][0]["index"].as_str().filter(|ix| ix.starts_with("ca:")).map(|ix| format!("  signs {}", ix.split(',').map(|p| p.trim_start_matches("ca:")).collect::<Vec<_>>().join(","))).unwrap_or_default();
+                    println!("{}  {:<20} envs {}  paths {}  keys {}  {}{signs}  {}", s(&t["id"]), s(&t["name"]), list(&rule["environments"]), list(&rule["paths"]), list(&rule["keys"]), actions, state);
                 }
             }
-            Tokens::Create { name, envs, all_environments, paths, keys, actions, scan_only, ttl_days, no_expiry, allow_ips } => {
+            Tokens::Create { name, envs, all_environments, paths, keys, actions, scan_only, sign_cas, ttl_days, no_expiry, allow_ips } => {
                 let actions = if scan_only {
                     vec!["scan".to_string()]
+                } else if !sign_cas.is_empty() {
+                    vec!["write".to_string()]
                 } else if actions.is_empty() {
                     vec!["read".to_string(), "reveal".to_string()]
                 } else {
@@ -5048,6 +5070,11 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 // first) and can read none of them.
                 let all_environments = all_environments || (scan_only && envs.is_empty());
                 let mut rule = json!({ "product": "secrets", "resources": [{ "project": c.project }], "actions": actions.iter().map(|a| (a.clone(), json!("allow"))).collect::<serde_json::Map<_, _>>() });
+                // `write` on those CAs alone (`{id, index: "ca:<id>,…"}`): signing, and nothing else.
+                if !sign_cas.is_empty() {
+                    let parts: Vec<String> = ca_ids(&c, &sign_cas).await?.iter().map(|id| format!("ca:{id}")).collect();
+                    rule["resources"] = json!([{ "id": c.project, "index": parts.join(",") }]);
+                }
                 // Least privilege: the API reads a rule without environments as all of them, so
                 // the CLI always says which, and all only when asked.
                 let reach = if all_environments {
@@ -5061,7 +5088,9 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 if !paths.is_empty() {
                     rule["paths"] = json!(paths);
                 }
-                let reach = if keys.is_empty() {
+                let reach = if !sign_cas.is_empty() {
+                    format!("signs under {} in {reach}", sign_cas.join(", "))
+                } else if keys.is_empty() {
                     reach
                 } else {
                     let named = format!("{reach}, keys {}", keys.join(", "));
@@ -5093,7 +5122,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 println!("{}", s(&v["token"]));
                 let life = days.map_or_else(|| "never expires".to_string(), |d| format!("expires in {d} days"));
-                eprintln!("Created {} ({}): {reach}, {}, {life}. This is the only time it's shown: use it as ROLL_TOKEN.", s(&v["grant"]["name"]), s(&v["grant"]["id"]), actions.join("+"));
+                let what = if sign_cas.is_empty() { format!(", {}", actions.join("+")) } else { String::new() };
+                eprintln!("Created {} ({}): {reach}{what}, {life}. This is the only time it's shown: use it as ROLL_TOKEN.", s(&v["grant"]["name"]), s(&v["grant"]["id"]));
             }
             Tokens::Revoke { id } => {
                 c.call(Method::DELETE, &format!("/v1/access/tokens/{}", enc(&id)), None).await?;
@@ -5347,8 +5377,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     println!("{}  {:<16} {}{keys}  {}  envs {}  {}  {} min  used {used}", s(&i["id"]), s(&i["name"]), s(&i["issuer"]), s(&i["subject"]), list(&i["environments"]), list(&i["actions"]), i["ttl_minutes"]);
                 }
             }
-            Identities::Add { name, machine, github, aws, issuer, subject, audience, claims, envs, paths, actions, ttl_minutes, allow_ips, jwks, gateway } => {
-                let actions = if gateway.is_some() { vec![] } else if actions.is_empty() { vec!["read".to_string(), "reveal".to_string()] } else { actions };
+            Identities::Add { name, machine, github, aws, issuer, subject, audience, claims, envs, paths, actions, ttl_minutes, allow_ips, jwks, gateway, sign_cas } => {
+                let actions = if gateway.is_some() || !sign_cas.is_empty() { vec![] } else if actions.is_empty() { vec!["read".to_string(), "reveal".to_string()] } else { actions };
                 let mut body = if machine {
                     json!({ "name": name, "kind": "machine", "actions": actions })
                 } else if let Some(arn) = &aws {
@@ -5377,6 +5407,9 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 if let Some(g) = &gateway {
                     body["gateway"] = json!(g);
+                }
+                if !sign_cas.is_empty() {
+                    body["sign_cas"] = json!(ca_ids(&c, &sign_cas).await?);
                 }
                 if !allow_ips.is_empty() {
                     body["allowed_ips"] = json!(allow_ips);
@@ -8907,6 +8940,17 @@ pub async fn run_command(api: &Api, r: Run) -> anyhow::Result<()> {
     // Never in an outage either: a repo can't route a protected environment's values to its code.
     refuse_protected(api, &project, &at).await?;
     let c = Client { project, api, at: at.clone() };
+    // Where a person's reveals wait on another person's approval, one approval is one read: a
+    // watch reads again at every change, so say plainly it stops after its first.
+    if r.watch
+        && let Ok(e) = api.get(&c.env(&at.env)).await
+        && e["reveal_approval"] == true
+    {
+        eprintln!(
+            "roll: {} asks another person to approve each reveal a person makes there: if you're one (your sign-in or a token of yours), --watch reads once, then stops at the next change (each read needs its own approval; docs/secrets.md, \"Approved reveals\")",
+            at.env
+        );
+    }
     let mut held = None;
     let (env, leases, follow) = run_env(&c, &at, &r, &mut held).await?;
     let streams = crate::mask::Streams::choose(r.mask, r.no_mask);
@@ -9265,9 +9309,10 @@ fn secs(d: std::time::Duration) -> String {
 fn refused_ends_watch(e: &anyhow::Error) -> anyhow::Result<()> {
     let refusal = e.chain().filter_map(|c| c.downcast_ref::<crate::ApiStatus>()).find(|s| {
         let said = format!("{} {}", s.code.as_deref().unwrap_or_default(), s.message).to_lowercase();
-        s.status == reqwest::StatusCode::UNAUTHORIZED || (s.status == reqwest::StatusCode::FORBIDDEN && (said.contains("revoked") || said.contains("expired")))
+        s.status == reqwest::StatusCode::UNAUTHORIZED || (s.status == reqwest::StatusCode::FORBIDDEN && (said.contains("revoked") || said.contains("expired") || said.contains("reveal_approval_required")))
     });
     match refusal {
+        Some(s) if s.code.as_deref() == Some("reveal_approval_required") => Err(anyhow::anyhow!("the next read needs another person's approval ({}): a watch stops after the read its approval covered", s.message)),
         Some(s) => Err(anyhow::anyhow!("roll's token was refused ({}: {}): it can't follow changes any more", s.status.as_u16(), s.message)),
         None => Ok(()),
     }
@@ -9656,6 +9701,15 @@ spec:
 }
 
 /// A CA's id from its id or its name.
+/// CAs' ids from their ids or names, listing the project's CAs once.
+async fn ca_ids(c: &Client<'_>, names: &[String]) -> anyhow::Result<Vec<String>> {
+    let list = c.call(Method::GET, &format!("{}/cas", c.base()), None).await?;
+    names
+        .iter()
+        .map(|id| list.as_array().into_iter().flatten().find(|a| a["id"] == id.as_str() || a["name"] == id.as_str()).map(|a| s(&a["id"]).to_string()).ok_or_else(|| anyhow::anyhow!("no CA {id}")))
+        .collect()
+}
+
 async fn ca_id(c: &Client<'_>, id: &str) -> anyhow::Result<String> {
     let list = c.call(Method::GET, &format!("{}/cas", c.base()), None).await?;
     let ca = list.as_array().into_iter().flatten().find(|a| a["id"] == id || a["name"] == id).ok_or_else(|| anyhow::anyhow!("no CA {id}"))?;

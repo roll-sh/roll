@@ -3,16 +3,24 @@
 //! on another person's approval. The person opens a reveal request naming a folder and its keys
 //! (or every key in it and below), someone who may approve the environment's changes approves it,
 //! and the person's next call that reveals any of them uses it up: one call, within
-//! [`USE_MS`] of the approval, by the session or token that opened it (a request opened in their
-//! session is never spent by a token of theirs, nor one a token opened by another), and never a
-//! call through roll's MCP server: an approval lets a person look, not their agent.
+//! [`USE_MS`] of the approval.
+//!
+//! A registration that reads the environment as its maker later (a sync, a bound reference, a
+//! workload identity's rule, hosts a key is sent to, a share with another project, a gateway) is
+//! lasting access, which a look never pays for: it waits on a request of its own kind
+//! (`kind: "lasting"`), naming that one registration ([`Lasting`]) and bound to it by a digest
+//! computed the same way when it's opened and when the registration is made
+//! ([`Caller::need_lasting`]). Neither kind ever stands in for the other.
 //!
 //! Who waits: a person, through their session, an admin account's session, or a token of theirs
 //! (one they made, `roll login`'s connection), as step-up's maker rules count a person's token as
 //! them. Never a machine, which can't wait on anyone: roll's runtimes (roll apps' injection,
 //! previews), syncs and what else runs as its maker, a workload identity's login (`roll run` in CI),
 //! a token made with no person behind it, and the deployment's own operator token, which is how
-//! the deployment's operator turns the protection off anyway.
+//! the deployment's operator turns the protection off anyway. An approval is used only by the
+//! credential that asked for it: one asked from a session by that person's sessions, one asked by a
+//! token by that token alone. Never by a call through roll's MCP server, whatever session or token
+//! it rides: an approval lets a person look, not their agent ([`mcp_refusal`]).
 //!
 //! The gate ([`RevealGate`]) rides on the caller ([`Caller::reveal_gate`]): [`Caller::need`] asks
 //! it of every reveal at an environment (a folder, a key, the whole environment), and the resolver
@@ -59,6 +67,9 @@ const KEYS_MAX: usize = 100;
 const OPEN_MAX: i64 = 10;
 /// The longest reason.
 const REASON_MAX: usize = 500;
+/// The most folders a lasting request names, and the longest name or destination it says.
+const LASTING_PATHS_MAX: usize = 50;
+const LASTING_TEXT_MAX: usize = 300;
 
 /// Whether a request for folder `req_path` (its `req_keys`, or with none every key in it and in the
 /// folders under it) covers revealing `key` of folder `path` (`None`: the folder as a whole;
@@ -73,15 +84,151 @@ pub(crate) fn covers(req_path: &str, req_keys: Option<&[String]>, path: Option<&
     }
 }
 
+/// How narrow a request is, for using the narrowest of several that cover one reveal first: named
+/// keys before a folder, a deeper folder before a shallower one.
+fn breadth(path: &str, keys: Option<&[String]>) -> (u8, std::cmp::Reverse<usize>) {
+    (keys.is_none() as u8, std::cmp::Reverse(path.split('/').filter(|s| !s.is_empty()).count()))
+}
+
+/// The registrations a lasting-access approval is for (docs/secrets.md, "Approved reveals").
+pub const REGISTRATIONS: &[&str] = &["sync", "identity", "reference", "hosts", "export", "gateway"];
+
+/// What a lasting-access approval is for: one registration that reads `environment` as its maker
+/// until it's removed. Names and places only, never a credential: a refusal hands it to the person,
+/// who opens a `lasting` reveal request with it as it is; the approver sees [`Lasting::what`]; and
+/// the registration, made again, must build the same one ([`Lasting::digest`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lasting {
+    /// One of [`REGISTRATIONS`].
+    pub registration: String,
+    /// Which one: a sync's kind, an identity's name, the resource a reference is bound to, a
+    /// gateway's name, a key (hosts), the folder (a share).
+    pub name: String,
+    pub environment: String,
+    /// The folders it reads, sorted.
+    pub paths: Vec<String>,
+    /// Only these keys of them; absent: every key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
+    /// Where the values go or what it may do: a sync's target, the hosts, the projects shared with,
+    /// an identity's actions, a reference's reader.
+    pub to: String,
+}
+
+impl Lasting {
+    pub(crate) fn new(registration: &str, name: impl Into<String>, environment: &str, paths: impl IntoIterator<Item = String>, keys: Option<Vec<String>>, to: impl Into<String>) -> Lasting {
+        let mut paths: Vec<String> = paths.into_iter().collect();
+        paths.sort();
+        paths.dedup();
+        let keys = keys.map(|mut k| {
+            k.sort();
+            k.dedup();
+            k
+        });
+        Lasting { registration: registration.into(), name: name.into(), environment: environment.into(), paths, keys, to: to.into() }
+    }
+
+    /// What it is, for whoever approves it: roll's words, made from the definition alone.
+    pub fn what(&self) -> String {
+        let at = format!("{}:{}", self.environment, self.paths.join(", "));
+        let keys = self.keys.as_ref().map_or_else(String::new, |k| format!(" ({})", k.join(", ")));
+        match self.registration.as_str() {
+            "sync" => format!("a {} sync pushes {at}{keys} to {} until it's removed", self.name, self.to),
+            "identity" => format!("workload identity {} may {} {at}{keys} until it's removed", self.name, self.to),
+            "reference" => format!("{} reads {at}{keys} as you at every use until it's removed", self.to),
+            "hosts" => format!("{} in {at} goes to {} through placeholders until it's unbound", self.name, self.to),
+            "export" => format!("{at} is shared with {} until it's unshared", self.to),
+            "gateway" => format!("gateway {} relays {}'s credentials as you until it's removed", self.name, self.environment),
+            other => format!("{other} {} reads {at}{keys} for {} until it's removed", self.name, self.to),
+        }
+    }
+
+    /// The digest that binds an approval to this definition in `project`: the same at open and at
+    /// use, over the definition as JSON (its fields in their fixed order).
+    pub(crate) fn digest(&self, project: &str) -> String {
+        use roll_crypto::sha2::Digest as _;
+        let mut h = roll_crypto::sha2::Sha256::new();
+        h.update(b"roll-lasting-v1\0");
+        h.update(project.as_bytes());
+        h.update(b"\0");
+        h.update(json(self).as_bytes());
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// One a person sent to open a request with, checked as a registration would build it.
+    fn checked(&self, slug: &str) -> Result<()> {
+        if !REGISTRATIONS.contains(&self.registration.as_str()) {
+            return Err(Error::BadRequest(format!("lasting.registration is one of {}", REGISTRATIONS.join(", "))));
+        }
+        if self.environment != slug {
+            return Err(Error::BadRequest(format!("lasting.environment is {slug}: a lasting request is opened in the environment it reads")));
+        }
+        if self.paths.is_empty() || self.paths.len() > LASTING_PATHS_MAX {
+            return Err(Error::BadRequest(format!("lasting.paths names 1–{LASTING_PATHS_MAX} folders")));
+        }
+        for p in &self.paths {
+            if names::path(p)? != *p {
+                return Err(Error::BadRequest(format!("lasting.paths: {p} isn't a folder as roll writes it")));
+            }
+        }
+        let mut sorted = self.paths.clone();
+        sorted.sort();
+        sorted.dedup();
+        if sorted != self.paths {
+            return Err(Error::BadRequest("lasting.paths is sorted, each once: send it as roll's refusal gave it".into()));
+        }
+        if let Some(keys) = &self.keys {
+            if keys.is_empty() || keys.len() > KEYS_MAX {
+                return Err(Error::BadRequest(format!("lasting.keys names 1–{KEYS_MAX} keys")));
+            }
+            keys.iter().try_for_each(|k| names::key(k))?;
+        }
+        for (field, v) in [("name", &self.name), ("to", &self.to)] {
+            if v.chars().count() > LASTING_TEXT_MAX || v.chars().any(char::is_control) {
+                return Err(Error::BadRequest(format!("lasting.{field} is at most {LASTING_TEXT_MAX} characters: send it as roll's refusal gave it")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The one folder its request is decided at: the deepest one holding all its folders.
+    fn folder(&self) -> String {
+        let split = |p: &str| p.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
+        let mut common = self.paths.first().map(|p| split(p)).unwrap_or_default();
+        for p in self.paths.iter().skip(1) {
+            let s = split(p);
+            let n = common.iter().zip(&s).take_while(|(a, b)| a == b).count();
+            common.truncate(n);
+        }
+        format!("/{}", common.join("/"))
+    }
+}
+
+/// An approved (or, this call, used) look request of the gate's person and credential, loaded
+/// once per call and environment.
+struct Approved {
+    id: String,
+    path: String,
+    keys: Option<Vec<String>>,
+    /// Marked used by this call, or by another one (it lost the race).
+    spent: bool,
+}
+
 /// A person's approved reveals, asked by [`Caller::need`] and the resolver for every reveal they
-/// make (one per request). Which environments ask is read once per call; an approval is looked up
-/// and used on every reveal, never cached across calls.
+/// make (one per request). Which environments ask, and each one's approvals, are read once per
+/// call; an approval is used by the one call that marks it, never cached across calls.
 pub struct RevealGate {
     db: Db,
     keys: Option<Arc<crate::Keyring>>,
     person: String,
+    /// The credential that asks: the person (any session of theirs) or `token:<id>`. Only
+    /// requests it opened count.
+    credential: String,
     /// `(project, environment)` → its id when it asks for approved reveals.
     gated: Mutex<HashMap<(String, String), Option<String>>>,
+    /// Each gated environment's approvals for this call, narrowest first.
+    approved: Mutex<HashMap<String, Vec<Approved>>>,
     /// The requests this call used: each counts for the rest of the call (a reveal is checked at
     /// the route and again per value), and for nothing after it.
     used: Mutex<Vec<String>>,
@@ -89,8 +236,17 @@ pub struct RevealGate {
 
 impl std::fmt::Debug for RevealGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RevealGate").field("person", &self.person).finish_non_exhaustive()
+        f.debug_struct("RevealGate").field("person", &self.person).field("credential", &self.credential).finish_non_exhaustive()
     }
+}
+
+/// Why a call through roll's MCP server is refused where `env` asks for approved reveals: it never
+/// uses an approval, whose credential it rides (the person's session, a token of theirs), so the
+/// person does `what` themselves.
+fn mcp_refusal(what: &str, env: &str) -> Error {
+    Error::RevealApprovalRequired(format!(
+        "{what} needs another person's approval ({env}'s protection asks for approved reveals), and a call through roll's MCP server never uses one: a person asks for this in the dashboard and does it there: tell the user"
+    ))
 }
 
 /// What a reveal at `path` (`None`: the whole environment) of `key` (`None`: the folder) is, said
@@ -103,10 +259,24 @@ fn what(path: Option<&str>, key: Option<&str>) -> String {
     }
 }
 
+/// Whether a gated reveal spends the approval that covers it, or only asks that one does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spend {
+    /// Used up by this call (a reveal handing values out).
+    Use,
+    /// Only asked (a check before the call's last refusals, a plan that shows fingerprints).
+    Ask,
+}
+
 impl RevealGate {
     /// The person whose reveals wait (`usr_…`).
     pub(crate) fn person(&self) -> &str {
         &self.person
+    }
+
+    /// The credential whose requests count ([`RevealGate::credential`]).
+    pub(crate) fn credential(&self) -> &str {
+        &self.credential
     }
 
     /// `env` of `project`'s id when it asks for approved reveals.
@@ -127,66 +297,148 @@ impl RevealGate {
         Ok(found)
     }
 
+    /// Whether `env` of `project` asks for approved reveals.
+    pub(crate) fn asks(&self, project: &str, env: &str) -> Result<bool> {
+        Ok(self.gated(project, env)?.is_some())
+    }
+
     /// Passes a reveal at `at`, using an approved request of this person's that covers it, or
     /// refuses it with 403 `reveal_approval_required` (naming no value). A whole-project reveal (a
     /// backup, a rule over every environment) is refused while any of its environments asks: no
     /// request covers a project.
-    pub(crate) fn pass(&self, caller: &Caller, at: &Scope<'_>) -> Result<()> {
+    pub(crate) fn pass(&self, caller: &Caller, at: &Scope<'_>, spend: Spend) -> Result<()> {
         match at.env {
-            Some(env) => self.pass_at(caller, at.project, env, at.path, at.key),
+            Some(env) => self.pass_at(caller, at.project, env, at.path, at.key, spend),
             None if !at.whole => Ok(()),
-            None => {
-                let asks: Option<String> = self.db.read(|c| {
-                    c.query_row("SELECT slug FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1 LIMIT 1", [at.project], |r| r.get(0)).optional()
-                })?;
-                match asks {
-                    Some(slug) => Err(Error::RevealApprovalRequired(format!(
-                        "this reveals over the whole project, and {slug} asks another person to approve each reveal: a reveal request covers one environment's folder, so do this with the deployment's operator token, or name the environments (leaving {slug} out)"
-                    ))),
-                    None => Ok(()),
-                }
-            }
+            None => match self.first_gated(at.project)? {
+                Some(slug) => Err(Error::RevealApprovalRequired(format!(
+                    "this reveals over the whole project, and {slug} asks another person to approve each reveal: a reveal request covers one environment's folder, so do this with the deployment's operator token, or name the environments (leaving {slug} out)"
+                ))),
+                None => Ok(()),
+            },
         }
     }
 
-    /// [`RevealGate::pass`] of `key` (or the folder) at `path` (or the whole environment) of `env`.
-    pub(crate) fn pass_at(&self, caller: &Caller, project: &str, env: &str, path: Option<&str>, key: Option<&str>) -> Result<()> {
-        let Some(env_id) = self.gated(project, env)? else { return Ok(()) };
-        // An agent's tool call never spends a person's approval, whoever's session or token it rides.
-        if caller.through_mcp_server() {
-            return Err(Error::RevealApprovalRequired(format!(
-                "revealing {} in {env} needs another person's approval ({env}'s protection asks for approved reveals), and a call through roll's MCP server never uses one: a person asks for this in the dashboard and reveals it there: tell the user",
-                what(path, key)
-            )));
+    /// A slug of `project`'s that asks for approved reveals, if any.
+    fn first_gated(&self, project: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| {
+            c.query_row("SELECT slug FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1 ORDER BY slug LIMIT 1", [project], |r| r.get(0)).optional()
+        })?)
+    }
+
+    /// Whether a reveal of `key` of `path` in `env` passes now ([`RevealGate::pass_at`]): a refusal
+    /// is `false`, anything else that failed an error.
+    pub(crate) fn passes(&self, caller: &Caller, project: &str, env: &str, path: &str, key: &str) -> Result<bool> {
+        match self.pass_at(caller, project, env, Some(path), Some(key), Spend::Use) {
+            Ok(()) => Ok(true),
+            Err(Error::RevealApprovalRequired(_)) => Ok(false),
+            Err(e) => Err(e),
         }
-        let now = self.db.now_ms()?;
-        // Only what this session or token asked for: a request is spent by whoever opened it.
-        let rows: Vec<(String, String, Option<String>, String)> = self.db.read(|c| {
-            c.query(
-                "SELECT id, path, keys, state FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND state IN ('approved', 'used') AND decided_at > ? ORDER BY decided_at",
-                params![env_id, self.person, caller.did(), now - USE_MS],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-        })?;
-        let covering: Vec<(String, String, Option<Vec<String>>, String)> = rows
-            .into_iter()
-            .map(|(id, p, k, state)| (id, p, k.map(|k| from_json::<Vec<String>>(&k)), state))
-            .filter(|(_, p, k, _)| covers(p, k.as_deref(), path, key))
-            .collect();
+    }
+
+    /// [`RevealGate::pass`] of `key` (or the folder) at `path` (or the whole environment) of `env`:
+    /// the narrowest approval that covers it is used first, one this call used already before
+    /// any.
+    pub(crate) fn pass_at(&self, caller: &Caller, project: &str, env: &str, path: Option<&str>, key: Option<&str>, spend: Spend) -> Result<()> {
+        let Some(env_id) = self.gated(project, env)? else { return Ok(()) };
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("revealing {} in {env}", what(path, key)), env));
+        }
+        let mut approved = self.approved.lock().unwrap_or_else(|e| e.into_inner());
+        if !approved.contains_key(&env_id) {
+            let now = self.db.now_ms()?;
+            let rows: Vec<(String, String, Option<String>, String)> = self.db.read(|c| {
+                c.query(
+                    "SELECT id, path, keys, state FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND COALESCE(kind, 'look') = 'look' AND state IN ('approved', 'used') AND decided_at > ? ORDER BY decided_at",
+                    params![env_id, self.person, self.credential, now - USE_MS],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+            })?;
+            let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rows: Vec<Approved> = rows
+                .into_iter()
+                // A used one counts only for the call that used it.
+                .filter(|(id, .., state)| state == "approved" || used.contains(id))
+                .map(|(id, path, keys, state)| Approved { spent: state == "used", id, path, keys: keys.map(|k| from_json(&k)) })
+                .collect();
+            rows.sort_by_key(|r| breadth(&r.path, r.keys.as_deref()));
+            approved.insert(env_id.clone(), rows);
+        }
+        let rows = approved.get_mut(&env_id).expect("loaded above");
+        let covering = |r: &Approved| covers(&r.path, r.keys.as_deref(), path, key);
         {
             let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-            if covering.iter().any(|(id, ..)| used.contains(id)) {
+            if rows.iter().any(|r| covering(r) && used.contains(&r.id)) {
                 return Ok(());
             }
         }
-        for (id, p, k, _) in covering.iter().filter(|r| r.3 == "approved") {
+        if spend == Spend::Ask && rows.iter().any(|r| covering(r) && !r.spent) {
+            return Ok(());
+        }
+        if spend == Spend::Use {
+            for r in rows.iter_mut().filter(|r| !r.spent && covering(r)) {
+                let mac = self.keys.as_deref().ok_or_else(|| Error::Unavailable("roll secrets is sealed".into()))?;
+                let named = r.keys.clone().unwrap_or_default();
+                let now = self.db.now_ms()?;
+                // Used once: whichever call marks it first has it.
+                let won = self.db.write(|c| {
+                    let n = c.execute("UPDATE reveal_requests SET state = 'used', used_at = ? WHERE id = ? AND state = 'approved'", params![now, r.id])?;
+                    if n == 1 {
+                        audit::record(c, mac, project, caller, "reveal_request.use", Some(env), Some(&r.path), &named, &format!("revealed under {}", r.id), now)?;
+                    }
+                    Ok::<_, Error>(n == 1)
+                })?;
+                r.spent = true;
+                if won {
+                    self.used.lock().unwrap_or_else(|e| e.into_inner()).push(r.id.clone());
+                    return Ok(());
+                }
+            }
+        }
+        let what = what(path, key);
+        Err(Error::RevealApprovalRequired(format!(
+            "revealing {what} in {env} needs another person's approval first ({env}'s protection asks for approved reveals): ask for it (`roll secrets -e {env} reveal-requests open KEY…`, the dashboard, or POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests {{path, keys, reason}}) and reveal once it's approved: an approval is good for one reveal, within an hour, from the session or token that asked"
+        )))
+    }
+
+    /// Passes registration `l` (lasting access to its environment, docs/secrets.md "Approved
+    /// reveals") where that environment asks for approved reveals, using an approved `lasting`
+    /// request of this person's credential for exactly that definition; or refuses it with 403
+    /// `lasting_approval_required`, carrying `l` to open one with. A look approval never pays for
+    /// it. `l.environment` empty: every environment of the project that asks, each its own.
+    pub(crate) fn lasting(&self, caller: &Caller, project: &str, l: &Lasting) -> Result<()> {
+        if l.environment.is_empty() {
+            let slugs: Vec<String> = self.db.read(|c| {
+                c.query("SELECT slug FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1 ORDER BY slug", [project], |r| r.get(0))
+            })?;
+            for slug in slugs {
+                self.lasting(caller, project, &Lasting { environment: slug, ..l.clone() })?;
+            }
+            return Ok(());
+        }
+        let Some(env_id) = self.gated(project, &l.environment)? else { return Ok(()) };
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("this registration ({})", l.what()), &l.environment));
+        }
+        let digest = l.digest(project);
+        let now = self.db.now_ms()?;
+        let rows: Vec<(String, String)> = self.db.read(|c| {
+            c.query(
+                "SELECT id, state FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND kind = 'lasting' AND digest = ? AND state IN ('approved', 'used') AND decided_at > ? ORDER BY decided_at",
+                params![env_id, self.person, self.credential, digest, now - USE_MS],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })?;
+        if rows.iter().any(|(id, _)| self.used.lock().unwrap_or_else(|e| e.into_inner()).contains(id)) {
+            return Ok(());
+        }
+        let what = l.what();
+        for (id, _) in rows.iter().filter(|(_, state)| state == "approved") {
             let mac = self.keys.as_deref().ok_or_else(|| Error::Unavailable("roll secrets is sealed".into()))?;
-            let named = k.clone().unwrap_or_default();
-            // Used once: whichever call marks it first has it.
             let won = self.db.write(|c| {
                 let n = c.execute("UPDATE reveal_requests SET state = 'used', used_at = ? WHERE id = ? AND state = 'approved'", params![now, id])?;
                 if n == 1 {
-                    audit::record(c, mac, project, caller, "reveal_request.use", Some(env), Some(p), &named, &format!("revealed under {id}"), now)?;
+                    audit::record(c, mac, project, caller, "reveal_request.use", Some(&l.environment), Some(&l.folder()), l.keys.as_deref().unwrap_or_default(), &format!("lasting access under {id}: {what}"), now)?;
                 }
                 Ok::<_, Error>(n == 1)
             })?;
@@ -195,10 +447,13 @@ impl RevealGate {
                 return Ok(());
             }
         }
-        let what = what(path, key);
-        Err(Error::RevealApprovalRequired(format!(
-            "revealing {what} in {env} needs another person's approval first ({env}'s protection asks for approved reveals): ask for it (`roll secrets -e {env} reveal-requests open KEY…`, the dashboard, or POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests {{path, keys, reason}}) and reveal once it's approved: an approval is good for one reveal, within an hour"
-        )))
+        let env = &l.environment;
+        Err(Error::LastingApprovalRequired(
+            format!(
+                "{what}: that's lasting access to {env}, whose protection asks for approved reveals, so it needs another person's approval for exactly this first (a look approval never pays for it): ask for it (POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests {{\"kind\": \"lasting\", \"lasting\": <this answer's lasting>, \"reason\"}}, `roll secrets -e {env} reveal-requests open --lasting '<it>'`, or the dashboard) and make it again once it's approved: an approval is good for this one, once, within an hour, from the session or token that asked"
+            ),
+            Box::new(l.clone()),
+        ))
     }
 }
 
@@ -206,12 +461,18 @@ impl RevealGate {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewRevealRequest {
-    /// The folder (`/` by default).
+    /// `look` (the default: one reveal call) or `lasting` (one registration, `lasting`).
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The folder (`/` by default); a look's only.
     #[serde(default)]
     pub path: Option<String>,
-    /// The keys; absent: every key in the folder and the folders under it.
+    /// The keys; absent: every key in the folder and the folders under it. A look's only.
     #[serde(default)]
     pub keys: Option<Vec<String>>,
+    /// The registration a lasting request is for, as roll's `lasting_approval_required` gave it.
+    #[serde(default)]
+    pub lasting: Option<Lasting>,
     /// Why, for whoever approves it.
     pub reason: String,
 }
@@ -228,13 +489,21 @@ pub struct Decision {
 #[derive(Debug, Serialize)]
 pub struct RevealRequest {
     pub id: String,
+    /// `look` (one reveal call) or `lasting` (one registration).
+    pub kind: &'static str,
     pub environment: String,
     pub path: String,
     /// Absent: every key in the folder and under it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<String>>,
+    /// A lasting request's registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lasting: Option<Lasting>,
+    /// What it lets happen, in roll's words.
+    pub what: String,
     pub reason: String,
-    /// Who asked, as the audit log names them (a token as itself).
+    /// Who asked, and the only credential that uses it: the person (any session of theirs) or the
+    /// token (`token:<id>`) that asked.
     pub by: String,
     /// The person it's for (`usr_…`): their reveals use it.
     pub person: String,
@@ -259,6 +528,7 @@ pub struct RevealRequest {
 
 struct Row {
     id: String,
+    lasting: Option<Lasting>,
     path: String,
     keys: Option<Vec<String>>,
     reason: String,
@@ -273,11 +543,12 @@ struct Row {
     used_at: Option<i64>,
 }
 
-const COLUMNS: &str = "id, path, keys, reason, requested_by, person, created_at, expires_at, state, decided_by, decided_at, note, used_at";
+const COLUMNS: &str = "id, path, keys, reason, requested_by, person, created_at, expires_at, state, decided_by, decided_at, note, used_at, lasting";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     Ok(Row {
         id: r.get(0)?,
+        lasting: r.get::<_, Option<String>>(13)?.and_then(|l| serde_json::from_str(&l).ok()),
         path: r.get(1)?,
         keys: r.get::<_, Option<String>>(2)?.map(|k| from_json(&k)),
         reason: r.get(3)?,
@@ -304,6 +575,9 @@ impl Row {
     }
 
     fn what(&self) -> String {
+        if let Some(l) = &self.lasting {
+            return l.what();
+        }
         match &self.keys {
             Some(k) => format!("{} in {}", k.join(", "), self.path),
             None if self.path == "/" => "every key".into(),
@@ -317,25 +591,30 @@ fn load(c: &Conn<'_>, env: &EnvRow, id: &str) -> Result<Row> {
 }
 
 impl Secrets {
-    /// The gate a person's reveals pass ([`Caller::with_reveal_gate`]).
-    pub(crate) fn reveal_gate(&self, person: &str) -> Arc<RevealGate> {
-        Arc::new(RevealGate { db: self.db.clone(), keys: self.gate_keys.clone(), person: person.to_string(), gated: Default::default(), used: Default::default() })
+    /// The gate a person's reveals pass ([`Caller::with_reveal_gate`]): `credential` is the person
+    /// for any session of theirs, or `token:<id>` for a token of theirs.
+    pub(crate) fn reveal_gate(&self, person: &str, credential: &str) -> Arc<RevealGate> {
+        Arc::new(RevealGate { db: self.db.clone(), keys: self.gate_keys.clone(), person: person.to_string(), credential: credential.to_string(), gated: Default::default(), approved: Default::default(), used: Default::default() })
     }
 
     /// `r` as `caller` sees it, with what they may do with it.
-    fn reveal_view(&self, project: &str, env: &EnvRow, r: Row, deciders: &Deciders, caller: &Caller, now: i64) -> RevealRequest {
+    fn reveal_view(&self, env: &EnvRow, r: Row, deciders: &Deciders, caller: &Caller, now: i64) -> RevealRequest {
         let yours = r.person == deciders.me;
         let state = r.state(now).to_string();
-        let may_decide = !yours && state == "open" && deciders.may(self, project, &env.slug, &r.path, caller);
+        let may_decide = !yours && state == "open" && deciders.may(self, env, &r.path, caller);
         let expires_at = match (state.as_str(), r.decided_at) {
             ("approved", Some(d)) | ("expired", Some(d)) => d + USE_MS,
             _ => r.expires_at,
         };
+        let what = r.what();
         RevealRequest {
             id: r.id,
+            kind: if r.lasting.is_some() { "lasting" } else { "look" },
             environment: env.slug.clone(),
             path: r.path,
             keys: r.keys,
+            lasting: r.lasting,
+            what,
             reason: r.reason,
             by: r.by,
             person: r.person,
@@ -352,9 +631,9 @@ impl Secrets {
     }
 
     /// Ask another person to approve revealing `n.keys` (or every key) of folder `n.path` in
-    /// `slug`, which must ask for approved reveals. Only a person's reveals wait, and only on what
-    /// they may reveal already: an approval never widens it. Who may approve is mailed, as for a
-    /// change request.
+    /// `slug` once (`look`), or one registration's lasting access there (`lasting`): `slug` must
+    /// ask for approved reveals. Only a person's reveals wait, and only on what they may do
+    /// already: an approval never widens it. Who may approve is mailed, as for a change request.
     pub fn open_reveal_request(&self, project: &str, slug: &str, n: NewRevealRequest, caller: &Caller) -> Result<RevealRequest> {
         if !caller.grants.sees(project) {
             return Err(Error::NotFound(format!("no project {project}")));
@@ -362,41 +641,75 @@ impl Secrets {
         let Some(gate) = caller.reveal_gate() else {
             return Err(Error::BadRequest(format!("{} reveals without waiting on anyone: only a person's reveals (their session, or a token of theirs) wait on an approval", caller.principal)));
         };
-        let person = gate.person().to_string();
-        let path = names::path(n.path.as_deref().unwrap_or("/"))?;
-        let keys = match n.keys {
-            Some(mut ks) => {
-                for k in &ks {
-                    names::key(k)?;
-                }
-                ks.sort();
-                ks.dedup();
-                if ks.is_empty() || ks.len() > KEYS_MAX {
-                    return Err(Error::BadRequest(format!("keys names 1–{KEYS_MAX} keys (leave it out for every key in the folder)")));
-                }
-                Some(ks)
+        let (person, by) = (gate.person().to_string(), gate.credential().to_string());
+        let lasting = match (n.kind.as_deref().unwrap_or("look"), n.lasting) {
+            ("look", None) => None,
+            ("lasting", Some(l)) if n.path.is_none() && n.keys.is_none() => {
+                l.checked(slug)?;
+                Some(l)
             }
-            None => None,
+            ("lasting", _) => return Err(Error::BadRequest("a lasting request names its registration in lasting (as roll's lasting_approval_required gave it), and no path or keys".into())),
+            ("look", Some(_)) => return Err(Error::BadRequest("lasting is a lasting request's (\"kind\": \"lasting\")".into())),
+            _ => return Err(Error::BadRequest("kind is look or lasting".into())),
+        };
+        let (path, keys) = match &lasting {
+            Some(l) => (l.folder(), l.keys.clone()),
+            None => {
+                let path = names::path(n.path.as_deref().unwrap_or("/"))?;
+                let keys = match n.keys {
+                    Some(mut ks) => {
+                        for k in &ks {
+                            names::key(k)?;
+                        }
+                        ks.sort();
+                        ks.dedup();
+                        if ks.is_empty() || ks.len() > KEYS_MAX {
+                            return Err(Error::BadRequest(format!("keys names 1–{KEYS_MAX} keys (leave it out for every key in the folder)")));
+                        }
+                        Some(ks)
+                    }
+                    None => None,
+                };
+                (path, keys)
+            }
         };
         let reason = n.reason.trim().to_string();
         if reason.is_empty() || reason.chars().count() > REASON_MAX || reason.chars().any(|c| c.is_control() && c != '\n') {
             return Err(Error::BadRequest(format!("a reason is 1–{REASON_MAX} characters: say why, for whoever approves it")));
         }
-        let at = Scope::at(project, slug, &path);
-        let may = match &keys {
-            Some(ks) => ks.iter().all(|k| caller.allows(Action::Reveal, &at.key(k))),
-            None => caller.allows(Action::Reveal, &at),
+        // Never more than they may do now: reveal there (a registration of a kind only an admin
+        // makes, an admin there will do).
+        let may = match &lasting {
+            Some(l) => l.paths.iter().all(|p| {
+                let at = Scope::at(project, slug, p);
+                caller.allows(Action::Reveal, &at) || caller.allows(Action::Admin, &at) || l.keys.as_ref().is_some_and(|ks| ks.iter().all(|k| caller.allows(Action::Reveal, &at.key(k))))
+            }),
+            None => {
+                let at = Scope::at(project, slug, &path);
+                match &keys {
+                    Some(ks) => ks.iter().all(|k| caller.allows(Action::Reveal, &at.key(k))),
+                    None => caller.allows(Action::Reveal, &at),
+                }
+            }
         };
         if !may {
-            return Err(Error::Forbidden(format!("you may not reveal {} in {slug}, and an approval never widens what you may reveal", keys.as_ref().map_or_else(|| format!("the values of {path}"), |k| k.join(", ")))));
+            let named = match (&lasting, &keys) {
+                (Some(l), _) => l.paths.join(", "),
+                (None, Some(k)) => k.join(", "),
+                (None, None) => format!("the values of {path}"),
+            };
+            return Err(Error::Forbidden(format!("you may not reveal {named} in {slug}, and an approval never widens what you may reveal")));
         }
         self.project(project)?;
         let st = self.standing(project, slug, None);
         let now = self.db.now_ms()?;
         let id = names::new_id("rvr", 16);
-        let by = caller.did().to_string();
-        let shown = Row { id: id.clone(), path: path.clone(), keys: keys.clone(), reason: reason.clone(), by: by.clone(), person: person.clone(), created_at: now, expires_at: now + OPEN_MS, state: "open".into(), decided_by: None, decided_at: None, note: None, used_at: None };
+        let shown = Row { id: id.clone(), lasting: lasting.clone(), path: path.clone(), keys: keys.clone(), reason: reason.clone(), by: by.clone(), person: person.clone(), created_at: now, expires_at: now + OPEN_MS, state: "open".into(), decided_by: None, decided_at: None, note: None, used_at: None };
         let what = shown.what();
+        let (kind, digest) = match &lasting {
+            Some(l) => (Some("lasting"), Some(l.digest(project))),
+            None => (None, None),
+        };
         let env = self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             if !(env.protected && env.reveal_approval) {
@@ -407,16 +720,17 @@ impl Secrets {
                 return Err(Error::TooMany(format!("you have {OPEN_MAX} reveal requests waiting in {slug}: each ends by itself a day after it's opened")));
             }
             c.execute(
-                "INSERT INTO reveal_requests (id, project_id, env_id, path, keys, reason, requested_by, person, created_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
-                params![id, project, env.id, path, keys.as_ref().map(json), reason, by, person, now, now + OPEN_MS],
+                "INSERT INTO reveal_requests (id, project_id, env_id, path, keys, reason, requested_by, person, created_at, expires_at, state, kind, lasting, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)",
+                params![id, project, env.id, path, keys.as_ref().map(json), reason, by, person, now, now + OPEN_MS, kind, lasting.as_ref().map(json), digest],
             )?;
             let gates = crate::folder_policy::gates(c, &env, &[path.as_str()])?;
             crate::requests::queue_mails(c, &env, &id, 0, &crate::requests::mailed(&gates, &person, &st), now)?;
-            audit::record(c, self.keys()?, project, caller, "reveal_request.open", Some(slug), Some(&path), keys.as_deref().unwrap_or_default(), &format!("asked to reveal {what} ({id})"), now)?;
+            let asked = if lasting.is_some() { "asked for lasting access" } else { "asked to reveal" };
+            audit::record(c, self.keys()?, project, caller, "reveal_request.open", Some(slug), Some(&path), keys.as_deref().unwrap_or_default(), &format!("{asked}: {what} ({id})"), now)?;
             Ok(env)
         })?;
         let deciders = self.deciders(project, slug, caller)?;
-        Ok(self.reveal_view(project, &env, shown, &deciders, caller, now))
+        Ok(self.reveal_view(&env, shown, &deciders, caller, now))
     }
 
     /// An environment's reveal requests the caller may see, newest first (200 at most): their own,
@@ -441,7 +755,7 @@ impl Secrets {
         Ok(rows
             .into_iter()
             .filter(|r| r.person == deciders.me || deciders.admin(project, slug, &r.path))
-            .map(|r| self.reveal_view(project, &env, r, &deciders, caller, now))
+            .map(|r| self.reveal_view(&env, r, &deciders, caller, now))
             .filter(|r| state.is_none_or(|s| r.state == s))
             .collect())
     }
@@ -461,7 +775,7 @@ impl Secrets {
         if r.person != deciders.me && !deciders.admin(project, slug, &r.path) {
             return Err(Error::NotFound(format!("no reveal request {id}")));
         }
-        Ok(self.reveal_view(project, &env, r, &deciders, caller, now))
+        Ok(self.reveal_view(&env, r, &deciders, caller, now))
     }
 
     /// Approve or deny an open reveal request: a person's own call for another person (their
@@ -490,12 +804,12 @@ impl Secrets {
         if mine {
             return Err(Error::Forbidden("the person a reveal request is for can't decide it: another person does (an open one ends by itself after a day)".into()));
         }
-        if !deciders.may(self, project, slug, &r.path, caller) {
+        if !deciders.may(self, &env, &r.path, caller) {
             return Err(Error::Forbidden(format!("{who} isn't an approver of reveals in {slug}:{}", r.path)));
         }
         let state = if approve { "approved" } else { "denied" };
         let action = format!("reveal_request.{}", if approve { "approve" } else { "deny" });
-        let summary = format!("{state} {id}: revealing {} for {}", r.what(), r.person);
+        let summary = format!("{state} {id}: {} for {}", r.what(), r.person);
         let r = self.db.write(|c| {
             // Still open, and not past its day: decided once.
             let n = c.execute("UPDATE reveal_requests SET state = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ? AND env_id = ? AND state = 'open' AND expires_at > ?", params![state, who, now, d.note, id, env.id, now])?;
@@ -506,12 +820,21 @@ impl Secrets {
             audit::record(c, self.keys()?, project, caller, &action, Some(slug), Some(&r.path), r.keys.as_deref().unwrap_or_default(), &summary, now)?;
             load(c, &env, id)
         })?;
-        Ok(self.reveal_view(project, &env, r, &deciders, caller, now))
+        Ok(self.reveal_view(&env, r, &deciders, caller, now))
     }
 
     /// Who may decide `slug`'s reveal requests, for `caller`: looked up once per call.
     fn deciders(&self, project: &str, slug: &str, caller: &Caller) -> Result<Deciders> {
-        Ok(Deciders { me: self.approver_of(caller), standing: self.standing_caller(caller)?, st: self.standing(project, slug, None) })
+        Ok(Deciders { me: self.approver_of(caller), standing: self.standing_caller(caller)?, st: self.standing(project, slug, None), reviews: Default::default() })
+    }
+
+    /// How a mail names `who` (`usr_…`, or a token): their roll code name beside the id when they
+    /// have one.
+    fn mail_name(&self, who: &str) -> String {
+        match self.person(who) {
+            Ok(Some(crate::access::Person { code_owner: Some(name), .. })) => format!("{name} ({who})"),
+            _ => who.to_string(),
+        }
     }
 
     /// The mail to approver `reader` about reveal request `id`, while it's open and they may read
@@ -535,11 +858,55 @@ impl Secrets {
             Some(w) => format!("Decide at {}/dashboard/projects/{project}/secrets?env={}&tab=requests&reveal={id}.", w.trim_end_matches('/'), env.slug),
             None => "Decide in the dashboard's Requests.".into(),
         };
+        let asker = self.mail_name(&r.person);
+        let through = if r.by.starts_with("token:") { format!(", through their token {}", r.by.trim_start_matches("token:")) } else { String::new() };
+        Ok(Some(match &r.lasting {
+            Some(l) => (
+                format!("Lasting access to {} of {project_name} waits on your approval", env.slug),
+                format!("{asker}{through} asks for lasting access in {project_name}, {}: {} (\"{reason}\"). {link} It waits a day; an approval is good for that one registration, once, within an hour.\n", env.slug, l.what()),
+            ),
+            None => (
+                format!("Revealing secrets in {} of {project_name} waits on your approval", env.slug),
+                format!("{asker}{through} asks to reveal {} in {project_name}, {} (\"{reason}\"). {link} It waits a day; an approval is good for one reveal within an hour.\n", r.what(), env.slug),
+            ),
+        }))
+    }
+
+    /// The mail to approver `reader` that approved reveals in `env_id` ended (`off`: turned off;
+    /// else unprotected) by `who`, sent at once ([`notice_id`]): while they may read the
+    /// environment.
+    pub(crate) fn reveal_approval_off_mail(&self, notice: &str, env_id: &str, project: &str, reader: &Caller) -> Result<Option<(String, String)>> {
+        let Some((how, who)) = parse_notice(notice) else { return Ok(None) };
+        let Some(env) = self.db.read(|c| Ok::<_, Error>(envs::by_id(c, env_id).ok()))? else { return Ok(None) };
+        if !reader.allows(Action::Read, &Scope::env(project, &env.slug)) {
+            return Ok(None);
+        }
+        let project_name = self.workspace.get(roll_workspace::Scope::All, project).map(|p| p.name).unwrap_or_else(|_| project.to_string());
+        let who = self.mail_name(who);
+        let did = if how == "off" { "turned approved reveals off".to_string() } else { "unprotected it, which ends approved reveals there".to_string() };
+        let link = match &self.web_url {
+            Some(w) => format!(" See {}/dashboard/projects/{project}/secrets?env={}.", w.trim_end_matches('/'), env.slug),
+            None => String::new(),
+        };
         Ok(Some((
-            format!("Revealing secrets in {} of {project_name} waits on your approval", env.slug),
-            format!("{} asks to reveal {} in {project_name}, {} (\"{reason}\"). {link} It waits a day; an approval is good for one reveal within an hour.\n", r.person, r.what(), env.slug),
+            format!("Approved reveals ended in {} of {project_name}", env.slug),
+            format!("{who} {did} in {project_name}, {}: people's reveals there no longer wait on anyone's approval.{link} If you didn't expect it, look at the audit log.\n", env.slug),
         )))
     }
+}
+
+/// The mail queue's id for "approved reveals ended in an environment" (`off`, or `unprotected`) by
+/// `who` (a person or `operator`), queued with change requests' mails.
+pub(crate) fn notice_id(how: &str, who: &str) -> String {
+    format!("rvo:{how}:{who}:{}", names::new_id("n", 8))
+}
+
+/// `(how, who)` of a [`notice_id`].
+fn parse_notice(id: &str) -> Option<(&str, &str)> {
+    let rest = id.strip_prefix("rvo:")?;
+    let (how, rest) = rest.split_once(':')?;
+    let (who, _) = rest.rsplit_once(':')?;
+    Some((how, who))
 }
 
 /// Who may decide reveal requests in one environment, as `caller` is now.
@@ -549,6 +916,8 @@ struct Deciders {
     /// The caller on their standing rules (D16: an elevation never decides for others).
     standing: Caller,
     st: crate::folder_policy::Standing,
+    /// Whether the caller approves changes at each folder asked so far: read once per folder.
+    reviews: Mutex<HashMap<String, bool>>,
 }
 
 impl Deciders {
@@ -559,15 +928,17 @@ impl Deciders {
 
     /// May decide a request on folder `path`: an admin there, and an approver of the
     /// environment's (or a folder policy's) changes there, from their own session.
-    fn may(&self, s: &Secrets, project: &str, slug: &str, path: &str, caller: &Caller) -> bool {
-        caller.in_session()
-            && self.admin(project, slug, path)
-            && s.db
-                .read(|c| {
-                    let env = envs::by_slug(c, project, slug)?;
-                    crate::folder_policy::gates(c, &env, &[path])
-                })
-                .is_ok_and(|gates| crate::folder_policy::may_review(&gates, caller.did(), &self.st))
+    fn may(&self, s: &Secrets, env: &EnvRow, path: &str, caller: &Caller) -> bool {
+        if !caller.in_session() || !self.admin(&env.project_id, &env.slug, path) {
+            return false;
+        }
+        let mut reviews = self.reviews.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(may) = reviews.get(path) {
+            return *may;
+        }
+        let may = s.db.read(|c| crate::folder_policy::gates(c, env, &[path])).is_ok_and(|gates| crate::folder_policy::may_review(&gates, caller.did(), &self.st));
+        reviews.insert(path.to_string(), may);
+        may
     }
 }
 

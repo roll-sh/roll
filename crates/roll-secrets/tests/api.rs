@@ -1731,10 +1731,14 @@ impl Gate {
 
     /// A grant's secret and id.
     fn grant(&self, name: &str, rule: roll_auth::scope::Rule, user: Option<&str>) -> (String, String) {
+        self.grant_rules(name, roll_auth::scope::Scope(vec![rule]), user)
+    }
+
+    fn grant_rules(&self, name: &str, rules: roll_auth::scope::Scope, user: Option<&str>) -> (String, String) {
         let mut tokens = self.tokens.lock().unwrap();
         let n = self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (secret, id) = (format!("rlt_test{n}"), format!("tok_{n}"));
-        let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: user.map(Into::into), id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
+        let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: user.map(Into::into), id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(rules) };
         tokens.insert(secret.clone(), grant);
         self.owners.lock().unwrap().insert(id.clone(), user.map(Into::into));
         (secret, id)
@@ -1845,8 +1849,8 @@ impl roll_auth::Grants for Granted {
 }
 
 impl roll_secrets::Workloads for Gate {
-    fn mint(&self, name: &str, rule: roll_auth::scope::Rule, _: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
-        let (secret, id) = self.grant(name, rule, owner);
+    fn mint(&self, name: &str, rules: roll_auth::scope::Scope, _: Option<Vec<String>>, minutes: u32, owner: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
+        let (secret, id) = self.grant_rules(name, rules, owner);
         self.workloads.lock().unwrap().insert(id.clone());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
         Ok(roll_secrets::Minted { id, secret, expires_at: now + minutes as i64 * 60_000 })
@@ -6665,6 +6669,23 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
     assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("signs for staging only"), "{s} {e}");
     let (s, e) = api.req(Method::POST, &format!("/cas/{dev_id}/sign"), Some(json!({ "csr": csr(&["d3.dev.internal"]), "days": 2, "environment": "staging" })), Some(&staging)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a CA for every environment: {e}");
+    // A login kept for certificates holds a rule naming its CA (`sign_cas`, `ca:<id>`): it signs
+    // under that CA, not another, and reads or writes no value anywhere.
+    let staging_id = staging_ca["id"].as_str().unwrap().to_string();
+    let signer = api.gate.issue("signer", roll_secrets::access::sign_rule(&api.project, None, std::slice::from_ref(&staging_id)), None);
+    let (s, e) = api.req(Method::POST, &staging_at, Some(json!({ "csr": csr(&["c.stg.internal"]), "days": 2, "environment": "staging" })), Some(&signer)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let (s, e) = api.req(Method::POST, &format!("/cas/{dev_id}/sign"), Some(json!({ "csr": csr(&["d4.dev.internal"]), "days": 2 })), Some(&signer)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "another CA: {e}");
+    assert_eq!(api.req(Method::GET, "/environments/staging/values", None, Some(&signer)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(api.req(Method::PUT, "/environments/staging/secrets/FAKE_KEY", Some(json!({ "value": "not-a-secret" })), Some(&signer)).await.0, StatusCode::FORBIDDEN);
+    let audit = api.ok(Method::GET, "/audit?action=ca.sign", None).await;
+    assert!(audit.to_string().contains(&format!("staging-mesh ({staging_id}) signed a CSR for c.stg.internal")), "{audit}");
+    // An identity makes such logins (the CA by id), beside reading values or alone.
+    let made = api.ok(Method::POST, "/identities", Some(json!({ "name": "certs", "kind": "machine", "environments": ["staging"], "actions": ["read", "reveal"], "sign_cas": [staging_id] }))).await;
+    assert_eq!(made["sign_cas"], json!([staging_id]));
+    let (s, _) = api.call(Method::POST, "/identities", Some(json!({ "name": "certs2", "kind": "machine", "paths": ["/api"], "actions": [], "sign_cas": [staging_id] }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a signer alone has no folders");
 }
 
 /// One EST request (RFC 7030) through the router: HTTP Basic when given, a base64 body.
@@ -10985,6 +11006,62 @@ async fn a_reveal_where_the_environment_asks_waits_on_another_persons_approval_a
         assert!(actions.contains(&a), "{a}: {actions:?}");
     }
     assert!(!audit.to_string().contains("fake-db-url"), "{audit}");
+}
+
+/// Lasting access (docs/secrets.md, "Approved reveals"): where production asks for approved
+/// reveals, a person's sync that pushes it and a workload identity's rule that reveals there are
+/// 403 `lasting_approval_required`, carrying the registration. A look approval never pays for
+/// them (and isn't used by trying); an approval for exactly that registration does, once, and
+/// never for another.
+#[tokio::test]
+async fn lasting_access_waits_on_an_approval_for_exactly_that_registration() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let sync = json!({ "environment": "production", "kind": "fake-store", "target": { "name": "ci" } });
+    let identity = json!({ "name": "racks", "kind": "machine", "environments": ["production"], "paths": ["/api"], "actions": ["read", "reveal"] });
+    let refused = |(s, v): (StatusCode, Value)| {
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+        v["lasting"].clone()
+    };
+    let requests = "/environments/production/reveal-requests";
+    let api = &api;
+    let approved = |body: Value| async move {
+        let (s, r) = api.as_member("ada", Method::POST, requests, Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        let id = r["id"].as_str().unwrap().to_string();
+        let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{id}/approve"), None).await;
+        assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("approved")), "{v}");
+        id
+    };
+
+    let for_sync = refused(api.as_member("ada", Method::POST, "/syncs", Some(sync.clone())).await);
+    assert_eq!((for_sync["registration"].as_str(), for_sync["paths"].clone()), (Some("sync"), json!(["/"])), "{for_sync}");
+    let for_identity = refused(api.as_member("ada", Method::POST, "/identities", Some(identity.clone())).await);
+    assert_eq!(for_identity["paths"], json!(["/api"]), "the rule's own folders: {for_identity}");
+
+    // A look at every key pays for neither, and stays unused.
+    let look = approved(json!({ "reason": "checking the database" })).await;
+    refused(api.as_member("ada", Method::POST, "/syncs", Some(sync.clone())).await);
+    refused(api.as_member("ada", Method::POST, "/identities", Some(identity.clone())).await);
+    assert_eq!(api.as_member("ada", Method::GET, &format!("{requests}/{look}"), None).await.1["state"], "approved");
+
+    // Lasting access for exactly that sync: the identity still waits; the sync is made, once.
+    let lasting = approved(json!({ "kind": "lasting", "lasting": for_sync, "reason": "pushing production to CI" })).await;
+    let (_, shown) = api.as_member("bob", Method::GET, &format!("{requests}/{lasting}"), None).await;
+    assert_eq!((shown["kind"].as_str(), shown["what"].as_str().is_some_and(|w| w.contains("sync pushes production:/"))), (Some("lasting"), true), "{shown}");
+    refused(api.as_member("ada", Method::POST, "/identities", Some(identity.clone())).await);
+    refused(api.as_member("ada", Method::POST, "/syncs", Some(json!({ "environment": "production", "kind": "fake-store", "target": { "name": "ci-2" } }))).await);
+    let (s, made) = api.as_member("ada", Method::POST, "/syncs", Some(sync.clone())).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    refused(api.as_member("ada", Method::POST, "/syncs", Some(sync)).await);
+
+    approved(json!({ "kind": "lasting", "lasting": for_identity, "reason": "the racks read the API's keys" })).await;
+    let (s, made) = api.as_member("ada", Method::POST, "/identities", Some(identity)).await;
+    assert!(s.is_success(), "{made}");
+    assert_eq!(api.as_member("ada", Method::GET, &format!("{requests}/{look}"), None).await.1["state"], "approved", "a look is never used by lasting access");
 }
 
 /// A restore comes back within roll secrets' policy: a sync of a kind it rules out isn't restored,
