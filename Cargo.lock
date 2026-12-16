@@ -2163,6 +2163,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "pg-storage",
+ "pulldown-latex",
  "rand 0.8.8",
  "reqwest",
  "roll-auth",
@@ -7730,6 +7731,15 @@ name = "psl-types"
 version = "2.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
+
+[[package]]
+name = "pulldown-latex"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1cf850381ae0dbb131f36e31d6090f55363d079ab3e518ad0323b9cb6a96d115"
+dependencies = [
+ "bumpalo",
+]
 
 [[package]]
 name = "pulp"

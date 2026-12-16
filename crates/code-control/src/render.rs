@@ -13,10 +13,19 @@ pub struct LinkBase<'a> {
     pub dir: &'a str,
 }
 
+/// A notebook cell's pictures (`![](attachment:plot.png)`): each name's `data:` address, a
+/// checked base64 image (`picture`).
+pub type Attachments = std::collections::HashMap<String, String>;
+
 /// Render markdown to sanitized HTML. Relative links and images are rewritten to absolute URLs
 /// in the repo; anything ammonia doesn't allow (scripts, event handlers, `javascript:` URLs,
-/// styles) is dropped.
+/// styles) is dropped. Math (`$…$`, `$$…$$`, ```` ```math ````) is MathML, GitHub's syntax.
 pub fn markdown(md: &str, base: &LinkBase) -> String {
+    markdown_with(md, base, &Attachments::new())
+}
+
+/// [`markdown`], with a notebook cell's attached pictures.
+pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments) -> String {
     let mut opts = comrak::Options::default();
     opts.extension.strikethrough = true;
     opts.extension.table = true;
@@ -29,16 +38,46 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
     // A heading's own link goes to the id the heading has (the prefixed one), and keeps the
     // name comrak gives it (`aria-label`, allowed below): an empty, nameless link otherwise.
     opts.extension.header_id_prefix_in_href = true;
+    opts.extension.math_dollars = true;
+    opts.extension.math_code = true;
     // Raw HTML is common in READMEs (centered logos, badges); ammonia sanitizes it below.
     opts.render.r#unsafe = true;
     let arena = comrak::Arena::new();
     let root = comrak::parse_document(&arena, md, &opts);
+    let mut maths = 0;
     for node in root.descendants() {
         let mut data = node.data_mut();
-        match &mut data.value {
-            NodeValue::Link(l) => l.url = rewrite(&l.url, base, false),
-            NodeValue::Image(l) => l.url = rewrite(&l.url, base, true),
-            _ => {}
+        let replace = match &mut data.value {
+            NodeValue::Link(l) => {
+                l.url = rewrite(&l.url, base, false);
+                None
+            }
+            NodeValue::Image(l) => {
+                l.url = match l.url.strip_prefix("attachment:").and_then(|name| attachments.get(name)) {
+                    Some(src) => src.clone(),
+                    None => rewrite(&l.url, base, true),
+                };
+                None
+            }
+            NodeValue::Math(m) => {
+                maths += 1;
+                Some(match (maths <= MATHS_MAX).then(|| mathml(&m.literal, m.display_math)).flatten() {
+                    Some(ml) => NodeValue::HtmlInline(ml),
+                    // Math it won't draw reads as its source.
+                    None => NodeValue::Code(comrak::nodes::NodeCode { num_backticks: 1, literal: m.literal.clone() }),
+                })
+            }
+            NodeValue::CodeBlock(c) if c.info.trim() == "math" => {
+                maths += 1;
+                (maths <= MATHS_MAX)
+                    .then(|| mathml(c.literal.trim_end(), true))
+                    .flatten()
+                    .map(|ml| NodeValue::HtmlBlock(comrak::nodes::NodeHtmlBlock { block_type: 6, literal: format!("<p>{ml}</p>\n") }))
+            }
+            _ => None,
+        };
+        if let Some(v) = replace {
+            data.value = v;
         }
     }
     let mut html = String::new();
@@ -66,7 +105,11 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
             _ => None,
         }
     };
-    ammonia::Builder::default()
+    let mut clean = ammonia::Builder::default();
+    for tag in MATHML_TAGS {
+        clean.add_tag_attributes(tag, MATHML_ATTRIBUTES);
+    }
+    clean
         .attribute_filter(move |element, attribute, value| match (element, attribute) {
             // Classes only say what roll styles: an alert's and a code block's language. Any other
             // class could take the page's own styles (a README drawn over the page).
@@ -74,8 +117,13 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
                 let kept: Vec<&str> = value.split_whitespace().filter(|c| c.starts_with("markdown-alert") || (element == "code" && c.starts_with("language-"))).collect();
                 (!kept.is_empty()).then(|| kept.join(" ").into())
             }
+            // A `data:` address only as a picture's, a checked base64 image (a notebook's attachment).
+            _ if value.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) => ((element, attribute) == ("img", "src") && picture(value)).then(|| value.into()),
             _ => Some(relative(element, attribute, value).unwrap_or_else(|| value.to_string()).into()),
         })
+        .add_url_schemes(["data"])
+        .add_tags(MATHML_TAGS)
+        .add_tag_attributes("math", ["display"])
         .add_tags(["details", "summary", "picture", "source", "input"])
         .add_tag_attributes("input", ["type", "checked", "disabled"])
         .add_tag_attributes("source", ["srcset", "media", "type"])
@@ -91,6 +139,73 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
         .link_rel(Some("noopener noreferrer nofollow"))
         .clean(&html)
         .to_string()
+}
+
+/// Formulas drawn per document; past it they read as their source.
+const MATHS_MAX: usize = 1000;
+/// A formula longer than this reads as its source.
+const MATH_MAX_BYTES: usize = 4096;
+/// TeX that defines macros reads as its source: nothing bounds how far a macro expands (`\def\a{\a}\a`).
+const DEFINES: &[&str] = &["def", "gdef", "edef", "xdef", "let", "futurelet", "newcommand", "renewcommand", "providecommand", "DeclareMathOperator", "expandafter", "csname"];
+/// Events read from one formula at most.
+const MATH_EVENTS_MAX: usize = 20_000;
+
+/// MathML Core's elements (what pulldown-latex writes), allowed in rendered markdown.
+const MATHML_TAGS: [&str; 26] = [
+    "math", "mi", "mn", "mo", "ms", "mspace", "mtext", "menclose", "merror", "mfrac", "mpadded", "mphantom", "mroot", "mrow", "msqrt", "mstyle", "mmultiscripts",
+    "mprescripts", "mover", "msub", "msubsup", "msup", "mtable", "mtd", "mtr", "munder",
+];
+const MATHML_ATTRIBUTES: [&str; 22] = [
+    "displaystyle", "scriptlevel", "mathvariant", "stretchy", "fence", "separator", "lspace", "rspace", "minsize", "maxsize", "movablelimits", "largeop",
+    "symmetric", "accent", "accentunder", "linethickness", "columnalign", "rowalign", "columnspan", "rowspan", "notation", "form",
+];
+
+/// One formula as MathML; `None` when it's one roll won't draw (too long, or defining macros).
+fn mathml(tex: &str, display: bool) -> Option<String> {
+    if tex.len() > MATH_MAX_BYTES || control_words(tex).any(|w| DEFINES.contains(&w)) {
+        return None;
+    }
+    let storage = pulldown_latex::Storage::new();
+    let parser = pulldown_latex::Parser::new(tex, &storage);
+    let mode = if display { pulldown_latex::config::DisplayMode::Block } else { pulldown_latex::config::DisplayMode::Inline };
+    let config = pulldown_latex::RenderConfig { display_mode: mode, ..Default::default() };
+    let mut out = String::new();
+    pulldown_latex::push_mathml(&mut out, parser.take(MATH_EVENTS_MAX), config).ok()?;
+    Some(out)
+}
+
+/// TeX's control words (`\frac` → `frac`); a control symbol (`\\`, `\{`) isn't one.
+fn control_words(tex: &str) -> impl Iterator<Item = &str> {
+    let b = tex.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < b.len() {
+            if b[i] != b'\\' {
+                i += 1;
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            while end < b.len() && b[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            i = if end == start { start + 1 } else { end };
+            if end > start {
+                return Some(&tex[start..end]);
+            }
+        }
+        None
+    })
+}
+
+/// A `data:` address that's a picture: PNG, JPEG, GIF or WebP, in base64 (never SVG, which runs).
+pub fn picture(src: &str) -> bool {
+    ["image/png", "image/jpeg", "image/gif", "image/webp"].iter().any(|t| {
+        src.strip_prefix("data:").and_then(|s| s.strip_prefix(t)).and_then(|s| s.strip_prefix(";base64,")).is_some_and(|b64| {
+            let body = b64.trim_end_matches('=');
+            !body.is_empty() && b64.len() - body.len() <= 2 && body.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+        })
+    })
 }
 
 fn rewrite(url: &str, base: &LinkBase, image: bool) -> String {
@@ -469,6 +584,32 @@ mod tests {
         assert!(!opens_as_page(content_type("talk.mp3", b"ID3\0")) && !opens_as_page(content_type("demo.mov", b"\0")));
         assert_eq!(content_type("blob.bin", b"\0\x01\x02"), "application/octet-stream");
         assert_eq!(content_type("notes", b"plain"), "text/plain; charset=utf-8");
+    }
+
+    #[test]
+    fn math_is_mathml_and_stays_clean() {
+        let html = markdown("Euler: $e^{i\\pi} + 1 = 0$\n\n$$\\frac{a}{b}$$\n\n```math\n\\sqrt{2}\n```\n\n$<script>alert(1)</script>$ $\\def\\a{\\a}\\a$", &base());
+        assert!(html.contains("<math") && html.contains("<msup>") && html.contains("<mfrac>") && html.contains("<msqrt>"), "{html}");
+        assert!(html.contains("display=\"block\""), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+        // A macro reads as its source (nothing bounds how far one expands).
+        assert!(html.contains("<code>\\def\\a{\\a}\\a</code>"), "{html}");
+        // Deep nesting is drawn without running out of stack.
+        let deep = format!("${}x{}$", "{".repeat(5000), "}".repeat(5000));
+        let _ = markdown(&deep, &base());
+        let fracs = format!("${}$", "\\frac{1}{".repeat(1000) + &"}".repeat(1000));
+        let _ = markdown(&fracs, &base());
+    }
+
+    #[test]
+    fn a_notebook_cells_attachments_are_checked_pictures() {
+        let mut att = Attachments::new();
+        att.insert("plot.png".into(), "data:image/png;base64,iVBORw0KGgo=".into());
+        let html = markdown_with("![p](attachment:plot.png) ![q](attachment:none.png) <img src=\"data:image/svg+xml;base64,PHN2Zz4=\"> <a href=\"data:text/html;base64,PHNjcmlwdD4=\">x</a> <img src=\"data:image/png;base64,a\"b\">", &base(), &att);
+        assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "{html}");
+        assert!(html.contains("/blob/main/attachment%3Anone.png") || !html.contains("attachment:none"), "{html}");
+        assert!(!html.contains("svg+xml") && !html.contains("text/html"), "{html}");
+        assert!(picture("data:image/webp;base64,UklGRg==") && !picture("data:image/png;base64,") && !picture("data:image/png;base64,a===") && !picture("data:image/png,abc"));
     }
 
     #[test]

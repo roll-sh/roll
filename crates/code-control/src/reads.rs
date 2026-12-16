@@ -593,6 +593,41 @@ impl Code {
         Ok(json!({ "path": path, "html": html }))
     }
 
+    /// A Jupyter notebook's markdown cells rendered as a README's are (its pictures, attached or
+    /// beside it, and its math): one entry per cell the dashboard shows, `null` for the others.
+    pub async fn notebook(&self, r: &RepoRow, rev: &str, path: &str) -> Result<Value> {
+        let cs = self.resolve_rev(r, rev)?;
+        let path = path.trim_matches('/').to_string();
+        let key = (r.id.clone(), cs, format!("notebook\0{rev}\0{path}"));
+        let cached = match self.readmes.get(&key) {
+            Some(v) => v,
+            None => {
+                let file = self.store.read_file(&r.id, &cs, &path).await?;
+                let v = match file {
+                    Some(f) if f.data.len() <= NOTEBOOK_MAX_BYTES => {
+                        let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string();
+                        let web = format!("{}/{}", self.config.web_url.trim_end_matches('/'), r.full_name());
+                        let raw = format!("{}/v1/code/repos/{}", self.config.api_url.trim_end_matches('/'), r.full_name());
+                        let rev = rev.to_string();
+                        let cells = tokio::task::spawn_blocking(move || {
+                            let base = LinkBase { web: &web, raw: &raw, rev: &rev, dir: &dir };
+                            notebook_cells(&f.data, &base)
+                        })
+                        .await
+                        .map_err(|e| Error::Internal(e.into()))?;
+                        cells.map(|c| (path.clone(), c.to_string()))
+                    }
+                    _ => None,
+                };
+                self.readmes.put(key, v.clone());
+                v
+            }
+        };
+        let (path, cells) = cached.ok_or_else(|| Error::NotFound(format!("notebook {path}")))?;
+        let cells: Value = serde_json::from_str(&cells).map_err(|e| Error::Internal(e.into()))?;
+        Ok(json!({ "path": path, "cells": cells }))
+    }
+
     pub async fn paths(&self, r: &RepoRow, rev: &str) -> Result<Value> {
         let cs = self.resolve_rev(r, rev)?;
         let (store, repo, max) = (self.store.clone(), r.id.clone(), self.config.max_paths);
@@ -901,4 +936,44 @@ mod tests {
         let empty = vec![diff("a/__init__.py", Deleted, Mode::Regular, b""), diff("b/__init__.py", Added, Mode::Regular, b"")];
         assert_eq!(pairs(empty).iter().filter(|(_, f)| f.is_some()).count(), 0);
     }
+}
+
+/// A notebook read up to this (its pictures are most of it); the dashboard's limit too.
+const NOTEBOOK_MAX_BYTES: usize = 10_000_000;
+/// Cells past this aren't shown (the dashboard's `NOTEBOOK_MAX_CELLS`).
+const NOTEBOOK_MAX_CELLS: usize = 2000;
+
+/// Each cell the dashboard shows (an object among the first 2,000): a markdown cell's HTML, else
+/// null. `None` when it isn't a notebook.
+fn notebook_cells(data: &[u8], base: &LinkBase) -> Option<Value> {
+    let nb: Value = serde_json::from_slice(data).ok()?;
+    let text = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => String::new(),
+    };
+    let cells = nb.get("cells")?.as_array()?;
+    let out: Vec<Value> = cells
+        .iter()
+        .take(NOTEBOOK_MAX_CELLS)
+        .filter(|c| c.is_object())
+        .map(|c| {
+            if c.get("cell_type").and_then(Value::as_str) != Some("markdown") {
+                return Value::Null;
+            }
+            // `attachments: {"plot.png": {"image/png": "<base64>"}}`: the pictures it holds.
+            let mut attachments = render::Attachments::new();
+            for (name, kinds) in c.get("attachments").and_then(Value::as_object).into_iter().flatten() {
+                for (kind, b64) in kinds.as_object().into_iter().flatten() {
+                    let src = format!("data:{kind};base64,{}", text(b64).split_whitespace().collect::<String>());
+                    if render::picture(&src) {
+                        attachments.insert(name.clone(), src);
+                        break;
+                    }
+                }
+            }
+            Value::String(render::markdown_with(&text(c.get("source").unwrap_or(&Value::Null)), base, &attachments))
+        })
+        .collect();
+    Some(Value::Array(out))
 }
