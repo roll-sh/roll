@@ -176,9 +176,6 @@
     },
     {
       "req" : "PUT /esm-ptrt/_doc/w?refresh=true",
-      "headers" : {
-        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
-      },
       "body" : {
         "tenant" : "a",
         "note" : "w-only",
