@@ -799,7 +799,8 @@ fn follower_index(st: &ClusterState, name: &str, leader: &IndexMeta, overrides: 
         system: false,
         recovery_source: None,
         rollover_info: Default::default(),
-        typed_by_restricted: Default::default(),
+        // The leader's mapping, with what a restricted writer typed of it.
+        typed_by_restricted: leader.typed_by_restricted.clone(),
         dialect: st.dialect,
     }
 }
@@ -1378,6 +1379,7 @@ pub async fn sync_metadata(cluster: &Cluster, index_uuid: &str, leader: &IndexMe
                 let mut changed = false;
                 if mapping {
                     i.mapping = leader.mapping.clone();
+                    i.typed_by_restricted = leader.typed_by_restricted.clone();
                     i.mapping_version += 1;
                     changed = true;
                 }

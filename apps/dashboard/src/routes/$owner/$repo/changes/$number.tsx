@@ -4,7 +4,7 @@ import { ChangeChecks } from "@/components/code/ci-runs";
 import { Markdown } from "@/components/code/markdown";
 import { DiffViewer } from "@/components/code/diff";
 import { LinkedIssue } from "@/components/code/linked-issue";
-import { DiffParts, showRevision, Truncated, usePart, usePick, useRevisions } from "@/components/code/revisions";
+import { DiffParts, showRevision, Truncated, useChangeHistory, usePart, usePick, useRevisions } from "@/components/code/revisions";
 import { timelineItems } from "@/components/code/timeline";
 import { changeEvents } from "@/lib/change-timeline";
 import { Connecting } from "@/components/loading";
@@ -81,7 +81,8 @@ function ChangeView() {
     const paths = new Set((part.diff?.files ?? []).map((f) => f.path));
     return threads?.filter((t) => t.side === "new" && paths.has(t.path));
   }, [threads, part.diff]);
-  const events = useMemo(() => timelineItems(changeEvents(c, revisions, reviews), repo, (n) => showRevision(setPick, n)), [c, revisions, reviews, repo]);
+  const history = useChangeHistory(c.id, c.updated_at);
+  const events = useMemo(() => timelineItems(changeEvents(c, revisions, reviews, history), repo, (n) => showRevision(setPick, n)), [c, revisions, reviews, repo, history]);
   return (
     <div className="space-y-8">
       <KeysTarget rev={c.head} permalink={changeHref(repo, c.number)} />

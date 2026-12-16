@@ -23,7 +23,7 @@ import {
   type ThreadId,
 } from "./agents-api";
 import { decode } from "./decode";
-import { applyEvents, applySnapshot, emptyData, follow, type AgentsData } from "./agents-store";
+import { agentsWorkspace, applyEvents, applySnapshot, emptyData, follow, type AgentsData } from "./agents-store";
 import { isAutomationEvent, type AutomationEvent } from "./automations-store";
 import { emitBot } from "./bots-events";
 import { streamSse } from "./sse";
@@ -82,7 +82,9 @@ export interface AgentsSnapshot {
 const TERMINAL_KEEP = 256 * 1024;
 
 export class AgentsClient {
+  // Merge against the whole mirror, including the bot records that don't belong on the canvas.
   private snap: AgentsSnapshot = { data: emptyData(), conn: "connecting", error: null, loaded: false };
+  private workspace = this.snap;
   private listeners = new Set<() => void>();
   private queue: StreamEvent[] = [];
   private flushing = false;
@@ -111,20 +113,22 @@ export class AgentsClient {
     return () => this.listeners.delete(fn);
   };
 
-  getSnapshot = () => this.snap;
+  getSnapshot = () => this.workspace;
 
   private set(patch: Partial<AgentsSnapshot>) {
     const next = { ...this.snap, ...patch };
     if (next.data === this.snap.data && next.conn === this.snap.conn && next.error === this.snap.error && next.loaded === this.snap.loaded) return;
+    const data = next.data === this.snap.data ? this.workspace.data : agentsWorkspace(next.data, this.snap.data, this.workspace.data);
+    this.workspace = data === next.data ? next : { ...next, data };
     this.snap = next;
     for (const l of this.listeners) l();
   }
 
   get data() {
-    return this.snap.data;
+    return this.workspace.data;
   }
 
-  /** Show `data` as is, with no connection (a share's replay sets each frame). */
+  /** Show a snapshot with no connection (a share's replay sets each frame). */
   show(data: AgentsData) {
     this.set({ data, conn: "live", error: null, loaded: true });
   }

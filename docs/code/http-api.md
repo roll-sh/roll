@@ -564,6 +564,12 @@ POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + me
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
 GET  /v1/code/changes/{id}/revisions?before= → ChangeRevision[]    newest first, 100 at most; before: numbered below it (the next page). Each push (or revise) is one
+GET  /v1/code/changes/{id}/events?after= → ChangeEvent[]    oldest first, 200 at most; after: a `seq` (the next page). What happened to it
+     besides its pushes and comments (the dashboard's timeline): its title, draft and labels as they change (by `PATCH`),
+     the merge queue (`enqueue`, `DELETE …/enqueue`), closing and reopening
+ChangeEvent = {seq, kind /* labeled | unlabeled | renamed | draft | ready | queued | dequeued | closed | reopened */, at,
+               by?: string /* who did it by hand, by their name now; absent for an agent, the queue, a host */,
+               data /* {label} | {from, to} | {lane} | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
 ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
                   summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */,
                   by?: {name, agent} /* who pushed it: a person by their roll code name, `agent` when their agent did; absent on the first revision, the server's own and older ones */}
@@ -1240,7 +1246,7 @@ for one exception: in a turn whose person manages the owner and waits on it, it 
 that person could (docs/code/bots.md §4.4: "a bot's turn" below).
 
 ```
-Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id: null, size /* one of the server's sandbox sizes (GET …/sandboxes) */, label}
+Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id /* machine id, even asleep, or null until provisioned or once removed */, size /* one of the server's sandbox sizes (GET …/sandboxes) */, label}
             | {kind: "role", role, id /* the machine with it now, or null */, label /* "The Management machine (ada-mbp)" */}
 HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "sandbox", size? /* one of the server's sandbox sizes; none: its first */}
             | {kind: "role", role /* a machine role (docs/code/agents.md, "Roles"): each turn runs on the machine with it then */}

@@ -2755,6 +2755,15 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   only the last newline is said, and past 20,000 changed lines the file's own page is the way.
 - An address's revisions on a pull request with one revision are dropped (its line link kept).
 
+## A pull request's history in its timeline (#2879)
+
+- A change keeps what happened to it besides its pushes and comments (`change_events`: labels added
+  and removed, its title from and to, draft and ready, the merge queue, closing and reopening, each
+  with who did it by hand), served oldest first (`GET /v1/code/changes/{id}/events`, MCP's lockdown
+  told which are an outsider's). The timeline says them in turn among the comments ("grace added the
+  label bug", "ada changed the title from … to …", "ada reopened this"): a pull request closed,
+  reopened and closed again shows each.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2777,8 +2786,7 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-4. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
-   change-events table); an update/rebase from the page (the files both
+4. **A pull request's page, against GitHub's** (#2793's review): an update/rebase from the page (the files both
    changed are said since #2797); auto-land when checks pass; a persistent file tree; a pending review's drafts kept on a
    new revision at stale lines; mentions; Viewed marks across devices; file-level comments.
 5. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
