@@ -2810,7 +2810,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   store's page stops there for the comparison (it reads blobs) and the page goes on, four such
   renames a page at most.
 
-## Renames with edits in diffs (#DIFFSIM)
+## Renames with edits in diffs (#2904)
 
 - A changeset's and a compare's (a pull request's) diff show a file renamed with edits as one
   rename, "old → new" with its patch (git's 50% similarity: the most similar pairs first, each file
