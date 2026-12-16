@@ -2818,6 +2818,21 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   changes". A comment on its old side names the old file, as the API reads it, and its drafts show
   there. The bytes are compared off the async threads (a file's history's too, since #2897).
 
+## The thirty-third review's fixes (#R33)
+
+- A notebook's attached picture costs its bytes each time a cell shows it, at most the notebook's
+  size in all (a cell naming one a thousand times was a thousand copies); its file and a README's
+  are sized before they're read; the revision is the one it resolves to (` main` is `main`, one
+  rendering), notebooks have their own cache, and a rendering over 256 KB isn't kept.
+- Math keeps its spaces (`\quad`, `\,`) and its tables' alignment and rules (`aligned`, `cases`,
+  `array`): pulldown-latex's sizes and fixed classes pass the sanitizer, styled under `.markdown`.
+- The merge queue's lines are on the timeline however it happened: queued by Land on a queue repo
+  or a revert, taken out by the queue (with why), by draft or by closing.
+- A Viewed mark that didn't reach roll (a failed send, a click before roll answered) stays and is
+  sent again; a repo's deletion takes its Viewed marks; a timeline reads every page of events.
+- A followed history reads 20,000 changesets a page in all, renames with edits or not; a one-line
+  blame run's message names its author on hover.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.

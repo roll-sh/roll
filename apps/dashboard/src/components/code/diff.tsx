@@ -1,6 +1,6 @@
 import { Check, ChevronDown, Link2, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { diffPrint, markViewed, mergeViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
+import { diffPrint, markViewed, mergeViewed, overPending, readPending, readViewed, sendMark, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
 import { diffLines, fileLines, splitRows, toPatch, type Expansion, type Gap, type Line, type Side } from "@/lib/diff";
 import {
@@ -981,11 +981,15 @@ export function DiffViewer({
     let alive = true;
     sync.current.read().then(
       (there) => {
-        if (!alive) return;
+        if (!alive || !sync.current) return;
         const { merged, up } = mergeViewed(viewedScope, here, there);
-        for (const [path, print] of Object.entries(up)) void sync.current?.mark(path, print).catch(() => {});
-        writeViewed(viewedScope, merged);
-        setViewed(merged);
+        // What this browser marked that roll doesn't have yet (a send that failed, a click before
+        // roll answered) wins, and goes again.
+        const pending = readPending(viewedScope);
+        const shown = overPending(merged, pending);
+        for (const [path, print] of Object.entries({ ...up, ...pending })) sendMark(viewedScope, sync.current.mark, path, print);
+        writeViewed(viewedScope, shown);
+        setViewed(shown);
       },
       () => {},
     );
@@ -1000,7 +1004,7 @@ export function DiffViewer({
       writeViewed(viewedScope, next);
       return next;
     });
-    void sync.current?.mark(f.path, on ? diffPrint(f) : null).catch(() => {});
+    if (sync.current) sendMark(viewedScope, sync.current.mark, f.path, on ? diffPrint(f) : null);
   };
   const viewedCount = viewedScope ? files.filter((f) => viewedState(viewed, f) === "viewed").length : 0;
   // Every file at a glance, each a jump to it (GitHub's file tree, as a list): for diffs of a few files on.
