@@ -29,6 +29,7 @@ pub mod flows;
 /// The intercepting egress step (`roll-intercept`), as previews names it.
 pub use roll_intercept as intercept;
 pub mod glob;
+pub mod image_builder;
 pub mod ports;
 pub mod recording;
 pub mod mail;

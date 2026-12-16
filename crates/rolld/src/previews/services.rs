@@ -1168,8 +1168,8 @@ impl roll_previews::ports::Apps for Services {
     }
 
     async fn deploy(&self, t: &roll_previews::ports::Target) -> anyhow::Result<Option<String>> {
-        // Catalog services come without a roll.toml spec.
-        if t.spec.image.is_empty() { self.apps.deploy(t).await } else { self.runtime.deploy(t).await }
+        // Catalog services come without a roll.toml spec (no image, and no Dockerfile to build one).
+        if t.spec.image.is_empty() && t.spec.dockerfile.is_none() { self.apps.deploy(t).await } else { self.runtime.deploy(t).await }
     }
 
     async fn wake(&self, preview: &str, service: &str) -> anyhow::Result<()> {
