@@ -7440,26 +7440,27 @@ the fleet: one object per repo beside its kept builds, restored into a build's t
 its guard after a green build, the newest replacing the last under the same cap ("`[preview]`",
 "The repo's package cache"). With it, a repo's package cache is only its own code's on either
 runtime (a fork's preview has an empty one of its own on Docker and none on the fleet), and its
-Docker volume is named for the repo's exact name ("Shared images and caches").
+Docker volume is named for the repo's exact name ("Shared images and caches"). Then notes
+assigned, with a priority, and waiting on you: a note's assignee (a project member whose role
+opens its previews) and priority, mailed once per assignment and filterable, and
+`GET /v1/previews?for=me` with "Waiting on you" on "Your previews": reviews asked of you, notes
+assigned to you or mentioning you, across your projects ("Notes assigned, with a priority",
+"Waiting on you").
 
 1. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
    rules, so a repo that builds from a Dockerfile gets a preview without roll apps.
 2. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-3. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
-   to review, notes that mention you or are assigned to you, across projects.
-4. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
+3. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
    through roll code's comment, with the note's crop, replay and logs as its context.
-5. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+4. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-6. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
-   each note, mailed and filterable.
-7. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
+5. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
     from applying said when it's saved.
-8. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+6. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-9. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+7. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
