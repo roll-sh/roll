@@ -958,6 +958,9 @@ GET   /v1/code/me/changes → Change[]    a signed-in person's open pull request
       100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned to them (open, claimed or in review; Linear's
       My issues)
+GET|PUT|DELETE /v1/code/changes/{id}/viewed → {[path]: print} | 204    a person's Viewed marks on a pull request's files (GitHub's), kept
+      with roll so they follow them: PUT {path, print /* the fingerprint of the diff it was viewed at, 1-64 letters and digits */},
+      DELETE ?path=; theirs alone, at most 5,000 a pull request (400 past it); a token with no person reads {} and gets 403 on a write
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
       issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`

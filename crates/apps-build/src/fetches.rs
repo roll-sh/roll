@@ -100,8 +100,13 @@ fn continued(line: &str, escape: char) -> (&str, bool) {
 /// tree's files and archives, and a heredoc, stay.
 pub fn check_fetches(dockerfile: &str) -> Result<(), String> {
     let text = dockerfile.trim_start_matches('\u{feff}');
+    // BuildKit drops a `#!` first line, then reads the rest as JSON when it is (`{"syntax": …}`
+    // names a frontend): neither is a Dockerfile, so neither gets as far as a frontend's choice.
+    if text.trim_start().starts_with("#!") {
+        return Err("the Dockerfile starts with #!: BuildKit skips that line and can read the rest as a frontend's JSON; remove it".into());
+    }
     // A JSON document is a frontend's input, never a Dockerfile.
-    if text.trim_start().starts_with('{') {
+    if text.lines().map(str::trim_start).find(|l| !l.is_empty() && !l.starts_with('#')).is_some_and(|l| l.starts_with('{')) {
         return Err("the Dockerfile is JSON: a frontend's input, which roll doesn't build".into());
     }
     // Every `syntax=` comment, wherever it is and however it's marked (`#`, `//`): more than

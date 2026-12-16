@@ -2477,7 +2477,8 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
 
 /// Why the flow guard holds an agent's call, when it does (docs/mcp.md, "Flow guard"): the call
 /// sends data out once the token read outside text and private data in the last hour (`egress`),
-/// or it's at one of the policy's `flow_guard_acts` once the token read outside text.
+/// or it's at one of the policy's `flow_guard_acts` (or its row always holds: `flow_holds`) once the
+/// token read outside text.
 #[allow(clippy::too_many_arguments)]
 async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action, needs: &[Action], body: Option<&Value>, taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<String> {
     let now = code_sql::now_ms();
@@ -2487,8 +2488,11 @@ async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&De
         return Some(crate::flow::why(untrusted, private, &call));
     }
     let untrusted = taint.untrusted(now)?;
-    let act = needs.iter().find(|a| acts.0.has(**a))?;
     let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
+    if let Some(what) = row.flow_holds {
+        return Some(crate::flow::why_held(untrusted, &format!("{what} ({}{on})", m.tool)));
+    }
+    let act = needs.iter().find(|a| acts.0.has(**a))?;
     Some(crate::flow::why_acts(untrusted, &format!("needs {act} ({}{on})", m.tool)))
 }
 
