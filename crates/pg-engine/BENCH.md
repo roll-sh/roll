@@ -12476,6 +12476,112 @@ ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
 
+## The format 5 flip table on origin 93d3e06d1c, ft5 (2026-12-17, agent 356)
+
+HANDOFF "Storage format 5 against format 4: where the default flip stands" ("Now"). One plain dist binary,
+**r69** (`d1e52e9e44`: `93d3e06d1c`'s code), format 4 against format 5 on data each loaded by r69, two
+alternating runs a column, the mean of each arm's runs; user instructions unless named
+(`~/.cache/a356/fliptab3.sh ft5 r69`, `flipsum.py ft5 r69`). Lanes held 14:06-15:05, after the batch train of
+13:09-14:05, none since; foreign load 4 to 7 cores a lane.
+
+| | format 4 | format 5 | |
+|---|---|---|---|
+| TPC-H q01 (G) | 5.914 | 3.988 | -32.56% |
+| TPC-H q02 (G) | 1.527 | 1.425 | -6.70% |
+| TPC-H q03 (G) | 3.220 | 3.037 | -5.66% |
+| TPC-H q04 (G) | 0.918 | 0.884 | -3.71% |
+| TPC-H q05 (G) | 1.780 | 1.775 | -0.27% |
+| TPC-H q06 (G) | 2.694 | 2.420 | -10.17% |
+| TPC-H q07 (G) | 2.178 | 1.993 | -8.48% |
+| TPC-H q08 (G) | 1.013 | 0.960 | -5.27% |
+| TPC-H q09 (G) | 6.800 | 6.537 | -3.88% |
+| TPC-H q10 (G) | 4.231 | 3.266 | -22.82% |
+| TPC-H q11 (G) | 0.481 | 0.438 | -8.85% |
+| TPC-H q12 (G) | 5.703 | 3.613 | -36.64% |
+| TPC-H q13 (G) | 3.512 | 3.394 | -3.36% |
+| TPC-H q14 (G) | 0.966 | 0.972 | +0.57% |
+| TPC-H q15 (G) | 1.046 | 0.980 | -6.28% |
+| TPC-H q16 (G) | 1.964 | 1.971 | +0.36% |
+| TPC-H q17 (G) | 1.318 | 0.581 | -55.92% |
+| TPC-H q18 (G) | 13.858 | 13.659 | -1.44% |
+| TPC-H q19 (G) | 0.359 | 0.330 | -8.15% |
+| TPC-H q20 (G) | 0.535 | 0.515 | -3.81% |
+| TPC-H q21 (G) | 4.668 | 4.233 | -9.31% |
+| TPC-H q22 (G) | 0.445 | 0.427 | -4.07% |
+| TPC-H, the 22 (G) | 65.130 | 57.399 | -11.87% |
+| TPC-H SF1 load (user G) | 444.7 | 472.7 | +6.28% |
+| load VmHWM (MB) | 1,382 | 1,393 | +0.80% |
+| the loaded store (MB) | 584 | 553 | -5.31% |
+| bulk copy_in (G) | 6.2940 | 6.2939 | -0.00% |
+| bulk create_index (G) | 2.9266 | 2.9052 | -0.73% |
+| bulk create_unique_index (G) | 1.6294 | 1.6283 | -0.07% |
+| bulk copy_out (G) | 2.0527 | 2.0527 | -0.00% |
+| bulk insert_select (G) | 4.3054 | 4.3155 | +0.23% |
+| bulk update_half (G) | 9.8710 | 9.8694 | -0.02% |
+| bulk delete_quarter (G) | 3.8552 | 3.8606 | +0.14% |
+| bulk vacuum (G) | 1.2979 | 1.2986 | +0.06% |
+| bulk analyze (G) | 0.4045 | 0.4045 | -0.00% |
+| bulk count_after (G) | 0.2632 | 0.2633 | +0.00% |
+| bulk seq_count (G) | 0.0773 | 0.0773 | -0.02% |
+| bulk seq_sum (G) | 0.2404 | 0.2404 | +0.00% |
+| bulk count_star (G) | 0.0771 | 0.0771 | +0.01% |
+| bulk sum_a (G) | 0.2403 | 0.2403 | -0.00% |
+| bulk truncate (G) | 0.0037 | 0.0038 | +1.33% |
+| bulk drop_table (G) | 0.0038 | 0.0024 | -36.59% |
+| bulk, the whole script (G) | 33.542 | 33.533 | -0.03% |
+| bulk script peak RSS (MB) | 283 | 282 | -0.35% |
+| range read, 400 rows, TPC-H orders (instructions / read, 8 clients) | 490,202 | 391,358 | -20.16% |
+| range read, 4,000 rows, TPC-H orders (instructions / read, 8 clients) | 3,805,924 | 2,807,083 | -26.24% |
+| point select, TPC-H orders (instructions / read, 8 clients) | 41,724 | 40,992 | -1.76% |
+| OLTP select-only, 8 clients (user instructions / txn) | 39,779 | 37,578 | -5.53% |
+| OLTP select-only, 32 clients (user instructions / txn) | 36,466 | 37,905 | +3.94% |
+| pgbench_accounts 100-row primary-key range read (user instructions / read) | 277,198 | 285,442 | +2.97% |
+| pgbench_accounts 1,000-row primary-key range read (user instructions / read) | 1,748,498 | 1,683,704 | -3.71% |
+| idle, 1 session (MB anon+shmem) | 10.5 | 10.1 | -4.29% |
+| idle, 100 sessions (MB anon+shmem) | 37.6 | 37.6 | +0.00% |
+| idle, 1,000 sessions (MB anon+shmem) | 278.4 | 278.4 | +0.02% |
+| TPC-B-like, 8 clients (connection threads' user instructions / txn, exact) | 252,480 | 251,500 | -0.39% |
+| TPC-B-like, 8 clients (all threads' user instructions / txn) | 270,934 | 273,356 | +0.89% |
+| TPC-B-like, 32 clients (connection threads' user instructions / txn, exact) | 256,388 | 257,186 | +0.31% |
+| TPC-B-like, 32 clients (all threads' user instructions / txn) | 279,711 | 276,094 | -1.29% |
+| l0probe none point_cold (instructions / read) | 42,758 | 41,052 | -3.99% |
+| l0probe none point (instructions / read) | 32,660 | 32,138 | -1.60% |
+| l0probe none range100 (instructions / read) | 263,968 | 257,044 | -2.62% |
+| l0probe none range1k (instructions / read) | 1,669,542 | 1,581,894 | -5.25% |
+| l0probe l0_30 point (instructions / read) | 33,340 | 32,768 | -1.71% |
+| l0probe l0_30 range100 (instructions / read) | 270,560 | 273,748 | +1.18% |
+| l0probe l0_30 range1k (instructions / read) | 1,710,052 | 1,718,713 | +0.51% |
+| l0probe l0mem point (instructions / read) | 33,494 | 33,054 | -1.31% |
+| l0probe l0mem range100 (instructions / read) | 276,378 | 287,270 | +3.94% |
+| l0probe l0mem range1k (instructions / read) | 1,753,676 | 1,842,388 | +5.06% |
+
+**The loaded stores' L0 / L1 files** after the loads' clean close (`MANIFEST`: a file with a dictionary is
+L1's bottom form; one without, a linked run's form), database `16384` (TPC-H) and the three system ones:
+
+```
+f4 16384 format=4 colblocks=None l0: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f4 16384 format=4 colblocks=None l1: 59 files; dict (bottom form) 57 = 582.6 MB; no dict (run form) 2 = 0.8 MB
+f4 1 format=2 colblocks=None l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f4 1 format=2 colblocks=None l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f4 4 format=2 colblocks=None l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f4 4 format=2 colblocks=None l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f4 5 format=2 colblocks=None l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f4 5 format=2 colblocks=None l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f5 16384 format=5 colblocks=True l0: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f5 16384 format=5 colblocks=True l1: 59 files; dict (bottom form) 57 = 551.4 MB; no dict (run form) 2 = 0.8 MB
+f5 1 format=2 colblocks=True l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f5 1 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f5 4 format=2 colblocks=True l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f5 4 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f5 5 format=2 colblocks=True l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+```
+
+**Rows within their own spread:** OLTP select-only at 32 clients (format 4 36,673 / 36,260, format 5 36,857
+/ 38,953; the second format 5 run at 15,780 tps against 35,919); pgbench_accounts' 100-row range read
+(format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
+exact counts -0.39% / +0.31%).
+
 ## A bitmap recheck's rows made of some columns, cand/a356-27 (2026-12-17, agent 356)
 
 HANDOFF "A bitmap recheck's rows made of the columns the scan and its quals read". Plain dist: **h33**
