@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { namesViewer, parseChangeQuery } from "./change-query";
+import { namesViewer, parseChangeQuery, parseWorkQuery, workMatches } from "./change-query";
 
 describe("parseChangeQuery", () => {
   it("reads GitHub's qualifiers and leaves the rest to the title", () => {
@@ -18,6 +18,25 @@ describe("parseChangeQuery", () => {
 
   it("knows a search that names the viewer", () => {
     expect(namesViewer("review-requested:@ME")).toBe(true);
+    expect(namesViewer("assignee:@me")).toBe(true);
     expect(namesViewer("author:ana @me")).toBe(false);
+  });
+});
+
+describe("issue searches", () => {
+  const item = (o: Partial<Parameters<typeof workMatches>[0]> = {}) => ({ title: "Flaky login test", number: 7, labels: ["Bug"], author: { name: "ana" }, assignee: null, ...o });
+
+  it("reads assignee, no:assignee, author and label", () => {
+    expect(parseWorkQuery("login assignee:@me label:bug is:issue")).toEqual({ q: "login", assignee: "@me", label: "bug" });
+    expect(parseWorkQuery("no:assignee author:ana")).toEqual({ assignee: "none", author: "ana" });
+  });
+
+  it("matches what the board already has, @me as the viewer", () => {
+    expect(workMatches(item(), parseWorkQuery("label:BUG author:Ana no:assignee login"), "bo")).toBe(true);
+    expect(workMatches(item(), parseWorkQuery("#7"), null)).toBe(true);
+    expect(workMatches(item({ assignee: { name: "bo" } }), parseWorkQuery("assignee:@me"), "bo")).toBe(true);
+    expect(workMatches(item({ assignee: { name: "bo" } }), parseWorkQuery("no:assignee"), "bo")).toBe(false);
+    // Signed out, @me is nobody.
+    expect(workMatches(item({ assignee: { name: "bo" } }), parseWorkQuery("assignee:@me"), null)).toBe(false);
   });
 });

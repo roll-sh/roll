@@ -2354,6 +2354,109 @@ through roll's proxy on the preview's public host, with a key made for that one 
 `roll-previews/tests/engine.rs::a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review_runs`,
 `::a_required_visual_review_holds_while_a_node_hasnt_read_whether_a_browser_runs`.
 
+### Your own tests on the preview
+
+A repo's own end-to-end tests run on its change's preview as a `roll.toml` check, started by
+roll once the preview is up, with no CI workflow to write and no bypass secret to keep in CI
+(Okteto runs `okteto test` against the preview on each commit and reports on the pull request):
+
+```toml
+[checks.e2e]
+image = "mcr.microsoft.com/playwright:v1.49.0-jammy"
+run = "npm ci && npx playwright test"
+timeout = 900
+preview = true          # on the change's preview, once it's ready at this head
+```
+
+- **Declaring it.** `preview = true` on a check, as `fresh = true` is (`needs` already names the
+  checks a check runs after). Its other keys are any check's: `image`, `run`, `timeout`, `cpus`,
+  `memory`, `env`, `secrets`, `paths`, `needs`.
+- **When it runs.** At every head of the change, once the change's preview is ready at that same
+  head: `ready` or `sleeping` (its first request wakes it) at the head the check is for, as the
+  change's own record says it (`PreviewEnvironment.state` and `head`, which roll previews
+  reports and roll code's rules read too). Until then nothing of it starts: no room is taken on
+  the node, no secret is read and no key is made (`CheckRunner::await_preview`). A preview still
+  at the head before doesn't count. While it waits the check shows as running.
+- **What it gets**, besides any check's variables (`ROLL_CHANGE`, `ROLL_CHANGESET`):
+  - `ROLL_PREVIEW_URL`: the preview's first service's address, the plain URL (never the link
+    with the access token).
+  - `ROLL_PREVIEW_URL_<NAME>` for each web service (`web` → `ROLL_PREVIEW_URL_WEB`, `admin-api` →
+    `ROLL_PREVIEW_URL_ADMIN_API`). A worker has no address.
+  - `ROLL_PREVIEW_BYPASS`: a key for this run, to send as the project's bypass secret is, in
+    `x-roll-preview-bypass`. Tests written for the bypass secret ("Safety", Automation) run
+    unchanged. Send it only to the preview's own origin (`page.route` on the base URL, never
+    `extraHTTPHeaders`, which a page can send anywhere).
+- **The key** (`Store::check_key`) is made as a browser run's is ("Checks on the fleet"),
+  with its own scope (`rpb_c<until>_<nonce>_<mac>`):
+  - one preview: its MAC names the preview, and another preview refuses it;
+  - the check's `timeout` plus the ten minutes preparing its container may take and a minute
+    (`PREVIEW_KEY_MARGIN`), never more than 72 minutes (`CHECK_KEY_MS`);
+  - ended with the run, however it ends (it passed, failed, timed out, was cancelled or given
+    up): only its nonce's hash is kept, and it's deleted then (`Store::end_browser_key`);
+  - worthless after a rebuild, and once the preview runs code from outside the repo;
+  - a header's only: as a cookie it opens nothing, and a browser run's key opens nothing as a
+    header. The service never sees the header;
+  - made last, for a run about to start, and put in the job's environment by name (Engine API
+    `Env` values, never a command line). It's masked in the check's summary and log as a
+    secret's value is, and is in no record.
+  It opens what the bypass secret opens at previews' own gate: the preview's pages and API,
+  reads and writes, and the team's snapshots (`POST /__roll/snapshot`). A public preview needs
+  no key and takes the same requests.
+- **Trust.** Only the repo's own code gets the key.
+  - A fork's change runs no check until a writer approves that head (`approve-run`), as any
+    fork's check. Approved, its check waits for the fork's preview and runs with
+    `ROLL_PREVIEW_URL` alone: against a public preview that's enough, and a private one answers
+    its requests 401. Its summary says `on its preview without a key`.
+  - Two places refuse, each on its own: the runner asks for no key for a tree that isn't the
+    repo's own (`Tree::trusted`), and roll previews makes none for a preview whose code is from
+    outside (`trusted: false`), whatever it's asked.
+- **Data.** The check uses the preview itself, not a copy: what its tests write (an order
+  placed, a user signed up) is in the preview the reviewers open, as if a person had used it.
+  Flows run on a copy because they replay recorded writes against a known state; that copy is
+  shut in with roll's own browser and has no address a check could reach, so it isn't used
+  here. A test that needs a clean state resets what it wrote, or the preview is reset
+  (`roll preview reset`).
+- **How it reports.** As any check: its status on the change, its log and summary, its run
+  record and cost, and `required_checks` or the queue's rules decide whether it holds the
+  change. Its summary ends `on its preview (ready after 41.2s)`.
+  - **The preview failed** at this head: the check fails at once with the preview's error
+    (`not run: its preview failed at this head: …`). Run it again once the preview is up.
+  - **No preview came up within the check's `timeout`**: it fails, saying what it waited for
+    (the preview is `creating`, waits for approval, or the change has none).
+  - **No preview is coming**: the project's own filters leave the change out (`skip_authors`,
+    `paths`, `ignore_paths`), or the preview has no service at this head. It fails at once,
+    saying which; `[preview]` in the change's title asks for one, and `paths` on the check
+    skips it for changes it doesn't concern.
+  - **A new head cancels it**, waiting or running: the job's container is removed, its key
+    ends, and the run is `cancelled` (charged for the time its job had, as a run a person
+    stops). The new head's check waits for the preview at the new head.
+- **What roll CI decides for it** (`Code::decide`, [ci-decisions.md](code/ci-decisions.md)):
+  - only a change has a preview, so the merge queue's run of a batch, the post-merge run of
+    the default branch and a probe settle it as `skipped`, saying so. Don't name it in
+    `[queue] checks`: the queue wouldn't test it;
+  - `paths` skips it as any check;
+  - no pass stands for it and none of its own is kept (`reuse`, the tested-tree rule): the
+    preview's data is an input no key names;
+  - it's never deferred to a later stage (`select = "auto"`), which wouldn't run it.
+- **Where it runs.** On roll's own runner, where other checks run: a container of its own on
+  Docker, a task on Fargate. It reaches the preview from outside, through its public URL and
+  roll's gate, as CI does.
+
+Not yet:
+
+- **An owner's own runner** (`roll ci runner up`) isn't sent a check on a preview: its key is
+  made for a job roll starts itself. It runs on roll's own runner whatever the repo's runners
+  are. Sending it takes making the key when the runner's attempt starts, sealed as a secrets
+  environment's values are.
+- **A roll apps service of the preview** (a `pv-` environment) is gated by roll apps' proxy,
+  which takes the project's bypass secret and CI's OIDC token only: the check gets its address
+  and the run's key doesn't open it.
+- **A waiting check takes no line in its log**: its summary says how long it waited once it ran.
+
+`code-preview/tests/service.rs::a_check_on_the_preview_waits_for_it_and_gets_its_url_and_key`,
+`::a_forks_check_on_the_preview_gets_no_key`,
+`roll-previews/src/runtime.rs::a_private_previews_services_reach_each_other`.
+
 ### Keys a preview never holds
 
 A fork's preview runs code nobody in the project wrote, so roll secrets never gives it a
@@ -8454,7 +8557,13 @@ isn't the default branch (a stack's upper one, one into a release branch) is a c
 base branch kept, on GitHub and every other host, with its preview and comment; it's compared with
 its base branch's preview when the project has one and with main's otherwise, the comment saying
 which; roll never lands it (its host does), and retargeted, the same change follows ("Pull
-requests into another branch"). Then a sign-off from the people you name: a project's rules name
+requests into another branch").
+Then your own tests on the preview, run by roll: a `roll.toml` check that says `preview = true`
+waits until its change's preview is ready at the same head, then runs on roll's runner with
+`ROLL_PREVIEW_URL` (and each service's) and, for the repo's own code only, a key for that one
+preview and run in `ROLL_PREVIEW_BYPASS`, sent as the bypass secret is and ended with the run;
+it reports as any check, fails saying why when its preview failed or didn't come up in its
+timeout, and a new head cancels it ("Your own tests on the preview"). Then a sign-off from the people you name: a project's rules name
 who signs off (its members whose role opens its previews; a change adds to them with
 `@roll preview sign-off @handle`), each is asked and mailed once its preview is up at a head and
 signs off from roll, never its author and never a token, and `roll/sign-off` passes, and a
@@ -8481,16 +8590,13 @@ the people you name").
 6. **Sign in with Google in a preview**: one stable callback host per project, registered once with
     the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
     only, never a fork's.
-7. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
-    preview runs once its head is ready, with `ROLL_PREVIEW_URL` and the preview's key (trusted
-    changes only), and reports as any check, with no CI workflow and bypass to set up.
-8. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
+7. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
    repo's service at that change's head here, for writers of both repos, never a fork's head
    (Signadot's route groups).
-9. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+8. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-10. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+9. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

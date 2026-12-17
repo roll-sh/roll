@@ -796,7 +796,13 @@ async fn a_static_sites_functions_build_and_answer() {
     // The site's runtime config, set before its functions deploy: they read it as `context.config`.
     let site_env = format!("/v1/apps/services/{site}/environments/production");
     assert_eq!(call(&w.api, "PUT", &site_env, Some(json!({"config": {"banner": "sale"}})), "application/json", None).await.0, StatusCode::OK);
-    let (fns, host) = deploy_tree_with(&w, "site-fn", &files, json!({"builder": "functions"})).await;
+    // What "Run its functions" makes: a functions build kept as the site's (`functions_for`).
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site-fn", "source": {"kind": "upload"}, "build": {"builder": "functions"}, "run": {"memory_mb": 256, "cpu": 0.5}, "functions_for": site })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let fns = svc["id"].as_str().unwrap().to_string();
+    upload_tree(&w, &fns, &files).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{fns}/environments/production"), None, "application/json", None).await;
+    let host = env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string();
     let fetch = |path: &'static str| {
         let req = Request::get(path).header("host", host.as_str()).body(Body::empty()).unwrap();
         let public = w.public.clone();
@@ -1161,6 +1167,19 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
             }
             let (st, q) = data("query", Some(json!({ "query": "SELECT COUNT(*) AS n FROM t" }))).await;
             assert!(st == StatusCode::OK && q["rows"][0][0].as_str().is_some_and(|n| n != "0"), "the table is as it was: {q}");
+            // Text in any language (review 33, finding 6): a name and a value past ASCII come back
+            // as written, and a browse's `eq` on them finds the row.
+            let root = w.apps.store.variables(&id, "production").unwrap().remove("MYSQL_ROOT_PASSWORD").expect("root's password");
+            let made = std::process::Command::new("docker")
+                .args(["exec", "-e", "MYSQL_PWD", &db, "mysql", "-uroot", "--default-character-set=utf8mb4", "-e", "CREATE TABLE u (id INT PRIMARY KEY, prénom VARCHAR(40)) DEFAULT CHARSET utf8mb4; INSERT INTO u VALUES (1, 'café ő 😀')", "app"])
+                .env("MYSQL_PWD", &root)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            let (st, q) = data("query", Some(json!({ "query": "SELECT * FROM u" }))).await;
+            assert_eq!((st, &q["columns"], &q["rows"]), (StatusCode::OK, &json!(["id", "prénom"]), &json!([["1", "café ő 😀"]])), "{q}");
+            let (st, q) = data("query", Some(json!({ "browse": { "table": "u", "filters": [{ "column": "prénom", "op": "eq", "value": "café ő 😀" }] } }))).await;
+            assert_eq!((st, &q["rows"]), (StatusCode::OK, &json!([["1", "café ő 😀"]])), "{q}");
             // A download past 500 rows and the first MiB streams, and says it was cut at 50,000
             // in its last line (README, "Downloads").
             let digits = "(SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";

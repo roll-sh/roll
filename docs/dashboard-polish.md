@@ -2986,13 +2986,22 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   "Review requested" and "Yours" sit beside it for someone signed in. A search naming `@me`
   loads in the browser as the viewer (the server reads public repos anonymously).
 
+## Issue list filters (#2958)
+
+- `GET …/work` takes `author` and `assignee` (names, any case; `@me` is the caller, `none` is
+  nobody), and its `label` matches in any case; `list_work` passes them through. The change list
+  shares the name checks (`name_filter`, `person_filter`).
+- The issue list's box reads `author:`, `assignee:`, `no:assignee` and `label:`; a label chip
+  links to its filter. The writer's board reads the same qualifiers on the issues it already has
+  (`workMatches`). The parser is `lib/change-query.ts`, both lists'.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
    - Pull request list: sort (recently updated, most commented); the filters are done.
-   - Issue list: label filter (the API takes it), assignee and author filters, sort.
+   - Issue list: sort (newest, recently updated); the filters are done.
    - Images in comments (paste, drop, pick): attachment storage.
    - Email for notifications, with preferences.
    - A merge method per pull request or repo (squash, rebase, merge commit): the lander.

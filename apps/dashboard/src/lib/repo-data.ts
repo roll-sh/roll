@@ -164,7 +164,7 @@ export async function run(repo: Repo, number: string) {
 }
 
 export async function work(repo: Repo, tab: read.WorkTab = "active", page: { before?: number; q?: string } = {}) {
-  if (inBrowser(repo)) return read.readWork(viewerCode(), repo.full_name, tab, page);
+  if (inBrowser(repo) || (asSomeone() && namesViewer(page.q))) return read.readWork(viewerCode(), repo.full_name, tab, page);
   const { loadWork } = await import("./repo-server");
   return loadWork({ data: { repo: repo.full_name, tab, ...page } });
 }

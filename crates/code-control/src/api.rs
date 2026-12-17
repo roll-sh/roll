@@ -1083,6 +1083,31 @@ struct ChangesQuery {
     draft: Option<bool>,
 }
 
+fn is_me(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim().eq_ignore_ascii_case("@me"))
+}
+
+/// A list's filter on a name (a label, a person): trimmed, none when empty, at most 100 bytes.
+fn name_filter(v: Option<&str>) -> Result<Option<&str>> {
+    let v = v.map(str::trim).filter(|v| !v.is_empty());
+    if v.is_some_and(|v| v.len() > 100) {
+        return Err(Error::Invalid("a filter's name is at most 100 bytes".into()));
+    }
+    Ok(v)
+}
+
+/// A list's filter on a person: `name_filter`'s, with `@me` the caller (a person, or a bot's
+/// token by its owner's name).
+fn person_filter<'a>(caller: &'a Caller, v: Option<&'a str>) -> Result<Option<&'a str>> {
+    match name_filter(v)? {
+        Some(v) if is_me(Some(v)) => match caller {
+            Caller::Owner { name, .. } => Ok(Some(name.as_str())),
+            _ => Err(Error::Invalid("@me needs a person's or a bot's token".into())),
+        },
+        v => Ok(v),
+    }
+}
+
 /// The open changes waiting on the caller's review, across the repos they read.
 async fn my_review_requests(State(code): S, caller: Caller) -> Result<Json<Vec<serde_json::Value>>> {
     Ok(Json(code.review_requests_for(&caller)?))
@@ -1111,31 +1136,14 @@ async fn list_changes(
     if !(1..=200).contains(&limit) {
         return Err(Error::Invalid("limit is 1–200".into()));
     }
-    fn some(v: &Option<String>) -> Option<&str> {
-        v.as_deref().map(str::trim).filter(|v| !v.is_empty())
-    }
-    if [&q.author, &q.label, &q.review_requested].into_iter().filter_map(some).any(|v| v.len() > 100) {
-        return Err(Error::Invalid("author, label and review_requested are at most 100 bytes".into()));
-    }
-    // `@me` is whoever asks: a person by name, a bot's token as its bot.
-    let me = || match &caller {
-        Caller::Owner { name, .. } => Ok(name.as_str()),
-        _ => Err(Error::Invalid("@me needs a person's or a bot's token".into())),
+    let author = person_filter(&caller, q.author.as_deref())?;
+    let label = name_filter(q.label.as_deref())?;
+    // A bot's token is asked for as its bot.
+    let review_requested = match (caller.agent(), person_filter(&caller, q.review_requested.as_deref())?) {
+        (Some(agent), Some(_)) if is_me(q.review_requested.as_deref()) => Some((crate::review::ReviewerKind::Agent.as_str(), agent)),
+        (_, name) => name.map(|name| (crate::review::ReviewerKind::User.as_str(), name)),
     };
-    let is_me = |v: &str| v.eq_ignore_ascii_case("@me");
-    let author = match some(&q.author) {
-        Some(a) if is_me(a) => Some(me()?),
-        a => a,
-    };
-    let review_requested = match some(&q.review_requested) {
-        Some(v) if is_me(v) => Some(match caller.agent() {
-            Some(agent) => (crate::review::ReviewerKind::Agent.as_str(), agent),
-            None => (crate::review::ReviewerKind::User.as_str(), me()?),
-        }),
-        Some(name) => Some((crate::review::ReviewerKind::User.as_str(), name)),
-        None => None,
-    };
-    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label: some(&q.label), review_requested, draft: q.draft };
+    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft };
     code.settings(&r).await;
     let list = code.db.change_page(&r.id, &filter, limit)?;
     for c in &list {
@@ -1329,6 +1337,7 @@ async fn delete_preview(State(code): S, caller: Caller, Path(id): Path<String>) 
 struct WorkQuery {
     /// One state or several, comma-separated (`done,closed`: finished, newest first).
     state: Option<String>,
+    /// With this label, any case.
     label: Option<String>,
     /// Only items numbered below this: the next page after one ending at it.
     before: Option<i64>,
@@ -1336,6 +1345,10 @@ struct WorkQuery {
     q: Option<String>,
     /// 1–500 (default 500).
     limit: Option<usize>,
+    /// Opened by this person (`@me`: the caller), any case.
+    author: Option<String>,
+    /// Assigned to this person (`@me`: the caller), any case; `none`: to nobody.
+    assignee: Option<String>,
 }
 
 async fn list_work(
@@ -1361,7 +1374,14 @@ async fn list_work(
     if !(1..=500).contains(&limit) {
         return Err(Error::Invalid("limit is 1–500".into()));
     }
-    let list = code.db.work_page(&r.id, &states, q.label.as_deref().filter(|l| !l.is_empty()), q.before, q.q.as_deref(), limit)?;
+    let author = person_filter(&caller, q.author.as_deref())?;
+    let (assignee, unassigned) = match person_filter(&caller, q.assignee.as_deref())? {
+        Some(a) if a.eq_ignore_ascii_case("none") => (None, true),
+        a => (a, false),
+    };
+    let label = name_filter(q.label.as_deref())?;
+    let filter = crate::db::WorkFilter { states: &states, label, author, assignee, unassigned, before: q.before, q: q.q.as_deref() };
+    let list = code.db.work_page(&r.id, &filter, limit)?;
     Ok(Json(list.into_iter().map(|mut w| {
         w.repo = r.full_name();
         w
