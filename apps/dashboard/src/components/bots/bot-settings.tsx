@@ -796,6 +796,7 @@ const BOT_FIELD: Record<string, string> = {
   home: "where it runs",
   allow: "what it may do",
   fix_checks: "whether failed checks wake it",
+  github_signin: "whether it uses its person's GitHub sign-in",
   budget: "its budget",
 };
 

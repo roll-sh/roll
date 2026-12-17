@@ -1,4 +1,4 @@
-import { Bot as BotIcon, CalendarClock, Check, ChevronDown, Palette, Pause, Pencil, Play, Square, Target, Workflow, X } from "lucide-react";
+import { Bot as BotIcon, CalendarClock, Check, ChevronDown, GitBranchPlus, Palette, Pause, Pencil, Play, Square, Target, Workflow, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
@@ -133,6 +133,7 @@ const ACTION_ICON: Record<BotAction["kind"], typeof BotIcon> = {
   "routine.created": CalendarClock,
   "routine.updated": CalendarClock,
   "routine.removed": CalendarClock,
+  "repo.imported": GitBranchPlus,
 };
 
 /**

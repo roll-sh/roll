@@ -87,6 +87,8 @@ export interface Bot {
   allow: string[];
   fix_checks: boolean;
   budget: BotBudget;
+  /** It may use its person's GitHub sign-in to find and import repositories (§4.5; default on). */
+  github_signin: boolean;
   instructions_rev: number;
   busy: number;
   display: DisplayState;
@@ -168,6 +170,8 @@ export interface BotCreate {
   budget?: Partial<BotBudget>;
   /** A lead of the owner it reports to. */
   reports_to?: string | null;
+  /** Default on (§4.5). */
+  github_signin?: boolean;
 }
 export interface BotPatch {
   handle?: string;
@@ -186,6 +190,8 @@ export interface BotPatch {
   allow?: string[];
   fix_checks?: boolean;
   budget?: Partial<BotBudget>;
+  /** The person's or an admin's switch, never a bot's (§4.5). */
+  github_signin?: boolean;
   /** A lead of the owner; 400 when it names no lead, `cycle` when that lead reports (through its leads) to this bot, `too_deep` past 8 leads up. */
   reports_to?: string | null;
 }
@@ -195,7 +201,17 @@ export interface BotPatch {
  * roll's one line ("Made @ivy") and, while `undoable` and not `undone_at`, an Undo for the person
  * the turn worked for or an admin (`POST …/actions/{id}/undo`; 409 `undone`, `in_use`, `not_undoable`).
  */
-export type BotActionKind = "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created" | "routine.updated" | "routine.removed";
+export type BotActionKind =
+  | "bot.created"
+  | "self.updated"
+  | "bot.updated"
+  | "bot.paused"
+  | "bot.resumed"
+  | "routine.created"
+  | "routine.updated"
+  | "routine.removed"
+  /** A GitHub repository imported on the person's yes (§4.5): `target` is the new repo (`repo_…`); not undoable. */
+  | "repo.imported";
 export interface BotAction {
   id: string;
   kind: BotActionKind;
@@ -422,7 +438,27 @@ export interface Report {
  * `approval` (options `accept`, `accept_for_session`, `decline`, `cancel`) or a `question` (one:
  * choices `o0`, `o1`… or words; several: words that answer each), with `thread_request` set.
  */
-export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
+export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked" | "github";
+/**
+ * What a card about the person's GitHub sign-in asks (docs/code/bots.md §4.5). `connect` and
+ * `install` (kind `github`): the button is `codeApi.githubAuthorize(owner, returnTo, request.id)`
+ * (`githubInstall` for `install`) from the person's browser, `returnTo` the bot's chat; coming back
+ * answers the card and wakes the bot. Its options ("done", "decline") answer it from the chat for a
+ * sign-in made elsewhere. `import` (kind `approval`): Import / Decline imports and gives the bot
+ * access on one yes; `answer.github` is what happened.
+ */
+export interface GithubCard {
+  action: "connect" | "install" | "import";
+  reason: "not_connected" | "expired" | "install" | null;
+  /** Whose sign-in: the person's own owner, the authorize call's `owner`. */
+  owner: string;
+  /** The GitHub repository, "owner/name". */
+  repo: string | null;
+  install_url?: string | null;
+  into?: string;
+  name?: string;
+  level?: "read" | "write";
+}
 export interface BotRequest {
   id: string;
   session: string;
@@ -435,6 +471,8 @@ export interface BotRequest {
   manage: ManageRequest | null;
   /** One change to a sandbox, confirmed by its owner's signed-in admin. */
   sandbox?: "create" | "start" | "stop" | "update" | "delete" | null;
+  /** A card about the person's GitHub sign-in (§4.5); null for every other request. */
+  github: GithubCard | null;
   title: string;
   body: string;
   /** None: the answer is words. */
@@ -447,6 +485,8 @@ export interface BotRequest {
     text: string | null;
     turn?: string | null;
     sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
+    /** An import's outcome (§4.5). */
+    github?: { repo: string; level: "read" | "write" } | { error: string };
   } | null;
   answered_by: string | null;
   deadline: number | null;
