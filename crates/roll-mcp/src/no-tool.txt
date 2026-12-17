@@ -42,7 +42,7 @@ GET /v1/apps/services/{id}/environments/{env}/files                            i
 PUT /v1/apps/services/{id}/environments/{env}/files                            interactive (a shell, files, a forward): an admin's, live
 DELETE /v1/apps/services/{id}/environments/{env}/hook                          answers or sets a credential (a deploy hook's secret)
 POST /v1/apps/services/{id}/environments/{env}/hook                            answers or sets a credential (a deploy hook's secret)
-GET /v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns  the Data tab editor's completion; an agent reads a table's columns with apps_template_query (DESCRIBE t, or a find's columns)
+GET /v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns  the Data tab editor's completion; an agent reads a table's columns with apps_template_query (DESCRIBE t, a find's columns, or a linked Postgres' information_schema.columns)
 POST /v1/apps/services/{id}/environments/{env}/template/queries/{q}/versions/{v}/restore no tool yet (apps_update_template_query with apps_template_query_version's text changes it the same way)
 GET /v1/apps/services/{id}/environments/{env}/template/history                 a person's call (their own recent Data tab queries, read and cleared only by them)
 DELETE /v1/apps/services/{id}/environments/{env}/template/history              a person's call (their own recent Data tab queries, read and cleared only by them)

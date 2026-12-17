@@ -927,6 +927,13 @@ impl Code {
             threads.push(self.insert_thread(r, c, reviewer, t, p, Some(&id), &Origin { source: origin.source, external_id: None, outside: origin.outside, validate: false })?);
         }
         self.db.finish_review_requests(&c.id, reviewer, Some(&c.head))?;
+        // Who its summary mentions is told, as a comment's are (a host's synced review, never).
+        if origin.source == "roll" {
+            let mentioned = crate::inbox::mentioned(self, r, &body)?;
+            if !mentioned.is_empty() {
+                self.db.write(|db| crate::inbox::review_mentions(db, &c.id, &r.id, reviewer, None, &mentioned))?;
+            }
+        }
         let mut review = self.db.review(&id)?.ok_or_else(|| Error::NotFound(format!("review {id}")))?;
         self.emit_kept(&mut promised, &r.id, "review", serde_json::to_value(&review).unwrap_or_default());
         for t in &threads {
@@ -989,15 +996,14 @@ impl Code {
             _ => self.merge_base(r, &head)?.ok_or_else(|| Error::Unprocessable("this change has no older version to comment on".into()))?,
         };
         if validate {
-            let file = self
-                .store
-                .read_file(&r.id, &at, path.as_str())
-                .await?
-                .ok_or_else(|| Error::Invalid(format!("{} isn't in the {side} version of the change", path.as_str())))?;
-            // A comment on the whole file needs only the file (a picture's too, as GitHub's).
+            let missing = || Error::Invalid(format!("{} isn't in the {side} version of the change", path.as_str()));
+            // A comment on the whole file needs only the file (a picture's too, as GitHub's): its
+            // entry, never its bytes.
             if end == 0 {
+                self.store.entry(&r.id, &at, path.as_str())?.filter(|e| !e.is_tree()).ok_or_else(missing)?;
                 return Ok((path.as_str().to_string(), 0, 0, c.revision, cs_id(&at)));
             }
+            let file = self.store.read_file(&r.id, &at, path.as_str()).await?.ok_or_else(missing)?;
             if file.data.len() as u64 > MAX_THREAD_FILE || code_store::git::is_binary(&file.data) {
                 return Err(Error::Invalid(format!("{} can't have line comments (binary or too large)", path.as_str())));
             }
@@ -1126,7 +1132,13 @@ impl Code {
             return Err(Error::Invalid(format!("a comment is longer than {} KiB", MAX_BODY >> 10)));
         }
         Self::own_comment(th, cid, who, false)?;
+        // The names the edit adds are told, as a new comment's are (the ones it had were then).
+        let before = th.comments.iter().find(|x| x.id == cid).map(|x| crate::inbox::mentioned(self, r, &x.body)).transpose()?.unwrap_or_default();
+        let added: Vec<String> = crate::inbox::mentioned(self, r, body)?.into_iter().filter(|m| !before.contains(m)).collect();
         self.db.edit_own_comment(cid, body, outside)?;
+        if !added.is_empty() {
+            self.db.write(|c| crate::inbox::review_mentions(c, &th.change, &r.id, who, Some(cid), &added))?;
+        }
         let th = self.db.thread(&th.id)?.ok_or_else(|| Error::NotFound(format!("thread {}", th.id)))?;
         self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
         Ok(th)
@@ -1262,6 +1274,9 @@ impl Code {
             if t.line == 0 {
                 let there = self.store.entry(&r.id, &target, &t.path)?.is_some_and(|e| !e.is_tree());
                 self.db.move_thread(&t.id, there.then_some((0, 0)), c.revision, if there { &target_id } else { &t.at })?;
+                if let Some(th) = self.db.thread(&t.id)? {
+                    self.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
+                }
                 continue;
             }
             if target_id == t.at {
