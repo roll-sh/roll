@@ -7036,7 +7036,7 @@ async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review
     let answered: Vec<(&str, u16)> = iso.answered.lock().iter().filter(|(h, ..)| *h == host).map(|(_, what, status)| (*what, *status)).collect();
     assert_eq!(answered[0], ("page", 200), "{answered:?}");
     assert!(answered[1..].iter().all(|(_, status)| matches!(status, 401 | 403)) && answered.len() >= 5, "a write, no key, a forged key and another site's page open nothing: {answered:?}");
-    assert!(answered.iter().any(|a| *a == ("another site", 403)), "{answered:?}");
+    assert!(answered.contains(&("another site", 403)), "{answered:?}");
     assert!(!store.browser_key_opens(&store.rows(Some(&f.shop)).unwrap().into_iter().find(|r| r.id != p.id).expect("main's preview").id, &run.key, false), "nor does it open another preview");
     let sent = f.seen.lock().clone();
     assert!(sent.iter().any(|r| r.contains("theme=dark")) && !sent.iter().any(|r| r.contains("roll_browser_") || r.contains(&run.key)), "the app gets the page's own cookies and never the key");
