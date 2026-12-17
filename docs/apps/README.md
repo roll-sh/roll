@@ -7670,7 +7670,8 @@ back through `AMQP_URL`, and a backup's export.
 
 A template database's rows without a client (Railway's Data tab, Heroku's Dataclips): a MySQL's or
 MongoDB's **Data** tab on its service page lists its tables or collections with their sizes, opens
-one on its first 100 rows in a plain table, and runs one read of your own from a small query box.
+one in a table browser (Supabase's table editor, Railway's data view: sorted, filtered, 100 rows a
+page), and runs one read of your own from a small query box.
 A RabbitMQ's lists its queues and their messages: it holds messages, not rows, and `roll apps
 proxy` reaches its management UI.
 
@@ -7678,6 +7679,19 @@ proxy` reaches its management UI.
   (`apps-control/src/template_data.rs`; [http-api.md](http-api.md)), under the service, so they
   run on its owner. `roll apps data tables -s db` and `roll apps data query 'SELECT …' -s db`
   print them tab-separated; the MCP tools are `apps_template_tables` and `apps_template_query`.
+- **The table browser.** A table opens on its first 100 rows. A click on a column's header sorts by
+  it (ascending, descending, off; with Shift, a second and third column after it), the bar above
+  the grid adds filters (`=`, `≠`, `<`, `>`, contains, is null, is not null; every one must match),
+  and the pager moves 100 rows at a time ("rows 101–200"). The address keeps the table, its sort,
+  filters and page (`?tab=data&table=…&db=…&sort=…&where=…&page=…`, `pg=<ref>` for a linked
+  Postgres), so a view can be sent; Download (CSV or JSON) downloads the view from its first row.
+  It's read-only, as the tab is. Nothing it runs is text the browser wrote: it sends `browse`
+  (`{table, database | schema, sort, filters, offset}`) and roll builds the read
+  (`apps-control/src/template_browse.rs`), every column one the table's columns read answers
+  (else a 400), names quoted and values never SQL text (MySQL's hex literals, Postgres'
+  dollar-quoted constants, MongoDB's JSON strings), then runs it as a query from the box runs,
+  with its bounds and audit (`browse: true`), never kept in anyone's history.
+  `roll apps data browse users --sort created_at:desc --where 'plan = pro' --page 2` reads the same.
 - **How it runs:** as a backup's dump does, an exec in the environment's live instance, woken
   first as a shell's is (the tab says so where it reads), signed in as `roll_read`, never root. The reader's password and the query
   are in the exec's 0600 env file, the query on one line, reaching mysql on its stdin through the
