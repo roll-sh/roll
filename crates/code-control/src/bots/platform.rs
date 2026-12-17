@@ -284,7 +284,8 @@ pub(crate) fn prompt_block(plan: &Plan) -> String {
 /// After the turn's token and its marks exist: mint the turn's grant, with the token's marks and
 /// the earlier turns' approvals it takes over, and the platform server for `bot.start`. `None`
 /// when it couldn't be made (the turn runs with roll code alone; the bot finds no platform tools).
-pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, turn: &str, session: &str, token: &str, until_s: i64, attended: bool) -> Option<agent_proto::BotMcp> {
+pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super::turn::TurnRow, token: &str, until_s: i64) -> Option<agent_proto::BotMcp> {
+    let (turn, session, attended) = (t.id.as_str(), t.session.as_str(), t.attended);
     let p = code.platform.get()?;
     // A dispatch tried again mints again: the last try's grant goes.
     end(code, turn);

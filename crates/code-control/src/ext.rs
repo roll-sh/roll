@@ -234,6 +234,9 @@ pub trait GrantReach: Send + Sync {
     fn reads(&self, ext: &axum::http::Extensions, repo: &str) -> bool;
 }
 
+/// A flow guard mark: when it was set (unix ms) and by what; `None`: not live.
+pub type Marked = Option<(i64, String)>;
+
 /// roll's platform for a bot's turn (docs/code/bots.md §5.14): roll-access's grants, the
 /// deployment's products and the workspace, as rolld plugs them in ([`crate::Code::set_platform`]).
 /// Without it, a bot's turn has roll code's MCP server alone.
@@ -258,8 +261,8 @@ pub trait Platform: Send + Sync {
     fn set_rules(&self, grant: &str, rules: &serde_json::Value) -> Result<(), String>;
     /// The flow guard's marks on the grant: `untrusted` and `private`, each by what.
     fn mark(&self, grant: &str, untrusted: Option<&str>, private: Option<&str>);
-    /// Its live marks: each one's time (unix ms) and what set it.
-    fn marks(&self, grant: &str) -> (Option<(i64, String)>, Option<(i64, String)>);
+    /// Its live marks (`untrusted`, `private`).
+    fn marks(&self, grant: &str) -> (Marked, Marked);
     /// Decide approval `id` as the person `by` (`usr_…`, or `operator`). The approval as roll-access
     /// answers it, or (status, code, message).
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<serde_json::Value, (u16, String, String)>;

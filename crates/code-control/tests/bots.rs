@@ -4172,14 +4172,21 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
 
 // ── roll's platform in a turn (§5.14) ──
 
+/// A grant roll code minted: its id, rules, person and whether someone waits on its turn.
+#[derive(Clone)]
+struct Minted {
+    grant: String,
+    rules: Value,
+    user: Option<String>,
+    attended: bool,
+}
+
 /// rolld's side of roll's platform, faked: what roll code asked of it.
 #[derive(Default)]
 struct Platform {
-    /// (grant, rules, user, attended) per mint.
-    minted: Mutex<Vec<(String, Value, Option<String>, bool)>>,
+    minted: Mutex<Vec<Minted>>,
     retired: Mutex<Vec<String>>,
     rules: Mutex<BTreeMap<String, Value>>,
-    marked: Mutex<Vec<(String, Option<String>, Option<String>)>>,
     decided: Mutex<Vec<(String, bool, String)>>,
     rebound: Mutex<Vec<(Vec<String>, String)>>,
 }
@@ -4198,7 +4205,7 @@ impl code_control::Platform for Platform {
     async fn mint(&self, _name: &str, rules: &Value, _until: i64, user: Option<&str>, _bot: &str, attended: bool) -> Result<(String, String), String> {
         let mut m = self.minted.lock().unwrap();
         let n = m.len() + 1;
-        m.push((format!("tok_g{n}"), rules.clone(), user.map(String::from), attended));
+        m.push(Minted { grant: format!("tok_g{n}"), rules: rules.clone(), user: user.map(String::from), attended });
         self.rules.lock().unwrap().insert(format!("tok_g{n}"), rules.clone());
         Ok((format!("tok_g{n}"), format!("rlt_secret{n}")))
     }
@@ -4213,10 +4220,8 @@ impl code_control::Platform for Platform {
         self.rules.lock().unwrap().insert(grant.into(), rules.clone());
         Ok(())
     }
-    fn mark(&self, grant: &str, untrusted: Option<&str>, private: Option<&str>) {
-        self.marked.lock().unwrap().push((grant.into(), untrusted.map(String::from), private.map(String::from)));
-    }
-    fn marks(&self, _grant: &str) -> (Option<(i64, String)>, Option<(i64, String)>) {
+    fn mark(&self, _grant: &str, _untrusted: Option<&str>, _private: Option<&str>) {}
+    fn marks(&self, _grant: &str) -> (code_control::Marked, code_control::Marked) {
         (None, None)
     }
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<Value, (u16, String, String)> {
@@ -4270,7 +4275,7 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     let (secret, project) = platform_of(&start).expect("a platform server");
     assert_eq!((secret.as_str(), project.as_deref()), ("rlt_secret1", Some("prj_shop")));
     assert!(prompt.contains("## roll's platform") && prompt.contains("This roll runs: apps, redis, secrets, workspace.") && prompt.contains("goes in Shop (prj_shop)"), "{prompt}");
-    let (grant, rules, user, attended) = p.minted.lock().unwrap()[0].clone();
+    let Minted { grant, rules, user, attended } = p.minted.lock().unwrap()[0].clone();
     assert_eq!((user, attended), (Some(format!("usr_{ana}")), true), "the person's own");
     let redis = rules.as_array().unwrap().iter().find(|r| r["product"] == "redis" && r.get("unprotected").is_none()).cloned().unwrap();
     assert_eq!((&redis["actions"]["write"], &redis["actions"]["delete"], &redis["actions"]["reveal"]), (&json!("allow"), &json!("ask"), &json!("ask")), "{rules}");

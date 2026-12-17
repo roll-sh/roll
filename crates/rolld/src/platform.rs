@@ -70,9 +70,9 @@ impl code_control::Platform for BotPlatform {
         }
     }
 
-    fn marks(&self, grant: &str) -> (Option<(i64, String)>, Option<(i64, String)>) {
+    fn marks(&self, grant: &str) -> (code_control::Marked, code_control::Marked) {
         let now = code_sql::now_ms();
-        let live = |m: Option<(i64, String)>| m.filter(|(at, _)| now - at < roll_access::flow::WINDOW_MS);
+        let live = |m: code_control::Marked| m.filter(|(at, _)| now - at < roll_access::flow::WINDOW_MS);
         match self.access.store.get(grant) {
             Ok(g) => (live(g.taint.untrusted), live(g.taint.private)),
             Err(_) => (None, None),

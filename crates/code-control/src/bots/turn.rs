@@ -1284,7 +1284,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     crate::mcp_flow::start_turn(code, &token, &t.id, &s.id, untrusted.as_deref(), replies, inherits).map_err(retry)?;
     // Its grant on roll's platform, with the token's marks (§5.14). Never a child's (§5.13).
     let more_mcp: Vec<BotMcp> = match &platform {
-        Some(p) => super::platform::start(code, p, &bot, &t.id, &s.id, &token, token_until, t.attended).await.into_iter().collect(),
+        Some(p) => super::platform::start(code, p, &bot, &t, &token, token_until).await.into_iter().collect(),
         None => Vec::new(),
     };
     let base = continuing.as_deref().map_or(0, |th| runs_of(code, &m.id, th).iter().map(|r| r.ordinal).max().unwrap_or(0));
