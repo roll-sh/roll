@@ -39,7 +39,7 @@ const CBOR_ITEMS_MAX: usize = 1024;
 
 /// Which device attestations a CA's ACME server takes (`PATCH …/cas/{id}/acme {device_attest}`):
 /// none by default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceAttest {
     /// Apple's Managed Device Attestation.
@@ -55,7 +55,19 @@ pub struct DeviceAttest {
     /// order only devices on the CA's inventory: only with `apple` or `android`.
     #[serde(default)]
     pub no_binding: bool,
+    /// Android keys of these apps only (the key description's `attestationApplicationId`): one of
+    /// its package names is among these. Absent: any app's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_packages: Option<Vec<String>>,
+    /// Android keys of apps signed by these only: SHA-256 of one of the app's signing
+    /// certificates, hex. Absent: any signer's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_signers: Option<Vec<String>>,
 }
+
+/// The most package names or signers an Android allowlist names, and the longest package name.
+pub(crate) const ANDROID_APPS_MAX: usize = 50;
+const PACKAGE_MAX: usize = 255;
 
 impl DeviceAttest {
     pub(crate) fn on(&self) -> bool {
@@ -75,6 +87,42 @@ impl DeviceAttest {
         }
     }
 
+    /// Its Android allowlists checked, as stored: package names as Android writes them, signers as
+    /// lowercase hex, each once.
+    pub(crate) fn checked(mut self) -> Result<DeviceAttest, String> {
+        if (self.android_packages.is_some() || self.android_signers.is_some()) && !self.android {
+            return Err("android_packages and android_signers are Android's: turn android on with them".into());
+        }
+        if let Some(list) = &mut self.android_packages {
+            if list.is_empty() || list.len() > ANDROID_APPS_MAX {
+                return Err(format!("android_packages names 1–{ANDROID_APPS_MAX} packages (leave it out for any app)"));
+            }
+            for p in list.iter_mut() {
+                *p = p.trim().to_string();
+                let ok = !p.is_empty() && p.len() <= PACKAGE_MAX && p.split('.').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+                if !ok {
+                    return Err(format!("{p} isn't an Android package name (com.example.app)"));
+                }
+            }
+            list.sort();
+            list.dedup();
+        }
+        if let Some(list) = &mut self.android_signers {
+            if list.is_empty() || list.len() > ANDROID_APPS_MAX {
+                return Err(format!("android_signers names 1–{ANDROID_APPS_MAX} certificate digests (leave it out for any signer)"));
+            }
+            for d in list.iter_mut() {
+                *d = d.trim().replace(':', "").to_ascii_lowercase();
+                if d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("android_signers are SHA-256 digests of signing certificates, in hex".into());
+                }
+            }
+            list.sort();
+            list.dedup();
+        }
+        Ok(self)
+    }
+
     /// The column as stored (none: off).
     pub(crate) fn stored(column: Option<&str>) -> DeviceAttest {
         column.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
@@ -92,7 +140,9 @@ impl DeviceAttest {
             return "off".into();
         }
         let binding = if self.no_binding { "; accounts without a binding for devices on the inventory" } else { "" };
-        format!("{}{binding}", on.join(", "))
+        let packages = self.android_packages.as_ref().map_or_else(String::new, |p| format!("; Android apps {}", p.join(", ")));
+        let signers = self.android_signers.as_ref().map_or_else(String::new, |s| format!("; Android apps signed by {}", s.iter().map(|d| &d[..12]).collect::<Vec<_>>().join(", ")));
+        format!("{}{binding}{packages}{signers}", on.join(", "))
     }
 }
 
@@ -166,7 +216,7 @@ pub(crate) struct Evidence<'a> {
 
 /// Verify an attestation object against the CA's choice of formats and the pinned roots, at
 /// `now` (unix seconds). `revoked` gives Google's revocation list (asked only for Android).
-pub(crate) fn verify(e: &Evidence<'_>, policy: DeviceAttest, roots: &Roots, now: i64, revoked: &mut dyn FnMut() -> Result<std::sync::Arc<HashSet<String>>, String>) -> Result<Attested, String> {
+pub(crate) fn verify(e: &Evidence<'_>, policy: &DeviceAttest, roots: &Roots, now: i64, revoked: &mut dyn FnMut() -> Result<std::sync::Arc<HashSet<String>>, String>) -> Result<Attested, String> {
     if e.att_obj.len() > ATT_OBJ_MAX {
         return Err(format!("an attestation object is {} KiB at most", ATT_OBJ_MAX / 1024));
     }
@@ -203,7 +253,7 @@ fn apple(stmt: &Cbor<'_>, e: &Evidence<'_>, roots: &Roots, now: ASN1Time) -> Res
 
 const KEY_DESCRIPTION: &str = "1.3.6.1.4.1.11129.2.1.17";
 
-fn android(stmt: &Cbor<'_>, e: &Evidence<'_>, policy: DeviceAttest, roots: &Roots, now: ASN1Time, revoked: &mut dyn FnMut() -> Result<std::sync::Arc<HashSet<String>>, String>) -> Result<Attested, String> {
+fn android(stmt: &Cbor<'_>, e: &Evidence<'_>, policy: &DeviceAttest, roots: &Roots, now: ASN1Time, revoked: &mut dyn FnMut() -> Result<std::sync::Arc<HashSet<String>>, String>) -> Result<Attested, String> {
     let x5c = x5c(stmt)?;
     // A leaf's dates are the app's choice when it made the key; the chain above it is checked.
     let certs = chain(&x5c, &roots.google, now, false, "Google's hardware attestation roots")?;
@@ -234,6 +284,21 @@ fn android(stmt: &Cbor<'_>, e: &Evidence<'_>, policy: DeviceAttest, roots: &Root
     }
     if hw.all_applications || kd.software.all_applications {
         return Err("the attested key is shared by every app on the device".into());
+    }
+    if policy.android_packages.is_some() || policy.android_signers.is_some() {
+        // Android puts it with the software-enforced list; a device may put it with the other.
+        let app = kd.software.application.or(hw.application).ok_or("the attestation doesn't say which app made the key (attestationApplicationId), and this CA takes only some apps' keys")?;
+        let (packages, signers) = application(app)?;
+        if let Some(allowed) = &policy.android_packages
+            && !packages.iter().any(|p| allowed.iter().any(|a| a.as_bytes() == *p))
+        {
+            return Err("the key was made by an app this CA doesn't take (its package isn't on the CA's list)".into());
+        }
+        if let Some(allowed) = &policy.android_signers
+            && !signers.iter().any(|d| allowed.iter().any(|a| *a == d.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+        {
+            return Err("the key was made by an app this CA doesn't take (it isn't signed by a certificate on the CA's list)".into());
+        }
     }
     match hw.root_of_trust {
         Some((true, 0)) => {}
@@ -548,6 +613,31 @@ struct Auths<'a> {
     root_of_trust: Option<(bool, u64)>,
     /// attestationIdSerial, attestationIdImei, attestationIdMeid, attestationIdSecondImei.
     ids: Vec<&'a [u8]>,
+    /// attestationApplicationId: its DER ([`application`]).
+    application: Option<&'a [u8]>,
+}
+
+/// Package names and signers' digests, as an attestation names them.
+type App<'a> = (Vec<&'a [u8]>, Vec<&'a [u8]>);
+
+/// An `AttestationApplicationId`'s package names and signing certificates' SHA-256 digests:
+/// `SEQUENCE { SET OF SEQUENCE { packageName OCTET STRING, version INTEGER }, SET OF OCTET STRING }`.
+fn application(der: &[u8]) -> Result<App<'_>, String> {
+    let bad = || "the attestation's application id isn't what Android writes".to_string();
+    let mut outer = Der(der);
+    let mut d = Der(outer.expect(16).map_err(|_| bad())?);
+    let mut infos = Der(d.expect(17).map_err(|_| bad())?);
+    let mut packages = vec![];
+    while !infos.0.is_empty() {
+        let mut info = Der(infos.expect(16).map_err(|_| bad())?);
+        packages.push(info.expect(4).map_err(|_| bad())?);
+    }
+    let mut digests = Der(d.expect(17).map_err(|_| bad())?);
+    let mut signers = vec![];
+    while !digests.0.is_empty() {
+        signers.push(digests.expect(4).map_err(|_| bad())?);
+    }
+    Ok((packages, signers))
 }
 
 impl<'a> KeyDescription<'a> {
@@ -598,6 +688,7 @@ impl<'a> Auths<'a> {
                     let state = rot.uint(10)?;
                     a.root_of_trust = Some((locked.len() == 1 && locked[0] != 0, state));
                 }
+                709 => a.application = Some(inner.expect(4)?),
                 713 | 714 | 715 | 723 => a.ids.push(inner.expect(4)?),
                 _ => {}
             }

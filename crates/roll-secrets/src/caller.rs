@@ -3,6 +3,7 @@
 //! every request, never cached.
 
 use crate::access::{Action, Caller, Scope};
+use crate::reveal_requests::{Lasting, Trust};
 use crate::{Error, Result, Secrets, names};
 use code_sql::OptionalExtension;
 use std::sync::Arc;
@@ -14,8 +15,8 @@ pub(crate) type Scoped = (Option<Vec<String>>, Option<Vec<String>>, Vec<Action>,
 
 /// A rule for workload identity `name`, checked: at least one action, real slugs and folders, never
 /// more than `caller` has; and a rule that reveals where approved reveals are asked needs lasting
-/// access for exactly it ([`identity_lasting`]).
-pub(crate) fn scope(project: &str, name: &str, environments: Option<Vec<String>>, paths: Option<Vec<String>>, actions: Vec<Action>, caller: &Caller) -> Result<Scoped> {
+/// access for exactly it and who may log in as it (`trust`, [`identity_lasting`]).
+pub(crate) fn scope(project: &str, name: &str, environments: Option<Vec<String>>, paths: Option<Vec<String>>, actions: Vec<Action>, trust: &Trust, caller: &Caller) -> Result<Scoped> {
     if actions.is_empty() {
         return Err(Error::BadRequest("at least one action".into()));
     }
@@ -38,20 +39,32 @@ pub(crate) fn scope(project: &str, name: &str, environments: Option<Vec<String>>
             None => caller.need_ungated(*a, &Scope::project(project))?,
         }
     }
-    let lasted = identity_lasting(project, name, &environments, &paths, &actions, caller)?;
+    let lasted = identity_lasting(project, name, &environments, &paths, &actions, trust, caller)?;
     Ok((environments, paths, actions, lasted))
+}
+
+/// A workload identity's rule as lasting access to `environment`: its name, folders and actions,
+/// and who may log in as it.
+pub(crate) fn identity_definition(name: &str, environment: &str, paths: &Option<Vec<String>>, actions: &[Action], trust: Trust) -> Lasting {
+    let to = actions.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ");
+    Lasting::new("identity", name, environment, paths.clone().unwrap_or_else(|| vec!["/".into()]), None, to).trusting(trust)
 }
 
 /// A workload identity's rule that reveals is lasting access ([`Caller::need_lasting`]): in each
 /// environment it names (none: every one) that asks for approved reveals, it needs an approval for
-/// exactly this rule, its folders and actions included. A look approval never pays for it.
-pub(crate) fn identity_lasting(project: &str, name: &str, environments: &Option<Vec<String>>, paths: &Option<Vec<String>>, actions: &[Action], caller: &Caller) -> Result<crate::lasting::Lasted> {
+/// exactly this rule, its folders and actions included, and exactly who may log in as it
+/// (`trust`): changing that later (its keys) asks again. A look approval never pays for it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn identity_lasting(project: &str, name: &str, environments: &Option<Vec<String>>, paths: &Option<Vec<String>>, actions: &[Action], trust: &Trust, caller: &Caller) -> Result<crate::lasting::Lasted> {
     if !actions.contains(&Action::Reveal) {
         return Ok(Default::default());
     }
-    let to = actions.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ");
-    let l = crate::reveal_requests::Lasting::new("identity", name, "", paths.clone().unwrap_or_else(|| vec!["/".into()]), None, to);
-    let what = "giving a workload identity reveal";
+    lasting_in(project, environments, "giving a workload identity reveal", identity_definition(name, "", paths, actions, trust.clone()), caller)
+}
+
+/// `l` asked in each of `environments` (none: every one of the project's) that asks for approved
+/// reveals, each its own approval.
+pub(crate) fn lasting_in(project: &str, environments: &Option<Vec<String>>, what: &str, l: Lasting, caller: &Caller) -> Result<crate::lasting::Lasted> {
     match environments {
         Some(envs) => {
             let mut lasted = crate::lasting::Lasted::default();

@@ -77,6 +77,14 @@ fn a_month() -> u32 {
     30
 }
 
+/// A schedule as lasting access to `environment` (docs/secrets.md, "Approved reveals"): every value
+/// leaves in each backup, sealed to a key its maker chose, shown by its fingerprint and bound whole.
+pub(crate) fn lasting(environment: &str, bucket: &str, recipient: &str) -> crate::reveal_requests::Lasting {
+    use roll_crypto::sha2::Digest as _;
+    let fp: String = roll_crypto::sha2::Sha256::digest(recipient.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    crate::reveal_requests::Lasting::new("backup", bucket, environment, ["/".to_string()], None, format!("key {fp} (a key of the maker's choosing) in bucket {bucket}")).binding(recipient)
+}
+
 impl Secrets {
     pub fn backup_schedule(&self, project: &str, caller: &Caller) -> Result<Option<BackupSchedule>> {
         caller.need(Action::Admin, &Scope::project(project))?;
@@ -106,12 +114,14 @@ impl Secrets {
         })?)
     }
 
-    /// Back the project up on a schedule (replacing any, and lifting a cut-off's pause): the first
-    /// backup is due now. Every value leaves in each, so it's for a caller who may back the project
-    /// up now (`backup::need_whole`), recorded as its maker (the person behind a session or their
-    /// token), and runs only while they still may.
+    /// Back the project up on a schedule (replacing any, and lifting a pause): the first backup is
+    /// due now. Every value leaves in each, so it's for a caller who may manage and reveal the
+    /// whole project, recorded as its maker (the person behind a session or their token), and runs
+    /// only while they still may. It reads as them until it's stopped, so it's lasting access to
+    /// every environment that asks for approved reveals, each its own approval, never a look's.
     pub fn set_backup_schedule(&self, project: &str, n: NewBackupSchedule, caller: &Caller) -> Result<BackupSchedule> {
-        crate::backup::need_whole(caller, project)?;
+        caller.need(Action::Admin, &Scope::whole(project))?;
+        caller.need_ungated(Action::Reveal, &Scope::whole(project))?;
         let by = self.maker_of(caller)?;
         let keys = crate::backup::carries_keys(caller);
         self.project(project)?;
@@ -126,6 +136,7 @@ impl Secrets {
         }
         // A key that can't be sealed to is refused now, not at 3 a.m.
         crate::crypto::seal_to(&n.recipient, "roll-secrets:backup-check", b"").map_err(|why| Error::BadRequest(format!("recipient: {why}")))?;
+        let lasted = caller.need_lasting(&Scope::project(project), "scheduling backups that seal every value to a key you chose", lasting("", &n.bucket, &n.recipient))?;
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             c.execute(
@@ -133,6 +144,7 @@ impl Secrets {
                  ON CONFLICT (project_id) DO UPDATE SET bucket = excluded.bucket, recipient = excluded.recipient, every_hours = excluded.every_hours, keep = excluded.keep, next_at = excluded.next_at, last_error = NULL, created_at = excluded.created_at, created_by = excluded.created_by, registrations = excluded.registrations, paused_at = NULL, paused_why = NULL",
                 params![project, n.bucket, n.recipient, n.every_hours as i64, n.keep as i64, now, now, by, i64::from(keys)],
             )?;
+            lasted.record(c, project, "backup", project, None, now)?;
             audit::record(c, self.keys()?, project, caller, "backup.schedule", None, None, &[], &format!("backs the project up to bucket {} every {} h, keeping {}", n.bucket, n.every_hours, n.keep), now)
         })?;
         self.backup_schedule(project, caller)?.ok_or_else(|| Error::Internal("the schedule vanished".into()))
