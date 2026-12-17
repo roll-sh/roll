@@ -1726,6 +1726,7 @@ async fn an_index_made_from_another_is_made_under_the_check() {
     let rollup = |index: &str| format!(r#"{{"index_pattern":"lvo-s","rollup_index":"{index}","cron":"0 0 0 1 1 ? 2099","page_size":10,"groups":{{"date_histogram":{{"field":"@timestamp","fixed_interval":"1h"}}}},"metrics":[{{"field":"n","metrics":["max"]}}]}}"#);
     let transform = |index: &str| format!(r#"{{"source":{{"index":"lvo-s"}},"dest":{{"index":"{index}"}},"pivot":{{"group_by":{{"t":{{"terms":{{"field":"tenant"}}}}}},"aggregations":{{"n":{{"max":{{"field":"n"}}}}}}}}}}"#);
     // (the path, the requests that make index `{t}` by it: the last is the one that makes it)
+    #[allow(clippy::type_complexity)]
     let paths: Vec<(&str, Vec<(&str, String, Box<dyn Fn(&str) -> String>)>)> = vec![
         ("a shrink", vec![("PUT", "/lvo-s/_shrink/{t}".into(), Box::new(|_| String::new()))]),
         ("a split", vec![("PUT", "/lvo-s/_split/{t}".into(), Box::new(|_| r#"{"settings":{"index.number_of_shards":4}}"#.to_string()))]),
