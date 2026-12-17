@@ -14,6 +14,8 @@ describe("parseChangeQuery", () => {
     // A colon in a title isn't a qualifier, nor is one the list doesn't know.
     expect(parseChangeQuery("fix: login milestone:v2")).toEqual({ q: "fix: login milestone:v2" });
     expect(parseChangeQuery("  ")).toEqual({});
+    // A negation the list can't ask stays words, never its opposite; the underscore spelling too.
+    expect(parseChangeQuery("-label:bug review_requested:ana")).toEqual({ q: "-label:bug", review_requested: "ana" });
   });
 
   it("knows a search that names the viewer", () => {

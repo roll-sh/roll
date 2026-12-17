@@ -71,3 +71,12 @@ export async function readPicture(src: string): Promise<string> {
 export function uploadingText(name: string, n: number): string {
   return `![Uploading ${name.replace(/[[\]]/g, "") || "image"} (${n})…]()`;
 }
+
+/** The placeholders of uploads going on in this page now (one from before a reload never ends). */
+export const inFlight = new Set<string>();
+
+/** Whether `text` still waits on a picture going up: it can't be sent yet. */
+export function uploading(text: string): boolean {
+  for (const h of inFlight) if (text.includes(h)) return true;
+  return false;
+}

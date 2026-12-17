@@ -381,6 +381,19 @@ impl CodeSource {
                         .map(|m| code_control::model::PreviewEngineMissed { engine: m.engine.clone(), why: serde_json::to_value(m.why).ok().and_then(|w| w.as_str().map(str::to_string)).unwrap_or_default() })
                         .collect(),
                 }),
+                sign_off: p.sign_off.as_ref().map(|x| code_control::model::PreviewSignOff {
+                    state: match x.state {
+                        crate::SignOffState::Pending => "pending",
+                        crate::SignOffState::Nobody => "nobody",
+                        crate::SignOffState::Waiting => "waiting",
+                        crate::SignOffState::Signed => "signed",
+                    }
+                    .into(),
+                    required: x.required,
+                    head: x.head.clone(),
+                    signed: x.people.iter().filter(|p| p.at.is_some()).map(|p| p.name.clone()).collect(),
+                    waiting: x.people.iter().filter(|p| p.at.is_none() && p.not_asked.is_none()).map(|p| p.name.clone()).collect(),
+                }),
                 page_a11y: p.page_a11y.as_ref().map(|a| code_control::model::PreviewPageA11y {
                     issues: a.issues.iter().map(|i| code_control::model::PreviewA11yIssue { kind: i.kind.clone(), count: i.count, first: i.first.clone(), impact: i.impact.clone(), help: i.help.clone() }).collect(),
                     lang: a.lang,
@@ -998,6 +1011,8 @@ impl PreviewBackend for Backend {
                 engine.keep(&id, hours).map(|_| if hours == 0 { "The preview follows its rules' TTL again.".to_string() } else { format!("Keeping the preview {hours} more hours past its TTL.") }),
                 format!("it kept {hours} hours"),
             ),
+            // Who else signs off on it: the engine checks each and says it in the activity.
+            SignOff(words) => return engine.name_sign_off(&id, &words, by).await.map_err(|e| anyhow::anyhow!("{e}")),
             // The page the change is about: the engine says it in the activity, with who said it.
             Open(raw) => {
                 if raw.is_empty() {

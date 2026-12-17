@@ -136,7 +136,13 @@ function WorkList() {
                         <Link href={`/${repo}/work/${w.number}`} className="min-w-0 outline-none hover:underline focus-visible:underline">
                           {w.title}
                         </Link>
-                        {w.labels.map((l) => (
+                        {w.labels.map((l) =>
+                          // A label with a `"` can't be written as a filter: it stays a chip.
+                          l.includes('"') ? (
+                            <span key={l} className="rounded-full border border-line px-2 py-px text-[11px] font-normal text-muted">
+                              {l}
+                            </span>
+                          ) : (
                           <Link
                             key={l}
                             href={`?${new URLSearchParams({ ...(tab === "active" ? {} : { state: tab }), q: `label:${/\s/.test(l) ? `"${l}"` : l}` })}`}
@@ -145,7 +151,8 @@ function WorkList() {
                           >
                             {l}
                           </Link>
-                        ))}
+                          ),
+                        )}
                         {!!w.blocked && w.state !== "done" && w.state !== "closed" && (
                           <span
                             title={w.blocked === 1 ? "Waits on an issue that isn't done" : `Waits on ${w.blocked} issues that aren't done`}

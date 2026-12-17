@@ -3701,6 +3701,107 @@ async fn for_me_lists_what_waits_on_you_across_your_projects() {
     assert_eq!(waiting(Some("ada"), true).await, (200, vec![(id("chg_review"), json!({ "review": true, "assigned": 0, "mentions": 0 }))]));
 }
 
+/// A sign-off from the people a project names (docs/previews.md, "A sign-off from the people you
+/// name"): its rules name members whose own role opens its previews, a change adds to them
+/// (`@roll preview sign-off @bob`), and each is asked, and mailed, once its preview is up at a
+/// head. Each signs off there from their own session (never a token, never the change's author,
+/// never someone who isn't asked, never a head they didn't see), and it's signed once every one
+/// asked has. A new head asks, and mails, again.
+#[tokio::test]
+async fn the_people_named_sign_off_on_a_changes_preview_at_its_head() {
+    let e = env_with_config(json!({ "enabled": true }), |c| c.web_url = Some("https://roll.example".into()));
+    let team = Team::of(&["ada", "bob", "carol", "dee"]);
+    let _ = e.engine.visitors.set(team.clone());
+    join(&e, &["ada", "bob", "carol", "dee", "vic"]);
+    let rules = |body: serde_json::Value| {
+        let (e, uri) = (&e, format!("/v1/previews/projects/{}/settings", e.project));
+        async move { ask(e, "PUT", &uri, Some(body), None, false).await }
+    };
+    // The rule asks the people named: none named is refused, and so is anyone who isn't one of
+    // the project's members who can open its previews (a viewer and nobody's handle alike).
+    assert_eq!(rules(json!({ "sign_off": "required" })).await.0, 400);
+    let (status, viewer) = rules(json!({ "sign_off": "required", "sign_off_people": ["ada", "vic"] })).await;
+    let (_, nobody) = rules(json!({ "sign_off": "required", "sign_off_people": ["ada", "nobody"] })).await;
+    assert_eq!(status, 400, "{viewer}");
+    assert_eq!(viewer["error"].as_str().unwrap().replace("vic", "X"), nobody["error"].as_str().unwrap().replace("nobody", "X"));
+    let (status, saved) = rules(json!({ "sign_off": "required", "sign_off_people": ["@Ada", "carol"] })).await;
+    assert_eq!((status, &saved["sign_off_people"]), (200, &json!(["ada", "carol"])), "{saved}");
+    assert!(e.engine.store.settings(&e.project).unwrap().required_rules().contains(&"sign_off".to_string()));
+
+    // carol's change: once its preview is up, ada is asked (and mailed); its own author never is.
+    e.code.open(change("chg_1", 1));
+    e.engine.pass().await.unwrap();
+    let id = e.engine.store.row_by_change("chg_1").unwrap().unwrap().id;
+    let sent = || async {
+        e.engine.tend_tells().await;
+        let mut to: Vec<(String, String, String)> = std::mem::take(&mut *team.mail.lock());
+        to.sort();
+        to
+    };
+    let people = |p: &roll_previews::Preview| p.sign_off.as_ref().map(|s| (s.state, s.head.clone(), s.people.iter().map(|x| (x.name.clone(), x.at.is_some(), x.not_asked)).collect::<Vec<_>>()));
+    use roll_previews::SignOffState::{Signed, Waiting};
+    assert_eq!(people(&e.code.last_report("chg_1")), Some((Waiting, "cs_1a".into(), vec![("ada".into(), false, None), ("carol".into(), false, Some("author"))])));
+    let mail = sent().await;
+    assert_eq!(mail.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["usr_ada"], "{mail:?}");
+    assert!(mail[0].1.contains("Sign off on the preview of acme/web #1") && mail[0].2.contains(&format!("https://roll.example/dashboard/projects/{}/previews?preview={id}&fb_sign_off=1", e.project)), "{mail:?}");
+    e.engine.pass().await.unwrap();
+    assert!(sent().await.is_empty(), "once a head");
+
+    // Someone who can push adds bob for this change; a viewer can't be added.
+    let said = e.engine.name_sign_off(&id, &["@bob".into()], "dee").await.unwrap();
+    assert!(said.contains("ada is asked") && said.contains("bob is asked") && said.contains("carol isn't asked (its author)"), "{said}");
+    assert!(e.engine.name_sign_off(&id, &["vic".into()], "dee").await.is_err(), "not one of the project's who opens its previews");
+    assert_eq!(sent().await.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["usr_bob"]);
+
+    let sign = |who: Option<&'static str>, session: bool, head: &'static str| {
+        let (e, uri) = (&e, format!("/v1/previews/{id}/sign-off"));
+        async move {
+            let (status, v) = ask(e, "POST", &uri, Some(json!({ "head": head })), who, session).await;
+            (status, v["error"].as_str().unwrap_or_default().to_string(), v["sign_off"]["state"].as_str().unwrap_or_default().to_string())
+        }
+    };
+    // A person's, signed in: not her own token, nor the operator's.
+    assert_eq!(sign(Some("ada"), false, "cs_1a").await.0, 403);
+    assert_eq!(sign(None, false, "cs_1a").await.0, 403);
+    // Never its own author, nor a member nobody named.
+    let (status, why, _) = sign(Some("carol"), true, "cs_1a").await;
+    assert!(status == 403 && why.contains("own author"), "{status} {why}");
+    let (status, why, _) = sign(Some("dee"), true, "cs_1a").await;
+    assert!(status == 403 && why.contains("aren't asked"), "{status} {why}");
+    // Nor a head she didn't look at.
+    assert_eq!(sign(Some("ada"), true, "cs_1z").await.0, 409);
+    assert_eq!(sign(Some("ada"), true, "cs_1a").await, (200, String::new(), "waiting".into()));
+    // The page's toolbar gets the counts, never who.
+    assert_eq!(e.engine.page_review(&id, "web", "/").await.unwrap()["sign_off"], json!({ "state": "waiting", "signed": 1, "asked": 2, "head": "cs_1a" }));
+    // What still waits on bob is his, under "Waiting on you"; nothing waits on ada any more.
+    let waits = |who: &'static str| {
+        let e = &e;
+        async move { ask(e, "GET", "/v1/previews?for=me", None, Some(who), true).await.1.as_array().map(|rows| rows.iter().map(|p| p["waiting"]["sign_off"].clone()).collect::<Vec<_>>()) }
+    };
+    assert_eq!((waits("bob").await, waits("ada").await), (Some(vec![json!(true)]), Some(vec![])));
+    assert_eq!(sign(Some("bob"), true, "cs_1a").await, (200, String::new(), "signed".into()));
+    assert_eq!(people(&e.code.last_report("chg_1")), Some((Signed, "cs_1a".into(), vec![("ada".into(), true, None), ("carol".into(), false, Some("author")), ("bob".into(), true, None)])));
+
+    // A new head whose deploy fails first: what they signed at the head before counts for
+    // nothing there, and nobody is asked until its preview is up at it.
+    e.apps.fail_deploy.store(1, Ordering::SeqCst);
+    e.code.edit("chg_1", |c| c.head = "cs_1b".into());
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.store.row(&id).unwrap().state, State::Failed);
+    assert_eq!(people(&e.engine.store.preview(&id).unwrap()).map(|(state, head, _)| (state, head)), Some((roll_previews::SignOffState::Pending, "cs_1b".into())));
+    assert_eq!(sign(Some("ada"), true, "cs_1b").await.0, 403, "nobody is asked there yet");
+    assert!(sent().await.is_empty());
+    // Up at it: each is asked, and mailed, again.
+    e.engine.store.update(&id, |r| r.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(people(&e.code.last_report("chg_1")), Some((Waiting, "cs_1b".into(), vec![("ada".into(), false, None), ("carol".into(), false, Some("author")), ("bob".into(), false, None)])));
+    assert_eq!(sent().await.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["usr_ada", "usr_bob"]);
+    assert_eq!(sign(Some("ada"), true, "cs_1a").await.0, 409, "the head before");
+    // bob's role stops opening the project's previews: his sign-off no longer counts for one.
+    team.leaves("bob");
+    assert_eq!(sign(Some("bob"), true, "cs_1b").await.0, 403);
+}
+
 /// What `for=me` reads from roll code, through the real `CodeSource`: a change that asks a person
 /// (their own roll code owner) for a review of its current head waits on them, until they've
 /// reviewed it; never on another owner.

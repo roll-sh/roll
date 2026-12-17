@@ -602,6 +602,10 @@ pub struct Preview {
     pub pages: Vec<PageCheck>,
     /// Whether how its pages look against the baseline was accepted (`github.visual_review`).
     pub visual_review: Option<VisualReview>,
+    /// Who signs off on the change's preview as a whole, and who has at this head (the project's
+    /// `sign_off`; docs/previews.md, "A sign-off from the people you name").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_off: Option<SignOff>,
     /// How fast the first service's page loaded at this head, and at the head before.
     pub page_speed: Option<PageSpeedView>,
     /// What went wrong while that page loaded (at the latest screenshot's head).
@@ -1638,6 +1642,47 @@ pub struct PageReview {
     /// under review for that, whatever its picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<crate::flows::FlowFailure>,
+}
+
+/// A change's preview's sign-off (Chromatic's UI Review, of the preview as a whole): the people
+/// named for it (the project's `sign_off_people` and those the change added), each asked once its
+/// preview is up at a head, and `roll/sign-off` passing once every one asked has signed off there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SignOff {
+    pub state: SignOffState,
+    /// The project's `sign_off` is `required`: a change waiting for one can't land in roll.
+    pub required: bool,
+    /// The head it's about: what a sign-off names (`head`).
+    pub head: String,
+    /// Everyone named, in the order they were: the project's first.
+    pub people: Vec<SignOffPerson>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignOffState {
+    /// Its preview isn't up at this head yet: nobody was asked.
+    Pending,
+    /// Nobody named can sign off (the change's own author, or no longer one of the project's
+    /// members who can open its previews): it waits for someone to be named.
+    Nobody,
+    /// Someone asked hasn't signed off at this head.
+    Waiting,
+    /// Everyone asked has.
+    Signed,
+}
+
+/// One person named for a sign-off, by their roll handle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SignOffPerson {
+    pub name: String,
+    /// When they signed off at this head (ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    /// Why they aren't asked: `author` (the change is theirs) or `gone` (no member of the project
+    /// whose role opens its previews has that handle now).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_asked: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

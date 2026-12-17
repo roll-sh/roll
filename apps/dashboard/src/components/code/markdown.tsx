@@ -111,7 +111,7 @@ function renderer(repo?: string) {
             </a>
           );
         case "img":
-          return <CommentImage key={i} src={n.src} alt={n.alt} />;
+          return <CommentImage key={i} src={n.src} alt={n.alt} inLink={inLink} />;
         case "sub":
           return (
             <sub key={i} className="text-[11px] text-subtle">

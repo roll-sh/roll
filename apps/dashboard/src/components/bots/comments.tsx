@@ -18,6 +18,7 @@ import { LiveBotAvatar } from "./live-avatar";
 import { BotChip } from "./bot-chip";
 import { MentionTextarea } from "./mention-list";
 import { usePictures } from "@/components/code/use-pictures";
+import { uploading } from "@/lib/comment-pictures";
 import { ReactionBar, useReactions, type Reactions } from "./reactions";
 import { TrackingComment, type ViewerSeat } from "./tracking-comment";
 import { useConversation, type ConvSubject, type Shown } from "./use-conversation";
@@ -328,7 +329,8 @@ export function Composer({
   const box = useRef<HTMLTextAreaElement>(null);
   const pick = useRef<HTMLInputElement>(null);
   const pictures = usePictures(repo, body, setBody, box);
-  const ready = body.trim().length > 0 && body.length <= MAX && !sending && !pictures.busy;
+  const waiting = uploading(body);
+  const ready = body.trim().length > 0 && body.length <= MAX && !sending && !waiting;
   const send = async () => {
     if (!ready) return;
     const text = body;
@@ -422,9 +424,9 @@ export function Composer({
           <p role="alert" className="min-w-0 text-[12px] text-danger">
             {note ?? pictures.note}
           </p>
-        ) : pictures.busy ? (
+        ) : waiting ? (
           <p role="status" className="truncate text-[12px] text-subtle">
-            Uploading {pictures.busy === 1 ? "a picture" : `${pictures.busy} pictures`}…
+            Uploading…
           </p>
         ) : (
           <p className="truncate text-[12px] text-subtle">
