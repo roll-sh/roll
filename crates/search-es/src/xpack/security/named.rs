@@ -598,6 +598,59 @@ mod tests {
         let (s5, names) = read(&c);
         assert_eq!(names, "a2,kh,kz");
         assert!(!s5.groups[1].contains_key(&k2) && !s5.groups[0].contains_key("r2") && same(&s4, &s5, 1, &k3) && same(&s4, &s5, 0, "r1"));
+
+        // Expiry is no change of a record: the clock is asked at every check, of the same sources.
+        let k4 = id(&call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"k4","expiration":"1d","role_descriptors":{{"d":{}}}}}"#, role("kx"))).await);
+        let (s6, names) = read(&c);
+        assert_eq!(names, "a2,kh,kx,kz");
+        {
+            let st = c.state();
+            let names = reach(&st, &st.metadata.indices["i-1"]);
+            let reached = s6.reached(&names);
+            let source = &s6.groups[1][&k4].sources[0];
+            let now = crate::time::now_millis();
+            assert!(s6.counts(source, &reached[source.pattern], now), "a live key's descriptor counts");
+            assert!(!s6.counts(source, &reached[source.pattern], now + 2 * 86_400_000), "past its expiry it doesn't, with nothing read again");
+        }
+        // An expiration written on the record is read with the record.
+        let expired = k4.clone();
+        c.update(move |st| {
+            if let Some(m) = crate::xpack::store::family_mut(st, super::super::api_keys::KEYS).get_mut(&expired).and_then(Value::as_object_mut) {
+                m.insert("expiration".into(), 1.into());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (s7, names) = read(&c);
+        assert_eq!(names, "a2,kh,kz");
+        assert!(!same(&s6, &s7, 1, &k4) && same(&s6, &s7, 1, &k3) && Arc::ptr_eq(&s6.groups[0], &s7.groups[0]));
+
+        // A restore of the cluster's state swaps whole families at once: a record that came
+        // back different is read again, one that is gone has none, a new one is read, and
+        // one that is equal keeps its own.
+        let (gone, changed) = (k3.clone(), k1.clone());
+        c.update(move |st| {
+            let roles = crate::xpack::store::family_mut(st, super::super::users::ROLES);
+            let r1 = roles.remove("r1").unwrap_or(Value::Null);
+            roles.insert("r9".into(), r1);
+            let keys = crate::xpack::store::family_mut(st, super::super::api_keys::KEYS);
+            let descriptors = keys.remove(&gone).and_then(|k| k.get("role_descriptors").cloned()).unwrap_or(Value::Null);
+            if let Some(m) = keys.get_mut(&changed).and_then(Value::as_object_mut) {
+                m.insert("role_descriptors".into(), descriptors);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (s8, names) = read(&c);
+        assert_eq!(names, "a2,kh", "the role that came back under another name, and the key with another key's descriptors");
+        assert!(!s8.groups[0].contains_key("r1") && s8.groups[0].contains_key("r9") && !s8.groups[1].contains_key(&k3));
+        assert!(!same(&s7, &s8, 1, &k1) && same(&s7, &s8, 1, &k4), "the changed key's are read again, the equal key's are kept");
+
+        // The first sources of a cluster with none kept read everything: the same answer.
+        *c.xpack.restriction_sources.lock() = None;
+        assert_eq!(read(&c).1, "a2,kh");
     }
 
     fn named(q: &str) -> Named {
