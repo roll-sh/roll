@@ -4558,6 +4558,51 @@ fn type_width(t: &DataType) -> u32 {
     costs::type_width(t)
 }
 
+/// A set operation's column types: the arms', a type's modifier kept only where every arm has
+/// it (`numeric(10,2)` beside `numeric(12,2)` is `numeric`: select_common_typmod).
+fn setop_types(arms: &[&Arc<Plan>]) -> Vec<DataType> {
+    let Some((first, rest)) = arms.split_first() else { return Vec::new() };
+    let mut types = crate::sql::paths::analyzejoins::col_types(first);
+    for a in rest {
+        let other = crate::sql::paths::analyzejoins::col_types(a);
+        for (t, o) in types.iter_mut().zip(&other) {
+            if t != o {
+                *t = t.without_typmod();
+            }
+        }
+    }
+    types
+}
+
+/// Whether a set operation's sorted inputs can't be taken for ordered by its own columns, so
+/// that its arms aren't merged (no Merge Append under the Unique: one Sort of the Append) and
+/// a sorted INTERSECT's or EXCEPT's rows are sorted again for an ORDER BY on them. PostgreSQL
+/// 18.6 does so in two cases, both where the sort key isn't the plain column: a column whose
+/// type sorts by another type's operator class (varchar by text's, a named composite by
+/// record's: make_pathkey_from_sortinfo relabels the key), and an arm whose target list had to
+/// be converted to the set operation's types (generate_setop_tlist's trivial_tlist: its
+/// Subquery Scan computes the columns). Domains, which sort by their base type's, aren't
+/// told apart here.
+fn setop_unmerged(types: &[DataType], built: &[&ExNode]) -> bool {
+    types.iter().any(|t| matches!(t, DataType::Varchar(_)) || matches!(t, DataType::Row(rt) if rt.oid != 0))
+        // (Shown as a Subquery Scan on "*SELECT* n": the scan the conversion is computed in.)
+        || built.iter().any(|b| b.node_type == "Subquery Scan" && b.title.starts_with("Subquery Scan on \"*SELECT* "))
+}
+
+/// A non-ALL set operation's Append returns the set operation's own columns, Vars of no
+/// relation with statistics: each as wide as its type's average (set_pathtarget_cost_width's
+/// get_typavgwidth: numeric and text 32, char(4) 20), not as the arms' columns are. The nodes
+/// above it take that width; the arms and the Sorts over them keep theirs.
+fn setop_widths(app: &mut ExNode, types: &[DataType]) {
+    if types.is_empty() || types.len() != app.cols.len() || types.contains(&DataType::Unknown) {
+        return;
+    }
+    for (c, t) in app.cols.iter_mut().zip(types) {
+        c.width = type_width(t);
+    }
+    app.width = app.cols.iter().map(|c| c.width).sum();
+}
+
 fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
     match e {
         Expr::And(list) => list.iter().for_each(|x| conjuncts(x, out)),
@@ -7327,16 +7372,37 @@ impl Builder<'_, '_> {
                         self.subquery_order(&tmp, &map, &names, barrier_sorted, bneeded.as_ref())
                     });
                     let alt = c.node.alt.take();
+                    // (A set operation's subquery read as it is, every column in its order:
+                    // its scan's target list is the subquery's own, trivial_pathtarget, and
+                    // the scan is charged nothing though it shows; the projection above
+                    // costs what its expressions do. Not judged here: one under a join.)
+                    let free = matches!(subquery_input(input), Plan::SetOp { sub: Some(_), .. }) && {
+                        let mut read: Vec<usize> = Vec::new();
+                        for e in exprs {
+                            e.walk(&mut |x| {
+                                if let Expr::Col(i, _) = x
+                                    && !read.contains(i)
+                                {
+                                    read.push(*i);
+                                }
+                            });
+                        }
+                        read.len() == info.1.len() && read.iter().enumerate().all(|(k, i)| k == *i)
+                    };
+                    let scan_charge = if free { 0.0 } else { costs::CPU_TUPLE_COST };
                     let saved = self.sub_alias.replace(info.clone());
                     c = self.subquery_scan(c, addr(p));
                     self.sub_alias = saved;
+                    if free {
+                        c.node.total_cost -= c.node.rows * costs::CPU_TUPLE_COST;
+                    }
                     // (Its whole row is a Var of its own above: `s.*`.)
                     self.whole_vars.insert(quote_ident(&info.0), info.1.len());
                     c.node.order = order;
                     if let (Some(a), Some(ao)) = (alt, alt_order) {
                         let mut n = c.node.clone();
                         n.startup_cost = a.startup_cost;
-                        n.total_cost = a.total_cost - a.hidden_cost + a.rows * costs::CPU_TUPLE_COST;
+                        n.total_cost = a.total_cost - a.hidden_cost + a.rows * scan_charge;
                         n.order = ao;
                         n.children = vec![a.child("Subquery")];
                         c.node.alt = Some(Box::new(n));
@@ -7506,10 +7572,25 @@ impl Builder<'_, '_> {
                     .collect();
                 self.num_exec = saved;
                 let no_phvs = self.plain_consts.contains(&addr(p));
+                // (A set operation's arm converted to its types, in the arm's Subquery Scan:
+                // the nodes above show the conversion, get_variable deparsing a target entry
+                // that is no Var with its implicit casts, `(("*SELECT* 1".e)::integer)`; the
+                // scan's own Output hides it.)
+                let converted_arm = c.node.node_type == "Subquery Scan" && c.node.title.starts_with("Subquery Scan on \"*SELECT* ");
+                let conversions: Vec<Option<Name>> = exprs
+                    .iter()
+                    .map(|e| match e {
+                        Expr::Cast(x, from, to, false) if converted_arm && from != to => {
+                            Some(self.name(&Expr::Cast(x.clone(), from.clone(), to.clone(), true), &jcols, &[]))
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 let exported = exprs
                     .iter()
                     .zip(&internal)
-                    .map(|(e, n)| match e {
+                    .zip(conversions)
+                    .map(|((e, n), conv)| match e {
                         Expr::Col(j, _) => c.exported.get(*j).cloned().unwrap_or_else(|| n.clone()),
                         // (A constant isn't referenced from above: fix_upper_expr leaves it,
                         // search_indexed_tlist_for_non_var. A subquery's unread output NULLed
@@ -7517,7 +7598,7 @@ impl Builder<'_, '_> {
                         // referenced, unless none can be here.)
                         Expr::Const(Value::Null, _) if UNREAD_NULLS.with(|u| u.borrow().contains(&addr(p))) => n.clone(),
                         Expr::Const(..) if no_phvs => n.clone(),
-                        _ => n.wrapped(),
+                        _ => conv.as_ref().unwrap_or(n).wrapped(),
                     })
                     .collect();
                 // (The target list's SubPlans, for the relation's other paths too.)
@@ -9562,10 +9643,11 @@ impl Builder<'_, '_> {
             } => {
                 let mut arms = Vec::new();
                 union_arms(p, *all, &mut arms);
-                let app = self.append(&arms);
+                let mut app = self.append(&arms);
                 if *all {
                     return app;
                 }
+                setop_widths(&mut app.node, &setop_types(&arms));
                 let mut n = ExNode {
                     strategy: Some("Hashed"),
                     partial_mode: Some("Simple"),
@@ -9642,7 +9724,8 @@ impl Builder<'_, '_> {
                     best = Some(u);
                     // The Merge Append: each arm in the keys' order already, or sorted.
                     let kids_in: Vec<ExNode> = app.node.children.to_vec();
-                    if kids_in.len() > 1 && app.node.node_type == "Append" && !names.is_empty() {
+                    let unmerged = kids_in.len() == arms.len() && setop_unmerged(&types, &kids_in.iter().collect::<Vec<_>>());
+                    if kids_in.len() > 1 && app.node.node_type == "Append" && !names.is_empty() && !unmerged {
                         let mut kids = Vec::new();
                         let (mut startup, mut total, mut rows) = (0.0, 0.0, 0.0);
                         for k in kids_in {
@@ -9804,7 +9887,7 @@ impl Builder<'_, '_> {
                     sn.disabled = !g.sort;
                     sn.key = Some(key);
                     if b.o.verbose {
-                        sn.output = c.node.output.clone();
+                        sn.output = b.above_arm(c);
                     }
                     sn.order = names;
                     sn.children.push(c.node.clone().child("Outer"));
@@ -9821,7 +9904,12 @@ impl Builder<'_, '_> {
                     + sr.total_cost
                     + costs::CPU_OPERATOR_COST * (sl.rows + sr.rows) * ncols
                     + costs::CPU_OPERATOR_COST * n.rows;
-                so.order = sl.order.clone();
+                // (Its rows come in its inputs' order; an ORDER BY on its columns reads that
+                // order where the sort keys are the plain columns: `setop_unmerged`.)
+                so.order = match setop_unmerged(&types, &[&l.node, &r.node]) {
+                    true => Vec::new(),
+                    false => sl.order.clone(),
+                };
                 so.unique_keys = Some((0..l.exported.len()).collect());
                 so.children.push(sl.child("Outer"));
                 so.children.push(sr.child("Inner"));
@@ -11691,6 +11779,19 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// What a Sort over a set operation's arm returns, VERBOSE: the arm's own list, but a
+    /// converted arm's values as the nodes above its Subquery Scan name them, with their
+    /// conversions (`(("*SELECT* 1".e)::integer)`: the scan's own list hides them).
+    fn above_arm(&self, c: &Built) -> Vec<String> {
+        let converted = c.node.node_type == "Subquery Scan"
+            && c.node.title.starts_with("Subquery Scan on \"*SELECT* ")
+            && c.exported.len() == c.node.output.len();
+        match converted {
+            true => c.exported.iter().map(|k| self.pick(k, Cx::Output)).collect(),
+            false => c.node.output.clone(),
+        }
+    }
+
     /// A UNION under an ORDER BY: hashed then sorted, or (when cheaper) each arm sorted,
     /// merged and made unique (generate_union_paths).
     fn sorted_union(&mut self, input: &Arc<Plan>, keys: &[SortKey]) -> Built {
@@ -11712,6 +11813,7 @@ impl Builder<'_, '_> {
             app.children.push(b.node.clone().child("Member"));
         }
         app.total_cost += app.rows * costs::CPU_TUPLE_COST * 0.5;
+        setop_widths(&mut app, &setop_types(&arms));
         let mut agg = ExNode {
             strategy: Some("Hashed"),
             partial_mode: Some("Simple"),
@@ -11719,6 +11821,9 @@ impl Builder<'_, '_> {
         };
         agg.title = "HashAggregate".into();
         agg.key = Some(addr(input));
+        if self.o.verbose {
+            agg.output = exported.iter().map(|k| self.pick(k, Cx::Output)).collect();
+        }
         let gkeys = exported.iter().map(|k| self.pick(k, Cx::Upper)).collect();
         agg.details.push(Detail::List("Group Key", gkeys));
         agg.details.push(Detail::HashAggInfo(0));
@@ -11726,13 +11831,19 @@ impl Builder<'_, '_> {
         agg.width = app.width;
         agg.startup_cost = app.total_cost + app.rows * costs::CPU_OPERATOR_COST * ncols as f64;
         agg.total_cost = agg.startup_cost + agg.rows * costs::CPU_TUPLE_COST;
+        // (Past work_mem its table spills, as the union's alone: what a LIMIT's bounded Sort
+        // over it starts from.)
+        let g = crate::sql::paths::Gucs::read(self.ctx);
+        let (spill_startup, spill_total, parts) = g.hashagg_spill(app.rows, app.width, agg.rows, 0, 0.0);
+        plan_partitions(&mut agg.details, parts);
+        agg.startup_cost += spill_startup;
+        agg.total_cost += spill_total;
         let list: Vec<String> = keys
             .iter()
             .map(|k| self.show(&k.expr, &exported, Cx::Upper) + &sort_suffix(k))
             .collect();
         let mut hs = ExNode::new("Sort");
         self.sort_costs(&mut hs, &agg);
-        let g = crate::sql::paths::Gucs::read(self.ctx);
         let types = crate::sql::paths::analyzejoins::col_types(arms[0]);
         let can_hash = all_hashable(self.ctx, &types);
         agg.disabled = !g.hashagg;
@@ -11741,7 +11852,11 @@ impl Builder<'_, '_> {
         hs.details.push(Detail::SortInfo);
         hs.order = list.clone();
         hs.children.push(agg.child("Outer"));
-        let mut best = hs;
+        // (The union's two sorted paths, each bare and as the ORDER BY has it: sorted again
+        // when the union's columns don't lead it.)
+        let mut sorted_whole: Option<(ExNode, ExNode)> = None;
+        let mut merged: Option<(ExNode, ExNode)> = None;
+        let mut led = true;
         // Or a Unique over the Append sorted on the columns (then sorted for the ORDER BY
         // when that isn't its order).
         if types.iter().all(setop_sortable) && ncols > 0 {
@@ -11769,27 +11884,27 @@ impl Builder<'_, '_> {
             u.total_cost = us.total_cost + costs::CPU_OPERATOR_COST * ncols as f64 * us.rows;
             u.order = names.clone();
             u.children.push(us.child("Outer"));
-            let top = if names.len() >= list.len() && names[..list.len()] == list[..] {
-                u
+            led = names.len() >= list.len() && names[..list.len()] == list[..];
+            let top = if led {
+                u.clone()
             } else {
                 let mut ts = ExNode::new("Sort");
                 ts.details.push(Detail::List("Sort Key", list.clone()));
                 ts.details.push(Detail::SortInfo);
                 self.sort_costs(&mut ts, &u);
                 ts.order = list.clone();
-                ts.children.push(u.child("Outer"));
+                ts.children.push(u.clone().child("Outer"));
                 ts
             };
-            if !can_hash || parallel::cheaper(&top, &best) {
-                best = top;
-            }
+            sorted_whole = Some((u, top));
         }
         // Sorted: each arm sorted, merged, made unique, in the columns' order (then sorted
         // for the ORDER BY when they don't lead it). Never in the ORDER BY's own order: the
         // union's pathkeys are its columns ascending, in the select list's order
         // (generate_union_paths: make_pathkeys_for_sortclauses of its group list), so
         // `ORDER BY 2, 1` and `ORDER BY 1 DESC` sort above the hashed form.
-        if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 {
+        let unmerged = setop_unmerged(&types, &built.iter().map(|b| &b.node).collect::<Vec<_>>());
+        if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 && !unmerged {
             let mut kids = Vec::new();
             let (mut startup, mut run, mut rows) = (0.0, 0.0, 0.0);
             let mut arm_list = Vec::new();
@@ -11812,7 +11927,7 @@ impl Builder<'_, '_> {
                 self.sort_costs(&mut sn, &c.node);
                 sn.key = c.node.key;
                 if self.o.verbose {
-                    sn.output = c.node.output.clone();
+                    sn.output = self.above_arm(c);
                 }
                 sn.order = alist.clone();
                 sn.children.push(c.node.clone().child("Outer"));
@@ -11839,7 +11954,7 @@ impl Builder<'_, '_> {
                 ma_startup + run + rows * cmp * logn + costs::CPU_TUPLE_COST * 0.5 * rows;
             let u_total = ma_total + costs::CPU_OPERATOR_COST * ncols as f64 * rows;
             {
-                let width = kids.iter().map(|k| k.width).max().unwrap_or(0);
+                let width = app.width;
                 let mut ma = ExNode::new("Merge Append");
                 ma.key = Some(addr(input) + 1);
                 let names: Vec<String> =
@@ -11863,6 +11978,7 @@ impl Builder<'_, '_> {
                 u.order = names.clone();
                 u.unique_keys = Some((0..ncols).collect());
                 u.children.push(ma.child("Outer"));
+                let bare = u.clone();
                 let u = {
                     let common = list.iter().zip(&names).take_while(|(a, b)| a == b).count();
                     if common == list.len() {
@@ -11894,12 +12010,76 @@ impl Builder<'_, '_> {
                         ts
                     }
                 };
-                // (In the same order: add_path keeps the one that dominates, fuzzily.)
-                if parallel::dominates(&u, &best) {
-                    return Built::passthrough(u, exported);
+                merged = Some((bare, u));
+            }
+        }
+        // The statement's path, and the others as its alternatives (`ExNode::alt`), for a
+        // LIMIT above to weigh: its bounded Sort over the hashed form may start sooner than
+        // the sorted ones (Limit -> Sort -> HashAggregate).
+        let mut others: Vec<ExNode> = Vec::new();
+        let mut best = hs;
+        // (add_path between the union's two sorted paths, in one order: the one fuzzily no
+        // cheaper in total and no sooner to start than the other isn't kept, for a LIMIT
+        // either.)
+        let (keep_whole, keep_merged) = match (&sorted_whole, &merged) {
+            (Some((sb, _)), Some((mb, _))) => {
+                let keep_merged = !parallel::outdone(mb, sb);
+                (!parallel::outdone(sb, mb) || !keep_merged, keep_merged)
+            }
+            _ => (true, true),
+        };
+        if led {
+            // (The union's paths are in the ORDER BY's order as they are: the Append sorted
+            // when it costs less than hashing and sorting; the arms merged when that
+            // dominates what was kept, fuzzily, as add_path between paths in one order.)
+            let mut best_is_whole = false;
+            if let Some((_, top)) = sorted_whole {
+                if !can_hash || parallel::cheaper(&top, &best) {
+                    let hashed = std::mem::replace(&mut best, top);
+                    best_is_whole = true;
+                    if can_hash {
+                        others.push(hashed);
+                    }
+                } else if keep_whole {
+                    others.push(top);
+                }
+            }
+            if let Some((_, top)) = merged {
+                if parallel::dominates(&top, &best) {
+                    let old = std::mem::replace(&mut best, top);
+                    if !best_is_whole || keep_whole {
+                        others.insert(0, old);
+                    }
+                } else if keep_merged {
+                    others.push(top);
+                }
+            }
+        } else {
+            // (Sorted again above: the union keeps one of its two sorted paths, the one that
+            // dominates fuzzily (the arms merged start sooner), before the ORDER BY's Sort is
+            // put over it; that one against hashing and sorting.)
+            let kept = match (sorted_whole, merged) {
+                (Some((sb, st)), Some((mb, mt))) => Some(if parallel::dominates(&mb, &sb) { mt } else { st }),
+                (Some((_, t)), None) | (None, Some((_, t))) => Some(t),
+                (None, None) => None,
+            };
+            if let Some(top) = kept {
+                if !can_hash || parallel::cheaper(&top, &best) {
+                    let hashed = std::mem::replace(&mut best, top);
+                    if can_hash {
+                        others.push(hashed);
+                    }
+                } else {
+                    others.push(top);
                 }
             }
         }
+        let mut chain: Option<Box<ExNode>> = None;
+        for mut o in others.into_iter().rev() {
+            o.alt = chain;
+            chain = Some(Box::new(o));
+        }
+        best.alt = chain;
         Built::passthrough(best, exported)
     }
 
@@ -20049,6 +20229,9 @@ struct Render<'r> {
     /// A nested loop's inner Materialize about to be shown: the outer rows, each a rescan
     /// of it (its input read once).
     mat_loops: Option<u64>,
+    /// A Parallel Hash Join's inner side about to be shown: whether a participant read its
+    /// outer side, probing a batch of the shared table (`children_of`).
+    probed: bool,
     /// The hash join settings (a Hash's batches).
     jg: super::joins::JoinGucs,
     /// track_io_timing: buffer usage comes with its I/O times.
@@ -20123,9 +20306,18 @@ impl Render<'_> {
             if inner {
                 self.procs = 1;
             }
+            // (A Parallel Hash's memory is measured as a participant leaves a batch it probed,
+            // ExecHashTableDetachBatch: an empty table that ExecHashJoin's parallel branch quits
+            // on without its outer side, not filling it, measured none.)
+            if n.node_type == "Hash Join" && n.parallel_aware && i == n.initplans.len() + 1 {
+                self.probed = n.children.first().is_none_or(|o| {
+                    (o.key.is_none() && o.counted_at.is_none()) || self.stats(o.counted_at).or_else(|| self.stats(o.key)).is_some()
+                });
+            }
             f(self, c);
             self.procs = procs;
             self.mat_loops = None;
+            self.probed = true;
         }
     }
 
@@ -20619,6 +20811,7 @@ impl Render<'_> {
                             .map(|b| crate::exec::hashjoin::parallel_memory_kb(b, nb, nb0 as u64, nbatch, builders))
                     });
                     let kb = tuples.unwrap_or_else(|| self.memory_kb(n, 9));
+                    let kb = if n.parallel_aware && !self.probed { 0 } else { kb };
                     (nb, nb0 as u64, nbatch, nbatch0 as u64, kb)
                     };
                     if text {
@@ -23162,6 +23355,7 @@ pub fn explain(
         w: Writer::new(o.format),
         procs: 1,
         mat_loops: None,
+        probed: true,
         leader: crate::sql::paths::parallel::ParCfg::read(ctx).leader,
         jg: super::joins::JoinGucs::read(ctx),
         io_timing: ctx.sess.settings.borrow().get_raw("track_io_timing").is_some_and(|v| v == "on" || v == "true"),

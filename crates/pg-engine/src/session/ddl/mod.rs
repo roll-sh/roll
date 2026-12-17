@@ -247,6 +247,22 @@ pub fn ctas_rel_exists(ctx: &ExecCtx, s: &pb::CreateTableAsStmt) -> Result<bool>
     Ok(true)
 }
 
+/// Relations a statement's session holds beyond its transactions (`Ddl::session_locks`),
+/// released as this drops.
+pub(super) struct SessionLocks {
+    db: Arc<crate::txn::Database>,
+    owner: u64,
+    keys: Vec<(Vec<u8>, crate::txn::locks::LockMode)>,
+}
+
+impl Drop for SessionLocks {
+    fn drop(&mut self) {
+        for (k, m) in self.keys.drain(..) {
+            self.db.locks.release(&k, self.owner, m);
+        }
+    }
+}
+
 pub(crate) struct Ddl<'c, 'a> {
     pub ctx: &'c ExecCtx<'a>,
     /// LOCK TABLE ... NOWAIT: the relation locks it takes don't wait.
@@ -567,9 +583,59 @@ impl<'c, 'a> Ddl<'c, 'a> {
     }
 
     /// Start over from the transaction's catalog as it is now.
+    /// The session locks a statement of several transactions takes (LockRelationIdForSession:
+    /// DefineIndex's, ReindexRelationConcurrently's, DETACH PARTITION CONCURRENTLY's): each of
+    /// `rels` (an oid and a lockdefs.h mode) locked by the session's own lock owner, which this
+    /// session's transactions don't conflict with and the commits between them don't release,
+    /// so another session's DROP, ALTER or concurrent build waits for the statement, not for
+    /// one of its transactions. Released when the guard drops (the statement's end, or its
+    /// error).
+    pub(super) fn session_locks(&self, rels: &[(u32, i32)]) -> Result<SessionLocks> {
+        let sess = self.ctx.sess;
+        let mut held = SessionLocks { db: sess.db.clone(), owner: sess.lock_owner, keys: Vec::new() };
+        for &(oid, mode) in rels {
+            let Some(m) = crate::txn::locks::LockMode::from_number(mode) else { continue };
+            let key = crate::txn::locks::relation_key_bytes(sess.db.oid, oid);
+            let name = crate::sql::binder::perms::rel_word(&sess.db.catalog(), oid).1;
+            {
+                let t = self.ctx.txn.borrow();
+                let w = t.waits(crate::txn::locks::WaitPolicy::Block);
+                sess.db.locks.acquire(&key, held.owner, held.owner, m, &w, &|| format!("relation \"{name}\""))?;
+            }
+            held.keys.push((key.to_vec(), m));
+        }
+        Ok(held)
+    }
+
     pub(super) fn reload_catalog(&mut self) {
         self.base = self.ctx.catalog();
         self.cat = (*self.base).clone();
+    }
+
+    /// The next of a statement's own transactions (DefineIndex's and
+    /// ReindexRelationConcurrently's, as DETACH PARTITION CONCURRENTLY's): this command's
+    /// catalog saved, the transaction committed and a new one begun, `relock`'s relations
+    /// locked again (an oid and a lockdefs.h mode each, as the session locks PostgreSQL takes
+    /// hold them across the transactions: one that is gone meanwhile isn't), and the catalog
+    /// read afresh. The commit's timestamp. A relation dropped meanwhile is the caller's to
+    /// find: it is no longer in `self.cat`.
+    pub(super) fn next_phase(&mut self, relock: &[(u32, i32)]) -> Result<u64> {
+        // (Held across the commit by the session itself, `session_locks`: the caller keeps
+        // them for the whole statement.)
+        self.save()?;
+        let ts = crate::session::end_txn_midway(self.ctx, true, false)?.unwrap_or(0);
+        self.reload_catalog();
+        for &(oid, mode) in relock {
+            let exists = {
+                let cat = self.ctx.sess.db.catalog();
+                cat.index_table(oid).is_some() || cat.indexes.contains_key(&oid)
+            };
+            if exists {
+                self.lock_relation_oid(oid, mode)?;
+            }
+        }
+        self.reload_catalog();
+        Ok(ts)
     }
 
     /// After running user code that may itself run DDL (a function a partition bound

@@ -11212,6 +11212,111 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## CREATE INDEX CONCURRENTLY in its transactions: built once, validated, no snapshot planning around it (agent 351)
+
+CREATE INDEX CONCURRENTLY was one transaction:
+- it checked the build first (`index_build_error`), then built;
+- it waited for the writers before the commit, and for the older snapshots after it.
+
+Its entries were all versions of its commit. A transaction whose snapshot predated that commit read none of them, so the planner left the index out for it (`IndexSince`). 18.6 waits for every such snapshot before it makes the index valid.
+
+Now the statement is roll's own form of DefineIndex's transactions, each begun by `Ddl::next_phase`. That helper saves, commits midway (`end_txn_midway`), relocks and reloads the catalog, as DETACH PARTITION CONCURRENTLY already did. The transactions (`Ddl::create_index_phases`):
+1. **The index goes in INVALID and not ready, and commits.** A failure from here on leaves it so, as 18.6 does.
+2. **WaitForLockers (ShareLock); the build.** It runs once, and it is the check. The index is made ready, and it commits (C1).
+3. **WaitForLockers again; `validate_index`; WaitForOlderSnapshots; valid.**
+   - `validate_index` gives an entry to each row the build's snapshot didn't see: rows written by transactions that began before the index was ready. A unique index checks each key as an insertion does (`dml::validate_entry`).
+   - It runs only when a version of the table's rows was committed after the build's snapshot (`Store::changed_since`, which never misses one); otherwise no row can lack an entry.
+   - WaitForOlderSnapshots waits for every snapshot older than this transaction's. After C1, no planner can leave the index out.
+
+**Session locks.** `Ddl::session_locks` holds the table and the index (ShareUpdateExclusive) across the transactions. It uses the session's own lock owner (`SessionState::lock_owner`), which its transactions don't conflict with and its commits don't release. It is released when the statement ends or fails, as LockRelationIdForSession is. `wait_for_lockers` already skips the session's own holds.
+
+**Fixes the phases needed:**
+- **Writers keep up every *ready* index, valid or not** (`binder::dml::bound_indexes_inner`). Roll had treated indisready as indisvalid.
+- **A plain VACUUM is out of others' WaitForOlderSnapshots** (`VacuumProc`, the `safe_ic` set), from before it waits for its table's lock, as PROC_IN_VACUUM is. Before this, a VACUUM queued behind the session lock deadlocked with the build.
+- **pg_stat_progress_create_index covers the whole statement.** Its waits report their phases (1, 3, 6, 7).
+- **The old single transaction's upfront WaitForLockers is gone.** It ran before the index was even committed.
+
+**DETACH PARTITION CONCURRENTLY takes no session lock, as 18.6.** It was checked here, and `roll-detach-session-locks` records it. An ALTER TABLE of the partition that waited behind its first transaction gets in before its second, and finds the detach incomplete.
+
+**Validation skipped only when nothing changed: a rewritten file can't hide a change** (352's note 2).
+No fix and no new test: the code already guarantees it.
+- What `Store::changed_since` (`storage/mod.rs`) reads:
+  - range deletions' ts;
+  - memtables' newest ts, then their keys' ts;
+  - each SST's `SstMeta::commit_ts.unwrap_or(max_ts)`.
+- A file's `max_ts` is never below the ts of a version it holds:
+  - `SstWriter::add_from` / `add_row` / `add_index_entry` / `add_deletion` (`storage/sst.rs`) raise it
+    with each key's ts;
+  - a file with copied blocks takes the copied file's (`SstWriter::adopt`, which `copy_block`
+    requires);
+  - a linked run's is its commit's (`Store::link_run`: `max_ts` and `commit_ts` are the commit ts);
+  - no write lowers a version's ts: `sst::set_ts` sets keys only where a linked run is read, and in
+    `link_run`.
+- A compaction writes each version it keeps under its own ts.
+- A bulk DELETE's rewrite (`storage/rewrite.rs` `write_rows`, put in by `Store::install_rewrites`):
+  - It writes the rows it keeps at version S, its scan's snapshot.
+  - S is no older than any version it replaces (the scan read each row's newest at S), so the files'
+    `max_ts` is S.
+  - The commit's deletions it takes in are rows gone, which need no entry.
+  - Newer versions stay in their own files.
+
+So a version committed after the build's snapshot always leaves `changed_since` true.
+
+**An index the key-format upgrade leaves INVALID is not ready** (352's note 1, `Engine::mark_index`,
+legacy=false). Writers now keep up a ready index, and its entries hold the keys from before the
+format. A bpchar index left INVALID on those keys stays ready, because writers keep it up on them
+(`Catalog::bpchar_legacy_keys`). index_key_format checks both:
+`a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid` (not ready: a row equal under the
+collation goes in) and `bpchar_index_keys_are_upgraded` (ready). The mutant without it fails the first.
+
+**A materialized view's index.** Each transaction finds the table through `index_table` (`Ddl::phase_objects`, and `next_phase`'s relock), because a materialized view's storage isn't in `tables`. cand/a351-57 missed that: its second transaction ended the statement ("table was removed concurrently") and left the index INVALID.
+
+cand/a351-58 (cand/a351-57 with the materialized view fixed), agent 352 reviewing.
+
+**Tests:**
+- **Isolation spec `roll-cic-phases`, from 18.6:**
+  - a row a writer inserts while the build waits after its snapshot is found through the index;
+  - a held older snapshot makes the statement wait;
+  - a timeout while waiting for the writers leaves the index INVALID and not ready; one while waiting for the older snapshot leaves it INVALID and ready;
+  - a VACUUM queued during the build waits for the whole statement, still waiting while an older snapshot holds the statement in its last transaction;
+  - a materialized view's index, built with an older snapshot held.
+- **`roll-detach-session-locks`.**
+- **The upstream specs all match:** multiple-cic, reindex-concurrently (and -toast), index-only-scan, drop-index-concurrently-1, detach-partition-concurrently-1..4, vacuum-concurrent-drop.
+- **crash_bulk `kill_at_each_phase_of_a_concurrent_index_build`:** kill -9 while the statement waits in its second transaction and in its third. Commits are fsynced, so a power cut keeps what a kill keeps. The index is INVALID, not ready / ready, as 18.6 leaves it. REINDEX makes it valid, and DROP INDEX removes it.
+
+**Mutants:** each fails a test.
+- validate skipped (the writer's row, 0 rows);
+- the session locks dropped (the VACUUM gets in at C1);
+- never made ready (the crash test's ready state);
+- WaitForOlderSnapshots skipped (the crash test finds it valid).
+
+**What it costs** (BENCH "CREATE INDEX CONCURRENTLY in its transactions"), user instructions with background work counted, against origin:
+- CREATE INDEX CONCURRENTLY on an int column: -28.8% (2,576 -> 1,835 M).
+- On a text column: -21.0% (3,673 -> 2,903 M).
+- Why: the check pass is gone, and with no writes during the build there is nothing to validate.
+- Against 18.6's instructions: 2.12x / 2.74x -> 1.51x / 2.16x (1.59x against 18.6's median for the
+  int column).
+- Plain CREATE INDEX: level.
+- The write path (`bound_indexes_inner` on every write's binding), on a table with two valid indexes:
+  - single-row INSERT: level, 361.6 -> 360.7 k instructions a statement;
+  - single-row UPDATE: level in the runs no compaction lands in (101 to 112 k a statement both ways).
+- Measured 13:05:54 to 13:29:33 UTC, after train 20261217-130914 ended (13:05:35 UTC); no train ran
+  meanwhile. The figures first given here were taken during trains, and these replace them; they agree
+  within 1%.
+- With rows written during the build, `validate_index` reads the table and looks each row's entry up: about 6,000 instructions a row (1.9 G for 300,000 rows), where 18.6's validate sorts the index's TIDs and merges them with the table (about 190 M here).
+
+**Left:**
+- `validate_index` as a sorted merge of the index's entries and the table's rows, for builds with writes during them (the cost above). Not tried.
+- An ALTER TABLE of the parent that waited behind DETACH CONCURRENTLY's first transaction adds its column, and 18.6's detach then fails with "could not convert row type". Roll's completes. This is DETACH's own gap, on the coordinator's list.
+- A LOCK TABLE in a transaction takes no snapshot in roll. In 18.6 one queued behind a concurrent build deadlocks with its WaitForOlderSnapshots.
+
+**Lines replaced** (for the push guard): `session/ddl/objects.rs` `create_index_inner`'s concurrent build
+(its check of the build and `commit_on_error`, 2026-10-20, `2a71a91a59`; its later phases' waits,
+2026-10-25, `9407d0eef9`) and its upfront WaitForLockers (2026-10-25, `eeece98152`);
+`sql/binder/dml.rs` `bound_indexes_inner`'s filter (agent 352, 2026-12-14, `2e20c8a1af`);
+`session/ddl/partition.rs` `lock_relation_oid`'s visibility (2026-10-25, `1005ab86cb`);
+`engine.rs` `mark_index`'s comment and its `put_index` (agent 352, 2026-12-14, `2e20c8a1af`).
+
 ## A linked run left in L0 goes to L1 as it was once it stands alone there (agent 351)
 
 A commit's linked run (a spilled build's or load's sorted run, `Store::link_run`) goes to L1 at the
@@ -11258,6 +11363,12 @@ statement's background work counted, averages of six:
 
 On the 22: TPC-H's COPY loads now stay in their linked runs' blocks where compaction used to rewrite
 them. That's the likely cause, not profiled. The pass itself runs only when L0 holds a linked run.
+A moved run keeps the run writer's blocks (`SstWriter::create_run`'s `plain_blocks`: 16 KiB, no
+dictionary, no column blocks) until a compaction or a clean close rewrites it. Giving such files the
+bottom level's form in the background is on the coordinator's list as mine, with format 5's cost
+measured first. wire's `big_bytea_values_go_out_in_linear_time` failed once in this candidate's train
+(8.3 against 8); in its profile the install's runs sat inside origin's spread (64 MB: 901-908 ms against
+799-1,339 ms): a load flake.
 
 **Lines replaced** (for the push guard): `storage/mod.rs` `alone_at_bottom`'s `frozen.chain(&view.l0)
 .chain(&view.l1).any(...)` (agent 169, 2026-11-08, `4dffb03de6`); the background loop's chain gains a
@@ -33186,8 +33297,57 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   (build on the join's left when `ParallelHash::inner` is it).
 - **An empty Parallel Hash under EXPLAIN ANALYZE** (agent 361). The outer scan shows `actual rows=0.33 loops=3` and
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
-  a shared table. Repro: the join with `x.c > 100000`, 2 workers.
+  a shared table. Repro: the join with `x.c > 100000`, 2 workers. Done: "An empty Parallel Hash under EXPLAIN ANALYZE: its outer side never executed, its memory 0kB" (agent 360).
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## An empty Parallel Hash under EXPLAIN ANALYZE: its outer side never executed, its memory 0kB (agent 360)
+
+Handed in as `cand/a360-32`, on `066ea0b2c9`. Files `exec/nodes.rs` (`HashJoinNode`) and `sql/explain.rs` (`Render`);
+c33's first half (`wip/a360-c33`) in it. Closes round 34's "Left" item and its entry on the unowned-gaps list (agent
+361's repro). Not measured: no plain query's common path runs a changed line (below).
+
+**What was wrong.** PostgreSQL 18.6's ExecHashJoin reads no outer row before a Parallel Hash's participants build the
+shared table (its `parallel` branch: `hj_FirstOuterTupleSlot = NULL`). With the table empty and no outer row to
+NULL-extend (inner, semi, right, right anti), each participant waits out the build barrier and returns: the outer side
+is `(never executed)`. A Parallel Hash's memory (spacePeak) is set only as a participant leaves a batch it probed
+(ExecHashTableDetachBatch), so that table shows `Memory Usage: 0kB`; a left join probes it and shows its bucket array,
+8kB. roll read the outer side's first row before the build under EXPLAIN ANALYZE (`build_waits`), as serial
+ExecHashJoin does, so the outer side showed `actual rows=0.33 loops=3`; and `parallel_memory_kb` counts the bucket
+array always, 8kB.
+
+**roll's model and 18.6's.** roll runs a Gather's part once and EXPLAIN multiplies the loops below the Gather by its
+processes (`Render::procs`): every participant runs every node. 18.6's participants race: a worker that attaches after
+the build skips the inner side, and one can find no blocks left in a Parallel Seq Scan. On 18.6 under load 7 of 21
+runs showed `loops=2` on the hashed side's scan (once a left join's outer side), at 200,000 and 300,000 hashed rows
+as at 30,000; a hashed anti join's memory varies (2912kB, 2880kB). Those stay roll's model.
+
+**The change.**
+
+- `HashJoinNode::parallel_aware` (c33's): the join is a Parallel Hash Join EXPLAIN shows (`ExecCtx::parallel_hashes`).
+  `build_waits` doesn't read its outer side first, nor do the build's failure arms (`outer_empty_or`): a failed build
+  is the error, the outer side unread, as 18.6's participants build before reading it. Candidate 5's first-call
+  counting then shows the outer side never executed.
+- `Render::probed`, set in `children_of` for a parallel-aware Hash Join's inner side from whether its outer side ran: a
+  Parallel Hash no participant probed shows 0kB.
+
+**Plain queries.** `reads_outer_first` is as before, and so is `step`'s `outer_first`. `parallel_aware` is asked (a) in
+`build_waits` after `ctx.instrumented() || plan_observable(inner)`, so a plain query asks it only when its inner side
+can be seen by itself (a parallel-safe user function, a volatile call), and (b) when the build failed. Those two paths
+change as 18.6 has them: (a) such a Parallel Hash Join builds before reading its outer side, so over an empty outer side
+its inner side runs (it was skipped), and (b) a build's error over an empty outer side is raised (it was swallowed).
+
+**Correctness.**
+
+- *Golden* `a360_parallel_hash_empty`, recorded from 18.6: an inner and a semi join over an empty Parallel Hash (outer
+  side never executed, 0kB), a left join over it (8kB, its outer side read), and the serial Hash Join (the outer side's
+  first row read, 8kB). The parallel plans through `a360_ph_plan`, in EXPLAIN's line order (`WITH ORDINALITY`), with
+  only the Parallel Seq Scans' `rows=`/`loops=` and `Rows Removed by Filter` masked: 21 of 21 runs identical on 18.6.
+  The anti join isn't in it (its memory is the participants' timing).
+- Mutants: m44-1 (`build_waits` reads the outer side first again) fails it: the outer scans ran, 8kB. m44-2 (no 0kB
+  rule) fails it: 8kB.
+- QC_CHECKED=1 on `096b57b5e5` (on `93d3e06d1c`): build, clippy (15 warnings, none new in a changed file), tests 516 in 11
+  binaries, checked 516, regress 51148/51150 (0 newly differing), iso 1647/1648, dump 14609; exec:: lib tests 63.
+  Replayed onto `066ea0b2c9` (agent 361's set operations, `nodes.rs`'s set-operation nodes) unchanged.
 
 ## EXPLAIN ANALYZE shows a node never read as "never executed" (candidate 5) (agent 360)
 
@@ -33722,6 +33882,8 @@ one branch on the scan's first read and a match per range read.
   attach), so neither it nor the anti join's memory can go in a golden. Left: a part's node that never ran shows
   `(never executed)` (an empty shared table's outer side when the join doesn't fill it), an empty shared table shows
   0kB unless filled outer; a golden sized so 18.6 is deterministic (a hashed side all three participants build).
+  Done: "An empty Parallel Hash under EXPLAIN ANALYZE: its outer side never executed, its memory 0kB" (agent 360); no size makes 18.6's Parallel Seq Scans deterministic under load, so the golden masks
+  their figures.
 
 ## A projection moves distinct columns in place in any order (agent 360)
 
@@ -39181,6 +39343,15 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-27`** (plain dist, **r66** on `b144de8c15`; a bitmap recheck's rows made of the columns
+the scan and the quals read, lever 4):
+- TPC-H q05 with format 5 -1.44% and q08 -2.65% (their hash builds' customers of a nation or region,
+  fetched by a bitmap to check its condition): format 5's q05 now -0.17% against format 4 (was +1.14%).
+  Format 4 level (q05 +0.02%; its path unchanged). The 22, point and range reads, the bulk script and
+  TPC-B level (format 5's q13 +0.39%: layout, no bitmap scan in it).
+- **Left in the 22** (format 4 against format 5 on r66): q14 +0.43%, q16 +0.42%; the 22 -11.83%.
+- The default stays off.
+
 **`cand/a356-26`** (plain dist, **r65** on `537f17257a`; a bare count over a modelled heap's displaced
 rows counts them where they lie, lever 3):
 - `count(*)` over agent 362's scout table: format 4 -36.4%, format 5 -38.0%; format 5 now +5.0% against
@@ -39532,6 +39703,78 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## A bitmap recheck's rows made of the columns the scan and its quals read (`cand/a356-27`, agent 356)
+
+`2d2068296e` on `dcf0136e1f`, measured as **r66** (`e4405a9e8f`, the same code but for a debug check) against **h33**
+(`b144de8c15`), plain dist. BENCH "A bitmap recheck's rows made of some columns, cand/a356-27" has every
+cell. Agent 362 reviewed the `scan.rs` hunks. Lever 4 of the flip table (q05).
+
+**Where it was.** Format 5's q05 was +1.14% against format 4, and all of it was one fetch. The plan
+that runs (EXPLAIN with `max_parallel_workers_per_gather = 0`; the parallel EXPLAIN shows customer as a
+parallel seq scan) builds its hash of customers from a nested loop of ASIA's 5 nations into a Bitmap Heap
+Scan on customer (Recheck Cond `c_nationkey = n_nationkey`, 29,672 rows). `bitmap_keys` fetched the
+entries' rows to check the condition with `get_sorted`, whole rows (format 5 makes every column of each:
+`point::make_col_rows` 2.5% of q05), and kept them as the scan's rows (`KeptRows`). q05 reads 2 of
+customer's 8 columns. Call graphs, share of q05: hash build 19.12% (format 4) against 20.58%
+(format 5); its fetch 3.35% against 4.26%.
+
+**What changed** (`exec/scan.rs` only):
+- `run_bitmap` works out the scan's column mask, `read_mask(s, need, proj, ..)`: the columns its
+  readers and its whole (uncut) filter read. It does so in a store writing column blocks, for a scan not
+  returning its rows' keys (`!s.with_key`: UPDATE / DELETE targets in `dml_source`, MERGE's in
+  `bind_merge_inner`, locking levels in `rowmarks.rs`, cursors). `read_mask` gives None for a locked,
+  system-column or out-of-line-storing (`sizing::tracked`) table's scan. It's passed through
+  `bitmap_rows` to `bitmap_keys`.
+- `recheck_cols`: that mask plus the quals' columns, for a resolved fetch (no out-of-line values left
+  for `qual_row`) of ascending keys; the fetch goes through `Txn::get_sorted_snap_cols`. None: whole rows,
+  as before. Format 4 is untouched (a row block's row comes as stored either way).
+- Debug builds:
+  - `ScanNode::kept_cols` / `check_kept_cols`: as the first kept row leaves the node (its one way out),
+    the scan's columns then must be among those the rows were made of;
+  - a `debug_assert` that a scan returning its rows' keys never gets a partial mask (its `need` is None
+    today: the DML nodes open their source with `nodes::open`; defence in depth).
+- Test counter `RECHECK_COLS`.
+
+**Tests.**
+- `parallel_scan::bitmap_rechecks_over_column_blocks_match`, both formats: a table flushed and compacted,
+  a bitmap's rows (alone, and as a nested loop's inner side) against a sequential scan; `RECHECK_COLS`
+  rose with the switch on; a bitmap-found UPDATE, then the whole table against a sequential read's
+  expectation.
+- Golden `a356_bitmap_recheck_cols`, recorded from PostgreSQL 18.6, `CHECKPOINT` putting its rows in
+  column blocks with the switch on:
+  - a qual's column no output reads, and output columns no qual reads;
+  - a second filter column, and output including the qual's column;
+  - a BitmapOr over two indexes;
+  - a column stored out of line;
+  - FOR UPDATE / FOR SHARE;
+  - UPDATE / DELETE RETURNING * by a bitmap, then the whole table;
+  - a nested loop's inner bitmap, its column read by nothing else.
+- Mutants, switch on:
+  - (a) the scan's columns dropped from the mask: fails both;
+  - (b) the quals' columns dropped: equivalent. `run_bitmap`'s cut removes from `s.filter` exactly the
+    conjuncts the bitmap checked, so the filter carries the recheck condition and `read_mask` marks its
+    columns; `qneed` is the guard for a qual not in the filter;
+  - (c) `!s.with_key` dropped: equivalent. A DML target's `need` is None, so `read_mask` gives None; the
+    golden's UPDATE / DELETE and the table after them match. The `debug_assert` above stands for a future
+    caller passing one.
+- `qc45`: CHECKED, both debug checks run over parallel_scan and the whole golden suite with
+  `ROLL_COLBLOCKS=1` (pass 2).
+
+**Measured** (user instructions):
+- Format 5: q05 -1.44% (1,800.7 -> 1,774.9 M), q08 -2.65%. Format 5's q05 against format 4 now -0.17%
+  (was +1.14%). Call graph after: hash build 19.24% (format 4's 19.12%), its fetch
+  (`get_sorted_snap_cols`) 2.93%, `make_col_rows` 1.14%.
+- Format 4: the 22 +0.012% (q05 +0.02%). Its path is unchanged.
+- Format 5's q13 +0.39% is layout: its plan runs no bitmap scan (a hash join of a seq scan on orders and
+  an index-only scan on customer_pkey). Of the binary's 43,205 symbols only `ScanNode::begin`
+  (`run_bitmap` inlined: +305 bytes) and `bitmap_keys` (+371) change size; `begin` runs once per scan.
+  `run_bitmap` is left inlined (the coordinator's call; point selects -0.48%).
+- Point selects -0.48%, range reads ±0.05%, TPC-B level within its plan-mix spread; the bulk script within ±0.4% in both formats (CREATE INDEX +0.36 / +0.37%, inside its own spread).
+
+**Left:**
+- Format 5's other losses in the 22: q14 +0.43%, q16 +0.42%.
+- The default stays off.
 
 ## A bare count over a modelled heap's displaced rows counts them where they lie (`cand/a356-26`, agent 356)
 

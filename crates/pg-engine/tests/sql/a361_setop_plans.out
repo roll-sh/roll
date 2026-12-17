@@ -1,0 +1,460 @@
+> CREATE TABLE a361t_a (id int, c char(4), n numeric, t text, n2 numeric(10,2), v varchar(8), e int2) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a361t_b (id int, c char(4), n numeric, t text, n2 numeric(12,2), v varchar(8), e int2) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361t_a SELECT g, 'x' || (g % 5), (g % 7) + CASE g % 3 WHEN 0 THEN 0.0 WHEN 1 THEN 0.00 ELSE 0.000 END, 't' || g % 11, g % 7, 'v' || g % 9, g % 7 FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> INSERT INTO a361t_b SELECT g, 'x' || (g % 6), (g % 9) + CASE g % 3 WHEN 0 THEN 0.000 WHEN 1 THEN 0.0 ELSE 0.00 END, 't' || g % 13, g % 9, 'v' || g % 8, g % 9 FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> ANALYZE a361t_a
+-- ANALYZE
+
+> ANALYZE a361t_b
+-- ANALYZE
+
+> CREATE TYPE a361t_pair AS (a int, b numeric)
+-- CREATE TYPE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT n FROM a361t_a UNION SELECT n FROM a361t_b
+QUERY PLAN:text
+HashAggregate  (cost=124.50..174.50 rows=5000 width=32)
+  Group Key: a361t_a.n
+  ->  Append  (cost=0.00..112.00 rows=5000 width=32)
+        ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+        ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT t, c FROM a361t_a UNION SELECT t, c FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique  (cost=369.93..457.43 rows=5000 width=52)
+  ->  Merge Append  (cost=369.93..432.43 rows=5000 width=52)
+        Sort Key: a361t_a.t, a361t_a.c
+        ->  Sort  (cost=144.66..149.66 rows=2000 width=8)
+              Sort Key: a361t_a.t, a361t_a.c
+              ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=8)
+        ->  Sort  (cost=225.26..232.76 rows=3000 width=8)
+              Sort Key: a361t_b.t, a361t_b.c
+              ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique  (cost=369.93..444.93 rows=5000 width=4)
+  ->  Merge Append  (cost=369.93..432.43 rows=5000 width=4)
+        Sort Key: a361t_a.id
+        ->  Sort  (cost=144.66..149.66 rows=2000 width=4)
+              Sort Key: a361t_a.id
+              ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+        ->  Sort  (cost=225.26..232.76 rows=3000 width=4)
+              Sort Key: a361t_b.id
+              ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT n2 FROM a361t_a UNION SELECT n2 FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique  (cost=369.93..444.93 rows=5000 width=32)
+  ->  Merge Append  (cost=369.93..432.43 rows=5000 width=32)
+        Sort Key: a361t_a.n2
+        ->  Sort  (cost=144.66..149.66 rows=2000 width=4)
+              Sort Key: a361t_a.n2
+              ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+        ->  Sort  (cost=225.26..232.76 rows=3000 width=4)
+              Sort Key: a361t_b.n2
+              ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT n2 FROM a361t_a UNION SELECT n2 FROM a361t_a ORDER BY 1
+QUERY PLAN:text
+Unique  (cost=289.33..349.33 rows=4000 width=16)
+  ->  Merge Append  (cost=289.33..339.33 rows=4000 width=16)
+        Sort Key: a361t_a.n2
+        ->  Sort  (cost=144.66..149.66 rows=2000 width=4)
+              Sort Key: a361t_a.n2
+              ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+        ->  Sort  (cost=144.66..149.66 rows=2000 width=4)
+              Sort Key: a361t_a_1.n2
+              ->  Seq Scan on a361t_a a361t_a_1  (cost=0.00..35.00 rows=2000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT n, count(*) FROM (SELECT n FROM a361t_a UNION SELECT n FROM a361t_b) s GROUP BY n
+QUERY PLAN:text
+HashAggregate  (cost=199.50..201.50 rows=200 width=40)
+  Group Key: a361t_a.n
+  ->  HashAggregate  (cost=124.50..174.50 rows=5000 width=32)
+        Group Key: a361t_a.n
+        ->  Append  (cost=0.00..112.00 rows=5000 width=32)
+              ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+              ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1 LIMIT 3
+QUERY PLAN:text
+Limit  (cost=239.12..239.13 rows=3 width=4)
+  ->  Sort  (cost=239.12..251.62 rows=5000 width=4)
+        Sort Key: a361t_a.id
+        ->  HashAggregate  (cost=124.50..174.50 rows=5000 width=4)
+              Group Key: a361t_a.id
+              ->  Append  (cost=0.00..112.00 rows=5000 width=4)
+                    ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+                    ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> SELECT id FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1 LIMIT 3
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1 LIMIT 2000
+QUERY PLAN:text
+Limit  (cost=369.93..399.93 rows=2000 width=4)
+  ->  Unique  (cost=369.93..444.93 rows=5000 width=4)
+        ->  Merge Append  (cost=369.93..432.43 rows=5000 width=4)
+              Sort Key: a361t_a.id
+              ->  Sort  (cost=144.66..149.66 rows=2000 width=4)
+                    Sort Key: a361t_a.id
+                    ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+              ->  Sort  (cost=225.26..232.76 rows=3000 width=4)
+                    Sort Key: a361t_b.id
+                    ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT n FROM (SELECT n FROM a361t_a UNION SELECT n FROM a361t_b) s ORDER BY 1 LIMIT 3
+QUERY PLAN:text
+Limit  (cost=239.12..239.13 rows=3 width=32)
+  ->  Sort  (cost=239.12..251.62 rows=5000 width=32)
+        Sort Key: a361t_a.n
+        ->  HashAggregate  (cost=124.50..174.50 rows=5000 width=32)
+              Group Key: a361t_a.n
+              ->  Append  (cost=0.00..112.00 rows=5000 width=32)
+                    ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+                    ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> SELECT n FROM (SELECT n FROM a361t_a UNION SELECT n FROM a361t_b) s ORDER BY 1 LIMIT 3
+n:numeric
+0.00
+1.00
+2.000
+-- SELECT 3
+
+> EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b LIMIT 3
+QUERY PLAN:text
+Limit  (cost=124.50..124.53 rows=3 width=4)
+  ->  HashAggregate  (cost=124.50..174.50 rows=5000 width=4)
+        Group Key: a361t_a.id
+        ->  Append  (cost=0.00..112.00 rows=5000 width=4)
+              ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+              ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1 OFFSET 5
+QUERY PLAN:text
+Limit  (cost=370.00..444.93 rows=4995 width=4)
+  ->  Unique  (cost=369.93..444.93 rows=5000 width=4)
+        ->  Merge Append  (cost=369.93..432.43 rows=5000 width=4)
+              Sort Key: a361t_a.id
+              ->  Sort  (cost=144.66..149.66 rows=2000 width=4)
+                    Sort Key: a361t_a.id
+                    ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+              ->  Sort  (cost=225.26..232.76 rows=3000 width=4)
+                    Sort Key: a361t_b.id
+                    ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1 LIMIT 3
+QUERY PLAN:text
+Limit  (cost=411.93..411.97 rows=3 width=4)
+  ->  Unique  (cost=411.93..486.93 rows=5000 width=4)
+        ->  Merge Append  (cost=411.93..474.43 rows=5000 width=4)
+              Sort Key: a361t_a.id
+              ->  Sort  (cost=144.66..149.66 rows=2000 width=4)
+                    Sort Key: a361t_a.id
+                    ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+              ->  Sort  (cost=267.26..274.76 rows=3000 width=4)
+                    Sort Key: a361t_b.id
+                    ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT id, t FROM a361t_a UNION SELECT id, t FROM a361t_b ORDER BY 1, 2 LIMIT 3
+QUERY PLAN:text
+Limit  (cost=411.93..411.98 rows=3 width=36)
+  ->  Unique  (cost=411.93..499.43 rows=5000 width=36)
+        ->  Merge Append  (cost=411.93..474.43 rows=5000 width=36)
+              Sort Key: a361t_a.id, a361t_a.t
+              ->  Sort  (cost=144.66..149.66 rows=2000 width=7)
+                    Sort Key: a361t_a.id, a361t_a.t
+                    ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=7)
+              ->  Sort  (cost=267.26..274.76 rows=3000 width=7)
+                    Sort Key: a361t_b.id, a361t_b.t
+                    ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=7)
+-- EXPLAIN
+
+> RESET work_mem
+-- RESET
+
+> EXPLAIN SELECT n, n + 1 AS m FROM (SELECT n FROM a361t_a UNION SELECT n FROM a361t_b) s
+QUERY PLAN:text
+Subquery Scan on s  (cost=124.50..187.00 rows=5000 width=64)
+  ->  HashAggregate  (cost=124.50..174.50 rows=5000 width=32)
+        Group Key: a361t_a.n
+        ->  Append  (cost=0.00..112.00 rows=5000 width=32)
+              ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=4)
+              ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT id, b + 1 FROM (SELECT id, id % 7 AS b FROM a361t_a UNION SELECT id % 5, id % 6 FROM a361t_b) s
+QUERY PLAN:text
+Subquery Scan on s  (cost=157.00..219.50 rows=5000 width=8)
+  ->  HashAggregate  (cost=157.00..207.00 rows=5000 width=8)
+        Group Key: a361t_a.id, ((a361t_a.id % 7))
+        ->  Append  (cost=0.00..132.00 rows=5000 width=8)
+              ->  Seq Scan on a361t_a  (cost=0.00..40.00 rows=2000 width=8)
+              ->  Seq Scan on a361t_b  (cost=0.00..67.00 rows=3000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT b, id FROM (SELECT id, id % 7 AS b FROM a361t_a UNION SELECT id % 5, id % 6 FROM a361t_b) s
+QUERY PLAN:text
+Subquery Scan on s  (cost=157.00..257.00 rows=5000 width=8)
+  ->  HashAggregate  (cost=157.00..207.00 rows=5000 width=8)
+        Group Key: a361t_a.id, ((a361t_a.id % 7))
+        ->  Append  (cost=0.00..132.00 rows=5000 width=8)
+              ->  Seq Scan on a361t_a  (cost=0.00..40.00 rows=2000 width=8)
+              ->  Seq Scan on a361t_b  (cost=0.00..67.00 rows=3000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT id, b + 1 FROM (SELECT id, id % 7 AS b FROM a361t_a UNION SELECT id % 5, id % 6 FROM a361t_b) s ORDER BY 1
+QUERY PLAN:text
+Subquery Scan on s  (cost=389.93..489.93 rows=5000 width=8)
+  ->  Unique  (cost=389.93..477.43 rows=5000 width=8)
+        ->  Merge Append  (cost=389.93..452.43 rows=5000 width=8)
+              Sort Key: a361t_a.id, ((a361t_a.id % 7))
+              ->  Sort  (cost=149.66..154.66 rows=2000 width=8)
+                    Sort Key: a361t_a.id, ((a361t_a.id % 7))
+                    ->  Seq Scan on a361t_a  (cost=0.00..40.00 rows=2000 width=8)
+              ->  Sort  (cost=240.26..247.76 rows=3000 width=8)
+                    Sort Key: ((a361t_b.id % 5)), ((a361t_b.id % 6))
+                    ->  Seq Scan on a361t_b  (cost=0.00..67.00 rows=3000 width=8)
+-- EXPLAIN
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN SELECT id, n FROM a361t_a UNION SELECT id, n FROM a361t_b ORDER BY 1 DESC
+QUERY PLAN:text
+Sort  (cost=764.62..777.12 rows=5000 width=36)
+  Sort Key: a361t_a.id DESC
+  ->  Unique  (cost=369.93..457.43 rows=5000 width=36)
+        ->  Merge Append  (cost=369.93..432.43 rows=5000 width=36)
+              Sort Key: a361t_a.id, a361t_a.n
+              ->  Sort  (cost=144.66..149.66 rows=2000 width=8)
+                    Sort Key: a361t_a.id, a361t_a.n
+                    ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=8)
+              ->  Sort  (cost=225.26..232.76 rows=3000 width=8)
+                    Sort Key: a361t_b.id, a361t_b.n
+                    ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT id, n FROM a361t_a UNION SELECT id, n FROM a361t_b ORDER BY 2
+QUERY PLAN:text
+Sort  (cost=764.62..777.12 rows=5000 width=36)
+  Sort Key: a361t_a.n
+  ->  Unique  (cost=369.93..457.43 rows=5000 width=36)
+        ->  Merge Append  (cost=369.93..432.43 rows=5000 width=36)
+              Sort Key: a361t_a.id, a361t_a.n
+              ->  Sort  (cost=144.66..149.66 rows=2000 width=8)
+                    Sort Key: a361t_a.id, a361t_a.n
+                    ->  Seq Scan on a361t_a  (cost=0.00..35.00 rows=2000 width=8)
+              ->  Sort  (cost=225.26..232.76 rows=3000 width=8)
+                    Sort Key: a361t_b.id, a361t_b.n
+                    ->  Seq Scan on a361t_b  (cost=0.00..52.00 rows=3000 width=8)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT v FROM a361t_a UNION SELECT v FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361t_a.v
+        ->  Append
+              ->  Seq Scan on a361t_a
+              ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT v FROM a361t_a INTERSECT SELECT v FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a361t_b.v
+  ->  SetOp Intersect
+        ->  Sort
+              Sort Key: a361t_b.v
+              ->  Seq Scan on a361t_b
+        ->  Sort
+              Sort Key: a361t_a.v
+              ->  Seq Scan on a361t_a
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT t, v FROM a361t_a UNION SELECT t, v FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361t_a.t, a361t_a.v
+        ->  Append
+              ->  Seq Scan on a361t_a
+              ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT c FROM a361t_a UNION SELECT c FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361t_a.c
+        ->  Sort
+              Sort Key: a361t_a.c
+              ->  Seq Scan on a361t_a
+        ->  Sort
+              Sort Key: a361t_b.c
+              ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT c FROM a361t_a INTERSECT SELECT c FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+SetOp Intersect
+  ->  Sort
+        Sort Key: a361t_a.c
+        ->  Seq Scan on a361t_a
+  ->  Sort
+        Sort Key: a361t_b.c
+        ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT ROW(id % 50, n)::a361t_pair AS p FROM a361t_a UNION SELECT ROW(id % 50, n)::a361t_pair FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: (ROW((a361t_a.id % 50), a361t_a.n)::a361t_pair)
+        ->  Append
+              ->  Seq Scan on a361t_a
+              ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT ROW(id % 50, n)::a361t_pair AS p FROM a361t_a INTERSECT SELECT ROW(id % 50, n)::a361t_pair FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: (ROW((a361t_a.id % 50), a361t_a.n)::a361t_pair)
+  ->  SetOp Intersect
+        ->  Sort
+              Sort Key: (ROW((a361t_a.id % 50), a361t_a.n)::a361t_pair)
+              ->  Seq Scan on a361t_a
+        ->  Sort
+              Sort Key: (ROW((a361t_b.id % 50), a361t_b.n)::a361t_pair)
+              ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT ROW(id % 50, n) AS p FROM a361t_a UNION SELECT ROW(id % 50, n) FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: (ROW((a361t_a.id % 50), a361t_a.n))
+        ->  Sort
+              Sort Key: (ROW((a361t_a.id % 50), a361t_a.n))
+              ->  Seq Scan on a361t_a
+        ->  Sort
+              Sort Key: (ROW((a361t_b.id % 50), a361t_b.n))
+              ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT e FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: (("*SELECT* 1".e)::integer)
+        ->  Append
+              ->  Subquery Scan on "*SELECT* 1"
+                    ->  Seq Scan on a361t_a
+              ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a361t_a INTERSECT SELECT e FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: (("*SELECT* 2".e)::integer)
+  ->  SetOp Intersect
+        ->  Sort
+              Sort Key: (("*SELECT* 2".e)::integer)
+              ->  Subquery Scan on "*SELECT* 2"
+                    ->  Seq Scan on a361t_b
+        ->  Sort
+              Sort Key: a361t_a.id
+              ->  Seq Scan on a361t_a
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT t FROM a361t_a UNION SELECT v FROM a361t_b ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361t_a.t
+        ->  Append
+              ->  Seq Scan on a361t_a
+              ->  Subquery Scan on "*SELECT* 2"
+                    ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT e FROM a361t_a EXCEPT ALL SELECT id FROM a361t_b
+QUERY PLAN:text
+SetOp Except All
+  Output: (("*SELECT* 1".e)::integer)
+  ->  Sort
+        Output: (("*SELECT* 1".e)::integer)
+        Sort Key: (("*SELECT* 1".e)::integer)
+        ->  Subquery Scan on "*SELECT* 1"
+              Output: "*SELECT* 1".e
+              ->  Seq Scan on public.a361t_a
+                    Output: a361t_a.e
+  ->  Sort
+        Output: a361t_b.id
+        Sort Key: a361t_b.id
+        ->  Seq Scan on public.a361t_b
+              Output: a361t_b.id
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT x FROM (SELECT e FROM a361t_a UNION ALL SELECT id FROM a361t_b) s(x) GROUP BY x ORDER BY x
+QUERY PLAN:text
+Group
+  Group Key: (("*SELECT* 1".e)::integer)
+  ->  Sort
+        Sort Key: (("*SELECT* 1".e)::integer)
+        ->  Append
+              ->  Subquery Scan on "*SELECT* 1"
+                    ->  Seq Scan on a361t_a
+              ->  Seq Scan on a361t_b
+-- EXPLAIN
+
+> SELECT md5(string_agg(p::text, ',')), count(*) FROM (SELECT ROW(id % 50, n)::a361t_pair AS p FROM a361t_a UNION SELECT ROW(id % 50, n)::a361t_pair FROM a361t_b ORDER BY 1) s
+md5:text | count:int8
+3ab51bb36aaea8fcd8c1ad3aa2c16479 | 450
+-- SELECT 1
+
+> SELECT md5(string_agg(p::text, ',')), count(*) FROM (SELECT ROW(id % 50, n) AS p FROM a361t_a UNION SELECT ROW(id % 50, n) FROM a361t_b ORDER BY 1) s
+md5:text | count:int8
+e2aa79556ecd1c2bcf1527823eed6f62 | 450
+-- SELECT 1
+
+> SELECT md5(string_agg(n::text || e, ',')), count(*) FROM (SELECT n, e FROM a361t_a UNION SELECT n, id FROM a361t_b ORDER BY 1, 2) s
+md5:text | count:int8
+24310d8eb8ce6b0d81e158032dc59929 | 3001
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+

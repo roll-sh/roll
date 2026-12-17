@@ -1554,8 +1554,10 @@ impl Engine {
         Self::set_index_key_format(db, crate::storage::keys::INDEX_KEY_FORMAT)
     }
 
-    /// Index `oid` made INVALID (a REINDEX of it builds it again); `legacy`: left so on the
-    /// bpchar keys before index key format 4 (`Catalog::bpchar_legacy_keys`).
+    /// Index `oid` made INVALID (a REINDEX of it builds it again) and not ready: writers don't
+    /// keep up its entries, which have the keys before the format (they keep up a ready one,
+    /// INVALID or not, `bound_indexes`). `legacy`: left INVALID on the bpchar keys before
+    /// index key format 4 (`Catalog::bpchar_legacy_keys`), which writers keep up: ready.
     fn mark_index(db: &Arc<Database>, oid: u32, legacy: bool) -> Result<()> {
         for _ in 0..20 {
             let mut c: Catalog = (*db.catalog()).clone();
@@ -1563,7 +1565,7 @@ impl Engine {
             if legacy {
                 c.bpchar_legacy_keys.insert(oid);
             }
-            c.put_index(crate::catalog::Index { valid: false, ..ix });
+            c.put_index(crate::catalog::Index { valid: false, not_ready: !legacy, ..ix });
             let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
             txn.set_catalog(c)?;
             match txn.commit() {

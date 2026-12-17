@@ -249,9 +249,10 @@ fn bpchar_index_keys_are_upgraded() {
     assert!(plan.iter().any(|l| l.contains("Index Only Scan using w_c")), "{plan:?}");
     assert_eq!(rows(&mut s, ios), [r#"Text("y    ")"#]);
     assert_eq!(s.query("INSERT INTO w VALUES (4, 'q', 'x  ')").unwrap_err().code, "23505");
-    // The unique one holding 'ab' and 'ab  ': INVALID, still kept up on the keys before.
+    // The unique one holding 'ab' and 'ab  ': INVALID, still kept up on the keys before (ready).
     let valid = "SELECT indisvalid FROM pg_index WHERE indexrelid = 'u_b'::regclass";
     assert_eq!(rows(&mut s, valid), ["Bool(false)"]);
+    assert_eq!(rows(&mut s, "SELECT indisready FROM pg_index WHERE indexrelid = 'u_b'::regclass"), ["Bool(true)"]);
     assert_eq!(s.query("INSERT INTO u VALUES (4, 'cd')").unwrap_err().code, "23505");
     // Its REINDEX fails naming the key until the rows are fixed.
     let e = s.query("REINDEX INDEX u_b").unwrap_err();
@@ -320,7 +321,8 @@ fn logged() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
 /// Any format's upgrade: a unique index holding rows its rebuilt keys find equal (here strings
 /// equal under a nondeterministic ICU collation, written in byte order by a build from before
 /// format 2) doesn't keep the database from opening: the index is left INVALID with a warning
-/// naming it, and a REINDEX of it succeeds once the duplicate is gone.
+/// naming it, and not ready (writers don't keep up entries on the keys before: a row equal to
+/// one it holds goes in), and a REINDEX of it succeeds once the duplicates are gone.
 #[test]
 fn a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid() {
     let log = logged();
@@ -348,9 +350,11 @@ fn a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid() {
     assert_eq!(rows(&mut s, valid), ["Bool(false)"]);
     let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
     assert!(text.lines().any(|l| l.contains("WARN") && l.contains("index left INVALID") && l.contains("n_s")), "{text}");
+    assert_eq!(rows(&mut s, "SELECT indisready FROM pg_index WHERE indexrelid = 'n_s'::regclass"), ["Bool(false)"]);
+    s.query("INSERT INTO n VALUES (4, 'Abc')").unwrap();
     let e = s.query("REINDEX INDEX n_s").unwrap_err();
     assert_eq!(e.code, "23505", "{e:?}");
-    s.query("DELETE FROM n WHERE id = 2").unwrap();
+    s.query("DELETE FROM n WHERE id IN (2, 4)").unwrap();
     s.query("REINDEX INDEX n_s").unwrap();
     assert_eq!(rows(&mut s, valid), ["Bool(true)"]);
     assert_eq!(s.query("INSERT INTO n VALUES (3, 'Abc')").unwrap_err().code, "23505");
