@@ -14,12 +14,14 @@ use serde_json::{Value, json};
 const ENTRIES_MAX: usize = 12;
 
 impl Engine {
-    /// `path` on `service` of preview `id`, as `{branch, state, pages: [...]}`: each entry's key,
+    /// `path` on `service` of preview `id`, as `{branch, state, pages: [...], sign_off?}`: each entry's key,
     /// share of pixels changed against main's, who accepted or refused it at this head, the
     /// problems it has that main's page doesn't, and its pictures on this host (main's only when
     /// the preview is trusted: a fork's page script reads whatever this answers). An
     /// accessibility kind carries its first element's selector when the record has one roll
     /// accepts (`selector_ok`, the note crop's check): the page's own, about its own DOM.
+    /// `sign_off`: the preview's sign-off in counts (`{state, signed, asked, head}`), never who:
+    /// the toolbar's button says how many have and opens roll, where a person signs off.
     pub async fn page_review(&self, id: &str, service: &str, path: &str) -> Result<Value> {
         let path = path.split(['?', '#']).next().unwrap_or("");
         // A path of a page is one of its keys' (2000 at most); anything longer is no page's.
@@ -30,8 +32,12 @@ impl Engine {
         let flows = self.store.flows(&r.project_id)?;
         let p = self.store.view(r)?;
         let first = p.services.first().map(|s| s.name.as_str()) == Some(service);
+        let sign_off = p.sign_off.as_ref().map(|s| {
+            let asked = s.people.iter().filter(|x| x.not_asked.is_none()).count();
+            json!({ "state": s.state, "signed": s.people.iter().filter(|x| x.at.is_some()).count(), "asked": asked, "head": s.head })
+        });
         let (Some(review), Some(base)) = (&p.visual_review, &p.base_change) else {
-            return Ok(json!({ "path": path, "compared": false, "pages": [] }));
+            return Ok(json!({ "path": path, "compared": false, "pages": [], "sign_off": sign_off }));
         };
         // This page's entries, as screenshot runs keep them.
         let mine = |key: &str| -> bool {
@@ -92,7 +98,7 @@ impl Engine {
             ));
         }
         pages.truncate(ENTRIES_MAX);
-        Ok(json!({ "path": path, "compared": true, "branch": base.branch, "state": review.state, "head": review.head, "pages": pages }))
+        Ok(json!({ "path": path, "compared": true, "branch": base.branch, "state": review.state, "head": review.head, "pages": pages, "sign_off": sign_off }))
     }
 
     /// An entry's picture for the toolbar's Review: `after` (this preview's), `before` (main's it

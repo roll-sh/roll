@@ -642,6 +642,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             regressions_accepted_by: None,
             regressions_compared: false,
             visual_review: Some(code_control::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.0, by: by.map(Into::into), required: true, head: None, pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new(), engines_missed: Vec::new() }),
+            sign_off: None,
             notes: Vec::new(),
             issues: Vec::new(),
         }),
@@ -701,6 +702,27 @@ async fn blockers_keep_changes_out_of_the_queue() {
     a.code.report_environment(&id(&c), Some(&regressed(Some("someone-else")))).unwrap();
     let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(c["blockers"], json!([]));
+    // A required sign-off waits for everyone its preview asked, at its head: one still to come,
+    // one given at an earlier head, nobody asked yet and its own author's all hold it.
+    let head = c["head"].as_str().unwrap().to_string();
+    let signed = |state: &str, signed: &[&str], waiting: &[&str], at: &str| {
+        let mut p = regressed(Some("someone-else"));
+        let names = |all: &[&str]| all.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        p.environment.as_mut().unwrap().sign_off = Some(code_control::model::PreviewSignOff { state: state.into(), required: true, head: at.into(), signed: names(signed), waiting: names(waiting) });
+        p
+    };
+    for (p, why) in [
+        (signed("waiting", &["ada"], &["bob"], &head), "its preview waits for a sign-off from bob"),
+        (signed("signed", &["ada", "bob"], &[], "cs_earlier"), "nobody has been asked to sign off on its preview at its head yet"),
+        (signed("pending", &[], &[], &head), "nobody has been asked to sign off on its preview at its head yet (they're asked once it's up)"),
+        (signed("signed", &["ada", &author], &[], &head), "its preview was signed off by its own author: someone else must sign off"),
+    ] {
+        a.code.report_environment(&id(&c), Some(&p)).unwrap();
+        let v = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+        assert_eq!((kinds(&v), v["blockers"][0]["message"].as_str()), (vec!["sign_off".to_string()], Some(why)));
+    }
+    a.code.report_environment(&id(&c), Some(&signed("signed", &["ada", "bob"], &[], &head))).unwrap();
+    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await["blockers"], json!([]), "everyone asked signed off at its head");
     // Required browser checks (production's, on its preview's head) wait while one fails or runs.
     let checked = |state: &str| {
         let mut p = regressed(Some("someone-else"));

@@ -853,6 +853,7 @@ async fn connect_import_webhooks_and_mirror() {
             regressions_accepted_by: None,
             regressions_compared: false,
             visual_review: None,
+            sign_off: None,
             notes: Vec::new(),
             issues: Vec::new(),
         }),

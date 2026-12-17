@@ -189,6 +189,9 @@ export interface Preview {
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] } | null;
   /** The project's other pages (`checks.pages`) at the latest screenshot. */
   pages?: PageCheck[];
+  /** Who signs off on the change's preview as a whole, and who has at its head (the project's
+   * `sign_off`; docs/previews.md, "A sign-off from the people you name"). */
+  sign_off?: PreviewSignOff | null;
   /** Its visual review (`github.visual_review`): whether how its pages look against the baseline was accepted at this head. */
   visual_review?: {
     /** `refused`: someone refused a page at this head (`by`, `reason`): it fails until a new push or an accept. */
@@ -245,7 +248,8 @@ export interface Preview {
   notes?: { open: number; unanswered: number };
   /** What of it waits on the caller: only on `GET /v1/previews?for=me`'s rows. `review`: its
    * change asks them for a review of its head; `assigned` and `mentions`: how many of its open
-   * notes are assigned to them, or mention them with no word of theirs after. */
+   * notes are assigned to them, or mention them with no word of theirs after; `sign_off`: it
+   * asked them to sign off at its head and they haven't. */
   waiting?: PreviewWaiting;
   intercepted?: {
     keys: { key: string; hosts: string[] }[];
@@ -498,6 +502,20 @@ export interface PreviewWaiting {
   review: boolean;
   assigned: number;
   mentions: number;
+  sign_off?: boolean;
+}
+
+/** A change's preview's sign-off: `pending` until its preview is up at `head` (nobody was asked
+ * yet), `nobody` when nobody named can be asked, else `waiting` until everyone asked has signed
+ * off there (`signed`). */
+export interface PreviewSignOff {
+  state: "pending" | "nobody" | "waiting" | "signed";
+  /** The project's `sign_off` is `required`: the change can't land in roll until it's signed. */
+  required: boolean;
+  head: string;
+  /** Everyone named, by roll handle: `at` when they signed off at this head; `not_asked` why
+   * they aren't asked (its `author`, or `gone`: no member who opens the project's previews). */
+  people: { name: string; at?: number; not_asked?: "author" | "gone" }[];
 }
 
 /** A note's priority, as its team said it (docs/previews.md, "Notes assigned, with a priority"). */
@@ -851,6 +869,10 @@ export interface PreviewSettings {
   browser_checks?: "report" | "check" | "required";
   /** Open notes on a change's preview: `check` posts `roll/notes`, pending while any is open; `required` also keeps the change from landing in roll. */
   notes?: "off" | "check" | "required";
+  /** The people named sign off on a change's preview at its head: `check` posts `roll/sign-off`, pending until every one asked has; `required` also keeps the change from landing in roll. */
+  sign_off?: "off" | "check" | "required";
+  /** Who signs off: roll handles of the project's members whose role opens its previews (at most 10). */
+  sign_off_people?: string[];
   /** `catch` (default): services send mail to roll's catcher, listed on the preview, never delivered; `deliver`: the project's own mail settings. */
   mail?: "catch" | "deliver";
   /** Its `roll.toml` services get the OpenTelemetry SDK's variables, their spans kept on the preview a few hours. */
@@ -1416,6 +1438,8 @@ export const previewsApi = {
   /** As the person signed in (a session, never a token): a one-use URL into a team-access preview's page `to` (one of its service URLs), good for a minute. */
   visit: (id: string, to: string) => call<{ url: string }>("POST", `${one(id)}/visit`, { to }),
   acceptRegressions: (id: string, head?: string) => call<Preview>("POST", `${one(id)}/regressions/accept`, head ? { head } : {}),
+  /** Sign off on a change's preview as a whole at `head` (409 once a newer push came in): the signed-in person's, when they're asked. */
+  signOff: (id: string, head: string) => call<Preview>("POST", `${one(id)}/sign-off`, { head }),
   acceptVisual: (id: string, head?: string, path?: string, group?: string) =>
     call<Preview>("POST", `${one(id)}/visual/accept`, { ...(head ? { head } : {}), ...(path !== undefined ? { path } : {}), ...(group ? { group } : {}) }),
   /** Refuse how its pages look at `head` (every page, or `path` only), with why. */

@@ -391,6 +391,21 @@ impl Code {
                     None
                 }
             }
+            // The people named sign off on its preview as a whole, each at its head (asked once
+            // the preview is up there). Its own author's never counts: previews never asks them.
+            "sign_off" => {
+                let Some(s) = e.sign_off.as_ref().filter(|s| same_head(&s.head, &c.head)) else {
+                    return Some(Blocker::new("sign_off", "nobody has been asked to sign off on its preview at its head yet"));
+                };
+                let own: Vec<&str> = s.signed.iter().map(String::as_str).filter(|by| own(Some(by))).collect();
+                match s.state.as_str() {
+                    "signed" if own.is_empty() => None,
+                    "signed" => Some(Blocker::new("sign_off", "its preview was signed off by its own author: someone else must sign off")),
+                    "waiting" => Some(Blocker::new("sign_off", format!("its preview waits for a sign-off from {}", s.waiting.join(", ")))),
+                    "nobody" => Some(Blocker::new("sign_off", "nobody named to sign off on its preview can: name someone other than its author (`@roll preview sign-off @handle`, or the project's preview rules)")),
+                    _ => Some(Blocker::new("sign_off", "nobody has been asked to sign off on its preview at its head yet (they're asked once it's up)")),
+                }
+            }
             _ => None,
         }
     }

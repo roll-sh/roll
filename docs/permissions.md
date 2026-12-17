@@ -1606,7 +1606,9 @@ type Approval = {
   rows can't tell a protected folder from any other, and unsharing stays any admin's, so the
   product decides) and reopening someone else's rejected change request, in the functions
   that make each change, so every path to one asks it; review's `session_only` row is asked again
-  in the product too. roll bots' and goals' person's calls are too (docs/code/bots.md §4.2):
+  in the product too. roll previews' sign-off (`POST /v1/previews/{id}/sign-off`) is one as well: a
+  `reveal` row (whoever opens the project's previews), decided on the person's standing role and
+  their signed-in session only, and previews asks again whether they're one of the people asked. roll bots' and goals' person's calls are too (docs/code/bots.md §4.2):
   approving a goal's plan, answering a bot's request, undoing a bot's action, a person's own
   plan for bots (`PUT …/bots/me`) and editing or confirming a bot's memory, asked again by roll code, which also refuses its own tokens
   there (an owner's `rlc_…`, an agent's, an automation's, a review app's); a bot's emergency stop
