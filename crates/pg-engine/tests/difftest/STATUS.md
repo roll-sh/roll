@@ -481,7 +481,8 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
    `sg docker`), one at a time (mkdir lock in `~/.cache/pg-engine-train`). It cherry-picks the
    candidates onto origin's head (a conflicting one is left out), runs the full train once,
    pushes the combination with `tools/push.sh` when green, and keeps its clippy warnings for
-   quick-check. Red, it re-runs the failing stages (and only the failing tests: `lib::<path>` as
+   quick-check. After a batch it deletes pg-engine's build and the path crates' and keeps the
+   locked dependencies' and one ICU4C build for the next (agent 363; header). Red, it re-runs the failing stages (and only the failing tests: `lib::<path>` as
    `--lib`, `<target>::<name>` as `--test <target>`, each `--exact`; `TRAIN_PLAN=1` on
    verification-train.sh prints that mapping, agent 293) on the same combination
    (passing then: a flake, everything lands), else on halving prefixes to name the candidate at
@@ -504,7 +505,10 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
    power_cut tests, the seeds as power cuts, and those with CRASH_ASYNC (`--features powerloss`,
    built once). Until agent 363 (2026-12-17) the crash and power stages ran after lane 1's tests,
    24 minutes with nothing else of the train running. `TRAIN_STAGES` and `TRAIN_TESTS` run a
-   part (the batch train's re-runs). `tools/test-train.py` runs the script's stages on stand-in
+   part (the batch train's re-runs). `TRAIN_JOBS`, `TRAIN_THREADS` and `TRAIN_POOL` (cargo's
+   jobs, a test binary's threads, test binaries at once in tests and in checked) are the train's
+   own caps: batch-train.sh takes them from `~/.cache/pg-engine-train/caps` (`jobs N`, `threads
+   N`, `pool N`), heavy.sh's cap and one binary at a time without it. `tools/test-train.py` runs the script's stages on stand-in
    binaries (no compiler): which binaries run and how, the status lines and `.fails`, and with
    `--against <another version of the script>` that both versions do the same.
 

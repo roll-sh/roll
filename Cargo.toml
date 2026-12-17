@@ -332,3 +332,9 @@ incremental = true
 inherits = "verify"
 debug-assertions = true
 overflow-checks = true
+
+# verify again, for the train's power cut build (`--features powerloss`: the engine's lib once
+# more). A profile directory of its own, so cargo builds it beside the verify build and not
+# behind that build's lock on target/verify (7 to 12 minutes at the end of a train's build).
+[profile.verify-power]
+inherits = "verify"

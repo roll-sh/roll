@@ -10,7 +10,9 @@
 # non-zero exit, and its log is $QC_DIR/<step>.log. Steps:
 #   diff     what changed against the merge base with $QC_BASE (commits, staged, unstaged and
 #            untracked files), and the test binaries that cover it (tests_for below)
-#   build    those test binaries and the reference harnesses (profile $QC_PROFILE)
+#   build    those test binaries and the reference harnesses (profile $QC_PROFILE), in one
+#            cargo: the lib and the lib's unit tests (the engine a second time) compile side by
+#            side; the reference suites start as soon as their three harnesses are linked
 #   clippy   `--all-targets` (so also the examples), alongside the build: fails on a warning in
 #            a changed file that the base doesn't have (the batch train keeps each head's
 #            warnings; without them, a warning on a line the diff touched)
@@ -224,17 +226,33 @@ artifacts() { python3 -I -c '
 import json, sys
 for l in sys.stdin:
     if not l.startswith("{"): continue
-    m = json.loads(l)
+    # (A line cargo is still writing, when read while it builds: next time.)
+    try: m = json.loads(l)
+    except ValueError: continue
     if m.get("reason") == "compiler-artifact" and m.get("executable") and m["profile"]["test"]:
         k = m["target"]["kind"][0]
         print(("lib" if k == "lib" else m["target"]["name"]) + sys.argv[1], m["executable"])
 ' "$1"; }
-build() { cargo test --profile "$PROF" -p pg-engine --no-run --message-format=json-render-diagnostics "$@" 2>>"$D/build.log"; }
 : >"$D/build.log"; : >"$D/bins"
-# The engine and the reference harnesses first, so the reference suites start while the rest links.
+# The reference harnesses and the tests in one cargo. In two, one after the other, the lib's unit
+# tests (the engine compiled again with cfg(test), wanted whenever a changed source file has
+# some) waited for the lib and the harnesses: 10 and 14 minutes of a quick-check's build at
+# heavy.sh's 2 jobs, each on about one thread while its front end ran (agent 363). The reference
+# suites start when their three harnesses are linked, while the rest builds.
+HARN=
+[ $REF = 1 ] && HARN="--test pg_regress --test pg_isolation --test pg_dump"
+setsid cargo test --profile "$PROF" -p pg-engine --no-run --message-format=json-render-diagnostics $HARN $ARGS \
+  >"$D/build.json" 2>>"$D/build.log" &
+BUILD=$!; KILLGRPS="$KILLGRPS $BUILD"
+# The binaries built so far.
+built() { artifacts "" <"$D/build.json" >"$D/bins"; }
 if [ $REF = 1 ]; then
-  build --test pg_regress --test pg_isolation --test pg_dump | artifacts "" >>"$D/bins"
-  [ -n "$(bin pg_dump)" ] || fail build "$t" "$(grep -m1 -E '^error' "$D/build.log")"
+  harnesses() { built; [ -n "$(bin pg_regress)" ] && [ -n "$(bin pg_isolation)" ] && [ -n "$(bin pg_dump)" ]; }
+  until harnesses; do
+    kill -0 "$BUILD" 2>/dev/null || break
+    sleep 2
+  done
+  harnesses || fail build "$t" "$(grep -m1 -E '^error' "$D/build.log")"
   wait "$CONT"; rc=$?
   if [ $rc = 3 ]; then
     # The isolation reference's port was taken: another one.
@@ -249,7 +267,7 @@ if [ $REF = 1 ]; then
   REFPID=$!; KILLGRPS="$KILLGRPS $REFPID"
   unset QC_REF_CHAIN
 fi
-build $ARGS | artifacts "" >>"$D/bins"
+wait "$BUILD"; built
 [ -n "$(bin wire)" ] && ! grep -q '^error' "$D/build.log" || fail build "$t" "$(grep -m1 -E '^error' "$D/build.log")"
 if [ $CRASH = 1 ]; then
   ( crash_build cargo test -p pg-engine --no-run --message-format=json-render-diagnostics --test crash_random ) 2>"$D/build-crash.log" \

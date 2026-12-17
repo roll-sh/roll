@@ -39,8 +39,27 @@
 # (preferred ports: regress, isolation, pg_dump, isolation reference; default none: the train takes
 # free ones below the ephemeral range, tools/ports.sh), BT_CPUS (default the build CPUs
 # 0-5,18-23), BT_DRY=1 (train and judge, push nothing), BT_KEEP_TARGET=1 (keep the worktree's
-# build for the next batch; it is deleted after each batch otherwise), BT_TRAIN_SCRIPT (another
-# train script, to test this one).
+# whole build for the next batch), BT_KEEP_DEPS=0 (delete the whole build after a batch, as
+# before agent 363), BT_DEPS_MAX_MB (default 4096), BT_TRAIN_SCRIPT (another train script, to
+# test this one).
+#
+# After a batch the build of what the repository holds goes (pg-engine in every profile, and the
+# crates it takes by path: pg-icu, pg-snowball, vendor/crossbeam-skiplist; `cargo clean -p`), so
+# every batch compiles those afresh, without incremental caches. The dependencies the lock file
+# pins (the registry's and git's, ~265 units a profile) stay in $BT_HOME/wt/target for the next
+# batch: cargo builds one again when its version, features, flags or the compiler change. They
+# were 8.8 minutes of a train at heavy.sh's 2 jobs (20261217-201145: the engine's lib started
+# 528 s in). When the kept build passes BT_DEPS_MAX_MB (old versions beside new ones) or the
+# clean fails, all of it goes (and when the machine's cleanup of idle target directories took
+# it, the next batch builds everything, as before). ICU4C (crates/pg-icu builds it from source:
+# 5.7 minutes for each of the train's three profiles, which found no CACHEDIR.TAG in a target
+# heavy.sh made and so cached nothing across them) is built once under
+# $BT_HOME/icu4c/<hash of pg-icu's build.rs>, the newest kept.
+#
+# The train's own caps, $BT_HOME/caps: lines "jobs N" (each cargo's build jobs, TRAIN_JOBS),
+# "threads N" (each test binary's threads, TRAIN_THREADS) and "pool N" (test binaries at once in
+# tests and in checked, TRAIN_POOL), read before each pass. A line that is missing leaves
+# heavy.sh's cap (its $LOCK.jobs, for every agent's heavy job) and one binary at a time.
 set -u
 BRANCH=docs/postgres-architecture-strategy
 H=${BT_HOME:-$HOME/.cache/pg-engine-train}
@@ -63,6 +82,7 @@ if [ -z "${BT_RUN:-}" ]; then
     --setenv=PATH="$PATH" --setenv=HOME="$HOME" --setenv=BT_RUN="$RUN" --setenv=BT_HOME="$H" \
     --setenv=BT_PREFIX="$P" --setenv=BT_PORTS="$PORTS" --setenv=BT_CPUS="$CPUS" \
     --setenv=BT_DRY="${BT_DRY:-}" --setenv=BT_KEEP_TARGET="${BT_KEEP_TARGET:-}" \
+    --setenv=BT_KEEP_DEPS="${BT_KEEP_DEPS:-}" --setenv=BT_DEPS_MAX_MB="${BT_DEPS_MAX_MB:-}" \
     --setenv=BT_TRAIN_SCRIPT="${BT_TRAIN_SCRIPT:-}" ${HEAVY_LOCK:+--setenv=HEAVY_LOCK="$HEAVY_LOCK"} \
     /usr/bin/sg docker -c "exec $SELF $* >>$RUN/log 2>&1" || exit 1
   echo "batch train $UNIT: $RUN (result in $RUN/result; progress in $RUN/log)"
@@ -81,7 +101,30 @@ until mkdir "$LOCK" 2>/dev/null; do
 done
 echo $$ >"$LOCK/pid"; echo "$RUN" >"$LOCK/run"
 WT=$H/wt TD=$H/train
-trap 'rm -rf "$LOCK"; [ -n "${BT_KEEP_TARGET:-}" ] || rm -rf "$WT/target"' EXIT
+# What stays of the build after a batch (header).
+prune() {
+  [ -n "${BT_KEEP_TARGET:-}" ] && return
+  # (The newest ICU4C build stays.)
+  ls -dt "$H"/icu4c/*/ 2>/dev/null | tail -n +2 | while read -r d; do rm -rf "$d"; done
+  [ -d "$WT/target" ] || return 0
+  if [ "${BT_KEEP_DEPS:-1}" != 0 ] && (
+    cd "$WT" && export CARGO_TARGET_DIR="$WT/target" &&
+    for prof in dev verify verify-checked verify-power; do
+      [ -d "$WT/target/$(echo $prof | sed 's/^dev$/debug/')" ] || continue
+      cargo clean -q -p pg-engine -p pg-icu -p pg-snowball -p crossbeam-skiplist --profile $prof || exit 1
+    done
+  ) >>"$RUN/log" 2>&1; then
+    # (The shipped build's, TRAIN_PGO_PROFDATA: its flags name a profile file, nothing to keep.)
+    rm -rf "$WT/target/dist" "$WT/target/tmp" "$WT"/target/*/incremental "$WT"/target/*/examples
+    # No library or test binary of pg-engine is left (dependencies leave no executable in deps/
+    # but a proc macro's .so), and the rest is within the cap.
+    if [ -z "$(find "$WT/target" -name 'libpg_engine*' -o -name 'pg_engine-*' | head -1)" ] &&
+      [ -z "$(find "$WT"/target/*/deps -maxdepth 1 -type f -perm -u+x ! -name '*.so' 2>/dev/null | head -1)" ] &&
+      [ "$(du -sm "$WT/target" | cut -f1)" -le "${BT_DEPS_MAX_MB:-4096}" ]; then return; fi
+  fi
+  rm -rf "$WT/target"
+}
+trap 'prune; rm -rf "$LOCK"' EXIT
 : >"$RUN/result.part"
 RP=$(echo "$PORTS" | cut -d, -f1-3); IREF=$(echo "$PORTS" | cut -s -d, -f4)
 LEDGER=$H/flakes.tsv LIMIT=${BT_FLAKE_LIMIT:-3} PASS=0 HELD=
@@ -119,7 +162,13 @@ train() {
   PD=$RUN/pass.$PASS
   log "train pass $PASS: stages ${1:-all}${2:+, tests $2}"
   echo "=== pass $PASS" >>"$RUN/train.log"
-  taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" \
+  cap() { awk -v k="$1" '$1 == k && $2 ~ /^[1-9][0-9]*$/ {print $2; exit}' "$H/caps" 2>/dev/null; }
+  J=$(cap jobs) T=$(cap threads) PL=$(cap pool)
+  [ -n "$J$T$PL" ] && log "caps: ${J:+jobs $J }${T:+threads $T }${PL:+pool $PL}"
+  ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
+  mkdir -p "$ICU"
+  taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" PG_ICU_CACHE="$ICU" \
+    ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
     ${RP:+TRAIN_PORTS="$RP"} ${IREF:+TRAIN_ISO_REF="127.0.0.1:$IREF"} TRAIN_NO_CHECKOUT=1 CARGO_TARGET_DIR="$WT/target" \
     TRAIN_STAGES="${1:-build,clippy,tests,checked,crash,power,regress,iso,dump}" TRAIN_TESTS="${2:-}" \
     "${BT_TRAIN_SCRIPT:-$WT/crates/pg-engine/tools/verification-train.sh}" >>"$RUN/train.log" 2>&1

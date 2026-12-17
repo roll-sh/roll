@@ -44425,6 +44425,35 @@ the runs, status lines and `.fails` of a green and a red train and that the cras
 beside the tests; `--against` origin's script: the same. Mutants it fails: no crash-power lane,
 crash-power-async without CRASH_ASYNC, no wait for the crash lanes, crash after the tests.
 
-**Left** (ranked, with the coordinator): the train's own job cap (12 jobs, 6 test threads);
-test binaries from a pool, not one after another; dependencies kept between trains; the
-powerloss lib built beside the others; the engine lib's compile time and its unit-test build.
+**The train's own caps** (cand/a363-2; defaults unchanged, the numbers are the coordinator's).
+`~/.cache/pg-engine-train/caps`, read by batch-train.sh before each pass: `jobs N` (TRAIN_JOBS:
+each of the train's three cargos; heavy.sh's 2 otherwise), `threads N` (TRAIN_THREADS, each test
+binary), `pool N` (TRAIN_POOL: tests and checked run N binaries at a time, the longest first;
+status line and .fails as with one). The train's cgroup waited for a CPU 7.7% of the time at box
+load 55-112 (cpu.pressure) while it used 3.2 CPUs: it lacks runnable threads, not CPUs.
+
+**Dependencies kept between batches** (cand/a363-3, batch-train.sh). A batch deleted its whole
+build; the next compiled ~265 locked dependencies for each of three profiles and ICU4C from
+source three times (336-346 s each: pg-icu's build.rs found no CACHEDIR.TAG in a target heavy.sh
+had made, so each profile cached its own in OUT_DIR): the engine's lib started 528 s into train
+20261217-201145. Now `prune` cleans pg-engine and the path crates (`cargo clean -p`, every
+profile), checks nothing of pg-engine is left, and keeps the rest (cap BT_DEPS_MAX_MB, 4 GB);
+ICU4C is built once under `~/.cache/pg-engine-train/icu4c`. On my build: 6,713 MB -> 1,088 MB in
+2 s (verify 627 MB, debug 409 MB), no pg_engine file or test binary left, and the next cargo
+rebuilt pg-icu, crossbeam-skiplist, pg-snowball and pg-engine only. A kept ICU also ends a full
+engine rebuild in re-run passes: the `ok` file build.rs writes and watches is newer than its own
+run, so a profile's second cargo ran the script again (201145 pass 1: 820 s to re-run one test).
+Cold `--profile verify` build of all 66 binaries at 8 jobs, the train's settings, ICU cached:
+813 s (dependencies 113, lib 461, lib tests 612, 14.4 GB peak, load 68-75) against 2,168 s at 2.
+
+**The power cut build beside the others** (cand/a363-4). The train built crash_random with
+`--features powerloss` (the engine's lib a fifth time) after the verify build, behind cargo's
+lock on target/verify: 7m21s and 12m19s at the end of the builds of 184004 and 201145. Root
+Cargo.toml has `[profile.verify-power]` (verify, another directory) and verification-train.sh
+starts that build with the others; with TRAIN_PGO_PROFDATA it stays the dist build it was.
+quick-check's power cut build is unchanged (`$QC_PROFILE`, beside its tests).
+
+**Left** (ranked, with the coordinator): the numbers for the caps, from a train run with them;
+quick-check's second engine build (129 of 544 source
+files carry unit tests, so most runs build the lib's tests too); the engine's own compile time
+(its front end is 110 CPU-s of a lib's 20 minutes at one thread: the rest spreads over jobs).
