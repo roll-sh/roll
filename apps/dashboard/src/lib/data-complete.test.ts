@@ -10,10 +10,10 @@ const tables: TemplateTable[] = [
 const columns: Record<string, string[]> = { "app/users": ["id", "email", "username"], "app/orders": ["id", "user_id", "total"] };
 
 /** What's offered with the caret at `|`. */
-function at(dialect: Dialect, marked: string) {
+function at(dialect: Dialect, marked: string, among = tables, cols = columns) {
   const caret = marked.indexOf("|");
   const ctx = context(dialect, marked.replace("|", ""), caret);
-  return ctx && candidates(dialect, ctx, tables, (t) => columns[`${t.database}/${t.name}`]).map((c) => `${c.kind} ${c.insert}`);
+  return ctx && candidates(dialect, ctx, among, (t) => cols[`${t.database}/${t.name}`]).map((c) => `${c.kind} ${c.insert}`);
 }
 
 describe("completion's context", () => {
@@ -30,6 +30,18 @@ describe("completion's context", () => {
     expect(at("mongodb", '{"find": "users", "filter": {"em|')).toEqual(["field email"]);
     expect(at("mongodb", '{"find": "users", "filter": {"total": {"$ex|')).toEqual(["operator $exists", "operator $expr"]);
     expect(at("mongodb", '{"find": "ord|')).toEqual(["collection orders"]);
+  });
+
+  it("names a linked Postgres' table outside public as schema.table, quoted as Postgres reads it", () => {
+    const pg: TemplateTable[] = [
+      { database: "public", name: "users", kind: "table", rows: 3 },
+      { database: "app", name: "Orders", kind: "table", rows: 9 },
+    ];
+    const cols = { "public/users": ["id", "email"], "app/Orders": ["id", "total"] };
+    expect(at("postgres", "SELECT * FROM or|", pg, cols)).toEqual(['table app."Orders"']);
+    expect(at("postgres", "SELECT * FROM us|", pg, cols)).toEqual(["table users"]);
+    expect(at("postgres", 'SELECT o.to| FROM app."Orders" o', pg, cols)).toEqual(["column total"]);
+    expect(at("postgres", "SELECT u.em| FROM users u", pg, cols)).toEqual(["column email"]);
   });
 
   it("offers nothing inside a string's value or a comment", () => {

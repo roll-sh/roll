@@ -1,7 +1,7 @@
 import { Check, Copy, FileSignature, FileUp, ListChecks, Plus, RotateCw, Router, ShieldCheck, Trash2, Workflow } from "lucide-react";
 import { copyOrSay, showNotice } from "@/lib/notice";
 import { useState } from "react";
-import type { AcmeBinding, AcmeChange, Ca, CaRevokeReason, DeviceAttest, EstBinding, NewAcmeKey, NewEstKey, SignedCertificate } from "@/lib/secrets-api";
+import type { AcmeBinding, AcmeChange, AcmeDevice, Ca, CaRevokeReason, DeviceAttest, EstBinding, NewAcmeDevice, NewAcmeKey, NewEstKey, SignedCertificate } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, saveText, Section, sized, textareaField, useLoad } from "./ui";
 import { copySecret, copyText } from "@/lib/clipboard";
@@ -509,7 +509,8 @@ function CopyButton({ text, label }: { text: string; label: string }) {
 
 /**
  * ACME on a CA (docs/secrets.md, "ACME"): its directory URL, External Account Bindings (each
- * key shown once, revoked here), pre-authorized names and the device attestations it takes.
+ * key shown once, revoked here), pre-authorized names, the device attestations it takes and its
+ * device inventory.
  */
 function Acme({ ca }: { ca: Ca }) {
   const { api } = useSecrets();
@@ -528,8 +529,9 @@ function Acme({ ca }: { ca: Ca }) {
   const setDevices = (d: Partial<DeviceAttest>) => {
     if (!s) return;
     const next = { ...s.device_attest, ...d };
-    // StrongBox is Android's: it goes off with it.
-    void change({ device_attest: { ...next, require_strongbox: next.android && next.require_strongbox } });
+    // StrongBox is Android's, and accounts without a binding need a vendor: they go off with them.
+    const on = next.apple || next.android;
+    void change({ device_attest: { ...next, require_strongbox: next.android && next.require_strongbox, no_binding: on && next.no_binding } });
   };
   const revoke = (b: AcmeBinding) =>
     api.revokeAcmeBinding(ca.id, b.id).then(
@@ -574,12 +576,21 @@ function Acme({ ca }: { ca: Ca }) {
                 StrongBox only
               </label>
             )}
+            {(s.device_attest.apple || s.device_attest.android) && (
+              <label className="flex items-center gap-1.5" title="Apple's MDM ACME payload sends no binding: such an account orders only a device on the inventory below, with a hardware attestation">
+                <input type="checkbox" checked={s.device_attest.no_binding} onChange={(e) => setDevices({ no_binding: e.target.checked })} />
+                Without a binding
+              </label>
+            )}
             <span className="text-subtle">
-              {s.device_attest.apple || s.device_attest.android
-                ? "Devices order their serial number with a binding that names nothing, and prove it with a hardware attestation."
-                : "Off: no device is certified."}
+              {!(s.device_attest.apple || s.device_attest.android)
+                ? "Off: no device is certified."
+                : s.device_attest.no_binding
+                  ? "Devices on the inventory enroll with no binding (Apple's MDM payload); others order with a binding that names nothing. Each proves itself with a hardware attestation."
+                  : "Devices order their serial number with a binding that names nothing, and prove it with a hardware attestation."}
             </span>
           </div>
+          {(s.device_attest.apple || s.device_attest.android) && <Devices ca={ca} total={s.devices} onChange={settings.reload} />}
           {made ? (
             <NewKey made={made} ca={ca} onDone={() => setMade(null)} />
           ) : adding ? (
@@ -625,6 +636,115 @@ function Acme({ ca }: { ca: Ca }) {
             </div>
           )}
         </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Pasted devices: one a line, `identifier[,label[,YYYY-MM-DD end]]`; blank lines, `#` comments and
+ * a CSV header are skipped.
+ */
+export function parseDevices(text: string): NewAcmeDevice[] | string {
+  const out: NewAcmeDevice[] = [];
+  for (const [i, raw] of text.split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || (i === 0 && /^identifier\b/i.test(line))) continue;
+    const [identifier, label, end] = line.split(",").map((f) => f.trim());
+    const d: NewAcmeDevice = { identifier };
+    if (label) d.label = label;
+    if (end) {
+      const t = Date.parse(`${end}${end.length === 10 ? "T00:00:00Z" : ""}`);
+      if (Number.isNaN(t)) return `line ${i + 1}: ${end} isn't a date (YYYY-MM-DD)`;
+      d.expires_at = t;
+    }
+    out.push(d);
+  }
+  return out;
+}
+
+/**
+ * A CA's device inventory: the serial numbers, UDIDs and IMEIs an account without a binding may
+ * order. Pasted in (one a line or CSV), searched by prefix, a page at a time; taking one off
+ * revokes the certificates it got through the inventory.
+ */
+function Devices({ ca, total, onChange }: { ca: Ca; total: number; onChange: () => void }) {
+  const { api } = useSecrets();
+  const [prefix, setPrefix] = useState("");
+  const [after, setAfter] = useState<string[]>([]);
+  const page = useLoad(() => api.acmeDevices(ca.id, { prefix, after: after.at(-1), limit: 50 }), [api, ca.id, prefix, after]);
+  const [pasting, setPasting] = useState(false);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const reload = () => (page.reload(), onChange());
+  const add = () => {
+    const parsed = parseDevices(text);
+    if (typeof parsed === "string") return setError(parsed);
+    if (parsed.length === 0) return setError("Paste one identifier a line");
+    setBusy(true);
+    api.addAcmeDevices(ca.id, parsed).then(
+      (r) => (setBusy(false), setPasting(false), setText(""), showNotice({ text: `${r.added} added, ${r.updated} updated: ${r.total} on the inventory` }), reload()),
+      (e) => (setBusy(false), setError(errorText(e))),
+    );
+  };
+  const remove = (d: AcmeDevice) =>
+    api.removeAcmeDevices(ca.id, [d.identifier]).then(
+      (r) => (showNotice({ text: r.revoked ? `${d.identifier} removed; ${r.revoked} certificate${r.revoked === 1 ? "" : "s"} revoked` : `${d.identifier} removed` }), reload()),
+      (e) => setError(errorText(e)),
+    );
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  return (
+    <div className="space-y-1.5 text-[11.5px]">
+      <ErrorNote error={error ?? page.error} onDismiss={error ? () => setError(null) : undefined} />
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-subtle">
+          Inventory · {total} device{total === 1 ? "" : "s"}
+        </span>
+        <input value={prefix} onChange={(e) => (setPrefix(e.target.value), setAfter([]))} placeholder="Find by identifier" aria-label="Find a device by its identifier's start" className={`${field} h-7 w-44 font-mono text-[11px]`} />
+        {!pasting && (
+          <button className={button} onClick={() => setPasting(true)}>
+            <Plus className="size-3.5" /> Add devices
+          </button>
+        )}
+      </div>
+      {pasting && (
+        <div className="space-y-1.5">
+          <textarea autoFocus value={text} onChange={(e) => setText(e.target.value)} rows={4} spellCheck={false} placeholder={"C02TEST0001,Front desk iPad,2027-06-30\n00008030-0012345678901234"} aria-label="Devices, one a line: identifier, then optionally a label and an end date" className={`${textareaField} font-mono text-[11px]`} />
+          <div className="flex items-center gap-2">
+            <button className={primary} disabled={busy} onClick={add}>
+              {busy ? "Adding…" : "Add"}
+            </button>
+            <button className={ghost} onClick={() => (setPasting(false), setText(""))}>
+              Cancel
+            </button>
+            <span className="text-subtle">One a line: serial, UDID or IMEI, then optionally a label and an end (YYYY-MM-DD).</span>
+          </div>
+        </div>
+      )}
+      {page.data && page.data.devices.length > 0 && (
+        <div className="divide-y divide-line rounded-lg border border-line">
+          {page.data.devices.map((d) => (
+            <div key={d.identifier} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2.5 py-1 text-[11.5px]">
+              <span className="font-mono text-fg">{d.identifier}</span>
+              {d.label && <span className="text-muted">{d.label}</span>}
+              <span className="ml-auto text-subtle">{d.expires_at ? `until ${day(d.expires_at)}` : `added ${ago(d.added_at)}`}</span>
+              <button className={`${ghost} h-6`} onClick={() => void remove(d)} title="Its orders stop at once; its certificates from the inventory are revoked">
+                Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {(after.length > 0 || page.data?.next) && (
+        <div className="flex gap-2">
+          <button className={ghost} disabled={after.length === 0} onClick={() => setAfter((a) => a.slice(0, -1))}>
+            Previous
+          </button>
+          <button className={ghost} disabled={!page.data?.next} onClick={() => page.data?.next && setAfter((a) => [...a, page.data!.next!])}>
+            Next
+          </button>
+        </div>
       )}
     </div>
   );

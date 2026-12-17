@@ -51,11 +51,20 @@ pub struct DeviceAttest {
     /// Android keys in StrongBox only (a TEE's are refused).
     #[serde(default)]
     pub require_strongbox: bool,
+    /// Accounts without an External Account Binding (Apple's MDM ACME payload sends none), which
+    /// order only devices on the CA's inventory: only with `apple` or `android`.
+    #[serde(default)]
+    pub no_binding: bool,
 }
 
 impl DeviceAttest {
     pub(crate) fn on(&self) -> bool {
         self.apple || self.android
+    }
+
+    /// Accounts without a binding are taken (for the inventory's devices).
+    pub(crate) fn without_binding(&self) -> bool {
+        self.no_binding && self.on()
     }
 
     pub(crate) fn takes(&self, format: &str) -> bool {
@@ -79,7 +88,11 @@ impl DeviceAttest {
         if self.android {
             on.push(if self.require_strongbox { "Android (StrongBox)" } else { "Android (TEE or StrongBox)" });
         }
-        if on.is_empty() { "off".into() } else { on.join(", ") }
+        if on.is_empty() {
+            return "off".into();
+        }
+        let binding = if self.no_binding { "; accounts without a binding for devices on the inventory" } else { "" };
+        format!("{}{binding}", on.join(", "))
     }
 }
 
@@ -261,14 +274,45 @@ fn chain<'a>(x5c: &[&'a [u8]], roots: &[Vec<u8>], now: ASN1Time, leaf_dates: boo
     if certs.windows(2).any(|w| !signed_by(&w[0], &w[1])) {
         return Err("the attestation's chain is broken: a certificate in x5c isn't signed by the next".into());
     }
+    // Only a CA issues: an attested key's own certificate (a device's, which its app can sign
+    // anything with) never stands above another one, and a leaf is never a CA.
+    if certs[0].basic_constraints().map_or(true, |b| b.is_some_and(|b| b.value.ca)) {
+        return Err("the attestation's certificate is a CA's, not a device key's".into());
+    }
+    if certs.iter().enumerate().skip(1).any(|(i, c)| !may_issue(c, i - 1)) {
+        return Err("the attestation's chain is broken: a certificate in x5c that isn't a CA's issues another (an attested key's certificate never does)".into());
+    }
     let last_der = x5c[x5c.len() - 1];
     let last = &certs[certs.len() - 1];
+    let below = certs.len() - 1;
     let anchored = roots.iter().any(|r| r.as_slice() == last_der)
-        || roots.iter().any(|r| x509_parser::parse_x509_certificate(r).is_ok_and(|(_, root)| root.validity().is_valid_at(now) && signed_by(last, &root)));
+        || roots.iter().any(|r| x509_parser::parse_x509_certificate(r).is_ok_and(|(_, root)| root.validity().is_valid_at(now) && may_issue(&root, below) && signed_by(last, &root)));
     if !anchored {
         return Err(format!("the attestation doesn't chain to {anchor}"));
     }
     Ok(certs)
+}
+
+/// The extensions only an attested key's own certificate carries (Android's key description;
+/// Apple's nonce, serial number and UDID): a certificate with one is a device's, never an issuer.
+const DEVICE_ONLY: [&str; 4] = [KEY_DESCRIPTION, APPLE_NONCE, APPLE_SERIAL, APPLE_UDID];
+
+/// Whether `c` may issue a certificate with `below` CA certificates under it before the leaf: no
+/// device's extension, a CA where it says (basicConstraints `cA`, its `pathLen`), and
+/// `keyCertSign` where it has a keyUsage. An extension that doesn't parse refuses it.
+fn may_issue(c: &X509Certificate<'_>, below: usize) -> bool {
+    let device = c.extensions().iter().any(|x| DEVICE_ONLY.contains(&x.oid.to_id_string().as_str()));
+    let ca = match c.basic_constraints() {
+        Ok(Some(b)) => b.value.ca && b.value.path_len_constraint.is_none_or(|n| below <= n as usize),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    let signs = match c.key_usage() {
+        Ok(Some(k)) => k.value.key_cert_sign(),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    !device && ca && signs
 }
 
 /// `child`'s issuer is `parent` and `parent`'s key signed it (never with SHA-1).
