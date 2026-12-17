@@ -395,6 +395,17 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
   const retries = Math.max(0, options.retries ?? 2);
   const doFetch: Fetcher = (url, init, waitMs) => fetchRetrying(rawFetch, retries, url, init, waitMs);
   let project: Promise<string> | null = options.project ? Promise.resolve(options.project) : null;
+  /**
+   * Read-your-writes across regions (docs/secrets/multi-region.md, 4.8): the newest `X-Roll-Seq`
+   * an answer carried, sent back as `X-Roll-Min-Seq`, so a read region never answers older than
+   * what this client wrote or read.
+   */
+  let seq = 0;
+  const minSeq = (): Record<string, string> => (seq ? { "x-roll-min-seq": String(seq) } : {});
+  const saw = (res: Response) => {
+    const s = res.headers.get("x-roll-seq");
+    if (s && /^\d{1,15}$/.test(s)) seq = Math.max(seq, Number(s));
+  };
 
   /** `send` with the client's token; a logged-in client's that the server refuses is renewed, then tried once more. */
   async function authed(send: (token: string) => Promise<Response>): Promise<Response> {
@@ -413,7 +424,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
         `${base}${path}`,
         {
           method,
-          headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+          headers: { authorization: `Bearer ${token}`, ...minSeq(), ...(body === undefined ? {} : { "content-type": "application/json" }) },
           body: body === undefined ? undefined : JSON.stringify(body),
           cache: "no-store",
           signal,
@@ -421,6 +432,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
         waitMs,
       ),
     );
+    saw(res);
     const text = await textOf(res, signal);
     if (!res.ok) throw failure(res, text);
     return raw ? text : text ? parseAnswer(text) : null;
@@ -473,10 +485,11 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     const res = await authed((token) =>
       doFetch(`${base}${url}${sep}digest=1`, {
         method: "GET",
-        headers: { authorization: `Bearer ${token}`, ...(hit?.etag ? { "if-none-match": `"${hit.etag}"` } : {}) },
+        headers: { authorization: `Bearer ${token}`, ...minSeq(), ...(hit?.etag ? { "if-none-match": `"${hit.etag}"` } : {}) },
         cache: "no-store",
       }),
     );
+    saw(res);
     if (res.status === 304 && hit) {
       hit.at = now();
       return hit.values;

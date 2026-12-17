@@ -8,6 +8,8 @@ import { repoHead } from "@/lib/code-meta";
 import { reviewHeadline } from "@/lib/review";
 import { CHANGES_PAGE } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
+import { namesViewer } from "@/lib/change-query";
+import { useViewer } from "@/lib/viewer";
 
 const FILTERS = [
   { key: "open", label: "Open", match: (c: Change) => c.state === "open" || c.state === "queued" || c.state === "conflict" },
@@ -16,10 +18,16 @@ const FILTERS = [
   { key: "all", label: "All", match: () => true },
 ] as const;
 
+const QUICK = [
+  { label: "Review requested", q: "review-requested:@me" },
+  { label: "Yours", q: "author:@me" },
+] as const;
+
 /** Changes (≈ pull requests): what agents and people have proposed, and what landed. */
 export const Route = createFileRoute("/$owner/$repo/changes/")({
   // Each tab asks the server for its own states (an older open one was missing past the newest 200).
-  // A page is `before` the last one's number; `q` searches titles (GitHub's pages and search box).
+  // A page is `before` the last one's number; `q` is GitHub's search box (title words and
+  // qualifiers, lib/change-query.ts).
   loaderDeps: ({ search }) => {
     const s = search as { state?: string; before?: string | number; q?: string };
     const before = Number(s.before);
@@ -29,6 +37,8 @@ export const Route = createFileRoute("/$owner/$repo/changes/")({
     const data = await import("@/lib/repo-data");
     return data.changes(repo, tab, { before, q });
   },
+  // `@me` is the viewer, whom the server (reading anonymously) doesn't know: the browser loads it.
+  ssr: ({ search }) => !(search.status === "success" && namesViewer((search.value as { q?: unknown }).q as string | undefined)),
   head: ({ match }) => repoHead(match, "Pull requests"),
   component: Changes,
   pendingComponent: () => <TableSkeleton rows={8} />,
@@ -48,6 +58,9 @@ function Changes() {
   const { changes, capped, now } = Route.useLoaderData();
   const filter = FILTERS.find((f) => f.key === tab) ?? FILTERS[0];
   const shown = sortChanges(changes.filter(filter.match));
+  const viewer = useViewer();
+  // GitHub's shortcuts beside the box, for someone signed in.
+  const mine = viewer.status === "signed_in" ? QUICK : [];
   return (
     <div className="space-y-4">
       <nav className="flex flex-wrap items-center gap-1 text-[13px]" aria-label="Filter pull requests">
@@ -69,14 +82,15 @@ function Changes() {
           Push any branch but <span className="font-mono">{main}</span> to open a pull request: <span className="font-mono">roll push</span> or <span className="font-mono">git push</span>.
         </p>
       </nav>
-      <form method="get" className="flex items-center gap-2" role="search">
+      <form method="get" className="flex flex-wrap items-center gap-2" role="search">
         {tab !== "open" && <input type="hidden" name="state" value={tab} />}
         <input
           name="q"
           defaultValue={q ?? ""}
           key={q ?? ""}
-          placeholder="Search titles"
-          aria-label="Search pull request titles"
+          placeholder="Search, or author: label: is:draft"
+          aria-label="Search pull requests"
+          title="Words search titles. Narrow with author:name, label:name (quote one with spaces), review-requested:name, is:draft or -is:draft; @me is you."
           className="h-8 w-[min(320px,100%)] rounded-lg border border-line-2 bg-panel px-2.5 text-[13px] text-fg placeholder:text-subtle outline-none focus:border-accent/60"
         />
         {(q || before) && (
@@ -84,10 +98,24 @@ function Changes() {
             {q ? "Clear search" : "Newest"}
           </Link>
         )}
+        {mine.map((m) => (
+          <Link
+            key={m.q}
+            href={`?${new URLSearchParams({ ...(tab === "open" ? {} : { state: tab }), q: m.q })}`}
+            aria-current={q === m.q ? "true" : undefined}
+            className={`rounded-lg px-2 py-1 text-[12px] transition ${q === m.q ? "bg-panel-2 text-fg" : "text-muted hover:text-fg"}`}
+          >
+            {m.label}
+          </Link>
+        ))}
       </form>
       {shown.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">
-          {filter.key === "open" ? "Nothing in flight — every pull request has landed or closed." : `No ${filter.label.toLowerCase()} pull requests.`}
+          {q
+            ? `No ${filter.key === "all" ? "" : `${filter.label.toLowerCase()} `}pull requests match.`
+            : filter.key === "open"
+              ? "Nothing in flight — every pull request has landed or closed."
+              : `No ${filter.label.toLowerCase()} pull requests.`}
         </p>
       ) : (
         <ul className="overflow-hidden rounded-xl border border-line bg-panel">

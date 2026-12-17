@@ -7,6 +7,7 @@ mod local_agent;
 mod mount;
 mod vm_login;
 mod repo;
+pub(crate) mod seen;
 #[cfg(windows)]
 pub mod service;
 
@@ -3980,12 +3981,14 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     url.push_str(&format!("&{k}={}", enc(&v)));
                 }
             }
-            let mut req = c.api.http.get(url);
+            let path = url[c.api.base.len()..].to_string();
+            let mut req = c.api.seq(&path, c.api.http.get(url));
             if let Some(k) = &c.api.bearer().await? {
                 req = req.roll_auth(k);
             }
             let res = req.send().await?;
             crate::refuse_redirect(&c.api.base, &res)?;
+            seen::saw(&c.api.base, &path, res.headers());
             let status = res.status();
             let text = zeroize::Zeroizing::new(res.text().await?);
             if !status.is_success() {
@@ -7146,6 +7149,8 @@ async fn post_login(api: &Api, proof: Value) -> anyhow::Result<(String, i64)> {
     }
     let res = req.send().await.with_context(|| format!("can't reach {} to log in", api.base))?;
     crate::refuse_redirect(&api.base, &res)?;
+    // The login's grant is read back in a read region: its reads wait for it.
+    seen::saw(&api.base, "/v1/secrets/login", res.headers());
     let status = res.status();
     let v: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {

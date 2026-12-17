@@ -455,8 +455,9 @@ impl Api {
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }
-        let res = req.send().await.with_context(|| unreachable(&self.base))?;
+        let res = self.seq(path, req).send().await.with_context(|| unreachable(&self.base))?;
         refuse_redirect(&self.base, &res)?;
+        secrets::seen::saw(&self.base, path, res.headers());
         if !res.status().is_success() {
             let status = res.status();
             let text = res.text().await.unwrap_or_default();
@@ -479,8 +480,9 @@ impl Api {
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }
-        let res = req.send().await.with_context(|| unreachable(&self.base))?;
+        let res = self.seq(path, req).send().await.with_context(|| unreachable(&self.base))?;
         refuse_redirect(&self.base, &res)?;
+        secrets::seen::saw(&self.base, path, res.headers());
         if !res.status().is_success() {
             let status = res.status();
             let text = res.text().await.unwrap_or_default();
@@ -611,6 +613,7 @@ impl Api {
         if let Some(b) = body {
             req = req.json(b);
         }
+        let req = self.seq(path, req);
         // Only a scoped or signed-in token can be asked about, and the gate holds such a request
         // up to a minute before it answers: say so rather than sit silent (a long poll waits anyway).
         let may_ask = approval.is_none() && !path.contains("wait=") && used.as_deref().is_some_and(|t| t.starts_with("rlt_") || t.starts_with("rlo_"));
@@ -627,8 +630,17 @@ impl Api {
         refuse_redirect(&self.base, &res)?;
         let status = res.status();
         warn_expiry(res.headers());
+        secrets::seen::saw(&self.base, path, res.headers());
         let next = res.headers().get("x-roll-next-after").and_then(|v| v.to_str().ok()).map(str::to_string);
         Ok((status, res.text().await?, used, next))
+    }
+    /// `req` to roll secrets with the newest `seq` this machine saw for its project
+    /// (`X-Roll-Min-Seq`): a read region answers it no older than that.
+    fn seq(&self, path: &str, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match secrets::seen::min_seq(&self.base, path) {
+            Some(s) => req.header("x-roll-min-seq", s),
+            None => req,
+        }
     }
     /// The token to send: a workload identity's login, logging in again when it's near its end.
     async fn bearer(&self) -> anyhow::Result<Option<String>> {
@@ -666,8 +678,9 @@ impl Api {
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }
-        let res = req.send().await.with_context(|| unreachable(&self.base))?;
+        let res = self.seq(p, req).send().await.with_context(|| unreachable(&self.base))?;
         refuse_redirect(&self.base, &res)?;
+        secrets::seen::saw(&self.base, p, res.headers());
         let status = res.status();
         let text = res.text().await?;
         if !status.is_success() {
