@@ -644,10 +644,11 @@ if not types:
 def journey_ship_from_github():
     """A bot's playbook end to end (docs/code/bots.md §7.8, "Playbooks"): ship_from_github's steps
     read as a bot reads them (roll_find_tools with its name), then its chain on this rolld, every
-    product on: a project, Postgres, Redis, a service from an image with both linked (roll writes
-    the connection strings into it), apps_link again as for a service that exists, a redeploy and
-    its wait. Each tool it calls must be one the playbook names, and no answer along the way may
-    hold a credential the databases were made with: the bot never sees one."""
+    product on: a project, Redis, Postgres when this rolld can make one, a service from an image
+    linked to them (roll writes the connection strings into it), apps_link again as for a service
+    that exists, a deploy (nothing is live yet) and its wait. Each tool it calls must be one the
+    playbook names, and no answer along the way may hold a credential the databases were made
+    with: the bot never sees one."""
     jfails = []
     steps = rpc("tools/call", {"name": "roll_find_tools", "arguments": {"workflow": "ship_from_github", "arguments": {}}}).get("result", {})
     text = " ".join(c.get("text", "") for c in steps.get("content", []))
@@ -669,7 +670,15 @@ def journey_ship_from_github():
     pid = proj.get("id")
     if not pid:
         return jfails
-    pgm = step("postgres_create_project", {"name": "journey", "workspace_project": pid})
+    # Postgres is optional (still being built, and its computes need Docker): its step runs, and
+    # the chain goes on without it when this rolld can't make one, as the playbook says.
+    pr = rpc("tools/call", {"name": "postgres_create_project", "arguments": {"name": "journey", "workspace_project": pid}}).get("result", {})
+    answers.append(("postgres_create_project", json.dumps(pr)))
+    pgm = None if pr.get("isError") else (pr.get("structuredContent") or {})
+    if pgm is None:
+        print(f"journey ship_from_github: no Postgres here, going on without it ({json.dumps(pr.get('structuredContent'))[:160]})")
+    else:
+        collect(pgm, "", "postgres_create_project")
     rd = step("redis_create_database", {"name": "journey", "workspace_project": pid})
     pg_id = (pgm or {}).get("id") or ((pgm or {}).get("project") or {}).get("id")
     rd_id = (rd or {}).get("id") or ((rd or {}).get("database") or {}).get("id")
@@ -685,10 +694,12 @@ def journey_ship_from_github():
     for want in {l["kind"] for l in links}:
         if want not in kinds:
             jfails.append(f"journey ship_from_github: the service isn't linked to its {want} ({json.dumps(listed)[:200]})")
-    dep = step("apps_redeploy", {"service": sid, "env": "production", "message": "journey"}) or {}
+    # The made-up image never goes live, so this is the playbook's "nothing is live yet" case: a
+    # deploy, not a redeploy (which answers 409 not_deployed).
+    dep = step("apps_deploy", {"service": sid, "env": "production", "image": "registry.invalid/journey:2", "message": "journey"}) or {}
     dep_id = dep.get("id") or (dep.get("deploy") or {}).get("id")
     if not dep_id:
-        jfails.append(f"journey ship_from_github: apps_redeploy answered no deploy id: {json.dumps(dep)[:200]}")
+        jfails.append(f"journey ship_from_github: apps_deploy answered no deploy id: {json.dumps(dep)[:200]}")
     else:
         # A client without MCP tasks gets the status now. The image doesn't exist, so the deploy
         # fails in time; the playbook's own step is the call, not its outcome.

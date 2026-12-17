@@ -1907,7 +1907,10 @@ service on staging, make a preview on a fresh database branch, feed a search ind
 keep something in the person's own profile. Those are roll's workflows (`crates/roll-mcp/src/prompts.rs`),
 one source that is at once an MCP prompt, an Agent Skill (`skill://roll/<name>/SKILL.md`) and a
 `roll_find_tools` workflow. Each is short imperative steps naming the exact tool, saying what asks
-the person (a card in the bot's chat, reported as waiting, never asked twice) and what to report.
+the person (a card in the bot's chat, reported as waiting, never asked twice) and what to report:
+once, at the end, since the dashboard shows what the bot makes live (no polling or re-listing to
+show progress). Postgres is still being built: a playbook that uses it says to tell the person it
+isn't available here yet and carry on, and the deploy playbook is offered without it.
 
 - **How they reach a turn.** Not through the turn's prompt: they're served by roll's platform MCP
   server (`/v1/mcp`), which a turn holds as its `platform` server (the platform grant). A provider
@@ -1928,8 +1931,8 @@ the person (a card in the bot's chat, reported as waiting, never asked twice) an
   `needs` it isn't offered until it lands, a step naming it is skipped and said, and the test fails
   once the tool exists (take the entry off) or once no workflow names it.
 - **They're checked end to end.** The MCP sweep's journeys (`scripts/mcp-sweep.py`, `--writes`)
-  run the deploy playbook's chain against a rolld with every product on: a project, Postgres,
-  Redis, a service from an image, both linked, a deploy waited for, and no connection string in
+  run the deploy playbook's chain against a rolld with every product on: a project, Redis,
+  Postgres when that rolld has it working, a service from an image linked to them, a deploy waited for, and no connection string in
   any answer. The same journey driven by a bot's turn (the fake provider's `roll:journey`,
   `roll-cli/tests/agent.rs`) waits on the turn's `platform` server (`feat/bots-platform-reach`).
 
