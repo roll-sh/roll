@@ -14,10 +14,12 @@ const FIRST = 100;
 const MOST = 500;
 
 const quoted = (name: string) => "`" + name.replaceAll("`", "``") + "`";
+const pgQuoted = (name: string) => '"' + name.replaceAll('"', '""') + '"';
 
 /** What opening `t` runs: its first rows. */
-export function firstRows(template: ServiceTemplate, t: TemplateTable): string {
+export function firstRows(template: ServiceTemplate | "postgres", t: TemplateTable): string {
   if (template === "mysql") return `SELECT * FROM ${quoted(t.database)}.${quoted(t.name)} LIMIT ${FIRST}`;
+  if (template === "postgres") return `SELECT * FROM ${pgQuoted(t.database)}.${pgQuoted(t.name)} LIMIT ${FIRST}`;
   return JSON.stringify({ find: t.name, database: t.database, limit: FIRST });
 }
 
@@ -62,10 +64,10 @@ export function reachedBranch(project: Project, link: LinkedPg): Branch | null {
 
 /**
  * The service's linked roll Postgres databases, one row each: its name and branch, "Open in
- * Postgres" (the console, on that branch) and "Query (read-only)": the template's box (saved
- * queries, links, history, downloads) on `pg:<ref>`, which roll apps runs through roll postgres'
- * own query route with `read_only` (a role that can only read, at `read` on the endpoint), as the
- * viewer. A database the viewer can't read keeps only its link out.
+ * Postgres" (the console, on that branch) and "Query (read-only)": the template's box (its
+ * tables and views, completion, saved queries, links, history, downloads) on `pg:<ref>`, which
+ * roll apps runs through roll postgres' own query route with `read_only` (a role that can only
+ * read, at `read` on the endpoint), as the viewer. A database the viewer can't read keeps only its link out.
  */
 function LinkedPostgres({ service, env, links }: { service: string; env: string; links: readonly LinkedPg[] }) {
   return (
@@ -84,9 +86,30 @@ function PgRow({ service, env, link }: { service: string; env: string; link: Lin
   const [open, setOpen] = useState(false);
   const source: QuerySource = `pg:${link.ref}`;
   const q = useQueries(service, env, source, open);
+  const [tables, setTables] = useState<{ list: TemplateTable[]; cut: boolean } | null>(null);
+  const [tablesFailed, setTablesFailed] = useState<string | null>(null);
+  const [opened, setOpened] = useState<{ key: string; text: string } | null>(null);
   useEffect(() => {
     pgApi.project(link.ref).then(setProject, () => setProject("unread"));
   }, [link.ref]);
+  // Its tables and views, read through roll apps as the viewer once the box opens.
+  useEffect(() => {
+    if (!open || tables) return;
+    appsApi.templateTables(service, env, source).then(
+      (t) => {
+        setTables({ list: t.tables, cut: t.cut });
+        setTablesFailed(null);
+      },
+      (e: unknown) => setTablesFailed(message(e)),
+    );
+  }, [open, service, env, source, tables]);
+  const openTable = (t: TemplateTable) => {
+    const text = firstRows("postgres", t);
+    setOpened({ key: `${t.database}/${t.name}`, text });
+    q.setCurrent(null);
+    q.setQuery(text);
+    void q.run(askFor(text, null, source), FIRST);
+  };
   const p = project && project !== "unread" ? project : null;
   const branch = p ? reachedBranch(p, link) : null;
   const href = `/dashboard/databases?project=${encodeURIComponent(link.ref)}${branch ? `&branch=${encodeURIComponent(branch.id)}` : ""}`;
@@ -118,7 +141,12 @@ function PgRow({ service, env, link }: { service: string; env: string; link: Lin
       </div>
       {open && ep && (
         <div className="mt-3 grid gap-4 lg:grid-cols-[15rem_minmax(0,1fr)]">
-          <div className={`${panel} self-start py-1 empty:hidden`}>
+          <div className={`${panel} self-start py-1`}>
+            {tablesFailed && !tables ? (
+              <p className="px-5 py-2 text-[12px] text-danger">{tablesFailed}</p>
+            ) : (
+              <TableList tables={tables} isOpen={(key) => opened?.key === key && opened.text === q.query} onOpen={openTable} qualify={(t) => t.database !== "public"} reading="Reading its tables…" />
+            )}
             <SavedList q={q} service={service} env={env} source={source} />
             <RecentList q={q} service={service} env={env} source={source} />
           </div>
@@ -130,19 +158,17 @@ function PgRow({ service, env, link }: { service: string; env: string; link: Lin
                 runBox();
               }}
             >
-              <textarea
-                className={`${input} min-h-20 w-full resize-y font-mono text-[12.5px]`}
+              <QueryBox
+                service={service}
+                env={env}
+                source={source}
+                dialect="postgres"
+                tables={tables?.list ?? []}
                 value={q.query}
-                onChange={(e) => q.setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault();
-                    runBox();
-                  }
-                }}
+                onChange={q.setQuery}
+                onRun={runBox}
                 placeholder="SELECT * FROM users LIMIT 10"
-                spellCheck={false}
-                aria-label={`Query ${p?.name ?? link.ref}`}
+                label={`Query ${p?.name ?? link.ref}`}
               />
               <QueryActions q={q} hint="As a role that can only read: Postgres refuses a write. It wakes the branch's compute if it's asleep." />
             </form>
@@ -455,34 +481,7 @@ function TemplateData({ service, env, template }: { service: string; env: string
   return (
     <div className="grid gap-4 lg:grid-cols-[15rem_minmax(0,1fr)]">
       <Panel title={what}>
-        {!tables ? (
-          <p className="px-5 py-4 text-[13px] text-muted">Reading its {what.toLowerCase()}, waking it if it&apos;s asleep…</p>
-        ) : tables.list.length === 0 ? (
-          <p className="px-5 py-4 text-[13px] text-muted">None yet.</p>
-        ) : (
-          <ul className="max-h-[32rem] overflow-y-auto py-1">
-            {tables.list.map((t) => {
-              const key = `${t.database}/${t.name}`;
-              return (
-                <li key={key}>
-                  <button
-                    type="button"
-                    onClick={() => open(t)}
-                    aria-current={isOpen(key) ? "true" : undefined}
-                    className={`flex w-full items-baseline gap-2 px-5 py-1.5 text-left text-[13px] transition-colors ${isOpen(key) ? "text-fg" : "text-muted hover:text-fg"}`}
-                  >
-                    <span className="min-w-0 truncate font-mono">
-                      {several && <span className="text-subtle">{t.database}.</span>}
-                      {t.name}
-                    </span>
-                    <span className="ml-auto shrink-0 font-mono text-[11.5px] tabular-nums text-subtle">{t.kind === "view" ? "view" : (t.rows ?? "")}</span>
-                  </button>
-                </li>
-              );
-            })}
-            {tables.cut && <li className="px-5 py-1.5 text-[12px] text-subtle">The first 1,000.</li>}
-          </ul>
-        )}
+        <TableList tables={tables} isOpen={isOpen} onOpen={open} qualify={() => several} reading={`Reading its ${what.toLowerCase()}, waking it if it's asleep…`} />
         <SavedList q={q} service={service} env={env} source={undefined} />
         <RecentList q={q} service={service} env={env} source={undefined} />
       </Panel>
@@ -510,6 +509,39 @@ function TemplateData({ service, env, template }: { service: string; env: string
         {q.answer && <Rows answer={q.answer} />}
       </div>
     </div>
+  );
+}
+
+/**
+ * A database's tables (collections), each opening on its first rows: its database (schema) before
+ * its name where `qualify` says so, its estimated rows or "view" beside it.
+ */
+function TableList({ tables, isOpen, onOpen, qualify, reading }: { tables: { list: TemplateTable[]; cut: boolean } | null; isOpen: (key: string) => boolean; onOpen: (t: TemplateTable) => void; qualify: (t: TemplateTable) => boolean; reading: string }) {
+  if (!tables) return <p className="px-5 py-4 text-[13px] text-muted">{reading}</p>;
+  if (tables.list.length === 0) return <p className="px-5 py-4 text-[13px] text-muted">None yet.</p>;
+  return (
+    <ul className="max-h-[32rem] overflow-y-auto py-1">
+      {tables.list.map((t) => {
+        const key = `${t.database}/${t.name}`;
+        return (
+          <li key={key}>
+            <button
+              type="button"
+              onClick={() => onOpen(t)}
+              aria-current={isOpen(key) ? "true" : undefined}
+              className={`flex w-full items-baseline gap-2 px-5 py-1.5 text-left text-[13px] transition-colors ${isOpen(key) ? "text-fg" : "text-muted hover:text-fg"}`}
+            >
+              <span className="min-w-0 truncate font-mono">
+                {qualify(t) && <span className="text-subtle">{t.database}.</span>}
+                {t.name}
+              </span>
+              <span className="ml-auto shrink-0 font-mono text-[11.5px] tabular-nums text-subtle">{t.kind === "view" ? "view" : (t.rows ?? "")}</span>
+            </button>
+          </li>
+        );
+      })}
+      {tables.cut && <li className="px-5 py-1.5 text-[12px] text-subtle">The first 1,000.</li>}
+    </ul>
   );
 }
 

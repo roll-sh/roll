@@ -2,12 +2,15 @@
  * Completion in the Data tab's query box (Supabase's SQL editor; docs/apps/README.md, "Data tab"):
  * what's being typed at the caret (`context`), then what to offer there (`candidates`). Pure: the
  * box reads a table's columns once per tab (`…/template/tables/{table}/columns`) and hands them in.
+ * A linked roll Postgres' SQL (`postgres`) reads as MySQL's but for its quoting (`"name"`, no `#`
+ * comment, no backslash escape), and names a table outside `public` as `schema.table`.
  */
 import type { TemplateTable } from "./apps-api";
 
-export type Dialect = "mysql" | "mongodb";
+export type Dialect = "mysql" | "mongodb" | "postgres";
+type Sql = Exclude<Dialect, "mongodb">;
 
-/** A table as the text names it: `t`, `` `db`.`t` ``, or a MongoDB query's collection. */
+/** A table as the text names it: `t`, `` `db`.`t` ``, `"schema"."t"`, or a MongoDB query's collection. */
 export interface TableRef {
   database?: string;
   name: string;
@@ -20,8 +23,8 @@ export interface Context {
   from: number;
   /** Opens as soon as it's typed into, before a letter: after `t.`, or an opening quote. */
   eager: boolean;
-  /** How a name goes in: bare (backquoted when it must be), inside backquotes, or inside a JSON string. */
-  quote: "sql" | "backtick" | "json";
+  /** How a name goes in: bare (quoted when it must be), inside backquotes (MySQL) or double quotes (Postgres), or inside a JSON string. */
+  quote: "sql" | "backtick" | "dquote" | "json";
   /** Tables (collections) offered: every one, one database's (after `db.`), or none. */
   tables: boolean | { database: string };
   /** The tables whose columns (fields) are offered. */
@@ -48,6 +51,13 @@ export const MYSQL_KEYWORDS = [
   "SUBSTRING", "TRIM", "NOW", "DATE", "DATE_FORMAT", "TIMESTAMPDIFF", "INTERVAL", "JSON_EXTRACT", "TRUE", "FALSE",
 ] as const;
 
+/** Postgres' words the box offers: MySQL's that Postgres shares, and its own. */
+export const POSTGRES_KEYWORDS = [
+  ...MYSQL_KEYWORDS.filter((w) => !["SHOW", "TABLES", "COLUMNS", "DATABASES", "INDEX", "DESCRIBE", "IFNULL", "CONVERT", "DATE_FORMAT", "TIMESTAMPDIFF", "JSON_EXTRACT"].includes(w)),
+  "ILIKE", "SIMILAR", "FETCH", "FIRST", "NEXT", "ROWS", "ONLY", "NULLS", "LAST", "LATERAL", "FILTER", "EXTRACT",
+  "DATE_TRUNC", "STRING_AGG", "ARRAY_AGG", "JSONB_AGG", "CURRENT_DATE", "CURRENT_TIMESTAMP",
+] as const;
+
 /** MongoDB's query operators, then a pipeline's stages and accumulators (never `$out` or `$merge`: the tab reads). */
 export const MONGO_OPERATORS = [
   "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$and", "$or", "$nor", "$not", "$exists", "$type",
@@ -62,7 +72,7 @@ const MONGO_KEYS = ["find", "filter", "projection", "sort", "skip", "limit", "ag
 
 /** The words after which a table's name comes. */
 const TABLE_WORDS = new Set(["FROM", "JOIN", "TABLE", "DESCRIBE", "DESC", "EXPLAIN", "INTO", "UPDATE"]);
-const KEYWORDS = new Set<string>(MYSQL_KEYWORDS);
+const KEYWORDS: Record<Sql, ReadonlySet<string>> = { mysql: new Set(MYSQL_KEYWORDS), postgres: new Set(POSTGRES_KEYWORDS) };
 const WORD = /[\p{L}\p{N}_$]/u;
 
 interface Tok {
@@ -70,25 +80,29 @@ interface Tok {
   text: string;
   start: number;
   end: number;
+  /** A word that's one of the dialect's keywords: never a name. */
+  keyword?: boolean;
 }
 
 /**
- * MySQL's text as tokens (words, backquoted names, punctuation), strings and comments left out,
- * and what the caret is inside: a string or comment (nothing is offered), a backquoted name (its
- * start), or neither.
+ * SQL's text as tokens (words, quoted names, punctuation), strings and comments left out, and what
+ * the caret is inside: a string or comment (nothing is offered), a quoted name (its start), or
+ * neither. MySQL quotes a name in backquotes, takes `"` for a string, `\` escapes in one and `#`
+ * starts a comment; Postgres quotes a name in `"` and has none of the rest.
  */
-function sqlTokens(text: string, caret: number): { toks: Tok[]; inside: "dead" | number | null } {
+function sqlTokens(dialect: Sql, text: string, caret: number): { toks: Tok[]; inside: "dead" | number | null } {
+  const ident = dialect === "mysql" ? "`" : '"';
   const toks: Tok[] = [];
   let inside: "dead" | number | null = null;
   let i = 0;
   while (i < text.length) {
     const c = text[i];
     const start = i;
-    if (c === "'" || c === '"' || c === "`") {
+    if (c === "'" || c === ident || (dialect === "mysql" && c === '"')) {
       i++;
       let name = "";
       while (i < text.length) {
-        if (c !== "`" && text[i] === "\\") i += 2;
+        if (dialect === "mysql" && c !== ident && text[i] === "\\") i += 2;
         else if (text[i] === c && text[i + 1] === c) {
           name += c;
           i += 2;
@@ -97,9 +111,9 @@ function sqlTokens(text: string, caret: number): { toks: Tok[]; inside: "dead" |
       }
       const closed = i < text.length;
       if (closed) i++;
-      if (start < caret && (closed ? caret < i : caret <= text.length)) inside = c === "`" ? start : "dead";
-      if (c === "`") toks.push({ kind: "quoted", text: name, start, end: i });
-    } else if (c === "#" || (c === "-" && text[i + 1] === "-" && (i + 2 >= text.length || /\s/.test(text[i + 2])))) {
+      if (start < caret && (closed ? caret < i : caret <= text.length)) inside = c === ident ? start : "dead";
+      if (c === ident) toks.push({ kind: "quoted", text: name, start, end: i });
+    } else if ((dialect === "mysql" && c === "#") || (c === "-" && text[i + 1] === "-" && (dialect === "postgres" || i + 2 >= text.length || /\s/.test(text[i + 2])))) {
       while (i < text.length && text[i] !== "\n") i++;
       if (start < caret && caret <= i) inside = "dead";
     } else if (c === "/" && text[i + 1] === "*") {
@@ -108,7 +122,8 @@ function sqlTokens(text: string, caret: number): { toks: Tok[]; inside: "dead" |
       if (start < caret && (close < 0 ? caret <= i : caret < i)) inside = "dead";
     } else if (WORD.test(c)) {
       while (i < text.length && WORD.test(text[i])) i++;
-      toks.push({ kind: "word", text: text.slice(start, i), start, end: i });
+      const word = text.slice(start, i);
+      toks.push({ kind: "word", text: word, start, end: i, keyword: KEYWORDS[dialect].has(word.toUpperCase()) });
     } else {
       i++;
       if (!/\s/.test(c)) toks.push({ kind: "punct", text: c, start, end: i });
@@ -117,7 +132,7 @@ function sqlTokens(text: string, caret: number): { toks: Tok[]; inside: "dead" |
   return { toks, inside };
 }
 
-const isName = (t: Tok | undefined) => !!t && (t.kind === "quoted" || (t.kind === "word" && !KEYWORDS.has(t.text.toUpperCase())));
+const isName = (t: Tok | undefined) => !!t && (t.kind === "quoted" || (t.kind === "word" && !t.keyword));
 
 /** The tables a statement names after `FROM` or `JOIN` (`[db.]t [AS] alias`), keyed by what refers to each. */
 function sqlTables(toks: Tok[]): Map<string, TableRef> {
@@ -145,14 +160,14 @@ function sqlTables(toks: Tok[]): Map<string, TableRef> {
   return named;
 }
 
-function sqlContext(text: string, caret: number): Context | null {
-  const { toks, inside } = sqlTokens(text, caret);
+function sqlContext(dialect: Sql, text: string, caret: number): Context | null {
+  const { toks, inside } = sqlTokens(dialect, text, caret);
   if (inside === "dead") return null;
   let from = caret;
   let quote: Context["quote"] = "sql";
   if (typeof inside === "number") {
     from = inside + 1;
-    quote = "backtick";
+    quote = dialect === "mysql" ? "backtick" : "dquote";
   } else while (from > 0 && WORD.test(text[from - 1])) from--;
   const prefix = text.slice(from, caret);
   const head = quote === "backtick" ? from - 1 : from;
@@ -169,7 +184,7 @@ function sqlContext(text: string, caret: number): Context | null {
     return { ...base, eager: true, tables: { database: q!.text }, columnsOf: [{ name: q!.text }] };
   }
   if (last?.kind === "word" && TABLE_WORDS.has(last.text.toUpperCase())) return { ...base, eager: false, tables: true, columnsOf: [] };
-  return { ...base, eager: false, tables: true, columnsOf: [...new Set(sqlTables(toks).values())], words: MYSQL_KEYWORDS };
+  return { ...base, eager: false, tables: true, columnsOf: [...new Set(sqlTables(toks).values())], words: dialect === "mysql" ? MYSQL_KEYWORDS : POSTGRES_KEYWORDS };
 }
 
 /**
@@ -241,14 +256,15 @@ function mongoCollection(text: string): TableRef | null {
 
 /** What's being typed at `caret` in `text`, and what fits there; null where nothing is offered (a string's value, a comment). */
 export function context(dialect: Dialect, text: string, caret: number): Context | null {
-  return dialect === "mysql" ? sqlContext(text, caret) : mongoContext(text, caret);
+  return dialect === "mongodb" ? mongoContext(text, caret) : sqlContext(dialect, text, caret);
 }
 
-/** The table `ref` names: in its database when it says one, else the first of that name. */
+/** The table `ref` names: in its database (schema) when it says one, else `public`'s (Postgres' search path), else the first of that name. */
 export function resolve(ref: TableRef, tables: readonly TemplateTable[]): TemplateTable | undefined {
   const n = ref.name.toLowerCase();
-  const d = ref.database?.toLowerCase();
-  return tables.find((t) => t.name.toLowerCase() === n && (d === undefined || t.database.toLowerCase() === d));
+  const named = tables.filter((t) => t.name.toLowerCase() === n);
+  if (ref.database !== undefined) return named.find((t) => t.database.toLowerCase() === ref.database!.toLowerCase());
+  return named.find((t) => t.database === "public") ?? named[0];
 }
 
 /** The tables whose columns `ctx` offers (the box reads those it hasn't yet). */
@@ -260,6 +276,8 @@ export function needs(ctx: Context | null, tables: readonly TemplateTable[]): Te
 export const tableKey = (t: TemplateTable) => `${t.database}/${t.name}`;
 
 const BARE = /^[A-Za-z_$][\w$]*$/;
+/** A name Postgres reads as it is unquoted: it folds the rest to lower case. */
+const PG_BARE = /^[a-z_][a-z0-9_$]*$/;
 
 /**
  * What to offer at `ctx`: the columns of the tables it names, the tables, then the words; those
@@ -267,8 +285,18 @@ const BARE = /^[A-Za-z_$][\w$]*$/;
  * `ANALYZE`), never one already typed in full.
  */
 export function candidates(dialect: Dialect, ctx: Context, tables: readonly TemplateTable[], columns: (t: TemplateTable) => readonly string[] | undefined, most = 50): Candidate[] {
-  const put = (name: string) =>
-    ctx.quote === "json" ? JSON.stringify(name).slice(1, -1) : ctx.quote === "backtick" ? name.replaceAll("`", "``") : BARE.test(name) && !KEYWORDS.has(name.toUpperCase()) ? name : "`" + name.replaceAll("`", "``") + "`";
+  const put = (name: string) => {
+    if (ctx.quote === "json") return JSON.stringify(name).slice(1, -1);
+    if (ctx.quote === "backtick") return name.replaceAll("`", "``");
+    if (ctx.quote === "dquote") return name.replaceAll('"', '""');
+    if (dialect === "postgres") return PG_BARE.test(name) && !KEYWORDS.postgres.has(name.toUpperCase()) ? name : '"' + name.replaceAll('"', '""') + '"';
+    return BARE.test(name) && !KEYWORDS.mysql.has(name.toUpperCase()) ? name : "`" + name.replaceAll("`", "``") + "`";
+  };
+  // Postgres finds `public`'s tables unqualified; another schema's goes in as `schema.table`
+  // (inside an opened `"`, closing and reopening it around the dot).
+  const qualified = (t: TemplateTable) =>
+    dialect !== "postgres" || ctx.tables !== true || t.database === "public" ? null : { label: `${t.database}.${t.name}`, insert: ctx.quote === "dquote" ? `${put(t.database)}"."${put(t.name)}` : `${put(t.database)}.${put(t.name)}` };
+  const tableKind = (t: TemplateTable) => (t.kind === "view" || t.kind === "materialized_view" ? "view" : dialect === "mongodb" ? "collection" : "table");
   const all: Candidate[] = [];
   const seen = new Set<string>();
   const add = (label: string, kind: string, insert = put(label)) => {
@@ -279,7 +307,12 @@ export function candidates(dialect: Dialect, ctx: Context, tables: readonly Temp
   for (const t of needs(ctx, tables)) for (const c of columns(t) ?? []) add(c, dialect === "mongodb" ? "field" : "column");
   if (ctx.tables) {
     const db = typeof ctx.tables === "object" ? ctx.tables.database.toLowerCase() : null;
-    for (const t of tables) if (db === null || t.database.toLowerCase() === db) add(t.name, t.kind === "view" ? "view" : dialect === "mongodb" ? "collection" : "table");
+    for (const t of tables) {
+      if (db !== null && t.database.toLowerCase() !== db) continue;
+      const q = qualified(t);
+      if (q) add(q.label, tableKind(t), q.insert);
+      else add(t.name, tableKind(t));
+    }
   }
   for (const w of ctx.words) add(w, ctx.wordKind, w);
   const p = ctx.prefix.toLowerCase();

@@ -193,6 +193,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
         .route("/v1/code/changes/{id}/reopen", post(reopen_change))
+        .route("/v1/code/changes/{id}/update", post(update_branch))
         .route("/v1/code/changes/{id}/checks", post(report_check))
         .route("/v1/code/changes/{id}/preview", post(create_preview).delete(delete_preview))
         .route("/v1/code/changes/{id}/unstored/{fingerprint}", get(unstored_target))
@@ -1251,6 +1252,12 @@ async fn reopen_change(State(code): S, caller: Caller, Path(id): Path<String>) -
     Code::refuse_agent_reopen(&caller)?;
     let by = crate::inbox::person(&code, &caller)?;
     Ok(Json(code.reopen_change(&c, by.as_deref())?))
+}
+
+async fn update_branch(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
+    let (r, c) = code.writable_change(&caller, &id)?;
+    Code::refuse_agent_update(&caller)?;
+    Ok(Json(code.update_branch(&r, &caller, &c).await?))
 }
 
 #[derive(Deserialize)]

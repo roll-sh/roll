@@ -1178,6 +1178,65 @@ impl Code {
         Ok(c)
     }
 
+    /// GitHub's "Update branch": the default branch merged into the change, as its next revision.
+    /// A merge changeset on the change's head with the default branch's head as its second parent
+    /// (so their merge base moves there), each file the default branch changed since taken or
+    /// merged 3-way as the lander merges; its branch (a pushed one) moves to it too, only from the
+    /// head the change has. A conflict changes nothing and names its files (merge on a machine).
+    pub async fn update_branch(&self, r: &RepoRow, caller: &Caller, c: &Change) -> Result<Change> {
+        if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
+            return Err(Error::Conflict(format!("change {} is {}", c.number, c.state.as_str())));
+        }
+        // A host's pull request takes its commits from the host: update it there.
+        if c.github_pr.is_some() || c.origin.is_some() {
+            return Err(Error::Conflict("it's the host's pull request: update its branch there".into()));
+        }
+        let head = self.store.resolve_or_404(&r.id, &c.head)?;
+        let main = self.head(r)?.ok_or_else(|| Error::Conflict(format!("{} has no changesets yet", r.default_branch)))?;
+        let base = match self.merge_base_with(r, &main, &head)? {
+            crate::review::MergeBase::At(b) => b,
+            crate::review::MergeBase::Unrelated => return Err(Error::Conflict(format!("it shares no history with {}", r.default_branch))),
+            crate::review::MergeBase::TooFar => return Err(Error::Conflict(format!("it's too far from {} to find where it left: merge on a machine", r.default_branch))),
+        };
+        if base == main {
+            return Err(Error::Conflict(format!("it has everything on {} already", r.default_branch)));
+        }
+        let edits = match self.store.merge_edits(&r.id, &base, &head, &main).await.map_err(|e| Error::Unprocessable(e.to_string()))? {
+            Ok(edits) => edits,
+            Err(paths) => {
+                let shown: Vec<&str> = paths.iter().take(20).map(String::as_str).collect();
+                let more = if paths.len() > shown.len() { format!(" and {} more", paths.len() - shown.len()) } else { String::new() };
+                return Err(Error::Conflict(format!("{} and it both changed {}{more}: merge on a machine", r.default_branch, shown.join(", "))));
+            }
+        };
+        let into = c.branch.clone().unwrap_or_else(|| format!("#{}", c.number));
+        let merge = self
+            .store
+            .create_changeset(
+                &r.id,
+                NewChangeset {
+                    base: Some(head),
+                    other_parents: vec![main],
+                    author: self.signature(caller, None),
+                    committer: None,
+                    message: format!("Merge {} into {into}", r.default_branch),
+                    edits,
+                },
+            )
+            .await?;
+        // A pushed branch moves with it, only from where the change is (a push meanwhile wins).
+        if let Some(branch) = &c.branch {
+            let name = format!("refs/heads/{branch}");
+            if self.store.get_ref(&r.id, &name)?.is_some() {
+                self.store
+                    .update_ref(&r.id, &name, code_store::Expect::Is(head), Some(merge))
+                    .await
+                    .map_err(|_| Error::Conflict(format!("{branch} moved meanwhile: try again")))?;
+            }
+        }
+        self.revise_change_by(r, caller, c, &json!({ "changeset": cs_id(&merge) }), None).await
+    }
+
     /// Land a change on the default branch. Returns the land body; a conflict is
     /// [`Error::LandConflict`] (and the change records it). On a queue repo the change is
     /// queued instead (`status: "queued"`), unless an admin asks to `bypass` the queue.

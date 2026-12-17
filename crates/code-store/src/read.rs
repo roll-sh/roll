@@ -239,7 +239,7 @@ impl Store {
         Ok(out)
     }
 
-    fn root_tree(&self, repo: &str, cs: &ChangesetId) -> anyhow::Result<Oid> {
+    pub(crate) fn root_tree(&self, repo: &str, cs: &ChangesetId) -> anyhow::Result<Oid> {
         self.meta_or_404(repo, cs)?;
         Ok(self.derive_git(repo, cs)?.1)
     }
