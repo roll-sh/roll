@@ -2002,8 +2002,84 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
-on the watchdog's machine, are folded in):
+Working order (2026-12-17: what touches security first, then 2026-12-07's order; the product review's gaps,
+~/.local/share/roll-review/search/product-review-2026-11-30.md on the watchdog's machine, are folded in):
+- the document level security invariant ([dls-invariant.md](dls-invariant.md)) leaves: x-pack
+  records are read by a restriction only where named (inference endpoints, query rulesets,
+  GeoIP databases), and nothing fails when a new family is added; follow, downsample,
+  rollup, a transform's destination, shrink and split are under the check and have no test
+  row (a restore has one since #2886); documents a restriction's query looks up (a `terms` lookup, an enrich
+  index) are data, which it doesn't see; a write-only caller (no
+  `read` on the index) is under no restriction and types any field, unrecorded; a reindex,
+  a transform or a restore by an operator carries a restricted writer's types into an index
+  where a restriction names the field (review 3 of #2796, L2); a document's new field
+  costs a restricted writer two field tables (review 2 of #2796, L4); and the check's cost
+  with thousands of API keys that reach the index: about 4 ms warm and 30 ms after any role
+  or key changed on a 60-field index with 2,000 such keys (#2878's numbers; the sources of
+  every key are read again whenever one record changes);
+- where the read side answers less than its reference (reviews 6 and 7 of #2796, L3 and L2;
+  each was run against Elasticsearch 9.5.5 or OpenSearch 3.9.0, none reads more):
+  - term vectors' `term_statistics` and `field_statistics` under a role query are a 400; the
+    references answer the shard's numbers (a count of documents the reader can't read);
+  - a point in time opened by someone else is a 404; Elasticsearch lets any reader search
+    it under its own roles;
+  - `index_filter` under a role query (field caps, `_terms_enum`, a point in time) never
+    leaves an index out, and under field security one on a hidden field leaves it out
+    always; Elasticsearch decides both on the shard's values;
+  - a suggester, a sort or a collapse on a hidden field is a 400; Elasticsearch answers no
+    options or the missing value;
+  - an enrich policy made by a reader under a role query is a 403 (the invariant);
+  - on the OpenSearch dialect: a `global` aggregation and a term suggester under `dls` stay
+    inside the restriction (OpenSearch counts and suggests from every document); a masked
+    field is unmapped in `composite`, SQL `GROUP BY` and term vectors (OpenSearch answers
+    clear values); a get of a document changed since the last refresh is judged on what is
+    written now; an include list (`fls: ["name", "addr"]`) hides `addr.*`, and one naming a
+    nested object (`fls: ["docid", "items"]`) hides the object where OpenSearch searches
+    its leaves and prints `items: [{}]`; a masked field is unmapped in `fields`, queries,
+    aggregations and PPL `stats` too, where OpenSearch answers the hash (and a `flat_object`
+    key in clear); and a script still fails on a hidden field, where the Elasticsearch
+    dialect reads it as empty;
+  - over a linked remote: `_search/template` and `_rank_eval` answer 200 with nothing
+    searched, for every reader (Elasticsearch: the hits, or a 403 without remote
+    privileges); `_count`, `_terms_enum` and `_mvt` are a 400 or 403; SQL over a
+    multi-valued column is a 400; an EQL sequence answers its sequences with each event
+    `"missing": true`; and a mixed local and remote `terms` aggregation on a field that is
+    text locally answers the buckets of the side that has them, where Elasticsearch is a 400;
+  - over a loopback remote (the cluster naming itself): `_count`, `_field_caps`,
+    `_resolve`, ES|QL, SQL, EQL, `_pit` and a scroll are a 400, and `_terms_enum`, `_mvt`
+    and `_graph/explore` a 403, where Elasticsearch answers under the reader's roles;
+  - `suggest_field` and `suggest_text` as URL parameters are ignored (Elasticsearch
+    suggests, and refuses them under a role query); `format=smile` and
+    `Accept: application/smile` answer JSON text;
+  - a query's lookups in a search over a linked remote are read on the coordinating
+    cluster on the Elasticsearch dialect only (review 7, L1): the OpenSearch dialect still
+    sends them as written, an ES|QL request's `filter` and a field caps `index_filter`
+    were not looked at, and `more_like_this` documents are the remote's, as on 9.5.5;
+- a `data` key narrowed with `indices` still holds cluster `monitor`, so it reads cluster-wide
+  status beyond its indices: every index's name and mapping in the cluster state, the task list
+  and, since #2657, any stored async result's status (times, shard counts, an HTTP status; it
+  needs the id). To decide: a narrowed key without `monitor` (which clients then break), or a
+  narrower privilege of roll's own (review 1 of #2657);
+- what the async-status and privilege parity passes found on Elasticsearch 9.5.5 and left
+  (compatibility.md lists each): an async search whose body doesn't parse is stored as a
+  failure with an id where Elasticsearch answers the 400 alone; an OpenSearch-flavor role's
+  index names and field patterns still read `?` as a character, where the plugin reads one
+  character (to check on OpenSearch 3.9); a role's `run_as` names and application resources are
+  `*` alone on roll (never more than Elasticsearch grants: neither has an exception); a write a
+  pipeline moves is authorized there only where it lands, and on roll at the index it named as well
+  (stricter); a reindex's source also needs `indices:data/read/open_point_in_time` there, and
+  on roll the search alone; a named privilege held through several raw action names is held
+  there in `_has_privileges` and not on roll; a pattern too complex to build is refused there
+  at the role's put (500), and on roll `_has_privileges` answers 400 past its budget; opening
+  a SQL query is authorized as the ES|QL query it compiles to, not by `indices:data/read/sql`
+  and the search of its indices as its cursor's pages are (the same for `read`, different for
+  a role of raw action names); a stored result's owner (`security::resource_owner`) is one for
+  every caller of roll's own scoped routes, as a scroll's was (scopes that submit async
+  searches would read each other's by id); the automata of a query's include and exclude
+  regular expressions are still intersected whole (`Dfa::intersection` and its
+  `universal_states`: bounded by the query's 400,000 states, slow on a long chain);
+- a by-query that answers 403 for its `refresh` has written by then (review 1 of #2757; not
+  compared with Elasticsearch);
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
   - BP on the largest merges of a small node: BP's forward index is now built in two passes
     over the postings, 4 bytes a posting instead of 10 in the reservation (#2169), so with a
@@ -2049,64 +2125,11 @@ on the watchdog's machine, are folded in):
   weigh: a request that reads a just-finished async result (`GET _async_search/{id}`) during
   another request's save would answer before that result is stored, so a crash would lose a
   result the client saw (Elasticsearch stores a finished result before it serves it);
-- a `data` key narrowed with `indices` still holds cluster `monitor`, so it reads cluster-wide
-  status beyond its indices: every index's name and mapping in the cluster state, the task list
-  and, since #2657, any stored async result's status (times, shard counts, an HTTP status; it
-  needs the id). To decide: a narrowed key without `monitor` (which clients then break), or a
-  narrower privilege of roll's own (review 1 of #2657);
-- the document level security invariant ([dls-invariant.md](dls-invariant.md)) leaves: x-pack
-  records are read by a restriction only where named (inference endpoints, query rulesets,
-  GeoIP databases), and nothing fails when a new family is added; restore, follow,
-  downsample, rollup, a transform's destination, shrink and split are under the check and
-  have no test row; documents a restriction's query looks up (a `terms` lookup, an enrich
-  index) are data, which it doesn't see; a write-only caller (no
-  `read` on the index) is under no restriction and types any field, unrecorded; a reindex,
-  a transform or a restore by an operator carries a restricted writer's types into an index
-  where a restriction names the field (review 3 of #2796, L2); and a document's new field
-  costs a restricted writer two field tables (review 2 of #2796, L4);
-- where the read side answers less than its reference (review 6 of #2796, L3; each was run
-  against Elasticsearch 9.5.5 or OpenSearch 3.9.0, none reads more):
-  - term vectors' `term_statistics` and `field_statistics` under a role query are a 400; the
-    references answer the shard's numbers (a count of documents the reader can't read);
-  - a point in time opened by someone else is a 404; Elasticsearch lets any reader search
-    it under its own roles;
-  - `index_filter` under a role query (field caps, `_terms_enum`, a point in time) never
-    leaves an index out, and under field security one on a hidden field leaves it out
-    always; Elasticsearch decides both on the shard's values;
-  - a suggester, a sort or a collapse on a hidden field is a 400; Elasticsearch answers no
-    options or the missing value;
-  - an enrich policy made by a reader under a role query is a 403 (the invariant);
-  - on the OpenSearch dialect: a `global` aggregation and a term suggester under `dls` stay
-    inside the restriction (OpenSearch counts and suggests from every document); a masked
-    field is unmapped in `composite`, SQL `GROUP BY` and term vectors (OpenSearch answers
-    clear values); a get of a document changed since the last refresh is judged on what is
-    written now; an include list (`fls: ["name", "addr"]`) hides `addr.*`; and a script
-    still fails on a hidden field, where the Elasticsearch dialect now reads it as empty;
-- a by-query that answers 403 for its `refresh` has written by then (review 1 of #2757; not
-  compared with Elasticsearch);
 - differences from Elasticsearch 9.5.5 the pass-through fixture ran into
   (`passthrough_runtime_name.json` asks around them): a hit's `fields` lists runtime fields
   after the mapped ones, and a field before its multi-field when a pattern reaches both, where
   Elasticsearch orders them all as one map; and `_query` and `_sql` with `format=txt` answer
   `text/plain; charset=UTF-8`, Elasticsearch `text/plain`;
-- what the async-status and privilege parity passes found on Elasticsearch 9.5.5 and left
-  (compatibility.md lists each): an async search whose body doesn't parse is stored as a
-  failure with an id where Elasticsearch answers the 400 alone; an OpenSearch-flavor role's
-  index names and field patterns still read `?` as a character, where the plugin reads one
-  character (to check on OpenSearch 3.9); a role's `run_as` names and application resources are
-  `*` alone on roll (never more than Elasticsearch grants: neither has an exception); a write a
-  pipeline moves is authorized there only where it lands, and on roll at the index it named as well
-  (stricter); a reindex's source also needs `indices:data/read/open_point_in_time` there, and
-  on roll the search alone; a named privilege held through several raw action names is held
-  there in `_has_privileges` and not on roll; a pattern too complex to build is refused there
-  at the role's put (500), and on roll `_has_privileges` answers 400 past its budget; opening
-  a SQL query is authorized as the ES|QL query it compiles to, not by `indices:data/read/sql`
-  and the search of its indices as its cursor's pages are (the same for `read`, different for
-  a role of raw action names); a stored result's owner (`security::resource_owner`) is one for
-  every caller of roll's own scoped routes, as a scroll's was (scopes that submit async
-  searches would read each other's by id); the automata of a query's include and exclude
-  regular expressions are still intersected whole (`Dfa::intersection` and its
-  `universal_states`: bounded by the query's 400,000 states, slow on a long chain);
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);
