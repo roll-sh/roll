@@ -3008,7 +3008,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   a link (a comment never makes its readers' browsers ask another server). A private repo's picture
   is read again with the viewer's credentials when the browser can't load it.
 
-## The thirty-seventh review's fixes: list filters and pictures (#TAG)
+## The thirty-seventh review's fixes: list filters and pictures (#2966)
 
 - A renamed or moved repo's pictures answer 301 to their new address (the repo's own 301 dropped
   the path, so every posted picture broke). A picture is taken down by whoever uploaded it or a
