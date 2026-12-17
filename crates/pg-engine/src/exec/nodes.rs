@@ -3289,10 +3289,14 @@ impl ProjectNode {
     fn compute_below(&mut self, ctx: &ExecCtx) -> Result<()> {
         self.tried = true;
         self.set_moves();
+        // (Every row read, over a sequential scan: its chunks give the columns, below, not
+        // rows made of them one at a time.)
+        let by_chunks = self.whole && self.input.chunks_for_whole();
         // (Every expression a column of the input's, each read once, in their order: the
         // input's rows made of just those.)
         if self.topk.is_none()
             && !ctx.instrumented()
+            && !by_chunks
             && let Some(m) = &self.moves
             && m.len() == self.exprs.len()
             && m.iter().enumerate().all(|(i, &c)| c != NOT_MOVED && (i == 0 || m[i - 1] < c))
@@ -3316,6 +3320,7 @@ impl ProjectNode {
             let mapped = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>();
             // (Not when they read every column up to their last: nothing before it to leave out.)
             if n.cols.len() < need.len()
+                && !by_chunks
                 && let Some(mapped) = &mapped
                 && self.input.project_columns(&n.cols, ctx)
             {

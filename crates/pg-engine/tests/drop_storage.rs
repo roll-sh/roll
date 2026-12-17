@@ -1,5 +1,5 @@
-//! Drops stream their deletes (`Txn::delete_range`): DROP INDEX and TRUNCATE (DROP TABLE's)
-//! delete every record of what they drop, a chunk at a time, past the chunk size, inside and
+//! Drops stream their deletes (`Txn::delete_range`): DROP INDEX, REINDEX CONCURRENTLY's drop of
+//! the old index and TRUNCATE (DROP TABLE's) delete every record of what they drop, a chunk at a time, past the chunk size, inside and
 //! outside transaction blocks, rolled back or not, and with the transaction's own writes in
 //! the range.
 
@@ -38,6 +38,12 @@ fn drops_delete_every_record() {
     s.query("DROP INDEX t_b").unwrap();
     let after = keys(&store);
     assert!(before - after >= 12_000 && before - after < 12_100, "{before} -> {after}");
+    assert_eq!(one(&mut s, "SELECT count(*) FROM t WHERE c = 'x77'"), "[[Int8(1)]]");
+
+    // REINDEX CONCURRENTLY: the copy's 12,000 entries in, the old index's out with it.
+    s.query("REINDEX INDEX CONCURRENTLY t_c").unwrap();
+    let reindexed = keys(&store);
+    assert!(reindexed.abs_diff(after) < 100, "{after} -> {reindexed}");
     assert_eq!(one(&mut s, "SELECT count(*) FROM t WHERE c = 'x77'"), "[[Int8(1)]]");
 
     // TRUNCATE with the transaction's own rows in the range, then a savepoint rolled back.

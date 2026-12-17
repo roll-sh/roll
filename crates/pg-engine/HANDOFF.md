@@ -11212,6 +11212,109 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## REINDEX CONCURRENTLY in its transactions: each index's copy built once, swapped in, the old one dropped (agent 351)
+
+Until now REINDEX CONCURRENTLY was one transaction. It waited for the writers, older snapshots and
+readers upfront (`wait_for_lockers` / `wait_for_older_snapshots`, in a loop), checked each copy's build
+(`index_build_error`, then `commit_on_error`), and then gave each index a new oid in place (`renumber_index`),
+rebuilding its entries under the old index's id. That cost two passes over the table where 18.6 makes one.
+A failed REINDEX TABLE left only the failing index's copy. Readers saw the swap and the new entries at a
+single commit.
+
+Now `session/ddl/reindexcc.rs` `reindex_concurrently` runs ReindexRelationConcurrently's transactions for a
+table that isn't temporary (a materialized view's storage too), through `Ddl::next_phase`. Session locks
+(`Ddl::session_locks`, ShareUpdateExclusiveLock) on the table, its TOAST table and index, the indexes and
+their copies hold across the statement.
+
+1. **Copies.** Each index gets a copy, `<name>_ccnew`, with a new oid and its own entry range (an index
+   whose entries are the rows, `id` 0, keeps that). The copy goes into the catalog INVALID and not ready,
+   in the index's tablespace or the statement's, without primary, parent, CLUSTER or replica identity
+   marks. This commits, so a failure from here on leaves every copy INVALID, as in 18.6.
+2. **Builds.** Once the table's writers have ended (WaitForLockers, ShareLock, its own transaction), each
+   copy is built from the rows (`build_index`, its predicate folded first) and made ready, each in its own
+   transaction.
+3. **Validation.** Once the writers that began before then have ended, each copy gets the entries of rows
+   committed after its build's snapshot (`validate_index`, only when `Store::changed_since` says some
+   row changed). Then, in the next transaction, every older snapshot ends (WaitForOlderSnapshots). A build
+   on plain columns is one that others' WaitForOlderSnapshots skip (PROC_IN_SAFE_IC).
+4. **Swap** (index_concurrently_swap). Each copy takes its index's name, place in the table's lists,
+   constraint, primary key, partition parent, CLUSTER and replica identity marks, comment and column
+   statistics, and becomes valid. The old index, renamed `<name>_ccold`, is INVALID and still maintained.
+5. **Marked dead.** Once every transaction using the table has ended (WaitForLockers,
+   AccessExclusiveLock), the old indexes are no longer maintained (`not_ready`).
+6. **Dropped.** Once those transactions have ended too, the old indexes and their entry ranges are
+   dropped (`drop_index_tree`).
+
+The statement has 18.6's transactions: 3 per index plus 6. A temporary table's indexes are rebuilt in
+place, as 18.6's reindex_relation does, with no waits. The INFO lines of VERBOSE come at the end.
+`index_build_error` is gone (its only caller was the copy check).
+
+**Tests:**
+- Isolation spec `roll-reindex-cc-phases` (18.6 recorded):
+  - a writer during a build, with its row found through the index;
+  - an older snapshot;
+  - a reader holding the statement between the swap and the drop (`rc_p` valid, `rc_p_ccold` INVALID
+    and ready, seen from another session);
+  - canceled in the build wait (copy not ready) and in the snapshot wait (copy ready);
+  - the last index's build failing in REINDEX TABLE (every copy INVALID, the earlier ones ready);
+  - the whole table with its primary key (the duplicate's error names `rc_t_pkey`);
+  - a VACUUM queued during a build;
+  - a materialized view.
+- Against 18.6 with the upstream concurrent-index specs, `roll-cic-phases` and roll's own: 42 of 43
+  specs, 351 of 352 permutations and 2,499 of 2,499 steps match. The one that differs is
+  `roll-vector-ssi`, because the reference has no vector extension.
+- `crash_bulk` `kill_at_each_phase_of_a_concurrent_reindex`: kill -9 in the build wait, the snapshot
+  wait and the drop wait leaves 18.6's state (`c_v_ccnew` INVALID, not ready / ready; `c_v` new and
+  valid with `c_v_ccold` INVALID and ready). The leftover's DROP removes it, and `c_v` answers with the
+  rows.
+- `drop_storage` `drops_delete_every_record`: a REINDEX CONCURRENTLY keeps the store's key count
+  (the old range goes).
+
+Mutants (each caught):
+- validation skipped;
+- WaitForOlderSnapshots skipped;
+- copies never made ready;
+- the old index's entries left behind;
+- no session locks.
+
+**What it costs** (BENCH "REINDEX CONCURRENTLY in its transactions"): user instructions, with background work counted, against origin:
+
+| Statement | Before | After | Change |
+|---|---|---|---|
+| REINDEX INDEX CONCURRENTLY, int index | 2,591 M | 1,835 M | −29.2% |
+| REINDEX INDEX CONCURRENTLY, text index | 3,672 M | 2,903 M | −21.0% |
+| REINDEX TABLE CONCURRENTLY, three indexes | 10,212 M | 7,053 M | −30.9% |
+
+- The check pass is gone, and with no writes during the builds nothing is validated.
+- Against 18.6: 2.26x / 2.73x / 3.16x its instructions → 1.60x / 2.15x / 2.19x.
+- Plain REINDEX is level.
+- Measured 13:05:54 to 13:29:33 UTC, after train 20261217-130914 ended; no train ran meanwhile.
+- With writes during a build, validation costs what CREATE INDEX CONCURRENTLY's does (its section's Left).
+
+`Index::not_ready`'s comment says what it means now. cand/a351-59, on cand/a351-58, agent 352
+reviewing.
+
+**Left:** 18.6's REINDEX SCHEMA / DATABASE CONCURRENTLY commits around each table as well
+(ReindexMultipleTables). Roll runs each table's phases in the statement's chain of transactions, the
+same count less those.
+
+**Lines replaced** (for the push guard):
+- `session/ddl/table.rs` `reindex`:
+  - the CONCURRENTLY waits and their transaction counting (2026-10-25 `9407d0eef9`, `eeece98152` and
+    `d1ba9e7eac`; agent 128's `d22006b92e`; mine, `d452b29307`);
+  - the copy check (`2a71a91a59`; agent 163's `639a9be655`; 2026-10-26 `a97a31c2f3`; mine,
+    `311e82ef05`);
+  - the valid indexes' indcheckxmin match (agent 312's `c8c1df2551`, agent 352's `2e20c8a1af`, 2026-11-03
+    `21e3863f33`, mine);
+  - the `concurrently && !temp` renumbering branch (`2a71a91a59`, agent 312's `c8c1df2551`; mine,
+    `d452b29307` and `a9cf4a745a`).
+- `index_build_error`, whole: `2a71a91a59`, 2026-10-25 `c0e67df678`, agent 163's `639a9be655`,
+  2026-11-01 `c560de779e`, 2026-10-26 `611bf364bc`.
+- `session/ddl/objects.rs`: `drop_index_tree` and `fold_index_predicate` made `pub(super)`
+  (`2a71a91a59`, `9407d0eef9`).
+- `catalog/mod.rs`: `Index::not_ready`'s comment (2026-11-03 `21e3863f33`).
+- `tests/drop_storage.rs`: the module comment's first lines (2026-10-31 `7c1f72b305`).
+
 ## CREATE INDEX CONCURRENTLY in its transactions: built once, validated, no snapshot planning around it (agent 351)
 
 CREATE INDEX CONCURRENTLY was one transaction:
@@ -27868,6 +27971,27 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A set operation's plan as PostgreSQL makes it: widths, a LIMIT's form, unmerged keys (agent 361)
+
+cand/a361-38, `sql/explain.rs` (+ `explain/parallel.rs` `outdone`); the executor reads the form from it.
+- A non-ALL set operation's columns are as wide as their types from the Append up (`setop_widths`).
+- `sorted_union` keeps its other paths as `ExNode::alt` for a LIMIT (`Limit -> Sort -> HashAggregate`), drops
+  the sorted path the other makes redundant (an OFFSET alone), costs the hashed form's spill, and compares its
+  two sorted paths before the ORDER BY's Sort goes on when the columns don't lead it.
+- A set-operation subquery read as it is: its scan free (trivial_pathtarget).
+- A sort key that isn't the plain column (varchar, a named composite, a converted arm, shown
+  `(("*SELECT* 1".e)::integer)`): no Merge Append, a sorted INTERSECT sorted again (`setop_unmerged`). This
+  changes rows: a UNION of named composites keeps PostgreSQL's 1.0 or 1.00.
+Plans differing from 18.6, shape / text, origin 9ab33f5720 -> candidate (`~/.cache/a361/{pd1,mc1,pd3,cv2}.sql`):
+23 small 8/16 -> 0/2; 13 over 1M rows 8/11 -> 1/1; 14 varchar/domain/converted 10/12 -> 2/2; 9 OFFSET-only
+and 64kB LIMIT 0/5 -> 0/0. BENCH "A UNION under a LIMIT in PostgreSQL's form": LIMIT forms -6 to -22%
+instructions, others level, memory no higher; an unchanged sorted UNION of ints +0.4% (not the planner; not
+traced). Golden `a361_setop_plans` (18.6; no other golden moved); four mutants fail it.
+**Left.** Domains in `setop_unmerged`; a converted arm over the other arm's table numbers its aliases the
+other way; `ROW(..)::named` cost and set-operation groups over expressions (next candidate); agent 360's
+`debug_assert!(n > 0)` in `SetOpNode::next`; an OFFSET alone with forms within 1% (the Limit arm takes the
+cheaper exactly); a subquery scan's charge under a join; a composite column's width, 6 for 29 (unowned).
+
 ## A set operation over composites or a SQL function reads its inputs as they come (agent 361)
 
 cand/a361-37. The Left item "a hashed or in-memory set operation over composites, or over a SQL function's
@@ -35308,6 +35432,17 @@ build side first: no query was found that makes it so, and no test covers the or
 part's processes each run once were not measured on PostgreSQL and are not counted a process;
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
+
+## The sequential scan a row at a time, lever A: the scan makes its projection's rows (`cand/a362-41`, agent 362)
+
+The coordinator's item of 2026-12-16 (agent 361's control: two scans of 1,000,000 four-column rows giving one int, 3,990 M instructions against 18.6's 1,150). The excess is the path that hands rows up one at a time, `ScanNode::next` to `emit`, about 1,450 instructions a row over PostgreSQL; the same table counted through its chunks costs half of PostgreSQL. BENCH has the row by an exact count and the tables. Levers: A, this; B, `emit`'s bookkeeping; C, the loop around a row; D, an OFFSET's skipped rows not made (after these, with agent 360).
+- **Change.** `ScanNode::project_columns` took an index scan by its entries alone; it takes a sequential scan too (`seq_plan`), every exclusion it had kept. `emit` then makes the row through `projected_row` (whole first where it holds values out of line or the table is tracked) and `ProjectNode` passes it on. Such a scan computes nothing below it (`compute_in_workers` says no). A reader of every row keeps the chunks: `ProjectNode::compute_below` asks the new `Node::chunks_for_whole` and skips `project_columns` then (five lines of `nodes.rs`).
+- **Which statements.** A projection directly over an unfiltered sequential scan read a row at a time (sent, under a LIMIT / OFFSET, a join's outer side, a subquery read again), its outputs columns in the table's order or expressions leaving out a column before their last. As it was: `SELECT *`, columns out of order (agent 360's candidate), a filter, FOR UPDATE, system columns, EXPLAIN ANALYZE, a Sort's or an aggregation's input.
+- **Measured** (M, 1,000,000 rows, A B A B on origin `01e8173135`): `SELECT k … OFFSET` 1,888.7 -> 1,294.5 (-31.5%; 18.6 511.9), `k + 20` -17.4%, the control 3,907.9 -> 2,976.5 (-23.8%), `SELECT k` sent 2,312.1 -> 1,717.9 (-25.7%; 18.6 1,282.2: 1.34 times); `SELECT *`, a filtered scan, count and the sorts that read chunks level; TPC-H's 22 -0.00% and +0.05%, hashes equal; the same under ROLL_COLBLOCKS. A point select pays 13 instructions a statement (+0.02%), by an exact count.
+- **Tests.** `parallel_scan::a_sequential_scan_makes_its_projections_rows` (the path taken and the rows those of the scan kept to whole rows, in order: columns added and dropped, values out of line, displaced rows, a cursor, a rescanned inner side, a pgvector distance; and every case not taken) and golden `a362_seq_projected` from 18.6.
+- **Gate.** The checked quick-check green on origin `01e8173135`, the test and the golden in both storage formats. Replayed since onto `9ab33f5720` (agents 356, 361, 360 and 351 landed between: `scan.rs` bitmap recheck columns, `nodes.rs` set operations and the hash join; none in these lines, every replay clean): there `cargo check` and the test alone.
+- **Mutants.** Seven run: four fail the test (a filtered scan admitted, the columns reversed, the scan saying it has no chunks for a whole reader, the projection's first guard for one dropped). Three pass: the exclusions for a mark, `with_key` and `sys` removed one at a time; they predate this round, and a mark comes with `with_key` (`rowmarks.rs`). Not run: the projection's second guard, the workers' guard, an index scan taken for a sequential one, the three removed together.
+- **Left.** B and C (about 620 and 425 instructions a row), then D (`SELECT *` under an OFFSET is 1,969.5 against 305.9); after A `SELECT k … OFFSET` is still 2.5 times PostgreSQL. A whole reader whose scan has no chunks still gets rows of the table's width. Whether `sys` / `with_key` alone would let a projected sequential scan through has no test.
 
 ## Sorts and groupings, round 45: a Sort over a sequential scan holds the scan's rows as they are stored (`cand/a362-40`, agent 362)
 
@@ -44393,3 +44528,49 @@ database's entry: the same kind of wait, shorter. A published snapshot of the en
 end it; every place that changes `databases` has to publish, so it is a change of its own.
 The injected hold is at the open's start; a delay inside WAL replay itself would need a hook in
 `Store::open`.
+
+## Build and test speed: where a train's time goes; the crash stages beside the tests (agent 363, 2026-12-17)
+
+**Measured** (trains 20261217-184004 and -201145, box load 55-63, from cargo's fingerprint times,
+the train unit's cgroup CPU counter and the test logs' times): a train used 3.8 CPUs on average
+of its 12. `/tmp/pg-engine-heavy.lock.jobs` holds 2, so `tools/heavy.sh` gives every heavy job,
+the train too, `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` (verification-train.sh's "default
+6" threads is 2 under it). Build 33-48 min: dependencies 8.8 min (under one unit at a time: three
+cargos share the cap), the engine lib 20 min and its unit-test build 22 min side by side (twice:
+verify and verify-checked), 65 test binaries 7 min, then the powerloss lib 7 min. Tests 20.5 min
+(golden 376 s on 2 threads, parallel_scan 267 s), checked 23 min, then crash 3.6, power-cut 4.3,
+crash-power 7.9 and crash-power-async 8.6 min one after another.
+
+**Changed.** verification-train.sh runs the crash and power stages as lanes 4 to 6 from the end
+of the build (crash, crash-binary, power-cut | crash-power | crash-power-async), beside tests,
+checked and the reference suites: the same binaries, seeds, arguments and status lines, written
+as each stage ends. `tools/test-train.py` (stand-in cargo and binaries, under a minute) checks
+the runs, status lines and `.fails` of a green and a red train and that the crash lanes start
+beside the tests; `--against` origin's script: the same. Mutants it fails: no crash-power lane,
+crash-power-async without CRASH_ASYNC, no wait for the crash lanes, crash after the tests.
+
+**The train's own caps** (cand/a363-2; defaults unchanged, the numbers are the coordinator's).
+`~/.cache/pg-engine-train/caps`, read by batch-train.sh before each pass: `jobs N` (TRAIN_JOBS:
+each of the train's three cargos; heavy.sh's 2 otherwise), `threads N` (TRAIN_THREADS, each test
+binary), `pool N` (TRAIN_POOL: tests and checked run N binaries at a time, the longest first;
+status line and .fails as with one). The train's cgroup waited for a CPU 7.7% of the time at box
+load 55-112 (cpu.pressure) while it used 3.2 CPUs: it lacks runnable threads, not CPUs.
+
+**Dependencies kept between batches** (cand/a363-3, batch-train.sh). A batch deleted its whole
+build; the next compiled ~265 locked dependencies for each of three profiles and ICU4C from
+source three times (336-346 s each: pg-icu's build.rs found no CACHEDIR.TAG in a target heavy.sh
+had made, so each profile cached its own in OUT_DIR): the engine's lib started 528 s into train
+20261217-201145. Now `prune` cleans pg-engine and the path crates (`cargo clean -p`, every
+profile), checks nothing of pg-engine is left, and keeps the rest (cap BT_DEPS_MAX_MB, 4 GB);
+ICU4C is built once under `~/.cache/pg-engine-train/icu4c`. On my build: 6,713 MB -> 1,088 MB in
+2 s (verify 627 MB, debug 409 MB), no pg_engine file or test binary left, and the next cargo
+rebuilt pg-icu, crossbeam-skiplist, pg-snowball and pg-engine only. A kept ICU also ends a full
+engine rebuild in re-run passes: the `ok` file build.rs writes and watches is newer than its own
+run, so a profile's second cargo ran the script again (201145 pass 1: 820 s to re-run one test).
+Cold `--profile verify` build of all 66 binaries at 8 jobs, the train's settings, ICU cached:
+813 s (dependencies 113, lib 461, lib tests 612, 14.4 GB peak, load 68-75) against 2,168 s at 2.
+
+**Left** (ranked, with the coordinator): the numbers for the caps, from a train run with them;
+the powerloss lib built beside the others; quick-check's second engine build (129 of 544 source
+files carry unit tests, so most runs build the lib's tests too); the engine's own compile time
+(its front end is 110 CPU-s of a lib's 20 minutes at one thread: the rest spreads over jobs).

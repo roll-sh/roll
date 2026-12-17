@@ -7,17 +7,22 @@
 #     tools/verification-train.sh
 #
 # (under `sg docker`). Each build is made once and its test binaries run directly by every stage
-# that needs them, three lanes side by side (each lane's stages in order):
+# that needs them, six lanes side by side from the end of the build (each lane's stages in order):
 #   build    `--profile verify` (release without LTO) every test binary, crash_random again with
 #            `--features powerloss`, and `--profile verify-checked` (debug assertions and overflow
 #            checks at release speed; it replaced the debug build); clippy alongside
-#   lane 1   tests: every crate test binary (verify); crash: crash_random seeds 1-30 x 4 rounds;
-#            power: the power_cut tests, then seeds 1-30 x 4 with CRASH_POWER=1, with and without
-#            CRASH_ASYNC=1 (HANDOFF "Crash recovery", power loss)
+#   lane 1   tests: every crate test binary (verify)
 #   lane 2   checked: every crate test binary (verify-checked)
 #   lane 3   regress: the full regression suite on a private reference (0 newly differing);
 #            iso: isolation (1,647 / 1,648); dump: pg_dump_tap (14,609 passed)
-# Results in $TRAIN_DIR/status, one line a stage: "<stage> <exit> <detail> <time>" (then
+#   lane 4   crash: crash_random seeds 1-30 x 4 rounds (crash-binary after it, TRAIN_ENGINE_BIN);
+#            power-cut: the power_cut tests
+#   lane 5   crash-power: seeds 1-30 x 4 with CRASH_POWER=1 (HANDOFF "Crash recovery", power loss)
+#   lane 6   crash-power-async: the same with CRASH_ASYNC=1
+# (Lanes 4 to 6 ran after lane 1's tests until agent 363: 24 minutes at the end of a train, with
+# nothing else of it running. Each crash run has a directory of its own and its kills come at
+# seeded points of its own steps, so they share nothing with the other lanes but the CPUs.)
+# Results in $TRAIN_DIR/status, one line a stage as it ends: "<stage> <exit> <detail> <time>" (then
 # "done 0"); the detail of a failed stage says why (the failing tests, the newly differing units,
 # "engine did not start", a panic's message). Logs in $TRAIN_DIR/<stage>.log, the tests' per
 # binary in $TRAIN_DIR/tests/; each failing test, one "<name>\t<message>" line, in
@@ -41,8 +46,14 @@
 #                  builds --lib and runs server::tests::x --exact; wire::protocol_cases builds
 #                  --test wire and runs protocol_cases --exact)
 #   TRAIN_PLAN=1   print the cargo targets and each binary's tests for TRAIN_TESTS, run nothing
+#   TRAIN_JOBS     each cargo's build jobs (default heavy.sh's cap, CARGO_BUILD_JOBS; three
+#                  cargos build at once: verify, verify-checked and clippy)
 #   TRAIN_THREADS  each test binary's threads (default heavy.sh's cap, else 6: two crate-test
 #                  lanes on 12 CPUs)
+#   TRAIN_POOL     the test binaries tests and checked each run at once (default 1: one after
+#                  another, as cargo test does). More: the longest first (golden, parallel_scan,
+#                  ...), each with TRAIN_THREADS threads, so a lane has up to TRAIN_POOL x
+#                  TRAIN_THREADS of them; the status line, logs and .fails are the same
 #   TRAIN_NO_CHECKOUT=1  test the checkout as it is; otherwise it checks out origin's head when
 #                  the checkout has no uncommitted changes
 #   TRAIN_ENGINE_BIN=<roll-engine>  regress, isolation and pg_dump_tap against that binary (a PGO
@@ -74,7 +85,22 @@ D=${TRAIN_DIR:?TRAIN_DIR: a scratch directory on disk}
 P=${TRAIN_PREFIX:?TRAIN_PREFIX: the prefix of your containers}
 STAGES=",${TRAIN_STAGES:-build,clippy,tests,checked,crash,power,regress,iso,dump},"
 THREADS=${TRAIN_THREADS:-${RUST_TEST_THREADS:-6}}
+POOL=${TRAIN_POOL:-1}
 mkdir -p "$D"
+# One test binary of tests or checked (crate_tests below runs this script again for each, through
+# xargs): TRAIN_ONE="<stage> <the stage's built binaries>", $1 the binary. Run from the package's
+# directory, as cargo does; what failed, if anything, to $D/tests/<stage>-<binary>.bad and .fails.
+if [ -n "${TRAIN_ONE:-}" ]; then
+  set -- $TRAIN_ONE "$1"; stage=$1 s=$3
+  b=$(awk -v n="$s" '$1 == n {print $2}' "$2")
+  [ -n "$b" ] || { echo " $s:not-built" >"$D/tests/$stage-$s.bad"; exit 0; }
+  f=$(filters "$s")
+  (cd crates/pg-engine && RUST_TEST_THREADS=$THREADS "$b" ${f:+--exact $f}) >"$D/tests/$stage-$s.log" 2>&1 || {
+    python3 -I "$TOOLS/train-why.py" libtest "$s" "$D/tests/$stage-$s.log" "$D/tests/$stage-$s.fails"
+    echo " $(grep -E '^test .* FAILED$' "$D/tests/$stage-$s.log" | awk -v s="$s" '{printf "%s::%s ", s, $2}')$(grep -q '^test .* FAILED$' "$D/tests/$stage-$s.log" || echo "$s:exit")" >"$D/tests/$stage-$s.bad"
+  }
+  exit 0
+fi
 # Ports, held while this train runs (tools/ports.sh); the isolation reference keeps the port its
 # container runs on when that one is safe.
 pick() { "$TOOLS/ports.sh" take $$ 1 "$@"; }
@@ -86,6 +112,7 @@ echo "$RPORT,$IPORT,$DPORT,$IREF" >"$D/ports"
 export PATH="$HOME/.cargo/bin:$PATH"
 # A fresh build each train: incremental caches would only cost time and disk.
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_VERIFY_CODEGEN_UNITS=16 CARGO_PROFILE_VERIFY_CHECKED_CODEGEN_UNITS=16
+[ -n "${TRAIN_JOBS:-}" ] && export CARGO_BUILD_JOBS="$TRAIN_JOBS"
 mkdir -p "$D/bin" "$D/pgr" "$D/iso" "$D/pgdump" "$D/tests"; : >"$D/status"
 # The last train's logs go: a stage this one doesn't run leaves no stale log behind.
 rm -rf "$D"/*.log "$D"/*.fails "$D/infra" "$D/tests" "$D/pgr/report" "$D/iso/report" "$D/pgdump/report" \
@@ -165,17 +192,20 @@ if want clippy; then
   st clippy "$rc $(wc -l <"$D/clippy-warnings.txt")w"
 fi
 bin() { awk -v n="$1" '$1 == n {print $2}' "$2"; }
-# Run test binaries (from the package's directory, as cargo does), all of them however many
-# fail: "<stage> <exit> <failed binary::test ...> <seconds>s".
+# Run a stage's test binaries, all of them however many fail, $POOL at a time:
+# "<stage> <exit> <failed binary::test ...> <seconds>s".
+LONG="golden parallel_scan logical_apply wire wire_waits lib deep_input big_tables"
 crate_tests() {
   stage=$1 bins=$2 t=$(date +%s) bad=
+  order=$BINS
+  # (A pool takes the longest first, or it ends with golden alone.)
+  [ "$POOL" -gt 1 ] && order=$(for s in $LONG $BINS; do for b in $BINS; do [ "$b" = "$s" ] && echo "$s"; done; done | awk '!seen[$0]++')
+  echo $order | tr ' ' '\n' | TRAIN_ONE="$stage $bins" xargs -P "$POOL" -n 1 sh "$0"
   for s in $BINS; do
-    b=$(bin "$s" "$bins"); [ -n "$b" ] || { bad="$bad $s:not-built"; continue; }
-    f=$(filters "$s")
-    (cd crates/pg-engine && RUST_TEST_THREADS=$THREADS "$b" ${f:+--exact $f}) >"$D/tests/$stage-$s.log" 2>&1 || {
-      python3 -I "$TOOLS/train-why.py" libtest "$s" "$D/tests/$stage-$s.log" "$D/$stage.fails"
-      bad="$bad $(grep -E '^test .* FAILED$' "$D/tests/$stage-$s.log" | awk -v s="$s" '{printf "%s::%s ", s, $2}')$(grep -q '^test .* FAILED$' "$D/tests/$stage-$s.log" || echo "$s:exit")"
-    }
+    [ -f "$D/tests/$stage-$s.bad" ] || continue
+    bad="$bad$(cat "$D/tests/$stage-$s.bad")"
+    [ -f "$D/tests/$stage-$s.fails" ] && cat "$D/tests/$stage-$s.fails" >>"$D/$stage.fails"
+    rm -f "$D/tests/$stage-$s.bad" "$D/tests/$stage-$s.fails"
   done
   cat "$D/tests/$stage"-*.log >"$D/$stage.log" 2>/dev/null
   st "$stage" "$([ -z "$bad" ] && echo 0 || echo 101) $(( $(date +%s) - t ))s$bad"
@@ -210,10 +240,10 @@ lane3() {
   fi
 }
 
-# --- lane 1: release tests and the crash stages ------------------------------------------------
-lane1() {
-  want tests && crate_tests tests "$D/bins"
-  SEEDS=$(seq -s, 1 30)
+# --- lane 1: release tests; lanes 4 to 6: the crash stages -------------------------------------
+lane1() { want tests && crate_tests tests "$D/bins"; }
+SEEDS=$(seq -s, 1 30)
+lane4() {
   if want crash; then
     CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random >"$D/crash.log" 2>&1; rc=$?
     st crash "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash.log" crash_random "$D/crash.fails")")"
@@ -229,16 +259,25 @@ lane1() {
     run crash_random@power power_cut >"$D/power-cut.log" 2>&1; rc=$?
     [ $rc = 0 ] || python3 -I "$TOOLS/train-why.py" libtest crash_random@power "$D/power-cut.log" "$D/power-cut.fails"
     st power-cut "$rc $(grep -o '[0-9]* passed' "$D/power-cut.log" | tail -1)$([ $rc = 0 ] || echo "; $(cut -f1 "$D/power-cut.fails" | paste -sd' ' -)")"
-    CRASH_POWER=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power.log" 2>&1; rc=$?
-    st crash-power "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power.log" crash-power "$D/crash-power.fails")")"
-    CRASH_POWER=1 CRASH_ASYNC=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power-async.log" 2>&1; rc=$?
-    st crash-power-async "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power-async.log" crash-power-async "$D/crash-power-async.fails")")"
   fi
+}
+lane5() {
+  [ $POWER = 1 ] || return 0
+  CRASH_POWER=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power.log" 2>&1; rc=$?
+  st crash-power "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power.log" crash-power "$D/crash-power.fails")")"
+}
+lane6() {
+  [ $POWER = 1 ] || return 0
+  CRASH_POWER=1 CRASH_ASYNC=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power-async.log" 2>&1; rc=$?
+  st crash-power-async "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power-async.log" crash-power-async "$D/crash-power-async.fails")")"
 }
 
 lane3 & L3=$!
 if want checked; then crate_tests checked "$D/bins-checked" & L2=$!; fi
+lane4 & L4=$!
+lane5 & L5=$!
+lane6 & L6=$!
 lane1
 want checked && wait "$L2"
-wait "$L3"
+wait "$L3" "$L4" "$L5" "$L6"
 st done 0

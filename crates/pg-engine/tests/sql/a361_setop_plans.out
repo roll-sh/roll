@@ -458,3 +458,22 @@ md5:text | count:int8
 > RESET enable_hashagg
 -- RESET
 
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT e, t FROM a361t_a UNION SELECT id, c FROM a361t_b ORDER BY 2, 1
+QUERY PLAN:text
+Sort
+  Output: (("*SELECT* 1".e)::integer), "*SELECT* 1".t
+  Sort Key: "*SELECT* 1".t, (("*SELECT* 1".e)::integer)
+  ->  HashAggregate
+        Output: (("*SELECT* 1".e)::integer), "*SELECT* 1".t
+        Group Key: (("*SELECT* 1".e)::integer), "*SELECT* 1".t
+        ->  Append
+              ->  Subquery Scan on "*SELECT* 1"
+                    Output: "*SELECT* 1".e, "*SELECT* 1".t
+                    ->  Seq Scan on public.a361t_a
+                          Output: a361t_a.e, a361t_a.t
+              ->  Subquery Scan on "*SELECT* 2"
+                    Output: "*SELECT* 2".id, "*SELECT* 2".c
+                    ->  Seq Scan on public.a361t_b
+                          Output: a361t_b.id, a361t_b.c
+-- EXPLAIN
+

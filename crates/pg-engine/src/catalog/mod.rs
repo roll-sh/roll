@@ -450,9 +450,11 @@ pub struct Index {
     /// REPLICA IDENTITY USING INDEX chose it (pg_index.indisreplident).
     #[serde(default, skip_serializing_if = "compact::falsy")]
     pub replident: bool,
-    /// A concurrent build failed before the index was ready for inserts (pg_index.indisready
-    /// false: index_concurrently_build's failure leaves it so). Invalid indexes aren't kept up
-    /// either way (`bound_indexes`); this is what pg_index shows.
+    /// pg_index.indisready false: writers don't maintain the index. A concurrent build's index
+    /// is so until it is built (and stays so when that fails), REINDEX CONCURRENTLY's old one
+    /// once it is out of use, before it is dropped, and an index the key-format upgrade left
+    /// INVALID (`Engine::mark_index`). An INVALID index that is ready is maintained
+    /// (`bound_indexes`).
     #[serde(default, skip_serializing_if = "compact::falsy")]
     pub not_ready: bool,
     /// pg_index.indcheckxmin, with the xmin of the index's pg_index row (0: not set). CREATE

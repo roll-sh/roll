@@ -587,7 +587,7 @@ impl Ddl<'_, '_> {
     /// RelationGetIndexPredicate as a concurrent build opens its index: the predicate goes
     /// through eval_const_expressions, which runs its immutable functions over constants
     /// (whatever they do: take or release advisory locks, raise notices).
-    fn fold_index_predicate(&mut self, t: &Table, ix: &crate::catalog::Index) -> Result<()> {
+    pub(super) fn fold_index_predicate(&mut self, t: &Table, ix: &crate::catalog::Index) -> Result<()> {
         if ix.predicate.is_none() {
             return Ok(());
         }
@@ -5911,7 +5911,7 @@ impl Ddl<'_, '_> {
     }
 
     /// Drop an index and the partitions' indexes attached to it.
-    fn drop_index_tree(&mut self, ix: &crate::catalog::Index) -> Result<()> {
+    pub(super) fn drop_index_tree(&mut self, ix: &crate::catalog::Index) -> Result<()> {
         let children: Vec<Arc<crate::catalog::Index>> = self
             .cat
             .indexes
