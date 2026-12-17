@@ -101,10 +101,12 @@ pub struct ExtSort {
     /// The rows held as they are stored, a scan's (`begin_stored`): no row is in `rows` or
     /// `packed` while this is set.
     stored: Option<Box<Stored>>,
-    /// How `put`'s rows are held, decided at the first one (`put_first`): as values
-    /// (true), or not yet decided or as their encoded bytes in `stored` (false:
-    /// `put_other`).
+    /// How `put`'s rows are held, decided at the first one (`put_other`): as values
+    /// (true), or not yet decided or as their encoded bytes in `stored` (false).
     values: bool,
+    /// The types of the columns its rows keep when they are held narrowed (`new`'s
+    /// `narrow`), in the narrowed row's order.
+    kept_types: Option<Vec<DataType>>,
     /// PostgreSQL's bytes on tape of `rows` (writetup_heap / writetup_datum).
     run_pg: i64,
     tapes: Option<Tapes>,
@@ -207,6 +209,7 @@ impl ExtSort {
     ) -> ExtSort {
         let full = types.len();
         let width = narrow.map_or(full, |(n, _)| n.kept());
+        let kept_types = narrow.map(|(n, _)| (0..full).filter(|&i| n.place(i).is_some()).map(|i| types[i].clone()).collect());
         let held = narrow.map_or(keys, |(_, k)| &k[..]);
         let mut extra = 0;
         let (keys2, cols): (Vec<SortKey>, Vec<usize>) = held
@@ -255,6 +258,7 @@ impl ExtSort {
             packed: None,
             stored: None,
             values: false,
+            kept_types,
             run_pg: 4,
             tapes: None,
             random,
@@ -418,11 +422,11 @@ impl ExtSort {
     /// (Out of `put_sized`, which every row of every sort of values goes through.)
     #[inline(never)]
     fn put_other(&mut self, row: Row, narrow: Option<&super::nodes::Narrow>, ctx: &ExecCtx) -> Result<()> {
-        if self.stored.is_none() && (narrow.is_some() || !self.begin_values()) {
+        if self.stored.is_none() && !self.begin_values(narrow.is_some()) {
             self.values = true;
             return self.put_sized(row, narrow, ctx);
         }
-        self.put_made(row, ctx)
+        self.put_encoded(row, narrow, ctx)
     }
 
     /// At the first row of a sort given values (`put`): whether it holds them as their
@@ -431,16 +435,21 @@ impl ExtSort {
     /// allocation of its own (a sort of 1,000,000 numerics held 190 bytes a row for
     /// PostgreSQL's 37; so held, about 40). The keys must pack (`fastsort::Packer`: numerics
     /// of nineteen digits do). A sort of one column's datums too: its counts are the
-    /// values' (`sizes`), whatever holds the rows. Not a bounded sort, one whose tuple a
-    /// target list lays out, or one with a computed key.
-    fn begin_values(&mut self) -> bool {
-        let numeric = (0..self.full).any(|i| {
-            matches!(self.types[i], DataType::Numeric(_)) && self.mask.as_ref().is_none_or(|m| m.get(i).copied().unwrap_or(false))
-        });
+    /// values' (`sizes`), whatever holds the rows; and rows held narrowed (`narrowed`: the
+    /// caller narrows them, `kept_types`), encoded as narrowed. Not a bounded sort, one whose
+    /// tuple a target list lays out, or one with a computed key.
+    fn begin_values(&mut self, narrowed: bool) -> bool {
+        let numeric = match &self.kept_types {
+            Some(kept) => kept.iter().any(|t| matches!(t, DataType::Numeric(_))),
+            None => (0..self.full).any(|i| {
+                matches!(self.types[i], DataType::Numeric(_)) && self.mask.as_ref().is_none_or(|m| m.get(i).copied().unwrap_or(false))
+            }),
+        };
         let fits = numeric
             && !HOLD_VALUES.with(|c| c.get())
             && self.appended == 0
-            && self.width == self.full
+            && narrowed == self.kept_types.is_some()
+            && (narrowed || self.width == self.full)
             && self.order.is_none()
             && !self.random
             && !self.bounded
@@ -456,7 +465,7 @@ impl ExtSort {
             keys: Vec::new(),
             packer,
             cols: Vec::new(),
-            text: super::storedrow::text_cols(&self.types),
+            text: super::storedrow::text_cols(self.kept_types.as_deref().unwrap_or(&self.types)),
         }));
         VALUE_SORTS_STORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -524,33 +533,59 @@ impl ExtSort {
     /// `Packer::key` changed how a merge's heap had it inlined.)
     pub(super) fn put_made(&mut self, row: Row, ctx: &ExecCtx) -> Result<()> {
         if self.stored.is_some() {
-            let (tuplen, tape) = self.sizes(&row, ctx);
-            let st = self.stored.as_mut().expect("checked above");
-            let at = st.bytes.len();
-            st.push(tape as u32, 0, |b| crate::storage::row::encode_row_into(b, &row));
-            let data = &st.bytes[at + 8..];
-            let key = match super::storedrow::measure(data, &self.types, &st.text, self.mask.as_deref(), ctx, &mut st.cols) {
-                Some(_) => st.packer.key_stored(data, &st.cols),
-                None => None,
-            };
-            match key {
-                Some(key) => {
-                    *st.keys.last_mut().expect("pushed above") = key;
-                    self.run_pg += tape;
-                    if self.mem.put(tuplen) {
-                        self.dump_held(ctx)?;
-                    }
-                    return Ok(());
-                }
-                None => {
-                    st.bytes.truncate(at);
-                    st.ends.pop();
-                    st.keys.pop();
-                }
-            }
+            return self.put_encoded(row, None, ctx);
         }
         self.unstore()?;
         self.put(row, None, ctx)
+    }
+
+    /// A row of values counted (`sizes`), narrowed where the sort's rows are (`narrow`),
+    /// encoded and held with the sort's encoded rows when its key packs from those bytes;
+    /// else the rows held so far are made values (`unstore`) and this one is held with them,
+    /// as `put_sized` holds it.
+    fn put_encoded(&mut self, row: Row, narrow: Option<&super::nodes::Narrow>, ctx: &ExecCtx) -> Result<()> {
+        let (tuplen, tape) = self.sizes(&row, ctx);
+        let row = match narrow {
+            Some(n) => {
+                self.narrowed = true;
+                n.shrink(row)
+            }
+            None => row,
+        };
+        let st = self.stored.as_mut().expect("a sort holding encoded rows");
+        let at = st.bytes.len();
+        st.push(tape as u32, 0, |b| crate::storage::row::encode_row_into(b, &row));
+        let data = &st.bytes[at + 8..];
+        // (A narrowed row's columns are all its own: no mask.)
+        let (types, mask) = match &self.kept_types {
+            Some(kept) => (&kept[..], None),
+            None => (&self.types[..], self.mask.as_deref()),
+        };
+        let key = match super::storedrow::measure(data, types, &st.text, mask, ctx, &mut st.cols) {
+            Some(_) => st.packer.key_stored(data, &st.cols),
+            None => None,
+        };
+        if let Some(key) = key {
+            *st.keys.last_mut().expect("pushed above") = key;
+            self.run_pg += tape;
+            if self.mem.put(tuplen) {
+                self.dump_held(ctx)?;
+            }
+            return Ok(());
+        }
+        st.bytes.truncate(at);
+        st.ends.pop();
+        st.keys.pop();
+        self.unstore()?;
+        match &mut self.packed {
+            Some(p) => p.push(row, &self.cols, tape as u32),
+            None => self.rows.push(row),
+        }
+        self.run_pg += tape;
+        if self.mem.put(tuplen) {
+            self.dump(ctx)?;
+        }
+        Ok(())
     }
 
     /// The rows held as stored made values, in their order: nothing of the sort's counts
