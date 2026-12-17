@@ -2905,7 +2905,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   release's `previous` comes from the API), kept until the land check allowed deleting a file
   #2708 added.
 
-## Update branch (#UPDATE)
+## Update branch (#2932)
 
 - A pull request behind its default branch has Update branch (GitHub's) for its writers: the
   default branch merged in as its next revision (`POST /changes/{id}/update`), a merge changeset
