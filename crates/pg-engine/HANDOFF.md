@@ -44425,6 +44425,14 @@ the runs, status lines and `.fails` of a green and a red train and that the cras
 beside the tests; `--against` origin's script: the same. Mutants it fails: no crash-power lane,
 crash-power-async without CRASH_ASYNC, no wait for the crash lanes, crash after the tests.
 
-**Left** (ranked, with the coordinator): the train's own job cap (12 jobs, 6 test threads);
-test binaries from a pool, not one after another; dependencies kept between trains; the
+**The train's own caps** (cand/a363-2; defaults unchanged, the numbers are the coordinator's).
+`~/.cache/pg-engine-train/caps`, read by batch-train.sh before each pass: `jobs N` (TRAIN_JOBS:
+each of the train's three cargos; heavy.sh's 2 otherwise), `threads N` (TRAIN_THREADS, each test
+binary), `pool N` (TRAIN_POOL: tests and checked run N binaries at a time, the longest first;
+status line and .fails as with one). The train's cgroup waited for a CPU 7.7% of the time at box
+load 55-112 (cpu.pressure) while it used 3.2 CPUs: it lacks runnable threads, not CPUs.
+
+**Left** (ranked, with the coordinator): the numbers for those caps, from a train run with them;
+dependencies kept between trains (ICU4C is built from source three times a train, 5.7 minutes
+each: the train's target has no CACHEDIR.TAG, so pg-icu's build.rs caches per profile); the
 powerloss lib built beside the others; the engine lib's compile time and its unit-test build.

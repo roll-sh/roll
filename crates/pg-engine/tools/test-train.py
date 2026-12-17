@@ -17,7 +17,8 @@ failure in every stage:
 - the status lines and each stage's .fails names;
 - the crash stages run beside the tests, not after them;
 - tests and checked run their binaries one after another, and with TRAIN_POOL=3 three at a time,
-  the longest first, with the same runs, status lines and .fails.
+  the longest first, with the same runs, status lines and .fails;
+- every cargo builds with heavy.sh's jobs, and with TRAIN_JOBS's when that is set.
 Under a minute.
 """
 import json
@@ -36,6 +37,8 @@ TESTS = {'crash_random': ['crash_random_child', 'random_crashes', 'power_cut_a',
 CARGO = r'''#!/usr/bin/env python3
 import json, os, sys
 a = sys.argv[1:]
+with open(os.path.join(os.environ['STUB_ROOT'], 'cargos'), 'a') as f:
+    f.write(json.dumps({'args': a[:3], 'jobs': os.environ.get('CARGO_BUILD_JOBS')}) + '\n')
 if a[0] == 'clippy':
     sys.exit(0)
 build = a[a.index('--profile') + 1] + ('+powerloss' if '--features' in a else '')
@@ -91,7 +94,7 @@ FAILING = ' '.join([
 ])
 
 
-def train(script, fail, pool=None):
+def train(script, fail, pool=None, jobs=None):
     """Run `script` in a scratch checkout: its status lines (times out), .fails and runs."""
     with tempfile.TemporaryDirectory(prefix='train-check-') as d:
         root = Path(d)
@@ -121,7 +124,10 @@ def train(script, fail, pool=None):
                    TRAIN_STAGES='build,clippy,tests,checked,crash,power')
         if pool:
             env['TRAIN_POOL'] = pool
-        for k in ('TRAIN_TESTS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
+        env['CARGO_BUILD_JOBS'] = '2'
+        if jobs:
+            env['TRAIN_JOBS'] = jobs
+        for k in ('TRAIN_TESTS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), *(() if jobs else ('TRAIN_JOBS',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
                   'TRAIN_PLAN', 'RUST_TEST_THREADS', 'CARGO_TARGET_DIR'):
             env.pop(k, None)
         r = subprocess.run(['sh', str(tools / 'verification-train.sh')], env=env, stdin=subprocess.DEVNULL,
@@ -134,6 +140,10 @@ def train(script, fail, pool=None):
             status.append(re.sub(r' \d+s\b', ' Ns', l) if l.split()[0] in ('build', 'tests', 'checked') else l)
         fails = {f.name: sorted(l.split('\t')[0] for l in f.read_text().splitlines()) for f in sorted(td.glob('*.fails'))}
         trace = [json.loads(l) for l in (root / 'trace').read_text().splitlines()]
+        cargos = [json.loads(l) for l in (root / 'cargos').read_text().splitlines()]
+        expect(sorted(c['args'][0] + ' ' + c['args'][2] for c in cargos),
+               ['clippy pg-engine', 'test verify', 'test verify', 'test verify-checked'], 'the builds')
+        expect({c['jobs'] for c in cargos}, {jobs or '2'}, f'cargo jobs (TRAIN_JOBS={jobs})')
         return status, fails, trace
 
 
@@ -158,8 +168,8 @@ def at_once(trace, build):
 
 
 def check(script):
-    for fail, pool in (('', None), (FAILING, None), ('', '3'), (FAILING, '3')):
-        status, fails, trace = train(script, fail, pool)
+    for fail, pool, jobs in (('', None, None), (FAILING, None, None), ('', '3', '7'), (FAILING, '3', None)):
+        status, fails, trace = train(script, fail, pool, jobs)
         seeds = {'CRASH_ROUNDS': '4', 'CRASH_SEEDS': SEEDS}
         want_runs = [dict(build=b, bin=n, args=[], env={}, threads='6')
                      for b in ('verify', 'verify-checked') for n in ('lib', 'alpha', 'beta', 'crash_random', 'golden')]
