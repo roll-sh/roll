@@ -248,6 +248,8 @@ function AddFilter({ columns, fields, template, onAdd }: { columns: string[]; fi
               value={column}
               onChange={(e) => {
                 setColumn(e.target.value);
+                // Its type's first way to compare (a date's `before`), and no value of the old kind.
+                setOp(opsFor(fields.get(e.target.value), template)[0]);
                 setValue("");
               }}
             >
@@ -258,9 +260,9 @@ function AddFilter({ columns, fields, template, onAdd }: { columns: string[]; fi
               ))}
             </select>
             <select aria-label="Compare" className={select} value={op} onChange={(e) => setOp(e.target.value as BrowseOp)}>
-              {OPS.filter((o) => ops.includes(o.op)).map((o) => (
-                <option key={o.op} value={o.op}>
-                  {o.label}
+              {ops.map((o) => (
+                <option key={o} value={o}>
+                  {opLabel(o)}
                 </option>
               ))}
             </select>
