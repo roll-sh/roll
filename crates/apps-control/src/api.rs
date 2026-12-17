@@ -803,10 +803,14 @@ async fn rotate_template(State(apps): S, Path((id, env)): Path<(String, String)>
     Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
 }
 
-/// `GET …/template/tables`: a template database's tables (MySQL), collections (MongoDB) or
-/// queues (RabbitMQ), read in its live instance (`template_data.rs`).
-async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
-    ok(apps.template_tables(&id, &env).await?)
+/// `GET …/template/tables?source=`: a template database's tables (MySQL), collections (MongoDB) or
+/// queues (RabbitMQ), read in its live instance (`template_data.rs`), or a linked Postgres'
+/// (`pg:<ref>`), read as the caller through roll Postgres' own read-only route (`data_source.rs`).
+async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>) -> R {
+    match source_of(q)? {
+        crate::data_source::Source::Template => ok(apps.template_tables(&id, &env).await?),
+        crate::data_source::Source::Pg(r) => ok(apps.pg_tables(&id, &env, &r, &pg_caller(&apps, &ext)?).await?),
+    }
 }
 
 #[derive(Deserialize)]
@@ -814,12 +818,27 @@ async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>
 struct ColumnsQuery {
     /// The table's database (MySQL's schema), when it isn't the app's.
     database: Option<String>,
+    /// `template` (the default) or `pg:<ref>`.
+    source: Option<String>,
+    /// A linked Postgres' schema (`public` when none).
+    schema: Option<String>,
 }
 
-/// `GET …/template/tables/{table}/columns?database=`: a table's columns (MySQL) or a collection's
-/// fields (MongoDB), the Data tab's editor's completion (`template_data.rs`).
-async fn template_columns(State(apps): S, Path((id, env, table)): Path<(String, String, String)>, Query(q): Query<ColumnsQuery>) -> R {
-    ok(apps.template_columns(&id, &env, &table, q.database.as_deref()).await?)
+/// `GET …/template/tables/{table}/columns?database=` (a template's) or `?source=pg:<ref>&schema=`
+/// (a linked Postgres'): a table's columns (MySQL, Postgres) or a collection's fields (MongoDB),
+/// the Data tab's editor's completion (`template_data.rs`, `data_source.rs`).
+async fn template_columns(State(apps): S, Path((id, env, table)): Path<(String, String, String)>, ext: Extensions, Query(q): Query<ColumnsQuery>) -> R {
+    match crate::data_source::Source::parse(q.source.as_deref())? {
+        crate::data_source::Source::Template if q.schema.is_some() => Err(Error::BadRequest("schema names a linked Postgres' schema (with source pg:<ref>); a template's is database".into())),
+        crate::data_source::Source::Template => ok(apps.template_columns(&id, &env, &table, q.database.as_deref()).await?),
+        crate::data_source::Source::Pg(_) if q.database.is_some() => Err(Error::BadRequest("a linked Postgres' schema is schema, not database".into())),
+        crate::data_source::Source::Pg(r) => ok(apps.pg_columns(&id, &env, &r, q.schema.as_deref().unwrap_or("public"), &table, &pg_caller(&apps, &ext)?).await?),
+    }
+}
+
+/// Who a linked Postgres' read runs as: the caller, or the 403 for one roll can't run it as.
+fn pg_caller(apps: &Apps, ext: &Extensions) -> Result<crate::integrations::Acting, Error> {
+    crate::template_data::pg_asker(acting(apps, ext).ok())
 }
 
 /// `POST …/template/query {query | saved, limit, format?}`: one read run in a MySQL or MongoDB

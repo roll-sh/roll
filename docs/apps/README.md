@@ -7891,12 +7891,17 @@ within `max_age` running nothing, an edit dropping it, and a run within the floo
   30, finding 4). Unlinking the database deletes its saved queries, their links, versions and kept
   results, and everyone's history on it, in the unlink's own write: linking it again starts empty.
   A link's read counts against its 60 a minute before anything else is read for it (its maker, the
-  database's branch). The tab lists no tables for a linked Postgres yet: roll Postgres has no
-  catalog read of its own to list them through at the caller's rights. `roll apps data
-  query|saved|history --pg <ref>` and the MCP tools' `source` take it. `api.rs`'s
+  database's branch). The box lists its tables and completes as a template's does:
+  `…/template/tables?source=pg:<ref>` reads `pg_class` (every schema but Postgres' own;
+  `reltuples` as the estimate) and `…/columns?source=pg:<ref>&schema=` `pg_attribute`, each one
+  fixed statement of roll's own through that same read-only route as the viewer, the names as hex
+  (`data_source.rs`); a table outside `public` completes as `schema.table`. `roll apps data
+  tables|query|saved|history --pg <ref>` and the MCP tools' `source` take it. `api.rs`'s
   `a_linked_postgres_query_is_saved_run_and_shared_at_its_makers_rights` runs one as a person (kept
   in their history on that source only), saves it, and reads its link as its maker until the maker
-  can't read the database, through a fake of roll Postgres' route.
+  can't read the database, through a fake of roll Postgres' route;
+  `a_linked_postgres_lists_its_tables_and_columns_as_the_caller` reads its tables and a table's
+  columns there as a person.
 - **Recent: each person's own queries.** The Data tab keeps the last 50 reads each person ran in an
   environment of a template service, or on each linked Postgres there (`?source=pg:<ref>`; Supabase
   keeps each person's recent runs): a `POST

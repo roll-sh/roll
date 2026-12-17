@@ -50,7 +50,13 @@ pub const MAX_COLUMNS: usize = 1000;
 pub const FIELD_SAMPLE: usize = 100;
 const _: () = assert!(FIELD_SAMPLE == 100, "MONGO_FIELDS' limit(100)");
 /// The longest table or database name taken (MySQL's are 64 characters, MongoDB's namespace 255 bytes).
-const MAX_NAME: usize = 256;
+pub(crate) const MAX_NAME: usize = 256;
+
+/// A table's, database's or schema's name as the columns' read takes it: 1–[`MAX_NAME`] bytes, no
+/// control character.
+pub(crate) fn name_ok(n: &str) -> bool {
+    !n.is_empty() && n.len() <= MAX_NAME && !n.chars().any(|c| c.is_control())
+}
 
 /// `POST …/template/query`'s body: a query, or a saved one's id ([`crate::template_saved`]), on
 /// `source` (the template database by default, or `pg:<ref>`: [`crate::data_source`]).
@@ -111,13 +117,14 @@ pub struct Tables {
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Table {
-    /// MySQL's schema, MongoDB's database (RabbitMQ's queues: the vhost).
+    /// MySQL's schema, MongoDB's database, a linked Postgres' schema (RabbitMQ's queues: the vhost).
     pub database: String,
     pub name: String,
-    /// `table`, `view` (MySQL, MongoDB), `collection` (MongoDB) or `queue` (RabbitMQ).
+    /// `table`, `view` (MySQL, MongoDB, Postgres), `collection` (MongoDB), `materialized_view` or
+    /// `foreign_table` (Postgres) or `queue` (RabbitMQ).
     pub kind: String,
-    /// Its rows (an estimate: MySQL's `table_rows`, MongoDB's `estimatedDocumentCount`), or a
-    /// queue's messages; none for a view.
+    /// Its rows (an estimate: MySQL's `table_rows`, MongoDB's `estimatedDocumentCount`, Postgres'
+    /// `reltuples`), or a queue's messages; none for a view.
     pub rows: Option<u64>,
 }
 
@@ -264,7 +271,6 @@ impl Apps {
     /// nothing in one is SQL); MongoDB's the fields its first [`FIELD_SAMPLE`] documents have. Not
     /// audited, as the tables aren't: names, never rows. None for a table that isn't there.
     pub async fn template_columns(self: &Arc<Self>, service: &str, env: &str, table: &str, database: Option<&str>) -> Result<Columns> {
-        let name_ok = |n: &str| !n.is_empty() && n.len() <= MAX_NAME && !n.chars().any(|c| c.is_control());
         if !name_ok(table) || database.is_some_and(|d| !name_ok(d)) {
             return Err(Error::BadRequest(format!("a table's and a database's names are 1–{MAX_NAME} bytes with no control character")));
         }
@@ -461,7 +467,7 @@ impl Apps {
 }
 
 /// Who a linked Postgres' read runs as: the caller, or the 403 for a caller roll can't run it as.
-fn pg_asker(who: Option<Acting>) -> Result<Acting> {
+pub(crate) fn pg_asker(who: Option<Acting>) -> Result<Acting> {
     who.ok_or_else(|| Error::Forbidden("a read on a linked roll Postgres runs as you, at your rights there: sign in, or use a token".into()))
 }
 
