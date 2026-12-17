@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { ServicePage } from "@/components/apps/service-page";
+import { viewFromSearch } from "@/lib/apps-browse";
 import { pageHead } from "@/lib/head";
 
 /** How long a navigation waits for the service's name before its tab says "Service". */
@@ -21,7 +22,8 @@ export const Route = createFileRoute("/dashboard/apps/$id")({
   head: ({ loaderData }) => pageHead({ title: loaderData?.name ?? "Service" }),
   component: function ServiceRoute() {
     const { id } = Route.useParams();
-    const { env, tab, q, back } = Route.useSearch();
-    return <ServicePage key={id} id={id} env={env} tab={tab} logQuery={q} logBack={back} />;
+    const search = Route.useSearch();
+    const { env, tab, q, back } = search;
+    return <ServicePage key={id} id={id} env={env} tab={tab} logQuery={q} logBack={back} dataView={tab === "data" ? viewFromSearch(search) : null} />;
   },
 });

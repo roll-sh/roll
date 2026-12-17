@@ -6,12 +6,21 @@
 //! - An identifier is matched without regard to case (kept upper-case): every kind of permanent
 //!   identifier a vendor attests is letters and digits.
 //! - A device works while it's on the inventory, before its end, and while whoever added it can
-//!   still administer the project, checked at new-order and again at finalize.
+//!   still administer the project, checked once device-attest-01 proved the identifier (never at
+//!   new-order, which takes any well-formed one: ordering can't read the inventory), again at
+//!   finalize and in the write that issues.
 //! - Removing a device stops its orders at once and revokes the certificates it got through the
 //!   inventory that haven't expired (`affiliationChanged`).
 //! - A device keeps at most [`DEVICE_CERTS_MAX`] unrevoked certificates through it: a new one
 //!   revokes the oldest past that (`superseded`), as EST's renewal does. They count against the
 //!   inventory, not the CA's cap on certificates from CSRs (pki.rs `CSR_MAX`).
+//! - A device renews only once its newest unrevoked certificate has used half its life, and gets
+//!   at most [`DEVICE_ISSUES_PER_DAY`] a day, counted in the database (429 after), as EST caps a
+//!   binding's renewals: each one revokes another, which stays on the CA's CRL until it expires, so
+//!   a loop (ordering and revoking its own) can't grow the CRL without bound.
+//! - Re-adding a device with an earlier end revokes its certificates that end after it
+//!   (`cessationOfOperation`), and the write that issues one refuses an end that moved before the
+//!   certificate's.
 
 use super::attest::IDENTIFIER_MAX;
 use crate::access::{Action, Caller, Scope};
@@ -25,6 +34,9 @@ pub const DEVICES_MAX: i64 = 100_000;
 /// The most unrevoked certificates one device holds through the inventory: the one it renews and
 /// its renewal, while the device moves to the new one.
 pub const DEVICE_CERTS_MAX: usize = 2;
+/// The most certificates one device gets through the inventory in a day.
+pub const DEVICE_ISSUES_PER_DAY: i64 = 5;
+const DAY_MS: i64 = 24 * 60 * 60_000;
 /// The most of a list read at once (100 by default).
 const PAGE_MAX: usize = 1_000;
 /// Identifiers an audit row names; the rest are counted.
@@ -64,6 +76,8 @@ pub struct AddDevices {
 pub struct DevicesAdded {
     pub added: usize,
     pub updated: usize,
+    /// Certificates revoked because a device's new end comes before theirs.
+    pub revoked: usize,
     /// Devices on the inventory now.
     pub total: i64,
 }
@@ -156,15 +170,26 @@ impl Secrets {
         }
         let ids: Vec<String> = rows.keys().cloned().collect();
         let by = caller.did().to_string();
-        self.db.write(|c| {
+        let reason = pki::CaRevokeReason::CessationOfOperation.code();
+        let out = self.db.write(|c| {
             let count = |c: &code_sql::Conn<'_>| c.query_row("SELECT COUNT(*) FROM acme_devices WHERE ca_id = ?", [ca], |r| r.get::<_, i64>(0));
             let before = count(c)?;
+            let mut serials = vec![];
             for (id, (label, expires_at)) in &rows {
                 c.execute(
                     "INSERT INTO acme_devices (ca_id, identifier, label, expires_at, added_at, added_by) VALUES (?, ?, ?, ?, ?, ?)
                      ON CONFLICT (ca_id, identifier) DO UPDATE SET label = excluded.label, expires_at = excluded.expires_at, added_at = excluded.added_at, added_by = excluded.added_by",
                     params![ca, id, label, expires_at, now, by],
                 )?;
+                // An earlier end ends what it got through the inventory that would outlive it.
+                if let Some(end) = expires_at {
+                    let outliving = c.query("SELECT serial FROM acme_certs WHERE ca_id = ? AND device = ? AND not_after > ?", params![ca, id, end], |r| r.get::<_, String>(0))?;
+                    for serial in outliving {
+                        if c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ?, reason = ? WHERE ca_id = ? AND serial = ? AND revoked_at IS NULL", params![now, by, reason, ca, serial])? == 1 {
+                            serials.push(serial);
+                        }
+                    }
+                }
             }
             let total = count(c)?;
             if total > DEVICES_MAX {
@@ -172,10 +197,15 @@ impl Secrets {
             }
             let added = (total - before) as usize;
             let updated = rows.len() - added;
-            let what = format!("{ca_name}: {} on ACME's device inventory ({} new, {updated} replaced): {}", plural(rows.len(), "device"), added, named(&ids));
+            let revoked = if serials.is_empty() { String::new() } else { format!("; revoked {} ending after their device's new end ({})", plural(serials.len(), "certificate"), named(&serials)) };
+            let what = format!("{ca_name}: {} on ACME's device inventory ({} new, {updated} replaced): {}{revoked}", plural(rows.len(), "device"), added, named(&ids));
             audit::record(c, self.keys()?, project, caller, "ca.acme.devices.add", None, None, &[], &what, now)?;
-            Ok(DevicesAdded { added, updated, total })
-        })
+            Ok(DevicesAdded { added, updated, revoked: serials.len(), total })
+        })?;
+        if out.revoked > 0 {
+            self.crls.lock().expect("crls").revoked(ca);
+        }
+        Ok(out)
     }
 
     /// A page of a CA's inventory (admin).
@@ -291,9 +321,39 @@ pub(super) fn supersede(c: &code_sql::Conn<'_>, ca: &str, device: &str, serial: 
     Ok(revoked)
 }
 
-/// Whether `identifier` is on the inventory now, inside the write that issues its certificate.
-pub(super) fn still_inventoried(c: &code_sql::Conn<'_>, ca: &str, identifier: &str, now: i64) -> Result<bool> {
+/// Whether `identifier` is on the inventory, inside the write that issues its certificate ending at
+/// `not_after`: its place there (read again, an admin may have moved it) lasts as long.
+pub(super) fn still_inventoried(c: &code_sql::Conn<'_>, ca: &str, identifier: &str, not_after: i64) -> Result<bool> {
     let key = device_key(identifier).map_err(Error::BadRequest)?;
-    Ok(c.query_row("SELECT COUNT(*) FROM acme_devices WHERE ca_id = ? AND identifier = ? AND (expires_at IS NULL OR expires_at > ?)", params![ca, key, now], |r| r.get::<_, i64>(0))? > 0)
+    Ok(c.query_row("SELECT COUNT(*) FROM acme_devices WHERE ca_id = ? AND identifier = ? AND (expires_at IS NULL OR expires_at >= ?)", params![ca, key, not_after], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// Whether `device` (its [`device_key`]) may get another certificate through the inventory now: no
+/// more than [`DEVICE_ISSUES_PER_DAY`] a day, and only once its newest unrevoked one has used half
+/// its life. Read before signing and again in the write that issues.
+pub(super) fn due(c: &code_sql::Conn<'_>, ca: &str, device: &str, now: i64) -> Result<()> {
+    let day: i64 = c.query_row(
+        "SELECT COUNT(*) FROM acme_certs a JOIN ca_certs k ON k.ca_id = a.ca_id AND k.serial = a.serial WHERE a.ca_id = ? AND a.device = ? AND k.issued_at > ?",
+        params![ca, device, now - DAY_MS],
+        |r| r.get(0),
+    )?;
+    if day >= DEVICE_ISSUES_PER_DAY {
+        return Err(Error::TooMany(format!("{device} got {DEVICE_ISSUES_PER_DAY} certificates through the device inventory in the last day: that's the most; try again tomorrow")));
+    }
+    let newest: Option<(String, i64, i64)> = c
+        .query_row(
+            "SELECT a.serial, k.issued_at, a.not_after FROM acme_certs a JOIN ca_certs k ON k.ca_id = a.ca_id AND k.serial = a.serial
+             WHERE a.ca_id = ? AND a.device = ? AND a.not_after > ? AND k.revoked_at IS NULL ORDER BY k.issued_at DESC, a.serial LIMIT 1",
+            params![ca, device, now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((serial, issued_at, not_after)) = newest {
+        let half = issued_at + (not_after - issued_at) / 2;
+        if now < half {
+            return Err(Error::TooMany(format!("{device}'s certificate {serial} has more than half its life left: renew it from {}", super::rfc3339(half))));
+        }
+    }
+    Ok(())
 }
 

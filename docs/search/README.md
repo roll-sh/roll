@@ -2014,9 +2014,12 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
   a transform or a restore by an operator carries a restricted writer's types into an index
   where a restriction names the field (review 3 of #2796, L2); a document's new field
   costs a restricted writer two field tables (review 2 of #2796, L4); and the check's cost
-  with thousands of API keys that reach the index: about 4 ms warm and 30 ms after any role
-  or key changed on a 60-field index with 2,000 such keys (#2878's numbers; the sources of
-  every key are read again whenever one record changes);
+  with thousands of API keys that reach the index: about 3 ms on a 60-field index with
+  2,000 such keys and 30 ms on a 2,000-field one, every check (each key is asked whether
+  it reads the index), and about 25 ms more at the first check after a key was made or
+  changed (each record is compared with the one read before, and the family before is
+  freed there, under the cache's lock; it was about 35 ms); a role's change costs about
+  1 ms more. Freeing the sources read before off the check's path is the next step;
 - where the read side answers less than its reference (reviews 6 and 7 of #2796, L3 and L2;
   each was run against Elasticsearch 9.5.5 or OpenSearch 3.9.0, none reads more):
   - term vectors' `term_statistics` and `field_statistics` under a role query are a 400; the
