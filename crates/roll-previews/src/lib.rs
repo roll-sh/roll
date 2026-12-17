@@ -589,8 +589,14 @@ pub struct Preview {
     pub visual_change: Option<VisualChange>,
     /// It also has a phone-width screenshot (`GET …/screenshot?view=phone`).
     pub phone_screenshot: bool,
-    /// How much its page differs from the project's preview of the default branch (`GET
-    /// …/screenshot?base=1` is that one's), when the project has one.
+    /// The branch its change is into, when that isn't its repo's default branch (roll code's
+    /// `base_branch`): what it's compared with is that branch's preview when the project has one,
+    /// else main's (each comparison names the branch it was made with).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    /// How much its page differs from the preview it's compared with: the project's preview of
+    /// the default branch, or of the branch its change is into (`base_branch`) when the project
+    /// has one (`GET …/screenshot?base=1` is that one's), when the project has one.
     pub base_change: Option<BaseChange>,
     /// The project's other pages (`checks.pages`) at the latest screenshot.
     pub pages: Vec<PageCheck>,
@@ -1581,6 +1587,11 @@ pub struct FlowsMissed {
 
 /// [`FlowsMissed`]'s name among a preview's runtime facts.
 pub const FLOWS_MISSED: &str = "flows_missed";
+
+/// The runtime fact a change's preview keeps of the branch its change is into, when that isn't
+/// its repo's default branch ([`ports::ChangeInfo::base_branch`], kept as discovery reads it): a
+/// plain string.
+pub const BASE_BRANCH: &str = "base_branch";
 
 /// The runtime fact a change's screenshot run leaves: the flows it didn't replay at its head
 /// because none of their code is in the push ([`crate::flows::KeptWhy::NotItsCode`]; Chromium's),

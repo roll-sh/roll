@@ -237,6 +237,8 @@ export interface Preview {
   regressions_accepted?: { head: string; by: string; at: number } | null;
   /** Compared with main's preview at its head (errors; routes too with traces): until then nothing says it has no regressions. */
   regressions_compared?: boolean;
+  /** The branch its change is into, when that isn't its repo's default branch: compared with that branch's preview when the project has one, else main's. */
+  base_branch?: string;
   /** The keys it holds as placeholders (its egress proxy swaps each in for its hosts only), and
    * how many requests had one swapped in or were refused. Never a value. */
   /** How its head came up: when converging it started, and when each step first finished

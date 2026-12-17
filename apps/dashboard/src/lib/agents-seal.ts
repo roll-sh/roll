@@ -109,29 +109,33 @@ async function seal(sealKey: string, context: string, key: string, fixed?: SealF
 }
 
 /**
- * A one-time key pair for something sealed to this browser: a key for the model gateway's public
- * address (`POST …/gateway/keys`, `PUBLIC_KEY_CONTEXT`), which the gateway's machine seals here so
- * the relay passes only ciphertext. `open` opens a `roll-seal-v1` box bound to `context`; the
- * private key lives in this closure only, for as long as the caller keeps it.
+ * The gateway seals a new key directly to this browser, whether requested by a manager or
+ * claimed by a guest. Every host with public keys supports roll-seal-v2-p256, including hosts
+ * that require it in FIPS mode. The private key is used for this answer only.
  */
 export async function oneTimeKey(): Promise<{ public: string; open: (context: string, box: SealedSecret) => Promise<string> }> {
-  const { gcm, x25519, hkdf, sha256 } = await noble();
-  const secret = crypto.getRandomValues(new Uint8Array(32));
-  const pub = x25519.getPublicKey(secret);
+  const { gcm, p256, hkdf, sha256 } = await noble();
+  const secret = p256.utils.randomSecretKey();
+  const pub = p256.getPublicKey(secret, false);
   return {
     public: b64url(pub),
     open: async (context, box) => {
-      if (box.v !== 1) throw new Error("the key was sealed in a format this page doesn't open");
-      const epk = fromB64url(box.epk);
-      if (epk.length !== 32) throw new Error("the sealed key isn't one");
-      const shared = x25519.getSharedSecret(secret, epk);
-      if (shared.every((b) => b === 0)) throw new Error("the sealed key isn't one");
-      const salt = new Uint8Array(64);
-      salt.set(epk, 0);
-      salt.set(pub, 32);
-      const aes = hkdf(sha256, shared, salt, INFO[1], 32);
-      const plain = gcm(aes, fromB64url(box.nonce), new TextEncoder().encode(context)).decrypt(fromB64url(box.ct));
-      return new TextDecoder().decode(plain);
+      try {
+        if (box.v !== 2) throw new Error("the key was sealed in a format this page doesn't open");
+        const epk = fromB64url(box.epk);
+        const nonce = fromB64url(box.nonce);
+        const ct = fromB64url(box.ct);
+        if (epk.length !== pub.length || nonce.length !== 12 || ct.length < 16) throw new Error("the sealed key isn't one");
+        const shared = p256.getSharedSecret(secret, epk, true).subarray(1);
+        const salt = new Uint8Array(epk.length + pub.length);
+        salt.set(epk);
+        salt.set(pub, epk.length);
+        const aes = hkdf(sha256, shared, salt, INFO[2], 32);
+        const plain = gcm(aes, nonce, new TextEncoder().encode(context)).decrypt(ct);
+        return new TextDecoder().decode(plain);
+      } finally {
+        secret.fill(0);
+      }
     },
   };
 }

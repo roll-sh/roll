@@ -1294,6 +1294,7 @@ impl Engine {
                 self.compare_with_default_branch(r).await;
                 let threshold = self.store.settings(&r.project_id).map_or(0.0, |s| s.checks.visual_threshold);
                 let _ = self.store.carry_acceptance(&r.id, threshold);
+                self.compare_waiting(r).await;
             } else {
                 self.store.keep_base_history(&r.id, r.build())?;
                 self.compare_waiting(r).await;
@@ -1835,6 +1836,8 @@ impl Engine {
                     if self.store.carry_acceptance(&r.id, threshold).unwrap_or(false) {
                         let _ = self.store.log(&r.id, "its pages look exactly as when they were accepted: the acceptance carries over");
                     }
+                    // The changes into its branch (a stack's upper ones) are compared with it.
+                    self.compare_waiting(r).await;
                 } else if kept {
                     if !asked_first.is_empty() {
                         // Everything asked for at this head so far, this run's with it.
@@ -2067,16 +2070,20 @@ impl Engine {
         r.is_baseline() || (default.is_some() && r.branch == default)
     }
 
+    /// Compare change preview `r`'s pages with the preview it's compared with
+    /// ([`Engine::compared_with`]): the branch its change is into when the project previews it
+    /// (a stack's lower change, a release branch), else the repo's own default branch's, else
+    /// the project's baseline (of another of its repos).
     pub(super) async fn compare_with_default_branch(&self, r: &Row) {
-        let Ok(Some(default)) = self.source.default_branch(&r.repo).await else { return };
-        let Ok(rows) = self.store.rows(Some(&r.project_id)) else { return };
-        let rows: Vec<Row> = rows.into_iter().filter(|x| x.change_id.is_none() && x.desired == Desired::Active).collect();
-        // The repo's own default branch, else the project's baseline (of another of its repos).
-        let own = rows.iter().find(|x| x.repo == r.repo && x.branch.as_deref() == Some(default.as_str()));
-        let Some(base) = own.or_else(|| rows.iter().find(|x| x.is_baseline())) else { return };
+        let Ok(Some(base)) = self.compared_with(r).await else { return };
         let Some(branch) = base.branch.as_deref() else { return };
-        // Where the change left the branch (Chromatic's ancestor build), when roll code knows.
-        let at = self.source.merge_base(&r.repo, r.build()).await.ok().flatten();
+        // Where the change left the branch (Chromatic's ancestor build), when roll code knows:
+        // the branch it's into when that's what it's compared with, else the default branch.
+        let into = self.base_branch(r).ok().flatten().filter(|b| b == branch && base.repo == r.repo);
+        let at = match &into {
+            Some(b) => self.source.merge_base_on(&r.repo, r.build(), b).await.ok().flatten(),
+            None => self.source.merge_base(&r.repo, r.build()).await.ok().flatten(),
+        };
         // Decoding and comparing PNGs: off the runtime's workers.
         let (store, id, base_id, branch) = (self.store.clone(), r.id.clone(), base.id.clone(), branch.to_string());
         match tokio::task::spawn_blocking(move || store.compare_with_base(&id, &base_id, &branch, at.as_deref())).await {
@@ -2088,6 +2095,8 @@ impl Engine {
 
     /// After branch preview `b`'s screenshot: the project's changes not compared with the default
     /// branch yet (their screenshots came first, as a new baseline's does) are now, and say so.
+    /// After a change's own screenshot (`b` a change's preview): only the changes compared with
+    /// it, the ones into its branch (a stack's upper changes).
     pub(super) async fn compare_waiting(&self, b: &Row) {
         let Ok(rows) = self.store.rows(Some(&b.project_id)) else { return };
         // Every change again, not only those not compared yet: a change's screenshot run may
@@ -2101,7 +2110,15 @@ impl Engine {
                 serde_json::to_string(&(&p.base_change, pages)).unwrap_or_default()
             })
         };
-        for r in rows.into_iter().filter(|x| x.change_id.is_some() && x.desired == Desired::Active) {
+        for r in rows.into_iter().filter(|x| x.change_id.is_some() && x.desired == Desired::Active && x.id != b.id) {
+            // After a change's: only one into its branch, when that's what it's compared with (the
+            // branch's own preview comes first).
+            if b.change_id.is_some() {
+                let into = b.branch.is_some() && r.repo == b.repo && self.base_branch(&r).ok().flatten() == b.branch;
+                if !into || !self.compared_with(&r).await.ok().flatten().is_some_and(|base| base.id == b.id) {
+                    continue;
+                }
+            }
             let before = compared(&r.id);
             self.compare_with_default_branch(&r).await;
             if compared(&r.id) != before {

@@ -255,6 +255,8 @@ impl Code {
             // A conflict is found again (or not) when it's tried: the branch may have moved on.
             ChangeState::Open | ChangeState::Queued | ChangeState::Conflict => {}
         }
+        // A host's merge request into another branch: roll lands on the default branch only.
+        out.extend(c.into_blocker(r));
         if c.draft {
             out.push(Blocker::new("draft", "draft: mark it ready first"));
         }

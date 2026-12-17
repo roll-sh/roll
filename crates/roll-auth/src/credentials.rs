@@ -38,12 +38,15 @@ pub fn secret_name(name: &str, product: &str) -> bool {
 /// docs/members.md), machines' bootstrap tokens (`rlbt_`) and machine credentials (`rlmc_`,
 /// roll-access's chains), and roll packages' registry tokens and upload capabilities (`rlpk_`,
 /// five minutes to an hour), and roll gateway's client keys (`rgk_`: a model gateway's keys, the
-/// public ones too, docs/code/gateway.md "Keys"; 52 random characters, 260 bits). (`rlh_` is roll
+/// public ones too, docs/code/gateway.md "Keys"; 52 random characters, 260 bits) and one-time links
+/// for a guest to claim a key (`rgl_`). (`rlh_` is roll
 /// code's automations' inbound webhook secrets: another shape, not ours.)
-pub const SECRET_PREFIXES: [&str; 16] = ["rlt_", "rlo_", "rlf_", "rlc_", "rlk_", "rlp_", "rlb_", "rpb_", "rlq_", "rlr_", "rlph_", "rlv_", "rlbt_", "rlmc_", "rlpk_", GATEWAY_KEY_PREFIX];
+pub const SECRET_PREFIXES: [&str; 17] = ["rlt_", "rlo_", "rlf_", "rlc_", "rlk_", "rlp_", "rlb_", "rpb_", "rlq_", "rlr_", "rlph_", "rlv_", "rlbt_", "rlmc_", "rlpk_", GATEWAY_KEY_PREFIX, GATEWAY_LINK_PREFIX];
 
 /// roll gateway's client keys' prefix.
 pub const GATEWAY_KEY_PREFIX: &str = "rgk_";
+/// A guest link can be exchanged for a gateway key once. It is never a key itself.
+pub const GATEWAY_LINK_PREFIX: &str = "rgl_";
 
 /// How many random characters a secret with `prefix` carries: 34 (170 bits), and 52 (260 bits) for
 /// a gateway key, which a stranger may try against a public address.

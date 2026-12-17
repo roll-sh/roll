@@ -1112,6 +1112,21 @@ pub(super) fn branch_name(b: &str) -> String {
     b.chars().filter(|c| c.is_ascii_alphanumeric() || "-_./".contains(*c)).take(60).collect()
 }
 
+/// For a pull request into another branch than the default one: which branch's preview its
+/// pages were compared with. Its base branch's when the project previews that one (a stack's
+/// lower pull request, a release branch), else the default branch's, said as that: a reader
+/// who expects "against `release/2`" isn't left to find `main` in each line below. Nothing
+/// until it has been compared.
+fn into_line(e: &crate::model::PreviewEnvironment) -> Option<String> {
+    let into = branch_name(e.base_branch.as_deref()?);
+    let with = branch_name(&e.base_change.as_ref()?.branch);
+    Some(if with == into {
+        format!("Into `{into}`: compared with `{into}`'s preview.\n\n")
+    } else {
+        format!("Into `{into}`, which has no preview in this project: compared with `{with}`'s instead.\n\n")
+    })
+}
+
 /// The comment's line on how much the page differs from the default branch's preview.
 fn base_line(b: &crate::model::PreviewBaseChange) -> String {
     let branch = branch_name(&b.branch);
@@ -1339,6 +1354,9 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
                     })
                     .collect();
                 out.push_str(&format!("Data, branched copy-on-write: {}.\n\n", data.join(", ")));
+            }
+            if let Some(line) = into_line(e) {
+                out.push_str(&line);
             }
             if let Some(url) = e.screenshot_url.as_ref().filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
                 // roll's own signed link; nothing in it can end the image's markdown.
@@ -1649,6 +1667,7 @@ mod preview_tests {
             regressions: None,
             regressions_accepted_by: None,
             regressions_compared: false,
+            base_branch: None,
             visual_review: None,
             sign_off: None,
             notes: Vec::new(),
@@ -1805,6 +1824,14 @@ mod preview_tests {
         timed.speed_budget = None;
         timed.base_change = Some(crate::model::PreviewBaseChange { branch: "main".into(), percent: 0.0, phone_percent: None, load_ms: Some(900), lcp_ms: None, a11y_added: None, errors_added: None, text: None, links_added: None, seo_added: None, api: None, api_breaking: Vec::new(), api_unread: false, endpoints: Vec::new() });
         assert!(page_checks(&timed).unwrap().contains("loads in 1.2 s, 300 ms slower than main</summary>"));
+        // A pull request into another branch says which branch's preview it was compared with: its
+        // base branch's, or (the project previews none of that branch) the default branch's instead.
+        assert_eq!(into_line(&timed), None, "into the default branch: nothing to say");
+        timed.base_branch = Some("release/2".into());
+        assert_eq!(into_line(&timed).as_deref(), Some("Into `release/2`, which has no preview in this project: compared with `main`'s instead.\n\n"));
+        timed.base_change.as_mut().unwrap().branch = "release/2".into();
+        assert_eq!(into_line(&timed).as_deref(), Some("Into `release/2`: compared with `release/2`'s preview.\n\n"));
+        (timed.base_branch, timed.base_change.as_mut().unwrap().branch) = (None, "main".into());
         // Routes slower than main's preview's: in the summary, and named where nothing in a name
         // can close its code span.
         timed.slower_routes = Some(crate::model::PreviewSlowerRoutes { branch: "main".into(), routes: vec![crate::model::PreviewSlowerRoute { name: "GET /a`b\n".into(), p50_ms: 420, main_p50_ms: 120, grew: Some(("SELECT items".into(), 300, 0)), budget_ms: None }] });
