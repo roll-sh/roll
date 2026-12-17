@@ -30,6 +30,7 @@ pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod stops;
 pub(crate) mod turn;
+pub mod unattended;
 pub(crate) mod ways;
 
 pub use comments::Asked;
@@ -371,6 +372,14 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
+    // Routines that run unattended to the end (§5.12): the repo a routine's turns check out, its
+    // standing approvals (`[Standing]`), and the routine a turn runs for (kept by its carry-ons).
+    ("bot_schedules", "repo_id", "TEXT"),
+    ("bot_schedules", "standing", "TEXT NOT NULL DEFAULT '[]'"),
+    ("bot_turns", "routine", "TEXT"),
+    // The standing approvals' rules a turn's platform grant was given as it started (§5.12): a
+    // grant narrowed later (it read outside text) keeps exactly these.
+    ("bot_platform_grants", "standing", "TEXT"),
 ];
 
 /// The longest instructions are (16 KiB).

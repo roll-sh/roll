@@ -1096,6 +1096,79 @@ decides for unattended work.
   and the routine's note says why ("Skipped: acme/web's main hasn't moved since the last run.").
   Run now skips the check.
 
+#### Unattended to the end
+
+A routine like "every night, check staging's logs; if it's failing, open a fix and redeploy
+staging" has to finish without anyone there. Five things make that work.
+
+- **Its repo.** `repo` (`owner/name`, optional) is the repo the routine's turns check out, in
+  place of the chat's best repo (§2.1). Making or changing a routine with one is refused (400
+  `no_access`) unless the bot reaches the repo within its maker's rights then. A run checks again
+  at its rights then: a routine whose bot lost the repo turns itself off and says why, as a
+  routine whose maker no longer manages the bot does. The turn keeps it (`bot_turns.routine`), so a
+  carry-on works in the same checkout. `only_if`'s repo checks read this repo when it's set.
+- **A real condition.** `only_if` can also be
+  `{"kind": "service_failing", "service": "svc_…", "environment": "staging"}`. Before the model
+  runs, roll reads that environment as the maker (`GET /v1/apps/services/{id}/environments/{env}`
+  in process, through rolld's gate as their session would be). It asks the bot only when the
+  environment's `attention` holds `crash_loop` or `deploy_failed`. A healthy night is one read
+  and no turn ("Skipped: web's staging is healthy."). An environment the maker can no longer
+  read skips the run and says so. It's checked when the routine is made too: 400 when the maker
+  can't read the environment.
+- **Standing approvals.** A routine can carry the maker's yes to named actions on named
+  resources, given in advance: `standing: [{action: "deploy", service, environment}]`, at most
+  `STANDING_MAX` = 5 a routine. Each run's platform grant carries each one as an `allow` rule:
+  roll-access's `write` on that service, only in that environment. A deploy to an environment
+  other than production is `write` there (docs/apps/http-api.md), and the rule names no other
+  service or environment. The grant acts within the maker's rights, decided again on every
+  request, so a standing approval never outlives their right to do it (docs/permissions.md,
+  "Within"). The person adds them while they're there: in the dashboard, or in an attended
+  turn of their own chat (§4.4). Each one a turn adds is a receipt (`routine.approved`) with
+  Undo, which removes it. A turn that read outside text in the last hour can't add one (409
+  `flow_guard`): what it read must never become the routine's standing permission, just as it
+  can't become a bot's instructions (docs/mcp.md, "Flow guard").
+  - **Never in advance:** production, an environment that asks for approvals (apps'
+    `approvals`, roll's "protected"), a preview's environment, a delete, revealing a credential,
+    and anything that isn't a service's deploy. Each is refused when the routine is made (400
+    `not_standing`, saying which). At each run every standing approval is checked again: one
+    whose environment is production or protected now, or one the maker may no longer give
+    (`POST /v1/access/check` as them says `deny`), is left out of the grant and the run's note
+    says so. Those calls ask in the run, as any other call does.
+  - **They don't pass the flow guard.** A standing approval is a rule, and the guard comes after
+    the rules (docs/mcp.md, "Flow guard"): a person who said yes before the run never saw what it
+    read. The case routines need is narrower, and the guard itself now handles it. A deploy of a
+    service's own landed code, after reading only that service's logs, isn't data going out
+    ("A service's own deploy"). A deploy of the bot's own fix branch is agent-written code going
+    live, so after reading logs it still asks. That's a parked card (below), and the person says
+    yes to it in the morning.
+- **Parked asks.** A call that asks during a turn no one waits on (a routine's, a goal's, a
+  teammate's message) doesn't die. The turn's grant parks (roll-access `Store::set_parks`, set when
+  it's minted for an unattended turn), so its approval waits `PARKED_WAIT_MS` = 24 h for the
+  person, not the policy's 10 minutes (an approval rule's own shorter wait still wins). Once
+  approved, it runs within `PARKED_RUN_MS` = 1 h, not 10 minutes (docs/permissions.md, "Parked
+  asks").
+  1. The ask is a card in the person's chat with the bot: a `bot_requests` row of kind
+     `approval`, `data.for = "platform"`, `data.approval = "apr_…"`. Its deadline is the
+     approval's. It's in their Needs you inbox, and on the bot's stream.
+  2. When the turn ends (its report, or its run ending without one) with such a card open, it ends
+     `done` with reason `parked`, and its reply is "Waiting on @ana: <the card's title>." The
+     report goes to the chat's latest Slack or Discord thread (`chat_bot_threads`) when it has
+     one, as a chat-asked turn's report does. The turn holds nothing while it waits: no run, no
+     plan slot, no budget reservation (§6.6). The routine's next firing skips while the card is
+     open ("Skipped: the last run waits on @ana.").
+  3. On a yes, the approval is decided as that person. In the same write, a carry-on turn (origin
+     `carry_on`, key `resume:<request>`) is queued in the chat with its `bot_inbox` row: the
+     durable wake-up, never the broadcast channel. Its words are roll's: "@ana approved
+     <what> (approval apr_…). Make that call again with approval apr_… now, then finish the task."
+     It continues the parked turn's conversation (same thread, same checkout, same routine and
+     grant rules) and carries its flow marks. On a no, nothing runs. The card says it was
+     declined, and the routine's note says "@ana declined <what>."
+  4. A card past its deadline expires as any other does, and the carry-on never comes.
+- **Not yet: event triggers.** A routine fires on its cron line only. Firing on roll apps'
+  `deploy.failed` or an alert would need apps' events delivered to roll code durably (its
+  notification outbox to a roll code target, claimed once). Until then, `service_failing` on a
+  short cron (at most every 15 minutes, `MIN_GAP_S`) costs one read per firing and no model.
+
 ### 5.13 Agents a bot starts
 
 A worker bot's turn starts agents with roll's agents feature: besides roll code's MCP server
@@ -1182,8 +1255,10 @@ search, secrets, storage, streams, tasks, workspace) as far as the deployment ru
 make tokens and decide approvals), `mcp` (the gateway's upstreams hold people's own sign-ins) or
 `packages` (the registry decides its own callers). Projects are every project the person reaches,
 and new ones (`"*"`), unless the setting names some: then only those, and no new project.
-A routine's standing approvals (feat/bots-unattended-routines) add their rules at one place,
-`platform::standing_rules`, still within the person.
+A routine's turn adds its routine's standing approvals (§5.12, `unattended::rules_for_turn`,
+checked again as the grant is made), still within the person. They're kept on the grant's row
+(`bot_platform_grants.standing`), so a grant narrowed after reading outside text keeps exactly
+those. An unattended turn's grant parks (`Store::set_parks`, docs/permissions.md "Parked asks").
 
 **Where new things go.** The platform server's `X-Roll-Project` header is the turn's home project
 (`Platform::home_project`: a workspace project that holds the turn's repo and its person reaches;
@@ -2077,8 +2152,8 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `POST …/bots/{handle}/sessions/{id}/stop` | writer, member, the asker | `{}` → `Session` | | W |
 | `POST …/bots/{handle}/sessions/{id}/report` | bot (that turn's token only) | `Report` → 204 | 409 `not_your_turn` | W |
 | `GET …/bots/{handle}/schedules` | member | → `ScheduledAsk[]` | | R |
-| `POST …/bots/{handle}/schedules` | admin, as a person; a bot's turn for its person (§5.12) | `ScheduledAskInput` (`cron` or `at`, `only_if`) → `ScheduledAsk` | 400 `too_often` (under 15 minutes apart), 409 `too_many` (20, 5 a person) | ADMIN |
-| `PATCH`, `DELETE …/bots/{handle}/schedules/{id}` | admin, as a person; a bot's turn, its person's own | `Partial<ScheduledAskInput>` → `ScheduledAsk`; 204 | | ADMIN |
+| `POST …/bots/{handle}/schedules` | admin, as a person; a bot's turn for its person (§5.12) | `ScheduledAskInput` (`cron` or `at`, `only_if`, `repo`, `standing`) → `ScheduledAsk` | 400 `too_often` (under 15 minutes apart), 400 `no_access` (the bot can't reach `repo` for its maker), 400 `not_standing` (a standing approval that can't be given in advance, or one its maker may not give), 400 `unknown_service` (`service_failing` or a standing approval naming an environment its maker can't read), 409 `too_many` (20, 5 a person), 409 `flow_guard` (a bot's turn that read outside text adds a standing approval) | ADMIN |
+| `PATCH`, `DELETE …/bots/{handle}/schedules/{id}` | admin, as a person; a bot's turn, its person's own | `Partial<ScheduledAskInput>` → `ScheduledAsk` (`standing` replaces the list: each one a bot's turn adds is a `routine.approved` receipt with Undo); 204 | as `POST` | ADMIN |
 | `POST …/bots/{handle}/schedules/{id}/run` | admin | `{key}` → `Session` (Run now) | 409 `schedule_off` | ADMIN |
 | `GET`, `POST …/bots/{handle}/exchanges` | the bot's own turn | `{to, mode, message}` → `Exchange` (201, or 200 when already sent); → `Exchange[]` | 403 `not_a_turn`, `cannot_summon`; 409 `turn_ended`, `ancestor`, `too_deep`; 429 `too_many_messages`; 413 | W |
 | `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin; in their session (§4.2) | → `BotAction` | 403 for a bot, `needs_session` for any other token; 404; 409 `undone`, `in_use`, `not_undoable` | W, session only |
@@ -2618,6 +2693,14 @@ their own transaction (`webhooks::Promises`) and emitted with `Code::emit_kept`.
 The owner's agents stream gains three record kinds, upserted by id with the newest `seq`
 winning, like every mirror record: `bot_session`, `bot_turn` and `bot_request`. The dashboard's
 `agents-api.ts` stream reader handles them in `bots-api.ts` (§10.6).
+
+A routine is a fourth, `bot_routine` (§5.12): the whole `ScheduledAsk`, upserted by `id`, and
+`{id, bot, deleted: true}` once it's removed. It's pushed whenever the routine is made, changed,
+undone or removed, when a firing runs, skips (its `note`) or turns it off, when its run ends
+(done, failed, or parked: its `waiting`), and when its card is answered. A parked turn and its card
+reach the chat's person as `bot_session` and `bot_request` do, so Needs you shows the card live.
+What drives a routine is durable: the engine's firing, the turn's `bot_inbox` row, the carry-on's.
+The stream only tells the dashboard.
 
 ### 9.3 MCP tools
 
@@ -3180,14 +3263,23 @@ export interface ChatSummary {
   last: { text: string; at: number; from: "bot" | "me" | "roll" | "asked" | "answered"; by: string | null } | null; // the first line, plain, ≤ 200 characters; by: the other bot (asked, answered)
   unread: number;             // the bot's finished replies and its requests since the person last read it
 }
-export type RoutineCondition = "default_branch_moved" | "open_changes";
+export type RoutineCondition = "default_branch_moved" | "open_changes" | { kind: "service_failing"; service: string; environment: string };
+export interface StandingApproval {   // §5.12: its runs' grant allows this, within its maker's rights
+  id: string; action: "deploy"; service: string; service_name: string; environment: string;
+  by: string; at: number;
+}
+export interface StandingApprovalInput { action: "deploy"; service: string; environment: string }
 export interface ScheduledAskInput {
   message: string; cron?: string; timezone?: string; at?: number; // `at` (s): once, instead of a cron
   only_if?: RoutineCondition | null; enabled?: boolean;
+  repo?: string | null;                 // owner/name its turns check out
+  standing?: StandingApprovalInput[];   // replaces the list; at most 5
 }
 export interface ScheduledAsk {
   id: string; bot: string; message: string; cron: string; timezone: string; enabled: boolean;
   once: boolean; only_if: RoutineCondition | null;
+  repo: string | null; standing: StandingApproval[];
+  waiting: { on: string; request: string; what: string } | null; // its last run's parked card
   next_run_at: number | null;   // s; null while it's off
   last: { at: number; session: string; display: DisplayState } | null; // session: its maker's chat
   note: string | null;          // why it turned itself off

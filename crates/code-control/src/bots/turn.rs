@@ -669,6 +669,13 @@ impl Code {
     /// closed after [`FAILS_CLOSE`] failures in a row. Nothing when it has ended already.
     pub(crate) fn end_turn(&self, turn: &str, end: End) -> Result<()> {
         let Some((t, s, bot)) = load(self, turn)? else { return Ok(()) };
+        // An unattended turn that leaves an ask open parks on it (§5.12, "Parked asks"): its yes
+        // carries the turn on, so it ends waiting, not failed.
+        let parked = super::unattended::parks(self, &t.id, t.attended, &t.principal, end.state)?;
+        let end = match &parked {
+            Some((_, text)) => End { state: "done", reason: Some(super::unattended::PARKED.into()), tracking: text.clone(), reason_text: Some(text.clone()), answer: end.answer, carry_on: None },
+            None => end,
+        };
         // A stopped turn says what it kept, as a report's `changed` (§5.9), unless it reported.
         let stopped = (end.state == "stopped").then(|| json!({ "status": "failed", "summary": end.tracking, "changed": kept_changed(self, &s, &bot.id), "left": [] }).to_string());
         // The agents it started outlive it in its record (§5.13), as private as the turn.
@@ -694,6 +701,9 @@ impl Code {
             }
             // The provider's own questions end with its run.
             kept.extend(super::requests::withdraw_thread(c, &mut promised, &t.id)?);
+            if let Some((card, _)) = &parked {
+                super::unattended::park_on(c, &t.id, &s.id, card)?;
+            }
             // Asked from chat: the report goes back to the thread.
             crate::chatops::bots::queue_report(c, &t.id)?;
             c.execute("UPDATE owner_tokens SET expires_at = ? WHERE turn_id = ? AND (expires_at IS NULL OR expires_at > ?)", params![at + TURN_TOKEN_GRACE_S, t.id, at + TURN_TOKEN_GRACE_S])?;
@@ -732,8 +742,8 @@ impl Code {
             if let Some(l) = &end.carry_on {
                 let next = new_id("btn");
                 let n = c.execute(
-                    "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at, chat_thread) \
-                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, ?, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ?, chat_thread \
+                    "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at, chat_thread, routine) \
+                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, ?, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ?, chat_thread, routine \
                      FROM bot_turns WHERE id = ? AND EXISTS (SELECT 1 FROM bot_sessions WHERE id = ? AND open = 1) ON CONFLICT (key) DO NOTHING",
                     params![next, s.id, s.id, format!("carry_on:{}", t.id), CARRY_ON_ORIGIN, CARRY_ON, l.reason, l.waiting, l.resume_at, at, t.id, s.id],
                 )?;
@@ -761,6 +771,8 @@ impl Code {
             super::exchanges::after(self, moved);
             // A chat report, sent at once rather than at the worker's next pass.
             crate::chatops::bots::send_reports(self, &t.id);
+            // A routine's run ended (done, failed, or waiting on someone): its routine says so live.
+            self.push_routine_of(&t.id);
             self.wake_automations(&bot.owner_id);
             self.push_bot_session(&s.id);
             // A plan's session ended: one waiting for it may start (§6.6, 8).
@@ -1054,10 +1066,22 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         code.hold_until(&t, &s, &reason, &text, Some(resume_at)).map_err(retry)?;
         return Ok(StepOutcome::Wait { after: Duration::from_secs((resume_at - now()).clamp(0, 3600) as u64 + 1) });
     }
-    // A chat works in the bot's best repo within its asker's rights now, or in none (§2.1).
+    // A chat works in the bot's best repo within its asker's rights now, or in none (§2.1); a
+    // routine's turn in its routine's repo, when it names one (§5.12).
     let chat = s.subject_kind == "chat";
     if chat {
-        let r = super::sessions::chat_repo(code, &bot, &t.principal).map_err(retry)?.map(|r| r.id);
+        let routine_repo: Option<String> = code
+            .db
+            .sql()
+            .query_row("SELECT s.repo_id FROM bot_turns t JOIN bot_schedules s ON s.id = t.routine WHERE t.id = ?", [t.id.as_str()], |r| r.get(0))
+            .optional()
+            .map_err(retry)?
+            .flatten();
+        let r = match code.routine_repo(&bot, &(routine_repo, t.principal.clone())) {
+            Ok(r) => r.map(|r| r.id),
+            Err(Error::Forbidden(why) | Error::NotFound(why)) => return refused(code, &t, "no_access", why),
+            Err(e) => return Err(retry(e)),
+        };
         if s.repo_id != r {
             code.db.sql().execute("UPDATE bot_sessions SET repo_id = ? WHERE id = ?", params![r, s.id]).map_err(retry)?;
             s.repo_id = r;

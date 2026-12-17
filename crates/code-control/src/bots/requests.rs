@@ -430,13 +430,16 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         if r.kind == "question" && thread_request.is_none() {
             v["turn"] = json!(r.answer_turn);
         }
+        if p["data"]["parked"] == true {
+            v["turn"] = code.db.sql().query_row("SELECT id FROM bot_turns WHERE key = ?", [format!("resume:{}", r.id)], |x| x.get::<_, String>(0)).optional().ok().flatten().map_or(Value::Null, Value::from);
+        }
         v
     });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
         "sandbox": sandbox, "platform": platform, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
-        "state": r.shown_state(), "answer": answer,
+        "state": r.shown_state(), "answer": answer, "parked": p["data"]["parked"] == true,
         "answered_by": r.answered_by.as_deref().map(|u| code.owner_name_of(u)), "deadline": r.deadline, "on_deadline": r.on_deadline,
         "created_at": r.created_at, "answered_at": r.answered_at,
     })
@@ -684,7 +687,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // outcome, so answering it doesn't start another model turn.
             // A platform card's answer was decided in roll-access above: the bot's call (waiting, or
             // sent again) runs or is refused there. A turn that ended is carried on by its own
-            // owner (feat/bots-unattended-routines' parked asks).
+            // owner (§5.12, "Parked asks": after this match, a parked turn's yes carries it on).
             ("approval", "manage" | "sandbox" | "platform") => {}
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
@@ -701,7 +704,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                         return Err(not_found());
                     }
                     let ask =
-                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, direct: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key };
+                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, direct: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key, routine: None };
                     let (_, event) = queue_chat_turn(c, &mut promised, &cur.session, false, &ask)?;
                     kept.extend(event);
                 } else {
@@ -725,12 +728,17 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                 }
             }
         }
+        if cur.kind == "approval" && purpose == super::unattended::PLATFORM {
+            let yes = matches!(option.as_deref(), Some("approve" | "accept" | "allow"));
+            kept.extend(super::unattended::answered(c, &code, &mut promised, &bot, &cur, yes, &me)?);
+        }
         // Its event first. A failed action rolls back the answer with it.
         let mut all: Vec<Kept> = super::events::request(c, &mut promised, &cur.session, "answered", &cur.id)?.into_iter().collect();
         all.extend(kept);
         Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept: all, promised, expired: false })
     })?;
     let Answered { owner, session, kept, mut promised, expired } = done;
+    let platform_turn = r.turn.clone().filter(|_| r.payload["data"]["for"] == super::unattended::PLATFORM);
     emit_comments(&code, &mut promised, kept);
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
@@ -756,6 +764,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         code.push_bot_session(&session);
     }
     code.wake_automations(&owner);
+    // A parked routine's card answered: its routine stops waiting (or says it was declined), live.
+    if let Some(t) = &platform_turn {
+        code.push_routine_of(t);
+    }
     if expired {
         return Err(Error::Coded(410, "expired", "This request expired before it was answered.".into()));
     }

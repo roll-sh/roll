@@ -192,6 +192,11 @@ pub struct Row {
     /// is public (docs/mcp.md, "Flow guard"). roll code's own MCP server finds the same places
     /// (`code_control::mcp_flow`), and roll-mcp marks a tool on an [`Lands::Out`] row open-world.
     pub lands: Option<Lands>,
+    /// roll apps' deploy of a service to one of its environments: one that carries nothing the
+    /// agent wrote, to an environment that isn't protected and follows its repo's default branch,
+    /// isn't data going out when everything private the agent read came from that service
+    /// (docs/mcp.md, "Flow guard", "A service's own deploy"; [`crate::flow::OWN_DEPLOY_FIELDS`]).
+    pub own_deploy: bool,
 }
 
 /// Where a request's text lands ([`Row::lands`]). Only targets and visibility are read, never the
@@ -494,7 +499,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None, own_deploy: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -656,6 +661,11 @@ impl Row {
     /// See [`Row::lands`].
     const fn lands(mut self, l: Lands) -> Row {
         self.lands = Some(l);
+        self
+    }
+    /// See [`Row::own_deploy`].
+    const fn own_deploy(mut self) -> Row {
+        self.own_deploy = true;
         self
     }
 }
@@ -2607,7 +2617,7 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/apps/services/{id}/environments/{env}", "apps", D, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // A person's deploy past a freeze (`X-Roll-Override: 1`) is admin; otherwise as any deploy.
-    row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder).own_deploy(),
     // A push login for the service's own package in roll's registry (`roll deploy --local-image`):
     // five minutes, pushing there only, then deployed as an image; whoever may deploy there may
     // send the image it runs, so it's the deploy's action. The token is a credential shown in the

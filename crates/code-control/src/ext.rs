@@ -371,6 +371,21 @@ pub struct PushScan {
     pub r#ref: String,
 }
 
+/// roll apps and roll-access as a bot's routine reads them (docs/code/bots.md §5.12, "Unattended to
+/// the end"), always as the routine's maker, now. Without one plugged in ([`crate::Code::set_apps_reach`]),
+/// roll asks through rolld's gate as that person ([`crate::Code::as_person`]); tests plug in a fake.
+#[async_trait]
+pub trait AppsReach: Send + Sync {
+    /// `GET /v1/apps/services/{service}/environments/{env}` as `person` (`own_…`): the
+    /// `Environment`, or why they can't read it.
+    async fn environment(&self, person: &str, service: &str, env: &str) -> std::result::Result<serde_json::Value, String>;
+    /// `GET /v1/apps/services/{service}` as `person`: the `Service`, or why they can't read it.
+    async fn service(&self, person: &str, service: &str) -> std::result::Result<serde_json::Value, String>;
+    /// How roll-access decides `rules` for a request of `person`'s (`POST /v1/access/check` with
+    /// those rules, held within their session): `allow`, `ask` or `deny`.
+    async fn check(&self, person: &str, rules: &serde_json::Value, method: &str, path: &str) -> std::result::Result<String, String>;
+}
+
 /// An environment's secrets from roll secrets (docs/secrets.md, "Consumption"). Values come back
 /// resolved; the caller puts them in a process's environment and nowhere else (no records, no
 /// logs). Every read is in the project's audit log as `consumer`.

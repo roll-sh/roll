@@ -2477,6 +2477,13 @@ impl Policy {
         i64::from(minutes.clamp(1, MAX_WAIT_MINUTES)) * 60_000
     }
 
+    /// The shortest wait an approval rule covering this request says, if one does (a parked ask
+    /// waits that long instead of a day: docs/permissions.md, "Parked asks").
+    pub fn covering_wait_ms(&self, product: &str, action: &str, environment: Option<&str>) -> Option<i64> {
+        let minutes = self.approval_rules.iter().filter(|r| r.covers_request(product, action, environment)).filter_map(|r| r.wait_minutes).min()?;
+        Some(i64::from(minutes.clamp(1, MAX_WAIT_MINUTES)) * 60_000)
+    }
+
     /// What's wrong with it, if anything.
     pub fn problems(&self) -> Option<String> {
         if self.max_days == Some(0) || self.max_idle_days == Some(0) {
