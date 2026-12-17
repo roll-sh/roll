@@ -5967,7 +5967,8 @@ impl code_preview::Isolation for Builder {
     }
     fn can(&self) -> code_preview::Can {
         let (tree, open) = (self.tree_only.load(Ordering::SeqCst), self.open_only.load(Ordering::SeqCst));
-        code_preview::Can { closed_egress: !open, browser: !open, images: !tree, builds: if tree { code_preview::Keeps::Tree } else { code_preview::Keeps::Image } }
+        let browser = if open { code_preview::Browser::No } else { code_preview::Browser::Beside };
+        code_preview::Can { closed_egress: !open, browser, images: !tree, builds: if tree { code_preview::Keeps::Tree } else { code_preview::Keeps::Image } }
     }
     async fn prepare(&self, job: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
         self.prepared.lock().push((job.name.clone(), job.run.clone()));
@@ -6758,4 +6759,183 @@ async fn a_required_visual_review_holds_nothing_where_no_browser_runs() {
     engine.want(&shop.id);
     engine.pass().await.unwrap();
     assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes"], "not read isn't a no");
+}
+
+/// A fake Fargate whose browser is a task of its own ([`code_preview::Browser::Apart`]): a
+/// started service answers at `at`, and a browser run does what the task's Chromium would with
+/// what it was given: it asks the runtime's own proxy on the host its `URL` names, with the
+/// cookies of its `cookies.json`, and hands back a picture.
+struct Tasks {
+    at: std::net::SocketAddr,
+    rt: std::sync::OnceLock<Arc<roll_previews::runtime::Runtime>>,
+    store: Arc<roll_previews::Store>,
+    /// Each run: its image, its command, its env, its files' names, and its cookies.
+    runs: parking_lot::Mutex<Vec<Browsed>>,
+    /// What the proxy answered the browser: (the run's host, what was asked, the status).
+    answered: parking_lot::Mutex<Vec<(String, &'static str, u16)>>,
+}
+
+struct Browsed {
+    image: String,
+    run: String,
+    env: Vec<(String, String)>,
+    files: Vec<String>,
+    key: String,
+}
+
+impl Tasks {
+    async fn ask(&self, host: &str, method: &str, cookie: Option<&str>) -> u16 {
+        let mut req = axum::http::Request::builder().method(method).uri("/").header("host", host);
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        roll_previews::runtime::serve_host(self.rt.get().unwrap().clone(), req.body(axum::body::Body::empty()).unwrap()).await.status().as_u16()
+    }
+}
+
+#[async_trait::async_trait]
+impl code_preview::Isolation for Tasks {
+    fn name(&self) -> &'static str {
+        "fargate"
+    }
+    fn can(&self) -> code_preview::Can {
+        code_preview::Can { browser: code_preview::Browser::Apart, ..code_preview::Can::NOTHING }
+    }
+    async fn prepare(&self, _: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn attach(&self, _: &str, _: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+        anyhow::bail!("no builds here")
+    }
+    async fn start(&self, _: &str, _: u16) -> anyhow::Result<std::net::SocketAddr> {
+        Ok(self.at)
+    }
+    async fn running(&self, _: &str) -> bool {
+        true
+    }
+    async fn logs_tail(&self, _: &str, _: usize) -> String {
+        String::new()
+    }
+    async fn remove(&self, _: &str) {}
+    async fn release(&self, _: &str) {}
+    async fn remove_leftovers(&self, _: code_preview::Kind) {}
+    fn reach(&self, url: &str) -> String {
+        url.to_string()
+    }
+    async fn browse(&self, b: &code_preview::Browse) -> anyhow::Result<code_preview::Browsed> {
+        let file = |name: &str| b.files.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone()).unwrap_or_default();
+        let url = b.env.iter().find(|(k, _)| k == "URL").map(|(_, v)| v.clone()).unwrap_or_default();
+        let host = url.trim_start_matches("http://").trim_end_matches('/').to_string();
+        let cookies: Vec<serde_json::Value> = serde_json::from_slice(&file("cookies.json")).unwrap_or_default();
+        let mine = cookies.iter().find(|c| c["url"] == url.as_str()).cloned().unwrap_or_default();
+        let (name, key) = (mine["name"].as_str().unwrap_or_default().to_string(), mine["value"].as_str().unwrap_or_default().to_string());
+        let with = |key: &str| format!("theme=dark; {name}={key}");
+        // A page and a write with the run's key, the page with none, and with a key that isn't it.
+        let mut forged = key.clone();
+        forged.replace_range(forged.len() - 1.., if forged.ends_with('0') { "1" } else { "0" });
+        for (what, method, cookie) in [("page", "GET", Some(with(&key))), ("write", "POST", Some(with(&key))), ("no key", "GET", None), ("forged", "GET", Some(with(&forged)))] {
+            let status = self.ask(&host, method, cookie.as_deref()).await;
+            self.answered.lock().push((host.clone(), what, status));
+        }
+        self.runs.lock().push(Browsed { image: b.image.clone(), run: b.run.clone(), env: b.env.clone(), files: b.files.iter().map(|(n, _)| n.clone()).collect(), key });
+        // Main's page is black and a change's white: something to review.
+        let of_change = self.store.rows(None).unwrap().into_iter().any(|r| r.change_id.is_some() && self.store.services(&r.id).unwrap().iter().any(|s| s.host == host));
+        let mut png = Vec::new();
+        let v = if of_change { 255 } else { 0 };
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        Ok(code_preview::Browsed { code: 0, files: vec![("s.png".into(), png), ("s.png.json".into(), b"{}".to_vec())], ms: 3_600_000, memory_mb: 2048 })
+    }
+}
+
+/// On a runtime whose browser is a task of its own (Fargate, where the stack and the node say
+/// so: docs/previews.md, "Checks on the fleet"), a preview gets its screenshots from one and
+/// its visual review runs. The task is given roll's browser image, the driver and the pages as
+/// files and env (never a word of its way in on its command), and a key for this run that
+/// opens this private preview's pages through roll's own proxy and gate: a page with it, never
+/// a write with it (the run signs in nowhere), nothing without it or with another, and the
+/// app never sees it. Its time is the preview's cost at the size it ran at. A required visual
+/// review saves and holds the change, as where a browser runs beside a preview. Real roll code
+/// in process.
+#[tokio::test]
+async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let admin = code_control::Caller::Admin;
+    let toml = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
+    code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "a preview", "files": { "roll.toml": { "content": toml } } })).unwrap(), None, false).await.unwrap();
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    // Private (a link's token, the default), with pages of its own to take.
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "checks": { "screenshot": true, "pages": ["/pricing"] } })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    // What the services are sent, as their app would read it.
+    let seen: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    let app_saw = seen.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            app_saw.lock().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
+        }
+    });
+    let iso = Arc::new(Tasks { at, rt: Default::default(), store: store.clone(), runs: Default::default(), answered: Default::default() });
+    let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), source.clone(), store.clone());
+    let _ = iso.rt.set(rt.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store.clone(), ws.clone(), source.clone(), Vec::new(), rt.clone(), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    rt.attach(&engine);
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source.clone());
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
+
+    // The rule saves here (where no browser runs it's a 400), and holds the change.
+    let (status, answer) = save_rules(&engine, &shop.id, json!({ "visual_review": "required" })).await;
+    assert_eq!(status, 200, "{answer}");
+    let preview = || store.row_by_change(&c.id).unwrap();
+    let review = || preview().and_then(|r| store.preview(&r.id).unwrap().visual_review);
+    let waited = std::time::Instant::now();
+    while review().is_none() && waited.elapsed() < std::time::Duration::from_secs(60) {
+        engine.pass().await.unwrap();
+        engine.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let p = preview().expect("its preview");
+    let activity: Vec<String> = store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect();
+    let v = review().unwrap_or_else(|| panic!("a visual review: {activity:?}"));
+    assert!(v.required && v.state == VisualState::Changed, "the change's page against main's, both from browser tasks: {v:?}");
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual"], "and the review holds the change");
+    assert!(!activity.iter().any(|m| m.starts_with("no screenshots:")), "{activity:?}");
+    let (_, kept) = store.screenshot(&p.id).unwrap().expect("its screenshot");
+    assert_eq!(image::load_from_memory(&kept).unwrap().to_rgba8().get_pixel(0, 0).0, [255, 255, 255, 255], "the picture the task handed back");
+
+    // What each task was given: roll's browser image, the driver and its input as files, the
+    // pages and where they are as env, and a command that names no way in.
+    let host = store.services(&p.id).unwrap().into_iter().find(|s| s.name == "web").unwrap().host;
+    let runs = iso.runs.lock();
+    let run = runs.iter().find(|r| r.env.iter().any(|(k, v)| k == "URL" && *v == format!("http://{host}/"))).expect("the change's run");
+    let env = |k: &str| run.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or_default();
+    assert_eq!(run.image, roll_previews::runtime::SCREENSHOT_IMAGE);
+    assert_eq!(run.files, ["shot.js", "axe.js", "login.json", "cookies.json"], "the driver, its checks, its sign-in and its way in travel as files");
+    assert!(env("PAGES").contains("/pricing") && env("OUT") == "/app/out/s.png" && env("COOKIES_FILE") == "/app/cookies.json", "{:?}", run.env.iter().map(|(k, _)| k).collect::<Vec<_>>());
+    assert!(run.key.starts_with("rpb_r") && !run.run.contains(&run.key) && run.env.iter().all(|(_, v)| !v.contains(&run.key)), "a key that only reads, in its file alone");
+    assert!(run.run.contains("rm -f /app/login.json /app/cookies.json"), "what it came in with goes before anything is handed back: {}", run.run);
+
+    // The gate, as the task's browser met it on this private preview.
+    let answered: Vec<(&str, u16)> = iso.answered.lock().iter().filter(|(h, ..)| *h == host).map(|(_, what, status)| (*what, *status)).collect();
+    assert_eq!(answered[0], ("page", 200), "{answered:?}");
+    assert!(answered[1..].iter().all(|(_, status)| matches!(status, 401 | 403)) && answered.len() >= 4, "a write, no key and a forged key open nothing: {answered:?}");
+    assert!(!store.browser_key_opens(&store.rows(Some(&shop.id)).unwrap().into_iter().find(|r| r.id != p.id).expect("main's preview").id, &run.key, false), "nor does it open another preview");
+    let sent = seen.lock().clone();
+    assert!(sent.iter().any(|r| r.contains("theme=dark")) && !sent.iter().any(|r| r.contains("roll_browser_") || r.contains(&run.key)), "the app gets the page's own cookies and never the key");
+
+    // An hour at 2 GiB, in the preview's runs.
+    let cost = store.preview(&p.id).unwrap().cost;
+    assert!((cost.runs_usd - 2.0 * 0.0143).abs() < 0.0005, "{cost:?}");
 }

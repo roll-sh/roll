@@ -4230,6 +4230,24 @@ impl Apps for Runtime {
     async fn can(&self, _project: &str) -> anyhow::Result<crate::ports::Can> {
         Ok(crate::ports::Can::of(self.iso.name(), self.iso.can()))
     }
+
+    async fn egress_refused(&self, preview: &str) -> Vec<String> {
+        if self.iso.name() != "docker" {
+            return Vec::new();
+        }
+        let tail = code_preview::docker::logs_tail(&egress_name(preview), 200).await;
+        let mut out: Vec<String> = Vec::new();
+        for h in tail.lines().filter_map(|l| l.strip_prefix("refused ")).map(|h| h.trim().chars().take(262).collect::<String>()) {
+            if !h.is_empty() && !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out
+    }
+
+    fn warm(&self, preview: &str, service: &str) -> bool {
+        self.live.lock().get(&(preview.to_string(), service.to_string())).is_some_and(|l| matches!(*l.phase.borrow(), Phase::Frozen { .. }))
+    }
 }
 
 impl Runtime {
@@ -4309,26 +4327,6 @@ impl Runtime {
         Ok(Some(shot))
     }
 
-    async fn egress_refused(&self, preview: &str) -> Vec<String> {
-        if self.iso.name() != "docker" {
-            return Vec::new();
-        }
-        let tail = code_preview::docker::logs_tail(&egress_name(preview), 200).await;
-        let mut out: Vec<String> = Vec::new();
-        for h in tail.lines().filter_map(|l| l.strip_prefix("refused ")).map(|h| h.trim().chars().take(262).collect::<String>()) {
-            if !h.is_empty() && !out.contains(&h) {
-                out.push(h);
-            }
-        }
-        out
-    }
-
-    fn warm(&self, preview: &str, service: &str) -> bool {
-        self.live.lock().get(&(preview.to_string(), service.to_string())).is_some_and(|l| matches!(*l.phase.borrow(), Phase::Frozen { .. }))
-    }
-}
-
-impl Runtime {
     /// A service's output over the last `minutes` as `(ms, from stderr, text)`, oldest first, at
     /// most its last `lines` (each cut at 16 KiB, at most 4 MiB a stream, read for at most 10 s):
     /// what its errors are read from. Only Docker stamps its lines: on another backend nothing
@@ -4354,7 +4352,6 @@ impl Runtime {
     /// apps' instances (rolld's `RollApps`, through roll apps' `reachable`). The container must
     /// be running and kept so for the run.
     pub async fn screenshot_in(&self, name: &str, port: u16, opts: &crate::ports::ShotOptions) -> anyhow::Result<crate::ports::Shot> {
-        use base64::Engine as _;
         anyhow::ensure!(self.iso.can().browser == Browser::Beside, "this server's runtime ({}) runs no browser beside a preview", self.iso.name());
         // The browser image once, in the background task screenshots run in (a cold pull isn't
         // bounded by the screenshot's 90 s).
@@ -5060,9 +5057,11 @@ impl Runtime {
 /// and their PNGs, one line each. Only paths that were asked for, each once.
 /// How long a browser task's results may take to come back once its run has ended.
 const BROWSE_AFTER: Duration = Duration::from_secs(300);
-/// The most a browser task hands back (its files as they are, where Docker's run writes them as
-/// base64 lines).
-const BROWSE_MAX: u64 = SHOT_OUTPUT_MAX as u64;
+/// The most a browser task hands back, its files as they are: the first page and its phone
+/// width, ten more pages and ten crops at their caps (27 MiB), what the pages said and served
+/// (19 MiB), with room to spare. Docker's bound ([`SHOT_OUTPUT_MAX`]) is for base64 lines and a
+/// flows' run's forty pages, which no browser task takes.
+const BROWSE_MAX: u64 = 64 << 20;
 
 /// The cookie a browser task's run comes in with ([`crate::store::Store::browser_key`]).
 fn browser_cookie(preview: &str) -> String {
