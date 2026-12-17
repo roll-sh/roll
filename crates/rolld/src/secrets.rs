@@ -2635,6 +2635,15 @@ fn refused_for_apps(e: roll_secrets::Refusal) -> anyhow::Error {
     }
 }
 
+/// roll secrets' caller for roll apps' asker (`Secrets::caller_of`), marked as a tool call through
+/// roll's MCP server where it was one (`Asker::mcp`, from `roll_access::evaluate::McpCall`): an
+/// apps door that asks roll secrets' rule answers as roll secrets' own routes do (review 33,
+/// finding 1: an approved reveal is the person's to spend, never their agent's).
+fn apps_caller(secrets: &Secrets, who: apps_control::integrations::Asker<'_>) -> Result<roll_secrets::Caller, Error> {
+    let caller = secrets.caller_of(who.operator, who.user, who.grant)?;
+    Ok(if who.mcp { caller.through_mcp() } else { caller })
+}
+
 #[async_trait::async_trait]
 impl apps_control::integrations::SecretSource for ForApps {
     fn name(&self) -> &'static str {
@@ -2948,7 +2957,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     async fn write_folder(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, set: Vec<apps_control::integrations::FolderVar>, unset: Vec<String>, retire_now: bool, message: &str) -> anyhow::Result<apps_control::integrations::FolderWrite> {
         use apps_control::integrations::FolderWrite;
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
+        let caller = apps_caller(&secrets, who).map_err(for_apps)?;
         let (project, env, service, message) = (project.to_string(), env.to_string(), service.to_string(), message.to_string());
         tokio::task::spawn_blocking(move || {
             let p = ws.get(roll_workspace::Scope::All, &project).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -3054,7 +3063,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             Nobody,
         }
         let by = match who {
-            Deleter::Asking(a) => By::Caller(secrets.caller_of(a.operator, a.user, a.grant).map_err(|e| e.to_string())),
+            Deleter::Asking(a) => By::Caller(apps_caller(&secrets, a).map_err(|e| e.to_string())),
             Deleter::Maker(m) => By::Maker(m.to_string()),
             Deleter::Nobody => By::Nobody,
         };
@@ -3108,7 +3117,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// just before, and who asked as roll secrets records a maker.
     async fn rotate_key(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, key: &str) -> anyhow::Result<apps_control::integrations::RotatedKey> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
+        let caller = apps_caller(&secrets, who).map_err(for_apps)?;
         let (project, env, key, folder) = (project.to_string(), env.to_string(), key.to_string(), apps_control::model::service_folder(service));
         tokio::task::spawn_blocking(move || {
             let apps = roll_secrets::Caller::consumer("roll:apps");
@@ -3122,7 +3131,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// The check [`Self::rotate_key`]'s rotation makes first (write on the key), without rotating.
     async fn may_rotate_key(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, key: &str) -> anyhow::Result<()> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
+        let caller = apps_caller(&secrets, who).map_err(for_apps)?;
         let folder = apps_control::model::service_folder(service);
         caller.need(roll_secrets::Action::Write, &roll_secrets::Scope::at(project, env, &folder).key(key)).map_err(for_apps)
     }
@@ -3214,7 +3223,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// (`Secrets::bind_ref`: they may reveal it for the service now): the maker to keep.
     async fn bind_ref(&self, who: apps_control::integrations::Asker<'_>, project: &str, service: &str, reference: &str) -> anyhow::Result<String> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
+        let caller = apps_caller(&secrets, who).map_err(for_apps)?;
         let (service, reference, _project) = (service.to_string(), reference.to_string(), project.to_string());
         tokio::task::spawn_blocking(move || {
             let r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
@@ -3228,7 +3237,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// (`Secrets::bind_ref_runtime`; the gate asked for deploy on the service).
     async fn bind_ref_runtime(&self, who: apps_control::integrations::Asker<'_>, _project: &str, service: &str, reference: &str, runtime_env: &str) -> anyhow::Result<String> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
+        let caller = apps_caller(&secrets, who).map_err(for_apps)?;
         let (service, reference, runtime_env) = (service.to_string(), reference.to_string(), runtime_env.to_string());
         tokio::task::spawn_blocking(move || {
             let r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
@@ -3308,7 +3317,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// fixed host it goes to; untrusted in an untrusted preview, as `resolve_as`).
     async fn use_once(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, use_id: &'static str, purpose: &str, to: Option<&'static str>) -> anyhow::Result<String> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
-        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(for_apps)?;
+        let caller = apps_caller(&secrets, who).map_err(for_apps)?;
         let (project, env, service, reference, purpose) = (project.to_string(), env.to_string(), service.to_string(), reference.to_string(), purpose.to_string());
         tokio::task::spawn_blocking(move || {
             let untrusted = matches!(secrets.environment(&project, &env, &roll_secrets::Caller::consumer(&format!("app:{service}"))), Ok(e) if e.kind == roll_secrets::EnvironmentKind::Ephemeral && !e.trusted);
@@ -3336,7 +3345,7 @@ impl apps_control::integrations::SecretSource for ForApps {
         let Some((secrets, _)) = self.0.get().cloned() else { return Ok(false) };
         // One caller for the whole request: its approved reveal, used by its first read, covers
         // the rest of the answer.
-        let caller = match secrets.caller_of(who.operator, who.user, who.grant) {
+        let caller = match apps_caller(&secrets, who) {
             Ok(c) => c,
             Err(e) => return refused(e),
         };
@@ -4763,13 +4772,13 @@ mod tests {
         assert!(apps.resolve("prj_gone", "production", "svc_web").await.unwrap().is_empty());
         // Seeing them in the clear in apps is roll secrets' call: the operator may, a stranger's
         // token for another project may not.
-        let operator = apps_control::integrations::Asker { operator: true, user: None, grant: None };
+        let operator = apps_control::integrations::Asker { operator: true, user: None, grant: None, mcp: false };
         let keys = ["DB_URL".to_string()];
         let ask = apps_control::integrations::Reveal { keys: &keys, folder_keys: &[], refs: &[], sensitive: false };
         assert!(apps.may_reveal(operator, &project, "production", &[("svc_web", ask)]).await.unwrap());
         let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
         let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
-        assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", &[("svc_web", ask)]).await.unwrap());
+        assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant), mcp: false }, &project, "production", &[("svc_web", ask)]).await.unwrap());
         // The read is the service's in the audit log.
         let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &roll_secrets::Caller::operator()).unwrap();
         assert!(audit.iter().any(|a| a.actor == "app:svc_web"), "{audit:?}");

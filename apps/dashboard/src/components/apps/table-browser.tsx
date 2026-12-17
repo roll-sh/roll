@@ -24,6 +24,8 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [columns, setColumns] = useState<string[]>([]);
+  // A collection's fields are those its first 100 documents have (README "Data tab").
+  const [sampled, setSampled] = useState(false);
   const last = useRef(0);
   const ask = JSON.stringify(browseOf(view));
   useEffect(() => {
@@ -47,7 +49,10 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
   useEffect(() => {
     setColumns([]);
     appsApi.templateColumns(service, env, view.table, source ? { source, schema: view.db } : { database: view.db }).then(
-      (c) => setColumns(c.columns),
+      (c) => {
+        setColumns(c.columns);
+        setSampled(c.template === "mongodb");
+      },
       () => setColumns([]),
     );
   }, [service, env, source, view.db, view.table]);
@@ -88,7 +93,7 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
             </button>
           </span>
         ))}
-        {view.filters.length < MAX_FILTERS && <AddFilter columns={picks} onAdd={(f) => filtered([...view.filters, f])} />}
+        {view.filters.length < MAX_FILTERS && <AddFilter columns={picks} sampled={sampled} onAdd={(f) => filtered([...view.filters, f])} />}
         <span className="ml-auto flex items-center gap-2">
           {(["csv", "json"] as const).map((f) => (
             <button key={f} type="button" className={btn} onClick={() => void download(f)} aria-label={`Download this view as ${f.toUpperCase()}`} title="This view from its first row, up to 50,000 rows">
@@ -163,7 +168,7 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
 }
 
 /** "Filter" and its picker (a `pop`): a column, how it compares, and a value where one's needed. */
-function AddFilter({ columns, onAdd }: { columns: string[]; onAdd: (f: BrowseFilter) => void }) {
+function AddFilter({ columns, sampled, onAdd }: { columns: string[]; sampled: boolean; onAdd: (f: BrowseFilter) => void }) {
   const [open, setOpen] = useState(false);
   const [column, setColumn] = useState("");
   const [op, setOp] = useState<BrowseOp>("eq");
@@ -225,7 +230,7 @@ function AddFilter({ columns, onAdd }: { columns: string[]; onAdd: (f: BrowseFil
           </div>
           {takesValue(op) && <input autoFocus aria-label="Value" className={`${input} py-1 font-mono text-[12px]`} value={value} onChange={(e) => setValue(e.target.value)} placeholder="Value" maxLength={4096} />}
           <div className="flex items-center gap-2">
-            <span className="mr-auto text-[11px] text-subtle">Every filter must match.</span>
+            <span className="mr-auto text-[11px] text-subtle">Every filter must match.{sampled && " Fields of its first 100 documents."}</span>
             <button type="submit" className={btn} disabled={!column}>
               Add filter
             </button>
