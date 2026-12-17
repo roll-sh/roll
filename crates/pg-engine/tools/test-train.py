@@ -15,7 +15,9 @@ failure in every stage:
 - the runs: every test binary once per build, crash_random's seeds 1-30 x 4 once plain, once as a
   power cut and once as a power cut with CRASH_ASYNC, the power_cut tests once;
 - the status lines and each stage's .fails names;
-- the crash stages run beside the tests, not after them.
+- the crash stages run beside the tests, not after them;
+- tests and checked run their binaries one after another, and with TRAIN_POOL=3 three at a time,
+  the longest first, with the same runs, status lines and .fails.
 Under a minute.
 """
 import json
@@ -89,7 +91,7 @@ FAILING = ' '.join([
 ])
 
 
-def train(script, fail):
+def train(script, fail, pool=None):
     """Run `script` in a scratch checkout: its status lines (times out), .fails and runs."""
     with tempfile.TemporaryDirectory(prefix='train-check-') as d:
         root = Path(d)
@@ -98,7 +100,7 @@ def train(script, fail):
         shutil.copyfile(script, tools / 'verification-train.sh')
         tests = root / 'co/crates/pg-engine/tests'
         tests.mkdir()
-        for n in ('alpha', 'beta', 'crash_random'):
+        for n in ('alpha', 'beta', 'crash_random', 'golden'):
             (tests / f'{n}.rs').write_text('#[cfg(feature = "powerloss")]\n')
         git = ['git', '-C', str(root / 'co'), '-c', 'user.name=t', '-c', 'user.email=t@localhost']
         subprocess.run(git + ['init', '-q'], check=True)
@@ -117,7 +119,9 @@ def train(script, fail):
                    STUB_ROOT=str(root), STUB_FAIL=fail, STUB_SLEEP='0.4', STUB_TESTS=json.dumps(TESTS),
                    TRAIN_DIR=str(root / 'train'), TRAIN_PREFIX='stub', TRAIN_NO_CHECKOUT='1',
                    TRAIN_STAGES='build,clippy,tests,checked,crash,power')
-        for k in ('TRAIN_TESTS', 'TRAIN_THREADS', 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
+        if pool:
+            env['TRAIN_POOL'] = pool
+        for k in ('TRAIN_TESTS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
                   'TRAIN_PLAN', 'RUST_TEST_THREADS', 'CARGO_TARGET_DIR'):
             env.pop(k, None)
         r = subprocess.run(['sh', str(tools / 'verification-train.sh')], env=env, stdin=subprocess.DEVNULL,
@@ -143,12 +147,22 @@ def expect(got, want, what):
         raise AssertionError(f'{what}:\n  got  {got}\n  want {want}')
 
 
+def at_once(trace, build):
+    """The most binaries of a crate-tests lane running at one moment."""
+    events = sorted((t['at'], 1 if t['what'] == 'start' else -1) for t in trace if t['build'] == build and not t['env'] and not t['args'])
+    most = now = 0
+    for _, d in events:
+        now += d
+        most = max(most, now)
+    return most
+
+
 def check(script):
-    for fail in ('', FAILING):
-        status, fails, trace = train(script, fail)
+    for fail, pool in (('', None), (FAILING, None), ('', '3'), (FAILING, '3')):
+        status, fails, trace = train(script, fail, pool)
         seeds = {'CRASH_ROUNDS': '4', 'CRASH_SEEDS': SEEDS}
         want_runs = [dict(build=b, bin=n, args=[], env={}, threads='6')
-                     for b in ('verify', 'verify-checked') for n in ('lib', 'alpha', 'beta', 'crash_random')]
+                     for b in ('verify', 'verify-checked') for n in ('lib', 'alpha', 'beta', 'crash_random', 'golden')]
         want_runs += [
             dict(build='verify', bin='crash_random', args=[], env=seeds, threads=None),
             dict(build='verify+powerloss', bin='crash_random', args=['power_cut'], env={}, threads=None),
@@ -180,6 +194,11 @@ def check(script):
         for t in starts:
             if 'CRASH_SEEDS' in t['env']:
                 assert t['at'] < last_test, f"a crash lane started after the tests: {t['build']} {t['env']}"
+        # One binary of a lane at a time; a pool: that many, golden (the longest) in its first.
+        for build in ('verify', 'verify-checked'):
+            expect(at_once(trace, build), int(pool or 1), f'{build} binaries at once (TRAIN_POOL={pool})')
+            first = {t['bin']: t['at'] for t in starts if t['build'] == build and not t['env'] and not t['args']}
+            expect(first['golden'] < first['beta'], bool(pool), f'{build}: golden before beta (TRAIN_POOL={pool})')
 
 
 def same(script, other):
