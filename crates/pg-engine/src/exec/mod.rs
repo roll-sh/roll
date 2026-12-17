@@ -401,6 +401,12 @@ pub trait Node {
         false
     }
 
+    /// The columns of the rows `next` gives, where the node knows them (a table's scan, a
+    /// join of both sides' rows): what `project_columns` could leave out. None: not known.
+    fn row_width(&self) -> Option<usize> {
+        None
+    }
+
     /// Before its first row: every row of this node will be read, by a reader that stops for
     /// nothing but an error (a hash join's build): a node that can may read ahead of the rows
     /// it gives, where that shows in nothing (a nested loop its outer rows, a batch's inner

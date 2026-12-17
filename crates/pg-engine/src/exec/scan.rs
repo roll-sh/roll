@@ -8224,6 +8224,11 @@ impl Node for ScanNode {
         self.seq_plan()
     }
 
+    /// (Its table's columns: the rows `project_columns` narrows.)
+    fn row_width(&self) -> Option<usize> {
+        Some(self.plan.table.columns.len())
+    }
+
     /// (A btree or hash index scan `rescan_index` starts over, of a table `open_scan` would
     /// scan the same way again: of its own storage, not dropped while the statement waited,
     /// not an EvalPlanQual test's.)

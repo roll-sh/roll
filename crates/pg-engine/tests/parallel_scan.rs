@@ -2317,11 +2317,14 @@ fn seq_projected_body() {
         ("k", " OFFSET 19990"),
         ("id, k", " LIMIT 7 OFFSET 12000"),
         ("t, n", " LIMIT 3"),
+        // (In another order than the table's, of fewer columns than its rows: the scan's rows
+        // of those two, the projection ordering them.)
+        ("k, id", " OFFSET 19995"),
     ] {
         check(&mut s, &format!("SELECT {cols} FROM sp{rest}"), &format!("SELECT {cols} FROM sp WHERE id > 0{rest}"), 1);
     }
-    // (Whole rows, and columns in another order than the table's: not this path.)
-    for q in ["SELECT * FROM sp OFFSET 19995", "SELECT k, id FROM sp OFFSET 19995"] {
+    // (Whole rows: not this path.)
+    for q in ["SELECT * FROM sp OFFSET 19995"] {
         check(&mut s, q, &q.replace(" FROM sp", " FROM sp WHERE id > 0"), 0);
     }
     // (A reader of every row: the Sort's projection asks the scan's chunks, not rows one
@@ -2385,12 +2388,11 @@ fn seq_projected_body() {
     s.query("ALTER TABLE spx ALTER COLUMN big SET STORAGE EXTERNAL").unwrap();
     s.query("INSERT INTO spx SELECT i, CASE WHEN i % 5 = 0 THEN repeat(md5(i::text), 200) ELSE 'small' END, i % 9 FROM generate_series(1, 3000) i").unwrap();
     last_level_only(&s);
-    // (`id, length(big)` reads every column up to its last: the projection asks for nothing.)
     for (cols, rest, taken) in [
         ("k", " OFFSET 2990", 1),
         ("id, k", " LIMIT 6 OFFSET 1000", 1),
         ("length(big), k", " OFFSET 2990", 1),
-        ("id, length(big)", " OFFSET 2990", 0),
+        ("id, length(big)", " OFFSET 2990", 1),
         ("big", " LIMIT 1 OFFSET 4", 1),
     ] {
         check(&mut s, &format!("SELECT {cols} FROM spx{rest}"), &format!("SELECT {cols} FROM spx WHERE id > 0{rest}"), taken);
