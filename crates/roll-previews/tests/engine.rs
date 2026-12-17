@@ -2741,6 +2741,12 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
         fn read(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, maker: &str) -> Result<String, String> {
             Err(format!("{maker} reads nothing here"))
         }
+        fn keep_lasting(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &[roll_previews::ports::Reads], _: &[roll_previews::ports::Reads]) -> roll_previews::Result<Vec<serde_json::Value>> {
+            Ok(Vec::new())
+        }
+        fn unheld(&self, _: &str, _: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
     }
     let e = env(json!({ "enabled": true }));
     let reveal = Arc::new(StagingOnly::default());
@@ -2793,7 +2799,7 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
     let signed = |user: &str| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() };
     let (b, c) = (signed("usr_b"), signed("usr_c"));
     let own = |v: &str| std::collections::BTreeMap::from([("OWN".to_string(), Some(v.to_string()))]);
-    let by = |u| roll_previews::ports::Asker { operator: false, user: Some(u), grant: None };
+    let by = |u| roll_previews::ports::Asker { operator: false, user: Some(u), grant: None, mcp: false };
     assert!(matches!(e.engine.set_vars_as(&p.id, own("roll://staging/payments/OWN"), &by(&c)).await, Err(roll_previews::Error::Forbidden(_))), "no reveal there");
     e.engine.set_vars_as(&p.id, own("roll://staging/payments/OWN"), &by(&b)).await.unwrap();
     e.engine.pass().await.unwrap();
@@ -2824,6 +2830,91 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
     e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
     e.engine.pass().await.unwrap();
     assert!(reveal.0.lock().iter().any(|(_, u)| !*u), "a trusted change's preview is asked as trusted");
+}
+
+/// A trusted preview reads an environment whose protection asks for approved reveals only by a
+/// rule with a lasting approval for exactly it, recorded in roll secrets as the rules are saved
+/// (docs/previews.md, "Secrets"): a save that turns `secrets.allow_production` on for it needs one
+/// (roll secrets' refusal kept, so the person can ask), one that leaves it as it was asks nothing,
+/// and rules saved without one (before it was asked, or since dropped) resolve as untrusted, said
+/// once in the preview's activity.
+#[tokio::test]
+async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_approval() {
+    use roll_previews::ports::Reads;
+    use tower::ServiceExt;
+    /// roll secrets where `production` asks for approved reveals: a rule reads it once an approval
+    /// was used for it.
+    #[derive(Default)]
+    struct Gated {
+        approved: std::sync::atomic::AtomicBool,
+        held: parking_lot::Mutex<Vec<String>>,
+    }
+    impl roll_previews::ports::Reveal for Gated {
+        fn may_reveal(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        fn place(&self, reference: &str) -> Result<(String, String), String> {
+            Ok((reference.strip_prefix("roll://").ok_or("not one")?.split('/').next().unwrap_or_default().to_string(), "/".into()))
+        }
+        fn still(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn read(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, _: &str) -> Result<String, String> {
+            Err("nothing".into())
+        }
+        fn keep_lasting(&self, _: &roll_previews::ports::Asker<'_>, _: &str, asked: &[Reads], kept: &[Reads]) -> roll_previews::Result<Vec<serde_json::Value>> {
+            for r in asked.iter().filter(|r| r.env == "production") {
+                if !self.approved.swap(false, Ordering::SeqCst) {
+                    let lasting = json!({ "registration": "preview", "name": r.rule, "environment": r.env, "paths": [r.folder], "to": "every trusted preview of the project" });
+                    return Err(roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code: "lasting_approval_required", why: "ask for it".into(), lasting: Some(lasting) })));
+                }
+                self.held.lock().push(r.rule.clone());
+            }
+            Ok(kept.iter().filter(|r| r.env == "production" && !self.held.lock().contains(&r.rule)).map(|r| json!({ "name": r.rule })).collect())
+        }
+        fn unheld(&self, _: &str, reads: &[Reads]) -> Result<Vec<String>, String> {
+            Ok(reads.iter().filter(|r| r.env == "production" && !self.held.lock().contains(&r.rule)).map(|r| format!("{}: production asks for approved reveals", r.rule)).collect())
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    let reveal = Arc::new(Gated::default());
+    let _ = e.engine.reveal.set(reveal.clone());
+    let put = |patch: serde_json::Value| {
+        let router = roll_previews::api::router(e.engine.clone());
+        let mut req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", e.project)).header("content-type", "application/json").body(axum::body::Body::from(patch.to_string())).unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_b".into(), handle: "b".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            (status, serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(resp.into_body(), 1 << 22).await.unwrap()).unwrap_or_default())
+        }
+    };
+    // Rules that allow production from before it was asked: a trusted change's preview resolves as
+    // untrusted, and says why once.
+    let mut st = e.engine.store.settings(&e.project).unwrap();
+    st.secrets.base = "production".into();
+    st.secrets.allow_production = true;
+    e.engine.store.put_settings(&e.project, &st).unwrap();
+    e.code.open(change("chg_lasting", 5));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_lasting").unwrap().unwrap();
+    assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(false), "no lasting approval: untrusted");
+    e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    let said = |p: &str| e.engine.store.activity(p).unwrap().into_iter().filter(|a| a.message.contains("secrets.base: production asks for approved reveals")).count();
+    assert_eq!(said(&p.id), 1, "said once");
+
+    // Turning it on asks for the approval, and the refusal says what to ask for.
+    assert_eq!(put(json!({ "secrets": { "base": "development", "allow_production": false } })).await.0, 200);
+    let (status, body) = put(json!({ "secrets": { "base": "production", "allow_production": true } })).await;
+    assert_eq!((status, body["code"].as_str(), body["lasting"]["name"].as_str()), (403, Some("lasting_approval_required"), Some("secrets.base")), "{body}");
+    reveal.approved.store(true, Ordering::SeqCst);
+    assert_eq!(put(json!({ "secrets": { "base": "production", "allow_production": true } })).await.0, 200);
+    // The form sends every rule back: a save that leaves it as it was asks nothing.
+    assert_eq!(put(json!({ "enabled": true })).await.0, 200);
+    e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(true), "approved: trusted");
 }
 
 /// The page a change is about, said by someone who can push (`@roll preview open /checkout`, as

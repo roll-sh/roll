@@ -1397,8 +1397,9 @@ fn title(slug: &str) -> String {
 /// What reads `env` as its maker and was registered before approved reveals were turned on there
 /// (they keep running, but a person's backup schedule, which pauses; docs/secrets.md, "Approved
 /// reveals"): its syncs, the workload identities whose rule reveals there, its keys bound to
-/// hosts, its folders shared with other projects, the project's gateways and its backup schedule.
-/// References other products bound are theirs to count.
+/// hosts, its folders shared with other projects, the project's gateways and its backup schedule,
+/// and roll previews' rules recorded here (`lasting::PreviewRead`). References other products
+/// bound are theirs to count.
 fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
     let count = |sql: &str, arg: &str| c.query_row(sql, [arg], |r| r.get::<_, i64>(0));
     let identities: Vec<(Option<String>, String)> = c.query("SELECT environments, actions FROM identities WHERE project_id = ? AND disabled_at IS NULL", [&env.project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1411,5 +1412,6 @@ fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
         + count("SELECT COUNT(*) FROM key_hosts h JOIN secrets s ON s.id = h.secret_id WHERE s.env_id = ?", &env.id)?
         + count("SELECT COUNT(DISTINCT path) FROM exports WHERE env_id = ?", &env.id)?
         + count("SELECT COUNT(*) FROM gateways WHERE project_id = ?", &env.project_id)?
-        + count("SELECT COUNT(*) FROM backup_schedules WHERE project_id = ?", &env.project_id)?)
+        + count("SELECT COUNT(*) FROM backup_schedules WHERE project_id = ?", &env.project_id)?
+        + count("SELECT COUNT(*) FROM lasting_approvals WHERE registration = 'preview' AND env_id = ?", &env.id)?)
 }

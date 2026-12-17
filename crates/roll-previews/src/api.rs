@@ -250,11 +250,18 @@ impl IntoResponse for Error {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) => StatusCode::CONFLICT,
-            Error::Forbidden(_) => StatusCode::FORBIDDEN,
+            Error::Forbidden(_) | Error::ApprovalRequired(_) => StatusCode::FORBIDDEN,
             Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        let mut answer = json!({ "error": self.to_string() });
+        if let Error::ApprovalRequired(a) = &self {
+            answer["code"] = json!(a.code);
+            if let Some(l) = &a.lasting {
+                answer["lasting"] = l.clone();
+            }
+        }
+        (status, Json(answer)).into_response()
     }
 }
 
@@ -2446,6 +2453,13 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
             return Err(Error::Forbidden(format!("{scope}: {name}: naming {env}'s keys needs reveal on {env} in roll secrets")));
         }
     }
+    // What the rules let trusted previews read of an environment that asks for approved reveals
+    // is lasting access: an approval for exactly that, used and recorded in roll secrets first
+    // (docs/previews.md, "Secrets"). What they read before too asks nothing.
+    let waiting = e.keep_lasting(&who, &project, &old, &new)?;
+    if !waiting.is_empty() {
+        warnings.push(format!("secrets.allow_production: {} of these rules wait on a lasting approval in roll secrets (lasting_needed), so trusted previews resolve as untrusted until one is approved and the rules are saved again", waiting.len()));
+    }
     let by = who.principal();
     let s = blocking(e.clone(), move |e| {
         // What's written is what was checked: rules another request changed since are its own.
@@ -2468,6 +2482,9 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     let mut answer = serde_json::to_value(&s).expect("settings serialize");
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
+    }
+    if !waiting.is_empty() {
+        answer["lasting_needed"] = json!(waiting);
     }
     Ok(Json(answer))
 }

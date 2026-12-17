@@ -69,6 +69,40 @@ impl roll_previews::ports::Reveal for SecretsReveal {
         let (resource, named, maker) = as_maker(project, resource, untrusted, reference, maker)?;
         self.0.resolve_as(&resource, &named, &maker).map(|v| v.value.expose().to_string()).map_err(|e| e.to_string())
     }
+
+    fn keep_lasting(&self, who: &roll_previews::ports::Asker<'_>, project: &str, asked: &[roll_previews::ports::Reads], kept: &[roll_previews::ports::Reads]) -> roll_previews::Result<Vec<Value>> {
+        // The person as roll secrets sees them, marked when the request came through roll's MCP
+        // server: an approval lets a person do it, never their agent.
+        let caller = self.0.caller_of(who.operator, who.user, who.grant).map_err(previews_refusal)?;
+        let caller = if who.mcp { caller.through_mcp() } else { caller };
+        let (asked, kept): (Vec<_>, Vec<_>) = (asked.iter().map(preview_read).collect(), kept.iter().map(preview_read).collect());
+        let waiting = self.0.keep_preview_reads(&caller, project, &asked, &kept).map_err(previews_refusal)?;
+        Ok(waiting.iter().filter_map(|l| serde_json::to_value(l).ok()).collect())
+    }
+
+    fn unheld(&self, project: &str, reads: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
+        self.0.preview_reads_unheld(project, &reads.iter().map(preview_read).collect::<Vec<_>>()).map_err(|e| e.to_string())
+    }
+}
+
+fn preview_read(r: &roll_previews::ports::Reads) -> roll_secrets::lasting::PreviewRead {
+    roll_secrets::lasting::PreviewRead { rule: r.rule.clone(), environment: r.env.clone(), path: r.folder.clone(), key: r.key.clone() }
+}
+
+/// roll secrets' refusal as previews answers it: one a person acts on keeps its code (and a
+/// lasting approval's registration), as roll apps' `Approval` does.
+fn previews_refusal(e: roll_secrets::Error) -> roll_previews::Error {
+    use roll_secrets::Error as E;
+    let approval = |code: &'static str, why: String, lasting: Option<Value>| roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code, why, lasting }));
+    match e {
+        E::LastingApprovalRequired(why, l) => approval("lasting_approval_required", why, serde_json::to_value(&*l).ok()),
+        E::RevealApprovalRequired(why) => approval("reveal_approval_required", why, None),
+        E::StepUpRequired(why) => approval("step_up_required", why, None),
+        E::Forbidden(m) | E::Unauthorized(m) | E::NeedsSession(m) | E::MakerUnreachable(m) => roll_previews::Error::Forbidden(m),
+        E::NotFound(m) => roll_previews::Error::NotFound(m),
+        E::BadRequest(m) | E::Invalid(_, m) => roll_previews::Error::BadRequest(m),
+        other => roll_previews::Error::Internal(format!("roll secrets: {other}")),
+    }
 }
 
 /// What roll secrets reads a preview's reference with, as its writer: the resource the preview

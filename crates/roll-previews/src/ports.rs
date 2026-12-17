@@ -1267,11 +1267,14 @@ pub struct Asker<'a> {
     pub operator: bool,
     pub user: Option<&'a roll_auth::SignedIn>,
     pub grant: Option<&'a roll_auth::Grant>,
+    /// The request came through roll's MCP server ([`roll_auth::mcp::through_mcp_server`]): roll
+    /// secrets never lets it use a person's approval.
+    pub mcp: bool,
 }
 
 impl Asker<'_> {
     pub fn of(ext: &axum::http::Extensions) -> Asker<'_> {
-        Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext) }
+        Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext), mcp: roll_auth::mcp::through_mcp_server(ext) }
     }
 
     /// Who they are in what's kept: a token by its id, a person by theirs, else the operator.
@@ -1282,6 +1285,30 @@ impl Asker<'_> {
             (None, None) => "operator".into(),
         }
     }
+}
+
+/// One way the project's rules let its trusted previews read an environment of roll secrets while
+/// `secrets.allow_production` is on ([`crate::settings::trusted_reads`]): the base they follow
+/// (`rule` `secrets.base`, folder `/`, every key) or one rule's reference (`rule` its scope and
+/// name). Where the environment asks for approved reveals, it's lasting access in roll secrets
+/// (`registration: "preview"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reads {
+    pub rule: String,
+    pub env: String,
+    pub folder: String,
+    pub key: Option<String>,
+}
+
+/// roll secrets' refusal that a person can act on (docs/secrets.md, "Approved reveals",
+/// "Step-up"): its `code` (`lasting_approval_required`, `reveal_approval_required`,
+/// `step_up_required`) and, for a lasting one, the registration to ask with (`lasting`), kept in
+/// previews' answer. Names and places only, never a value.
+#[derive(Debug, Clone)]
+pub struct Approval {
+    pub code: &'static str,
+    pub why: String,
+    pub lasting: Option<serde_json::Value>,
 }
 
 /// Whether someone may reveal a folder of a project's environment in roll secrets (rolld: roll
@@ -1304,6 +1331,20 @@ pub trait Reveal: Send + Sync {
     /// environment. It may read a database (called off the async workers). Why not, if not: never
     /// a value.
     fn read(&self, project: &str, resource: (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> std::result::Result<String, String>;
+    /// `who` saving the project's rules (roll secrets' `keep_preview_reads`): each of `asked`
+    /// (read by trusted previews now and not before) needs their reveal there and, where the
+    /// environment asks for approved reveals, a lasting approval for exactly it, used and
+    /// recorded in roll secrets now; refused, nothing is used ([`crate::Error::ApprovalRequired`]
+    /// for what they can ask for). Each of `kept` is asked nothing, but uses an approval that's
+    /// waiting for it; those still without one come back as lasting definitions to ask with. What
+    /// the project's other rules recorded is dropped. It writes roll secrets' database (called off
+    /// the async workers), before previews saves the rules.
+    fn keep_lasting(&self, who: &Asker<'_>, project: &str, asked: &[Reads], kept: &[Reads]) -> crate::Result<Vec<serde_json::Value>>;
+    /// Why each of `reads` (the project's rules as saved) may not be read by a trusted preview now:
+    /// its environment asks for approved reveals and no lasting approval for that rule is
+    /// recorded, or whoever it was approved for may no longer reveal there. Asked at every start
+    /// and wake, never cached; it reads a database (called off the async workers).
+    fn unheld(&self, project: &str, reads: &[Reads]) -> std::result::Result<Vec<String>, String>;
 }
 
 /// A preview's interception (docs/previews.md, "Keys a preview never holds"): the hosts its

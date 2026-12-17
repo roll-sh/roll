@@ -10237,7 +10237,12 @@ reads any key there alone.
   credentials' lifetimes, and the addresses it works from), hosts a
   key is bound to, a folder shared with another project, a gateway, and a backup schedule (every
   value sealed to a key its maker chose: `registration: "backup"`, the key by its fingerprint) (a
-  gateway and a backup schedule in each environment that asks). It answers 403
+  gateway and a backup schedule in each environment that asks), and one of roll previews' rules
+  that the project's trusted previews read the environment by while `secrets.allow_production` is
+  on (its base, or a rule's reference: `registration: "preview"`, `name` the rule, `to` every
+  trusted preview of the project; docs/previews.md, "Secrets"). previews keeps its rules, so its
+  approvals are recorded here as it saves them, and a trusted preview reads by a rule only while
+  its record is here and its maker may still reveal there: otherwise it resolves as untrusted. It answers 403
   `lasting_approval_required`, carrying the registration as `lasting: {registration, name,
   environment, paths, keys?, to, trust?, bound?}` (names and places, never a credential).
   `trust` is who may log in as an identity: its `kind`, `issuer`, `audience`, `subject`, sorted
@@ -10272,7 +10277,8 @@ reads any key there alone.
   identities whose rule reveals there or that log a gateway in (each with who may log in as it,
   `lasting.trust`), its keys
   bound to hosts, its folders shared with other projects, the project's gateways and its backup
-  schedule (`id` the project's), and, as what happened, the promotes made out of it under a
+  schedule (`id` the project's), roll previews' rules recorded here (`id` the rule; only ever with
+  their approval), and, as what happened, the promotes made out of it under a
   lasting approval. Each row is the registration as a lasting request names
   it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
   by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and
@@ -10284,7 +10290,8 @@ reads any key there alone.
   people who decide its reveal requests (an elevation doesn't show it), and the operator: 404 to
   anyone else. It changes nothing. Its approvers act on a row through the registration's own
   route, audited as always: pause a sync, disable an identity, unbind a key's hosts, unshare a
-  folder, remove a gateway, stop the backups. References a product bound (`roll://`, read as its maker) are that
+  folder, remove a gateway, stop the backups, turn previews' `secrets.allow_production` off
+  (previews' own rules route). References a product bound (`roll://`, read as its maker) are that
   product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
   maker.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an
@@ -11180,7 +11187,7 @@ type Environment = {
   branches?: Branch[]; // an ephemeral one's branched resources (absent: none)
   step_up: boolean; reveal_approval: boolean; // a session's recent sign-in asked ("Step-up"); people's reveals wait on an approval ("Approved reveals")
 };
-type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote"; name: string; environment: string; paths: string[]; keys?: string[]; to: string; trust?: LastingTrust; bound?: string /* SHA-256 of what isn't shown */ }; // what a lasting approval is for; never a credential
+type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote" | "preview"; name: string; environment: string; paths: string[]; keys?: string[]; to: string; trust?: LastingTrust; bound?: string /* SHA-256 of what isn't shown */ }; // what a lasting approval is for; never a credential
 type LastingTrust = { kind: "oidc" | "aws" | "machine"; issuer?: string; audience?: string; subject?: string; claims?: Record<string, string>; keys?: string /* SHA-256 of the pinned keys */; allowed_ips?: string[] }; // who may log in as an identity
 type LastingAccess = { id: string /* a sync's, an identity's or a gateway's id; the key's secret id (hosts); <project>:<folder> (export) */; lasting: Lasting; what: string; maker: string /* usr_… or token:<id> */; person: string /* usr_… */; made_at: number; approval?: string /* the lasting reveal request it was made under; absent: made before approved reveals were turned on, or while they were off */; active: boolean };
 type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };

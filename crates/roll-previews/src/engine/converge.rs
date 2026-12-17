@@ -815,7 +815,7 @@ impl Engine {
         let webhooks = if access_token.is_some() || signed_in { self.store.webhook_hashes(&r.id)? } else { Vec::new() };
         // Every converge (at least every few minutes, for usage) pushes its expiry out: only a
         // preview nobody converges any more lets it lapse.
-        let trusted = s.secrets.allow_production && r.trusted;
+        let trusted = self.secrets_trusted(r, &s).await?;
         let expires_at = self.store.now_ms()? + SECRETS_ENV_MARGIN_MS;
         // What it branched: roll secrets resolves nothing of those parents' (`followed`).
         let branched: Vec<(Kind, String)> = self.store.resources(&r.id)?.into_iter().map(|x| (x.kind, x.parent)).collect();
@@ -2230,7 +2230,7 @@ impl Engine {
     pub(super) async fn run_job_on(&self, r: &Row, s: &Settings, vars: &[(String, String)], what: &str, job: &crate::settings::Seed, on: Option<(&str, &[(String, String)])>) -> anyhow::Result<()> {
         let revision = on.map_or(r.build(), |(rev, _)| rev).to_string();
         let swap = on.map_or(&[][..], |(_, swap)| swap);
-        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let untrusted = !self.secrets_trusted(r, s).await?;
         // Its dynamic credentials last as long as the job does.
         let (mut env, leases, plain) = self.resolve_secrets(r, untrusted, true, what).await?;
         // Its output becomes the preview's error (a teardown's, the pull request's comment): what

@@ -2592,7 +2592,7 @@ impl Engine {
     /// (Vercel's branch-scoped variables, Railway's per-environment ones). Its services redeploy
     /// with them. roll's own (`ROLL_*`, `PORT`) and its branches' are refused: those always win.
     pub async fn set_vars(&self, id: &str, changes: BTreeMap<String, Option<String>>) -> Result<BTreeMap<String, String>> {
-        self.set_vars_as(id, changes, &crate::ports::Asker { operator: true, user: None, grant: None }).await
+        self.set_vars_as(id, changes, &crate::ports::Asker { operator: true, user: None, grant: None, mcp: false }).await
     }
 
     /// [`Engine::set_vars`] by `who`: a value that's a reference to another environment's key
