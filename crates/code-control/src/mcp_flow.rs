@@ -242,6 +242,12 @@ pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: N
     HANDED.scope(marks, next.run(req)).await
 }
 
+/// What this write request's token read from outside in the last hour ([`handing`]), when it did:
+/// a routine's standing approvals are never added on its word (docs/code/bots.md §5.12).
+pub(crate) fn handed_untrusted() -> Option<String> {
+    HANDED.try_with(|m| m.clone().live(crate::db::now_ms()).untrusted.map(|(_, what)| what)).ok().flatten()
+}
+
 /// Hand this request's token's live marks ([`handing`]) to `id`, a bot's turn or routine the
 /// request starts or messages (docs/mcp.md, "Flow guard"): kept for the token the turn gets, and
 /// added at once to a token the turn already has (a running turn a message steers). Called in the

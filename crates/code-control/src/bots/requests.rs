@@ -426,13 +426,16 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         if r.kind == "question" && thread_request.is_none() {
             v["turn"] = json!(r.answer_turn);
         }
+        if p["data"]["parked"] == true {
+            v["turn"] = code.db.sql().query_row("SELECT id FROM bot_turns WHERE key = ?", [format!("resume:{}", r.id)], |x| x.get::<_, String>(0)).optional().ok().flatten().map_or(Value::Null, Value::from);
+        }
         v
     });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
         "sandbox": sandbox, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
-        "state": r.shown_state(), "answer": answer,
+        "state": r.shown_state(), "answer": answer, "parked": p["data"]["parked"] == true,
         "answered_by": r.answered_by.as_deref().map(|u| code.owner_name_of(u)), "deadline": r.deadline, "on_deadline": r.on_deadline,
         "created_at": r.created_at, "answered_at": r.answered_at,
     })
@@ -664,6 +667,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // Apply the exact change after this write on approval. The card records the
             // outcome, so answering it doesn't start another model turn.
             ("approval", "manage" | "sandbox") => {}
+            // An ask of the turn's platform grant: the approval is decided as the person; a parked
+            // turn's carries on (§5.12, "Parked asks"), after this match.
+            ("approval", super::unattended::PLATFORM) => {}
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();
@@ -679,7 +685,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                         return Err(not_found());
                     }
                     let ask =
-                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, direct: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key };
+                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, direct: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key, routine: None };
                     let (_, event) = queue_chat_turn(c, &mut promised, &cur.session, false, &ask)?;
                     kept.extend(event);
                 } else {
@@ -702,6 +708,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                     c.execute("UPDATE bot_turns SET chat_thread = (SELECT chat_thread FROM bot_turns WHERE id = ?) WHERE key = ? AND chat_thread IS NULL", params![t.id, key])?;
                 }
             }
+        }
+        if cur.kind == "approval" && purpose == super::unattended::PLATFORM {
+            let yes = matches!(option.as_deref(), Some("approve" | "accept" | "allow"));
+            kept.extend(super::unattended::answered(c, &code, &mut promised, &bot, &cur, yes, &me)?);
         }
         // Its event first. A failed action rolls back the answer with it.
         let mut all: Vec<Kept> = super::events::request(c, &mut promised, &cur.session, "answered", &cur.id)?.into_iter().collect();

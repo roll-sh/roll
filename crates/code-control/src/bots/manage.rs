@@ -39,7 +39,7 @@ pub const OTHERS_FIELDS: [&str; 7] = ["display_name", "avatar", "role", "instruc
 /// The most bots one person's ask makes (its whole chain).
 pub const CREATES_PER_TURN: i64 = 5;
 /// The receipts' kinds that undo exactly.
-pub const UNDOABLE: [&str; 7] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated"];
+pub const UNDOABLE: [&str; 8] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated", "routine.approved"];
 
 pub(crate) const SCHEMA: &str = r#"
 -- What a bot's turn changed (bots.md §4.4): a receipt on the turn, with what undoes it.
@@ -288,7 +288,7 @@ pub(crate) async fn undo(State(code): S, caller: Caller, via: crate::api::Via, P
                 code.send_gateway_revokes(&o.id);
             }
         }
-        "routine.created" | "routine.updated" => super::schedules::undo(&code, &kind, &target, &undo)?,
+        "routine.created" | "routine.updated" | "routine.approved" => super::schedules::undo(&code, &kind, &target, &undo)?,
         _ => {}
     }
     code.db.sql().execute("UPDATE bot_actions SET undone_at = ?, undone_by = ? WHERE id = ? AND undone_at IS NULL", params![now(), me, id])?;

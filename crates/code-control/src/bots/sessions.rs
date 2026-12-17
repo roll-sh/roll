@@ -358,6 +358,8 @@ pub(crate) struct ChatAsk<'a> {
     pub message: &'a str,
     pub model: Option<String>,
     pub key: &'a str,
+    /// The routine it runs for (§5.12): its repo, its standing approvals.
+    pub routine: Option<&'a str>,
 }
 
 /// What [`chat_send`] did: the chat, its turn (a new one, or the one steered or asked before
@@ -422,8 +424,8 @@ pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, s
     }
     let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session], |r| r.get(0))?;
     c.execute(
-        "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, direct_chat, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-        params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t],
+        "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, direct_chat, message, model, state, created_at, routine) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+        params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t, a.routine],
     )?;
     crate::mcp_flow::hand(c, &turn)?;
     c.wake("roll_automations");
@@ -473,7 +475,7 @@ pub(crate) async fn chat_post(State(code): S, caller: Caller, via: crate::api::V
     let model = model_of(&b)?.or(bot.model.clone());
     let key = format!("chat:{}:{}:{key}", bot.id, a.by);
     let direct = Code::in_person(&caller, via);
-    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, direct, origin: "chat", message: &message, model, key: &key };
+    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, direct, origin: "chat", message: &message, model, key: &key, routine: None };
     let sent = chat_send(&code, &ask)?;
     let v = turns_json(&code, &sent.session, Some(&sent.turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {}", sent.turn)))?;
     Ok((if sent.new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))

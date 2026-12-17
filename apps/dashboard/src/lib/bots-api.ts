@@ -902,6 +902,10 @@ export interface ScheduledAsk {
   once: boolean;
   /** Checked before the model runs; a firing whose check fails asks nothing (`note` says why). */
   only_if: RoutineCondition | null;
+  /** The repo its turns check out (`owner/name`); null: the chat's best repo (§2.1). */
+  repo: string | null;
+  /** Its maker's yes, given in advance, to these actions in its runs (§5.12): never production, a protected environment, a delete or a reveal. */
+  standing: StandingApproval[];
   /** Unix seconds; null while it's off. */
   next_run_at: number | null;
   /** The last run: when, its maker's chat and how it went. */
@@ -912,8 +916,35 @@ export interface ScheduledAsk {
   created_at: number;
   updated_at: number;
 }
-/** `default_branch_moved`: the repo's default branch moved since the last run; `open_changes`: it has open changes. */
-export type RoutineCondition = "default_branch_moved" | "open_changes";
+/**
+ * `default_branch_moved`: the repo's default branch moved since the last run; `open_changes`: it has
+ * open changes; `service_failing`: that roll apps environment's `attention` holds `crash_loop` or
+ * `deploy_failed`, read as the routine's maker (a healthy night runs no model).
+ */
+export type RoutineCondition = "default_branch_moved" | "open_changes" | { kind: "service_failing"; service: string; environment: string };
+/**
+ * A routine's standing approval (docs/code/bots.md §5.12): its runs may deploy (and otherwise
+ * `write`) this service in this environment without asking, within its maker's rights at each
+ * request. Production, an environment that asks for approvals and a preview's are refused (400
+ * `not_standing`).
+ */
+export interface StandingApproval {
+  id: string;
+  action: "deploy";
+  service: string;
+  /** The service's name when it was given, for the card. */
+  service_name: string;
+  environment: string;
+  /** Who gave it and when (Unix seconds). */
+  by: string;
+  at: number;
+}
+export interface StandingApprovalInput {
+  action: "deploy";
+  /** The service's id. */
+  service: string;
+  environment: string;
+}
 /** `cron` or `at`; at most 20 a bot, 5 of them one person's (409 `too_many`). */
 export interface ScheduledAskInput {
   message: string;
@@ -922,6 +953,10 @@ export interface ScheduledAskInput {
   /** Unix seconds, at least a minute ahead: once, at that minute. */
   at?: number;
   only_if?: RoutineCondition | null;
+  /** `owner/name`; the bot must reach it for the routine's maker (400 `no_access`); null clears it. */
+  repo?: string | null;
+  /** Replaces the list (at most 5). */
+  standing?: StandingApprovalInput[];
   /** IANA; "UTC" when absent. */
   timezone?: string;
   /** On when absent. */
