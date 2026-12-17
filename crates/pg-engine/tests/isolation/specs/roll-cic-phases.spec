@@ -7,6 +7,9 @@
 #   not for one of its transactions: held in its last transaction by an older snapshot, the
 #   statement keeps it out (a VACUUM is no snapshot WaitForOlderSnapshots waits for: anything
 #   that is deadlocks there, in 18.6 too);
+# - a LOCK TABLE queued behind the build's session lock holds the catalog snapshot its name's
+#   lookup took while it waits (18.6's MyProc->xmin in LockRelationOid's sleep), so the build's
+#   WaitForOlderSnapshots waits for it: the deadlock is detected;
 # - a statement canceled while it waits leaves the index INVALID: not ready when it waited for
 #   the writers before the build, ready when it waited for the older snapshot;
 # - a materialized view's index is built the same way.
@@ -52,6 +55,9 @@ step s3commit   { COMMIT; }
 
 session s4
 step s4vacuum   { VACUUM cic_t; }
+step s4begin    { BEGIN; }
+step s4lock     { LOCK TABLE cic_t IN ACCESS EXCLUSIVE MODE; }
+step s4commit   { COMMIT; }
 
 # The build waits on the advisory lock after its snapshot; the row inserted then is added by
 # validation.
@@ -67,3 +73,6 @@ permutation s1timeout s3rr s1cic s3commit s1check
 permutation s3rr s2lock s1cicwait s4vacuum s2unlock s3commit s1check
 # A materialized view's index, with an older snapshot held: valid once it has gone.
 permutation s3rr s1cicmv s3commit s1checkmv
+# A LOCK TABLE queued behind the build in a READ COMMITTED transaction with no statement before
+# it: the build waits for its catalog snapshot and the deadlock is detected, as in 18.6.
+permutation s2lock s1cicwait s4begin s4lock s2unlock s4commit s1check
