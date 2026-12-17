@@ -55,14 +55,6 @@ fn mark_roll_mcp(mut req: Request<Body>) -> Request<Body> {
     req
 }
 
-/// `caller` as another product asks roll secrets for a request of theirs (`Secrets::caller_of`):
-/// marked as a call through roll's MCP server when the request was one (`mcp`, from
-/// [`roll_auth::mcp::through_mcp_server`]), so it never uses a person's approved reveal, as
-/// secrets' own routes refuse it ([`from_roll_mcp`]).
-fn through_mcp(caller: roll_secrets::Caller, mcp: bool) -> roll_secrets::Caller {
-    if mcp { caller.through_mcp() } else { caller }
-}
-
 /// The router of every product's routes (no gate), set once rolld has built it; the same routes
 /// behind rolld's gate, for a call made as someone ([`Api::rotate_as`]); and a test's own wait for
 /// every rotation's product call, in place of [`ROTATE_PASSWORD_WAIT`] and
@@ -3440,11 +3432,19 @@ impl ForMcp {
     }
 }
 
+/// roll secrets' caller for whoever registers a gateway upstream's `roll://` credential, marked as
+/// a tool call through roll's MCP server where it was one (`Who::mcp`, as [`apps_caller`]): binding
+/// is lasting access, whose approval is the person's to spend, never their agent's.
+fn gateway_caller(secrets: &Secrets, who: &roll_mcp::gateway::Who) -> Result<roll_secrets::Caller, Error> {
+    let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref())?;
+    Ok(if who.mcp { caller.through_mcp() } else { caller })
+}
+
 impl roll_mcp::gateway::SecretRefs for ForMcp {
     fn bind(&self, upstream: &str, project: &str, reference: &str, who: &roll_mcp::gateway::Who) -> Result<String, roll_access::Error> {
         use roll_access::Error as A;
         let resource = Self::resource(upstream);
-        let caller = through_mcp(self.0.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| A::Forbidden(e.to_string()))?, who.mcp);
+        let caller = gateway_caller(&self.0, who).map_err(|e| A::Forbidden(e.to_string()))?;
         let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| match e {
             roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
             // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
@@ -3498,6 +3498,14 @@ impl ForSearch {
     }
 }
 
+/// roll secrets' caller for roll search's writer (`Secrets::caller_of`), marked as a tool call
+/// through roll's MCP server where it was one (`Who::mcp`, as [`apps_caller`]): a repository's
+/// binding is lasting access, whose approval is the person's to spend, never their agent's.
+fn search_caller(secrets: &Secrets, who: &search_control::secret_refs::Who) -> Result<roll_secrets::Caller, Error> {
+    let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref())?;
+    Ok(if who.mcp { caller.through_mcp() } else { caller })
+}
+
 #[async_trait::async_trait]
 impl search_control::secret_refs::ResourceSecrets for ForSearch {
     async fn may_write(&self, who: &search_control::secret_refs::Who, holder: &search_control::secret_refs::Holder, reference: &str) -> Result<String, search_control::secret_refs::Refused> {
@@ -3505,7 +3513,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let resource = Self::resource(holder);
         let (secrets, reference, who) = (self.0.clone(), reference.to_string(), who.clone());
         tokio::task::spawn_blocking(move || {
-            let caller = through_mcp(secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?, who.mcp);
+            let caller = search_caller(&secrets, &who).map_err(|e| Refused::Forbidden(e.to_string()))?;
             let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| match e {
                 roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_) | Error::LastingApprovalRequired(..) | Error::RevealApprovalRequired(_)) => Refused::Forbidden(e.to_string()),
                 e => Refused::Invalid(e.to_string()),
@@ -3541,7 +3549,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let resource = Self::resource(holder);
         let (secrets, who, to, value) = (self.0.clone(), who.clone(), to.clone(), search_control::secret_refs::Revealed::new(value.expose()));
         tokio::task::spawn_blocking(move || {
-            let caller = through_mcp(secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?, who.mcp);
+            let caller = search_caller(&secrets, &who).map_err(|e| Refused::Forbidden(e.to_string()))?;
             let project = secrets.project_for(&resource, to.project.as_deref()).map_err(|e| Refused::Invalid(e.to_string()))?;
             // Checked with the password about to be set: a password or pattern rule judges it now.
             let batch = store_batch(&to, store_tags(&secrets, &project, &to, &caller), value.expose().to_string(), None);
@@ -3572,7 +3580,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         use search_control::secret_refs::Refused;
         let (secrets, who, to, target) = (self.0.clone(), who.clone(), to.clone(), target.clone());
         tokio::task::spawn_blocking(move || {
-            let caller = through_mcp(secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?, who.mcp);
+            let caller = search_caller(&secrets, &who).map_err(|e| Refused::Forbidden(e.to_string()))?;
             let batch = store_batch(&to, store_tags(&secrets, &target.project, &to, &caller), value.expose().to_string(), Some(target.version));
             drop(value);
             secrets.batch(&target.project, &to.environment, batch, &caller).map_err(store_refusal)?;
@@ -3943,7 +3951,8 @@ impl Asker {
             roll_secrets::Error::Unauthorized(_) => code_control::Refused("copying secrets into a sandbox needs a session, the operator token or a roll token (rlt_…) that may reveal them".into()).into(),
             e => anyhow::Error::from(e),
         })?;
-        Ok(through_mcp(caller, self.mcp))
+        // A tool call through roll's MCP server never uses an approved reveal (as [`apps_caller`]).
+        Ok(if self.mcp { caller.through_mcp() } else { caller })
     }
 }
 
@@ -3982,12 +3991,11 @@ impl code_control::SecretEnv for ForCode {
         })?;
         let (environment, asker) = (environment.to_string(), asker.clone());
         tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref()).map_err(|e| match e {
+            let caller = code_caller(&secrets, &asker).map_err(|e| match e {
                 // A roll code owner token is no one to roll secrets.
                 Error::Unauthorized(_) => code_control::Error::Forbidden("a runner's secrets environments are chosen by someone roll secrets knows: a session, the operator token or a roll token (rlt_…) that may reveal them".into()),
                 e => for_code(e),
             })?;
-            let caller = through_mcp(caller, asker.mcp);
             let (slug, path) = environment.split_once(':').unwrap_or((&environment, "/"));
             secrets.register_reveal(&caller, &project, slug, path).map_err(|e| match e {
                 // Not seeing the project is not being allowed to reveal it.
@@ -4156,7 +4164,7 @@ impl code_control::SecretEnv for ForCode {
         let secrets = self.secrets()?;
         let (repo, asker, prefer) = (repo.to_string(), asker.clone(), prefer.map(str::to_string));
         let t = tokio::task::spawn_blocking(move || {
-            let caller = through_mcp(secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?, asker.mcp);
+            let caller = code_caller(&secrets, &asker)?;
             secrets.found_target(&repo, prefer.as_deref(), &caller)
         })
         .await
@@ -4169,7 +4177,7 @@ impl code_control::SecretEnv for ForCode {
         let secrets = self.secrets()?;
         let (repo, asker) = (repo.to_string(), asker.clone());
         let s = tokio::task::spawn_blocking(move || {
-            let caller = through_mcp(secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?, asker.mcp);
+            let caller = code_caller(&secrets, &asker)?;
             secrets.store_found(&repo, c.environment.as_deref(), c.prefer.as_deref(), &c.path, &c.key, c.value.0, c.message, &caller)
         })
         .await
@@ -4233,16 +4241,24 @@ impl ForCode {
     }
 }
 
+/// roll secrets' caller for roll code's asker (`Secrets::caller_of`), marked as a tool call through
+/// roll's MCP server where it was one (`SecretsAsker::mcp`, as [`apps_caller`]): a runner's
+/// environment, a found credential's store and a `roll://` key's binding never use the approved
+/// reveal that's the person's to spend, never their agent's.
+fn code_caller(secrets: &Secrets, asker: &code_control::SecretsAsker) -> Result<roll_secrets::Caller, Error> {
+    let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?;
+    Ok(if asker.mcp { caller.through_mcp() } else { caller })
+}
+
 /// A `roll://` key roll code keeps for `resource` (an owner's reviewer, an agent machine's
 /// endpoint), bound to the request's caller (`Secrets::bind_ref`): the maker to keep, as roll
 /// code's API answers a refusal. On the store's blocking threads.
 fn bind_for_code(secrets: &Secrets, resource: &roll_secrets::ResourceRef, reference: &str, asker: &code_control::SecretsAsker) -> code_control::Result<String> {
-    let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref()).map_err(|e| match e {
+    let caller = code_caller(secrets, asker).map_err(|e| match e {
         // A roll code owner token is no one to roll secrets.
         Error::Unauthorized(_) => code_control::Error::Forbidden("a roll:// key is set by someone roll secrets knows: a session, the operator token or a roll token (rlt_…) that may reveal it".into()),
         e => for_code(e),
     })?;
-    let caller = through_mcp(caller, asker.mcp);
     let maker = secrets.bind_ref(resource, reference, &caller).map_err(|e| match e {
         roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) => code_control::Error::Forbidden(e.to_string()),
         roll_secrets::Refusal::Failed(e) => for_code(e),
