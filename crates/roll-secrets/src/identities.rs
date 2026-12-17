@@ -251,12 +251,13 @@ fn identity_scope(project: &str, name: &str, environments: Option<Vec<String>>, 
     if !signs {
         return crate::caller::scope(project, name, environments, paths, actions, caller);
     }
-    let (environments, _, _) = crate::caller::scope(project, name, environments, None, vec![Action::Write], caller)?;
+    // `write` alone reveals nothing: no lasting approval.
+    let (environments, _, _, _) = crate::caller::scope(project, name, environments, None, vec![Action::Write], caller)?;
     if actions.is_empty() {
         if paths.is_some() {
             return Err(bad("an identity that only signs (sign_cas, no actions) has no folders"));
         }
-        return Ok((environments, None, vec![]));
+        return Ok((environments, None, vec![], Default::default()));
     }
     crate::caller::scope(project, name, environments, paths, actions, caller)
 }
@@ -460,10 +461,10 @@ impl Secrets {
         let (issuer, audience, subject, jwks, pinned_keys) = self.admit_identity(project, n.kind, issuer, audience, subject, &n.claims, n.jwks, ttl)?;
         let gateway = self.check_gateway(project, n.gateway)?;
         let sign_cas = self.check_sign_cas(project, n.sign_cas)?;
-        let (environments, paths, actions) = match &gateway {
+        let (environments, paths, actions, lasted) = match &gateway {
             // Its rule is the gateway's own (gateways::rule), whatever the identity's scope says.
             Some(_) if n.environments.is_some() || n.paths.is_some() || !n.actions.is_empty() || sign_cas.is_some() => return Err(bad("an identity that logs a gateway in has no environments, paths, actions or sign_cas")),
-            Some(_) => (None, None, vec![]),
+            Some(_) => (None, None, vec![], Default::default()),
             None => identity_scope(project, &name, n.environments, n.paths, n.actions, sign_cas.is_some(), caller)?,
         };
         self.project(project)?;
@@ -485,6 +486,7 @@ impl Secrets {
                 &format!("INSERT INTO identities ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?)"),
                 params![i.id, project, i.name, i.issuer, i.audience, i.subject, json(&i.claims), i.environments.as_ref().map(json), i.paths.as_ref().map(json), json(&i.actions), i.ttl_minutes, now, i.created_by, i.allowed_ips.as_ref().map(json), jwks, kind, i.gateway, i.sign_cas.as_ref().map(json)],
             )?;
+            lasted.record(c, project, "identity", &i.id, None, now)?;
             let keys = i.pinned_keys.map(|n| format!(", {n} pinned key{}", if n == 1 { "" } else { "s" })).unwrap_or_default();
             let what = match i.kind {
                 IdentityKind::Aws => format!("AWS {}", i.subject),
@@ -628,6 +630,7 @@ impl Secrets {
         self.project(project)?;
         // One restored from a backup has no maker: whoever enables it becomes it (backup.rs).
         let maker = self.maker_of(caller)?;
+        let mut lasted = None;
         if !change.disabled {
             // Logging in again passes what making it would now: a row from an archive or from
             // before a rule existed (the shared-issuer rule, the TTL range) stays off. One with no
@@ -636,10 +639,10 @@ impl Secrets {
             let (i, _, jwks) = found.ok_or_else(|| Error::NotFound(format!("no identity {id}")))?;
             self.admit_identity(project, i.kind, i.issuer, i.audience, i.subject, &i.claims, jwks, i.ttl_minutes).map_err(|e| bad(format!("{} can't be enabled: {e}; make it again", i.name)))?;
             if i.created_by.is_empty() && i.gateway.is_none() {
-                identity_scope(project, &i.name, i.environments, i.paths, i.actions, i.sign_cas.is_some(), caller)?;
+                lasted = Some(identity_scope(project, &i.name, i.environments, i.paths, i.actions, i.sign_cas.is_some(), caller)?.3);
             } else if i.gateway.is_none() {
                 // Enabled again, it reveals as its maker once more: lasting access, as making it.
-                crate::caller::identity_lasting(project, &i.name, &i.environments, &i.paths, &i.actions, caller)?;
+                lasted = Some(crate::caller::identity_lasting(project, &i.name, &i.environments, &i.paths, &i.actions, caller)?);
             }
         }
         let now = self.db.now_ms()?;
@@ -653,6 +656,9 @@ impl Secrets {
                 }
                 false => {
                     c.execute("UPDATE identities SET disabled_at = NULL, disabled_why = NULL, created_by = CASE WHEN created_by = '' THEN ? ELSE created_by END WHERE id = ?", params![maker, id])?;
+                    if let Some(lasted) = &lasted {
+                        lasted.record(c, project, "identity", id, None, now)?;
+                    }
                     vec![]
                 }
             };
