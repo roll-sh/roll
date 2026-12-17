@@ -1124,11 +1124,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlq_", move |token, why| secrets.cancel_leaked_value_request(token, why));
     }
     let mut secrets_router = roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::from_roll_mcp));
-    // The home of several regions: each write's answer carries the beacon `seq` after it, so the
-    // caller's reads in a read region wait for it (docs/secrets/multi-region.md, 4.8).
+    // The home of several regions: each write's answer carries the beacon `seq` of the beat after
+    // it, so the caller's reads in a read region wait for it (docs/secrets/multi-region.md, 4.8).
     if regions.as_ref().is_some_and(|r| r.is_home()) {
         let s = secrets.clone();
-        secrets_router = roll_region::stamp(secrets_router, std::sync::Arc::new(move || s.beacon_beat().map_err(|e| e.to_string())), roll_secrets::region::writes);
+        secrets_router = roll_region::stamp(secrets_router, std::sync::Arc::new(move || s.beacon().map_err(|e| e.to_string())), roll_secrets::region::writes);
     }
     router = router.merge(secrets_router).merge(gateways.router());
     // The home of several regions: its beacon, beaten once a second on one node, asked by the

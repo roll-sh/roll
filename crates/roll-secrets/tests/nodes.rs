@@ -873,9 +873,10 @@ impl Regions {
             reader.set_spool(w.clone());
             writers.push(w);
         }
-        // The home as rolld serves it with regions: each write's answer carries the seq after it.
+        // The home as rolld serves it with regions: each write's answer carries the seq of the
+        // beat after it, read (only `secrets:beacon` beats: here, the test).
         let h = home.clone();
-        let router = roll_region::stamp(roll_secrets::router(home.clone()), Arc::new(move || h.beacon_beat().map_err(|e| e.to_string())), roll_secrets::region::writes);
+        let router = roll_region::stamp(roll_secrets::router(home.clone()), Arc::new(move || h.beacon().map_err(|e| e.to_string())), roll_secrets::region::writes);
         let link = Arc::new(LinkToHome { router, secrets: home.clone(), down: Default::default(), forwarded: Default::default(), seen: Default::default() });
         let (clock, offset) = test_clock();
         let r = reader.clone();
@@ -943,7 +944,7 @@ async fn a_read_region_lists_from_its_replica_and_forwards_a_write() {
     assert!(headers.get("x-roll-region").is_none(), "the home's answer, not the region's: {v}");
     let (status, headers, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(serde_json::json!({ "value": "sk_live_1" })), &[]).await;
     assert_eq!((status, r.forwarded()), (200, 2), "{v}");
-    assert_eq!(headers["x-roll-seq"].to_str().unwrap(), r.home.beacon().unwrap().to_string(), "the home's seq after the write");
+    assert_eq!(headers["x-roll-seq"].to_str().unwrap(), (r.home.beacon().unwrap() + 1).to_string(), "the seq of the home's next beat after the write");
     assert!(r.home.secrets(&r.project, "production", "/", &Caller::operator()).unwrap().iter().any(|s| s.key == "API_KEY"), "written at the home");
     // The replica shows it once it has replayed it, and says so.
     let (_, headers, list) = r.send("GET", LIST, None, &[]).await;
@@ -966,9 +967,9 @@ async fn a_read_region_lists_from_its_replica_and_forwards_a_write() {
     }
 }
 
-/// Read-your-writes (docs/secrets/multi-region.md, 4.8): a write's answer carries the home's `seq`
-/// after it, and a read that sends it back as `X-Roll-Min-Seq` is never answered from a replica
-/// short of it: the region waits a moment for its replica, then asks the home.
+/// Read-your-writes (docs/secrets/multi-region.md, 4.8): a write's answer carries the `seq` of the
+/// home's next beat after it, and a read that sends it back as `X-Roll-Min-Seq` is never answered
+/// from a replica short of it: the region waits a moment for its replica, then asks the home.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_with_its_writes_seq_never_reads_a_replica_without_the_write() {
     let r = Regions::new().await;
@@ -977,8 +978,13 @@ async fn a_read_with_its_writes_seq_never_reads_a_replica_without_the_write() {
     let (status, headers, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(serde_json::json!({ "value": "sk_live_1" })), &[]).await;
     assert_eq!(status, 200, "{v}");
     let seq = headers["x-roll-seq"].to_str().unwrap().to_string();
+    assert_eq!(seq, (r.home.beacon().unwrap() + 1).to_string(), "the next beat's");
     let after = [("x-roll-min-seq", seq.as_str())];
     let before = r.forwarded();
+    // A read at the home says where the beacon is: no write, so no beat ahead.
+    let (_, at_home, _) = r.send("GET", "/environments/production/secrets/API_KEY/value", None, &[]).await;
+    assert_eq!(at_home["x-roll-seq"].to_str().unwrap(), r.home.beacon().unwrap().to_string(), "a home read's seq");
+    let before = before + 1;
     if r.frozen {
         // Without it, the replica's older list is an answer; with it, the replica doesn't reach it
         // within the wait, so the home answers.
@@ -988,9 +994,16 @@ async fn a_read_with_its_writes_seq_never_reads_a_replica_without_the_write() {
         assert!(headers.get("x-roll-region").is_none(), "the home's answer");
         // The replica catches up while the read waits: answered here.
         let dir = r.dir.path().to_path_buf();
+        let home = r.home.clone();
         let catch_up = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            tokio::task::spawn_blocking(move || replicate(&dir)).await.unwrap();
+            // The next beat, then the replica replays it.
+            tokio::task::spawn_blocking(move || {
+                home.beacon_beat().unwrap();
+                replicate(&dir)
+            })
+            .await
+            .unwrap();
         });
         let (status, headers, list) = r.send("GET", LIST, None, &after).await;
         catch_up.await.unwrap();
@@ -998,6 +1011,8 @@ async fn a_read_with_its_writes_seq_never_reads_a_replica_without_the_write() {
         assert_eq!(headers["x-roll-region"].to_str().unwrap(), "us-west-2");
         assert!(headers["x-roll-seq"].to_str().unwrap().parse::<u64>().unwrap() >= seq.parse::<u64>().unwrap());
     } else {
+        // The next beat, which a live replica has at once.
+        r.home.beacon_beat().unwrap();
         let (status, headers, list) = r.send("GET", LIST, None, &after).await;
         assert_eq!((status, r.forwarded(), keys_in(&list), headers["x-roll-region"].to_str().unwrap()), (200, before, both.clone(), "us-west-2"));
     }

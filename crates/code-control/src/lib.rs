@@ -384,6 +384,10 @@ pub enum Error {
     /// docs/code/bots.md §8): the status, the code, the message.
     #[error("{2}")]
     Coded(u16, &'static str, String),
+    /// A 403 that waits on another person's approval (roll secrets' approved reveals): its `code`
+    /// and, a lasting one's, `lasting` and `project` to ask with.
+    #[error("{0}")]
+    ApprovalRequired(Box<roll_auth::approval::Approval>),
     #[error(transparent)]
     Internal(anyhow::Error),
 }
@@ -490,6 +494,7 @@ impl IntoResponse for Error {
                 let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST);
                 return (status, Json(json!({ "error": msg, "code": code }))).into_response();
             }
+            Error::ApprovalRequired(a) => return (StatusCode::FORBIDDEN, Json(a.body())).into_response(),
             Error::Internal(e) => {
                 tracing::error!(error = %e, "code request failed");
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal error" }))).into_response();
