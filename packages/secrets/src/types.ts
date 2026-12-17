@@ -752,7 +752,8 @@ export type AcmeDevice = { identifier: string; label: string; expires_at: number
 export type AcmeDevicePage = { devices: AcmeDevice[]; next: string | null; total: number };
 /** `POST …/acme/devices`: up to 10,000 a call (100,000 on a CA); one already on it has its label and end replaced. */
 export type NewAcmeDevice = { identifier: string; label?: string; expires_at?: number };
-export type AcmeDevicesAdded = { added: number; updated: number; total: number };
+/** `POST …/acme/devices`: `revoked` counts certificates from the inventory that ended after a device's new, earlier end. */
+export type AcmeDevicesAdded = { added: number; updated: number; revoked: number; total: number };
 /** `POST …/acme/devices/remove`: `revoked` counts the unexpired certificates they got through the inventory. */
 export type AcmeDevicesRemoved = { removed: number; revoked: number; total: number };
 /** `PATCH …/cas/{id}/acme`: either or both. */

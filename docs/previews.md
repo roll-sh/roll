@@ -2150,14 +2150,15 @@ and `visual_review: "required"` held a change for good, because no screenshot is
 and only an admin's bypass landed it (a gap review, 2026-12-16).
 
 - **One answer.** An isolation says what it enforces (`code_preview::Isolation::can`, a
-  `Can`): a closed network for a job, a browser beside a running job (screenshots and so a
-  visual review, flows, an agent's `try`, notes' crops), building a repo's Dockerfile, and what
+  `Can`): a closed network for a job, where roll's browser runs for a preview (beside a running
+  job, in its network: screenshots and so a visual review, flows, an agent's `try`, notes'
+  crops; or as a job of its own: "Checks on the fleet"), building a repo's Dockerfile, and what
   it keeps of a `build`. It has no default: a new isolation has to say.
 
   | | Docker | Fargate |
   |---|---|---|
   | closed network (`egress: "roll"`) | yes | no |
-  | browser beside a preview | yes | no |
+  | a browser for a preview | beside it, in its network | a task of its own, when the stack says so ("Checks on the fleet") |
   | a repo's own Dockerfile | yes | no |
   | a kept `build` | an image | its tree's files, when the stack says so |
 
@@ -2208,6 +2209,150 @@ and only an admin's bypass landed it (a gap review, 2026-12-16).
 
 `roll-previews/tests/engine.rs::closed_egress_is_refused_where_the_runtime_closes_no_network`,
 `::a_required_visual_review_holds_nothing_where_no_browser_runs`.
+
+### Checks on the fleet
+
+On Docker roll's browser runs inside the service's own network. A Fargate task has no network
+it shares with another task, and no task reaches another's private address, so until
+2026-12-17 roll.sh took no screenshot at all ("What a runtime can keep"). Chromatic and Argos
+run each push in a cloud of their own; here the browser is a task of roll's own beside the
+preview's.
+
+**Decision: on Fargate the browser is a task of its own that comes in the way a visitor does,
+through roll's proxy on the preview's public host, with a key made for that one run.**
+
+- **The task.** roll's browser image (`mcr.microsoft.com/playwright`, the one Docker runs) as
+  `run` in the copy of the preview template a build's task uses (`run` not essential, `guard`
+  reading the working directory), in the isolated subnets, on the task role that can do
+  nothing, at 1 vCPU and 2 GiB (Fargate's least memory for one vCPU). It's
+  `code_preview::Isolation::browse`, and `Can::browser` says which kind an isolation has
+  (`Beside` on Docker, `Apart` here, `No`, or `Unknown` while it can't tell: "Both ends say
+  so").
+- **What goes in.** The driver (`shot.js`), axe-core, the pages, widths, modes, states and
+  crops to take, the sign-in and the key travel in the task's presigned bundle, as a tree and
+  an env do: files of its working directory and the env. Nothing of them is in `RunTask`,
+  which shows in `DescribeTasks` and CloudTrail. What is in `RunTask` is the presigned GET
+  that opens the bundle (`fetch`'s command), so the bundle doesn't outlive `fetch`: the node
+  waits for `fetch` to exit, deletes the bundle, and only then waits for the run, as a
+  preview's own task does. Whoever reads the URL afterwards finds nothing behind it (the node
+  sees `fetch`'s exit within a poll, 2 s). The driver removes the sign-in and the key's file
+  once read, and the command removes them again before anything is handed back.
+- **What comes out.** The driver writes one folder (`/app/out`). The task's guard is
+  `roll-fetch pack` on that folder only, obeying the task's own token: once `run` has ended
+  the node sends it a presigned PUT for a key of the run's own under `code/runs/`, reads what
+  was put there by the hostile tree's rules (regular files of that folder, no link followed),
+  and deletes it. A run may hand back 64 MiB (twelve pictures and ten crops at their caps,
+  and what the pages said and served) in 64 entries (the driver writes about thirty files),
+  held by the guard's `--max-bytes` as a build's bundle is and again by the node: by the size
+  the object's own GET says, before a byte is read, and by bytes and entries as it unpacks.
+  More of either hands back nothing. The task is stopped when its results are read, at its
+  run's time, or by its own guard's deadline if the node is gone.
+- **The key** (`Store::browser_key`, `rpb_…`). Narrowest first:
+  - **one preview**: a MAC over the preview's id, how often it was rebuilt and whether its
+    code is the repo's own, with the store's signing key, as the service key is. Another
+    preview's key opens nothing, nor does one from before a rebuild, nor one made while the
+    preview was the repo's own once it's a fork's (or the other way round);
+  - **one run**: a random nonce of the run's own is in the key and under its MAC, and only
+    its hash is kept (`browser_runs`), until the run returns: finished, failed or given up,
+    the key opens nothing from that moment, whatever time it had left;
+  - **reads only**: it opens a `GET` or a `HEAD` and nothing else, unless the run signs in
+    first (`checks.login`, a trusted preview's only: a sign-in is a write), and then it says
+    so in what's signed;
+  - **minutes**: good for the task's start (5 minutes) and the run's own time (90 s and what
+    its pages add), 30 minutes at most. That's as long as the task's process may go on;
+    reading its results back needs no key;
+  - **never code held to roll's products**: none is made for a preview whose code may reach
+    only roll (`egress: "roll"`, or a fork's under `egress_forks: "roll"`, the default),
+    because a browser task has the internet and would run that code's pages with it. Such a
+    preview doesn't start on Fargate anyway; this holds whoever asks. Read again at every
+    request, so a project that closes its egress ends its runs' keys.
+- **At the gate** it's a cookie of each of the preview's services' hosts alone
+  (`roll_browser_<id>`, `HttpOnly`, so no page's script reads it; `__Host-` on HTTPS), and
+  only of hosts that come back to this gate as this preview (`Runtime::own_origins`): never a
+  host something else serves. The proxy takes it off every request, whatever the preview's
+  access, so the app never sees it. A request it lets in is checked as a visitor's cookie's
+  is (`Origin`, Fetch Metadata): another site's page loaded in the same browser, another
+  preview's included, makes none of this preview's requests with it. It signs nobody in: no
+  toolbar, no session, no recording. (The `__Host-` and `Secure` form is what the runtime
+  writes over HTTPS and what `shot.js` sets; real Chromium was run against plain HTTP only,
+  so that form is unverified in a browser until the first run on roll.sh.) A public preview needs no key and is given one all the
+  same (its access can change while a run is on). Its requests are lines of the preview's
+  request log, as a visitor's are, and its service is kept awake while the run goes.
+- **Not roll apps' services.** A project whose services run on roll apps gets its browser
+  only where one joins an instance's network: roll apps' hosts aren't behind this proxy, so
+  there the answer stays "no browser" (rolld's `Services::can`).
+- **What a run takes.** Chromium's run: the first page with its speed, accessibility (axe),
+  links, words and phone width, the project's other pages, widths, modes and states, its
+  OpenAPI document and endpoints, and the notes' crops. A page whose own code writes while it
+  loads (a `POST` from its script, a state's step that submits a form) gets the gate's answer
+  for that request and says so among its failed requests, unless the run signs in.
+- **What it doesn't yet** (a new item in `## Next`). The engine asks for none of these here
+  and the preview's activity says which the project wanted, once. What isn't taken holds no
+  change: a flow that wasn't replayed is no failed flow, and the review is of the pages taken:
+  - **flows**: a flow replays on a copy of the service and its data that's shut in on a
+    network with no route out, on a host no visitor reaches. Fargate closes no network
+    ("Roll-only egress on the fleet"), and the proxy has no way in to a copy;
+  - **`try`**: an agent's run answers within a minute, and a task's start alone (Fargate
+    pulls the image for every task) is longer than that. `POST …/try` is a 409 saying so;
+  - **the other browsers and Storybook's stories**: Firefox and WebKit run from an image
+    Docker builds on the node, and stories run in containers of their own side by side.
+- **Both ends say so.** A browser runs only when this node (`ROLL_CODE_FARGATE_BROWSER=1`) and
+  the preview template (the Docker label `sh.roll.fetch.browser = "1"` on its `fetch`
+  container) both say it can. rolld sees neither a template's `fetch` image nor what its
+  tasks can pull from a node, so the stack says so beside the image, as it does for kept
+  builds. With either missing, `Can::browser` is `No` and everything above "Checks on the
+  fleet" holds as it did: no screenshot asked for, said once, `visual_review: "required"`
+  refused at save and holding nothing.
+  - **Not read yet is no answer.** A node told to run a browser that hasn't read the template
+    (a start while ECS doesn't answer; the nodes of the rolling update that first sets
+    `PreviewsBrowser=true`) doesn't know whether one runs. It says `Unknown`, and roll's
+    runtime answers that as an error, never as "no" (a gap review, 2026-12-17: it said "no",
+    so a `required` visual review was let go of and heads were recorded as tried, until
+    something read the template). While it's unknown every rule holds
+    (`Engine::rules_held`), no screenshot is asked for, nothing is recorded as tried and
+    nothing says "no screenshots"; the preview's run is asked again after each pass.
+  - **Read until it's read**, with a wait that doubles from the poll's 2 s to a minute, by a
+    task of the node's own (nothing else reads the template where no preview starts), and
+    then again every 10 minutes, so a label the stack adds after a node read the template is
+    seen there too.
+- **Slots.** Beside a preview a run uses this node's CPUs, so Docker's runs take per-core
+  slots (`ROLL_PREVIEWS_SCREENSHOT_SLOTS`). A browser task costs the node only a wait of
+  minutes, so the fleet's runs take none of those: they have a pool of their own
+  (`ROLL_PREVIEWS_BROWSER_TASKS`, 4 by default, 1 to 32), and a project has one run in
+  flight at a time, waited for before the pool. A project whose page hangs holds one place,
+  never the pool, and no other project's required review waits behind it.
+- **Cost.** The task's time from its launch to its end, at the memory it ran at, is added to
+  the preview's runs in the unit Docker's browser time is (GiB-hours at the container rate):
+  a run of 3 minutes at 2 GiB counts as 6 GiB-minutes. Fargate bills the vCPU too; the rate
+  is one number for both runtimes today.
+- **Turning it on for roll.sh** is the operator's stack update, and nothing here does it:
+  1. deploy a node image built from a commit that has this (`ROLL_CODE_FARGATE_BROWSER` is
+     read by rolld; an older rolld ignores it);
+  2. update the stack with `PreviewsBrowser=true` and an `ImageTag` whose `fetch` image has
+     `roll-fetch pack` (any since kept builds). The parameter sets the template's label and
+     the nodes' setting together; it's `false` by default, so a stack update without it
+     changes nothing;
+  3. nothing in IAM or the network changes: the node already registers copies of the preview
+     template and signs URLs under `code/runs/`, and a task already has a public IP to pull
+     images and reach roll's proxy at the edge.
+  Checked against the image itself (2026-12-17, the tag's `linux/arm64` manifest, which the
+  fleet's templates run): its Chromium shell is at
+  `/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux-arm64/chrome-headless-shell`,
+  where amd64's is under `…-linux64`. The screenshot command named `-linux64` only, so on
+  the fleet the driver would have found no browser; it matches both now
+  (`runtime::SCREENSHOT_COMMAND`).
+
+  What isn't measured (no AWS account in the tests): how long a task takes to start with
+  the Playwright image (about 1 GB compressed, arm64) pulled for every run, and so what a
+  push costs. Measure it on the first runs (`previews: screenshot run in a browser task` in
+  rolld's log has `task_ms`); if the pull dominates, mirror the image to the stack's ECR
+  (`ROLL_PREVIEWS_SCREENSHOT_IMAGE` doesn't exist yet: the image is `runtime::SCREENSHOT_IMAGE`).
+
+`code-preview/tests/fargate.rs::a_previews_browser_is_a_task_whose_job_and_results_never_ride_in_run_task`,
+`::no_browser_runs_on_fargate_unless_the_node_and_the_template_both_say_so`,
+`::a_template_not_read_yet_is_no_answer_about_a_browser_and_is_read_again`,
+`roll-previews/tests/engine.rs::a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review_runs`,
+`::a_required_visual_review_holds_while_a_node_hasnt_read_whether_a_browser_runs`.
 
 ### Keys a preview never holds
 
@@ -8223,23 +8368,31 @@ own", "A service's disk"). Then the page a change is about: `@roll preview open 
 someone who can push, or a `Preview: /checkout` line in its description (a fork's only at an
 approved head), sets where the comment's link, `roll preview open` and the dashboard's Open land
 and the page a screenshot run takes first, a path on the preview's own address and nothing else
-("The page a change is about"). Then pull requests into another branch: a pull request whose base
+("The page a change is about").
+Then checks on the fleet: on Fargate a preview's screenshots, its pages'
+checks (accessibility, links, words, speed), its notes' crops and so its visual review come from a
+browser task of its own, which gets its job in its bundle, comes in through roll's proxy with a
+key for that one run (one preview, minutes, reads only unless the run signs in, never code held
+to roll, ended with the run) and hands its results back through a presigned PUT; on only when
+the stack's template and the node both say so, and a node that hasn't read the template yet
+gives no answer, so no rule is let go of meanwhile ("Checks on the fleet"). Then pull requests into another branch: a pull request whose base
 isn't the default branch (a stack's upper one, one into a release branch) is a change with its
 base branch kept, on GitHub and every other host, with its preview and comment; it's compared with
 its base branch's preview when the project has one and with main's otherwise, the comment saying
 which; roll never lands it (its host does), and retargeted, the same change follows ("Pull
 requests into another branch").
 
-1. **Checks on the fleet**: screenshots, the visual review, accessibility, flows, `try` and note
-   crops for a preview on roll.sh, from a browser task of its own beside the services', reaching
-   them through roll's proxy with the preview's key (Chromatic and Argos run each push in their own
-   cloud).
-2. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-3. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
+2. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
    only way out is roll's proxy and the endpoints for images and bundles, so `egress: "roll"` and
    approved forks run on roll.sh (the stack's change is the operator's).
+3. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
+   only ("Checks on the fleet"). Flows need their copy shut in and a way to it that isn't a
+   visitor's (after "Roll-only egress on the fleet"); `try` needs a browser that's up before it's
+   asked (a task kept for a working window, or an answer that's fetched later); Firefox, WebKit
+   and Storybook's stories need their image where a task can pull it.
 4. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
    branch from an outside provider's branch API (Neon's, by the project's own key in roll secrets),
    as Vercel's previews do through its integration; masks refused there, said so.

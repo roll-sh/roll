@@ -107,7 +107,14 @@ and a pass-through leaf whose bare name the restriction names.
   key counts by its `access` alone. Otherwise anyone who may make a key (a descriptor of
   `*` with a `query_string`) would stop every restricted writer of the cluster from mapping
   a field. A writer is refused for another reader's restriction as for its own. The roles'
-  and keys' records are read once for each state of them, not once a write.
+  and keys' records are read once for each state of them, not once a write, and a record
+  once for as long as it stays the same (`named::Sources`): a role put or a key made reads
+  that record again, and every other record keeps what was read from it. A record is the
+  same when it compares equal to the one its sources were read from, so a put, an update, a
+  delete, an invalidation and a restored state each read what they changed; expiry is
+  asked of the clock at every check. The lists of index names the records hold are kept
+  once each and matched once a check; one no record holds any more is emptied and its
+  number given to the next, so a role or a key put again and again leaves nothing behind.
 - **The one field a restricted writer's document maps.** A name every restriction uses only
   as a string of a `term` or `terms` is mapped **as the index's own dynamic rules map that
   string**: what an operator's first document carrying the restriction's value would have
@@ -419,7 +426,12 @@ dynamic template with a normalizer, date and numeric detection, each with the op
 first and with the writer first: one mapping, one answer); and
 `a_restriction_matches_nothing_on_a_field_it_cannot_read_as_written` (the shapes again, with
 the operator sending the first document, then the fail-closed rules one by one, by a search
-and by a k-NN search).
+and by a k-NN search); and
+`a_restriction_changed_since_the_last_check_is_the_one_the_next_check_reads` (the records
+are read once and kept, so each way a role or a key changes between two checks: a query
+naming another field, an entry or a descriptor more and less, a role made and deleted, a
+key invalidated; the next document of a restricted writer is refused for the field named
+now and maps the field named no more).
 
 Two tests keep the inventory from going stale without anyone reading it:
 

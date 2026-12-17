@@ -605,7 +605,7 @@ impl roll_previews::ports::Apps for RollApps {
     /// egress says `roll`. It runs no command of the project's and no browser: those are roll's
     /// runtime's, which [`Services`] answers for.
     async fn can(&self, _project: &str) -> anyhow::Result<roll_previews::ports::Can> {
-        Ok(roll_previews::ports::Can { runtime: "roll apps".into(), closed_egress: true, closed_jobs: false, browser: false })
+        Ok(roll_previews::ports::Can { runtime: "roll apps".into(), closed_egress: true, closed_jobs: false, browser: false, browser_beside: false })
     }
 
     /// What the preview's environments' egress proxies refused, each host once: `<host>`, or
@@ -1435,11 +1435,14 @@ impl roll_previews::ports::Apps for Services {
     /// `roll.toml` services, every project's commands (`seed`, `release`, `teardown`), and the
     /// browser beside a service, roll apps' instances included (`AppsShots` runs it through the
     /// runtime). A project whose services are roll apps' (its catalog) has their network closed
-    /// by roll apps instead. A catalog that can't be read is an error, never an answer.
+    /// by roll apps instead, and its instances get a browser only where one joins their network
+    /// (`AppsShots`): a browser that's a task of its own (docs/previews.md, "Checks on the fleet")
+    /// comes in through roll previews' own proxy, which roll apps' hosts aren't behind. A
+    /// catalog that can't be read is an error, never an answer.
     async fn can(&self, project: &str) -> anyhow::Result<roll_previews::ports::Can> {
         let runtime = self.runtime.can(project).await?;
         Ok(match self.apps.catalog(project).await? {
-            Some(c) if !c.is_empty() => roll_previews::ports::Can { closed_egress: self.apps.can(project).await?.closed_egress, ..runtime },
+            Some(c) if !c.is_empty() => can_on_apps(runtime, self.apps.can(project).await?.closed_egress),
             _ => runtime,
         })
     }
@@ -1547,8 +1550,31 @@ fn loopback(mut addr: std::net::SocketAddr) -> std::net::SocketAddr {
     addr
 }
 
+/// What a project whose services are roll apps' can keep, from what roll's runtime keeps here
+/// (`runtime`) and whether roll apps closes an environment's network: the commands stay the
+/// runtime's, and a browser only one that joins an instance's network.
+fn can_on_apps(runtime: roll_previews::ports::Can, closed_egress: bool) -> roll_previews::ports::Can {
+    roll_previews::ports::Can { closed_egress, browser: runtime.browser_beside, ..runtime }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A project on roll apps gets a browser only where roll's runtime runs one inside an
+    /// instance's network (Docker). Where the runtime's browser is a task of its own (Fargate:
+    /// docs/previews.md, "Checks on the fleet") it comes in through roll previews' proxy, which
+    /// roll apps' hosts aren't behind: the answer stays "no browser", so no screenshot is asked
+    /// for and a required visual review is refused. Its network is roll apps' to close.
+    #[test]
+    fn a_roll_apps_project_gets_a_browser_only_beside_its_instances() {
+        use roll_previews::ports::Can;
+        let apart = Can::of("fargate", code_preview::Can { browser: code_preview::Browser::Apart, ..code_preview::Can::NOTHING });
+        assert!(apart.browser && !apart.browser_beside, "roll's own services get the task");
+        let on_apps = super::can_on_apps(apart, true);
+        assert!(!on_apps.browser && on_apps.closed_egress && !on_apps.closed_jobs, "{on_apps:?}");
+        let beside = super::can_on_apps(Can::of("docker", code_preview::Can::ALL), false);
+        assert!(beside.browser && beside.browser_beside && !beside.closed_egress && beside.closed_jobs, "{beside:?}");
+    }
+
     /// Only roll apps' 409 `name_taken` is a view taken (the run fails saying so); its other 409s
     /// (`limit_reached`, `image_gone`, a runtime that can't shut a view in) fall back to own data.
     #[test]

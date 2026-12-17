@@ -1509,7 +1509,17 @@ impl Secrets {
         let urls = ca_urls(&self.public_api, id, ca.generation);
         let (params, names) = match subject {
             Subject::Names(names) => (leaf(ca.end, &names, minutes, urls)?, names),
-            Subject::Device(identifier, _) => (device_leaf(ca.end, identifier, minutes, urls), vec![format!("permanent-identifier:{identifier}")]),
+            Subject::Device(identifier, via) => {
+                let mut params = device_leaf(ca.end, identifier, minutes, urls);
+                // Never past its place on the inventory, to the millisecond: the write that issues
+                // checks that place still lasts as long.
+                if let DeviceVia::Inventory(Some(until)) = via
+                    && let Ok(end) = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(until) * 1_000_000)
+                {
+                    params.not_after = params.not_after.min(end);
+                }
+                (params, vec![format!("permanent-identifier:{identifier}")])
+            }
         };
         let not_after = (params.not_after.unix_timestamp_nanos() / 1_000_000) as i64;
         let serial = hex(&serial_of(&params));

@@ -1,9 +1,9 @@
 //! What reads an environment as people (docs/secrets.md, "Approved reveals", "Reviewing lasting
 //! access"): every registration that reads it later as its maker, where that maker is a person or a
-//! token of theirs. Syncs, workload identities whose rule reveals there (with who may log in as
-//! each), keys bound to hosts, folders shared with other projects, the project's gateways, and its
-//! backup schedule. Each is listed with the lasting approval it was made under, or none: made
-//! before approved reveals were turned on there, or while they were off. Turning the protection on
+//! token of theirs. Syncs, workload identities whose rule reveals there or that log a gateway in
+//! (with who may log in as each), keys bound to hosts, folders shared with other projects, the
+//! project's gateways, and its backup schedule. Each is listed with the lasting approval it was
+//! made under, or none: made before approved reveals were turned on there, or while they were off. Turning the protection on
 //! revokes nothing (but pauses a person's backup schedule), so this list is what its approvers
 //! review. They act on a row through that registration's own route (pause a sync, disable an
 //! identity, unbind a key, unshare a folder, remove a gateway, stop the backups), audited as
@@ -103,9 +103,9 @@ pub struct LastingAccess {
     pub active: bool,
 }
 
-/// A sync's id, kind, folder, keys, stored target, when and by whom it was made, and when it was
-/// paused.
-type SyncRow = (String, String, String, Option<String>, String, i64, String, Option<i64>);
+/// A sync's id, kind, folder, keys, stored target, its sealed URLs, when and by whom it was made,
+/// and when it was paused.
+type SyncRow = (String, String, String, Option<String>, String, Option<Vec<u8>>, i64, String, Option<i64>);
 
 /// A row before its maker is known to be a person.
 struct Found {
@@ -126,7 +126,7 @@ impl Secrets {
         if !caller.grants.sees(project) {
             return Err(Error::NotFound(format!("no project {project}")));
         }
-        self.project(project)?;
+        let dek = self.project(project)?;
         if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
             return Err(Error::NotFound(format!("no environment {slug}")));
         }
@@ -134,7 +134,7 @@ impl Secrets {
             let env = envs::by_slug(c, project, slug)?;
             let approvals: HashMap<(String, String), String> =
                 c.query("SELECT registration, registration_id, request_id FROM lasting_approvals WHERE env_id = ?", [&env.id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?.into_iter().collect();
-            Ok::<_, Error>((self.found(c, &env)?, approvals))
+            Ok::<_, Error>((self.found(c, &env, &dek)?, approvals))
         })?;
         let mut makers: HashMap<String, Option<String>> = HashMap::new();
         let mut out = vec![];
@@ -155,25 +155,32 @@ impl Secrets {
     }
 
     /// Every registration that reads `env` as its maker, whoever that is.
-    fn found(&self, c: &Conn<'_>, env: &envs::EnvRow) -> Result<Vec<Found>> {
+    fn found(&self, c: &Conn<'_>, env: &envs::EnvRow, dek: &crate::crypto::Dek) -> Result<Vec<Found>> {
         let slug = env.slug.as_str();
         let mut out = vec![];
         let syncs: Vec<SyncRow> = c.query(
-            "SELECT id, kind, path, keys, target, created_at, created_by, paused_at FROM syncs WHERE env_id = ? ORDER BY created_at DESC LIMIT ?",
+            "SELECT id, kind, path, keys, target, urls, created_at, created_by, paused_at FROM syncs WHERE env_id = ? ORDER BY created_at DESC LIMIT ?",
             params![env.id, LIST_MAX],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
         )?;
-        for (id, kind, path, keys, target, made_at, by, paused_at) in syncs {
+        for (id, kind, path, keys, target, urls, made_at, by, paused_at) in syncs {
             let keys: Option<Vec<String>> = keys.map(|k| from_json(&k));
-            let target: serde_json::Value = serde_json::from_str(&target).unwrap_or_default();
+            // Its URLs opened as the sync's own routes do: `bound` digests the target as made, as
+            // the request that made it did.
+            let mut target: serde_json::Value = serde_json::from_str(&target).unwrap_or_default();
+            if let Some(sealed) = &urls {
+                crate::syncs::open_urls_into(dek, &env.project_id, &id, sealed, &mut target)?;
+            }
             out.push(Found { lasting: self.sync_lasting_of(&kind, slug, &path, &keys, &target)?, id, by, made_at, active: paused_at.is_none(), approval: None });
         }
         for (i, jwks) in crate::identities::of_project(c, &env.project_id, LIST_MAX)? {
             let here = i.environments.as_ref().is_none_or(|e| e.iter().any(|e| e == slug));
-            if !here || !i.actions.contains(&Action::Reveal) || i.gateway.is_some() {
-                continue;
-            }
-            let lasting = crate::caller::identity_definition(&i.name, slug, &i.paths, &i.actions, i.trust(jwks.as_deref()));
+            let lasting = match &i.gateway {
+                // It logs its gateway in, which relays every environment.
+                Some(g) => crate::caller::gateway_identity_definition(&i.name, slug, g, i.trust(jwks.as_deref())),
+                None if here && i.actions.contains(&Action::Reveal) => crate::caller::identity_definition(&i.name, slug, &i.paths, &i.actions, i.trust(jwks.as_deref())),
+                None => continue,
+            };
             out.push(Found { lasting, id: i.id, by: i.created_by, made_at: i.created_at, active: i.disabled_at.is_none(), approval: None });
         }
         let hosts: Vec<(String, String, String, String, String, i64)> = c.query(

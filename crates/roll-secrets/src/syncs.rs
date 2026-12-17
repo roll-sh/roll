@@ -423,7 +423,8 @@ fn sync_lasting(ring: &crate::Keyring, t: &dyn SyncTarget, environment: &str, pa
 }
 
 impl Secrets {
-    /// A stored sync as lasting access (`lasting.rs`), from its target as stored (URLs by host).
+    /// A stored sync as lasting access (`lasting.rs`), from its target with its URLs opened (shown by
+    /// host, bound whole).
     pub(crate) fn sync_lasting_of(&self, kind: &str, environment: &str, path: &str, keys: &Option<Vec<String>>, target: &Json) -> Result<crate::reveal_requests::Lasting> {
         let ring = self.keys()?;
         Ok(match self.syncs.get(kind) {
@@ -767,6 +768,17 @@ pub(crate) fn urls_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:sync-urls:{project}:{id}")
 }
 
+/// Sync `id`'s sealed URLs (`syncs.urls`), opened into its stored `target`: the target as made.
+pub(crate) fn open_urls_into(dek: &crate::crypto::Dek, project: &str, id: &str, sealed: &[u8], target: &mut Json) -> Result<()> {
+    let opened: BTreeMap<String, String> = serde_json::from_str(dek.open(&urls_aad(project, id), sealed)?.expose()).unwrap_or_default();
+    if let Some(o) = target.as_object_mut() {
+        for (k, u) in opened {
+            o.insert(k, Json::String(u));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a target's URL is shown by host only (`mask_target`): a token's backup restores it so.
 fn is_masked(u: &str) -> bool {
     u.ends_with("/…")
@@ -1102,14 +1114,7 @@ impl Secrets {
         let urls: Option<Vec<u8>> = self.db.read(|c| c.query_row("SELECT urls FROM syncs WHERE id = ?", [&r.info.id], |x| x.get(0)).optional())?.flatten();
         let dek = self.project(&r.project)?;
         match urls {
-            Some(ct) => {
-                let opened: BTreeMap<String, String> = serde_json::from_str(dek.open(&urls_aad(&r.project, &r.info.id), &ct)?.expose()).unwrap_or_default();
-                if let Some(o) = r.info.target.as_object_mut() {
-                    for (k, u) in opened {
-                        o.insert(k, Json::String(u));
-                    }
-                }
-            }
+            Some(ct) => open_urls_into(&dek, &r.project, &r.info.id, &ct, &mut r.info.target)?,
             None => {
                 let mut stored = r.info.target.clone();
                 let urls = take_urls(&mut stored);
