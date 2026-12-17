@@ -1243,8 +1243,9 @@ fn is_local(origin: &HeaderValue) -> bool {
 }
 
 /// Response headers the dashboard may read besides the CORS-safelisted ones (with credentials
-/// allowed, `*` isn't an option).
-const EXPOSED: [&str; 10] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "x-roll-next-after", "mcp-session-id", "x-request-id"];
+/// allowed, `*` isn't an option). `x-roll-seq` is read-your-writes across regions: a browser client
+/// sends it back as `x-roll-min-seq` (a request header, allowed as every one is).
+const EXPOSED: [&str; 11] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "x-roll-next-after", "mcp-session-id", "x-request-id", "x-roll-seq"];
 
 /// One CORS policy for every control-plane API: these origins, any method and request header,
 /// with credentials (the session cookie, docs/accounts.md).

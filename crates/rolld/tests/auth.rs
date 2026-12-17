@@ -825,12 +825,13 @@ async fn every_control_plane_route_needs_the_operator_token() {
         http.request(reqwest::Method::OPTIONS, format!("{api}/v1/projects"))
             .header("origin", origin)
             .header("access-control-request-method", "POST")
-            .header("access-control-request-headers", "authorization,content-type")
+            .header("access-control-request-headers", "authorization,content-type,x-roll-min-seq")
             .send()
     };
     let ok = preflight(DASHBOARD).await.unwrap();
     assert_eq!(ok.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap()), Some(DASHBOARD));
-    assert!(ok.headers()["access-control-allow-headers"].to_str().unwrap().contains("authorization"));
+    let allowed = ok.headers()["access-control-allow-headers"].to_str().unwrap();
+    assert!(allowed.contains("authorization") && allowed.contains("x-roll-min-seq"), "{allowed}");
     let foreign = preflight("https://evil.example").await.unwrap();
     assert!(foreign.headers().get("access-control-allow-origin").is_none(), "a foreign origin gets no CORS grant");
     // MCP's server card and the AI Catalog are any origin's (their own CORS, a conditional GET's
@@ -853,6 +854,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
     let missing = http.get(format!("{api}/v1/no-such-route")).header("origin", DASHBOARD).bearer_auth(TOKEN).send().await.unwrap();
     assert_eq!(missing.status(), 404);
     assert_eq!(missing.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap()), Some(DASHBOARD), "an unrouted path's 404 carries CORS");
+    // A browser client reads a write's `X-Roll-Seq` to send it back (read-your-writes across regions).
+    assert!(missing.headers().get("access-control-expose-headers").is_some_and(|v| v.to_str().unwrap().contains("x-roll-seq")), "{:?}", missing.headers());
 }
 
 /// Invite `email` with the operator's token and sign in by email code (from the outbox): the

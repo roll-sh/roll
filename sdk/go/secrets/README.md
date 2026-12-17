@@ -86,5 +86,9 @@ makes a P-256 one (`roll-seal-v2-p256`), which a FIPS build of rolld needs (it r
 `Open` opens either box, each only with a key of its curve (docs/secrets.md, "Sealed boxes"). A
 saved P-256 key comes back with `ecdh.P256().NewPrivateKey`.
 
+Across regions, a client reads its own writes: it keeps the newest `X-Roll-Seq` an answer carried
+and sends it back as `X-Roll-Min-Seq`, so a read region never answers older than what this client
+wrote or read (docs/secrets/multi-region.md, 4.8).
+
 Tests: `go test -race ./...` here (CI's `sdk-go` job), or without Go installed:
 `docker run --rm -v "$PWD":/src -w /src golang:1.24-bookworm go test -race ./...`.
