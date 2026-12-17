@@ -3004,6 +3004,7 @@ static ROWS: &[Row] = &[
     // (`refuses_without_person`).
     row("POST", "/v1/code/changes/{id}/comments", "code", M, one(PG, "change")).refuses_without_person(person_only::COMMENTS),
     row("POST", "/v1/code/work/{id}/comments", "code", M, one(PG, "work")).refuses_without_person(person_only::COMMENTS),
+    row("POST", "/v1/code/repos/{owner}/{repo}/attachments", "code", M, one(REPO, "repo")).refuses_without_person(person_only::PICTURES),
     row("PUT", "/v1/code/changes/{id}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
     row("DELETE", "/v1/code/changes/{id}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
     row("PUT", "/v1/code/changes/{id}/comments/{cid}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
