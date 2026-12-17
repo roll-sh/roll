@@ -20049,6 +20049,9 @@ struct Render<'r> {
     /// A nested loop's inner Materialize about to be shown: the outer rows, each a rescan
     /// of it (its input read once).
     mat_loops: Option<u64>,
+    /// A Parallel Hash Join's inner side about to be shown: whether a participant read its
+    /// outer side, probing a batch of the shared table (`children_of`).
+    probed: bool,
     /// The hash join settings (a Hash's batches).
     jg: super::joins::JoinGucs,
     /// track_io_timing: buffer usage comes with its I/O times.
@@ -20123,9 +20126,18 @@ impl Render<'_> {
             if inner {
                 self.procs = 1;
             }
+            // (A Parallel Hash's memory is measured as a participant leaves a batch it probed,
+            // ExecHashTableDetachBatch: an empty table that ExecHashJoin's parallel branch quits
+            // on without its outer side, not filling it, measured none.)
+            if n.node_type == "Hash Join" && n.parallel_aware && i == n.initplans.len() + 1 {
+                self.probed = n.children.first().is_none_or(|o| {
+                    (o.key.is_none() && o.counted_at.is_none()) || self.stats(o.counted_at).or_else(|| self.stats(o.key)).is_some()
+                });
+            }
             f(self, c);
             self.procs = procs;
             self.mat_loops = None;
+            self.probed = true;
         }
     }
 
@@ -20619,6 +20631,7 @@ impl Render<'_> {
                             .map(|b| crate::exec::hashjoin::parallel_memory_kb(b, nb, nb0 as u64, nbatch, builders))
                     });
                     let kb = tuples.unwrap_or_else(|| self.memory_kb(n, 9));
+                    let kb = if n.parallel_aware && !self.probed { 0 } else { kb };
                     (nb, nb0 as u64, nbatch, nbatch0 as u64, kb)
                     };
                     if text {
@@ -23162,6 +23175,7 @@ pub fn explain(
         w: Writer::new(o.format),
         procs: 1,
         mat_loops: None,
+        probed: true,
         leader: crate::sql::paths::parallel::ParCfg::read(ctx).leader,
         jg: super::joins::JoinGucs::read(ctx),
         io_timing: ctx.sess.settings.borrow().get_raw("track_io_timing").is_some_and(|v| v == "on" || v == "true"),
