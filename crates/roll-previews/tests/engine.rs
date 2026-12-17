@@ -2894,8 +2894,11 @@ async fn the_page_a_change_is_about_is_taken_first() {
     image::RgbaImage::new(4, 4).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
     *e.apps.shot.lock() = Some(png);
     e.code.open(ChangeInfo { description_page: Some("/checkout".into()), ..change("chg_pg", 6) });
+    // A fork's, at an approved head: its own run's first page, never one of main's.
+    e.code.open(ChangeInfo { trusted: false, approved: true, description_page: Some("/forks-own".into()), ..change("chg_fk", 7) });
     e.engine.pass().await.unwrap();
     let id = e.engine.store.row_by_change("chg_pg").unwrap().unwrap().id;
+    let fork = e.engine.store.row_by_change("chg_fk").unwrap().unwrap().id;
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.is_baseline()).expect("main's preview").id;
     let asked = |of: &str| e.apps.asked_pages.lock().iter().rev().find(|(pv, _)| pv == of).map(|(_, pages)| pages.clone());
     let listed = || e.engine.store.preview(&id).unwrap().pages.into_iter().map(|p| p.path).collect::<Vec<_>>();
@@ -2917,6 +2920,8 @@ async fn the_page_a_change_is_about_is_taken_first() {
     e.code.edit("chg_pg", |c| c.head = "cs_6b".into());
     passes_until(&e, "the next head's run", || e.engine.store.preview(&id).unwrap().screenshot_at.is_some() && e.apps.asked_pages.lock().iter().filter(|(pv, _)| *pv == id).count() == runs + 2).await;
     assert_eq!(asked(&id).unwrap()[0], "/pricing");
+    assert_eq!(asked(&fork).unwrap()[0], "/forks-own");
+    assert!(e.apps.asked_pages.lock().iter().all(|(pv, pages)| *pv != base || !pages.contains(&"/forks-own".to_string())), "which of main's pages are pictured isn't a fork's to choose");
 }
 
 /// A Storybook another service serves (`checks.storybook`): its stories are pages of their own

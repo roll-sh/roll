@@ -32,6 +32,11 @@ pub fn check(raw: &str) -> Result<Option<String>, String> {
 /// that has exactly one (`Preview: /checkout`; the key in any case), outside code. Not checked:
 /// [`check`] says whether it's a page. `None`: no such line.
 pub fn in_description(body: &str) -> Option<String> {
+    // Most descriptions have no such line: none is parsed for its code then.
+    let key = |line: &str| line.trim().get(..8).is_some_and(|k| k.eq_ignore_ascii_case("preview:"));
+    if !body.lines().any(key) {
+        return None;
+    }
     code_review::commands::without_code(body).lines().find_map(|line| {
         let line = line.trim();
         let rest = line.get(..8).filter(|k| k.eq_ignore_ascii_case("preview:")).map(|_| line[8..].trim())?;

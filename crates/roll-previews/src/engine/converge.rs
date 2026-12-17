@@ -1453,6 +1453,8 @@ impl Engine {
     /// The first service's screenshot at `r`'s head: `true` when one was kept. Not taken (a
     /// backend that can't, a failure) is remembered for the head, and the last one taken stays.
     pub(super) async fn take_screenshot(&self, r: &Row) -> bool {
+        // A page said since the last run asked for this one: asked for now, whatever comes of it.
+        let _ = self.store.set_runtime_fact::<String>(&r.id, super::PAGE_RETAKE, None);
         // The first service that answers: a worker has no page.
         let Ok(Some(first)) = self.store.web_services(&r.id).map(|v| v.into_iter().next()) else { return false };
         // Where no browser runs beside a preview nothing is asked for: said, then remembered for
@@ -1524,9 +1526,8 @@ impl Engine {
         // The first service's own pages go in its run; another service's in a run of its own.
         let mine = |svc: Option<&str>| svc.is_none_or(|s| s == first.name);
         // The page the change is about leads them all, listed or not: taken first, so a run's ten
-        // never leave it out. Asked for at this head from here on, whatever comes of the run.
+        // never leave it out.
         let about = self.store.page(&r.id).ok().and_then(|(page, _)| page);
-        let _ = self.store.set_runtime_fact::<String>(&r.id, super::PAGE_RETAKE, None);
         if let Some(page) = &about {
             let listed = entries.iter().position(|e| crate::page::is(e, page, Some(&first.name)));
             let entry = listed.map_or_else(|| page.clone(), |i| entries.remove(i));
@@ -1971,11 +1972,13 @@ impl Engine {
 
     /// The pages the project's open changes are about (`page.rs`), at most
     /// [`crate::settings::MAX_PAGES`]: what main's preview takes beside its own, so each change's
-    /// page has main's to be compared with.
+    /// page has main's to be compared with. Never the page of a change from outside the repo,
+    /// approved or not: main's preview is signed in (`checks.login`) on the project's own data,
+    /// and which of its pages are pictured isn't a fork's to choose.
     pub(super) fn pages_wanted(&self, base: &Row) -> Vec<String> {
         let Ok(rows) = self.store.rows(Some(&base.project_id)) else { return Vec::new() };
         let mut want = std::collections::BTreeSet::new();
-        for r in rows.iter().filter(|x| x.change_id.is_some() && x.desired == Desired::Active && (x.repo == base.repo || base.is_baseline())) {
+        for r in rows.iter().filter(|x| x.change_id.is_some() && x.trusted && x.desired == Desired::Active && (x.repo == base.repo || base.is_baseline())) {
             if let Ok((Some(page), _)) = self.store.page(&r.id) {
                 want.insert(page);
             }

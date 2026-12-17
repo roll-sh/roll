@@ -302,7 +302,9 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
       itself (its speed, accessibility and links). It leads the other pages in the record's
       `pages`, the comment and the visual review.
     - Main's preview takes the pages its open changes are about beside its own (asked once a
-      head), so the change's page has main's to be compared with and reviewed against.
+      head), so the change's page has main's to be compared with and reviewed against. Never a
+      fork's page, approved or not: main's preview is signed in (`checks.login`) on the project's
+      data, and which of its pages are pictured isn't a fork's to choose.
     - A page said in a comment or with `page` takes the screenshots once more at the same head,
       with that page first. A description's line reaches the screenshots at the change's next
       run (its first, when the line is there from the start): an edit of a description starts no
