@@ -3410,6 +3410,11 @@ struct ScanNode {
 #[doc(hidden)]
 pub static INDEX_RESCANS: crate::counter::Counter = crate::counter::Counter::new();
 
+/// Sequential scans that made their rows of the columns a projection above reads alone
+/// (`ScanNode::project_columns`; tests: that the path ran).
+#[doc(hidden)]
+pub static SEQ_PROJECTED: crate::counter::Counter = crate::counter::Counter::new();
+
 /// Unique keys' scans read by their probe (`ScanNode::point_probe`), for tests.
 #[doc(hidden)]
 pub static POINT_PICKS: crate::counter::Counter = crate::counter::Counter::new();
@@ -8024,6 +8029,11 @@ impl Node for ScanNode {
         if self.par_tried || self.emitted > 0 || self.sorted.is_some() || self.streamed || self.plan.limit.is_some() {
             return Ok(None);
         }
+        // (A sequential scan asked for its rows of some columns one at a time,
+        // `project_columns`: it makes them so, and nothing is computed below it.)
+        if self.proj.is_some() && !self.secondary {
+            return Ok(None);
+        }
         // (Rows asked for whole, `Computed::whole`: a sequential scan's.)
         if c.whole && (self.secondary || self.keys.is_some() || self.point) {
             return Ok(None);
@@ -8171,10 +8181,17 @@ impl Node for ScanNode {
     }
 
     /// (A serial or parallel index scan by its entries checking no filter on the rows it
-    /// makes, nor locking them: they are only read.)
+    /// makes, nor locking them: they are only read. And a sequential scan with no filter,
+    /// read a row at a time (`seq_plan`; no filter is `implied` for it, that being an index
+    /// range's doing, and one it had would read the stored row before `emit` makes it,
+    /// `lazy_row`): the projection above made a second row of each and dropped the scan's,
+    /// 607 instructions of the 2,176 a row of four columns read for one, by an exact count.
+    /// A reader of every row has the scan's chunks give it the columns instead,
+    /// `chunks_for_whole`.)
     fn project_columns(&mut self, cols: &[u32], ctx: &ExecCtx) -> bool {
         let p = &self.plan;
-        if !self.secondary
+        let seq = self.seq_plan();
+        if !(self.secondary || seq)
             || (p.filter.is_some() && !self.implied)
             || self.emitted > 0
             || self.par_tried
@@ -8192,8 +8209,19 @@ impl Node for ScanNode {
         {
             return false;
         }
+        if seq {
+            SEQ_PROJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.proj = Some(cols.into());
         true
+    }
+
+    /// (A sequential scan: a projection whose every row is read asks its chunks for the
+    /// columns, `Computed::whole` with `proj`, before it asks for rows made of them. One
+    /// with a filter too: its chunks apply the filter, and `project_columns` would say no
+    /// to it anyway.)
+    fn chunks_for_whole(&self) -> bool {
+        self.seq_plan()
     }
 
     /// (A btree or hash index scan `rescan_index` starts over, of a table `open_scan` would
@@ -8627,6 +8655,14 @@ impl ScanNode {
             && matches!(p.access, Access::Index { only: false, .. })
             && !predicate_locked(&p.table, ctx)
             && !p.table.columns.iter().any(|c| c.virtual_gen)
+    }
+
+    /// A sequential scan by its plan: the table's rows in its heap's order, no index.
+    /// (`Access::Unplanned` with no index is the binder's sequential scan, as
+    /// `start_parallel` and `each_stored` read it. Fixed when the node is made.)
+    fn seq_plan(&self) -> bool {
+        let p = &self.plan;
+        matches!(p.access, Access::Seq | Access::Unplanned) && p.index.is_none()
     }
 
     /// Without a projection above (`proj`), whether the scan's rows are its table's rows
