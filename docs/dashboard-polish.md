@@ -2869,7 +2869,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   same words in the default branch's commit messages and in every pull request's and issue's title,
   whatever its state, each its list's own search.
 
-## The editor highlights the text (#EDITHL)
+## The editor highlights the text (#2920)
 
 - The browser's file editor colours its text as the file page does (shiki, loaded when first
   needed): the colours are drawn behind the textarea, moved with its scroll, a moment after the
