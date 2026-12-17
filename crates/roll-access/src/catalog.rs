@@ -2326,6 +2326,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    // What reads an environment as people, with the lasting approval each was made under: its
+    // standing admins' review, who decide its reveal requests (names and hosts, never a value).
+    row("GET", "/v1/secrets/projects/{project}/environments/{env}/lasting-access", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/approve", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("approving a reveal request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/deny", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("denying a reveal request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some

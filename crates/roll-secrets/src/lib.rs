@@ -85,6 +85,7 @@ pub mod notifications;
 mod purge;
 mod requests;
 pub mod reveal_requests;
+pub mod lasting;
 mod required;
 mod shares;
 pub mod value_requests;
@@ -695,6 +696,8 @@ impl Secrets {
         db.add_column("reveal_requests", "kind", "TEXT")?;
         db.add_column("reveal_requests", "lasting", "TEXT")?;
         db.add_column("reveal_requests", "digest", "TEXT")?;
+        // The lasting approval each registration was made under (lasting.rs).
+        db.ensure_schema(lasting::SCHEMA)?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;

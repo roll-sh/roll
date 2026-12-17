@@ -11,7 +11,7 @@ import { checkRows } from "@/lib/ci";
 import { ChangeChecks } from "./ci-runs";
 import { canWrite, isAdmin, landSummary, landVerb } from "@/lib/queue";
 import { canManageRepo } from "@/lib/code-perms";
-import { carryDrafts } from "@/lib/draft-carry";
+import { CARRY_MAX_BYTES, carryDrafts, type Read, type RevisionAt } from "@/lib/draft-carry";
 import { addDraft, draftFor, emptyPending, removeDraft, reviewHeadline, reviewPayload, updateDraft, type LineSelection } from "@/lib/review";
 import { CodeShell } from "./shell";
 import { MuteToggle } from "./mute-toggle";
@@ -250,28 +250,44 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
   // A pending review written on an older revision: its line comments move to where their lines
   // are now (or are kept as outdated), as threads do, once both heads' files can be read.
-  const draftsFrom = pending.revision;
   const draftsTo = change?.revision;
-  const draftsHead = change?.head;
   const draftsRepo = repo?.full_name;
   useEffect(() => {
-    if (!draftsRepo || !draftsHead || draftsTo == null || draftsFrom === draftsTo || !pending.comments.some((d) => !d.outdated)) return;
-    const from = revisions.find((r) => r.revision === draftsFrom)?.head;
-    if (!from) return;
+    if (!draftsRepo || draftsTo == null) return;
+    if (!pending.comments.some((d) => !d.outdated && (d.revision ?? pending.revision) < draftsTo)) return;
     let alive = true;
     const was = pending;
-    const read = async (rev: string, path: string) => {
-      const b = await codeApi.blob(draftsRepo, rev, path).catch(() => null);
+    const at: RevisionAt = (n) => {
+      const r = revisions.find((x) => x.revision === n);
+      return r ? { head: r.head, base: r.base } : null;
+    };
+    // Sized before it's read (a comment on a huge file never downloads it); an error that isn't
+    // "not there" stops the pass, marking nothing.
+    const read: Read = async (rev, path, text) => {
+      const head = await codeApi.blobHead(draftsRepo, rev, path);
+      if (!head) return null;
+      if (!text) return "";
+      if (head.size > CARRY_MAX_BYTES) return "big";
+      const b = await codeApi.blob(draftsRepo, rev, path);
       return b ? new TextDecoder().decode(b.bytes) : null;
     };
-    void carryDrafts(was, draftsTo, from, draftsHead, read).then((next) => {
-      // Comments written meanwhile wait for the next pass (this one read the drafts as they were).
-      if (alive) setPending((p) => (p.revision === was.revision && p.comments === was.comments ? { ...next, body: p.body } : p));
-    });
+    carryDrafts(was, draftsTo, at, read).then(
+      ({ pending: next, done }) => {
+        if (!alive) return;
+        // Comments written meanwhile wait for the next pass (this one read the drafts as they were).
+        setPending((p) => (p.comments === was.comments ? { ...next, body: p.body } : p));
+        // A revision the list hasn't read yet: its older page, then another pass; none left to
+        // read, the comments it holds can't be placed (outdated, never sent at stale lines).
+        if (!done && more) more();
+        else if (!done)
+          setPending((p) => ({ ...p, revision: draftsTo, comments: p.comments.map((d) => (!d.outdated && (d.revision ?? p.revision) < draftsTo && !at(d.revision ?? p.revision) ? { ...d, outdated: true } : d)) }));
+      },
+      () => {},
+    );
     return () => {
       alive = false;
     };
-  }, [draftsRepo, draftsHead, draftsTo, draftsFrom, revisions, pending.comments]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [draftsRepo, draftsTo, revisions, pending.comments]); // eslint-disable-line react-hooks/exhaustive-deps
   // Another pull request (the same page, a link followed) starts on all its changes.
   const changeKey = change?.id;
   useEffect(() => setSince(false), [changeKey]);
@@ -389,7 +405,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                       hasPending={pending.comments.length > 0}
                       onCancel={() => setSelection(null)}
                       onAdd={(body) => {
-                        setPending((p) => addDraft(p.comments.length || p.body.trim() ? p : emptyPending(c.id, c.revision), draftFor(sel, body)));
+                        setPending((p) => addDraft(p.comments.length || p.body.trim() ? p : emptyPending(c.id, c.revision), { ...draftFor(sel, body), revision: c.revision }));
                         setSelection(null);
                       }}
                       onPostNow={async (body) => {
