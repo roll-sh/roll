@@ -873,6 +873,10 @@ async fn bots_are_made_changed_and_deleted() {
     e.ok(&["code", "create", "acme/web"]).await;
     assert!(e.ok(&["code", "bot", "list", "acme"]).await.contains("no bots"));
 
+    let auto = e.json(&["code", "bot", "create", "acme/auto"]).await;
+    assert_eq!(auto["access_mode"], "full");
+    e.ok(&["code", "bot", "delete", "acme/auto"]).await;
+
     // Its instructions from stdin; write access unless `:read`.
     let out = e.run(&["code", "bot", "create", "acme/rev", "--role", "Reviews changes", "--repo", "acme/web", "--instructions-file", "-"], Some("Be brief.")).await;
     assert!(out.status.success(), "{}", stderr(&out));
@@ -886,6 +890,11 @@ async fn bots_are_made_changed_and_deleted() {
     let edited = e.json(&["code", "bot", "edit", "acme/rev", "--handle", "reviewer", "--members-only", "--repo", "acme/web:read"]).await;
     assert_eq!((edited["bot"]["handle"].as_str(), edited["bot"]["visibility"].as_str()), (Some("reviewer"), Some("members")), "{edited}");
     assert_eq!(edited["access"], json!([{ "repo": "acme/web", "level": "read" }]));
+    assert_eq!(edited["bot"]["access_mode"], "selected");
+    assert_eq!(e.json(&["code", "bot", "edit", "acme/reviewer", "--no-repos"]).await["access"], json!([]));
+    let full = e.json(&["code", "bot", "edit", "acme/reviewer", "--full-access"]).await;
+    assert_eq!(full["bot"]["access_mode"], "full");
+    assert_eq!(full["access"], shown["access"]);
     assert!(e.fails(&["code", "bot", "show", "acme/rev"], 1).await.contains("not found"));
     assert!(e.fails(&["code", "bot", "create", "acme/bad-"], 1).await.contains("handle"));
     assert!(e.fails(&["code", "bot", "edit", "acme/reviewer"], 1).await.contains("nothing to change"));

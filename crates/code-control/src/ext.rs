@@ -332,6 +332,21 @@ pub struct PushScan {
     pub r#ref: String,
 }
 
+/// roll previews' way in for a check that runs on its change's preview (`preview = true` in
+/// `roll.toml`; docs/previews.md, "Your own tests on the preview"). Where the preview stands and
+/// answers is the change's own record ([`crate::model::PreviewEnvironment`], which roll previews
+/// reports); this is only its key, which the caller puts in the job's environment and nowhere
+/// else (no records, no logs, masked in its output).
+pub trait PreviewKeys: Send + Sync {
+    /// A key that opens preview `preview` (`pv_…`), and nothing else, to one run of a check: good
+    /// for `ttl` at most, or until [`PreviewKeys::end`]. `None`: the preview runs code from
+    /// outside the repo, which never gets one (whatever the caller says of its tree), or it's
+    /// gone.
+    fn mint(&self, preview: &str, ttl: std::time::Duration) -> anyhow::Result<Option<String>>;
+    /// The run is over, however it ended: its key opens nothing from now on.
+    fn end(&self, key: &str);
+}
+
 /// An environment's secrets from roll secrets (docs/secrets.md, "Consumption"). Values come back
 /// resolved; the caller puts them in a process's environment and nowhere else (no records, no
 /// logs). Every read is in the project's audit log as `consumer`.
