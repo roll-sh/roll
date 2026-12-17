@@ -166,6 +166,10 @@ impl Can {
 pub enum Browser {
     /// Nowhere: no screenshot is taken.
     No,
+    /// Not known yet: what says so hasn't been read (Fargate's preview template, at a start or
+    /// while its API fails). Never an answer: a caller that reads it lets go of no rule and
+    /// records nothing as tried, and asks again.
+    Unknown,
     /// Inside a running job's own network, by roll's runtime on this host (Docker): it reaches
     /// the job at its own address, and only what the job reaches.
     Beside,
@@ -176,8 +180,10 @@ pub enum Browser {
 }
 
 impl Browser {
+    /// Whether one runs, somewhere. [`Browser::Unknown`] is no more a yes than a no: a caller
+    /// rules it out first.
     pub fn any(self) -> bool {
-        self != Browser::No
+        matches!(self, Browser::Beside | Browser::Apart)
     }
 }
 

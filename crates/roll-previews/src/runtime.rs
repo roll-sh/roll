@@ -2132,7 +2132,10 @@ impl Runtime {
         // in by it and no toolbar is added.
         let reads = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
         if browser_keys.iter().any(|k| self.store.browser_key_opens(preview, k, !reads)) {
-            return None;
+            // A cookie's request, checked as a visitor's is (`Origin`, Fetch Metadata): another
+            // site's page loaded in the same browser, another preview's included, makes none of
+            // this preview's requests with the run's key.
+            return self.by_cookie(preview, req);
         }
         // A CORS preflight from one of the preview's own pages (a browser sends it without
         // credentials, so no cookie could come with it): answered here, never by the app. The
@@ -4227,8 +4230,13 @@ impl Apps for Runtime {
         None
     }
 
+    /// What the isolation says, when it knows: one that hasn't read yet whether a browser runs
+    /// ([`Browser::Unknown`]) is an error, never a "no", so no rule a browser keeps is let go of
+    /// and no head is recorded as tried meanwhile.
     async fn can(&self, _project: &str) -> anyhow::Result<crate::ports::Can> {
-        Ok(crate::ports::Can::of(self.iso.name(), self.iso.can()))
+        let can = self.iso.can();
+        anyhow::ensure!(can.browser != Browser::Unknown, "this server's runtime ({}) hasn't read yet whether a browser runs for a preview", self.iso.name());
+        Ok(crate::ports::Can::of(self.iso.name(), can))
     }
 
     async fn egress_refused(&self, preview: &str) -> Vec<String> {
@@ -4266,8 +4274,11 @@ impl Runtime {
         if service.contains('@') || opts.pages_only || opts.engine.is_some() || opts.view.is_some() {
             return Ok(None);
         }
-        // Where a visitor finds it: its own public origin.
-        let Some(origin) = self.store.services(preview)?.into_iter().find(|s| s.name == service).and_then(|s| origin_of(&s.url)) else { return Ok(None) };
+        // The preview's services' hosts that come back to this gate as this preview
+        // ([`Runtime::own_origins`]): where a visitor finds this one, and the only hosts the
+        // run's key is ever sent to.
+        let hosts: Vec<(String, String)> = self.own_origins(preview).into_iter().filter(|(name, _)| !name.contains('@')).collect();
+        let Some(origin) = hosts.iter().find(|(name, _)| name == service).map(|(_, origin)| origin.clone()) else { return Ok(None) };
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
         match me.ready(preview, service, self.cfg.wait).await {
             Ok(_) => {}
@@ -4278,16 +4289,19 @@ impl Runtime {
         // The sign-in is the one thing a run writes: its key reads only without one.
         let mut login = login_line(opts)?;
         login.pop();
-        // The task's start, the run, and the reading of what it left.
-        let whole = code_preview::fargate::BROWSER_START + ask.within + BROWSE_AFTER;
-        let until = self.store.now_ms()? + whole.as_millis() as i64;
+        // The key is good for the task's start and the run, which is as long as its process may
+        // go on; reading what it left needs no key. It ends when this returns, however it does.
+        let alive = code_preview::fargate::BROWSER_START + ask.within;
+        let whole = alive + BROWSE_AFTER;
+        let until = self.store.now_ms()? + alive.as_millis() as i64;
         let Some(key) = self.store.browser_key(preview, until, !login.is_empty())? else {
-            anyhow::bail!("its pages are code from outside the repo that's held to roll's products (egress_forks: \"roll\"): this server's runtime ({}) would load them in a browser with the internet", self.iso.name());
+            anyhow::bail!("its code is held to roll's products (egress or egress_forks: \"roll\"): this server's runtime ({}) would load its pages in a browser with the internet", self.iso.name());
         };
-        // Every host of the preview's that answers: its pages ask each other. Each cookie is its
+        let key = RunKey { store: self.store.clone(), key };
+        // Every service's host of the preview's: its pages ask each other. Each cookie is its
         // host's alone, and no page's script reads it.
         let cookie = self.host_only(browser_cookie(preview));
-        let cookies: Vec<serde_json::Value> = self.service_origins(preview).iter().map(|o| serde_json::json!({ "name": cookie, "value": key, "url": format!("{o}/") })).collect();
+        let cookies: Vec<serde_json::Value> = hosts.iter().map(|(_, o)| serde_json::json!({ "name": cookie, "value": key.key, "url": format!("{o}/") })).collect();
         let dir = JobKind::Preview.workdir();
         let mut env: Vec<(String, String)> = ask.env.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
         env.extend([("URL", format!("{origin}/")), ("OUT", format!("{dir}/{BROWSE_OUT}/s.png")), ("HOME", "/tmp".into()), ("AXE", format!("{dir}/axe.js")), ("LOGIN_FILE", format!("{dir}/login.json")), ("COOKIES_FILE", format!("{dir}/cookies.json"))].map(|(k, v)| (k.to_string(), v)));
@@ -4308,6 +4322,8 @@ impl Runtime {
             r = tokio::time::timeout(whole, self.iso.browse(&job)) => r,
             () = held => unreachable!("the hold never ends"),
         };
+        // The run is over, whatever came of it: its key opens nothing from here on.
+        drop(key);
         let done = match ran {
             Ok(Ok(done)) => done,
             Ok(Err(e)) => {
@@ -5062,6 +5078,19 @@ const BROWSE_AFTER: Duration = Duration::from_secs(300);
 /// (19 MiB), with room to spare. Docker's bound ([`SHOT_OUTPUT_MAX`]) is for base64 lines and a
 /// flows' run's forty pages, which no browser task takes.
 const BROWSE_MAX: u64 = 64 << 20;
+
+/// A browser task's run's key, ended when the run is ([`crate::store::Store::end_browser_key`]):
+/// on every way out of the run, a caller that gives up on it included.
+struct RunKey {
+    store: Arc<Store>,
+    key: String,
+}
+
+impl Drop for RunKey {
+    fn drop(&mut self) {
+        self.store.end_browser_key(&self.key);
+    }
+}
 
 /// The cookie a browser task's run comes in with ([`crate::store::Store::browser_key`]).
 fn browser_cookie(preview: &str) -> String {
@@ -6309,30 +6338,65 @@ mod tests {
         // (docs/previews.md, "Checks on the fleet"): this preview's pages, for its minutes, reads
         // only unless the run signs in, and the service never sees it.
         let now = rt.store.now_ms().unwrap();
-        let browser = |method: &str, host: &str, of: &str, key: &str| ask(method, host, "/hello", &format!("Cookie: a=b; roll_browser_{of}={key}\r\n"));
-        let reads = rt.store.browser_key(&row.id, now + 60_000, false).unwrap().unwrap();
+        let cookie = |of: &str, key: &str| format!("Cookie: a=b; roll_browser_{of}={key}\r\n");
+        let browser = |method: &str, host: &str, of: &str, key: &str| ask(method, host, "/hello", &cookie(of, key));
+        let mint = |writes: bool| rt.store.browser_key(&row.id, now + 60_000, writes).unwrap();
+        let reads = mint(false).unwrap();
         assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.ends_with("service saw /hello"), "a page, and nothing of roll's with it");
         assert!(raw(browser("POST", "api-pr1-shop", &row.id, &reads)).await.starts_with("HTTP/1.1 401"), "a key that reads writes nothing");
-        let writes = rt.store.browser_key(&row.id, now + 60_000, true).unwrap().unwrap();
+        let writes = mint(true).unwrap();
         assert!(raw(browser("POST", "api-pr1-shop", &row.id, &writes)).await.ends_with("service saw /hello"), "a run that signs in may");
         assert!(raw(browser("GET", "web-pr2-shop", &other.id, &reads)).await.starts_with("HTTP/1.1 401"), "another preview refuses it");
+        // A cookie's request, checked as a visitor's is: another site's page in the same browser
+        // (another preview's) makes none of this one's requests with it; its own pages do.
+        let from = |origin: &str| ask("GET", "api-pr1-shop", "/hello", &format!("{}Origin: {origin}\r\n", cookie(&row.id, &reads)));
+        assert!(raw(from("http://web-pr2-shop.preview.test")).await.starts_with("HTTP/1.1 403"), "another preview's page");
+        assert!(raw(from("http://web-pr1-shop.preview.test")).await.ends_with("service saw /hello"), "the preview's own sibling");
         // Minutes: one whose time is over opens nothing, and none is made for longer than a run's.
         let over = rt.store.browser_key(&row.id, now - 1, false).unwrap().unwrap();
         assert!(raw(browser("GET", "api-pr1-shop", &row.id, &over)).await.starts_with("HTTP/1.1 401"), "a key past its time");
         let long = rt.store.browser_key(&row.id, now + 86_400_000, false).unwrap().unwrap();
         let until: i64 = long.trim_start_matches("rpb_r").split('_').next().unwrap().parse().unwrap();
         assert!(until - now <= crate::store::BROWSER_KEY_MS + 1000, "{long}");
-        // Never a fork's preview whose code is held to roll's products (the default): a browser
-        // task has the internet. One made while it was the repo's own stops too.
-        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
-        assert!(rt.store.browser_key(&row.id, now + 60_000, false).unwrap().is_none());
-        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.starts_with("HTTP/1.1 401"), "the repo's own key on a fork's preview");
+        // Its run over, a key stops at once, with time left: only its nonce's hash was kept.
+        let ended = mint(false).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &ended)).await.ends_with("service saw /hello"));
+        rt.store.end_browser_key(&ended);
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &ended)).await.starts_with("HTTP/1.1 401"), "a finished run's key");
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.ends_with("service saw /hello"), "another run's is its own");
+        // A key from before a rebuild opens nothing after it (its run's nonce still kept).
+        rt.store.add_rebuild(&row.id).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.starts_with("HTTP/1.1 401"), "the key from before a rebuild");
+        // Nor does one made for the repo's own code once the preview is a fork's, or the other
+        // way round (the forks' rule set open here, so it's the key itself that's refused).
         rt.store.put_settings("prj_1", &crate::Settings { egress_forks: crate::settings::EgressRule::Open, ..Default::default() }).unwrap();
-        let forks = rt.store.browser_key(&row.id, now + 60_000, false).unwrap().unwrap();
+        let own = mint(false).unwrap();
+        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &own)).await.starts_with("HTTP/1.1 401"), "the repo's own key on a fork's preview");
+        let forks = mint(false).unwrap();
         assert!(raw(browser("GET", "api-pr1-shop", &row.id, &forks)).await.ends_with("service saw /hello"), "a fork whose rules let its code out");
+        rt.store.update(&row.id, |r| r.trusted = true).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &forks)).await.starts_with("HTTP/1.1 401"), "a fork's key on the repo's own preview");
+        // Never a preview whose code is held to roll's products: a browser task has the
+        // internet. A fork's under the default, and the repo's own under `egress: "roll"`; a key
+        // made before the rule closed stops with it.
+        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
         rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
+        assert!(mint(false).is_none());
         assert!(raw(browser("GET", "api-pr1-shop", &row.id, &forks)).await.starts_with("HTTP/1.1 401"), "its rules closed again, its key ends");
         rt.store.update(&row.id, |r| r.trusted = true).unwrap();
+        let open = mint(false).unwrap();
+        rt.store.put_settings("prj_1", &crate::Settings { egress: crate::settings::EgressRule::Roll, ..Default::default() }).unwrap();
+        assert!(mint(false).is_none(), "the repo's own code held to roll's products gets none either");
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &open)).await.starts_with("HTTP/1.1 401"), "and one made before stops");
+        // A public preview needs no key, and its app still never sees one a run was given.
+        rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Public, ..Default::default() }).unwrap();
+        assert!(raw(ask("GET", "api-pr1-shop", "/hello", "")).await.ends_with("service saw /hello"), "public");
+        for key in [mint(false).unwrap(), "junk".to_string()] {
+            let said = raw(browser("GET", "api-pr1-shop", &row.id, &key)).await;
+            assert!(said.ends_with("service saw /hello"), "taken off a public preview's requests too: {said}");
+        }
+        rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
 
         // A page's preflight to a sibling service: roll's answer, for the preview's own origin
         // only, and the service never asked.

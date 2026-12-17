@@ -1474,14 +1474,24 @@ impl Engine {
         let Ok(Some(first)) = self.store.web_services(&r.id).map(|v| v.into_iter().next()) else { return false };
         // Where no browser runs beside a preview nothing is asked for: said, then remembered for
         // the head as any run that took nothing is.
-        let can = self.apps.can(&r.project_id).await.ok();
-        if let Some(can) = can.as_ref().filter(|c| !c.browser) {
-            self.say_no_browser(r, can);
+        let can = match self.apps.can(&r.project_id).await {
+            Ok(can) => can,
+            // Not read yet (a node that hasn't heard whether a browser runs here, a catalog that
+            // didn't answer): no answer, so nothing is taken and nothing is recorded as tried.
+            // Asked again after the next pass.
+            Err(e) => {
+                warn!(preview = %r.id, error = %e, "previews: reading whether a browser runs here (its screenshot waits)");
+                self.shots_wanted.lock().insert(r.id.clone());
+                return false;
+            }
+        };
+        if !can.browser {
+            self.say_no_browser(r, &can);
             let _ = self.store.set_screenshot_tried(&r.id, r.build());
             return false;
         }
         // A browser that's a task of its own takes Chromium's run only (below).
-        let apart = can.as_ref().filter(|c| !c.browser_beside);
+        let apart = Some(&can).filter(|c| !c.browser_beside);
         let (mut entries, mut hide, widths, openapi, endpoints, mut states, browsers, storybook, modes) = self
             .store
             .settings(&r.project_id)

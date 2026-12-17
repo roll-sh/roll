@@ -58,6 +58,8 @@ struct Ecs {
     /// A browser's guard packs whatever its folder holds, past the bound it was told: what's
     /// left to hold a run's results then is rolld reading them.
     guard_ignores_bound: bool,
+    /// A template whose DescribeTaskDefinition fails for now (the API not answering for it).
+    unreadable: Option<String>,
     next: u32,
 }
 
@@ -111,6 +113,9 @@ async fn aws(State(f): State<Fake>, headers: HeaderMap, body: Bytes) -> Response
         "DescribeTaskDefinition" => {
             let name = s("taskDefinition");
             let family = name.rsplit('/').next().unwrap_or(&name).split(':').next().unwrap_or_default().to_string();
+            if f.0.lock().unreadable.as_deref() == Some(family.as_str()) {
+                return err(StatusCode::BAD_REQUEST, "ClientException", "Unable to describe task definition.");
+            }
             match f.0.lock().defs.get(&family) {
                 Some(d) => ok(json!({ "taskDefinition": d })),
                 None => err(StatusCode::BAD_REQUEST, "ClientException", "Unable to describe task definition."),
@@ -624,7 +629,15 @@ async fn env_with(caches: bool) -> Env {
 /// `browser`: whether this node runs a preview's browser as a task (`ROLL_CODE_FARGATE_BROWSER`),
 /// and whether the preview template says its tasks can.
 async fn env_as(caches: bool, browser: (bool, bool)) -> Env {
+    env_built(caches, browser, false).await
+}
+
+/// `unread`: the preview template can't be read when the node starts (and until the test says).
+async fn env_built(caches: bool, browser: (bool, bool), unread: bool) -> Env {
     let fake = Fake(Arc::default());
+    if unread {
+        fake.0.lock().unreadable = Some("roll-preview".into());
+    }
     fake.template("roll-check", "/workspace", "check", "placeholder");
     fake.template("roll-preview", "/app", "preview", "placeholder");
     fake.template("roll-sandbox", "/roll", "sandbox", "roll-agent-sandbox:1");
@@ -1361,8 +1374,23 @@ async fn a_previews_browser_is_a_task_whose_job_and_results_never_ride_in_run_ta
     let e = env_as(true, (true, true)).await;
     assert_eq!(e.fargate.can().browser, code_preview::Browser::Apart, "this node and the template both say so");
     // The driver's stand-in: it reads what the bundle brought and writes the folder.
-    let run = "mkdir out && printf '%s' \"$PAGES\" > out/s.png.pages.json && cat shot.js cookies.json > out/s.png && rm cookies.json && ln -s /etc/hostname out/link && mkdir out/sub && echo deep > out/sub/file";
-    let done = e.fargate.browse(&browse("roll-browser-one", run)).await.unwrap();
+    // It then goes on until the test lets it end, as a run goes on for minutes.
+    let hold = tempfile::tempdir().unwrap();
+    let go = hold.path().join("go");
+    let run = format!("mkdir out && printf '%s' \"$PAGES\" > out/s.png.pages.json && cat shot.js cookies.json > out/s.png && rm cookies.json && ln -s /etc/hostname out/link && mkdir out/sub && echo deep > out/sub/file && while [ ! -e {} ]; do sleep 0.05; done", go.display());
+    let job = browse("roll-browser-one", &run);
+    let browsing = e.fargate.browse(&job);
+    tokio::pin!(browsing);
+    // The bundle holds the run's way in, and the URL that opens it is in `RunTask`: it's gone
+    // once `fetch` has it, while the run still goes on, not when the run ends.
+    let running = || e.fake.0.lock().tasks.values().any(|t| t["group"] == code_preview::fargate::BROWSER_GROUP && t["lastStatus"] == "RUNNING" && t["containers"].as_array().unwrap().iter().any(|c| c["name"] == "run" && c.get("exitCode").is_none()));
+    tokio::select! {
+        ended = &mut browsing => panic!("it ended while its run was held: {:?}", ended.map(|d| d.code).map_err(|e| format!("{e:#}"))),
+        () = until("its bundle gone while its run goes on", 15, async || (running() && e.store.keys("code/runs/").await.is_empty()).then_some(())) => {}
+    }
+    assert!(running(), "the run is still on");
+    std::fs::write(&go, "").unwrap();
+    let done = browsing.await.unwrap();
     let files: Vec<(&str, &str)> = done.files.iter().map(|(n, d)| (n.as_str(), std::str::from_utf8(d).unwrap())).collect();
     assert_eq!((done.code, files), (0, vec![("s.png", "the driverrpb_r1_file-key"), ("s.png.pages.json", "[\"/pricing-zz\"]")]), "its files, a link never followed, nothing below the folder");
     assert_eq!(done.memory_mb, 2048, "the size it ran at (1 vCPU's least), which its cost is counted at");
@@ -1393,6 +1421,10 @@ async fn a_previews_browser_is_a_task_whose_job_and_results_never_ride_in_run_ta
     assert!(far.contains("more than a run may hand back"), "{far}");
     let near = e.fargate.browse(&browse("roll-browser-near", "mkdir out && head -c 1572864 /dev/urandom > out/s.png")).await.err().map(|e| format!("{e:#}")).unwrap_or_default();
     assert!(!near.is_empty() && !near.contains("more than a run may hand back"), "past the bound once unpacked: {near}");
+    // Nor a tree of files: a driver writes a few, and a page that left thousands of empty ones
+    // is refused by their count, whatever they weigh.
+    let many = e.fargate.browse(&browse("roll-browser-many", "mkdir out && i=0; while [ $i -lt 70 ]; do : > out/f$i; i=$((i+1)); done")).await.err().map(|e| format!("{e:#}")).unwrap_or_default();
+    assert!(many.contains("more than 64 entries"), "{many}");
     e.fake.0.lock().guard_ignores_bound = false;
     // A file with a path in its name never reaches a task.
     let before = e.fake.calls("RunTask").len();
@@ -1418,4 +1450,28 @@ async fn no_browser_runs_on_fargate_unless_the_node_and_the_template_both_say_so
         assert!(refused.starts_with("no browser runs here") && refused.contains(code_preview::fargate::FETCH_BROWSER_LABEL), "{sides:?}: {refused}");
         assert!(e.fake.calls("RunTask").is_empty() && e.fake.calls("RegisterTaskDefinition").is_empty() && e.store.keys("code/").await.is_empty(), "{sides:?}: nothing was made for it");
     }
+}
+
+/// A node told to run a browser that hasn't read the preview template yet doesn't know whether
+/// one runs: that's no answer ([`code_preview::Browser::Unknown`]), never "no", so nothing a
+/// browser keeps is let go of meanwhile (roll previews holds every rule on it). The read is
+/// tried again until it's in, with nothing else asking. A node that wasn't told says "no" at
+/// once, read or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_template_not_read_yet_is_no_answer_about_a_browser_and_is_read_again() {
+    use code_preview::{Browser, Isolation};
+    let e = env_built(true, (true, true), true).await;
+    assert_eq!(e.fargate.can().browser, Browser::Unknown, "not read isn't a no");
+    assert!(e.fargate.browse(&browse("roll-browser-early", "mkdir out")).await.is_err() && e.fake.calls("RunTask").is_empty(), "and no task runs on a guess");
+    let reads = || e.fake.calls("DescribeTaskDefinition").iter().filter(|c| c["taskDefinition"] == "roll-preview").count();
+    let before = reads();
+    until("the template read again", 15, async || (reads() > before + 1).then_some(())).await;
+    assert_eq!(e.fargate.can().browser, Browser::Unknown, "still no answer while it can't be read");
+    // It answers: read without anything asking for it.
+    e.fake.0.lock().unreadable = None;
+    until("the template's word", 30, async || (e.fargate.can().browser == Browser::Apart).then_some(())).await;
+    assert_eq!(e.fargate.can().builds, code_preview::Keeps::Tree, "and what it says of builds with it");
+
+    let untold = env_built(true, (false, true), true).await;
+    assert_eq!(untold.fargate.can().browser, Browser::No, "a node that wasn't told to run one never does");
 }

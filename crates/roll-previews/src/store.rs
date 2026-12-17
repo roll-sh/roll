@@ -163,6 +163,11 @@ CREATE TABLE IF NOT EXISTS visit_sessions (
     checked_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS visit_sessions_project ON visit_sessions (project_id);
+CREATE TABLE IF NOT EXISTS browser_runs (
+    hash TEXT PRIMARY KEY,
+    preview_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS visits (
     preview_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
@@ -996,6 +1001,19 @@ pub fn bypass_hash(secret: &str) -> String {
 /// The longest a browser run's key is good for ([`Store::browser_key`]): a run's own time and
 /// its task's start.
 pub const BROWSER_KEY_MS: i64 = 30 * 60_000;
+
+/// A browser run's key in its parts (`rpb_<r|w><until>_<nonce>_<mac>`): what it may do, when it
+/// ends, its run's nonce and its MAC.
+fn browser_key_parts(key: &str) -> Option<(char, i64, &str, &str)> {
+    let mut parts = key.strip_prefix("rpb_")?.split('_');
+    let (head, nonce, mac) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut c = head.chars();
+    let scope = c.next().filter(|s| matches!(s, 'r' | 'w'))?;
+    Some((scope, c.as_str().parse::<i64>().ok()?, nonce, mac))
+}
 
 /// A signed-in visitor's session ([`Store::visit_session`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2616,7 +2634,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "note_assign", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "browser_runs", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "note_assign", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -4179,29 +4197,58 @@ impl Store {
 
     /// A browser run's way into preview `id` through roll's proxy, where roll's browser is a
     /// task of its own and comes in as a visitor does (docs/previews.md, "Checks on the fleet"):
-    /// good until `until` (ms; at most [`BROWSER_KEY_MS`] from now), for this preview only, and
-    /// for reading its pages (`GET`, `HEAD`) unless `writes` (a run that signs in first). Derived
-    /// as [`Store::service_key`] is, so nothing is kept and a rebuild's or a fork-turned-own
-    /// preview's old key opens nothing. None for a preview being deleted, and for a fork's whose
-    /// code is held to roll's products (`egress_forks`): a browser that isn't inside the
+    /// good until `until` (ms; at most [`BROWSER_KEY_MS`] from now) or until its run ends it
+    /// ([`Store::end_browser_key`]), for this preview only, and for reading its pages (`GET`,
+    /// `HEAD`) unless `writes` (a run that signs in first).
+    ///
+    /// Two things make it: a MAC, derived as [`Store::service_key`] is (so a rebuild's or a
+    /// fork-turned-own preview's old key opens nothing), and a nonce of the run's own, kept only
+    /// as its hash until the run is over, so a finished or abandoned run's key stops at once
+    /// whatever time it had left.
+    ///
+    /// None for a preview being deleted, and for one whose code is held to roll's products
+    /// (`egress: "roll"`, or a fork's under `egress_forks`): a browser that isn't inside the
     /// preview's network would run that code's pages with the internet.
     pub fn browser_key(&self, id: &str, until: i64, writes: bool) -> Result<Option<String>> {
         let Ok(r) = self.row(id) else { return Ok(None) };
         if r.desired == crate::Desired::Deleted {
             return Ok(None);
         }
-        if !r.trusted && self.settings(&r.project_id)?.egress_for(false) == crate::settings::EgressRule::Roll {
+        if self.settings(&r.project_id)?.egress_for(r.trusted) == crate::settings::EgressRule::Roll {
             return Ok(None);
         }
-        let until = until.min(self.now_ms()? + BROWSER_KEY_MS);
+        let now = self.now_ms()?;
+        let until = until.min(now + BROWSER_KEY_MS);
         let scope = if writes { 'w' } else { 'r' };
-        Ok(Some(format!("rpb_{scope}{until}_{}", self.browser_key_mac(&r, scope, until)?)))
+        let mut nonce = [0u8; 16];
+        roll_crypto::random(&mut nonce);
+        let nonce = hex::encode(nonce);
+        let mac = self.browser_key_mac(&r, scope, until, &nonce)?;
+        self.db.write(|c| {
+            c.execute("DELETE FROM browser_runs WHERE expires_at < ?", [now])?;
+            c.execute("INSERT INTO browser_runs (hash, preview_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (hash) DO NOTHING", params![bypass_hash(&nonce), id, until])?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(Some(format!("rpb_{scope}{until}_{nonce}_{mac}")))
     }
 
-    fn browser_key_mac(&self, r: &Row, scope: char, until: i64) -> Result<String> {
+    /// The run a browser's key was made for is over (it finished, failed or was given up): the
+    /// key opens nothing from now on. Any key's, whoever holds it; one that isn't a key ends
+    /// nothing.
+    pub fn end_browser_key(&self, key: &str) {
+        let Some((.., nonce, _)) = browser_key_parts(key) else { return };
+        let hash = bypass_hash(nonce);
+        if let Err(e) = self.db.write(|c| c.execute("DELETE FROM browser_runs WHERE hash = ?", [&hash]).map(|_| ()).map_err(Error::from)) {
+            tracing::warn!(error = %e, "previews: ending a browser run's key (it ends with its time)");
+        }
+    }
+
+    fn browser_key_mac(&self, r: &Row, scope: char, until: i64, nonce: &str) -> Result<String> {
         use roll_crypto::hmac::Mac;
         let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
-        m.update(format!("browser:{}:{}:{scope}:{until}", r.id, self.rebuilds(&r.id)?).as_bytes());
+        m.update(format!("browser:{}:{}:{scope}:{until}:{nonce}", r.id, self.rebuilds(&r.id)?).as_bytes());
+        // Whose code it was made for: one made while the preview was the repo's own opens
+        // nothing once it's a fork's (nor the other way round).
         m.update(if r.trusted { b":repo" } else { b":fork" });
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
     }
@@ -4209,24 +4256,24 @@ impl Store {
     /// Whether `given` is a browser run's key for preview `id` that's still good ([`Store::browser_key`]),
     /// and for a request that isn't a read too (`write`). Asked at every request.
     pub fn browser_key_opens(&self, id: &str, given: &str, write: bool) -> bool {
-        let parsed = given.strip_prefix("rpb_").and_then(|k| k.split_once('_')).and_then(|(head, mac)| {
-            let mut c = head.chars();
-            let scope = c.next().filter(|s| matches!(s, 'r' | 'w'))?;
-            Some((scope, c.as_str().parse::<i64>().ok()?, mac))
-        });
-        let Some((scope, until, mac)) = parsed else { return false };
+        let Some((scope, until, nonce, mac)) = browser_key_parts(given) else { return false };
         let (Ok(now), Ok(r)) = (self.now_ms(), self.row(id)) else { return false };
         // Its own time, and never more of it than a run's key is given.
         if now >= until || until - now > BROWSER_KEY_MS || (write && scope != 'w') || r.desired == crate::Desired::Deleted {
             return false;
         }
-        // The rule it was made under, read again: a project that closes its forks' egress
-        // meanwhile ends their runs' keys.
-        if !r.trusted && !self.settings(&r.project_id).is_ok_and(|s| s.egress_for(false) != crate::settings::EgressRule::Roll) {
+        // The rule it was made under, read again: a project that holds its code to roll's
+        // products meanwhile ends its runs' keys.
+        if !self.settings(&r.project_id).is_ok_and(|s| s.egress_for(r.trusted) != crate::settings::EgressRule::Roll) {
             return false;
         }
-        let Ok(want) = self.browser_key_mac(&r, scope, until) else { return false };
-        mac.len() == want.len() && mac.bytes().zip(want.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        let Ok(want) = self.browser_key_mac(&r, scope, until, nonce) else { return false };
+        if mac.len() != want.len() || mac.bytes().zip(want.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) != 0 {
+            return false;
+        }
+        // And its run is still on: this preview's, by the nonce's hash.
+        let hash = bypass_hash(nonce);
+        self.db.read(|c| c.query_row("SELECT 1 FROM browser_runs WHERE hash = ? AND preview_id = ? AND expires_at > ?", params![hash, id, now], |_| Ok(())).optional()).ok().flatten().is_some()
     }
 
     /// A preview's service's address for roll's OIDC issuer (`ROLL_OIDC_URL`), derived from its id
