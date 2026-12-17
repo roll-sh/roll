@@ -604,12 +604,13 @@ POST /v1/code/changes/{id}/reopen → Change     writers, people (403 `person_re
      request, which reopens on the host; its branch gone, or moved on since it closed; another change open for its
      branch, which has its pushes now); its `change` event as a close's. Closing a closed change returns it as it is
 POST /v1/code/changes/{id}/update → Change     writers, people (403 `person_update` for a bot or an agent's token): GitHub's
-     Update branch. A merge changeset on the change's head with the default branch's head as its second parent (their
-     merge base moves there): each file the default branch changed since is taken, or merged 3-way where the change
-     changed it too, as the lander merges; it's the change's next revision, and its pushed branch moves to it from the
-     head the change has. 409 for a landed or closed change, a host's pull request (update it there), one with
-     everything on the default branch already, no shared history or too far to find it, a conflict (naming its files,
-     at most 20: merge on a machine; nothing changes), or its branch moved meanwhile; 422 past 10,000 files to merge
+     Update branch (with rebase). The change's own changesets (its first-parent line since it left the default branch)
+     replayed onto the default branch's head, each file merged 3-way as the lander merges, authors and messages kept,
+     the caller their committer: linear, so it lands as any change does. It's the change's next revision; its pushed
+     branch moves there from the head the change had (a `push` event; a push meanwhile wins). 409 for a landed or closed
+     change, a host's pull request or a branch of a repo a host keeps (update it there), one already on the default
+     branch or with everything on it, no shared history or too far to find it, or a conflict (naming its files, at most
+     20: rebase on a machine; nothing changes); 422 for a merge in its line or more than 250 changesets to replay
 PUT    /v1/code/changes/{id}/auto-land → Change     writers, people (403 `person_auto_land` for a bot, an agent's token or a
      token with no person): GitHub's auto-merge, on a repo that lands directly. It lands as their landing as soon as nothing
      holds it (the same blockers as Land, none bypassed; their turning it on vouches for an outsider's change, as their

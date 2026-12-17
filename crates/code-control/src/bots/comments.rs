@@ -379,6 +379,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
                     list.push(json!({ "text": text, "by": author_id, "at": t, "key": turn_key }));
                     c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
                 }
+                crate::mcp_flow::hand(c, &turn)?;
                 let payload = json!({ "session": session, "turn": turn, "comment": comment_id });
                 c.wake("roll_automations");
                 c.execute(
@@ -396,6 +397,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
                 params![new_id("btn"), session, seq, turn_key, author_id, a.principal, a.attended as i64, text, a.bot.model, t],
             )?;
             let turn: String = c.query_row("SELECT id FROM bot_turns WHERE key = ?", [turn_key.as_str()], |r| r.get(0))?;
+            crate::mcp_flow::hand(c, &turn)?;
             ev.extend(super::events::turn(c, &mut promised, &session, if opened { "session.opened" } else { "turn.queued" }, Some(&turn))?);
             let payload = json!({ "session": session, "turn": turn, "comment": comment_id, "subject": { "kind": kind, "id": sid, "repo": r.id } });
             c.wake("roll_automations");

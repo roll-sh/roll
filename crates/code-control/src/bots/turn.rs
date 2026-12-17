@@ -736,6 +736,8 @@ impl Code {
                     params![next, s.id, s.id, format!("carry_on:{}", t.id), CARRY_ON_ORIGIN, CARRY_ON, l.reason, l.waiting, l.resume_at, at, t.id, s.id],
                 )?;
                 if n == 1 {
+                    // It carries on what this turn read.
+                    crate::mcp_flow::hand_on(c, &t.id, &next)?;
                     kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.queued", Some(&next))?);
                 }
             }
@@ -1254,11 +1256,24 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         .execute(
             "UPDATE bot_turns SET untrusted = CASE WHEN ?1 = 1 OR COALESCE(untrusted, 0) = 1 OR (?2 = 1 AND EXISTS (SELECT 1 FROM bot_turns e WHERE e.session_id = ?3 \
              AND e.id <> ?4 AND e.started_at IS NOT NULL AND COALESCE(e.untrusted, 1) = 1)) THEN 1 ELSE 0 END WHERE id = ?4",
-            params![held as i64, inherits as i64, s.id, t.id],
+            params![held.is_some() as i64, inherits as i64, s.id, t.id],
         )
         .map_err(retry)?;
-    // 7. The turn's token: the bot's API and MCP credential, until its end plus the grace.
+    // 7. The turn's token: the bot's API and MCP credential, until its end plus the grace. It
+    // starts with the flow guard's marks of what the turn holds (docs/mcp.md, "Flow guard"):
+    // `untrusted` when the turn is, `private` for teammates' replies (transcripts, as
+    // `teammate_replies` answers them), what the requests that started it handed it, and the
+    // marks of the turns it goes on from. A summoned bot that reads a private repo is held then.
     let token = code.mint_turn_token(&t.id, now() + TURN_MAX.as_secs() as i64 + TURN_TOKEN_GRACE_S).map_err(retry)?;
+    let untrusted = match held {
+        Some(what) => Some(format!("the turn's prompt: {what}")),
+        None => {
+            let marked: i64 = code.db.sql().query_row("SELECT COALESCE(untrusted, 1) FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0)).map_err(retry)?;
+            (marked == 1).then(|| "the turn's conversation: an earlier turn of it read outside text".to_string())
+        }
+    };
+    let replies = (t.origin == super::exchanges::REPLIES_ORIGIN).then_some("the turn's prompt: teammates' replies");
+    crate::mcp_flow::start_turn(code, &token, &t.id, &s.id, untrusted.as_deref(), replies, inherits).map_err(retry)?;
     let base = continuing.as_deref().map_or(0, |th| runs_of(code, &m.id, th).iter().map(|r| r.ordinal).max().unwrap_or(0));
     let title = match crate::bots::api::subject_of(code, &s.subject_kind, &s.subject_id).ok().flatten() {
         Some((r, v)) => format!("@{} on {}#{}", bot.handle, r.full_name(), v["number"]),
