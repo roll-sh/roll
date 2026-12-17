@@ -1,7 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { viewToSearch } from "@/lib/apps-browse";
+import { type TableView, viewToSearch } from "@/lib/apps-browse";
 import { askFor, DataTab } from "./data";
 
 const api = vi.hoisted(() => ({ templateTables: vi.fn(), templateQuery: vi.fn(), savedQueries: vi.fn(), templateColumns: vi.fn(), queryHistory: vi.fn(() => Promise.resolve([])) }));
@@ -50,7 +50,7 @@ describe("DataTab", () => {
     expect(await screen.findByText(/rows 1–2 of ~12,400/)).toBeInTheDocument();
     expect(screen.getAllByText("int")).toHaveLength(2);
     await userEvent.click(await screen.findByRole("button", { name: "7" }));
-    const to = { db: "crm", table: "people", sort: [], filters: [{ column: "id", op: "eq", value: "7" }], page: 1 };
+    const to: TableView = { db: "crm", table: "people", sort: [], filters: [{ column: "id", op: "eq", value: "7" }], page: 1 };
     expect(onView).toHaveBeenLastCalledWith(to);
     expect(viewToSearch(to)).toEqual({ table: "people", db: "crm", where: "id:eq:7" });
     expect(screen.getAllByRole("cell")[3].querySelector("button")).toBeNull();
