@@ -2259,6 +2259,190 @@ fn ordered_after_updates_body() {
     assert!(EST_DISPLACED_SCANS.load(Relaxed) > listed, "{q}: one row in 80 out of place, listed");
 }
 
+/// A sequential scan with no filter makes the rows the projection above it reads
+/// (`ScanNode::project_columns`, counted by `SEQ_PROJECTED`) where they are read a row at a
+/// time: to the client, under a LIMIT or an OFFSET, by a cursor. They are the rows the same
+/// statement gives when the scan makes its whole rows (a filter every row passes keeps it to
+/// those), in the same order: with columns added and dropped since a row was written, values
+/// out of line, a heap whose rows aren't all where their keys are. A reader of every row (a
+/// Sort) still has the scan's chunks give it the columns; a scan with a filter, a lock, a
+/// system column or under EXPLAIN ANALYZE makes whole rows as before.
+#[test]
+fn a_sequential_scan_makes_its_projections_rows() {
+    on_session_thread(seq_projected_body);
+}
+
+fn seq_projected_body() {
+    use pg_engine::exec::scan::SEQ_PROJECTED;
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    s.query("CREATE TABLE sp (id int, k int, t text, f float8, n numeric)").unwrap();
+    // (Loaded by several statements, flushed between two: with storage format 5,
+    // ROLL_COLBLOCKS, rows of column blocks and of row blocks both.)
+    for part in 0..4 {
+        s.query(&format!(
+            "INSERT INTO sp SELECT i, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 40 END, 'v' || i, i / 4.0, (i % 7) + 0.25 FROM generate_series({}, {}) i",
+            1 + part * 5000,
+            (part + 1) * 5000
+        ))
+        .unwrap();
+        if part == 1 {
+            last_level_only(&s);
+        }
+    }
+    s.state.db.store.flush_memtables().unwrap();
+    // `q` run, the scans that made their projection's rows for it counted; and the same
+    // statement over whole rows: `whole` is `q` with a filter every row passes on its scan.
+    fn check(s: &mut Session, q: &str, whole: &str, taken: u64) {
+        let before = SEQ_PROJECTED.load(Relaxed);
+        let got = out(s, q);
+        assert_eq!(SEQ_PROJECTED.load(Relaxed) - before, taken, "{q}: scans that made the projection's rows");
+        let before = SEQ_PROJECTED.load(Relaxed);
+        assert_eq!(got, out(s, whole), "{q}");
+        assert_eq!(SEQ_PROJECTED.load(Relaxed), before, "{whole}: a filtered scan makes whole rows");
+        assert!(!got.is_empty() && !got[0].starts_with("ERROR"), "{q}: {:?}", got.first());
+    }
+    for (cols, rest) in [
+        ("k", ""),
+        ("id, k", ""),
+        ("t", ""),
+        ("f, n", ""),
+        ("id, t, n", ""),
+        // (Expressions over the columns read: the scan's rows are of those columns.)
+        ("k + 1", ""),
+        ("n * 2, id", ""),
+        ("k", " OFFSET 19990"),
+        ("id, k", " LIMIT 7 OFFSET 12000"),
+        ("t, n", " LIMIT 3"),
+    ] {
+        check(&mut s, &format!("SELECT {cols} FROM sp{rest}"), &format!("SELECT {cols} FROM sp WHERE id > 0{rest}"), 1);
+    }
+    // (Whole rows, and columns in another order than the table's: not this path.)
+    for q in ["SELECT * FROM sp OFFSET 19995", "SELECT k, id FROM sp OFFSET 19995"] {
+        check(&mut s, q, &q.replace(" FROM sp", " FROM sp WHERE id > 0"), 0);
+    }
+    // (A reader of every row: the Sort's projection asks the scan's chunks, not rows one
+    // at a time. And scans that check or lock their rows, or give more than their columns.)
+    let before = SEQ_PROJECTED.load(Relaxed);
+    for q in [
+        "SELECT k FROM sp ORDER BY k OFFSET 19990",
+        "SELECT id, k FROM sp ORDER BY k, id OFFSET 19990",
+        // (An expression over one column, sorted by it: the projection's other way to ask.)
+        "SELECT k + 1 FROM sp ORDER BY 1 OFFSET 19990",
+        "SELECT k FROM sp WHERE k >= 0 OFFSET 18000",
+        "SELECT ctid, k FROM sp OFFSET 19995",
+        "SELECT k FROM sp OFFSET 19995 FOR UPDATE",
+    ] {
+        let got = out(&mut s, q);
+        assert!(!got.is_empty() && !got[0].starts_with("ERROR"), "{q}: {:?}", got.first());
+    }
+    assert!(!out(&mut s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT k FROM sp")[0].starts_with("ERROR"));
+    assert_eq!(SEQ_PROJECTED.load(Relaxed), before, "scans that make whole rows");
+    // (A cursor read in parts; one a row is updated through, which reads its rows' keys.)
+    let fetches = |s: &mut Session, q: &str| {
+        s.query("BEGIN").unwrap();
+        s.query(&format!("DECLARE c NO SCROLL CURSOR FOR {q}")).unwrap();
+        let parts = [out(s, "FETCH 3 FROM c"), out(s, "FETCH 5000 FROM c"), out(s, "FETCH 2 FROM c")];
+        s.query("COMMIT").unwrap();
+        parts
+    };
+    let got = fetches(&mut s, "SELECT id, k FROM sp");
+    assert_eq!(got, fetches(&mut s, "SELECT id, k FROM sp WHERE id > 0"), "through a cursor");
+    assert_eq!((got[0].len(), got[1].len(), got[2].len()), (3, 5000, 2), "through a cursor");
+    s.query("BEGIN").unwrap();
+    s.query("DECLARE u CURSOR FOR SELECT id, k FROM sp").unwrap();
+    assert_eq!(out(&mut s, "FETCH 4 FROM u").len(), 4);
+    s.query("UPDATE sp SET k = -5 WHERE CURRENT OF u").unwrap();
+    s.query("COMMIT").unwrap();
+    assert_eq!(out(&mut s, "SELECT id, k FROM sp WHERE k = -5"), ["[Int4(4), Int4(-5)]"]);
+    // (A nested loop's inner side, read again for each outer row.)
+    s.query("CREATE TABLE sq (x int, y text)").unwrap();
+    s.query("INSERT INTO sq SELECT i, 'y' || i FROM generate_series(1, 30) i").unwrap();
+    s.query("SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off").unwrap();
+    let q = "SELECT o.x, i.y FROM (VALUES (1), (2), (3)) o(x), LATERAL (SELECT y FROM sq OFFSET o.x * 9) i";
+    let before = SEQ_PROJECTED.load(Relaxed);
+    let rescanned = out(&mut s, q);
+    assert!(SEQ_PROJECTED.load(Relaxed) > before, "{q}: the inner scan makes its projection's rows");
+    assert_eq!(rescanned.len(), 21 + 12 + 3, "{q}");
+    assert_eq!(rescanned, out(&mut s, &q.replace("FROM sq", "FROM sq WHERE x > 0")), "{q}");
+    s.query("RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_material").unwrap();
+    // (Rows written before a column was added: its default; and after one was dropped.)
+    s.query("ALTER TABLE sp ADD COLUMN z int DEFAULT 7").unwrap();
+    s.query("INSERT INTO sp SELECT i, i % 40, 'w' || i, i / 4.0, 1.5, i FROM generate_series(20001, 20500) i").unwrap();
+    for (cols, rest) in [("k, z", " OFFSET 19990"), ("z", " LIMIT 3"), ("id, n, z", " OFFSET 20490")] {
+        check(&mut s, &format!("SELECT {cols} FROM sp{rest}"), &format!("SELECT {cols} FROM sp WHERE id > 0{rest}"), 1);
+    }
+    s.query("ALTER TABLE sp DROP COLUMN f").unwrap();
+    for (cols, rest) in [("k, n", " OFFSET 20490"), ("id, z", " OFFSET 20490"), ("t", " LIMIT 4 OFFSET 19998")] {
+        check(&mut s, &format!("SELECT {cols} FROM sp{rest}"), &format!("SELECT {cols} FROM sp WHERE id > 0{rest}"), 1);
+    }
+    // (A table with values out of line, its reads noted, `sizing::tracked`: each row made
+    // whole and the columns taken out of it, the big value read only where it is asked for.)
+    s.query("CREATE TABLE spx (id int, big text, k int)").unwrap();
+    s.query("ALTER TABLE spx ALTER COLUMN big SET STORAGE EXTERNAL").unwrap();
+    s.query("INSERT INTO spx SELECT i, CASE WHEN i % 5 = 0 THEN repeat(md5(i::text), 200) ELSE 'small' END, i % 9 FROM generate_series(1, 3000) i").unwrap();
+    last_level_only(&s);
+    // (`id, length(big)` reads every column up to its last: the projection asks for nothing.)
+    for (cols, rest, taken) in [
+        ("k", " OFFSET 2990", 1),
+        ("id, k", " LIMIT 6 OFFSET 1000", 1),
+        ("length(big), k", " OFFSET 2990", 1),
+        ("id, length(big)", " OFFSET 2990", 0),
+        ("big", " LIMIT 1 OFFSET 4", 1),
+    ] {
+        check(&mut s, &format!("SELECT {cols} FROM spx{rest}"), &format!("SELECT {cols} FROM spx WHERE id > 0{rest}"), taken);
+    }
+    // (A distance the workers of a parallel scan would compute: the scan that makes its
+    // projection's rows computes nothing below, the projection the distance from the two
+    // columns it is given. The same rows as the workers' of a scan that a filter keeps to
+    // whole rows, theirs in any order.)
+    s.query(
+        "CREATE EXTENSION vector; CREATE TABLE spv (id int, g int, s text, v vector(4)); \
+         INSERT INTO spv SELECT i, i % 7, repeat(md5(i::text), 3), \
+         CASE WHEN i % 997 = 0 THEN NULL ELSE ARRAY[i % 5, (i * 7) % 11, (i * 3) % 13 / 2.0, i % 3]::real[]::vector END \
+         FROM generate_series(1, 70000) i",
+    )
+    .unwrap();
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let (before, started) = (SEQ_PROJECTED.load(Relaxed), pg_engine::exec::parscan::started());
+    let mut near = out(&mut s, "SELECT g, v <-> '[3,1,4,1]' FROM spv");
+    assert_eq!(SEQ_PROJECTED.load(Relaxed), before + 1, "a distance over a scan's projected rows");
+    assert_eq!(pg_engine::exec::parscan::started(), started, "nothing computed below it");
+    let mut whole = out(&mut s, "SELECT g, v <-> '[3,1,4,1]' FROM spv WHERE id > 0");
+    assert!(pg_engine::exec::parscan::started() > started, "the filtered scan's workers compute it");
+    near.sort();
+    whole.sort();
+    assert_eq!(near.len(), 70000);
+    assert_eq!(near, whole, "a distance over a scan's projected rows");
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    // (A heap whose small rows went into earlier pages' room, the table of
+    // `counts_over_displaced_rows_match_serial`: the rows come in the heap's order, not
+    // their keys', as the scan of whole rows gives them.)
+    s.query("CREATE TABLE spd (id int, g int, x numeric(10, 2), t text, pad text)").unwrap();
+    for k in 0..6 {
+        s.query(&format!(
+            "INSERT INTO spd SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), CASE WHEN i % 460 < 400 THEN repeat('p', 300) ELSE '' END \
+             FROM generate_series({}, {}) i",
+            1 + k * 10000,
+            (k + 1) * 10000
+        ))
+        .unwrap();
+    }
+    s.query("ANALYZE spd").unwrap();
+    assert_eq!(
+        out(&mut s, "SELECT count(*) > 0 FROM (SELECT id, ctid, lag(ctid) OVER (ORDER BY id) p FROM spd) z WHERE ctid < p"),
+        ["[Bool(true)]"]
+    );
+    check(&mut s, "SELECT id, g FROM spd", "SELECT id, g FROM spd WHERE id > 0", 1);
+    // ("[Int4(<id>)]" a row.)
+    let ids: Vec<i64> = out(&mut s, "SELECT id FROM spd").iter().map(|r| r[6..r.len() - 2].parse().unwrap()).collect();
+    assert_eq!(ids.len(), 60000);
+    assert!(ids.windows(2).any(|w| w[0] > w[1]), "rows out of their keys' order");
+}
+
 /// A full sort over a sequential scan holds the scan's rows as they are stored
 /// (`SortNode::sort_stored`): the same rows in the same order as the sort of rows made one
 /// at a time, in memory and through runs, by one key and two, with NULLs, descending, with
