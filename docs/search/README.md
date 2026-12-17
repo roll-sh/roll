@@ -2004,11 +2004,12 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 
 Working order (2026-12-17: what touches security first, then 2026-12-07's order; the product review's gaps,
 ~/.local/share/roll-review/search/product-review-2026-11-30.md on the watchdog's machine, are folded in):
-- the document level security invariant ([dls-invariant.md](dls-invariant.md)) leaves: x-pack
-  records are read by a restriction only where named (inference endpoints, query rulesets,
-  GeoIP databases), and nothing fails when a new family is added; follow, downsample,
-  rollup, a transform's destination, shrink and split are under the check and have no test
-  row (a restore has one since #2886); documents a restriction's query looks up (a `terms` lookup, an enrich
+- the document level security invariant ([dls-invariant.md](dls-invariant.md)) leaves: an
+  x-pack family whose name is built at run time, or that reaches the store only through a
+  helper, has no decision by name (`invariant::FAMILIES` holds the 80 the source spells
+  out) and is decided by the inert prefixes alone; inference endpoints, enrich policies and
+  trained models are under the check as records and have no test row (an endpoint's put
+  asks its service); documents a restriction's query looks up (a `terms` lookup, an enrich
   index) are data, which it doesn't see; a write-only caller (no
   `read` on the index) is under no restriction and types any field, unrecorded; a reindex,
   a transform or a restore by an operator carries a restricted writer's types into an index
@@ -2016,10 +2017,11 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
   costs a restricted writer two field tables (review 2 of #2796, L4); and the check's cost
   with thousands of API keys that reach the index: about 3 ms on a 60-field index with
   2,000 such keys and 30 ms on a 2,000-field one, every check (each key is asked whether
-  it reads the index), and about 25 ms more at the first check after a key was made or
-  changed (each record is compared with the one read before, and the family before is
-  freed there, under the cache's lock; it was about 35 ms); a role's change costs about
-  1 ms more. Freeing the sources read before off the check's path is the next step;
+  it reads the index), and about 10 ms more at the first check after a key was made or
+  changed (each record is compared with the one read before; the family before is freed
+  on another thread now, which took 7 to 10 ms off that check and costs a check starting
+  right behind it 1 to 3 ms); a role's change costs about 1 ms more. What is left is the
+  comparison itself, and the copy of the whole family that every key's write makes;
 - where the read side answers less than its reference (reviews 6 and 7 of #2796, L3 and L2;
   each was run against Elasticsearch 9.5.5 or OpenSearch 3.9.0, none reads more):
   - term vectors' `term_statistics` and `field_statistics` under a role query are a 400; the
