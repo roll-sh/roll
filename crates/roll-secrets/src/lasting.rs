@@ -290,7 +290,9 @@ impl Secrets {
     /// nothing (a preview reads by its rules as saved, [`Secrets::preview_reads_unheld`]); it shows
     /// in the list until the project's next save drops it.
     pub fn keep_preview_reads(&self, caller: &Caller, project: &str, asked: &[PreviewRead], kept: &[PreviewRead]) -> Result<Vec<Lasting>> {
-        let by = self.maker_of(caller)?;
+        // Who saved it: nothing to record, no one to name (a workload identity's login may still
+        // turn the rules off).
+        let by = if asked.is_empty() && kept.is_empty() { String::new() } else { self.maker_of(caller)? };
         for r in asked {
             if !caller.allows(Action::Reveal, &r.scope(project)) {
                 return Err(Error::Forbidden(format!("{}: letting trusted previews read {}:{} needs reveal there in roll secrets", r.rule, r.environment, r.path)));
