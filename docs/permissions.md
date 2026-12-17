@@ -1646,7 +1646,9 @@ type Approval = {
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
-  data out, from a token that read outside text and private data in the last hour, or that needs
+  data out (including a request whose text lands somewhere anyone reads: a catalogue row's `lands`,
+  such as a bot session on a public repo's issue, a public bot's role, a status page's incident or
+  a notification's recipients), from a token that read outside text and private data in the last hour, or that needs
   one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text
   in the last hour. Its approval
   has `flow` (why), its summary starts "flow guard:", and the audit row's decision is

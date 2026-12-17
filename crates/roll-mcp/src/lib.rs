@@ -1190,8 +1190,12 @@ impl Ctx {
                 (None, None) => {
                     let actions: Vec<Action> = t["_meta"]["roll/actions"].as_array().into_iter().flatten().filter_map(|a| a.as_str().and_then(Action::parse)).collect();
                     let a = &t["annotations"];
-                    // A route the guard always holds after outside text (`roll/flow_holds`) counts as one that sends data out.
-                    let egress = (a["openWorldHint"] == true && a["readOnlyHint"] != true) || writes_repo(t["_meta"]["roll/product"].as_str().unwrap_or("code"), &actions) || t["_meta"]["roll/flow_holds"] == true;
+                    // A route the guard always holds after outside text (`roll/flow_holds`), or whose
+                    // text can land somewhere public (`roll/lands`), counts as one that sends data out.
+                    let egress = (a["openWorldHint"] == true && a["readOnlyHint"] != true)
+                        || writes_repo(t["_meta"]["roll/product"].as_str().unwrap_or("code"), &actions)
+                        || t["_meta"]["roll/flow_holds"] == true
+                        || t["_meta"]["roll/lands"] == true;
                     *any.get_or_init(|| tools::all().iter().any(|t| self.might_ask(t.product, t.ask_scope(), policy))) || self.guard_asks(egress, &actions, policy)
                 }
             };

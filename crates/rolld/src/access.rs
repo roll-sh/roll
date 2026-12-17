@@ -87,6 +87,11 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // The flow guard's (roll_access::flow): a write to a public repo sends data out.
         let c = code.clone();
         r.by_fn("public-repo", move |repo: &str| c.repo_is_public(repo).then(|| repo.to_string()));
+        // Where a bot's text lands (roll_access::catalog::Lands): a session's repo, a public bot.
+        let c = code.clone();
+        r.by_fn("bot-session", move |id: &str| c.bot_session_repo(id));
+        let c = code.clone();
+        r.by_fn("public-bot", move |bot: &str| c.bot_is_public(bot).then(|| bot.to_string()));
         for kind in ["change", "thread", "work", "document"] {
             let code = code.clone();
             r.by_fn(kind, move |id: &str| code.repo_of(kind, id));
@@ -762,12 +767,11 @@ fn code_tool_actions(name: &str) -> Vec<roll_auth::scope::Action> {
     all
 }
 
-/// Whether a route of a fronted roll code tool is one the flow guard always holds after outside
-/// text (a catalogue row's `flow_holds`).
-fn code_tool_flow_holds(name: &str) -> bool {
+/// Whether a route of a fronted roll code tool has a catalogue row that `f` holds for.
+fn code_tool_row(name: &str, f: impl Fn(&roll_access::catalog::Row) -> bool) -> bool {
     code_control::mcp::ROUTES.iter().filter(|r| r.0 == name).any(|(_, method, route)| {
         let sample = route.split('/').map(|s| if s.starts_with('{') { "x" } else { s }).collect::<Vec<_>>().join("/");
-        roll_access::catalog::find(method, route, &sample).is_some_and(|f| f.row.flow_holds.is_some())
+        roll_access::catalog::find(method, route, &sample).is_some_and(|found| f(found.row))
     })
 }
 
@@ -785,9 +789,13 @@ fn code_tools() -> Vec<Value> {
             let names: Vec<&str> = actions.iter().map(|a| a.as_str()).collect();
             t["_meta"] = serde_json::json!({ "roll/product": product, "roll/fronts": format!("roll code's {name}"), "roll/actions": names });
             // The flow guard holds it after outside text whatever the policy's acts (a bot's
-            // instructions): it keeps the approval argument.
-            if code_tool_flow_holds(&name) {
+            // instructions), or counts it as sending data out when where its text lands is public
+            // (a row's `lands`): it keeps the approval argument.
+            if code_tool_row(&name, |r| r.flow_holds.is_some()) {
                 t["_meta"]["roll/flow_holds"] = Value::Bool(true);
+            }
+            if code_tool_row(&name, |r| r.lands.is_some()) {
+                t["_meta"]["roll/lands"] = Value::Bool(true);
             }
             // As roll's own tools: a delete or a deploy (landing ships to the default branch) is
             // destructive for clients that read hints.
@@ -911,6 +919,15 @@ mod tests {
             .filter_map(|r| r.flow_holds.filter(|_| r.route.starts_with("/v1/code/")).map(|w| (r.method.to_string(), r.route.to_string(), w.to_string())))
             .collect();
         let ours: Vec<(String, String, String)> = ours::HELD.iter().map(|(m, r, w)| (m.to_string(), r.to_string(), w.to_string())).collect();
+        assert_eq!(ours, theirs);
+        // The routes whose text lands somewhere anyone reads: roll code's own, as the catalogue
+        // marks them (a turn's message to a teammate is roll code's alone: no grant sends one).
+        let mut theirs: Vec<&str> = roll_access::catalog::rows().iter().filter(|r| r.lands.is_some() && r.route.starts_with("/v1/code/")).map(|r| r.route).collect();
+        let mut ours: Vec<&str> = ours::LANDS.iter().filter(|(_, _, p)| *p != ours::Place::Turn).map(|(_, r, _)| *r).collect();
+        for v in [&mut theirs, &mut ours] {
+            v.sort();
+            v.dedup();
+        }
         assert_eq!(ours, theirs);
         // Its refusal of what the policy's agents_ask covers names the gate's kind, in its words.
         use code_control::mcp_policy as policy;
