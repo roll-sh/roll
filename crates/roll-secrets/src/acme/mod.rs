@@ -36,7 +36,7 @@ mod jws;
 pub use attest::DeviceAttest;
 pub use bindings::{AcmeChange, Binding, NewBinding, NewKey, Settings};
 pub(crate) use bindings::forget_ca;
-pub use devices::{AddDevices, Device, DevicePage, DeviceQuery, DevicesAdded, DevicesRemoved, NewDevice, RemoveDevices};
+pub use devices::{AddDevices, DEVICE_CERTS_MAX, Device, DevicePage, DeviceQuery, DevicesAdded, DevicesRemoved, NewDevice, RemoveDevices};
 use bindings::{binding_allows, eab_aad};
 pub(crate) use http::routes;
 
@@ -1075,7 +1075,10 @@ impl Secrets {
             }
             _ => None,
         };
+        // What a device's new certificate supersedes through the inventory, in the write that issued it.
+        let superseded = std::cell::RefCell::new(Vec::new());
         let commit = |c: &Conn<'_>, s: &pki::Signed, at: i64| {
+            superseded.borrow_mut().clear();
             if let Some(identifier) = &inventoried
                 && !devices::still_inventoried(c, req.ca, identifier, at)?
             {
@@ -1088,16 +1091,29 @@ impl Secrets {
                 params![req.ca, s.serial, a.id, live.id, id, chain, s.not_after, device],
             )?;
             c.execute("UPDATE acme_orders SET status = 'valid', serial = ?, claimed_at = NULL WHERE id = ?", params![s.serial, id])?;
+            let old = match &device {
+                Some(d) => devices::supersede(c, req.ca, d, &s.serial, at, &principal)?,
+                None => vec![],
+            };
             let what = what.clone().unwrap_or_else(|| s.names.join(", "));
-            let summary = format!("{} issued {} over ACME for {what} ({})", live.ca_name, s.serial, live.described());
+            let renewing = if old.is_empty() { String::new() } else { format!("; revoked {} as superseded", old.join(", ")) };
+            *superseded.borrow_mut() = old;
+            let summary = format!("{} issued {} over ACME for {what} ({}){renewing}", live.ca_name, s.serial, live.described());
             audit::record(c, self.keys()?, &live.project, &caller, "ca.acme.issue", None, None, &[], &summary, at)
         };
         let signed = match (subject, &device) {
             // Through the inventory, it ends no later than the device's place on it.
-            (Csr::Device(public), Some((identifier, _))) => self.sign_device(&live.project, req.ca, public, identifier, until, "acme", &principal, commit),
+            (Csr::Device(public), Some((identifier, _))) => {
+                let via = if inventoried.is_some() { pki::DeviceVia::Inventory(until) } else { pki::DeviceVia::Binding };
+                self.sign_device(&live.project, req.ca, public, identifier, via, "acme", &principal, commit)
+            }
             (Csr::Names(csr), _) => self.sign_read(&live.project, req.ca, *csr, names, None, "acme", &principal, commit),
             (Csr::Device(_), None) => Err(Error::Internal("a device's CSR on an order for names".into())),
         };
+        if signed.is_ok() && !superseded.borrow().is_empty() {
+            // This node's next CRL and OCSP answers have them at once; another node's within a minute.
+            self.crls.lock().expect("crls").revoked(req.ca);
+        }
         if let Err(e) = signed {
             // Let go of the order: it can be finalized again.
             let _ = self.db.write(|c| c.execute("UPDATE acme_orders SET status = 'pending', claimed_at = NULL WHERE id = ? AND status = 'processing'", [id]));
