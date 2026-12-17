@@ -2904,7 +2904,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "deploy*; admin with `X-Roll-Override: 1`"
+        "x-roll-action": "deploy*; admin with `X-Roll-Override: 1`; on production reveal there too for code from outside its source or another revision than its branch's head"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/deploys/{dep}": {
@@ -4678,7 +4678,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "deploy*"
+        "x-roll-action": "deploy*; on production reveal there too (a command of the caller's choosing with its values)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/jobs/{job}": {
@@ -5693,7 +5693,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "admin (it runs anything, with the variables when asked, as a shell)"
+        "x-roll-action": "admin (it runs anything, with the variables when asked, as a shell; with `variables: true`, roll secrets' reveal rule there too, on any environment)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}": {
@@ -7447,7 +7447,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "deploy*"
+        "x-roll-action": "deploy*; on production reveal there too (a variable can steer what it runs)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/variables/move": {
@@ -7955,7 +7955,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "delete (it replaces the volume's files); with `from`, reveal on that environment too (the gate decides it, an approval included)"
+        "x-roll-action": "delete (it replaces the volume's files); with `from`, reveal on that environment too (the gate decides it, an approval included); into production `from` another, reveal on production too (its files can be code)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/wake": {

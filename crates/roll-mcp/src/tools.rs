@@ -144,27 +144,7 @@ fn as_text(v: &Value) -> String {
     }
 }
 
-/// The candidate closest to `word` by edit distance, when it's close enough to be a slip (a third
-/// of the word's length, at least 2): "stauts" finds "status", "lmit" finds "limit".
-pub fn nearest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let w: Vec<char> = word.to_lowercase().chars().collect();
-    let distance = |b: &str| {
-        let b: Vec<char> = b.to_lowercase().chars().collect();
-        let mut row: Vec<usize> = (0..=b.len()).collect();
-        for (i, a) in w.iter().enumerate() {
-            let mut prev = row[0];
-            row[0] = i + 1;
-            for (j, c) in b.iter().enumerate() {
-                let next = (prev + usize::from(a != c)).min(row[j] + 1).min(row[j + 1] + 1);
-                prev = row[j + 1];
-                row[j + 1] = next;
-            }
-        }
-        row[b.len()]
-    };
-    let most = (w.len() / 3).max(2);
-    candidates.into_iter().map(|c| (distance(c), c)).filter(|(d, _)| *d <= most).min_by_key(|(d, c)| (*d, c.len())).map(|(_, c)| c)
-}
+pub use roll_auth::mcp::nearest;
 
 impl Tool {
     /// What a call can narrow a list answer with: a GET's optional query arguments (a filter, a
@@ -365,10 +345,8 @@ impl Tool {
         let clearable = self.params.iter().any(|p| p.at == At::BodyOrNull);
         for k in obj.keys() {
             if k != "approval" && !(k == "clear" && clearable) && !self.params.iter().any(|p| p.name == k) {
-                // What it takes, and the nearest name when it's a slip, so the model fixes it in one go.
                 let names: Vec<&str> = self.params.iter().map(|p| p.name).collect();
-                let near = nearest(k, names.iter().copied()).map(|n| format!(" (did you mean {n:?}?)")).unwrap_or_default();
-                return Err(format!("{}: unknown argument {k:?}{near}; it takes {}", self.name, names.join(", ")));
+                return Err(roll_auth::mcp::unknown_argument(self.name, k, &names));
             }
         }
         if !self.one_of.is_empty() && !self.one_of.iter().any(|n| obj.get(*n).is_some_and(|v| !v.is_null())) {

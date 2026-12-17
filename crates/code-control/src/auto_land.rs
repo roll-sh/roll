@@ -72,30 +72,47 @@ impl Code {
         });
     }
 
-    /// Every change of `repo_id` with auto-land on, tried (the repo just came to this node).
+    /// Every change of `repo_id` with auto-land on, tried (the repo just came to this node). One
+    /// an attempt left queued (the node went away mid-land) is open again first, and tried.
     pub(crate) fn resume_auto_land(&self, repo_id: &str) {
         match self.db.auto_land_changes(repo_id) {
             Ok(ids) => {
                 for id in ids {
-                    if let Ok(c) = self.change_or_404(&id) {
-                        self.kick_auto_land(&c);
+                    let Ok(c) = self.change_or_404(&id) else { continue };
+                    if c.state == ChangeState::Queued && self.db.unclaim_auto_land(&c.id).unwrap_or(false) {
+                        if let Ok(c) = self.change_or_404(&id) {
+                            self.emit_change(&c);
+                        }
+                        continue;
                     }
+                    self.kick_auto_land(&c);
                 }
             }
             Err(e) => tracing::warn!(repo = %repo_id, error = %e, "resuming auto-land"),
         }
     }
 
-    /// Land `change_id` if it's ready: one attempt at a time per change (a second waits for the
-    /// next tell). Nothing that holds it is bypassed; the writer who turned it on vouches for an
-    /// outsider's change, as their own Land would.
+    /// Land `change_id` if it's ready: one attempt at a time per change, and a tell during one is
+    /// tried again after it (a check finishing while another was read). Nothing that holds it is
+    /// bypassed.
     async fn try_auto_land(&self, repo_id: &str, change_id: &str) -> Result<()> {
-        if !self.auto_landing.lock().insert(change_id.to_string()) {
-            return Ok(());
+        {
+            let mut running = self.auto_landing.lock();
+            if let Some(again) = running.get_mut(change_id) {
+                *again = true;
+                return Ok(());
+            }
+            running.insert(change_id.to_string(), false);
         }
-        let out = self.auto_land_once(repo_id, change_id).await;
-        self.auto_landing.lock().remove(change_id);
-        out
+        loop {
+            let out = self.auto_land_once(repo_id, change_id).await;
+            let mut running = self.auto_landing.lock();
+            if out.is_err() || !running.get(change_id).copied().unwrap_or(false) {
+                running.remove(change_id);
+                return out;
+            }
+            running.insert(change_id.to_string(), false);
+        }
     }
 
     async fn auto_land_once(&self, repo_id: &str, change_id: &str) -> Result<()> {
@@ -108,18 +125,32 @@ impl Code {
         if r.land_policy == LandPolicy::Queue {
             return Ok(());
         }
-        // Its checks have passed: every one finished and none failed, and the required ones
-        // satisfied (passed, or roll's own skip).
+        // Its checks have passed at its head: every one reported finished and none failed, and
+        // every one it must have (the repo's required, and each `roll.toml` declares, from the
+        // default branch's head) reported and satisfied (passed, or roll's own skip). One not
+        // reported yet is waited for: a revision starts with none (the runner plans after it).
         let settings = self.settings(&r).await;
         if c.checks.iter().any(|k| !k.status.finished() || matches!(k.status, crate::model::CheckStatus::Failure | crate::model::CheckStatus::Cancelled)) {
             return Ok(());
         }
-        if settings.change_checks(&r.required_checks).iter().any(|name| !c.check(name).is_some_and(|k| k.satisfied())) {
+        let mut must = settings.change_checks(&r.required_checks);
+        must.extend(settings.declared_checks.iter().cloned());
+        if must.iter().any(|name| !c.check(name).is_some_and(|k| k.satisfied())) {
             return Ok(());
         }
         self.prepare_review(&r, &c).await;
         self.prepare_leaks(&r, &c).await;
-        if self.blockers(&r, &c, &settings).iter().any(|b| b.kind != "untrusted") {
+        // Every blocker holds it, an outsider's change's too.
+        if !self.blockers(&r, &c, &settings).is_empty() {
+            return Ok(());
+        }
+        // It lands as theirs: only while they may write the repo now (their access read as it is,
+        // never as it was when they turned it on). Gone, it goes off, said on the timeline.
+        if !self.person_caller(&by)?.is_some_and(|p| Code::writes(&p, &r)) {
+            self.db.set_auto_land(&c.id, None)?;
+            self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": "access" }))], None)?;
+            self.db.write(|db| crate::inbox::auto_land(db, &by, &c.id, &r.id))?;
+            self.emit_change(&self.change_or_404(&c.id)?);
             return Ok(());
         }
         self.auto_land_now(&r, &c, &by).await
@@ -127,13 +158,18 @@ impl Code {
 
     async fn auto_land_now(&self, r: &RepoRow, c: &Change, by: &str) -> Result<()> {
         let head = self.store.resolve_or_404(&r.id, &c.head)?;
-        self.db.set_change_state(&c.id, ChangeState::Queued, None, None)?;
+        // Only the head it checked, while it's open and auto-land is on (a push, a close or Turn
+        // off meanwhile wins): one write claims it.
+        if !self.db.claim_auto_land(&c.id, &c.head)? {
+            return Ok(());
+        }
         self.emit_change(&self.change_or_404(&c.id)?);
         match self.land(r, None, head, Some(&c.id)).await {
             Ok(LandOutcome::Landed(l)) => {
                 self.landed_by(self.credit_of(by, false).as_ref(), r, &l);
                 self.mark_landed(c, &l, Some(by))?;
                 self.db.set_auto_land(&c.id, None)?;
+                self.db.write(|db| crate::inbox::auto_land(db, by, &c.id, &r.id))?;
                 Ok(())
             }
             Ok(LandOutcome::Conflict(k)) => {
@@ -142,11 +178,13 @@ impl Code {
                 // A conflict needs a person: auto-land goes off, said on the timeline.
                 self.db.set_auto_land(&c.id, None)?;
                 self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": "conflict" }))], None)?;
+                self.db.write(|db| crate::inbox::auto_land(db, by, &c.id, &r.id))?;
                 self.emit_change(&self.change_or_404(&c.id)?);
                 Ok(())
             }
             Err(e) => {
                 self.db.set_change_state(&c.id, ChangeState::Open, None, None)?;
+                self.emit_change(&self.change_or_404(&c.id)?);
                 Err(e)
             }
         }

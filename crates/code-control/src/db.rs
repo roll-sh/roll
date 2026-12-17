@@ -1444,14 +1444,42 @@ impl Db {
         Ok(())
     }
 
-    /// The open changes of a repo with auto-land on.
+    /// The open (or, an attempt cut short, queued) changes of a repo with auto-land on.
     pub fn auto_land_changes(&self, repo_id: &str) -> Result<Vec<String>> {
-        Ok(self.sql.query("SELECT id FROM changes WHERE repo_id = ? AND auto_land_by IS NOT NULL AND state = 'open'", [repo_id], |r| r.get(0))?)
+        Ok(self.sql.query("SELECT id FROM changes WHERE repo_id = ? AND auto_land_by IS NOT NULL AND state IN ('open', 'queued')", [repo_id], |r| r.get(0))?)
+    }
+
+    /// An auto-land attempt's claim: queued, only at `head`, while open with auto-land on.
+    pub fn claim_auto_land(&self, id: &str, head: &str) -> Result<bool> {
+        Ok(self.sql.execute(
+            "UPDATE changes SET state = 'queued', updated_at = ? WHERE id = ? AND state = 'open' AND head = ? AND auto_land_by IS NOT NULL",
+            params![now(), id, head],
+        )? == 1)
+    }
+
+    /// An attempt cut short (its node went away): open again, unless the queue has it.
+    pub fn unclaim_auto_land(&self, id: &str) -> Result<bool> {
+        Ok(self.sql.execute(
+            "UPDATE changes SET state = 'open', updated_at = ? WHERE id = ? AND state = 'queued' AND auto_land_by IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM queue_entries q WHERE q.change_id = changes.id AND q.state NOT IN ('ejected', 'landed'))",
+            params![now(), id],
+        )? == 1)
     }
 
     pub fn revise_change(&self, id: &str, base: &str, head: &str, by: Option<&str>) -> Result<()> {
+        self.revise_change_from(id, None, base, head, by).map(|_| ())
+    }
+
+    /// [`Db::revise_change`] only while its head is `from` (when given): false when it moved.
+    pub fn revise_change_from(&self, id: &str, from: Option<&str>, base: &str, head: &str, by: Option<&str>) -> Result<bool> {
         self.write(|c| {
             let t = now();
+            if let Some(from) = from {
+                let now: Option<String> = c.query_row("SELECT head FROM changes WHERE id = ?", [id], |r| r.get(0)).optional()?;
+                if now.as_deref() != Some(from) {
+                    return Ok(false);
+                }
+            }
             let rev: i64 = c.query_row(
                 "UPDATE changes SET base = ?, head = ?, revision = revision + 1, state = 'open', conflict = NULL, updated_at = ? \
                  WHERE id = ? RETURNING revision",
@@ -1462,7 +1490,7 @@ impl Db {
             // Checks belong to a revision: a new one starts without results.
             c.execute("DELETE FROM checks WHERE change_id = ?", [id])?;
             c.execute("DELETE FROM check_reports WHERE change_id = ?", [id])?;
-            Ok(())
+            Ok(true)
         })
     }
 

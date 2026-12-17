@@ -193,6 +193,8 @@ CREATE TABLE IF NOT EXISTS bot_audit (
     at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_audit_bot ON bot_audit (bot_id, id);
+-- Tool calls through /v1/code/mcp (`mcp.call`) are kept 90 days.
+CREATE INDEX IF NOT EXISTS bot_audit_action ON bot_audit (action, at);
 -- The conversation on a change, and comments on an issue (work item).
 CREATE TABLE IF NOT EXISTS comments (
     id TEXT PRIMARY KEY,
