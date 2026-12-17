@@ -2863,7 +2863,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   kept, marked outdated in the review's list to copy, and never sent (it would land on the wrong
   lines); a comment on the whole file follows the file; the old side's stay (the merge base).
 
-## Search in commits, pull requests and issues (#SCOPES)
+## Search in commits, pull requests and issues (#2919)
 
 - A repo's search has Code, Commits, Pull requests and Issues under its box (GitHub's scopes): the
   same words in the default branch's commit messages and in every pull request's and issue's title,
