@@ -8894,19 +8894,20 @@ impl HashJoinNode {
 
     /// Whether ExecHashJoin would read the outer side's first row before building the hash
     /// table: it fills the outer side, or the outer side starts sooner than the hash is
-    /// built, and it doesn't fill the inner side; never for a Parallel Hash Join, whose
-    /// table the participants share (its `parallel` branch: `hj_FirstOuterTupleSlot = NULL`,
-    /// so an empty Parallel Hash leaves its outer side "never executed").
-    fn reads_outer_first(&self, ctx: &ExecCtx) -> bool {
+    /// built, and it doesn't fill the inner side. Not a Parallel Hash Join (`parallel_aware`),
+    /// which `build_waits` and the build's failure ask after this.
+    fn reads_outer_first(&self) -> bool {
         !self.merge
             && !matches!(self.kind, JoinKind::Right | JoinKind::Full)
             && (self.outer_first || matches!(self.kind, JoinKind::Left | JoinKind::Anti))
-            && !self.parallel_aware(ctx)
     }
 
     /// Whether EXPLAIN shows this join as a Parallel Hash Join: its inner side a Parallel
     /// Hash's (`ExecCtx::parallel_hashes`), or the side it hashes that join's outer Parallel
-    /// Seq Scan (EXPLAIN hashing the other way round, as `build_hashed` takes it).
+    /// Seq Scan (EXPLAIN hashing the other way round, as `build_hashed` takes it). Its
+    /// participants share the table, and ExecHashJoin's `parallel` branch reads no outer row
+    /// before it is built (`hj_FirstOuterTupleSlot = NULL`): an empty one that needs no
+    /// NULL-extended outer row leaves the outer side "never executed".
     fn parallel_aware(&self, ctx: &ExecCtx) -> bool {
         let right = Arc::as_ptr(&self.right_plan) as usize;
         ctx.parallel_hashes.borrow().iter().any(|p| p.inner == right || (p.outer_seq && p.outer == Some(right)))
@@ -8917,7 +8918,9 @@ impl HashJoinNode {
     /// can be seen by itself (a notice, a volatile call). Otherwise the build comes first,
     /// so the probes can run in a parallel scan's workers.
     fn build_waits(&self, ctx: &ExecCtx) -> bool {
-        self.reads_outer_first(ctx) && (ctx.instrumented() || crate::sql::explain::plan_observable(&self.right_plan))
+        self.reads_outer_first()
+            && (ctx.instrumented() || crate::sql::explain::plan_observable(&self.right_plan))
+            && !self.parallel_aware(ctx)
     }
 
     /// The build failed with `e`: as ExecHashJoin, which would have read the outer side
@@ -9757,7 +9760,7 @@ impl HashJoinNode {
         }
         // ExecHashJoin's first outer row before the build (`build_waits`); otherwise only
         // the build's failure asks whether the outer side has a row.
-        let outer_first = self.table.is_none() && self.reads_outer_first(ctx);
+        let outer_first = self.table.is_none() && self.reads_outer_first();
         if outer_first && self.first.is_none() && self.build_waits(ctx) {
             match self.left.next(ctx)? {
                 None => return Ok(Break(None)),
@@ -9768,7 +9771,7 @@ impl HashJoinNode {
         if !self.tried && self.table.is_none() {
             self.tried = true;
             let p = match self.probe_stage(ctx) {
-                Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx).map(Break),
+                Err(e) if outer_first && self.first.is_none() && !self.parallel_aware(ctx) => return self.outer_empty_or(e, ctx).map(Break),
                 p => p?,
             };
             // (The stage built the table. An empty one that needs no NULL-extended outer row
@@ -9784,7 +9787,7 @@ impl HashJoinNode {
             }
         }
         match self.build(ctx) {
-            Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx).map(Break),
+            Err(e) if outer_first && self.first.is_none() && !self.parallel_aware(ctx) => return self.outer_empty_or(e, ctx).map(Break),
             r => r?,
         }
         // An empty hash table: no outer row can match, and one that needs no NULL-extended
