@@ -8,7 +8,7 @@ import { botAppHref, openTeammate, turnHref } from "@/lib/bots-panel";
 import { teamBot, useTeam } from "@/lib/bots-team";
 import { exchangeEnd, exchangeGoing, exchangeVerb, issueRefs, progressOf } from "@/lib/bot-together";
 import { useCardLink } from "@/lib/workspace-cards";
-import { errorText } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { Busy } from "./session-parts";
 

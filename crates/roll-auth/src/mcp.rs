@@ -10,6 +10,48 @@
 
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
+use std::net::IpAddr;
+use std::sync::Arc;
+
+/// In the extensions of a request the MCP server makes for a tool call: the tool, its redacted
+/// arguments and the client's address (an in-process request has no peer of its own). Here so
+/// products can read it without roll-access, which re-exports it (`roll_access::evaluate::McpCall`).
+#[derive(Clone, Debug)]
+pub struct McpCall {
+    pub tool: Arc<str>,
+    pub args: Arc<Value>,
+    pub ip: Option<IpAddr>,
+    /// The client shows the person the approval page itself (MCP URL elicitation): an `ask`
+    /// answers at once instead of waiting for the decision.
+    pub elicits: bool,
+    /// The MCP client's name and version, as it said in `initialize`.
+    pub client: Option<Arc<str>>,
+    /// The MCP connection the call was made on (`conn_…`, docs/mcp.md "Sessions"): every audit row
+    /// the call writes carries it. None for what no connection made (an MCP Events delivery).
+    pub connection: Option<Arc<str>>,
+    /// Made by roll on its own, never by the agent (the credential guard's scan, an argument's
+    /// completions, `roll_find`'s lookups): what would ask a person is refused at once instead, so
+    /// typing or a lookup never opens an approval.
+    pub quiet: bool,
+    /// Nobody can be asked for it now, and its answer goes on to someone (MCP Events' webhook
+    /// deliveries and the read a subscribe makes to check them; completions and `roll_find`'s
+    /// lookups): what would ask a person is refused (`would_ask`), and the policy's `agents_ask`
+    /// holds it as it holds an agent's calls. Only a quiet probe whose answer reaches nobody (the
+    /// guard's scan) skips the policy.
+    pub unattended: bool,
+    /// The tool sends data where people or systems outside the grant read it (MCP's
+    /// `openWorldHint` on a tool that isn't read-only): the flow guard weighs it (roll-access's `flow`).
+    pub egress: bool,
+}
+
+/// Whether a request came through roll's MCP server: roll-mcp's [`McpCall`] (in process, on the
+/// node that took the call), or [`crate::AgentCall`], which the gate puts on a call it decided as an
+/// agent's, also on the node a forward reaches (where no `McpCall` is). Roll secrets never lets such
+/// a call use a person's approved reveal (docs/secrets.md, "Approved reveals"), so a product asking
+/// secrets on the request's behalf says so (`roll_secrets::Caller::through_mcp`).
+pub fn through_mcp_server(ext: &axum::http::Extensions) -> bool {
+    ext.get::<McpCall>().is_some() || ext.get::<crate::AgentCall>().is_some()
+}
 
 /// The stateless revision.
 pub const MODERN: &str = "2026-07-28";

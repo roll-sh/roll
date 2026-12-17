@@ -2027,11 +2027,15 @@ impl Runtime {
         ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "private, no-store")], axum::Json(here)).into_response()
     }
 
-    /// Whether a request is the project's automation: the bypass secret in [`BYPASS_HEADER`], or
-    /// CI's OIDC token in [`OIDC_HEADER`] that one of `bypass_issuers` takes. Never on a fork's
-    /// preview.
+    /// Whether a request is the project's automation: the bypass secret in [`BYPASS_HEADER`], a
+    /// `roll.toml` check's key for this preview there ([`Store::check_key`]: roll runs the repo's
+    /// own tests on it), or CI's OIDC token in [`OIDC_HEADER`] that one of `bypass_issuers`
+    /// takes. Never on a fork's preview.
     async fn automation(&self, preview: &str, access: Option<&crate::store::Access>, headers: &axum::http::HeaderMap) -> bool {
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        if header(BYPASS_HEADER).is_some_and(|k| self.store.check_key_opens(preview, k)) {
+            return true;
+        }
         if self.bypassed(access, header(BYPASS_HEADER)).await {
             return true;
         }
@@ -4767,6 +4771,7 @@ impl Runtime {
             // A seed's variables come from the preview (`job.env`), not a secrets environment.
             secrets: None,
             fresh: true,
+            preview: false,
         };
         // Held to what the preview's services reach: on its own network under Roll only, the
         // listed hosts through its egress proxy (a fork's migrations can't post its data out).
@@ -6364,6 +6369,21 @@ mod tests {
         rt.store.end_browser_key(&ended);
         assert!(raw(browser("GET", "api-pr1-shop", &row.id, &ended)).await.starts_with("HTTP/1.1 401"), "a finished run's key");
         assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.ends_with("service saw /hello"), "another run's is its own");
+        // A roll.toml check on the preview (`preview = true`) comes in with its run's key where
+        // the bypass secret goes: this preview only, its writes too, until its run ends. It's
+        // no cookie, a browser run's key is no header, and a preview of code from outside the
+        // repo is given none.
+        let check = |method: &str, host: &str, key: &str| ask(method, host, "/hello", &format!("{BYPASS_HEADER}: {key}\r\n"));
+        let key = rt.store.check_key(&row.id, now + 60_000).unwrap().unwrap();
+        assert!(raw(check("POST", "api-pr1-shop", &key)).await.ends_with("service saw /hello"), "the check's tests, as a person using it");
+        assert!(raw(check("GET", "web-pr2-shop", &key)).await.starts_with("HTTP/1.1 401"), "another preview refuses it");
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &key)).await.starts_with("HTTP/1.1 401"), "a check's key is no cookie");
+        assert!(raw(check("GET", "api-pr1-shop", &reads)).await.starts_with("HTTP/1.1 401"), "nor a browser run's key a header");
+        rt.store.end_browser_key(&key);
+        assert!(raw(check("GET", "api-pr1-shop", &key)).await.starts_with("HTTP/1.1 401"), "a finished run's key");
+        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
+        assert!(rt.store.check_key(&row.id, now + 60_000).unwrap().is_none(), "a fork's preview gets no key");
+        rt.store.update(&row.id, |r| r.trusted = true).unwrap();
         // A key from before a rebuild opens nothing after it (its run's nonce still kept).
         rt.store.add_rebuild(&row.id).unwrap();
         assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.starts_with("HTTP/1.1 401"), "the key from before a rebuild");
