@@ -1151,63 +1151,59 @@ impl Code {
         Ok(c)
     }
 
-    /// GitHub's "Update branch": the default branch merged into the change, as its next revision.
-    /// A merge changeset on the change's head with the default branch's head as its second parent
-    /// (so their merge base moves there), each file the default branch changed since taken or
-    /// merged 3-way as the lander merges; its branch (a pushed one) moves to it too, only from the
-    /// head the change has. A conflict changes nothing and names its files (merge on a machine).
+    /// GitHub's "Update branch" (with rebase): the change's own changesets replayed onto the default
+    /// branch's head as its next revision, each file merged 3-way as the lander merges, authors
+    /// and messages kept (`Store::rebase_onto`). Linear, so it lands as any change does. Its pushed
+    /// branch moves there too (from the head it had: a push meanwhile wins), as a `push`. A
+    /// conflict changes nothing and names its files (rebase on a machine).
     pub async fn update_branch(&self, r: &RepoRow, caller: &Caller, c: &Change) -> Result<Change> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
             return Err(Error::Conflict(format!("change {} is {}", c.number, c.state.as_str())));
         }
-        // A host's pull request takes its commits from the host: update it there.
-        if c.github_pr.is_some() || c.origin.is_some() {
-            return Err(Error::Conflict("it's the host's pull request: update its branch there".into()));
+        // A host's pull request takes its commits from the host, and so does a branch of a repo a
+        // host keeps (its next push there would no longer follow): update it there.
+        if c.github_pr.is_some() || c.origin.is_some() || (c.branch.is_some() && r.remote.is_some()) {
+            return Err(Error::Conflict("its branch follows the host: update it there".into()));
         }
         let head = self.store.resolve_or_404(&r.id, &c.head)?;
         let main = self.head(r)?.ok_or_else(|| Error::Conflict(format!("{} has no changesets yet", r.default_branch)))?;
         let base = match self.merge_base_with(r, &main, &head)? {
             crate::review::MergeBase::At(b) => b,
             crate::review::MergeBase::Unrelated => return Err(Error::Conflict(format!("it shares no history with {}", r.default_branch))),
-            crate::review::MergeBase::TooFar => return Err(Error::Conflict(format!("it's too far from {} to find where it left: merge on a machine", r.default_branch))),
+            crate::review::MergeBase::TooFar => return Err(Error::Conflict(format!("it's too far from {} to find where it left: rebase on a machine", r.default_branch))),
         };
+        if base == head {
+            return Err(Error::Conflict(format!("its changes are on {} already", r.default_branch)));
+        }
         if base == main {
             return Err(Error::Conflict(format!("it has everything on {} already", r.default_branch)));
         }
-        let edits = match self.store.merge_edits(&r.id, &base, &head, &main).await.map_err(|e| Error::Unprocessable(e.to_string()))? {
-            Ok(edits) => edits,
-            Err(paths) => {
+        let rebased = match self.store.rebase_onto(&r.id, &head, &base, &main, &self.signature(caller, None)).await {
+            Ok(Ok(cs)) => cs,
+            Ok(Err(paths)) => {
                 let shown: Vec<&str> = paths.iter().take(20).map(String::as_str).collect();
                 let more = if paths.len() > shown.len() { format!(" and {} more", paths.len() - shown.len()) } else { String::new() };
-                return Err(Error::Conflict(format!("{} and it both changed {}{more}: merge on a machine", r.default_branch, shown.join(", "))));
+                return Err(Error::Conflict(format!("{} and it both changed {}{more}: rebase on a machine", r.default_branch, shown.join(", "))));
             }
+            // What it can't replay here (a merge in it, a chain past the cap) is said; anything
+            // else (storage) is the server's.
+            Err(e) if e.to_string().contains("update it on a machine") || e.to_string().contains("changesets to replay") => return Err(Error::Unprocessable(e.to_string())),
+            Err(e) => return Err(Error::Internal(e)),
         };
-        let into = c.branch.clone().unwrap_or_else(|| format!("#{}", c.number));
-        let merge = self
-            .store
-            .create_changeset(
-                &r.id,
-                NewChangeset {
-                    base: Some(head),
-                    other_parents: vec![main],
-                    author: self.signature(caller, None),
-                    committer: None,
-                    message: format!("Merge {} into {into}", r.default_branch),
-                    edits,
-                },
-            )
-            .await?;
-        // A pushed branch moves with it, only from where the change is (a push meanwhile wins).
+        // The revision first: a crash before the branch moves leaves the change rebased and its
+        // branch where it was, which its next push revises again (never a branch ahead of it).
+        let c2 = self.revise_change_by(r, caller, c, &json!({ "changeset": cs_id(&rebased) }), None).await?;
         if let Some(branch) = &c.branch {
             let name = format!("refs/heads/{branch}");
-            if self.store.get_ref(&r.id, &name)?.is_some() {
-                self.store
-                    .update_ref(&r.id, &name, code_store::Expect::Is(head), Some(merge))
-                    .await
-                    .map_err(|_| Error::Conflict(format!("{branch} moved meanwhile: try again")))?;
+            if self.store.get_ref(&r.id, &name)? == Some(head) {
+                let moved = self.store.update_ref(&r.id, &name, code_store::Expect::Is(head), Some(rebased)).await.is_ok();
+                if moved {
+                    let hex = |cs: &ChangesetId| self.store.derive_git(&r.id, cs).ok().map(|(c, _)| c.hex());
+                    self.emit(&r.id, "push", json!({ "ref": name, "before": hex(&head), "after": hex(&rebased), "pusher": caller.identity(), "accepted": true, "reason": null }));
+                }
             }
         }
-        self.revise_change_by(r, caller, c, &json!({ "changeset": cs_id(&merge) }), None).await
+        Ok(c2)
     }
 
     /// Land a change on the default branch. Returns the land body; a conflict is
