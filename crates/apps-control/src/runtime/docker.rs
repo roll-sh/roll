@@ -1543,7 +1543,7 @@ impl Runtime for Docker {
         let mut args: Vec<&str> = vec!["create", "--name", &spec.name, "--network", &spec.network];
         // On the environment's network and the tunnel (and a closed one's way out): forwarding off,
         // so the tunnel reaches only the forwarders' ports, never the network behind them.
-        let forwarding = no_forwarding();
+        let forwarding = no_forwarding(if tailscale { super::peering_image::TAILSCALE } else { super::peering_image::WIREGUARD }).await;
         args.extend(forwarding.iter().map(String::as_str));
         for (alias, _, _) in &spec.forwards {
             args.extend(["--network-alias", alias]);
@@ -2488,7 +2488,7 @@ static BUILD_NETWORKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// rolld's) is made again. Its address on `network`.
 async fn build_relay_on(name: &str, network: &str, alias: &str, port: u16, socket_dir: &std::path::Path, home_label: &str) -> anyhow::Result<std::net::IpAddr> {
     use roll_crypto::sha2::{Digest, Sha256};
-    let forwarding = no_forwarding();
+    let forwarding = no_forwarding(super::links::IMAGE).await;
     let shape = Sha256::digest([&forwarding[..], &super::links::relay_args_as(name, "", alias, port, socket_dir, "egress")].concat().join("\0").as_bytes());
     let shape = shape.iter().take(6).map(|b| format!("{b:02x}")).collect::<String>();
     let mut args = super::links::relay_args_as(name, network, alias, port, socket_dir, "egress");
@@ -2523,15 +2523,38 @@ async fn build_relay_on(name: &str, network: &str, alias: &str, port: u16, socke
 /// (the build relay, an environment's private-network peer; review 31, findings 4 and 5): a
 /// container starts with the host's IPv4 forwarding, and a step or a tunnel that frames a packet to
 /// it for another of its networks would be passed on. Both only ever answer as themselves (a proxy,
-/// `socat`'s forwarders). IPv6's too where this host has IPv6 (the sysctl isn't there without it,
-/// and Docker would refuse the container); roll previews' egress proxy is made the same way
-/// (`roll_previews::runtime::no_forwarding`).
-pub fn no_forwarding() -> Vec<String> {
+/// `socat`'s forwarders). IPv6's too where the Docker daemon's kernel has IPv6 (the sysctl isn't
+/// there without it, and Docker would refuse the container): asked of the daemon, which may be
+/// another host's or see another kernel than rolld's (review 32, nit 2), once a process, with
+/// `image` (the container's own, pulled for it anyway); roll previews' egress proxy is made the
+/// same way (`roll_previews::runtime::no_forwarding`).
+pub async fn no_forwarding(image: &str) -> Vec<String> {
+    static IPV6: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    let ipv6 = match IPV6.get() {
+        Some(v) => *v,
+        None => match daemon_has_ipv6(image).await {
+            Some(v) => *IPV6.get_or_init(async || v).await,
+            // It couldn't tell (no image, no daemon): this host's, asked again next time.
+            None => std::path::Path::new("/proc/sys/net/ipv6/conf/all/forwarding").exists(),
+        },
+    };
     let mut args = vec!["--sysctl".to_string(), "net.ipv4.ip_forward=0".to_string()];
-    if std::path::Path::new("/proc/sys/net/ipv6/conf/all/forwarding").exists() {
+    if ipv6 {
         args.extend(["--sysctl".to_string(), "net.ipv6.conf.all.forwarding=0".to_string()]);
     }
     args
+}
+
+/// Whether the Docker daemon starts a container with IPv6 forwarding set (a throwaway one of
+/// `image`, on no network, that runs nothing of the image's): `None` when it failed for another
+/// reason than the sysctl.
+async fn daemon_has_ipv6(image: &str) -> Option<bool> {
+    let probe = ["run", "--rm", "--network", "none", "--label", &format!("{LABEL}.role=probe"), "--sysctl", "net.ipv6.conf.all.forwarding=0", "--entrypoint", "true", image];
+    match docker_within(&probe, Some(Duration::from_secs(300))).await {
+        Ok(_) => Some(true),
+        Err(e) if format!("{e:#}").contains("net.ipv6") => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// What the name of that proxy's relay starts with (a test removes its own by it).
@@ -2564,10 +2587,9 @@ async fn other_build_proxies(key: &str) -> Option<std::collections::HashSet<Stri
 }
 
 
-/// The BuildKit that runs a build's builder: the one the daemon's own builds use, pinned by digest
-/// as roll previews' builder pins it (`roll_previews::image_builder::BUILDKIT_IMAGE`), so a moved
-/// tag never changes what builds a project's code. A builder made with another is made again.
-const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c";
+/// The BuildKit that runs a build's builder ([`apps_build::BUILDKIT_IMAGE`], roll previews' too).
+/// A builder made with another is made again.
+use apps_build::BUILDKIT_IMAGE;
 
 /// The most a builder's cache keeps: BuildKit's garbage collection brings it back under this
 /// (one builder a project, so caches don't grow without bound).
