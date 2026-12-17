@@ -598,10 +598,15 @@ pub(crate) fn datum_bytes(
     align(off, al) - off + payload + 4
 }
 
-/// A varlena type stored plain (typstorage 'p': tsquery, int2vector, oidvector): its 4-byte
-/// header kept, aligned, however short the value (heap_fill_tuple packs only the others).
+/// A varlena type stored plain (typstorage 'p': tsquery, int2vector, oidvector, a base type
+/// declared so, as cube): its 4-byte header kept, aligned, however short the value
+/// (heap_fill_tuple packs only the others).
 pub fn plain_storage(ty: &DataType) -> bool {
-    matches!(ty, DataType::TsQuery | DataType::Int2Vector | DataType::OidVector)
+    match ty {
+        DataType::TsQuery | DataType::Int2Vector | DataType::OidVector => true,
+        DataType::Base(b) => b.storage == 'p',
+        _ => false,
+    }
 }
 
 /// The bytes a heap tuple of `row` takes on a page, line pointer included.
