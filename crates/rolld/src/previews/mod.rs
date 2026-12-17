@@ -335,6 +335,8 @@ pub fn start(
             intercept_private: intercept_private(),
             // Kept builds (`[preview] build`) on this node, in GiB: the oldest go past it.
             images_max_bytes: std::env::var("ROLL_PREVIEWS_IMAGES_MAX_GB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20).min(10_000) << 30,
+            // What a running service's container may write to its own disk, in GiB (0: no bound).
+            service_disk_max_bytes: std::env::var("ROLL_PREVIEWS_SERVICE_DISK_GB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(10).min(10_000) << 30,
             // A repo's own Dockerfile (`[preview] dockerfile`): its builds' directory, and what
             // each project's image builder may use.
             builds_dir: Some(home.join("previews").join("builds")),

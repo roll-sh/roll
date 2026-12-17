@@ -1112,7 +1112,8 @@ export interface ChangeHistoryEvent {
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
-  data: { label?: string; from?: string; to?: string; lane?: string };
+  /** `reason`: why the queue took it out (a failed check, a conflict). */
+  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string };
   outside?: boolean;
 }
 
@@ -1487,10 +1488,13 @@ export interface ReviewRequest {
 /** A comment on lines of a file, sent with a review. */
 export interface NewReviewComment {
   path: string;
+  /** 0 with `subject: "file"`: on the whole file. */
   line: number;
   start_line?: number;
   side?: ThreadSide;
   body: string;
+  /** `file`: a comment on the whole file (GitHub's), no line. */
+  subject?: "file";
 }
 
 export interface ReviewSettings {

@@ -2818,6 +2818,51 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   changes". A comment on its old side names the old file, as the API reads it, and its drafts show
   there. The bytes are compared off the async threads (a file's history's too, since #2897).
 
+## The thirty-third review's fixes (#2908)
+
+- A notebook's attached picture costs its bytes each time a cell shows it, at most the notebook's
+  size in all (a cell naming one a thousand times was a thousand copies); its file and a README's
+  are sized before they're read; the revision is the one it resolves to (` main` is `main`, one
+  rendering), notebooks have their own cache, and a rendering over 256 KB isn't kept.
+- Math keeps its spaces (`\quad`, `\,`) and its tables' alignment and rules (`aligned`, `cases`,
+  `array`): pulldown-latex's sizes and fixed classes pass the sanitizer, styled under `.markdown`.
+- The merge queue's lines are on the timeline however it happened: queued by Land on a queue repo
+  or a revert, taken out by the queue (with why), by draft or by closing.
+- A Viewed mark that didn't reach roll (a failed send, a click before roll answered) stays and is
+  sent again; a repo's deletion takes its Viewed marks; a timeline reads every page of events.
+- A followed history reads 20,000 changesets a page in all, renames with edits or not; a one-line
+  blame run's message names its author on hover.
+
+## A file tree beside a pull request's diff (#2910)
+
+- On a wide screen a diff of more than two files has its files as a tree beside it (GitHub's),
+  sticky as it scrolls: folders fold (a run of lone folders is one row), a filter narrows it, each
+  file says how it changed, whether it's viewed (or changed since) and its open threads, the file in
+  view is marked, and a click goes to it. Files opens and closes it, remembered in the browser; a
+  phone keeps the list.
+
+## Mentions in review threads (#2913)
+
+- A review thread's reply, a line comment, a draft's edit and the review's summary offer people as
+  `@` is typed, as the conversation's box does (its list, its keys), people only: a review
+  thread's mention tells the person (their inbox) and summons no bot. The pull request's page gives
+  the box (`ReviewTextBox`); the diff's other pages keep a plain textarea, loading nothing more.
+
+## Comments on a whole file (#2915)
+
+- A file in a pull request's diff has Comment on this file in its header (GitHub's file comment):
+  its threads, drafts and composer sit under the header, not at a line. The API takes `subject:
+  "file"` (kept as line 0), on a binary file too; it follows the file to new revisions, mirrors to
+  and from GitHub as a file comment, and its suggestions don't apply. MCP's comment tool takes it.
+
+## A pending review's comments follow a new revision (#2918)
+
+- Comments written on an older revision of a pull request move to where their lines are now, as
+  its threads do (`lib/draft-carry.ts`, the server's `lines::carry` in the browser: every line
+  unchanged and still together), once the files at both heads are read. One whose lines changed is
+  kept, marked outdated in the review's list to copy, and never sent (it would land on the wrong
+  lines); a comment on the whole file follows the file; the old side's stay (the merge base).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2834,9 +2879,8 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **A pull request's page, against GitHub's** (#2793's review): an update/rebase from the page (the files both
-   changed are said since #2797); auto-land when checks pass; a persistent file tree; a pending review's drafts kept on a
-   new revision at stale lines; mentions; file-level comments.
+3. **A pull request's page, against GitHub's** (#2793's review): an update from the page (the files both changed are said since #2797; it needs a store
+   operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass.
 4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
    fork's blame in lockdown.

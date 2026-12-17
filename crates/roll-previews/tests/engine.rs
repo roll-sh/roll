@@ -247,6 +247,8 @@ type Prepared = (String, String, Vec<(String, String)>);
 struct Dirs {
     prepared: parking_lot::Mutex<Vec<Prepared>>,
     at: std::net::SocketAddr,
+    /// What each container's own layer holds, with no quota to hold it.
+    wrote: std::sync::atomic::AtomicU64,
 }
 
 #[async_trait::async_trait]
@@ -278,6 +280,9 @@ impl code_preview::Isolation for Dirs {
     async fn remove_leftovers(&self, _: code_preview::Kind) {}
     fn reach(&self, url: &str) -> String {
         url.to_string()
+    }
+    async fn over_disk(&self, _: &str, max: u64) -> Option<u64> {
+        Some(self.wrote.load(std::sync::atomic::Ordering::SeqCst)).filter(|bytes| *bytes > max)
     }
 }
 
@@ -312,10 +317,32 @@ async fn monorepo(dir: &std::path::Path, files: serde_json::Value) -> (Arc<roll_
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
         }
     });
-    let iso = Arc::new(Dirs { prepared: Default::default(), at });
+    let iso = Arc::new(Dirs { prepared: Default::default(), at, wrote: Default::default() });
     let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), source, engine.store.clone());
     rt.attach(&engine);
     (engine, rt, iso, p.id)
+}
+
+/// A running service whose container wrote past a service's disk bound, on a node with no quota
+/// to hold it: stopped on the runtime's pass, failed, and its preview's activity says why. One
+/// within the bound runs on.
+#[tokio::test]
+async fn a_service_over_its_disks_bound_is_stopped_saying_why() {
+    use roll_previews::ports::Apps;
+    let dir = tempfile::tempdir().unwrap();
+    let toml = "[[preview.services]]\nname = \"web\"\nimage = \"node:22\"\nrun = \"node server.js\"\nport = 3000\n";
+    let (engine, rt, iso, id) = monorepo(dir.path(), json!({ "roll.toml": { "content": toml }, "server.js": { "content": "web" } })).await;
+    let web = || engine.store.services(&id).unwrap().into_iter().find(|s| s.name == "web").unwrap();
+    rt.wake(&id, "web").await.unwrap();
+    iso.wrote.store(1 << 30, std::sync::atomic::Ordering::SeqCst);
+    rt.bound_disks().await;
+    assert_eq!(web().state, roll_previews::ServiceState::Running, "1 GiB is within the 10 GiB a service may write");
+    iso.wrote.store(11 << 30, std::sync::atomic::Ordering::SeqCst);
+    rt.bound_disks().await;
+    assert_eq!(web().state, roll_previews::ServiceState::Failed);
+    let said: Vec<String> = engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    let why = "web failed: it wrote 11264 MiB to its container's own disk, more than a preview's service may (10240 MiB); roll stopped it";
+    assert!(said.iter().any(|m| m == why), "{said:?}");
 }
 
 /// A monorepo's `[[preview.services]]` run side by side in one preview, each from its own `dir`

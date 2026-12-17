@@ -183,8 +183,10 @@ pub(crate) async fn comment_event(code: &Code, hub: &Hub, r: &RepoRow, e: &PullR
 
 /// A thread for a GitHub comment that starts one, keyed by the comment's id.
 async fn open_thread(code: &Code, r: &RepoRow, c: &Change, author: &Reviewer, cm: &ReviewComment) -> Result<Thread> {
-    let line = cm.line.or(cm.original_line).unwrap_or(1).max(1);
-    let start = cm.start_line.or(cm.original_start_line).unwrap_or(line).clamp(1, line);
+    // A file comment has no line: line 0, roll's whole-file thread.
+    let file = cm.subject_type.as_deref() == Some("file");
+    let line = if file { 0 } else { cm.line.or(cm.original_line).unwrap_or(1).max(1) };
+    let start = if file { 0 } else { cm.start_line.or(cm.original_start_line).unwrap_or(line).clamp(1, line) };
     let side = if cm.side.as_deref() == Some("LEFT") { "old" } else { "new" };
     let (revision, at) = revision_of(code, r, c, cm.commit_id.as_deref())?;
     let ext = cm.id.to_string();
@@ -211,7 +213,7 @@ async fn open_thread(code: &Code, r: &RepoRow, c: &Change, author: &Reviewer, cm
         source: SOURCE,
         external_id: Some(&ext),
     })?;
-    if cm.line.is_none() {
+    if cm.line.is_none() && !file {
         // Outdated on GitHub already.
         code.db.move_thread(&id, None, revision, at.as_deref().unwrap_or(&c.head))?;
     }
@@ -289,10 +291,15 @@ fn signed_gh(author: &Reviewer, body: &str) -> String {
 
 fn draft(th: &Thread, body: &str) -> DraftReviewComment {
     let side = if th.side == "old" { "LEFT" } else { "RIGHT" };
+    // On the whole file: GitHub's file comment, no line.
+    if th.line == 0 {
+        return DraftReviewComment { path: th.path.clone(), line: None, side: None, subject_type: Some("file".into()), start_line: None, start_side: None, body: body.to_string() };
+    }
     DraftReviewComment {
         path: th.path.clone(),
-        line: th.line,
-        side: side.into(),
+        line: Some(th.line),
+        side: Some(side.into()),
+        subject_type: None,
         start_line: (th.start_line < th.line).then_some(th.start_line),
         start_side: (th.start_line < th.line).then(|| side.to_string()),
         body: body.to_string(),
@@ -337,7 +344,7 @@ pub(crate) async fn post_review(code: &Code, hub: &Hub, id: &str) -> Result<()> 
         if !threads.is_empty() {
             let made = hub.client.review_comments(l.installation_id, &l.owner, &l.repo, pr, posted.id).await.map_err(gh)?;
             for t in &threads {
-                if let Some(m) = made.iter().find(|m| m.path == t.path && m.line.or(m.original_line) == Some(t.line)) {
+                if let Some(m) = made.iter().find(|m| m.path == t.path && (m.line.or(m.original_line) == Some(t.line) || (t.line == 0 && m.subject_type.as_deref() == Some("file")))) {
                     code.db.set_thread_external(&t.id, &m.id.to_string())?;
                     if let Some(first) = t.comments.first() {
                         code.db.set_comment_external(&first.id, &m.id.to_string())?;

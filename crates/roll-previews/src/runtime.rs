@@ -156,12 +156,15 @@ pub struct RuntimeConfig {
     pub builder_cpus: f64,
     /// The least free disk an image build starts with.
     pub build_free_disk_min_bytes: u64,
+    /// The most a running service's container may write to its own disk
+    /// (`ROLL_PREVIEWS_SERVICE_DISK_GB`; zero: no bound): a quota where Docker's storage driver
+    /// has one, else read on the tick, and a service past it is stopped (docs/previews.md, "A
+    /// service's disk").
+    pub service_disk_max_bytes: u64,
 }
 
-/// Previews' range by default: `10.253.0.0/16`, 1,024 previews' networks on a node (Postgres takes
-/// `10.251.0.0/16`, apps `10.252.0.0/16`), clear of Docker's own pools, which every network on
-/// the host shares and which hold about 30.
-pub const NETWORKS: roll_net::subnets::Pool = roll_net::subnets::Pool::of([10, 253, 0, 0], 16);
+/// Previews' range by default ([`code_preview::docker::NETWORKS`]).
+pub const NETWORKS: roll_net::subnets::Pool = code_preview::docker::NETWORKS;
 
 /// Playwright's image has a headless Chromium shell (its path names its version).
 pub const SCREENSHOT_IMAGE: &str = "mcr.microsoft.com/playwright:v1.64.1-noble";
@@ -245,6 +248,7 @@ impl Default for RuntimeConfig {
             builder_memory_mb: 4096,
             builder_cpus: 2.0,
             build_free_disk_min_bytes: 16 << 30,
+            service_disk_max_bytes: 10 << 30,
         }
     }
 }
@@ -277,6 +281,8 @@ pub struct Runtime {
     /// Held while a preview's egress proxy is checked and (re)made: its services start at once,
     /// and two makes under the one name would refuse each other (or one remove the other's).
     egress_making: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held by the pass over running services' disks ([`Runtime::bound_disks`]).
+    disks: Arc<tokio::sync::Mutex<()>>,
     /// What tells a preview's interception (rolld, from roll secrets), set once.
     intercepts: OnceLock<Arc<dyn crate::ports::Intercepts>>,
     /// How `bypass_issuers`' keys are fetched (rolld's guarded client), set once; none: no token
@@ -535,6 +541,7 @@ impl Runtime {
             browsers_failed: Mutex::new(None),
             browsers_building: tokio::sync::Mutex::new(()),
             egress_making: Mutex::new(HashMap::new()),
+            disks: Arc::default(),
             intercepts: OnceLock::new(),
             oidc: OnceLock::new(),
             oidc_keys: Arc::default(),
@@ -568,6 +575,13 @@ impl Runtime {
                 tick.tick().await;
                 let Some(rt) = this.upgrade() else { return };
                 rt.reap().await;
+                // Apart from the reaper (measuring a layer reads its files), one pass at a time.
+                if let Ok(turn) = rt.disks.clone().try_lock_owned() {
+                    tokio::spawn(async move {
+                        rt.bound_disks().await;
+                        drop(turn);
+                    });
+                }
             }
         });
     }
@@ -606,6 +620,8 @@ impl Runtime {
                 if rt.iso.can().builds == Keeps::Image {
                     rt.drop_builds(preview, None).await;
                 }
+                // Its network was this node's: its new holder makes its own.
+                rt.drop_network(preview).await;
             }
         });
     }
@@ -930,24 +946,22 @@ impl Runtime {
         tokio::time::timeout_at(by, self.run_container(preview, service, live, &t, job, image, stops)).await.map_err(|_| late())?
     }
 
-    /// The network of `preview`'s own that code held to roll's products (`egress`: `roll`) runs
-    /// on; none for code that reaches anything. Where this runtime closes no network
+    /// The network of `preview`'s own its code runs on ([`Runtime::network`]), with no route out
+    /// when it's held to roll's products (`egress`: `roll`). Where this runtime closes no network
     /// ([`code_preview::Can::closed_egress`]) such code is refused, said once in the preview's
     /// activity (`what`: the service, or a command of its project's): it never runs open
     /// instead. The engine refuses the same rules before it gets here (`Engine::refuse_unkept`);
     /// this is what holds whoever asks.
     async fn closed_network(&self, preview: &str, what: &str, egress: crate::settings::EgressRule) -> anyhow::Result<Option<code_preview::isolation::Network>> {
-        if egress != crate::settings::EgressRule::Roll {
-            return Ok(None);
-        }
-        if !self.iso.can().closed_egress {
+        let closed = egress == crate::settings::EgressRule::Roll;
+        if closed && !self.iso.can().closed_egress {
             let why = format!("its code is held to roll's products (egress: \"roll\"), and this server's runtime ({}) can't close a preview's network", self.iso.name());
             if self.told_rebuilds.lock().insert((preview.to_string(), what.to_string(), why.clone())) {
                 let _ = self.store.log(preview, &format!("{what} doesn't start: {why}"));
             }
             anyhow::bail!("{why}");
         }
-        Ok(Some(preview_network(preview, self.cfg.networks).await?))
+        self.network(preview, closed).await
     }
 
     /// The service's environment, and the job its container is made from (its preview's network
@@ -982,10 +996,12 @@ impl Runtime {
             // Package caches shared by every preview of the repo's own code: a second preview
             // installs from what the first downloaded. A fork's preview has one of its own.
             cache: Some(job_cache(&t.repo, preview, t.untrusted)),
-            // The project limits what its previews' code reaches: the preview's own network,
-            // or no start at all where this runtime closes none.
+            // The preview's own network, whatever its project's egress: with no route out when
+            // the project limits what its previews' code reaches, or no start at all where this
+            // runtime closes none.
             network: self.closed_network(preview, service, t.egress).await?,
             hardened: false,
+            disk_bytes: Some(self.cfg.service_disk_max_bytes).filter(|b| *b > 0),
             keep: false,
             own_image: t.spec.dockerfile.is_some(),
         };
@@ -993,10 +1009,11 @@ impl Runtime {
         // out of its network (code that ignores the variables still can't get out).
         let mut job = job;
         // No hosts listed (any more): no proxy left on the network with an old list.
-        if job.network.is_some() && t.egress_hosts.is_empty() {
+        let closed = job.network.as_ref().filter(|n| n.closed);
+        if closed.is_some() && t.egress_hosts.is_empty() {
             self.drop_egress_proxy(preview).await;
         }
-        if let Some(n) = job.network.as_ref().filter(|_| !t.egress_hosts.is_empty()) {
+        if let Some(n) = closed.cloned().filter(|_| !t.egress_hosts.is_empty()) {
             self.egress_proxy(preview, &n.name, &t.egress_hosts).await?;
             self.trust_intercept_ca(preview, &mut job);
             let proxy = format!("http://{EGRESS_ALIAS}:3128");
@@ -3720,13 +3737,9 @@ impl Apps for Runtime {
         }
         // The preview's own network goes with its last container (refused while one's attached),
         // its egress proxy first when no service of the preview is left.
-        if self.iso.name() == "docker" {
-            let others = self.live.lock().keys().any(|(p, s)| p == preview && s != service);
-            if !others {
-                code_preview::docker::remove(&egress_name(preview)).await;
-                self.egress_making.lock().remove(preview);
-            }
-            let _ = code_preview::docker::docker(&["network", "rm", &network_name(preview)]).await;
+        let others = self.live.lock().keys().any(|(p, s)| p == preview && s != service);
+        if !others {
+            self.drop_network(preview).await;
         }
         if let Ok(services) = self.store.services(preview)
             && let Some(svc) = services.iter().find(|s| s.name == service)
@@ -4486,7 +4499,7 @@ impl Runtime {
         // listed hosts through its egress proxy (a fork's migrations can't post its data out).
         let mut env = env;
         let network = self.closed_network(&job.preview, "its command", job.egress).await?;
-        if let Some(n) = network.as_ref().filter(|_| !job.egress_hosts.is_empty()) {
+        if let Some(n) = network.as_ref().filter(|n| n.closed && !job.egress_hosts.is_empty()) {
             self.egress_proxy(&job.preview, &n.name, &job.egress_hosts).await?;
             let proxy = format!("http://{EGRESS_ALIAS}:3128");
             for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -4549,7 +4562,7 @@ fn note_crops<'a>(asked: &[&str], said: &str, pngs: impl Iterator<Item = &'a str
 pub(crate) const EGRESS_JS: &str = include_str!("egress.js");
 
 /// What an egress proxy's container is made with so it's never a router: it sits on two networks
-/// (the closed one it serves and Docker's default one, its way out), and a container starts with
+/// (the closed one it serves and the proxies' way out, [`code_preview::docker::WAY_OUT`]), and a container starts with
 /// IP forwarding on, so the kernel in it would pass packets from one to the other. Code on the
 /// closed network has `NET_RAW` and can address a packet to the proxy for anywhere: with
 /// forwarding off the proxy only ever answers as itself, on its port. IPv6's is set where this
@@ -4570,7 +4583,8 @@ fn egress_name(preview: &str) -> String {
 
 impl Runtime {
     /// The preview's egress proxy running with `hosts` (made again when they changed): on the
-    /// preview's network as [`EGRESS_ALIAS`] and on Docker's default one, its way out.
+    /// preview's network as [`EGRESS_ALIAS`] and on the proxies' own one, its way out
+    /// ([`code_preview::docker::WAY_OUT`]).
     /// Remove the preview's egress proxy (its project lists no hosts any more), under the same
     /// lock as making it.
     async fn drop_egress_proxy(&self, preview: &str) {
@@ -4686,7 +4700,9 @@ impl Runtime {
         // What it's made with is part of what it is: a proxy made before forwarding was turned
         // off in it is made again.
         let sysctls = no_forwarding();
-        let list = serde_json::to_string(&(&hosts, intercept.as_ref().map(|(_, c, _)| c), &sysctls))?;
+        // Its way out, part of what it is too: one made on Docker's default network is made again.
+        let out = code_preview::docker::way_out(self.cfg.networks).await?;
+        let list = serde_json::to_string(&(&hosts, intercept.as_ref().map(|(_, c, _)| c), &sysctls, out))?;
         let digest = format!("{:016x}", list.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)));
         let name = egress_name(preview);
         let running = code_preview::docker::docker(&["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"sh.roll.egress\"}}", &name]).await.ok();
@@ -4710,8 +4726,8 @@ impl Runtime {
         args.extend(["--env".into(), format!("HOSTS={}", serde_json::to_string(&hosts)?), "--env".into(), format!("ROLL_EGRESS_JS={EGRESS_JS}"), self.cfg.screenshot_image.clone(), "sh".into(), "-c".into(), r#"node -e "$ROLL_EGRESS_JS""#.into()]);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         code_preview::docker::docker(&argv).await?;
-        // Its way out: Docker's default network too.
-        code_preview::docker::docker(&["network", "connect", "bridge", &name]).await?;
+        // Its way out: the proxies' own network too, where no container reaches another.
+        code_preview::docker::docker(&["network", "connect", out, &name]).await?;
         Ok(())
     }
 }
@@ -4719,57 +4735,65 @@ impl Runtime {
 /// What a service's command runs after when its preview is intercepted (`trust_intercept_ca`).
 const TRUST_INTERCEPT_CA: &str = r#"if [ -n "$ROLL_INTERCEPT_CA" ]; then printf '%s\n' "$ROLL_INTERCEPT_CA" > /tmp/roll-intercept-ca.pem; b=/tmp/roll-ca-bundle.pem; : > "$b"; for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do if [ -r "$f" ]; then cat "$f" >> "$b"; break; fi; done; cat /tmp/roll-intercept-ca.pem >> "$b"; export NODE_EXTRA_CA_CERTS=/tmp/roll-intercept-ca.pem SSL_CERT_FILE="$b" REQUESTS_CA_BUNDLE="$b" CURL_CA_BUNDLE="$b"; fi"#;
 
-/// The network a preview whose project limits egress runs on (docs/previews.md, "Egress").
-fn network_name(preview: &str) -> String {
-    format!("roll-previews-net-{}", preview.trim_start_matches("pv_"))
-}
+pub(crate) use code_preview::docker::used_subnets;
 
-/// Every IPv4 subnet a Docker network on this host holds. A network removed since the listing
-/// (another preview's, another product's) is "not found" and holds none: docker still prints the
-/// others' and exits 1, and they count.
-pub(crate) async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
-    let ids = code_preview::docker::docker(&["network", "ls", "-q"]).await?;
-    let ids: Vec<&str> = ids.split_whitespace().collect();
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let out = tokio::process::Command::new("docker").args(["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]).args(&ids).stdin(std::process::Stdio::null()).output().await?;
-    let errors = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && errors.lines().any(|l| !l.trim().is_empty() && !l.contains("not found")) {
-        anyhow::bail!("docker network inspect: {}", errors.trim());
-    }
-    Ok(roll_net::subnets::parse(&String::from_utf8_lossy(&out.stdout)))
-}
-
-/// The preview's own network, made `--internal` (no route out) on a /26 of `pool` if it isn't
-/// there yet, with its gateway (where its containers reach roll's products).
-async fn preview_network(preview: &str, pool: roll_net::subnets::Pool) -> anyhow::Result<code_preview::isolation::Network> {
-    use code_preview::docker::docker;
-    let name = network_name(preview);
-    let gateway = |name: String| async move { docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", &name]).await.ok().and_then(|g| g.split_whitespace().next().map(str::to_string)) };
-    if let Some(g) = gateway(name.clone()).await {
-        return Ok(code_preview::isolation::Network { name, gateway: g });
-    }
-    // Another network (another node's, another product's) can take the subnet between the look
-    // and the create: the next free one then. Two starts at once may both make this one: the
-    // second's "already exists" is fine.
-    for _ in 0..3 {
-        let used = used_subnets().await?;
-        let subnet = pool.free_for(preview, &used).ok_or_else(|| anyhow::anyhow!("no /{} left in previews' range {pool} (ROLL_PREVIEWS_NETWORKS)", roll_net::subnets::PREFIX))?;
-        let mut args: Vec<String> = vec!["network".into(), "create".into(), "--internal".into(), "--subnet".into(), subnet.clone(), "--label".into(), format!("{}=preview", code_preview::docker::LABEL)];
-        if let Some(l) = code_preview::docker::home_label() {
-            args.extend(["--label".into(), l]);
+impl Runtime {
+    /// The preview's own network on this node, made if it isn't there (docs/previews.md, "A
+    /// network of its own"): `closed` with no route out. `None` where the isolation makes none.
+    async fn network(&self, preview: &str, closed: bool) -> anyhow::Result<Option<code_preview::isolation::Network>> {
+        if self.iso.name() != "docker" {
+            return self.iso.network(preview, closed).await;
         }
-        args.push(name.clone());
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        match docker(&argv).await {
-            Err(e) if e.to_string().contains("overlaps") => tracing::debug!(network = %name, %subnet, "subnet taken meanwhile; another"),
-            Err(e) if !e.to_string().contains("already exists") => return Err(e),
-            _ => break,
+        code_preview::docker::preview_network(preview, self.cfg.networks, closed).await.map(Some)
+    }
+
+    /// The preview has no container left on this node (its last service went, or it moved to
+    /// another node): its egress proxy goes, then its network.
+    async fn drop_network(&self, preview: &str) {
+        if self.iso.name() == "docker" {
+            code_preview::docker::remove(&egress_name(preview)).await;
+            self.egress_making.lock().remove(preview);
+        }
+        self.iso.remove_network(preview).await;
+    }
+
+    /// One pass over the running services' own disks (the tick's): one past the bound is
+    /// stopped, and its preview's activity says why. Nothing where a quota holds them
+    /// ([`Isolation::over_disk`]).
+    pub async fn bound_disks(&self) {
+        let max = self.cfg.service_disk_max_bytes;
+        if max == 0 {
+            return;
+        }
+        let running: Vec<((String, String), Arc<Live>)> = self.live.lock().iter().filter(|(_, l)| matches!(*l.phase.borrow(), Phase::Running { .. })).map(|(k, l)| (k.clone(), l.clone())).collect();
+        for ((preview, service), live) in running {
+            let Some(name) = live.container.lock().clone() else { continue };
+            let Some(bytes) = self.iso.over_disk(&name, max).await else { continue };
+            let why = format!("it wrote {} MiB to its container's own disk, more than a preview's service may ({} MiB); roll stopped it", bytes >> 20, max >> 20);
+            self.stop_over_disk(&preview, &service, &live, &name, why).await;
         }
     }
-    let g = gateway(name.clone()).await.ok_or_else(|| anyhow::anyhow!("couldn't make the preview's network {name}"))?;
-    Ok(code_preview::isolation::Network { name, gateway: g })
+
+    /// Stop a running service whose container wrote past its disk's bound: failed, saying why.
+    /// Its next visit starts it again with an empty layer.
+    async fn stop_over_disk(&self, preview: &str, service: &str, live: &Live, name: &str, why: String) {
+        let _turn = live.lifecycle.lock().await;
+        // Another container since it was measured (a redeploy, a wake): not this one's bytes.
+        if live.container.lock().as_deref() != Some(name) {
+            return;
+        }
+        live.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        live.container.lock().take();
+        let out = self.iso.logs_tail(name, KEEP_LINES).await;
+        self.iso.release(name).await;
+        self.keep_output(preview, service, live, false, &out).await;
+        let ran = live.started.lock().take().map(|t| t.elapsed().as_millis() as i64).unwrap_or(0);
+        warn!(%preview, %service, %why, "preview service over its disk's bound; stopped");
+        live.phase.send_replace(Phase::Failed(why.clone()));
+        if let Ok(e) = self.engine() {
+            e.observed(preview, service, ServiceState::Failed, Some(why), ran).await;
+        }
+    }
 }
 
 /// The other pages a screenshot run took: what it said about each (`[{path, errors}]`, in order)
@@ -5313,22 +5337,57 @@ fn with_skew_cookie(mut resp: Response, push: Option<String>, name: &str, secure
 #[cfg(test)]
 mod tests {
     /// A preview's own network takes a /26 of previews' range, never one of Docker's shared pools
-    /// (about 30 networks for the whole host), and it's internal. Needs Docker; skipped without.
+    /// (about 30 networks for the whole host): internal when its project limits egress, with a
+    /// route out otherwise. Needs Docker; skipped without.
     #[tokio::test]
     async fn a_previews_network_takes_a_slash_26_of_its_range() {
         if code_preview::docker::docker(&["version", "-f", "{{.Server.Version}}"]).await.is_err() {
             eprintln!("no Docker here: skipped");
             return;
         }
-        let preview = format!("pv_net{}", &crate::store::new_token()[..10]);
-        let net = super::preview_network(&preview, super::NETWORKS).await.unwrap();
-        let said = code_preview::docker::docker(&["network", "inspect", "-f", "{{.Internal}} {{range .IPAM.Config}}{{.Subnet}}{{end}}", &net.name]).await;
-        let _ = code_preview::docker::docker(&["network", "rm", &net.name]).await;
+        for closed in [true, false] {
+            let preview = format!("pv_roll-test-net{}", &crate::store::new_token()[..10]);
+            let net = code_preview::docker::preview_network(&preview, super::NETWORKS, closed).await.unwrap();
+            let said = code_preview::docker::docker(&["network", "inspect", "-f", "{{.Internal}} {{range .IPAM.Config}}{{.Subnet}}{{end}}", &net.name]).await;
+            code_preview::docker::remove_preview_networks(&preview).await;
+            let said = said.unwrap();
+            let (internal, subnet) = said.split_once(' ').unwrap();
+            assert_eq!(internal, closed.to_string(), "{}", net.name);
+            assert!(subnet.starts_with("10.253.") && subnet.ends_with("/26"), "{subnet}");
+            assert!(net.gateway.starts_with("10.253.") && net.closed == closed, "{}", net.gateway);
+            assert!(code_preview::docker::docker(&["network", "inspect", &net.name]).await.is_err(), "removed with its preview");
+        }
+    }
+
+    /// A closed preview's egress proxy is on its preview's network and on the proxies' way out,
+    /// never Docker's default network (where any container on the host could use it, and the
+    /// keys it swaps in), with forwarding off; it and the network go with the preview. Needs
+    /// Docker and the proxy's image; skipped without.
+    #[tokio::test]
+    async fn an_egress_proxy_takes_its_way_out_off_dockers_default_network() {
+        use code_preview::docker::docker;
+        if docker(&["image", "inspect", "-f", "ok", super::SCREENSHOT_IMAGE]).await.is_err() {
+            eprintln!("no Docker or {} here: skipped", super::SCREENSHOT_IMAGE);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let rt = Runtime::new(RuntimeConfig::default(), Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
+        let preview = format!("pv_roll-test-eg{}", &crate::store::new_token()[..10]);
+        let net = code_preview::docker::preview_network(&preview, super::NETWORKS, true).await.unwrap();
+        let made = rt.egress_proxy(&preview, &net.name, &["example.com".to_string()]).await;
+        let said = docker(&["inspect", "-f", "{{range $n, $c := .NetworkSettings.Networks}}{{$n}} {{end}}|{{json .HostConfig.Sysctls}}", &egress_name(&preview)]).await;
+        rt.drop_network(&preview).await;
+        made.unwrap();
         let said = said.unwrap();
-        let (internal, subnet) = said.split_once(' ').unwrap();
-        assert_eq!(internal, "true");
-        assert!(subnet.starts_with("10.253.") && subnet.ends_with("/26"), "{subnet}");
-        assert!(net.gateway.starts_with("10.253."), "{}", net.gateway);
+        let (nets, sysctls) = said.split_once('|').unwrap();
+        let mut nets: Vec<&str> = nets.split_whitespace().collect();
+        nets.sort_unstable();
+        let mut wanted = [net.name.as_str(), code_preview::docker::WAY_OUT];
+        wanted.sort_unstable();
+        assert_eq!(nets, wanted, "its preview's network and the way out, not `bridge`");
+        assert!(sysctls.contains("\"net.ipv4.ip_forward\":\"0\""), "{sysctls}");
+        assert!(docker(&["inspect", "-f", "{{.Name}}", &egress_name(&preview)]).await.is_err() && docker(&["network", "inspect", "-f", "{{.Name}}", &net.name]).await.is_err(), "gone with the preview");
     }
 
     use super::*;

@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type TextareaHTMLAttributes } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject, type TextareaHTMLAttributes } from "react";
 import { Portrait } from "@/components/repo/avatar";
 import { viewerBots, type MentionOption } from "@/lib/bots-api";
 import { LiveBotAvatar } from "./live-avatar";
@@ -44,6 +44,10 @@ type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChan
   repo: string;
   /** Every bot the list has offered, by how it's written (`rev`, `acme/rev`): what a comment's acks are predicted from. */
   onBots?: (bots: Map<string, { owner: string; handle: string }>) => void;
+  /** People only: where a mention tells a person but summons no bot (a review thread's comment). */
+  peopleOnly?: boolean;
+  /** The textarea, for a caller that focuses it. */
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
 };
 
 /**
@@ -52,8 +56,9 @@ type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChan
  * hexagon and "bot"), a bot that would hold now saying why. It's the keyboard's first: ↑ ↓ walk the
  * list, Enter or Tab puts the name in, Escape closes it until the next `@`. Floats as `pop`.
  */
-export function MentionTextarea({ value, onValue, repo, onBots, onKeyDown, className = "", ...rest }: Props) {
-  const ref = useRef<HTMLTextAreaElement>(null);
+export function MentionTextarea({ value, onValue, repo, onBots, onKeyDown, className = "", peopleOnly = false, inputRef, ...rest }: Props) {
+  const own = useRef<HTMLTextAreaElement>(null);
+  const ref = inputRef ?? own;
   const list = useId();
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
@@ -86,7 +91,10 @@ export function MentionTextarea({ value, onValue, repo, onBots, onKeyDown, class
     return () => window.clearTimeout(t);
   }, [asking?.q, asking?.start, repo]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const options = useMemo(() => (asking && found ? ordered(found.options.filter((o) => o.name.toLowerCase().includes(asking.q) || o.display_name.toLowerCase().includes(asking.q))) : []), [asking, found]);
+  const options = useMemo(
+    () => (asking && found ? ordered(found.options.filter((o) => (!peopleOnly || o.kind === "person") && (o.name.toLowerCase().includes(asking.q) || o.display_name.toLowerCase().includes(asking.q)))) : []),
+    [asking, found, peopleOnly],
+  );
   const open = !!asking && options.length > 0;
   useEffect(() => setActive(0), [asking?.q, asking?.start]);
 

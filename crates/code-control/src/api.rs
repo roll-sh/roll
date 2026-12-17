@@ -1199,11 +1199,6 @@ async fn enqueue(State(code): S, caller: Caller, Path(id): Path<String>, Body(b)
     Code::refuse_bot_land(&caller)?;
     let lane = lane(&b)?;
     let v = code.enqueue(&r, &c, lane, &caller).await?;
-    // Queued (not landed at once, nor already queued): a line on its timeline.
-    if v["status"] == "queued" && c.state != ChangeState::Queued {
-        let by = crate::inbox::person(&code, &caller)?;
-        code.db.add_change_events(&c.id, &[("queued", json!({ "lane": lane.as_str() }))], by.as_deref())?;
-    }
     Ok(landed_or_queued(v))
 }
 

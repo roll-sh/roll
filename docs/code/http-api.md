@@ -577,10 +577,11 @@ GET  /v1/code/changes/{id} → Change (404 when missing)
 GET  /v1/code/changes/{id}/revisions?before= → ChangeRevision[]    newest first, 100 at most; before: numbered below it (the next page). Each push (or revise) is one
 GET  /v1/code/changes/{id}/events?after= → ChangeEvent[]    oldest first, 200 at most; after: a `seq` (the next page). What happened to it
      besides its pushes and comments (the dashboard's timeline): its title, draft and labels as they change (by `PATCH`),
-     the merge queue (`enqueue`, `DELETE …/enqueue`), closing and reopening
+     the merge queue (however it was queued: `enqueue`, `land` on a queue repo, a revert; and taken out: `DELETE
+     …/enqueue`, the queue ejecting it with `data.reason`, marked draft or closed), closing and reopening; 200 a page
 ChangeEvent = {seq, kind /* labeled | unlabeled | renamed | draft | ready | queued | dequeued | closed | reopened */, at,
                by?: string /* who did it by hand, by their name now; absent for an agent, the queue, a host */,
-               data /* {label} | {from, to} | {lane} | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
+               data /* {label} | {from, to} | {lane} | {reason} (the queue took it out) | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
 ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
                   summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */,
                   by?: {name, agent} /* who pushed it: a person by their roll code name, `agent` when their agent did; absent on the first revision, the server's own and older ones */}
@@ -896,7 +897,7 @@ Review   = {id /* rv_… */, change, revision /* the change revision it reviewed
             ai: null | ReviewAi /* roll's reviewer only, see "roll's reviewer" */,
             threads?: Thread[] /* only in the response to POST …/reviews: the threads it opened */}
 Thread   = {id /* th_… */, change, review: string | null, path, side: "new" | "old",
-            line, start_line /* the lines it's on now (start_line..=line, 1-based) */, revision /* … in this revision */,
+            line, start_line /* the lines it's on now (start_line..=line, 1-based; both 0: on the whole file) */, revision /* … in this revision */,
             original_line, original_start_line, original_revision,
             outdated: bool /* its lines changed in a later revision */, resolved: bool, resolved_by: string | null,
             resolved_at: number | null, source: "roll" | "github", created_at, updated_at, comments: Comment[]}
@@ -921,7 +922,10 @@ POST  /v1/code/changes/{id}/reviews/{rid}/dismiss {reason?} → Review   writers
       400 for comment reviews
 GET   /v1/code/changes/{id}/review-status → ReviewStatus
 GET   /v1/code/changes/{id}/threads → Thread[]
-POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "old", body} → 201 Thread    signed in
+POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "old", body, subject?: "line" | "file"} → 201 Thread    signed in
+      subject "file": on the whole file (GitHub's file comment), no line: kept as line 0 (`line` and `start_line` 0),
+      the file needed on that side (a binary one too), carried to a new revision while the file is there, never a
+      suggestion to apply (422), and mirrored to GitHub as `subject_type: "file"` (and from it)
 GET   /v1/code/threads/{id} → Thread
 POST  /v1/code/threads/{id}/comments {body} → 201 Thread             signed in
 PATCH  /v1/code/threads/{id}/comments/{cid} {body} → Thread           its author (403 others); 409 for a host's comment or one roll
