@@ -925,7 +925,8 @@ GET   /v1/code/changes/{id}/threads → Thread[]
 POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "old", body, subject?: "line" | "file"} → 201 Thread    signed in
       subject "file": on the whole file (GitHub's file comment), no line: kept as line 0 (`line` and `start_line` 0),
       the file needed on that side (a binary one too), carried to a new revision while the file is there, never a
-      suggestion to apply (422), and mirrored to GitHub as `subject_type: "file"` (and from it)
+      suggestion to apply (422), and mirrored to GitHub as `subject_type: "file"` (and from it; a review's go after
+      it, one by one); on GitLab, Bitbucket, Gitea and Azure DevOps it's said in the conversation, naming the file
 GET   /v1/code/threads/{id} → Thread
 POST  /v1/code/threads/{id}/comments {body} → 201 Thread             signed in
 PATCH  /v1/code/threads/{id}/comments/{cid} {body} → Thread           its author (403 others); 409 for a host's comment or one roll

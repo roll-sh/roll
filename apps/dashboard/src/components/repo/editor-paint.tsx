@@ -28,20 +28,32 @@ export function useEditorTokens(text: string, path: string): Token[][] | null {
   return tokens;
 }
 
+/** A line as its colours are known by: its text without a carriage return (a CRLF file's). */
+const bare = (line: string) => (line.endsWith("\r") ? line.slice(0, -1) : line);
+
 /**
  * The editor's text drawn with its colours behind the textarea (whose own text is transparent):
- * always the text as it is now, a line coloured only when the tokens are of that very line.
+ * always the text as it is now, a line coloured when the tokens hold a line of that very text
+ * (wherever it was: a line put in above doesn't uncolour those below).
  */
 export const EditorPaint = forwardRef<HTMLPreElement, { text: string; tokens: Token[][] }>(function EditorPaint({ text, tokens }, ref) {
   const lines = useMemo(() => text.split("\n"), [text]);
+  const known = useMemo(() => {
+    const m = new Map<string, Token[]>();
+    for (const t of tokens) {
+      const k = bare(t.map((x) => x.t).join(""));
+      if (!m.has(k)) m.set(k, t);
+    }
+    return m;
+  }, [tokens]);
   return (
     <pre ref={ref} aria-hidden className="pointer-events-none absolute top-0 left-0 m-0 min-w-full p-4 font-mono text-[12.5px] leading-5 whitespace-pre">
       {lines.map((line, i) => {
-        const tok = tokens[i];
-        const same = tok && tok.map((t) => t.t).join("") === line;
+        // The tokens' own text (a CR shiki dropped) is the line's: drawn as the line is.
+        const tok = known.get(bare(line));
         return (
           <span key={i}>
-            {same ? tok.map((t, k) => (t.c ? <span key={k} className={t.c}>{t.t}</span> : t.t)) : line}
+            {tok ? tok.map((t, k) => (t.c ? <span key={k} className={t.c}>{t.t}</span> : t.t)) : line}
             {"\n"}
           </span>
         );

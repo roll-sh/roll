@@ -440,7 +440,9 @@ fn flat(th: &Thread, body: &Body) -> Body {
     let side = if th.side == "old" { " (before)" } else { "" };
     // A pushed path can hold anything: a value on roll's line, no backticks.
     let path: String = th.path.chars().map(|c| if c == '`' { '?' } else { c }).collect();
-    Body::new().roll("**`").inline(path).roll(format!("`, line {}{side}**\n\n", th.line)).and(body.clone())
+    // Line 0: on the whole file.
+    let at = if th.line == 0 { "the file".to_string() } else { format!("line {}", th.line) };
+    Body::new().roll("**`").inline(path).roll(format!("`, {at}{side}**\n\n")).and(body.clone())
 }
 
 /// A refusal that means "not on these lines here", not "try again".
@@ -452,7 +454,13 @@ fn not_here(e: &ForgeError) -> bool {
 /// can't be there.
 async fn start(code: &Code, side: &HostSide, number: u64, head: &str, th: &Thread, first: &crate::review::Comment) -> Result<(), Failure> {
     let body = crate::github::reviews::signed(&first.author, &first.body);
-    match side.forge.start_thread(&side.remote.repo_path(), number, head, &position(th), &body).await {
+    // On the whole file: the conversation (the hosts' file comments differ, and some have none).
+    let placed = if th.line == 0 {
+        Err(ForgeError::Unsupported { what: "comments on a whole file", host: side.remote.kind })
+    } else {
+        side.forge.start_thread(&side.remote.repo_path(), number, head, &position(th), &body).await
+    };
+    match placed {
         Ok(id) => {
             code.db.set_thread_external(&th.id, &id).map_err(|e| wrap(e.into()))?;
             code.db.set_comment_external(&first.id, &id).map_err(|e| wrap(e.into()))?;
