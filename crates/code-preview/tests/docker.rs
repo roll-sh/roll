@@ -557,7 +557,7 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     std::fs::write(tree.path().join("src.txt"), "source\n").unwrap();
     let id = docker::random_suffix();
     let (build, run) = (format!("roll-check-kept-{id}"), format!("roll-check-from-{id}"));
-    let of = code_preview::BuildRef { change: format!("test-{id}"), service: "web".into(), revision: "r1".into() };
+    let of = code_preview::BuildRef::own(&format!("test-{id}"), "web", "r1");
     let image = docker::build_image(&of);
     assert_eq!(image, format!("roll-previews-build-test-{id}-web:r1"));
     // As a preview's containers are: on a network of its own.

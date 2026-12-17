@@ -62,6 +62,8 @@ pub struct FakeCode {
     pub build: Mutex<Option<String>>,
     /// Whether the repo says its build stays in its tree (`build_keeps = "tree"`).
     pub build_in_tree: Mutex<bool>,
+    /// Whether the repo says its build reads only the project's variables (`build_env = "project"`).
+    pub build_for_project: Mutex<bool>,
     /// The `dockerfile` every service says it has (in place of an image and commands).
     pub dockerfile: Mutex<Option<String>>,
     /// The page states every service's `roll.toml` names (`[[preview.states]]`).
@@ -175,7 +177,7 @@ impl Source for FakeCode {
         let name = repo.rsplit('/').next().unwrap().to_string();
         let dockerfile = self.dockerfile.lock().clone();
         let (image, run) = if dockerfile.is_some() { (String::new(), String::new()) } else { ("node:22".to_string(), "node app.js".to_string()) };
-        let web = ServiceSpec { name, dir: None, image, dockerfile, build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), run, port: 3000, worker: false, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() };
+        let web = ServiceSpec { name, dir: None, image, dockerfile, build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), build_for_project: *self.build_for_project.lock(), run, port: 3000, worker: false, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() };
         let jobs = ServiceSpec { name: "jobs".into(), run: "node jobs.js".into(), port: 0, worker: true, memory_mb: 256, health: None, ..web.clone() };
         Ok(std::iter::once(web).chain((repo == "acme/web" && *self.worker.lock()).then_some(jobs)).collect())
     }

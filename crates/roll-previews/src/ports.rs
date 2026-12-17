@@ -466,6 +466,10 @@ pub struct ServiceSpec {
     /// Its repo says the build writes only inside its tree (`roll.toml` `build_keeps = "tree"`):
     /// what a runtime that keeps only the tree needs to keep it.
     pub build_in_tree: bool,
+    /// Its repo says the build reads only the project's variables (`roll.toml` `build_env =
+    /// "project"`): one build of a revision is every preview's of the project
+    /// ([`crate::runtime::Runtime`]; docs/previews.md, "Builds shared across previews").
+    pub build_for_project: bool,
     pub run: String,
     /// Where its app listens; 0 for a `worker`.
     pub port: u16,

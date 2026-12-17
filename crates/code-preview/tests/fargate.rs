@@ -1059,7 +1059,7 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     let tree = tempfile::tempdir().unwrap();
     std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
     // A revision that isn't a plain key part, as a git host's ref can be.
-    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "feat/x@1".into() };
+    let of = code_preview::BuildRef::own("pv_1", "web", "feat/x@1");
     assert_eq!(e.fargate.can().builds, code_preview::Keeps::Tree, "this node and the template's fetch image both say so");
     assert!(!e.fargate.has_build(&of).await);
     // It closes no network: a job that asks for one of its own (a preview held to roll's
@@ -1166,7 +1166,7 @@ async fn a_build_that_fails_or_leaves_too_much_keeps_nothing() {
     let e = env().await;
     let tree = tempfile::tempdir().unwrap();
     std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
-    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "cs_1".into() };
+    let of = code_preview::BuildRef::own("pv_1", "web", "cs_1");
     let attach = async |run: &str| {
         let build = service_job("roll-previews-web-build", run, None);
         e.fargate.prepare(&build, tree.path()).await.unwrap();
@@ -1219,7 +1219,7 @@ async fn build_and_keep(e: &Env, job: &code_preview::Job, revision: &str) -> (i3
     use code_preview::Isolation;
     let tree = tempfile::tempdir().unwrap();
     std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
-    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: revision.into() };
+    let of = code_preview::BuildRef::own("pv_1", "web", revision);
     e.fargate.prepare(job, tree.path()).await.unwrap();
     let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
     let code = e.fargate.attach(&job.name, tail.clone()).await.unwrap();
@@ -1279,7 +1279,7 @@ async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
     let (code, _, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), &grow(40)), "cs_5").await;
     assert_eq!(code, 0);
     kept.unwrap();
-    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "cs_5".into() };
+    let of = code_preview::BuildRef::own("pv_1", "web", "cs_5");
     assert!(e.fargate.has_build(&of).await, "the build still counts");
     assert_eq!(caches().await, Vec::<String>::new());
     let (_, out, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), install), "cs_6").await;
