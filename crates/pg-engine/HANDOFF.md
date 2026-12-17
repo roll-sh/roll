@@ -11212,6 +11212,69 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## CREATE INDEX CONCURRENTLY in its transactions: built once, validated, no snapshot planning around it (agent 351)
+
+CREATE INDEX CONCURRENTLY was one transaction:
+- it checked the build first (`index_build_error`), then built;
+- it waited for the writers before the commit, and for the older snapshots after it.
+
+Its entries were all versions of its commit. A transaction whose snapshot predated that commit read none of them, so the planner left the index out for it (`IndexSince`). 18.6 waits for every such snapshot before it makes the index valid.
+
+Now the statement is roll's own form of DefineIndex's transactions, each begun by `Ddl::next_phase`. That helper saves, commits midway (`end_txn_midway`), relocks and reloads the catalog, as DETACH PARTITION CONCURRENTLY already did. The transactions (`Ddl::create_index_phases`):
+1. **The index goes in INVALID and not ready, and commits.** A failure from here on leaves it so, as 18.6 does.
+2. **WaitForLockers (ShareLock); the build.** It runs once, and it is the check. The index is made ready, and it commits (C1).
+3. **WaitForLockers again; `validate_index`; WaitForOlderSnapshots; valid.**
+   - `validate_index` gives an entry to each row the build's snapshot didn't see: rows written by transactions that began before the index was ready. A unique index checks each key as an insertion does (`dml::validate_entry`).
+   - It runs only when a version of the table's rows was committed after the build's snapshot (`Store::changed_since`, which never misses one); otherwise no row can lack an entry.
+   - WaitForOlderSnapshots waits for every snapshot older than this transaction's. After C1, no planner can leave the index out.
+
+**Session locks.** `Ddl::session_locks` holds the table and the index (ShareUpdateExclusive) across the transactions. It uses the session's own lock owner (`SessionState::lock_owner`), which its transactions don't conflict with and its commits don't release. It is released when the statement ends or fails, as LockRelationIdForSession is. `wait_for_lockers` already skips the session's own holds.
+
+**Fixes the phases needed:**
+- **Writers keep up every *ready* index, valid or not** (`binder::dml::bound_indexes_inner`). Roll had treated indisready as indisvalid.
+- **A plain VACUUM is out of others' WaitForOlderSnapshots** (`VacuumProc`, the `safe_ic` set), from before it waits for its table's lock, as PROC_IN_VACUUM is. Before this, a VACUUM queued behind the session lock deadlocked with the build.
+- **pg_stat_progress_create_index covers the whole statement.** Its waits report their phases (1, 3, 6, 7).
+- **The old single transaction's upfront WaitForLockers is gone.** It ran before the index was even committed.
+
+**DETACH PARTITION CONCURRENTLY takes no session lock, as 18.6.** It was checked here, and `roll-detach-session-locks` records it. An ALTER TABLE of the partition that waited behind its first transaction gets in before its second, and finds the detach incomplete.
+
+**A materialized view's index.** Each transaction finds the table through `index_table` (`Ddl::phase_objects`, and `next_phase`'s relock), because a materialized view's storage isn't in `tables`. cand/a351-57 missed that: its second transaction ended the statement ("table was removed concurrently") and left the index INVALID.
+
+cand/a351-58 (cand/a351-57 with the materialized view fixed), agent 352 reviewing.
+
+**Tests:**
+- **Isolation spec `roll-cic-phases`, from 18.6:**
+  - a row a writer inserts while the build waits after its snapshot is found through the index;
+  - a held older snapshot makes the statement wait;
+  - a timeout while waiting for the writers leaves the index INVALID and not ready; one while waiting for the older snapshot leaves it INVALID and ready;
+  - a VACUUM queued during the build waits for the whole statement, still waiting while an older snapshot holds the statement in its last transaction;
+  - a materialized view's index, built with an older snapshot held.
+- **`roll-detach-session-locks`.**
+- **The upstream specs all match:** multiple-cic, reindex-concurrently (and -toast), index-only-scan, drop-index-concurrently-1, detach-partition-concurrently-1..4, vacuum-concurrent-drop.
+- **crash_bulk `kill_at_each_phase_of_a_concurrent_index_build`:** kill -9 while the statement waits in its second transaction and in its third. Commits are fsynced, so a power cut keeps what a kill keeps. The index is INVALID, not ready / ready, as 18.6 leaves it. REINDEX makes it valid, and DROP INDEX removes it.
+
+**Mutants:** each fails a test.
+- validate skipped (the writer's row, 0 rows);
+- the session locks dropped (the VACUUM gets in at C1);
+- never made ready (the crash test's ready state);
+- WaitForOlderSnapshots skipped (the crash test finds it valid).
+
+**What it costs** (BENCH "CREATE INDEX CONCURRENTLY in its transactions"), user instructions with background work counted, against origin:
+- CREATE INDEX CONCURRENTLY on an int column -29.5% (2,588 -> 1,824 M), on a text column -21% (3,670 -> 2,903 M): the check pass is gone, and with no writes during the build there is nothing to validate. Against 18.6: 2.27x / 2.73x its instructions -> 1.60x / 2.16x. Its time: 622 -> 400 ms, 936 -> 662 ms.
+- Plain CREATE INDEX: level.
+- With rows written during the build, `validate_index` reads the table and looks each row's entry up: about 6,000 instructions a row (1.9 G for 300,000 rows), where 18.6's validate sorts the index's TIDs and merges them with the table (about 190 M here).
+
+**Left:**
+- `validate_index` as a sorted merge of the index's entries and the table's rows, for builds with writes during them (the cost above). Not tried.
+- An ALTER TABLE of the parent that waited behind DETACH CONCURRENTLY's first transaction adds its column, and 18.6's detach then fails with "could not convert row type". Roll's completes. This is DETACH's own gap, on the coordinator's list.
+- A LOCK TABLE in a transaction takes no snapshot in roll. In 18.6 one queued behind a concurrent build deadlocks with its WaitForOlderSnapshots.
+
+**Lines replaced** (for the push guard): `session/ddl/objects.rs` `create_index_inner`'s concurrent build
+(its check of the build and `commit_on_error`, 2026-10-20, `2a71a91a59`; its later phases' waits,
+2026-10-25, `9407d0eef9`) and its upfront WaitForLockers (2026-10-25, `eeece98152`);
+`sql/binder/dml.rs` `bound_indexes_inner`'s filter (agent 352, 2026-12-14, `2e20c8a1af`);
+`session/ddl/partition.rs` `lock_relation_oid`'s visibility (2026-10-25, `1005ab86cb`).
+
 ## A linked run left in L0 goes to L1 as it was once it stands alone there (agent 351)
 
 A commit's linked run (a spilled build's or load's sorted run, `Store::link_run`) goes to L1 at the
@@ -11258,6 +11321,12 @@ statement's background work counted, averages of six:
 
 On the 22: TPC-H's COPY loads now stay in their linked runs' blocks where compaction used to rewrite
 them. That's the likely cause, not profiled. The pass itself runs only when L0 holds a linked run.
+A moved run keeps the run writer's blocks (`SstWriter::create_run`'s `plain_blocks`: 16 KiB, no
+dictionary, no column blocks) until a compaction or a clean close rewrites it. Giving such files the
+bottom level's form in the background is on the coordinator's list as mine, with format 5's cost
+measured first. wire's `big_bytea_values_go_out_in_linear_time` failed once in this candidate's train
+(8.3 against 8); in its profile the install's runs sat inside origin's spread (64 MB: 901-908 ms against
+799-1,339 ms): a load flake.
 
 **Lines replaced** (for the push guard): `storage/mod.rs` `alone_at_bottom`'s `frozen.chain(&view.l0)
 .chain(&view.l1).any(...)` (agent 169, 2026-11-08, `4dffb03de6`); the background loop's chain gains a

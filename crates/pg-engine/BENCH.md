@@ -2115,6 +2115,24 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## CREATE INDEX CONCURRENTLY in its transactions (2026-12-17, agent 351)
+
+HANDOFF "CREATE INDEX CONCURRENTLY in its transactions" has what it is. `bench/cic.sh`: reindex.sh's
+table (300,000 rows), CREATE INDEX [CONCURRENTLY] on its int and its text column, three runs a cell, the
+index dropped before each, user instructions of the server's cgroup until it has been quiet 3 s (each
+statement's flushes and compactions counted). B/N/N/B, means of six; b56 = origin `27b194979f`,
+n111 = `1738453bbe` (the code handed in on `01e8173135`: nothing between touches its files); pg = 18.6.
+
+| statement | 18.6 | b56 | n111 [range] | n111 / b56 | n111 / 18.6 |
+|---|---:|---:|---:|---:|---:|
+| CREATE INDEX CONCURRENTLY, int | 1,141.2 M, 248 ms | 2,588.2 M, 622 ms | 1,823.8 M [1,817, 1,829], 400 ms | 0.705 | 1.60x |
+| CREATE INDEX CONCURRENTLY, text | 1,342.0 M, 309 ms | 3,670.3 M, 936 ms | 2,902.8 M [2,900, 2,906], 662 ms | 0.791 | 2.16x |
+| CREATE INDEX, int | 953.4 M, 172 ms | 1,841.7 M, 418 ms | 1,843.4 M, 426 ms | 1.001 | 1.93x |
+| CREATE INDEX, text | 1,125.4 M, 224 ms | 2,903.3 M, 771 ms | 2,902.4 M, 733 ms | 1.000 | 2.58x |
+
+Foreign load 2.2 to 2.9. Without the skip of an unneeded validation (n110 = `495e645e3c`, the same
+otherwise, against b56): 3,734 M (int) and 5,046 M (text), +44% / +37%: a lookup of each row's entry.
+
 ## A linked run left in L0 goes to L1 as it was (2026-12-16, agent 351)
 
 HANDOFF "A linked run left in L0 goes to L1 as it was once it stands alone there" has what it is.
