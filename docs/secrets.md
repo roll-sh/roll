@@ -5268,18 +5268,21 @@ eab ls NAME`).
     Apple's MDM ACME payload sends no External Account Binding, so a CA can take `new-account`
     without one, as step-ca does with its device inventory webhook. The directory then says
     `externalAccountRequired: false`. Such an account is **device-only**: each order names exactly
-    one `permanent-identifier`, which must be on the CA's device inventory (below) at `new-order` and
-    again at finalize (and in the write that issues), and is proven with `device-attest-01` like any
-    device's. Every other identifier is refused (`rejectedIdentifier`), and nothing is
+    one `permanent-identifier`, proven with `device-attest-01` like any device's, which must be on
+    the CA's device inventory (below). `new-order` takes any well-formed identifier (within the
+    limits below) and reads no inventory; the inventory is read once the device's own hardware has
+    attested the identifier (the challenge goes `invalid` otherwise), again at finalize and in the
+    write that issues. Every other identifier is refused (`rejectedIdentifier`), and nothing is
     pre-authorized. It's looked up on every request: turning `no_binding` (or both formats) off stops
     every such account at once (`unauthorized`). Accounts with a binding are unchanged and don't
-    read the inventory. **Every device the inventory doesn't take gets one answer**
-    (`rejectedIdentifier`, the same words whether it isn't on it, its place ended, or whoever added
-    it can't administer the project any more), so asking can't read the inventory; why goes to the
-    project's audit log only (`ca.acme.device.refused`). Limits, all constants: one client address
+    read the inventory. **Every device the inventory doesn't take gets one answer**, and only after its
+    hardware attested it (its challenge `invalid` with `rejectedIdentifier`, the same words whether
+    it isn't on it, its place ended, or whoever added it can't administer the project any more), so
+    ordering can't read the inventory; why goes to the project's audit log only
+    (`ca.acme.device.refused`). Limits, all constants: one client address
     (an IPv6 one by its /64) makes at most 500 such accounts on a CA an hour and 1,000 such orders
-    an hour, and asks for at most 60 devices a minute (on each node, counted before the inventory is
-    read, taken or not); every address together makes at most 5,000 such accounts and 10,000 such
+    an hour, and asks for at most 60 devices a minute (on each node, counted before anything else,
+    refused or not); every address together makes at most 5,000 such accounts and 10,000 such
     orders on a CA an hour, and asks for 1,000 devices a minute; one such account makes at most 10
     orders an hour (and 300 a day, as any). Its client address (or /64) is kept on the account and
     its orders for counting (no other account's is). One that never ordered goes in the sweep after
@@ -5301,7 +5304,15 @@ eab ls NAME`).
     (`affiliationChanged`, on the CRL and OCSP at once; certificates a device got with a binding
     are left alone). **A device keeps two certificates** through the inventory: issuing a third
     revokes its oldest (`superseded`, in the same write and audit row), as EST's renewal does, so
-    a renewal and the one it renews overlap while the device moves. They count against the
+    a renewal and the one it renews overlap while the device moves. **A device renews** only once
+    its newest unrevoked certificate through the inventory has used half its life, and gets at most
+    5 a day (both 429 `rateLimited`, counted in the database and checked again in the write that
+    issues), as EST caps a binding's renewals: each renewal revokes another, on the CRL until it
+    expires, so a device revoking its own to order again can't grow the CRL without bound.
+    **Moving a device's end earlier** (adding it again with an earlier `expires_at`) revokes, in
+    the same write, its certificates through the inventory that end after it
+    (`cessationOfOperation`), and the write that issues one refuses a place that now ends before
+    the certificate would. They count against the
     inventory (at most 200,000 on a CA), not the CA's cap of 10,000 certificates from CSRs ("The
     CA's cap"), so one CA serves the whole inventory and its fleet never stops its other signing.
   - **The order** names one `permanent-identifier` and nothing else, the device's identifier
@@ -10209,9 +10220,12 @@ reads any key there alone.
   edited or resumed (whatever its kind), a `roll://` reference bound for a product (roll apps, roll
   MCP's gateway…), a workload identity's rule that reveals there (made, enabled again, brought
   back by a restore, or its pinned keys replaced; the rule's own folders are what's asked, and
-  **who may log in as it**: `trust`, below), a bootstrap token for a machine identity whose rule
-  reveals there (one more machine reads as it, whoever made the identity: `registration:
-  "bootstrap"`, its token's and credentials' lifetimes, and the addresses it works from), hosts a
+  **who may log in as it**: `trust`, below), an identity that logs a gateway in (made, enabled
+  again or its pinned keys replaced: one more way to log in as the gateway, so in each environment
+  that asks, as the gateway; `registration: "identity"`, `to` naming the gateway), a bootstrap
+  token for a machine identity whose rule reveals there or that logs a gateway in (one more machine
+  reads as it, whoever made the identity: `registration: "bootstrap"`, its token's and
+  credentials' lifetimes, and the addresses it works from), hosts a
   key is bound to, a folder shared with another project, a gateway, and a backup schedule (every
   value sealed to a key its maker chose: `registration: "backup"`, the key by its fingerprint) (a
   gateway and a backup schedule in each environment that asks). It answers 403
@@ -10246,7 +10260,8 @@ reads any key there alone.
   lasting-access production`; the dashboard's environment settings, "Reads as people" under the
   "Approved reveals" switch) lists every registration that reads the environment later as a
   person: its maker is a person (`usr_…`) or a token of theirs. That's its syncs, the workload
-  identities whose rule reveals there (each with who may log in as it, `lasting.trust`), its keys
+  identities whose rule reveals there or that log a gateway in (each with who may log in as it,
+  `lasting.trust`), its keys
   bound to hosts, its folders shared with other projects, the project's gateways and its backup
   schedule (`id` the project's), and, as what happened, the promotes made out of it under a
   lasting approval. Each row is the registration as a lasting request names
@@ -10273,7 +10288,9 @@ reads any key there alone.
   copied under the same rule, as if the promote were out of that environment (403 into an
   environment that doesn't ask; otherwise an approval there, `environment: <where it lives>`,
   `paths` its folders there, `keys` those of its keys the promote names, `name` still the
-  source). Each is asked before any is used. Its plan (`dry_run`) shows fingerprints only, so it
+  source). Each is asked first, and all are used in the write that makes the copy (or opens its
+  change request): the copy and every approval it uses happen together or not at all, so a race or
+  a stale plan spends none. Its plan (`dry_run`) shows fingerprints only, so it
   asks that the approvals are there and uses none. Each such promote is listed in what reads the
   environment as people (below) as what happened (`active: false`, its approval the request
   used). The deployment's operator token still promotes anywhere.
@@ -11059,7 +11076,7 @@ isn't in the workspace is 404.
 | `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, device_attest, devices, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks; `device_attest` is `{apple, android, require_strongbox, no_binding, android_packages?, android_signers?}`, all false or absent by default; `devices` counts the inventory); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
 | `PATCH /cas/{id}/acme` | `{pre_authorize?, device_attest?: {apple?, android?, require_strongbox?, no_binding?, android_packages?, android_signers?}}` (one or both; `device_attest` replaces the whole setting) | the same (`admin`, audited); 400 for `require_strongbox`, `android_packages` or `android_signers` without `android` (1–50 package names; 1–50 SHA-256 digests in hex), `no_binding` without `apple` or `android`, or `android` on a server that fetches nothing |
 | `GET /cas/{id}/acme/devices` | `?after=&limit=&prefix=` (`limit` 1–1,000, 100 by default; `prefix` an identifier's start) | `{devices: AcmeDevice[], next, total}` in identifier order; `next` is the next page's `after`, null on the last (`admin`); a device is `{identifier, label, expires_at, added_at, added_by}` |
-| `POST /cas/{id}/acme/devices` | `{devices: [{identifier, label?, expires_at?}]}` (1–10,000; `expires_at` ms, in the future) | `{added, updated, total}`: one on it has its label and end replaced (`admin`, audited once); 409 past 100,000 on the CA |
+| `POST /cas/{id}/acme/devices` | `{devices: [{identifier, label?, expires_at?}]}` (1–10,000; `expires_at` ms, in the future) | `{added, updated, revoked, total}`: one on it has its label and end replaced; `revoked` counts its certificates from the inventory that ended after an earlier end it now has (`admin`, audited once); 409 past 100,000 on the CA |
 | `POST /cas/{id}/acme/devices/remove` | `{identifiers: [...]}` (1–10,000) | `{removed, revoked, total}`: their orders stop, and `revoked` counts their unexpired certificates from the inventory, revoked (`admin`, audited once) |
 | `POST /cas/{id}/acme/eab` | `{label?, names?, days?}` | 201 `AcmeBinding` with `key_id`, `hmac_key` (base64url, this answer only) and `directory` (`admin`, audited) |
 | `DELETE /cas/{id}/acme/eab/{eab}` | | 204: its accounts stop at once (`admin`, audited) |

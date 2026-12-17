@@ -11092,6 +11092,16 @@ async fn a_promote_never_copies_an_imported_value_past_its_own_environments_appr
     let (s, v) = api.as_member("ada", Method::POST, promote, Some(json!({}))).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert!(copied().await);
+
+    // Out of an ephemeral environment on production: its value still asks production's approval.
+    api.ok(Method::POST, "/environments", Some(json!({ "slug": "pr-1", "base": "production" }))).await;
+    api.set("production", "DB_URL", "fake-db-url-2").await;
+    let from_pr = "/environments/development/promote?from=pr-1";
+    let lasting = refused(api.as_member("ada", Method::POST, from_pr, Some(json!({}))).await);
+    assert_eq!((lasting["environment"].as_str(), lasting["name"].as_str()), (Some("production"), Some("pr-1")), "{lasting}");
+    approved(json!({ "kind": "lasting", "lasting": lasting, "reason": "the preview's database" })).await;
+    let (s, v) = api.as_member("ada", Method::POST, from_pr, Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
 }
 
 /// Lasting access names who may log in (docs/secrets.md, "Approved reveals"): a workload
@@ -11149,6 +11159,12 @@ async fn lasting_access_covers_who_logs_in_and_a_persons_backups_pause_when_it_t
     approved(for_machine).await;
     let (s, v) = api.as_member("ada", Method::POST, &bootstrap, Some(json!({ "minutes": 5 }))).await;
     assert!(s.is_success() && v["secret"].is_string(), "{v}");
+
+    // An identity that logs a gateway in is one more way to log in as the gateway: lasting access.
+    let gw = api.ok(Method::POST, "/gateways", Some(json!({ "name": "vpc", "token": false }))).await["gateway"]["id"].clone();
+    let gw_identity = json!({ "name": "gw-k8s", "issuer": "https://k8s.example", "audience": "roll", "subject": "system:serviceaccount:roll:gateway", "gateway": gw, "jwks": k8s });
+    let for_gateway = refused(api.as_member("ada", Method::POST, "/identities", Some(gw_identity)).await);
+    assert!(for_gateway["registration"] == "identity" && for_gateway["to"].as_str().unwrap().contains(gw.as_str().unwrap()), "{for_gateway}");
 }
 
 /// What reads production as people (docs/secrets.md, "Reviewing lasting access"): a sync made
@@ -11163,7 +11179,7 @@ async fn approvers_see_what_reads_an_environment_as_people_and_what_approved_eac
     api.member("vic", "developer", None).await;
     api.set("production", "DB_URL", "fake-db-url").await;
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0 }))).await;
-    let sync = |name: &str| json!({ "environment": "production", "kind": "fake-store", "target": { "name": name } });
+    let sync = |name: &str| json!({ "environment": "production", "kind": "fake-store", "target": { "name": name, "url": "https://hooks.example/fake-token" } });
     let (s, before) = api.as_member("ada", Method::POST, "/syncs", Some(sync("fake-early"))).await;
     assert_eq!(s, StatusCode::CREATED, "{before}");
 
@@ -11181,6 +11197,9 @@ async fn approvers_see_what_reads_an_environment_as_people_and_what_approved_eac
     assert_eq!(s, StatusCode::OK, "{list}");
     let rows: Vec<(&str, &str, Option<&str>, &str)> = list.as_array().unwrap().iter().map(|r| (r["lasting"]["registration"].as_str().unwrap(), r["id"].as_str().unwrap(), r["approval"].as_str(), r["person"].as_str().unwrap())).collect();
     assert_eq!(rows, [("sync", before["id"].as_str().unwrap(), None, "usr_ada"), ("sync", after["id"].as_str().unwrap(), Some(request.as_str()), "usr_ada")], "made before it first: {list}");
+    // Bound to its whole target (its URL opened), as the request that made it was.
+    let row = list.as_array().unwrap().iter().find(|r| r["id"] == after["id"]).unwrap();
+    assert_eq!(row["lasting"]["bound"], v["lasting"]["bound"], "{list}");
     assert!(list[1]["what"].as_str().unwrap().contains("sync pushes production:/") && !list.to_string().contains("fake-db-url"), "{list}");
 
     let (s, v) = api.as_member("vic", Method::GET, "/environments/production/lasting-access", None).await;
