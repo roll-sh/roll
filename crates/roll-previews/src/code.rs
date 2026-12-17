@@ -216,6 +216,7 @@ impl CodeSource {
             number: c.number as i64,
             title: c.title.clone(),
             branch: c.branch.clone(),
+            base_branch: c.base_branch.clone(),
             head,
             open: matches!(c.state, ChangeState::Open | ChangeState::Queued | ChangeState::Conflict),
             queued: c.state == ChangeState::Queued,
@@ -385,6 +386,7 @@ impl CodeSource {
                     seo: a.seo.as_ref().map(|s| s.problems().into_iter().map(String::from).collect()).unwrap_or_default(),
                 }),
                 regressions_compared: p.regressions_compared,
+                base_branch: p.base_branch.clone(),
                 slower_routes: p.slower_routes.as_ref().map(|s| code_control::model::PreviewSlowerRoutes {
                     branch: s.branch.clone(),
                     routes: s.routes.iter().map(|x| code_control::model::PreviewSlowerRoute { name: x.name.clone(), p50_ms: x.p50_ms, main_p50_ms: x.main_p50_ms, grew: x.grew.as_ref().map(|g| (g.span.clone(), g.ms, g.main_ms)), budget_ms: x.budget_ms }).collect(),
@@ -649,6 +651,12 @@ impl Source for CodeSource {
         let r = self.repo(repo)?;
         let Some(cs) = self.code.store.resolve(&r.id, head)? else { return Ok(None) };
         Ok(self.code.merge_base(&r, &cs)?.map(|id| id.to_string()))
+    }
+
+    async fn merge_base_on(&self, repo: &str, head: &str, branch: &str) -> anyhow::Result<Option<String>> {
+        let r = self.repo(repo)?;
+        let (Some(cs), Some(tip)) = (self.code.store.resolve(&r.id, head)?, self.code.store.get_ref(&r.id, &format!("refs/heads/{branch}"))?) else { return Ok(None) };
+        Ok(self.code.merge_base_with(&r, &tip, &cs)?.id().map(|id| id.to_string()))
     }
 
     async fn default_branch(&self, repo: &str) -> anyhow::Result<Option<String>> {

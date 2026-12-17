@@ -1088,6 +1088,21 @@ pub(super) fn branch_name(b: &str) -> String {
     b.chars().filter(|c| c.is_ascii_alphanumeric() || "-_./".contains(*c)).take(60).collect()
 }
 
+/// For a pull request into another branch than the default one: which branch's preview its
+/// pages were compared with. Its base branch's when the project previews that one (a stack's
+/// lower pull request, a release branch), else the default branch's, said as that: a reader
+/// who expects "against `release/2`" isn't left to find `main` in each line below. Nothing
+/// until it has been compared.
+fn into_line(e: &crate::model::PreviewEnvironment) -> Option<String> {
+    let into = branch_name(e.base_branch.as_deref()?);
+    let with = branch_name(&e.base_change.as_ref()?.branch);
+    Some(if with == into {
+        format!("Into `{into}`: compared with `{into}`'s preview.\n\n")
+    } else {
+        format!("Into `{into}`, which has no preview in this project: compared with `{with}`'s instead.\n\n")
+    })
+}
+
 /// The comment's line on how much the page differs from the default branch's preview.
 fn base_line(b: &crate::model::PreviewBaseChange) -> String {
     let branch = branch_name(&b.branch);
@@ -1294,6 +1309,9 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
                     })
                     .collect();
                 out.push_str(&format!("Data, branched copy-on-write: {}.\n\n", data.join(", ")));
+            }
+            if let Some(line) = into_line(e) {
+                out.push_str(&line);
             }
             if let Some(url) = e.screenshot_url.as_ref().filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
                 // roll's own signed link; nothing in it can end the image's markdown.
@@ -1603,6 +1621,7 @@ mod preview_tests {
             regressions: None,
             regressions_accepted_by: None,
             regressions_compared: false,
+            base_branch: None,
             visual_review: None,
             notes: Vec::new(),
             issues: Vec::new(),

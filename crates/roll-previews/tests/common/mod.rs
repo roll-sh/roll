@@ -1208,6 +1208,7 @@ pub fn change(id: &str, n: i64) -> ChangeInfo {
         number: n,
         title: format!("change {n}"),
         branch: Some(format!("feat/{n}")),
+        base_branch: None,
         head: format!("cs_{n}a"),
         open: true,
         queued: false,

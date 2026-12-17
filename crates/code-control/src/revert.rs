@@ -113,7 +113,7 @@ impl Code {
             "work_item": work_item,
             "author": "roll",
         });
-        let c = self.create_change_with(r, &Caller::Admin, &input, None, true, !suggestion).await?;
+        let c = self.create_change_with(r, &Caller::Admin, &input, None, true, !suggestion, None).await?;
         info!(repo = %r.full_name(), change = c.number, culprit = %cs_id(culprit), "opened a revert");
         Ok(c)
     }

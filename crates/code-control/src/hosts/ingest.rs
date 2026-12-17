@@ -334,18 +334,42 @@ pub(crate) fn change_by_number(code: &Code, repo_id: &str, number: u64) -> Resul
         .optional()?)
 }
 
-/// A merge request as a change: opened, revised, drafted, closed, reopened or landed on the
-/// host. Merge requests into other branches aren't changes: roll lands on the default branch.
-pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: &ChangeDraft) -> Result<()> {
-    if d.base_ref != r.default_branch {
-        return Ok(());
+/// The longest base branch name roll keeps (git hosts stop at 244 to 255 bytes).
+const MAX_BRANCH: usize = 255;
+
+/// The branch merge request `d` is into, when it isn't the repo's default branch
+/// ([`crate::model::Change::base_branch`]): a stack's lower branch, a release branch. A draft
+/// that names no base branch is refused: roll would take it for one into the default branch, and
+/// offer to land there what its host merges somewhere else.
+pub(crate) fn into_branch<'a>(default_branch: &str, d: &'a ChangeDraft) -> Result<Option<&'a str>> {
+    let base = d.base_ref.trim();
+    if base.is_empty() {
+        return Err(Error::Invalid(format!("merge request {} names no base branch: roll can't tell what it's into", d.number)));
     }
+    if base.len() > MAX_BRANCH {
+        return Err(Error::Invalid(format!("merge request {}'s base branch's name is over {MAX_BRANCH} bytes", d.number)));
+    }
+    Ok((base != default_branch).then_some(base))
+}
+
+/// A merge request as a change: opened, revised, drafted, closed, reopened or landed on the
+/// host. One into another branch than the default one is a change too, its base branch kept
+/// ([`into_branch`]): it has its checks, its preview and its comment, and its host lands it
+/// (roll lands on the default branch only). Retargeted on the host (or moved to the default
+/// branch when the branch under it merged), the same change follows ([`Code::follow_base`]).
+pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: &ChangeDraft) -> Result<()> {
+    let into = into_branch(&r.default_branch, d)?;
     // A fork's, or outside code pushed to the repository itself (AGit flow), is someone's who may
     // not be able to push: untrusted, and it adopts no branch.
     let same_repo = d.fork.is_none() && !d.outside;
+    // Its branch's change is this merge request's, unless another merge request has it: one
+    // branch can be the head of two, into different branches, and each is a change of its own
+    // (the second without the branch: its merge request's deliveries move it, not the push).
+    let by_branch = if same_repo { code.db.change_by_branch(&r.id, &d.head_ref)? } else { None };
+    let taken = by_branch.as_ref().is_some_and(|c| c.github_pr.is_some_and(|n| n != d.number));
     let existing = match change_by_number(code, &r.id, d.number)? {
         Some(id) => code.db.change(&id)?,
-        None if same_repo => code.db.change_by_branch(&r.id, &d.head_ref)?,
+        None if !taken => by_branch,
         None => None,
     };
     let title: String = d.title.chars().take(300).collect();
@@ -361,16 +385,19 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
                 "author": shown_author(d),
                 "draft": d.draft,
             });
-            let branch = same_repo.then_some(d.head_ref.as_str());
+            let branch = (same_repo && !taken).then_some(d.head_ref.as_str());
             // A fork's merge request is code from outside the repo: no automatic checks or
             // previews.
-            code.create_change_as(r, &Caller::Admin, &input, branch, same_repo).await?.id
+            code.create_change_into(r, &Caller::Admin, &input, branch, same_repo, into).await?.id
         }
         (MrState::Open, Some(c)) => {
             let cs = change_changeset(code, side, r, d).await?;
             if c.state == ChangeState::Closed {
                 code.db.set_change_state(&c.id, ChangeState::Open, None, None)?;
             }
+            // Into the branch its host says now, before its head moves: a revision's base is
+            // where it left that one.
+            code.follow_base(r, &code.change_or_404(&c.id)?, into)?;
             if c.head != cs_id(&cs) && c.state != ChangeState::Landed {
                 code.revise_change(r, &Caller::Admin, &code.change_or_404(&c.id)?, &json!({ "changeset": cs_id(&cs) })).await?;
             }
@@ -388,8 +415,10 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
             }
             c.id
         }
-        // Merged on the host: the push to the default branch brings the commits.
+        // Merged on the host: the push to the default branch brings the commits (one into
+        // another branch is merged there, its base branch kept: landed where it was for).
         (MrState::Merged, Some(c)) => {
+            code.follow_base(r, &c, into)?;
             if c.state != ChangeState::Landed {
                 // It mustn't land a second time from the merge queue.
                 code.queued_change_moved(r, &c, false)?;
@@ -447,6 +476,10 @@ pub(crate) fn change_in_sync(code: &Code, side: &dyn Side, r: &RepoRow, d: &Chan
     let c = code.change_or_404(&id)?;
     // Who opened it, once the host names them (a change from before roll kept it learns it).
     if side.opener(d).is_some_and(|o| o != c.github_author || (o.is_some() && c.origin.as_ref().and_then(|g| g.author.clone()) != shown_author(d))) {
+        return Ok(false);
+    }
+    // Into another branch than roll has it (retargeted on the host).
+    if d.state != MrState::Closed && c.base_branch.as_deref() != into_branch(&r.default_branch, d)? {
         return Ok(false);
     }
     Ok(match d.state {
@@ -739,16 +772,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_forks_clone_url_is_a_tenants() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::Config::local(dir.path().to_path_buf());
-        // A locked daemon: only public addresses, over HTTPS.
-        config.admin_token = Some("admin".into());
-        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
-        let code = Code::open(config, objects).unwrap();
-        let side = Forks(code_git::Client::new(code_git::Limits::default()));
-        let mut d = ChangeDraft {
+    fn draft() -> ChangeDraft {
+        ChangeDraft {
             number: 4,
             title: "fix".into(),
             body: String::new(),
@@ -765,7 +790,37 @@ mod tests {
             outside: false,
             head_clone_url: Some("https://bitbucket.org/eve/app.git".into()),
             labels: vec![],
-        };
+        }
+    }
+
+    /// Into the default branch there's no base branch to keep; another one is kept as the host
+    /// names it; a draft that names none is refused, never taken for one into the default branch
+    /// (which roll would offer to land).
+    #[test]
+    fn a_merge_request_that_names_no_base_branch_is_refused() {
+        let mut d = draft();
+        assert_eq!(into_branch("main", &d).unwrap(), None);
+        d.base_ref = "release/2".into();
+        assert_eq!(into_branch("main", &d).unwrap(), Some("release/2"));
+        for none in ["", "  "] {
+            d.base_ref = none.into();
+            let e = into_branch("main", &d).unwrap_err().to_string();
+            assert!(e.contains("names no base branch"), "{e}");
+        }
+        d.base_ref = "b".repeat(MAX_BRANCH + 1);
+        assert!(into_branch("main", &d).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_forks_clone_url_is_a_tenants() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::Config::local(dir.path().to_path_buf());
+        // A locked daemon: only public addresses, over HTTPS.
+        config.admin_token = Some("admin".into());
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let code = Code::open(config, objects).unwrap();
+        let side = Forks(code_git::Client::new(code_git::Limits::default()));
+        let mut d = draft();
         assert_eq!(side.change_endpoint(&code, &d).await.unwrap().url, "https://bitbucket.org/eve/app.git");
         for url in ["https://10.0.0.7/eve/app.git", "http://bitbucket.org/eve/app.git", "https://[::1]/eve/app.git"] {
             d.head_clone_url = Some(url.into());

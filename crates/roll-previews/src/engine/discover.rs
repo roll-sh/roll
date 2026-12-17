@@ -230,6 +230,8 @@ impl Engine {
             if made {
                 info!(preview = %r.id, change = %c.id, "previews: new preview");
             }
+            // The branch it's into, when that isn't the default one: what it's compared with.
+            self.store.set_runtime_fact(&r.id, crate::BASE_BRANCH, c.base_branch.as_ref())?;
         }
         self.keep_baseline(&project, &repos, s).await?;
         // What changed for the previews this project has.
@@ -274,6 +276,15 @@ impl Engine {
                 };
                 match open.get(change) {
                     Some(c) if wanted => {
+                        // Into another branch now (retargeted on its host, or the branch under it
+                        // merged and it moved to the default one): compared with that one's
+                        // preview from here on, and said so.
+                        if self.store.set_runtime_fact(&r.id, crate::BASE_BRANCH, c.base_branch.as_ref())? {
+                            let to = c.base_branch.as_deref().unwrap_or("the default branch");
+                            self.store.log(&r.id, &format!("its change is into {to} now: its pages are compared with that branch's preview when the project has one"))?;
+                            self.compare_with_default_branch(&r).await;
+                            self.report(r.clone()).await;
+                        }
                         if c.head != r.head || c.title != r.title || c.trusted != r.trusted || c.github_pr != r.github_pr {
                             let moved = c.head != r.head;
                             // A push that touches only ignored paths (since what the services

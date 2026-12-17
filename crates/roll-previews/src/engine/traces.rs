@@ -444,7 +444,7 @@ impl Engine {
         let minutes = minutes.clamp(5, KEEP_MS / 60_000);
         let r = self.store.row(id)?;
         let mine = route_stats(&self.trace_rows(id, minutes).await?);
-        let base = self.main_preview(&r).await?;
+        let base = self.compared_with(&r).await?;
         let main = match &base {
             Some(b) => route_stats(&self.trace_rows(&b.id, minutes).await?),
             None => Vec::new(),
@@ -485,6 +485,32 @@ impl Engine {
         Ok(json!({ "minutes": minutes, "main": base.map(|b| b.id), "routes": routes }))
     }
 
+    /// The preview `r` is compared with (its pages, its routes, its errors): for a change into
+    /// another branch than its repo's default one ([`crate::BASE_BRANCH`]: a stack's upper change,
+    /// one into a release branch), the project's preview of that branch, a branch's own before the
+    /// change's whose branch it is (a stack's lower change); with none there, and for every other
+    /// preview, main's ([`Engine::main_preview`]). Each comparison keeps the branch it was made
+    /// with, so the comment and the sheet say which.
+    pub(super) async fn compared_with(&self, r: &crate::store::Row) -> Result<Option<crate::store::Row>> {
+        if let Some(into) = self.base_branch(r)? {
+            let rows = self.store.rows(Some(&r.project_id))?;
+            let of = |change: bool| rows.iter().find(|x| x.desired == crate::Desired::Active && x.id != r.id && x.repo == r.repo && x.change_id.is_some() == change && x.branch.as_deref() == Some(into.as_str()));
+            if let Some(b) = of(false).or_else(|| of(true)) {
+                return Ok(Some(b.clone()));
+            }
+        }
+        self.main_preview(r).await
+    }
+
+    /// The branch `r`'s change is into, when that isn't its repo's default branch (as discovery
+    /// last read it from roll code).
+    pub(super) fn base_branch(&self, r: &crate::store::Row) -> Result<Option<String>> {
+        if r.change_id.is_none() {
+            return Ok(None);
+        }
+        self.store.runtime_fact::<String>(&r.id, crate::BASE_BRANCH)
+    }
+
     /// Main's preview, as a change's screenshot finds it: the repo's default branch's, else the
     /// project's baseline.
     pub(super) async fn main_preview(&self, r: &crate::store::Row) -> Result<Option<crate::store::Row>> {
@@ -503,6 +529,20 @@ impl Engine {
         let Some(base) = self.main_preview(&r).await? else { return Ok(None) };
         let view = self.store.view(base)?;
         Ok(view.services.iter().find(|s| s.name == service).map(|s| format!("{}{path}", s.url.trim_end_matches('/'))))
+    }
+
+    /// [`Engine::compared_with`] across many previews: main's is read once per project and repo
+    /// (`mains`), and only a change into another branch reads its own.
+    pub(super) async fn compared_in(&self, r: &crate::store::Row, mains: &mut HashMap<(String, String), Option<crate::store::Row>>) -> Option<crate::store::Row> {
+        if self.base_branch(r).ok().flatten().is_some() {
+            return self.compared_with(r).await.ok().flatten();
+        }
+        let key = (r.project_id.clone(), r.repo.clone());
+        if !mains.contains_key(&key) {
+            let base = self.main_of(&r.project_id, &r.repo).await.ok().flatten();
+            mains.insert(key.clone(), base);
+        }
+        mains[&key].clone().filter(|b| b.id != r.id)
     }
 
     /// A project's preview of a repo's default branch, else its baseline (main's preview itself
@@ -568,12 +608,7 @@ impl Engine {
             if !self.store.settings(&r.project_id).is_ok_and(|s| s.traces) || !self.holds(&r.id).await {
                 continue;
             }
-            let key = (r.project_id.clone(), r.repo.clone());
-            if !bases.contains_key(&key) {
-                let base = self.main_of(&r.project_id, &r.repo).await.ok().flatten();
-                bases.insert(key.clone(), base);
-            }
-            let main = match bases[&key].clone().filter(|b| b.id != r.id) {
+            let main = match self.compared_in(&r, &mut bases).await {
                 Some(b) => {
                     if !mains.contains_key(&b.id) {
                         let stats = if self.holds(&b.id).await { self.trace_rows(&b.id, 60).await.ok().map(|rows| route_stats(&rows)) } else { None };

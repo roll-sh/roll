@@ -305,7 +305,7 @@ const ENDED_BY: &str = "ended_by = CASE WHEN ? IN ('landed', 'closed') THEN CASE
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
-                           (SELECT name FROM owners WHERE owners.id = changes.ended_by)";
+                           (SELECT name FROM owners WHERE owners.id = changes.ended_by), base_branch";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -322,6 +322,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         revision: r.get::<_, i64>(9)? as u64,
         work_item: r.get(10)?,
         branch: r.get(11)?,
+        base_branch: r.get(29)?,
         github_pr: r.get::<_, Option<i64>>(12)?.map(|n| n as u64),
         github_url: r.get(13)?,
         origin: match (r.get::<_, Option<String>>(25)?.as_deref().and_then(code_forge::HostKind::parse), r.get::<_, Option<i64>>(12)?) {
@@ -503,6 +504,8 @@ pub struct NewChange<'a> {
     pub head: &'a str,
     pub work_item: Option<&'a str>,
     pub branch: Option<&'a str>,
+    /// The branch its host's merge request is into, when that isn't the default branch.
+    pub base_branch: Option<&'a str>,
     pub trusted: bool,
     pub draft: bool,
     /// The person who opened it (a user owner's id), told of how it ends (the inbox); none when a
@@ -680,6 +683,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "ended_by", "TEXT"),
     // Who pushed a revision (a `Credit` as stored): the timeline's "ada pushed revision 3".
     ("change_revisions", "pushed_by", "TEXT"),
+    // The branch a host's merge request is into when it isn't the default branch (NULL: the
+    // default branch, as every change from before roll kept these is).
+    ("changes", "base_branch", "TEXT"),
 ];
 
 /// An owner token as a request resolves it.
@@ -1274,8 +1280,8 @@ impl Db {
             let t = now();
             c.execute(
                 "INSERT INTO changes (id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, \
-                 trusted, draft, opened_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.trusted, n.draft, n.opened_by, t, t],
+                 base_branch, trusted, draft, opened_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.base_branch, n.trusted, n.draft, n.opened_by, t, t],
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
             let mut p = crate::webhooks::Promises::default();
@@ -1447,6 +1453,35 @@ impl Db {
             c.execute("DELETE FROM checks WHERE change_id = ?", [id])?;
             c.execute("DELETE FROM check_reports WHERE change_id = ?", [id])?;
             Ok(())
+        })
+    }
+
+    /// The branch a host's merge request is into now (`None`: the default branch) and where its
+    /// head left it: the change follows its merge request to another base, as one change. Its
+    /// current revision's base moves with it (a retarget is no push), and a move between branches
+    /// is a line on its timeline. `false`: it said that already.
+    pub fn set_change_base(&self, id: &str, base_branch: Option<&str>, base: &str, default_branch: &str) -> Result<bool> {
+        self.write(|c| {
+            let Some((was, was_base, revision)) =
+                c.query_row("SELECT base_branch, base, revision FROM changes WHERE id = ?", [id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).optional()?
+            else {
+                return Ok(false);
+            };
+            if was.as_deref() == base_branch && was_base == base {
+                return Ok(false);
+            }
+            let t = now();
+            c.execute("UPDATE changes SET base_branch = ?, base = ?, updated_at = ? WHERE id = ?", params![base_branch, base, t, id])?;
+            c.execute("UPDATE change_revisions SET base = ? WHERE change_id = ? AND revision = ?", params![base, id, revision])?;
+            if was.as_deref() != base_branch {
+                let data = serde_json::json!({ "from": was.as_deref().unwrap_or(default_branch), "to": base_branch.unwrap_or(default_branch) });
+                let last: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_events WHERE change_id = ?", [id], |r| r.get(0))?;
+                c.execute(
+                    "INSERT INTO change_events (change_id, seq, kind, at, by_id, data) VALUES (?, ?, 'retargeted', ?, NULL, ?)",
+                    params![id, last + 1, t, data.to_string()],
+                )?;
+            }
+            Ok(true)
         })
     }
 

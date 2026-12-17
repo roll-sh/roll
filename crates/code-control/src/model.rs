@@ -619,6 +619,11 @@ pub struct PreviewEnvironment {
     /// Whether its preview was compared with main's at its head (errors, and routes with traces).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub regressions_compared: bool,
+    /// The branch its change is into, when that isn't the default branch ([`Change::base_branch`],
+    /// as its preview read it): its comparisons are with that branch's preview when the project
+    /// has one, else main's, each naming the branch it was made with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
     /// The project's rule for its release at each head (`check`, `required`), when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_checks: Option<String>,
@@ -1370,7 +1375,8 @@ pub struct ChangeRevision {
 
 /// Something that happened to a change besides its pushes and comments (its timeline's lines):
 /// `labeled`/`unlabeled` {label}, `renamed` {from, to}, `draft`, `ready`, `queued` {lane},
-/// `dequeued`, `closed`, `reopened`.
+/// `dequeued`, `closed`, `reopened`, `retargeted` {from, to} (its host's merge request's base
+/// branch changed).
 #[derive(Clone, Debug, Serialize)]
 pub struct ChangeEvent {
     pub seq: i64,
@@ -1407,6 +1413,12 @@ pub struct Change {
     pub work_item: Option<String>,
     /// The git branch it was pushed as, if any.
     pub branch: Option<String>,
+    /// The branch its host's merge request is into, when that isn't the repo's default branch (a
+    /// stack's lower branch, a release branch): `base` is where it left that branch, its preview
+    /// compares with that branch's, and roll never lands it ([`Change::into_blocker`]): its host
+    /// does. `None`: into the default branch, as every change made in roll is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
     /// The merge request's number and URL on the repo's host (any host; the names are from when
     /// GitHub was the only one). Read [`Change::origin`].
     pub github_pr: Option<u64>,
@@ -1460,6 +1472,16 @@ pub struct Change {
 }
 
 impl Change {
+    /// Why roll doesn't land it, when it's into another branch than the repo's default
+    /// (`base_branch`): roll's lander and merge queue land on the default branch only, so its
+    /// host merges it (the `base_branch` blocker, which no bypass lands over).
+    pub fn into_blocker(&self, r: &RepoRow) -> Option<Blocker> {
+        // A repo whose default branch became this one since: into the default branch after all.
+        let into = self.base_branch.as_deref().filter(|b| *b != r.default_branch)?;
+        let host = self.origin.as_ref().map_or("its host", |o| o.host.display());
+        Some(Blocker::new("base_branch", format!("into {into}, not {}: roll lands on {} only, so it's merged on {host}", r.default_branch, r.default_branch)))
+    }
+
     /// Its check named `name`: roll's runner's when there is one (an external report of the
     /// same name never stands for it), else another source's.
     pub fn check(&self, name: &str) -> Option<&Check> {
