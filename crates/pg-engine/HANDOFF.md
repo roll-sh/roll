@@ -44507,3 +44507,27 @@ database's entry: the same kind of wait, shorter. A published snapshot of the en
 end it; every place that changes `databases` has to publish, so it is a change of its own.
 The injected hold is at the open's start; a delay inside WAL replay itself would need a hook in
 `Store::open`.
+
+## Build and test speed: where a train's time goes; the crash stages beside the tests (agent 363, 2026-12-17)
+
+**Measured** (trains 20261217-184004 and -201145, box load 55-63, from cargo's fingerprint times,
+the train unit's cgroup CPU counter and the test logs' times): a train used 3.8 CPUs on average
+of its 12. `/tmp/pg-engine-heavy.lock.jobs` holds 2, so `tools/heavy.sh` gives every heavy job,
+the train too, `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` (verification-train.sh's "default
+6" threads is 2 under it). Build 33-48 min: dependencies 8.8 min (under one unit at a time: three
+cargos share the cap), the engine lib 20 min and its unit-test build 22 min side by side (twice:
+verify and verify-checked), 65 test binaries 7 min, then the powerloss lib 7 min. Tests 20.5 min
+(golden 376 s on 2 threads, parallel_scan 267 s), checked 23 min, then crash 3.6, power-cut 4.3,
+crash-power 7.9 and crash-power-async 8.6 min one after another.
+
+**Changed.** verification-train.sh runs the crash and power stages as lanes 4 to 6 from the end
+of the build (crash, crash-binary, power-cut | crash-power | crash-power-async), beside tests,
+checked and the reference suites: the same binaries, seeds, arguments and status lines, written
+as each stage ends. `tools/test-train.py` (stand-in cargo and binaries, under a minute) checks
+the runs, status lines and `.fails` of a green and a red train and that the crash lanes start
+beside the tests; `--against` origin's script: the same. Mutants it fails: no crash-power lane,
+crash-power-async without CRASH_ASYNC, no wait for the crash lanes, crash after the tests.
+
+**Left** (ranked, with the coordinator): the train's own job cap (12 jobs, 6 test threads);
+test binaries from a pool, not one after another; dependencies kept between trains; the
+powerloss lib built beside the others; the engine lib's compile time and its unit-test build.

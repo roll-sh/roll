@@ -496,13 +496,17 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
    for a moment, os error 98) is infrastructure, not a failure: it runs again on a fresh port
    within the pass (`infra` lines in the result). Ports come from `tools/ports.sh`, below the
    kernel's ephemeral range.
-3. `tools/verification-train.sh`, the full suite, now built once per profile and run in three
-   lanes: `--profile verify` (release without LTO) builds every test binary once; lane 1 runs
-   them, then crash_random 1-30 x 4 and the power stage (`--features powerloss`, built once);
-   lane 2 runs every test binary built `--profile verify-checked` (debug assertions and
-   overflow checks at release speed), in place of the debug build; lane 3 runs regress,
-   isolation and pg_dump_tap. `TRAIN_STAGES` and `TRAIN_TESTS` run a part (the batch train's
-   re-runs).
+3. `tools/verification-train.sh`, the full suite, now built once per profile and run in six
+   lanes from the end of the build: `--profile verify` (release without LTO) builds every test
+   binary once; lane 1 runs them; lane 2 runs every test binary built `--profile verify-checked`
+   (debug assertions and overflow checks at release speed), in place of the debug build; lane 3
+   runs regress, isolation and pg_dump_tap; lanes 4 to 6 run crash_random 1-30 x 4 and the
+   power_cut tests, the seeds as power cuts, and those with CRASH_ASYNC (`--features powerloss`,
+   built once). Until agent 363 (2026-12-17) the crash and power stages ran after lane 1's tests,
+   24 minutes with nothing else of the train running. `TRAIN_STAGES` and `TRAIN_TESTS` run a
+   part (the batch train's re-runs). `tools/test-train.py` runs the script's stages on stand-in
+   binaries (no compiler): which binaries run and how, the status lines and `.fails`, and with
+   `--against <another version of the script>` that both versions do the same.
 
 The shipped (PGO) binary (agent 307): `tools/crash-binary.py <roll-engine>` SIGKILLs a binary
 given by path under concurrent writes (TPC-B with checked balances and acknowledged commits, kills
