@@ -44446,7 +44446,14 @@ run, so a profile's second cargo ran the script again (201145 pass 1: 820 s to r
 Cold `--profile verify` build of all 66 binaries at 8 jobs, the train's settings, ICU cached:
 813 s (dependencies 113, lib 461, lib tests 612, 14.4 GB peak, load 68-75) against 2,168 s at 2.
 
+**The power cut build beside the others** (cand/a363-4). The train built crash_random with
+`--features powerloss` (the engine's lib a fifth time) after the verify build, behind cargo's
+lock on target/verify: 7m21s and 12m19s at the end of the builds of 184004 and 201145. Root
+Cargo.toml has `[profile.verify-power]` (verify, another directory) and verification-train.sh
+starts that build with the others; with TRAIN_PGO_PROFDATA it stays the dist build it was.
+quick-check's power cut build is unchanged (`$QC_PROFILE`, beside its tests).
+
 **Left** (ranked, with the coordinator): the numbers for the caps, from a train run with them;
-the powerloss lib built beside the others; quick-check's second engine build (129 of 544 source
+quick-check's second engine build (129 of 544 source
 files carry unit tests, so most runs build the lib's tests too); the engine's own compile time
 (its front end is 110 CPU-s of a lib's 20 minutes at one thread: the rest spreads over jobs).
