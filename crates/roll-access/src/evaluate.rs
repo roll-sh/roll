@@ -1101,10 +1101,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
         }
     };
-    // The body, when the action depends on it.
+    // The body, when the action depends on it, or the flow guard may weigh it: an MCP tool call's
+    // own deploy (`Row::own_deploy`) is JSON a tool sent, never an upload.
     let mut buffered: Option<bytes::Bytes> = None;
     let mut body = Some(body);
-    if row.needs_body() {
+    if row.needs_body() || (row.own_deploy && ctx.mcp.is_some()) {
         match axum::body::to_bytes(body.take().unwrap_or_default(), MAX_BODY).await {
             Ok(b) => buffered = Some(b),
             Err(_) => return deny(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is over {} MiB", MAX_BODY >> 20), json!({})),
