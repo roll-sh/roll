@@ -99,10 +99,11 @@ function ChangeView() {
             opened {ago(c.created_at, now)}
             {c.revision > 1 && ` · revision ${c.revision}`}
           </span>
-          {/* The branch it came from and where it lands (GitHub's), its changesets on hover; a change made
-              through the API has no branch, so its changesets. */}
+          {/* The branch it came from and where it lands (GitHub's: its merge request's base branch when
+              that isn't the default one), its changesets on hover; a change made through the API has no
+              branch, so its changesets. */}
           <span className="font-mono text-[11px] text-subtle" title={`${shortId(c.base)} → ${shortId(c.head)}`}>
-            {c.branch ? `${c.branch} → ${repoRecord.default_branch}` : `${shortId(c.base)} → ${shortId(c.head)}`}
+            {c.branch || c.base_branch ? `${c.branch ?? shortId(c.head)} → ${c.base_branch ?? repoRecord.default_branch}` : `${shortId(c.base)} → ${shortId(c.head)}`}
           </span>
           {changeOrigin(c) && <OriginLink origin={changeOrigin(c)!} className="text-[12px]" iconClassName="size-3" />}
         </div>

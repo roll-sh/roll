@@ -327,7 +327,9 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
 - An AWS account holds one GitHub OIDC provider. If yours has one, add
   `--parameter-overrides GitHubOidcProviderArn=arn:aws:iam::<account>:oidc-provider/token.actions.githubusercontent.com`.
 - Parameters are listed at the top of the template: instance types, Spot mix, node counts, alarm
-  thresholds, Elastic IPs, and isolated work's `PreviewPort`, `ChecksOnSpot` and `SandboxImage`
+  thresholds, Elastic IPs, and isolated work's `PreviewPort`, `ChecksOnSpot`, `PreviewsBrowser`
+  (previews' screenshots from a browser task, off unless `true`: docs/previews.md, "Checks on the
+  fleet") and `SandboxImage`
   (the agent sandbox image, `deploy/agent/Dockerfile` built for arm64 and pushed where Fargate can
   pull it, for a stack without roll's machines; empty runs no Fargate sandboxes), or
   `MachinesImage` for sandboxes on roll's machines instead: the same Dockerfile's image pinned by

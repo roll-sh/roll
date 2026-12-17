@@ -3,6 +3,7 @@ import { Upload, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "@/components/link";
 import { FileDiffView } from "@/components/code/diff";
+import { Markdown } from "@/components/code/markdown";
 import { codeApi, type FileWrite, type Repo, type TreeEntry } from "@/lib/code-api";
 import { diffLines, toPatch } from "@/lib/diff";
 import { useLeaveGuard } from "@/lib/drafts";
@@ -45,7 +46,8 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
   // Editing: the file's name, a new one renames it (GitHub's editor).
   const [newName, setNewName] = useState(name);
   const [uploads, setUploads] = useState<File[]>([]);
-  const [preview, setPreview] = useState(false);
+  // What the editor shows: the text, the changes it makes, or (Markdown) the text as it reads.
+  const [view, setView] = useState<"edit" | "changes" | "rendered">("edit");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [how, setHow] = useState<"direct" | "change">("direct");
@@ -93,7 +95,8 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
   const changed =
     !!ready &&
     (mode === "edit" ? ready.kind === "file" && "path" in target && (text !== ready.text || renamed) : mode === "new" ? "path" in target : mode === "upload" ? uploads.length > 0 && !tooMuch : true);
-  const typed = mode === "delete" ? false : changed;
+  // A delete has nothing typed but its message: that's what leaving would lose.
+  const typed = mode === "delete" ? !!(title.trim() || body.trim()) : changed;
   const proposes = rev === repo.default_branch;
   useLeaveGuard(typed && !busy);
   // Leaving through a link asks too (the guard above is the tab's own close and reload).
@@ -109,14 +112,23 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
   // The edit's diff against the file as it was read (on demand), its last line's newline apart: a
   // final newline is no line of its own, and adding or taking it away is said under the diff.
   const diff = useMemo(() => {
-    if (!preview || mode !== "edit" || ready?.kind !== "file") return null;
-    const [was, now] = [ready.text.endsWith("\n"), text.endsWith("\n")];
-    const [a, b] = [was ? ready.text.slice(0, -1) : ready.text, now ? text.slice(0, -1) : text];
+    if (view !== "changes" || !(mode === "new" || (mode === "edit" && ready?.kind === "file"))) return null;
+    // A new file's changes are its lines, all added.
+    const before = mode === "edit" && ready?.kind === "file" ? ready.text : "";
+    const [was, now] = [before.endsWith("\n"), text.endsWith("\n")];
+    const [a, b] = [was ? before.slice(0, -1) : before, now ? text.slice(0, -1) : text];
     // An empty file has no lines (not one empty line to remove or keep).
     const all = (t: string, kind: "add" | "del") => t.split("\n").map((line, i) => ({ kind, text: line, old: kind === "del" ? i + 1 : null, new: kind === "add" ? i + 1 : null }));
-    const rows = ready.text === "" ? (text === "" ? [] : all(b, "add")) : text === "" ? all(a, "del") : diffLines(a, b);
-    return { ...toPatch(rows), eol: was === now ? null : now ? "adds" : "removes" };
-  }, [preview, mode, ready, text]);
+    const rows = before === "" ? (text === "" ? [] : all(b, "add")) : text === "" ? all(a, "del") : diffLines(a, b);
+    return { ...toPatch(rows), eol: mode === "new" || was === now ? null : now ? "adds" : "removes" };
+  }, [view, mode, ready, text]);
+  // A Markdown file reads as it renders too (GitHub's editor's Preview).
+  const markdown = /\.(md|markdown|mdx)$/i.test("path" in target ? target.path : path);
+  const views = [
+    { key: "edit" as const, label: "Edit" },
+    { key: "changes" as const, label: "Preview changes" },
+    ...(markdown ? [{ key: "rendered" as const, label: "Preview" }] : []),
+  ];
 
   const gutter = useRef<HTMLDivElement>(null);
   // The text's colours, drawn behind the textarea (its own text then transparent).
@@ -275,33 +287,37 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
       {(mode === "edit" || mode === "new") && (
         <>
           {ready?.kind === "file" && ready.mixed && <p className="text-[12px] text-subtle">This file mixes Windows and Unix line endings: saving writes every line with Unix&apos;s.</p>}
-          {mode === "edit" && (
-            <div
-              className="flex rounded-lg border border-line bg-panel p-0.5 text-[12px] w-fit"
-              role="radiogroup"
-              aria-label="Editor view"
-              // A radio group's keys: the arrows move between the two (one tab stop for both).
-              onKeyDown={(e) => {
-                if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
-                e.preventDefault();
-                const next = !preview;
-                setPreview(next);
-                (e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next ? 1 : 0])?.focus();
-              }}
-            >
-              {(["Edit", "Preview changes"] as const).map((v, i) => (
-                <button
-                  key={v}
-                  type="button"
-                  role="radio"
-                  aria-checked={preview === (i === 1)}
-                  tabIndex={preview === (i === 1) ? 0 : -1}
-                  onClick={() => setPreview(i === 1)}
-                  className={`rounded-md px-2.5 py-1 transition ${preview === (i === 1) ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
-                >
-                  {v}
-                </button>
-              ))}
+          <div
+            className="flex rounded-lg border border-line bg-panel p-0.5 text-[12px] w-fit"
+            role="radiogroup"
+            aria-label="Editor view"
+            // A radio group's keys: the arrows move between them (one tab stop for all).
+            onKeyDown={(e) => {
+              const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+              if (!step) return;
+              e.preventDefault();
+              const at = (views.findIndex((v) => v.key === view) + step + views.length) % views.length;
+              setView(views[at].key);
+              e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[at]?.focus();
+            }}
+          >
+            {views.map((v) => (
+              <button
+                key={v.key}
+                type="button"
+                role="radio"
+                aria-checked={view === v.key}
+                tabIndex={view === v.key ? 0 : -1}
+                onClick={() => setView(v.key)}
+                className={`rounded-md px-2.5 py-1 transition ${view === v.key ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+              >
+                {v.label}
+              </button>
+            ))}
+          </div>
+          {view === "rendered" && (
+            <div className={`${panel} min-h-48 px-6 py-5`}>
+              {text.trim() ? <Markdown source={text} className="text-[14px]" /> : <p className="text-[13px] text-subtle">Nothing to preview yet.</p>}
             </div>
           )}
           {diff &&
@@ -313,8 +329,8 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
             ) : (
               <p className={`${panel} px-5 py-6 text-[13px] text-subtle`}>{diff.eol ? `It only ${diff.eol} the newline at the end of the file.` : "No changes yet."}</p>
             ))}
-          {/* Kept while the preview shows: its undo, caret and scroll stay. */}
-          <div hidden={!!diff}>
+          {/* Kept while a preview shows: its undo, caret and scroll stay. */}
+          <div hidden={view !== "edit"}>
             <>
               {/* Line numbers beside the text (one text node, moved with its scroll), as wide as the last. */}
               <div className="flex h-[60vh] min-h-48 resize-y overflow-hidden rounded-xl border border-line bg-bg transition focus-within:border-line-2">

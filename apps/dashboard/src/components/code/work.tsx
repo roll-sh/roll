@@ -1,6 +1,8 @@
 import { Bot, ExternalLink, FileText, GitPullRequest, Plus, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
-import { FIND_FROM, found } from "@/lib/find";
+import { FIND_FROM } from "@/lib/find";
+import { parseWorkQuery, workMatches } from "@/lib/change-query";
+import { useViewer } from "@/lib/viewer";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
 import { HOSTS, remoteHost } from "@/lib/hosts";
@@ -68,7 +70,12 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
   };
 
   const [find, setFind] = useState("");
-  const closed = items?.filter((i) => i.state === "closed" && found(find, i.title, `#${i.number}`, ...i.labels)) ?? [];
+  // The box reads GitHub's qualifiers too (`assignee:@me label:bug no:assignee`), on what's here.
+  const viewer = useViewer();
+  const me = viewer.status === "signed_in" ? viewer.handle : null;
+  const query = parseWorkQuery(find);
+  const matches = (i: WorkItem) => workMatches(i, query, me);
+  const closed = items?.filter((i) => i.state === "closed" && matches(i)) ?? [];
 
   return (
     <div className="space-y-4">
@@ -108,8 +115,16 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
 
       {error && <p className="text-[13px] text-danger">{error}</p>}
 
-      {items && items.length > FIND_FROM && (
-        <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find an issue by its title, number or label" aria-label="Find an issue" spellCheck={false} className={`${input} w-full max-w-sm`} />
+      {items && (items.length > FIND_FROM || find) && (
+        <input
+          value={find}
+          onChange={(e) => setFind(e.target.value)}
+          placeholder="Find an issue, or assignee:@me label: author:"
+          aria-label="Find an issue"
+          title="Words find titles, numbers and labels. Narrow with author:name, assignee:name, no:assignee or label:name; @me is you."
+          spellCheck={false}
+          className={`${input} w-full max-w-sm`}
+        />
       )}
 
       {items === null ? (
@@ -119,7 +134,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
           {COLUMNS.map((col) => {
             const list = items
               .filter((i) => i.state === col.state)
-              .filter((i) => found(find, i.title, `#${i.number}`, ...i.labels))
+              .filter(matches)
               .sort((a, b) => a.priority - b.priority || a.created_at - b.created_at);
             return (
               <section key={col.state} className={`${panel} flex min-h-40 flex-col`}>

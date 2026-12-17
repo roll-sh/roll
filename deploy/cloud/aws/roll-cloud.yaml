@@ -178,6 +178,15 @@ Parameters:
     Default: "true"
     AllowedValues: ["true", "false"]
     Description: Run roll.toml checks on Fargate Spot (one that's interrupted runs again on demand). Previews and sandboxes run on demand.
+  PreviewsBrowser:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Screenshots and the visual review for previews, from a browser task of its own beside a
+      preview's (docs/previews.md, "Checks on the fleet"): roll's browser image
+      (mcr.microsoft.com/playwright, about 1 vCPU and 2 GiB for a few minutes a push) pulled by
+      each task. "true" sets both halves: the preview template's label and the nodes' setting.
   SandboxImage:
     Type: String
     Default: ""
@@ -245,6 +254,7 @@ Conditions:
   HasSandboxes: !Not [!Equals [!Ref SandboxImage, ""]]
   HasMachines: !Not [!Equals [!Ref MachinesImage, ""]]
   ChecksSpot: !Equals [!Ref ChecksOnSpot, "true"]
+  BrowserTasks: !Equals [!Ref PreviewsBrowser, "true"]
   CreateOidc: !Equals [!Ref GitHubOidcProviderArn, ""]
   HasMail: !Not [!Equals [!Ref MailFrom, ""]]
   HasGitHubSignIn: !Not [!Equals [!Ref GitHubOAuthClientId, ""]]
@@ -1184,7 +1194,14 @@ Resources:
           # (`ROLL_CODE_FARGATE_BUILDS`): `roll-fetch pack`, and a bundle that names a kept
           # build's files; and a repo's package cache (a bundle's `cache` entry, `--cache`, the
           # handoff's second line). It's here, on the definition that names the image.
-          DockerLabels: { sh.roll.fetch.builds: "1", sh.roll.fetch.caches: "1" }
+          # `sh.roll.fetch.browser` (with `PreviewsBrowser`) says this template's tasks can run
+          # roll's browser beside a preview: `roll-fetch pack` hands a run's files back, and a
+          # task here can pull the browser's image. rolld needs it and its own setting
+          # (`ROLL_CODE_FARGATE_BROWSER`, below) before a browser runs.
+          DockerLabels: !If
+            - BrowserTasks
+            - { sh.roll.fetch.builds: "1", sh.roll.fetch.caches: "1", sh.roll.fetch.browser: "1" }
+            - { sh.roll.fetch.builds: "1", sh.roll.fetch.caches: "1" }
           LogConfiguration:
             LogDriver: awslogs
             Options: { awslogs-group: !Ref RunnerLogs, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: preview }
@@ -1343,6 +1360,10 @@ Resources:
             # in its tree (docs/previews.md, "On the fleet"). The preview template says the same of
             # its `fetch` image (`sh.roll.fetch.builds`): builds are kept only when both do.
             - { Name: ROLL_CODE_FARGATE_BUILDS, Value: "1" }
+            # A preview's browser as a task of its own (docs/previews.md, "Checks on the fleet"),
+            # only with `PreviewsBrowser`: the preview template says the same
+            # (`sh.roll.fetch.browser`), and a browser runs only when both do.
+            - !If [BrowserTasks, { Name: ROLL_CODE_FARGATE_BROWSER, Value: "1" }, !Ref AWS::NoValue]
             # The most kept builds hold, the whole fleet's (they're in the bucket, every
             # project's): past it the project holding the most loses its oldest first.
             - { Name: ROLL_PREVIEWS_IMAGES_MAX_GB, Value: "200" }

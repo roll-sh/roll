@@ -457,11 +457,21 @@ async fn changes_and_work() {
     assert_eq!(numbers(a.ok("GET", &format!("{p}/changes?state=landed,closed&before={}", done[0]), None).await), done[1..]);
     assert_eq!(numbers(a.ok("GET", &format!("{p}/changes?q=OLD"), None).await), vec![ch["number"].as_i64().unwrap()]);
     assert!(a.ok("GET", &format!("{p}/changes?q=%25"), None).await.as_array().unwrap().is_empty());
-    for bad in ["state=open,nope", "limit=0", "limit=201"] {
+    // By author, label and draft (the search box's author:, label: and is:draft), any case.
+    let old = vec![ch["number"].as_i64().unwrap()];
+    a.ok("PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "draft": true, "labels": ["Bug"] }))).await;
+    let by = ch["author"].as_str().unwrap().to_uppercase();
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/changes?author={by}&label=bug&draft=true"), None).await), old);
+    assert!(!numbers(a.ok("GET", &format!("{p}/changes?draft=false"), None).await).contains(&old[0]));
+    assert!(a.ok("GET", &format!("{p}/changes?label=feature"), None).await.as_array().unwrap().is_empty());
+    assert!(a.ok("GET", &format!("{p}/changes?author=nobody"), None).await.as_array().unwrap().is_empty());
+    // `@me` is nobody's for the operator.
+    for bad in ["state=open,nope", "limit=0", "limit=201", "author=@me", "draft=maybe"] {
         let (s, _) = a.req("GET", &format!("{p}/changes?{bad}"), None, None).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
     }
-    let list = a.ok("GET", &format!("{p}/work?label=auth"), None).await;
+    // A label in any case (the issue list's label:).
+    let list = a.ok("GET", &format!("{p}/work?label=AUTH"), None).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
     let w = a.ok("PATCH", &format!("/v1/code/work/{}", w0["id"].as_str().unwrap()), Some(json!({ "state": "open", "labels": ["ops"] }))).await;
     assert_eq!(w["state"], "open");
@@ -480,7 +490,7 @@ async fn changes_and_work() {
     assert_eq!(numbers(a.ok("GET", &format!("{p}/work?state=done,closed&limit=1"), None).await), vec![n(&w3)]);
     assert_eq!(numbers(a.ok("GET", &format!("{p}/work?before={}", n(&w0)), None).await), vec![n(&w1)]);
     assert_eq!(numbers(a.ok("GET", &format!("{p}/work?q=OUT"), None).await), vec![n(&w0)]);
-    for bad in ["state=open,nope", "limit=0", "limit=501"] {
+    for bad in ["state=open,nope", "limit=0", "limit=501", "assignee=@me"] {
         let (s, _) = a.req("GET", &format!("{p}/work?{bad}"), None, None).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
     }

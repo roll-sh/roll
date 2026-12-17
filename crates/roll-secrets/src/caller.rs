@@ -50,6 +50,18 @@ pub(crate) fn identity_definition(name: &str, environment: &str, paths: &Option<
     Lasting::new("identity", name, environment, paths.clone().unwrap_or_else(|| vec!["/".into()]), None, to).trusting(trust)
 }
 
+/// An identity that logs gateway `gateway` (its id) in is one more way to log in as that gateway,
+/// which relays the project's credentials as its maker: lasting access in every environment that
+/// asks, as adding the gateway is (gateways.rs), for exactly who may log in as it (`trust`). Asked
+/// when it's made, enabled again or given new keys, and for each machine bootstrapped as it.
+pub(crate) fn gateway_identity_definition(name: &str, environment: &str, gateway: &str, trust: Trust) -> Lasting {
+    Lasting::new("identity", name, environment, ["/".to_string()], None, format!("log in gateway {gateway}, relaying")).trusting(trust)
+}
+
+pub(crate) fn gateway_identity_lasting(project: &str, name: &str, gateway: &str, trust: &Trust, what: &str, caller: &Caller) -> Result<crate::lasting::Lasted> {
+    caller.need_lasting(&Scope::project(project), what, gateway_identity_definition(name, "", gateway, trust.clone()))
+}
+
 /// A workload identity's rule that reveals is lasting access ([`Caller::need_lasting`]): in each
 /// environment it names (none: every one) that asks for approved reveals, it needs an approval for
 /// exactly this rule, its folders and actions included, and exactly who may log in as it

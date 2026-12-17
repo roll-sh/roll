@@ -206,30 +206,35 @@ fn key_of(headers: &HeaderMap) -> Option<String> {
     value("x-api-key").or_else(|| value("api-key")).map(str::to_string)
 }
 
-/// A live key made for an address: its owner, client id and name.
+/// A live key made for an address and the name given to it.
 struct Known {
     owner_id: String,
     name: String,
 }
 
-/// The live public key `key` is, looked up now: one whose maker left the owner's org is no key
-/// (`gateway_people::maker_in`, asked every time).
+/// Check the maker's current role on every request. Look up guest status with the key, in
+/// the same read, so this check costs no extra round trip to the control database.
 fn known(code: &Code, key: &str) -> Option<Known> {
     if !roll_auth::credentials::checksum_ok(key) || !key.starts_with(roll_auth::credentials::GATEWAY_KEY_PREFIX) {
         return None;
     }
     let hash = super::gateway::model_hash(key);
-    let row: Option<(String, String, Option<String>)> = code
+    let (known, maker, guest) = code
         .db
         .sql()
-        .query_row("SELECT owner_id, name, created_by FROM agent_gateway_keys WHERE key_hash = ? AND public = 1 AND revoked_at IS NULL", [&hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row(
+            "SELECT k.owner_id, k.name, k.created_by, l.id FROM agent_gateway_keys k
+             LEFT JOIN agent_gateway_links l ON l.owner_id = k.owner_id AND l.client_id = k.client_id
+             WHERE k.key_hash = ? AND k.public = 1 AND k.revoked_at IS NULL",
+            [&hash],
+            |r| Ok((Known { owner_id: r.get(0)?, name: r.get(1)? }, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?.is_some())),
+        )
         .optional()
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "looking a gateway key up");
             None
-        });
-    let (owner_id, name, maker) = row?;
-    super::gateway_people::maker_in(code, &owner_id, maker.as_deref()).then_some(Known { owner_id, name })
+        })?;
+    super::gateway_people::maker_in(code, &known.owner_id, maker.as_deref(), guest).then_some(known)
 }
 
 /// The owner whose gateway `slug` is, and its plan.

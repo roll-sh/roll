@@ -36,7 +36,7 @@ mod jws;
 pub use attest::DeviceAttest;
 pub use bindings::{AcmeChange, Binding, NewBinding, NewKey, Settings};
 pub(crate) use bindings::forget_ca;
-pub use devices::{AddDevices, DEVICE_CERTS_MAX, Device, DevicePage, DeviceQuery, DevicesAdded, DevicesRemoved, NewDevice, RemoveDevices};
+pub use devices::{AddDevices, DEVICE_CERTS_MAX, DEVICE_ISSUES_PER_DAY, Device, DevicePage, DeviceQuery, DevicesAdded, DevicesRemoved, NewDevice, RemoveDevices};
 use bindings::{binding_allows, eab_aad};
 pub(crate) use http::routes;
 
@@ -190,9 +190,8 @@ const BINDINGS_MAX: i64 = 200;
 /// Accounts without a binding: those one client address (an IPv6 one by its /64, [`rate_key`])
 /// makes on a CA in an hour, and the orders it makes in an hour; those every address makes on a
 /// CA in an hour; the orders one such account makes in an hour; the orders one address, and every
-/// address, asks a CA for in a minute, whether the inventory takes the device or not (on this node:
-/// a refused one leaves no row to count); how long one that never ordered is kept, and one with no
-/// order left.
+/// address, asks a CA for in a minute (on this node, counted before anything else, so a refused one
+/// counts too); how long one that never ordered is kept, and one with no order left.
 const DEVICE_ACCOUNTS_PER_ADDRESS_HOUR: i64 = 500;
 const DEVICE_ORDERS_PER_ADDRESS_HOUR: i64 = 1_000;
 const DEVICE_ACCOUNTS_PER_CA_HOUR: i64 = 5_000;
@@ -805,7 +804,7 @@ impl Secrets {
     }
 
     /// One more order asked of CA `ca` without a binding from address `ip` ([`rate_key`]), counted
-    /// before the inventory is read, so its answers can't be read faster than this.
+    /// before anything else.
     fn device_asked(&self, ca: &str, ip: &str) -> Acme<()> {
         if !self.logins.allow(&format!("acme-device:{ca}:{ip}"), DEVICE_ASKS_PER_ADDRESS_MINUTE) {
             return Err(Error::TooMany(format!("this address asked this CA for {DEVICE_ASKS_PER_ADDRESS_MINUTE} devices without a binding in the last minute: that's the most; try again in a minute")).into());
@@ -898,8 +897,9 @@ impl Secrets {
         // An account without a binding: its orders are counted by account and by client address.
         let ip = live.device_only().then(|| rate_key(req.ip.as_deref()));
         if let Some(ip) = &ip {
+            // The inventory isn't read here: only once the device's own hardware attested the
+            // identifier (at its challenge), so ordering can't tell which devices are on it.
             self.device_asked(req.ca, ip)?;
-            self.device_taken(req, a, live, &ids[0].1)?;
         }
         if devices == 0 && !live.pre_authorize && self.acme.checks.get().is_none() {
             return Err(Problem::new("rejectedIdentifier", 400, "this server validates no challenges: an admin of the CA's project can pre-authorize its bindings' names"));
@@ -1026,7 +1026,12 @@ impl Secrets {
             (None, true) => return Err(Problem::unauthorized("an account without an external account binding orders only devices")),
             (_, false) => (None, None),
         };
+        let device_key = inventoried.as_deref().map(devices::device_key).transpose().map_err(Problem::malformed)?;
         let now = self.db.now_ms()?;
+        // A device renews only so often (and again as it's issued).
+        if let Some(d) = &device_key {
+            self.db.read(|c| devices::due(c, req.ca, d, now))?;
+        }
         // Claimed in one write: no two nodes sign one order.
         let claimed = self.db.write(|c| {
             let o = order_state(c, &a.id, id, now)?.ok_or_else(|| Error::NotFound("no such order".into()))?;
@@ -1080,18 +1085,21 @@ impl Secrets {
         let commit = |c: &Conn<'_>, s: &pki::Signed, at: i64| {
             superseded.borrow_mut().clear();
             if let Some(identifier) = &inventoried
-                && !devices::still_inventoried(c, req.ca, identifier, at)?
+                && !devices::still_inventoried(c, req.ca, identifier, s.not_after)?
             {
-                return Err(Error::Forbidden(format!("{identifier} was taken off {}'s device inventory", live.ca_name)));
+                return Err(Error::Forbidden(format!("{identifier} was taken off {}'s device inventory, or its place there now ends before this certificate would", live.ca_name)));
+            }
+            let device = &device_key;
+            if let Some(d) = device {
+                devices::due(c, req.ca, d, at)?;
             }
             let chain = format!("{}{}", s.certificate, s.ca_chain);
-            let device = inventoried.as_deref().map(devices::device_key).transpose().map_err(Error::BadRequest)?;
             c.execute(
                 "INSERT INTO acme_certs (ca_id, serial, account_id, binding_id, order_id, chain, not_after, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 params![req.ca, s.serial, a.id, live.id, id, chain, s.not_after, device],
             )?;
             c.execute("UPDATE acme_orders SET status = 'valid', serial = ?, claimed_at = NULL WHERE id = ?", params![s.serial, id])?;
-            let old = match &device {
+            let old = match device {
                 Some(d) => devices::supersede(c, req.ca, d, &s.serial, at, &principal)?,
                 None => vec![],
             };
@@ -1208,7 +1216,14 @@ impl Secrets {
             if claimed {
                 let key_auth = format!("{tok}.{}", a.thumbprint);
                 let outcome = match &att_obj {
-                    Some(att) => self.attest(&value, &tok, &key_auth, att, &live.device).map(Some),
+                    // An account without a binding: the inventory is read only once the device's
+                    // hardware proved the identifier, with one answer whatever the reason.
+                    Some(att) => self.attest(&value, &tok, &key_auth, att, &live.device).and_then(|attested| {
+                        if live.device_only() {
+                            self.device_taken(req, a, live, &value)?;
+                        }
+                        Ok(Some(attested))
+                    }),
                     None => self.validate(&typ, &kind, &value, &tok, &key_auth).map(|()| None),
                 };
                 let at = self.db.now_ms()?;

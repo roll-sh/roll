@@ -12,8 +12,8 @@
 //! - Another branch is brought level when roll's isn't GitHub's head or past it
 //!   ([`ingest::stale_refs`]), as a push from where roll's branch is. Branches only roll has stay
 //!   (roll doesn't mirror them).
-//! - Pull requests into the default branch updated since the last look (and a margin) are
-//!   upserted unless their change already matches. A look with a failure doesn't move the mark,
+//! - Pull requests updated since the last look (and a margin), into any branch, are upserted
+//!   unless their change already matches. A look with a failure doesn't move the mark,
 //!   so the next one tries again.
 
 use super::{Hub, link_of, mark, set_mark, sync};
@@ -107,7 +107,7 @@ pub(super) async fn reconcile(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Res
     let r = code.repo_by_id(repo_id)?;
     for pr in &prs {
         let d = mapping::pull_request_draft(pr);
-        if d.base_ref != r.default_branch || ingest::change_in_sync(code, &side, &r, &d)? {
+        if ingest::change_in_sync(code, &side, &r, &d)? {
             continue;
         }
         match ingest::upsert_change(code, &sync::GitHubSide { hub, link: &link }, &r, &d).await {
