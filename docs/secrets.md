@@ -10240,9 +10240,12 @@ reads any key there alone.
   gateway and a backup schedule in each environment that asks), and one of roll previews' rules
   that the project's trusted previews read the environment by while `secrets.allow_production` is
   on (its base, or a rule's reference: `registration: "preview"`, `name` the rule, `to` every
-  trusted preview of the project; docs/previews.md, "Secrets"). previews keeps its rules, so its
-  approvals are recorded here as it saves them, and a trusted preview reads by a rule only while
-  its record is here and its maker may still reveal there: otherwise it resolves as untrusted. It answers 403
+  trusted preview of the project; docs/previews.md, "Secrets"). previews keeps its rules, so what
+  a save passed is recorded here (`preview_reads`: the rule's definition by its digest, who saved
+  it, and its approval in `lasting_approvals`), and a trusted preview reads by a rule only while
+  that record is here and its saver may still reveal there: otherwise it resolves as untrusted
+  (rules saved before the environment asked have none, unlike other registrations, which keep
+  running). It answers 403
   `lasting_approval_required`, carrying the registration as `lasting: {registration, name,
   environment, paths, keys?, to, trust?, bound?}` (names and places, never a credential).
   `trust` is who may log in as an identity: its `kind`, `issuer`, `audience`, `subject`, sorted
@@ -10277,8 +10280,8 @@ reads any key there alone.
   identities whose rule reveals there or that log a gateway in (each with who may log in as it,
   `lasting.trust`), its keys
   bound to hosts, its folders shared with other projects, the project's gateways and its backup
-  schedule (`id` the project's), roll previews' rules recorded here (`id` the rule; only ever with
-  their approval), and, as what happened, the promotes made out of it under a
+  schedule (`id` the project's), roll previews' rules recorded here (`id` the rule; saved while it
+  asked, so with their approval, unless an admin's session saved them), and, as what happened, the promotes made out of it under a
   lasting approval. Each row is the registration as a lasting request names
   it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
   by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and

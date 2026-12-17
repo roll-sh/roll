@@ -1841,19 +1841,20 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   lasting access (`registration: "preview"`, `name` the rule: `secrets.base`, `env: KEY`,
   `env_for main: KEY`, `replay_login: /password`; `to` every trusted preview of the project), so
   a save that makes trusted previews read it (turning `allow_production` on, a new base, a new
-  reference, while it's on) needs the saver's reveal there and a lasting approval for exactly it.
+  reference, while it's on) needs the saver's reveal there and a lasting approval for exactly it
+  (none for whoever waits on no one there: the operator, an admin's session).
   Without one the save answers 403 with roll secrets' code (`lasting_approval_required`, with the
   `lasting` to ask with; `step_up_required`; `reveal_approval_required` through roll's MCP server,
   which never uses a person's approval). A save that leaves those rules as they were asks nothing
   (the form sends every rule back), but uses an approval that's waiting for one with none kept;
-  those still without one come back in `lasting_needed`, with a warning. The approval is recorded
+  those still without one come back in `lasting_needed`, with a warning. What the save passed is recorded
   in roll secrets (previews' rules are in a database of its own, so it's recorded first and the
   rules saved after: a save that then fails leaves a record no rule reads by, which opens nothing
   and is dropped by the next save), and listed in the environment's "Reads as people", whose
   "Turn off" turns `allow_production` off. A trusted preview asks roll secrets at every start and
   wake (never cached) whether each such rule still has its approval and its maker may still
-  reveal there; if one hasn't (rules saved before this was asked, the approval's record dropped,
-  the maker's reveal gone), the preview resolves as untrusted, its environment made untrusted
+  reveal there; if one hasn't (rules saved before this was asked, the record dropped, the
+  saver's reveal gone), the preview resolves as untrusted, its environment made untrusted
   too, and its activity says why once.
   `allowing_production_where_reveals_wait_on_approval_needs_a_lasting_approval`.
 - rolld's adapter talks to roll secrets' API (`feature/roll-secrets`). A project with no secrets,
