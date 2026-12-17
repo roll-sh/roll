@@ -1,4 +1,4 @@
-import { ChevronRight, Fingerprint, Globe, Network, Send, Share2, type LucideIcon } from "lucide-react";
+import { ArrowRightLeft, ChevronRight, Fingerprint, Globe, HardDrive, KeyRound, Network, Send, Share2, type LucideIcon } from "lucide-react";
 import { useState } from "react";
 import { SecretsError, type Environment, type LastingAccess } from "@/lib/secrets-api";
 import { actorLabel } from "@/lib/secrets-people";
@@ -7,7 +7,7 @@ import { usePeople } from "./people";
 import { useSecrets } from "./secrets-page";
 import { ago, ErrorNote, errorText, ghost, useLoad } from "./ui";
 
-const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe };
+const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe, bootstrap: KeyRound, backup: HardDrive, promote: ArrowRightLeft };
 
 /**
  * "Reads as people" (docs/secrets.md, "Reviewing lasting access"): what reads a protected
@@ -73,6 +73,8 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
         };
       case "gateway":
         return { label: "Remove", ask: `Remove gateway ${r.lasting.name}? Its link closes and its token is revoked.`, run: () => api.deleteGateway(r.id) };
+      case "backup":
+        return r.active ? { label: "Stop", ask: "Stop the project's scheduled backups? The backups already made stay in the bucket.", run: () => api.deleteBackupSchedule() } : null;
       default:
         return null;
     }
@@ -92,7 +94,7 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
         <div className="min-w-0 flex-1 leading-snug">
           <div className={`text-[12.5px] ${r.active ? "" : "text-muted"}`}>
             {r.what}
-            {!r.active && <span className="text-subtle"> (stopped)</span>}
+            {!r.active && <span className="text-subtle">{r.lasting.registration === "promote" ? " (made once)" : " (stopped)"}</span>}
           </div>
           <div className="text-[11.5px] text-subtle">
             <span title={r.maker === r.person ? who.title : `${who.title} · made with ${r.maker}`}>{who.text}</span> · {ago(r.made_at)} ·{" "}

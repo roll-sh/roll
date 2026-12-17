@@ -1109,12 +1109,13 @@ export interface PreviewEnvironment {
 /** Something that happened to a change besides its pushes and comments (`…/events`). */
 export interface ChangeHistoryEvent {
   seq: number;
-  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened";
+  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "auto_land";
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
   /** `reason`: why the queue took it out (a failed check, a conflict). */
-  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string };
+  /** `on`: auto-land turned on or off (`reason: "conflict"` when it went off by itself). */
+  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string; on?: boolean };
   outside?: boolean;
 }
 
@@ -1180,6 +1181,8 @@ export interface Change {
   ended_at?: number;
   /** Who closed or landed it by hand, by name (absent for an agent, the queue or the server). */
   ended_by?: string;
+  /** Auto-land on (GitHub's auto-merge): who turned it on; it lands as theirs once its checks pass. */
+  auto_land?: { by: string };
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;
@@ -1459,7 +1462,7 @@ export interface Reaction {
 export interface InboxItem {
   id: string;
   /** A change's outcome (`landed`, `closed`, `failed`) is told to whoever opened it; roll is its actor. */
-  reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "subscribed" | "landed" | "closed" | "failed";
+  reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "subscribed" | "landed" | "closed" | "failed" | "auto_land";
   read: boolean;
   done: boolean;
   updated_at: number;
@@ -2340,6 +2343,8 @@ export function createCodeApi(
     reopenChange: (id: string) => call<Change>("POST", `${ch(id)}/reopen`),
     /** GitHub's Update branch (with rebase): the change replayed on the default branch as its next revision (409 on a conflict, naming its files). */
     updateBranch: (id: string) => call<Change>("POST", `${ch(id)}/update`),
+    /** Auto-land on or off (a repo that lands directly; a person's). */
+    autoLand: (id: string, on: boolean) => call<Change>(on ? "PUT" : "DELETE", `${ch(id)}/auto-land`),
     reportCheck: (id: string, check: { name: string; status: CheckStatus; url?: string; summary?: string }) =>
       call<Change>("POST", `${ch(id)}/checks`, check),
     createPreview: (id: string) => call<Change>("POST", `${ch(id)}/preview`),

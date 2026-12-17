@@ -858,6 +858,15 @@ impl Secrets {
         let session = self.sees_decoys(project, caller);
         // Who hears at once that approved reveals ended: the environment's approvers.
         let st = self.standing(project, slug, None);
+        // A backup schedule a person set up seals every value to a key they chose: turning
+        // approved reveals on pauses it, until it's set up again with a lasting approval.
+        let person_schedule: Option<String> = match p.reveal_approval == Some(true) && p.protected {
+            true => match self.db.read(|c| c.query_row("SELECT created_by FROM backup_schedules WHERE project_id = ? AND paused_at IS NULL", [project], |r| r.get::<_, String>(0)).optional())? {
+                Some(by) if matches!(self.maker(&by)?, crate::caller::Origin::Person(_)) => Some(by),
+                _ => None,
+            },
+            false => None,
+        };
         let (out, narrowed) = self.db.write(|c| {
             let env = by_slug(c, project, slug)?;
             match &p.notify_url {
@@ -920,7 +929,14 @@ impl Secrets {
                 // Turning it on revokes nothing: what reads here as its maker keeps running.
                 if reveal_approval {
                     let n = lasting_registrations(c, &env)?;
-                    summary.push_str(&format!(" ({n} registration{} made before it keep running)", if n == 1 { "" } else { "s" }));
+                    summary.push_str(&format!(" ({n} registration{} made before it keep running", if n == 1 { "" } else { "s" }));
+                    if let Some(by) = &person_schedule {
+                        let why = format!("{slug} asks for approved reveals now, and these backups seal its values to a key {by} chose: set them up again (PUT …/backup/schedule), which asks for a lasting approval in each environment that asks");
+                        if c.execute("UPDATE backup_schedules SET paused_at = ?, paused_why = ? WHERE project_id = ? AND created_by = ? AND paused_at IS NULL", params![now, why, project, by])? > 0 {
+                            summary.push_str("; the backup schedule is paused");
+                        }
+                    }
+                    summary.push(')');
                 }
             } else if reveal_approval {
                 summary.push_str(", reveal approval");
@@ -1379,9 +1395,10 @@ fn title(slug: &str) -> String {
 }
 
 /// What reads `env` as its maker and was registered before approved reveals were turned on there
-/// (they keep running; docs/secrets.md, "Approved reveals"): its syncs, the workload identities
-/// whose rule reveals there, its keys bound to hosts, its folders shared with other projects, and
-/// the project's gateways. References other products bound are theirs to count.
+/// (they keep running, but a person's backup schedule, which pauses; docs/secrets.md, "Approved
+/// reveals"): its syncs, the workload identities whose rule reveals there, its keys bound to
+/// hosts, its folders shared with other projects, the project's gateways and its backup schedule.
+/// References other products bound are theirs to count.
 fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
     let count = |sql: &str, arg: &str| c.query_row(sql, [arg], |r| r.get::<_, i64>(0));
     let identities: Vec<(Option<String>, String)> = c.query("SELECT environments, actions FROM identities WHERE project_id = ? AND disabled_at IS NULL", [&env.project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1393,5 +1410,6 @@ fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
         + reveals
         + count("SELECT COUNT(*) FROM key_hosts h JOIN secrets s ON s.id = h.secret_id WHERE s.env_id = ?", &env.id)?
         + count("SELECT COUNT(DISTINCT path) FROM exports WHERE env_id = ?", &env.id)?
-        + count("SELECT COUNT(*) FROM gateways WHERE project_id = ?", &env.project_id)?)
+        + count("SELECT COUNT(*) FROM gateways WHERE project_id = ?", &env.project_id)?
+        + count("SELECT COUNT(*) FROM backup_schedules WHERE project_id = ?", &env.project_id)?)
 }

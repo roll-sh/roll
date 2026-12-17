@@ -1051,6 +1051,11 @@ impl Caller {
         self.session && !self.mcp
     }
 
+    /// Whether it's a tool call through roll's MCP server ([`ThroughMcp`]).
+    pub(crate) fn through_mcp_server(&self) -> bool {
+        self.mcp
+    }
+
     /// This caller as a tool call through roll's MCP server made it ([`ThroughMcp`]).
     pub(crate) fn through_mcp(mut self) -> Caller {
         self.mcp = true;
@@ -1172,6 +1177,16 @@ impl Caller {
         match &self.reveal_gate {
             Some(g) => g.lasting(self, at.project, &crate::reveal_requests::Lasting { environment: at.env.unwrap_or_default().to_string(), ..l }),
             None => Ok(Default::default()),
+        }
+    }
+
+    /// [`Caller::need_lasting`] that only asks that the approval is there, using none: a plan of
+    /// what the registration would do.
+    pub(crate) fn need_lasting_unspent(&self, at: &Scope<'_>, what: &str, l: crate::reveal_requests::Lasting) -> crate::Result<()> {
+        self.need_fresh(at.project, at.env, what)?;
+        match &self.reveal_gate {
+            Some(g) => g.lasting_asked(self, at.project, &crate::reveal_requests::Lasting { environment: at.env.unwrap_or_default().to_string(), ..l }),
+            None => Ok(()),
         }
     }
 

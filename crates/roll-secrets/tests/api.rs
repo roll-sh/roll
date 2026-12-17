@@ -10940,8 +10940,9 @@ async fn the_step_up_floor_covers_every_protected_environment() {
 /// protected environment's protection says `reveal_approval`, a person's reveal there is a 403
 /// `reveal_approval_required` (holding no value) until they open a reveal request and another
 /// person who may approve the environment's changes approves it; never their own approval. The
-/// approval is good for one reveal: the next one asks again. roll's runtimes and the operator's
-/// token never wait. Every step is in the audit log.
+/// approval is good for one reveal, by the session or token that asked: the next one asks again,
+/// and an agent's call through roll MCP never spends it. roll's runtimes and the operator's token
+/// never wait. Every step is in the audit log.
 #[tokio::test]
 async fn a_reveal_where_the_environment_asks_waits_on_another_persons_approval_and_is_used_once() {
     let api = Api::new().await;
@@ -10970,6 +10971,20 @@ async fn a_reveal_where_the_environment_asks_waits_on_another_persons_approval_a
     assert_eq!((s, waiting[0]["id"].as_str(), waiting[0]["may_decide"].as_bool()), (StatusCode::OK, Some(id.as_str()), Some(true)), "{waiting}");
     let (s, v) = api.as_member("bob", Method::POST, &decide(&id, "approve"), Some(json!({ "note": "go ahead" }))).await;
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("approved")), "{v}");
+
+    // Spent only by what opened it: never a token of hers, nor her agent's tool call through roll
+    // MCP on her session, which is told a person asks for it in the dashboard.
+    let hers = api.gate.issue("ada's", roll_secrets::access::rule(&api.project, None, None, &[roll_secrets::Action::Read, roll_secrets::Action::Reveal]), Some("usr_ada"));
+    refused(api.req(Method::GET, value, None, Some(&hers)).await);
+    let mut mcp = Request::builder().method(Method::GET).uri(format!("/v1/secrets/projects/{}{value}", api.project)).body(Body::empty()).unwrap();
+    mcp.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_ada".into() });
+    mcp.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_ada")));
+    mcp.extensions_mut().insert(roll_secrets::ThroughMcp);
+    let resp = api.router.clone().oneshot(mcp).await.unwrap();
+    let s = resp.status();
+    let v: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("reveal_approval_required")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("in the dashboard") && !v.to_string().contains("fake-db-url"), "{v}");
 
     // Once: the approved key, and only it.
     refused(api.as_member("ada", Method::GET, "/environments/production/secrets/OTHER/value", None).await);
@@ -11047,6 +11062,108 @@ async fn lasting_access_waits_on_an_approval_for_exactly_that_registration() {
     let (s, made) = api.as_member("ada", Method::POST, "/identities", Some(identity)).await;
     assert!(s.is_success(), "{made}");
     assert_eq!(api.as_member("ada", Method::GET, &format!("{requests}/{look}"), None).await.1["state"], "approved", "a look is never used by lasting access");
+}
+
+/// A promote copies a value where it lives (docs/secrets.md, "Approved reveals", "Copies out of
+/// it"): staging imports production, whose reveals wait, so a person's promote out of staging
+/// never copies production's value into an environment that doesn't ask, and into one that does
+/// only under a `promote` approval in production for exactly that copy, not a look.
+#[tokio::test]
+async fn a_promote_never_copies_an_imported_value_past_its_own_environments_approval() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/staging/imports?path=/", Some(json!([{ "environment": "production", "path": "/" }]))).await;
+    let gated = json!({ "protected": true, "approvals": 0, "reveal_approval": true });
+    api.ok(Method::PUT, "/environments/production/policy", Some(gated.clone())).await;
+    let promote = "/environments/development/promote?from=staging";
+    let copied = || async { api.values("development", "/").await["values"].get("DB_URL").is_some() };
+
+    let (s, v) = api.as_member("ada", Method::POST, promote, Some(json!({}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("production asks") && !v.to_string().contains("fake-db-url"), "{v}");
+    assert!(!copied().await);
+
+    api.ok(Method::PUT, "/environments/development/policy", Some(gated)).await;
+    let refused = |(s, v): (StatusCode, Value)| {
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+        v["lasting"].clone()
+    };
+    let lasting = refused(api.as_member("ada", Method::POST, promote, Some(json!({}))).await);
+    assert_eq!(lasting, json!({ "registration": "promote", "name": "staging", "environment": "production", "paths": ["/"], "to": "development" }));
+    let requests = "/environments/production/reveal-requests";
+    let api = &api;
+    let approved = |body: Value| async move {
+        let (s, r) = api.as_member("ada", Method::POST, requests, Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{}/approve", r["id"].as_str().unwrap()), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    };
+    approved(json!({ "reason": "a look" })).await;
+    refused(api.as_member("ada", Method::POST, promote, Some(json!({}))).await);
+    assert!(!copied().await, "a look never pays for a copy");
+    approved(json!({ "kind": "lasting", "lasting": lasting, "reason": "development gets production's database" })).await;
+    let (s, v) = api.as_member("ada", Method::POST, promote, Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(copied().await);
+}
+
+/// Lasting access names who may log in (docs/secrets.md, "Approved reveals"): a workload
+/// identity's approval is for it with the keys it pins, so replacing them asks again, and a
+/// bootstrap token for a machine identity asks for its own. A person's backup schedule is listed
+/// with what reads production as people, paused when approved reveals are turned on there, and
+/// setting it up again waits on lasting access too.
+#[tokio::test]
+async fn lasting_access_covers_who_logs_in_and_a_persons_backups_pause_when_it_turns_on() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    let schedule = json!({ "bucket": "assets", "recipient": roll_secrets::crypto::public_key(&[7u8; 32]) });
+    let (s, v) = api.as_member("ada", Method::PUT, "/backup/schedule", Some(schedule.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let paused = api.ok(Method::GET, "/backup/schedule", None).await;
+    assert!(paused["paused_at"].is_i64() && paused["paused_why"].as_str().unwrap().contains("approved reveals"), "{paused}");
+    let (_, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
+    assert!(list.as_array().unwrap().iter().any(|r| r["lasting"]["registration"] == "backup" && r["active"] == false && r["approval"].is_null()), "{list}");
+    let refused = |(s, v): (StatusCode, Value)| {
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+        v["lasting"].clone()
+    };
+    assert_eq!(refused(api.as_member("ada", Method::PUT, "/backup/schedule", Some(schedule)).await)["registration"], "backup");
+
+    let requests = "/environments/production/reveal-requests";
+    let api = &api;
+    let approved = |lasting: Value| async move {
+        let (s, r) = api.as_member("ada", Method::POST, requests, Some(json!({ "kind": "lasting", "lasting": lasting, "reason": "the shop's pods" }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{}/approve", r["id"].as_str().unwrap()), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        r
+    };
+    let (k8s, other) = (Issuer::new().jwks().to_string(), Issuer::new().jwks().to_string());
+    let pods = |jwks: &str| json!({ "name": "pods", "issuer": "https://k8s.example", "audience": "roll", "subject": "system:serviceaccount:shop:web", "environments": ["production"], "actions": ["read", "reveal"], "jwks": jwks });
+    let for_pods = refused(api.as_member("ada", Method::POST, "/identities", Some(pods(&k8s))).await);
+    assert!(for_pods["trust"]["issuer"] == "https://k8s.example" && for_pods["trust"]["keys"].is_string(), "who logs in is part of it: {for_pods}");
+    let r = approved(for_pods).await;
+    assert!(r["what"].as_str().unwrap().contains("tokens from https://k8s.example"), "the approver sees who logs in: {r}");
+    refused(api.as_member("ada", Method::POST, "/identities", Some(pods(&other))).await);
+    let (s, made) = api.as_member("ada", Method::POST, "/identities", Some(pods(&k8s))).await;
+    assert!(s.is_success(), "{made}");
+    let rekey = refused(api.as_member("ada", Method::PUT, &format!("/identities/{}/jwks", made["id"].as_str().unwrap()), Some(json!({ "jwks": other }))).await);
+    assert_eq!(rekey["registration"], "identity", "{rekey}");
+
+    // A machine identity someone else made: one more machine of it is lasting access of its own.
+    let racks = api.ok(Method::POST, "/identities", Some(json!({ "name": "racks", "kind": "machine", "environments": ["production"], "actions": ["read", "reveal"] }))).await;
+    let bootstrap = format!("/identities/{}/bootstrap", racks["id"].as_str().unwrap());
+    let for_machine = refused(api.as_member("ada", Method::POST, &bootstrap, Some(json!({ "minutes": 5 }))).await);
+    assert_eq!((for_machine["registration"].as_str(), for_machine["trust"]["kind"].as_str()), (Some("bootstrap"), Some("machine")), "{for_machine}");
+    approved(for_machine).await;
+    let (s, v) = api.as_member("ada", Method::POST, &bootstrap, Some(json!({ "minutes": 5 }))).await;
+    assert!(s.is_success() && v["secret"].is_string(), "{v}");
 }
 
 /// What reads production as people (docs/secrets.md, "Reviewing lasting access"): a sync made

@@ -332,6 +332,15 @@ resource "roll_machine_client" "web_ci" {
     resources = "*"                # or one resource block per resource, below
     actions   = { read = "allow", deploy = "allow" }
   }
+  # Uploading code to production, running a job there or setting its variables runs code with
+  # production's values, so it needs reveal there as well as deploy (docs/apps/README.md,
+  # "Permissions and MCP").
+  rule {
+    product      = "apps"
+    resources    = "*"
+    environments = ["production"]
+    actions      = { reveal = "allow" }
+  }
   rule {
     product = "secrets"
     resource { project = "prj_…" } # or resource { id = "…" index = "…" }

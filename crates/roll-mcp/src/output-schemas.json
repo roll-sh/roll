@@ -9149,6 +9149,13 @@
    },
    "last_reset_at": {},
    "number": {},
+   "open_url": {},
+   "page": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "page_a11y": {},
    "page_health": {},
    "page_links": {},
@@ -9404,6 +9411,13 @@
    },
    "last_reset_at": {},
    "number": {},
+   "open_url": {},
+   "page": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "page_a11y": {},
    "page_health": {},
    "page_links": {},
@@ -9635,6 +9649,13 @@
    },
    "last_reset_at": {},
    "number": {},
+   "open_url": {},
+   "page": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "page_a11y": {},
    "page_health": {},
    "page_links": {},
@@ -9997,6 +10018,13 @@
    },
    "last_reset_at": {},
    "number": {},
+   "open_url": {},
+   "page": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "page_a11y": {},
    "page_health": {},
    "page_links": {},
@@ -10239,6 +10267,13 @@
    },
    "last_reset_at": {},
    "number": {},
+   "open_url": {},
+   "page": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "page_a11y": {},
    "page_health": {},
    "page_links": {},
@@ -11118,6 +11153,13 @@
    },
    "last_reset_at": {},
    "number": {},
+   "open_url": {},
+   "page": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "page_a11y": {},
    "page_health": {},
    "page_links": {},
@@ -11431,6 +11473,13 @@
    },
    "last_reset_at": {},
    "number": {},
+   "open_url": {},
+   "page": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "page_a11y": {},
    "page_health": {},
    "page_links": {},
@@ -11662,6 +11711,13 @@
    },
    "last_reset_at": {},
    "number": {},
+   "open_url": {},
+   "page": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "page_a11y": {},
    "page_health": {},
    "page_links": {},

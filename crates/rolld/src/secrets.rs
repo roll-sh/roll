@@ -3356,6 +3356,11 @@ impl apps_control::integrations::SecretSource for ForApps {
                 match secrets.values_seen_by(&project, env, path, consumer, *sensitive, &caller) {
                     Ok(v) if keys.iter().all(|k| v.values.contains_key(k) && !v.problems.iter().any(|p| &p.key == k)) => {}
                     Ok(_) => return Ok(false),
+                    // Where to ask, filled in with what was refused (review 32, nit 1).
+                    Err(Error::RevealApprovalRequired(why)) => {
+                        let link = apps_control::reveal_request_link(&project, env, Some(path), keys);
+                        return Err(apps_control::integrations::Approval { code: "reveal_approval_required", why, lasting: None, link: Some(link) }.into());
+                    }
                     Err(e) => return refused(e),
                 }
             }

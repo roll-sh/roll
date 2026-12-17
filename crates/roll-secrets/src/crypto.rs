@@ -107,6 +107,9 @@ pub struct Keyring {
     /// without the deployment key can't move the head.
     audit: Zeroizing<[u8; 32]>,
     audit_others: Vec<Zeroizing<[u8; 32]>>,
+    /// The key that binds a lasting approval to what its definition holds beyond what's shown
+    /// ([`Keyring::lasting_mac`]), the current deployment key's.
+    lasting: Zeroizing<[u8; 32]>,
     /// This deployment's AWS login server ID, when no other is configured (identities.rs).
     aws_server_id: String,
 }
@@ -141,8 +144,13 @@ fn kek(secret: &str) -> Result<prim::Aead, CryptoError> {
 
 /// The audit chain's MAC key: its own label, so it's no other key.
 fn audit_key(secret: &str) -> Zeroizing<[u8; 32]> {
+    derived_key(secret, b"audit:head:v1")
+}
+
+/// A key derived from a deployment key under `label`, for one use.
+fn derived_key(secret: &str, label: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut okm = Zeroizing::new([0u8; 32]);
-    prim::hkdf(Some(b"roll-secrets"), secret.trim().as_bytes(), b"audit:head:v1", okm.as_mut());
+    prim::hkdf(Some(b"roll-secrets"), secret.trim().as_bytes(), label, okm.as_mut());
     okm
 }
 
@@ -161,6 +169,7 @@ impl Keyring {
             next_check: None,
             audit: audit_key(current),
             audit_others: previous.map(audit_key).into_iter().collect(),
+            lasting: derived_key(current, b"lasting:bound:v1"),
             aws_server_id: derived_hex::<16>(current, b"aws:server-id:v1"),
         })
     }
@@ -187,6 +196,22 @@ impl Keyring {
     pub(crate) fn audit_mac_ok(&self, msg: &[u8], tag: &str) -> bool {
         let Ok(tag) = URL_SAFE_NO_PAD.decode(tag) else { return false };
         std::iter::once(&self.audit).chain(&self.audit_others).any(|k| prim::hmac_verify(k.as_ref(), msg, &tag))
+    }
+
+    /// The keyed digest (lowercase hex HMAC-SHA256, each part ended by a NUL) that binds a lasting
+    /// approval to what its definition holds beyond what's shown (`Lasting::binding`): a sync's
+    /// whole target can hold a short webhook token, which a plain digest, stored and returned,
+    /// would let anyone check guesses against. Its key is the current deployment key's, derived
+    /// for this one use, so the audit key's rotation leaves open requests alone; the deployment
+    /// key's own rotation makes one opened before it ask again.
+    pub(crate) fn lasting_mac(&self, parts: &[&[u8]]) -> String {
+        use roll_crypto::hmac::Mac as _;
+        let mut m = <roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256> as roll_crypto::hmac::Mac>::new_from_slice(self.lasting.as_ref()).expect("HMAC takes any key length");
+        for p in parts {
+            m.update(p);
+            m.update(b"\0");
+        }
+        m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// The current deployment key's id.

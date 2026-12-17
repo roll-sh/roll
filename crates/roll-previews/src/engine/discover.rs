@@ -311,6 +311,10 @@ impl Engine {
                                 self.store.log(&r.id, &format!("pushed: {}", short(&c.head)))?;
                             }
                         }
+                        // Its description names a page (or stopped): heeded once per wording.
+                        if self.heed_description(&r, c)? {
+                            self.report(self.store.row(&r.id)?).await;
+                        }
                         // Queued to land where the project rehearses then, with none at this head:
                         // converged now, not at the next whole converge (the queue lands first).
                         if s.rehearse_when_queued
@@ -664,4 +668,41 @@ fn has_own_preview(rows: &[Row], c: &ChangeInfo) -> bool {
     // request's own branch never takes that pull request's preview (and its reports) away.
     c.branch.as_deref().is_some_and(|b| b.starts_with("preview/"))
         && rows.iter().any(|r| r.change_id.is_none() && r.desired == Desired::Active && r.repo == c.repo && r.branch.is_some() && r.branch == c.branch)
+}
+
+impl Engine {
+    /// The page `c`'s description says it's about (its `Preview:` line), heeded when the line
+    /// reads otherwise than when it was last heeded: a new word is the change's page from now on
+    /// (over one a comment said before it), and a line that went puts the first page back. A word
+    /// that isn't a page of the preview changes nothing and is said in the activity. Its author's
+    /// text: a change from outside the repo is heeded only while its head may run. `true` when
+    /// the page moved.
+    pub(super) fn heed_description(&self, r: &Row, c: &ChangeInfo) -> Result<bool> {
+        if !c.may_run() {
+            return Ok(false);
+        }
+        let (was, said) = self.store.page(&r.id)?;
+        if said == c.description_page {
+            return Ok(false);
+        }
+        let now = match c.description_page.as_deref().map(crate::page::check) {
+            None => None,
+            Some(Ok(page)) => page,
+            Some(Err(why)) => {
+                self.store.log(&r.id, &format!("its description's Preview: line changes nothing: {why}"))?;
+                self.store.set_page_said(&r.id, c.description_page.as_deref())?;
+                return Ok(false);
+            }
+        };
+        self.store.set_page_said(&r.id, c.description_page.as_deref())?;
+        if now == was {
+            return Ok(false);
+        }
+        self.store.set_page(&r.id, now.as_deref())?;
+        self.store.log(&r.id, &match &now {
+            Some(p) => format!("its description says the page this change is about: {p}"),
+            None => "its description names no page any more: its first page again".to_string(),
+        })?;
+        Ok(true)
+    }
 }

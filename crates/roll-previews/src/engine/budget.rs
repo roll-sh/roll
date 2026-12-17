@@ -250,12 +250,13 @@ impl Engine {
     /// main's stories or flows are due again, or a run under a spent budget left the optional
     /// runs out and the budget holds no longer. While it holds, nothing replays flows again.
     pub(super) async fn shot_due(&self, r: &Row) -> bool {
-        if self.store.screenshot_head(&r.id).ok().flatten().as_deref() != Some(r.build()) || self.stories_due(r).await {
+        if self.store.screenshot_head(&r.id).ok().flatten().as_deref() != Some(r.build()) || self.stories_due(r).await || self.pages_due(r).await {
             return true;
         }
         if self.budget_spent(&r.project_id) {
             return false;
         }
-        self.flows_due(r).await || self.store.runtime_fact::<String>(&r.id, SKIPPED).ok().flatten().is_some()
+        // A page someone said the change is about since its run at this head: once more, with it.
+        self.flows_due(r).await || self.store.runtime_fact::<String>(&r.id, SKIPPED).ok().flatten().is_some() || self.store.runtime_fact::<String>(&r.id, PAGE_RETAKE).ok().flatten().is_some()
     }
 }

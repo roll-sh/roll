@@ -42,6 +42,7 @@ pub mod template;
 pub mod template_previews;
 pub mod template_rotate;
 pub mod template_data;
+pub mod template_browse;
 pub mod template_history;
 pub mod template_saved;
 pub mod template_stream;
@@ -384,8 +385,9 @@ pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral:
 /// What a request that changes the code production runs brings to [`Apps::check_production_code`]
 /// (review 30, finding 1): whether its session is fresh (`api::need_fresh`), whether it may also
 /// `reveal` on a resource (`Grant::allows`, a person's own token within their session too), and who
-/// asks roll secrets.
+/// asks roll secrets. `what` is what was asked, for the 403 (review 32, finding 6).
 pub struct ProductionCode<'a> {
+    pub what: &'a str,
     pub fresh: Result<()>,
     pub reveals: &'a (dyn Fn(&roll_auth::scope::Resource) -> bool + Send + Sync),
     pub who: integrations::Asker<'a>,
@@ -418,10 +420,18 @@ pub fn unbound_ref_notice(until: i64, now: i64) -> String {
 }
 
 /// Where a person asks for an approved reveal in `env` of `project`: its requests in the
-/// dashboard's secrets (`reveal_approval_required`'s `link`).
-pub fn reveal_request_link(project: &str, env: &str) -> String {
+/// dashboard's secrets (`reveal_approval_required`'s `link`), the ask filled in with the folder and
+/// keys that were refused where they're known (review 32, nit 1).
+pub fn reveal_request_link(project: &str, env: &str, path: Option<&str>, keys: &[String]) -> String {
     let q = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-    format!("/dashboard/projects/{}/secrets?env={}&tab=requests", q(project), q(env))
+    let mut link = format!("/dashboard/projects/{}/secrets?env={}&tab=requests", q(project), q(env));
+    if let Some(p) = path {
+        link += &format!("&path={}", q(p));
+    }
+    if !keys.is_empty() {
+        link += &format!("&keys={}", q(&keys.join(",")));
+    }
+    link
 }
 
 /// The ownership key of a service.
@@ -643,6 +653,8 @@ pub struct Apps {
     chat: std::sync::OnceLock<Arc<dyn integrations::ChatOps>>,
     /// People's SSH keys, for the SSH listener ([`crate::ssh`]).
     ssh_keys: std::sync::OnceLock<Arc<dyn integrations::SshKeys>>,
+    /// The SSH server's connection counts on this node, once it serves ([`Self::ssh_connections`]).
+    ssh_limits: std::sync::OnceLock<Arc<ssh::Limits>>,
     /// rolld's whole API behind its gate: what a press in chat calls, as the person who pressed.
     gated: std::sync::OnceLock<axum::Router>,
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
@@ -1195,6 +1207,7 @@ impl Apps {
             mail: std::sync::OnceLock::new(),
             chat: std::sync::OnceLock::new(),
             ssh_keys: std::sync::OnceLock::new(),
+            ssh_limits: std::sync::OnceLock::new(),
             gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
@@ -5279,7 +5292,7 @@ impl Apps {
         self.deps.secrets.may_reveal(who, project, env, &asks).await.map_err(asked).map_err(|e| match e {
             Error::ApprovalRequired(mut a) => {
                 let at = a.lasting.as_ref().and_then(|l| l["environment"].as_str()).unwrap_or(env).to_string();
-                a.link.get_or_insert_with(|| reveal_request_link(project, &at));
+                a.link.get_or_insert_with(|| reveal_request_link(project, &at, None, &[]));
                 Error::ApprovalRequired(a)
             }
             e => e,
@@ -5367,7 +5380,7 @@ impl Apps {
     pub async fn check_production_code(self: &Arc<Self>, project: &str, service: &str, gate: ProductionCode<'_>) -> Result<()> {
         gate.fresh?;
         if !(gate.reveals)(&gate_resource(project, Some(service), PRODUCTION, false)) {
-            return Err(Error::Forbidden("changing the code production runs, or running another revision there, runs it with production's values: it needs reveal on production as well as deploy".into()));
+            return Err(Error::Forbidden(format!("{} needs reveal on production as well as deploy: it can choose what runs there, and that runs with every production value", gate.what)));
         }
         self.check_secret_reveal_if_there(service, PRODUCTION, gate.who).await
     }

@@ -24,6 +24,7 @@ mod lander;
 mod meet;
 mod lru;
 mod merge;
+pub use merge::{REBASE_MAX, RebaseStop};
 pub mod model;
 pub mod path;
 pub mod prepared;

@@ -144,27 +144,7 @@ fn as_text(v: &Value) -> String {
     }
 }
 
-/// The candidate closest to `word` by edit distance, when it's close enough to be a slip (a third
-/// of the word's length, at least 2): "stauts" finds "status", "lmit" finds "limit".
-pub fn nearest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let w: Vec<char> = word.to_lowercase().chars().collect();
-    let distance = |b: &str| {
-        let b: Vec<char> = b.to_lowercase().chars().collect();
-        let mut row: Vec<usize> = (0..=b.len()).collect();
-        for (i, a) in w.iter().enumerate() {
-            let mut prev = row[0];
-            row[0] = i + 1;
-            for (j, c) in b.iter().enumerate() {
-                let next = (prev + usize::from(a != c)).min(row[j] + 1).min(row[j + 1] + 1);
-                prev = row[j + 1];
-                row[j + 1] = next;
-            }
-        }
-        row[b.len()]
-    };
-    let most = (w.len() / 3).max(2);
-    candidates.into_iter().map(|c| (distance(c), c)).filter(|(d, _)| *d <= most).min_by_key(|(d, c)| (*d, c.len())).map(|(_, c)| c)
-}
+pub use roll_auth::mcp::nearest;
 
 impl Tool {
     /// What a call can narrow a list answer with: a GET's optional query arguments (a filter, a
@@ -296,7 +276,7 @@ impl Tool {
         })
     }
 
-    fn build_definition(&self, actions: &[Action]) -> Value {
+    fn build_definition(&self, actions: &[Action], found: Option<&catalog::Found>) -> Value {
         let mut props = Map::new();
         let mut required = Vec::new();
         for p in self.params {
@@ -333,6 +313,9 @@ impl Tool {
         let read_only = !destructive
             && (self.hint == Hint::ReadOnly || (!actions.is_empty() && (actions.iter().all(|a| *a == Action::Read) || (self.method == "GET" && actions.iter().all(|a| matches!(a, Action::Read | Action::Reveal))))));
         let idempotent = read_only || self.method == "PUT" || self.method == "DELETE";
+        // What it writes always lands on a public page or with people outside roll (a status
+        // page's incident, a notification's recipients: its row's `lands`), as reaching outside does.
+        let open_world = self.open_world || found.is_some_and(|f| matches!(f.row.lands, Some(catalog::Lands::Out(_))));
         let then = self.find_then();
         // What it starts names the tool that follows it to its end, unless it says so already.
         let description = match then {
@@ -351,7 +334,7 @@ impl Tool {
             "title": self.title,
             "description": description,
             "inputSchema": { "type": "object", "properties": props, "required": required, "additionalProperties": false },
-            "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": self.open_world },
+            "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": open_world },
             "_meta": meta,
         })
     }
@@ -362,10 +345,8 @@ impl Tool {
         let clearable = self.params.iter().any(|p| p.at == At::BodyOrNull);
         for k in obj.keys() {
             if k != "approval" && !(k == "clear" && clearable) && !self.params.iter().any(|p| p.name == k) {
-                // What it takes, and the nearest name when it's a slip, so the model fixes it in one go.
                 let names: Vec<&str> = self.params.iter().map(|p| p.name).collect();
-                let near = nearest(k, names.iter().copied()).map(|n| format!(" (did you mean {n:?}?)")).unwrap_or_default();
-                return Err(format!("{}: unknown argument {k:?}{near}; it takes {}", self.name, names.join(", ")));
+                return Err(roll_auth::mcp::unknown_argument(self.name, k, &names));
             }
         }
         if !self.one_of.is_empty() && !self.one_of.iter().any(|n| obj.get(*n).is_some_and(|v| !v.is_null())) {
@@ -1965,7 +1946,7 @@ static TOOLS: &[Tool] = &[
     t("apps_rotate_config", "Rotate the runtime config's address", "Give an environment's runtime config a new read token (a leaked ROLL_CONFIG_URL): the old address reads until a deploy made after the rotation is live, so redeploy to finish it. 409 while the last rotation's old address still reads.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/config/rotate", &[SERVICE, ENV]).destructive(),
     t("apps_rotate_template", "Rotate a template database's password", "Give a MySQL, MongoDB or RabbitMQ service made from a template a new password for the user its links hand out (a leaked DATABASE_URL, MONGODB_URL or AMQP_URL; RDS's in-place rotation): changed in the running server (MySQL keeps both passwords meanwhile; MongoDB and RabbitMQ make a second user and take turns between the two), stored sealed, and every service that links it in the environment redeployed with it. The old one is revoked once nothing that linked it before runs. 409 while the last rotation's old password still waits, when nothing runs, or when the server refused (nothing changed); 403 when the token may not redeploy a linked service; 202 while a redeploy is still going. A MongoDB or RabbitMQ service made before it had an app user gets one, and links stop getting the administrator.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/template/rotate", &[SERVICE, ENV]).destructive(),
     t("apps_template_tables", "A template database's tables", "What a MySQL, MongoDB or RabbitMQ service made from a template holds, read in its live instance (woken first): MySQL's tables and views (every schema but its own), MongoDB's collections (every database but admin, config and local), RabbitMQ's queues; each with its database (RabbitMQ's: the vhost), kind and rows (an estimate; a queue's messages). At most 1,000; cut says more were left out. With source pg:<ref>, a roll Postgres the service links: its tables, views, materialized views and foreign tables in every schema but its own (database is the schema, rows reltuples), read through roll Postgres' read_only query route as you.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/template/tables", &[SERVICE, ENV, q("source", Ty::Str, "pg:<ref> for a roll Postgres the service links (read at your rights there); default template")]),
-    t("apps_template_query", "Read a template database's rows", "One read run in a MySQL or MongoDB template's live instance (woken first), as the data tab runs it: MySQL takes one statement that reads (SELECT, SHOW, DESCRIBE, EXPLAIN, WITH ... SELECT) in a READ ONLY session, against the app's database unless it names another; MongoDB a JSON object, {\"find\": collection, \"filter\", \"projection\", \"sort\", \"skip\", \"limit\"} or {\"aggregate\": collection, \"pipeline\"} (no $out or $merge), with \"database\" if it isn't the app's, values in relaxed Extended JSON. Answers columns and rows (MySQL's values strings or null; MongoDB's every top-level field, a missing one null), at most limit rows (1-500, default 100) and 1 MiB: cut is rows or bytes when some were left out. Stopped after 15 s. 400 for a write or the server's own error, with its words. Audited, never the query. With source pg:<ref>, the SQL runs on a roll Postgres the service links (the environment's own branch of it, else its main one) through roll Postgres' read_only query route as you, one statement a call: Postgres refuses a write.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/template/query", &[SERVICE, ENV, b("query", Ty::Str, "A MySQL statement, or a MongoDB query as JSON (SQL with source pg:<ref>)"), b("saved", Ty::Str, "Or a saved query's id (apps_template_queries), run as it was saved"), b("limit", Ty::Int, "At most this many rows (1-500, default 100)"), b("source", Ty::Str, "pg:<ref> to run SQL on a roll Postgres the service links instead (read-only, at your rights there); default template")]).one_of(&["query", "saved"]).reads(),
+    t("apps_template_query", "Read a template database's rows", "One read run in a MySQL or MongoDB template's live instance (woken first), as the data tab runs it: MySQL takes one statement that reads (SELECT, SHOW, DESCRIBE, EXPLAIN, WITH ... SELECT) in a READ ONLY session, against the app's database unless it names another; MongoDB a JSON object, {\"find\": collection, \"filter\", \"projection\", \"sort\", \"skip\", \"limit\"} or {\"aggregate\": collection, \"pipeline\"} (no $out or $merge), with \"database\" if it isn't the app's, values in relaxed Extended JSON. Answers columns and rows (MySQL's values strings or null; MongoDB's every top-level field, a missing one null), at most limit rows (1-500, default 100) and 1 MiB: cut is rows or bytes when some were left out. Stopped after 15 s. 400 for a write or the server's own error, with its words. Audited, never the query. With source pg:<ref>, the SQL runs on a roll Postgres the service links (the environment's own branch of it, else its main one) through roll Postgres' read_only query route as you, one statement a call: Postgres refuses a write. Or browse one table a page at a time, roll building the read: {\"table\", \"database\" (a template's) or \"schema\" (a linked Postgres'), \"sort\": [{\"column\", \"desc\"}] (at most 3), \"filters\": [{\"column\", \"op\": eq|ne|lt|gt|contains|is_null|not_null, \"value\"}] (at most 10, all must match), \"offset\"}; every column must be one of the table's, else a 400.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/template/query", &[SERVICE, ENV, b("query", Ty::Str, "A MySQL statement, or a MongoDB query as JSON (SQL with source pg:<ref>)"), b("saved", Ty::Str, "Or a saved query's id (apps_template_queries), run as it was saved"), b("browse", Ty::Obj, "Or a table to browse: {table, database?, schema?, sort?: [{column, desc?}], filters?: [{column, op, value?}], offset?}"), b("limit", Ty::Int, "At most this many rows (1-500, default 100)"), b("source", Ty::Str, "pg:<ref> to run SQL on a roll Postgres the service links instead (read-only, at your rights there); default template")]).one_of(&["query", "saved", "browse"]).reads(),
     t("apps_template_queries", "A template database's saved queries", "The reads kept in an environment of a MySQL or MongoDB service made from a template (the data tab's saved queries, Heroku's Dataclips): each one's id, name and text, by name. Run one with apps_template_query's saved.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/template/queries", &[SERVICE, ENV, q("source", Ty::Str, "pg:<ref> for a linked roll Postgres' saved queries; default template")]),
     t("apps_save_template_query", "Save a template database's query", "Keep a read under a name in an environment of a MySQL or MongoDB template service, its text sealed (it can hold a value): checked as apps_template_query checks a query (400 for one that doesn't only read). At most 100 an environment. Answers its id.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/template/queries", &[SERVICE, ENV, breq("name", Ty::Str, "Its name, 1-100 characters on one line"), breq("query", Ty::Str, "A MySQL statement, or a MongoDB query as JSON (SQL for a linked Postgres)"), b("source", Ty::Str, "pg:<ref> to keep it for a roll Postgres the service links; default template")]),
     t("apps_update_template_query", "Change a saved query", "Rename a template database's saved query (its id from apps_template_queries), change its text, or both. New text is checked as apps_save_template_query checks it (400 for one that doesn't only read) and sealed again; its links run the new text from then on. Audited, never the text.", "apps", "PATCH", "/v1/apps/services/{service}/environments/{env}/template/queries/{q}", &[SERVICE, ENV, req("q", "The saved query's id"), b("name", Ty::Str, "Its new name, 1-100 characters on one line"), b("query", Ty::Str, "Its new text: a MySQL statement, or a MongoDB query as JSON (SQL for a linked Postgres)")]),
@@ -2141,11 +2122,17 @@ static TOOLS: &[Tool] = &[
     t(
         "previews_create",
         "Create a preview",
-        "A preview environment for a change or a branch: the project's resources branched, its services deployed.",
+        "A preview environment for a change or a branch: the project's resources branched, its services deployed. Answers the one it already has; with page, that one's page is set too.",
         "previews",
         "POST",
         "/v1/previews",
-        &[breq("project", Ty::Str, "Workspace project (prj_…)"), breq("repo", Ty::Str, "Repo in the project, owner/name"), b("branch", Ty::Str, "Branch"), b("change", Ty::Str, "Or a change (chg_…)")],
+        &[
+            breq("project", Ty::Str, "Workspace project (prj_…)"),
+            breq("repo", Ty::Str, "Repo in the project, owner/name"),
+            b("branch", Ty::Str, "Branch"),
+            b("change", Ty::Str, "Or a change (chg_…)"),
+            b("page", Ty::Str, "The page it's about, a path of its first service (/checkout; / for none): where its link lands (previews_get's open_url) and the page its screenshots take first"),
+        ],
     ),
     t("previews_refresh", "Refresh a preview", "Redeploy a preview now.", "previews", "POST", "/v1/previews/{id}/refresh", &[req("id", "Preview id")]),
     t("previews_errors", "Preview errors", "A preview's errors over the last minutes (5-1440, default 60), grouped by service and fingerprint, with counts, first and last seen and a sample (masked as its logs are). Start here when a preview fails.", "previews", "GET", "/v1/previews/{id}/errors", &[req("id", "Preview id"), q("minutes", Ty::Int, "How far back, 5-1440 (default 60)")]),
@@ -2428,7 +2415,7 @@ static PREPARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Pre
             let found = t.route();
             let found = found.as_ref();
             let actions = t.find_actions(found);
-            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), definition: t.build_definition(&actions), actions };
+            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), definition: t.build_definition(&actions, found), actions };
             (t.name, p)
         })
         .collect()
@@ -3230,7 +3217,8 @@ mod tests {
             assert_eq!(def(n)["annotations"]["destructiveHint"], true, "{n}");
         }
         // A tool that has roll reach an address the caller chose says so (MCP's openWorldHint); the rest don't.
-        for n in ["tasks_publish", "apps_add_drain", "apps_deploy", "secrets_rotate"] {
+        // And one whose text always lands on a public page or with people outside roll (its row's `lands`).
+        for n in ["tasks_publish", "apps_add_drain", "apps_deploy", "secrets_rotate", "apps_create_incident", "apps_update_incident", "apps_update_notification"] {
             assert_eq!(def(n)["annotations"]["openWorldHint"], true, "{n}");
         }
         for n in ["storage_list_buckets", "postgres_execute", "apps_delete_drain", "secrets_set"] {
