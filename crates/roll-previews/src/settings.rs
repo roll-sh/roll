@@ -43,6 +43,10 @@ pub struct Settings {
     /// What the project's previews may cost in a month, in USD (0: no cap). Once they've cost
     /// that this month, new previews wait (`queued`) and the running ones carry on.
     pub max_usd_month: f64,
+    /// What reaching `max_usd_month` does besides that (docs/previews.md, "A budget that stops
+    /// spending"): `notify` tells the project, `sleep` also puts its running previews to sleep and
+    /// stops its optional runs until the budget is raised or the month ends.
+    pub budget_action: BudgetAction,
     pub secrets: SecretsRule,
     pub env: BTreeMap<String, String>,
     /// Variables for a family of branches (Vercel's per-branch preview variables): a branch glob
@@ -449,6 +453,18 @@ pub enum BrowserChecksRule {
     Report,
     Check,
     Required,
+}
+
+/// What a project's previews do once the month's budget (`max_usd_month`) is spent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetAction {
+    /// The project is told, new previews wait, the running ones carry on.
+    #[default]
+    Notify,
+    /// And the running ones go to sleep, and the optional runs (flows, other browsers' runs,
+    /// `warm`) stop, until the budget is raised or the month ends.
+    Sleep,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1331,6 +1347,7 @@ impl Default for Settings {
             max_previews: 10,
             max_bytes: 10 << 30,
             max_usd_month: 0.0,
+            budget_action: BudgetAction::Notify,
             secrets: SecretsRule::default(),
             env: BTreeMap::new(),
             env_for: BTreeMap::new(),

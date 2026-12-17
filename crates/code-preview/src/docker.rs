@@ -59,6 +59,233 @@ pub async fn remove_leftovers(kind: &str) {
             remove(id).await;
         }
     }
+    if kind == "preview" {
+        remove_leftover_networks().await;
+    }
+}
+
+/// Previews' range by default: `10.253.0.0/16`, 1,024 networks on a node (Postgres takes
+/// `10.251.0.0/16`, apps `10.252.0.0/16`), clear of Docker's own pools, which every network on
+/// the host shares and which hold about 30.
+pub const NETWORKS: roll_net::subnets::Pool = roll_net::subnets::Pool::of([10, 253, 0, 0], 16);
+
+/// Where [`Isolation::network`] takes each network's subnet (`ROLL_PREVIEWS_NETWORKS`).
+static POOL: std::sync::OnceLock<roll_net::subnets::Pool> = std::sync::OnceLock::new();
+
+/// The range this process's previews' networks come from (once, at startup; [`NETWORKS`] else).
+pub fn set_networks(pool: roll_net::subnets::Pool) {
+    let _ = POOL.set(pool);
+}
+
+/// What every network of one preview's own is named under: a closed one (no route out) and an
+/// open one. A preview of an open project has both while a run on a copy of a service is shut
+/// in on the closed one. Leftovers are swept by these two prefixes only.
+const CLOSED_NET: &str = "roll-previews-net-";
+const OPEN_NET: &str = "roll-previews-open-";
+
+/// The network of `of`'s own (a preview's id, a change's): the closed one or the open one.
+pub fn network_name(of: &str, closed: bool) -> String {
+    // The id as it is: a name Docker refuses fails the start, and no two ids share a network.
+    format!("{}{}", if closed { CLOSED_NET } else { OPEN_NET }, of.trim_start_matches("pv_"))
+}
+
+/// The networks this process made or found in use ([`preview_network`]): the start's sweep of
+/// leftovers never takes one of them from under a start that hasn't attached its container yet.
+static NETWORKS_MADE: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Every IPv4 subnet a Docker network on this host holds. A network removed since the listing
+/// (another preview's, another product's) is "not found" and holds none: docker still prints the
+/// others' and exits 1, and they count.
+pub async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
+    let ids = docker(&["network", "ls", "-q"]).await?;
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = Command::new("docker").args(["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]).args(&ids).stdin(Stdio::null()).output().await?;
+    let errors = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && errors.lines().any(|l| !l.trim().is_empty() && !l.contains("not found")) {
+        bail!("docker network inspect: {}", errors.trim());
+    }
+    Ok(roll_net::subnets::parse(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// `of`'s own network, made on a /26 of `pool` if it isn't there yet, with its gateway (where its
+/// containers reach roll's products). Every preview has one, whatever its project's egress: on
+/// Docker's default network every container reaches every other at its address, around roll's
+/// gate (another project's private preview, on branched real data). A bridge of its own lets its
+/// containers talk to each other (by name: Docker's embedded DNS) and to nothing of another
+/// network's: Docker drops what's forwarded from one bridge to another. `closed`: `--internal`,
+/// no route out; else it has the bridge's own way out.
+pub async fn preview_network(of: &str, pool: roll_net::subnets::Pool, closed: bool) -> anyhow::Result<crate::isolation::Network> {
+    let name = network_name(of, closed);
+    NETWORKS_MADE.lock().insert(name.clone());
+    let gateway = |name: String| async move { docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", &name]).await.ok().and_then(|g| g.split_whitespace().next().map(str::to_string)) };
+    if let Some(g) = gateway(name.clone()).await {
+        return Ok(crate::isolation::Network { name, gateway: g, closed });
+    }
+    // Another network (another node's, another product's) can take the subnet between the look
+    // and the create: the next free one then. Two starts at once may both make this one: the
+    // second's "already exists" is fine.
+    for _ in 0..3 {
+        let used = used_subnets().await?;
+        let subnet = pool.free_for(of, &used).ok_or_else(|| anyhow::anyhow!("no /{} left in previews' range {pool} (ROLL_PREVIEWS_NETWORKS)", roll_net::subnets::PREFIX))?;
+        // Traffic between its own containers is what it's for; said, not left to the daemon's
+        // default.
+        let mut args: Vec<String> = ["network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.enable_icc=true", "--subnet", &subnet].map(String::from).to_vec();
+        if closed {
+            args.push("--internal".into());
+        }
+        args.extend(["--label".into(), format!("{LABEL}=preview")]);
+        if let Some(l) = home_label() {
+            args.extend(["--label".into(), l]);
+        }
+        args.push(name.clone());
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        match docker(&argv).await {
+            Err(e) if e.to_string().contains("overlaps") => tracing::debug!(network = %name, %subnet, "subnet taken meanwhile; another"),
+            Err(e) if !e.to_string().contains("already exists") => return Err(e),
+            _ => break,
+        }
+    }
+    let g = gateway(name.clone()).await.ok_or_else(|| anyhow::anyhow!("couldn't make the preview's network {name}"))?;
+    Ok(crate::isolation::Network { name, gateway: g, closed })
+}
+
+/// Remove `of`'s networks, once none of its containers is left on them (Docker refuses before).
+pub async fn remove_preview_networks(of: &str) {
+    for closed in [true, false] {
+        let name = network_name(of, closed);
+        if docker(&["network", "rm", &name]).await.is_ok() {
+            NETWORKS_MADE.lock().remove(&name);
+        }
+    }
+}
+
+/// The previews' networks a previous process of this daemon left: this home's (with no home it
+/// can't tell whose a network is, so none), under previews' two prefixes only, and none this
+/// process made. One a container is still on stays (Docker refuses).
+async fn remove_leftover_networks() {
+    let Some(home) = home_label() else { return };
+    let Ok(listed) = docker(&["network", "ls", "--filter", &format!("label={LABEL}=preview"), "--filter", &format!("label={home}"), "--format", "{{.Name}}"]).await else { return };
+    for name in listed.lines().map(str::trim).filter(|n| n.starts_with(CLOSED_NET) || n.starts_with(OPEN_NET)) {
+        if !NETWORKS_MADE.lock().contains(name) {
+            let _ = docker(&["network", "rm", name]).await;
+        }
+    }
+}
+
+/// The network roll's own proxies of previews (a closed preview's egress proxy, the image
+/// builds' proxy) take their way out on, made once: a bridge with traffic between its containers
+/// off, so nothing on it reaches another proxy's port, and nothing of another network's reaches
+/// it at all. Never Docker's default network, where any container on the host could use a
+/// preview's proxy (and the keys it swaps in). On previews' range where a block is free, else on
+/// one of Docker's own (it's one network a host).
+pub const WAY_OUT: &str = "roll-previews-way-out";
+
+pub async fn way_out(pool: roll_net::subnets::Pool) -> anyhow::Result<&'static str> {
+    static MADE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    MADE.get_or_try_init(|| async move {
+        if docker(&["network", "inspect", "-f", "{{.Name}}", WAY_OUT]).await.is_ok() {
+            return Ok(());
+        }
+        let used = used_subnets().await.unwrap_or_default();
+        // Room for every proxy on the node: a /22 of previews' range, a /24 where that's taken.
+        let mut subnets: Vec<Option<String>> = [22, 24].iter().filter_map(|size| pool.free(*size, None, &used)).map(Some).collect();
+        subnets.push(None);
+        let mut last = None;
+        for subnet in subnets {
+            let mut args: Vec<String> = ["network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.enable_icc=false", "--label"].map(String::from).to_vec();
+            args.push(format!("{LABEL}=preview-out"));
+            if let Some(s) = subnet {
+                args.extend(["--subnet".into(), s]);
+            }
+            args.push(WAY_OUT.into());
+            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+            match docker(&argv).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.to_string().contains("already exists") => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("couldn't make {WAY_OUT}")))
+    })
+    .await?;
+    Ok(WAY_OUT)
+}
+
+/// What a preview's containers keep of Docker's default capabilities: a check's
+/// ([`CHECK_CAPS`]: a package manager or an entrypoint running as root that `chown`s and switches
+/// user), and a port under 1024 (nginx's 80). Not raw sockets (`NET_RAW`: no forged packets on
+/// its network), device nodes, `chroot`, file capabilities or audit.
+pub const PREVIEW_CAPS: [&str; 8] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE"];
+
+/// What a preview's container (a service, its build, a seed or another job of its) is made with,
+/// as a check's is ([`Hardening::args`]): no new privileges, every capability dropped but
+/// [`PREVIEW_CAPS`], and an init. Two of a check's are left off, each because a normal web app
+/// would break:
+/// - gVisor (`runsc`): it keeps a container's writes in the sandbox's own overlay, so a kept
+///   build (`docker commit`) would hold none of what `build` installed and the disk bound would
+///   see none of them, and a server's system calls and network run several times slower in it;
+/// - the init under an image's own entrypoint (a repo's Dockerfile with no `run`): an image
+///   with a supervisor of its own (s6-overlay) only starts as process 1.
+///
+/// The checks' network isn't theirs either: a preview has its own.
+pub fn preview_hardening(job: &Job) -> Vec<String> {
+    let mut a: Vec<String> = ["--security-opt", "no-new-privileges", "--cap-drop", "ALL"].map(String::from).to_vec();
+    for c in PREVIEW_CAPS {
+        a.extend(["--cap-add".into(), c.into()]);
+    }
+    if !(job.own_image && job.run.trim().is_empty()) {
+        a.push("--init".into());
+    }
+    a
+}
+
+/// Docker's storage drivers that hold a container's writable layer to `--storage-opt size=`, or
+/// refuse the option where they can't (overlay2 anywhere but xfs mounted with `pquota`). The
+/// containerd image store (`overlayfs`, Docker 29's own for a new install) takes the option and
+/// holds nothing to it (measured: 64 MiB written under `size=16M`), so it's never passed there.
+const QUOTA_DRIVERS: [&str; 3] = ["overlay2", "btrfs", "zfs"];
+
+/// How this node holds a container's own disk to [`Job::disk_bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskBound {
+    /// The storage driver's quota (`--storage-opt size=`): a write past it fails in the container.
+    Quota,
+    /// No quota here: its size is read on the runtime's tick ([`Isolation::over_disk`]), and one
+    /// past its bound is stopped.
+    Watched,
+}
+
+/// Which, once known: from the storage driver, then from the first container made with a quota.
+static DISK_BOUND: tokio::sync::OnceCell<DiskBound> = tokio::sync::OnceCell::const_new();
+
+/// This node's storage driver, read once.
+async fn storage_driver() -> Option<&'static str> {
+    static DRIVER: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    DRIVER.get_or_try_init(|| async { docker(&["info", "--format", "{{.Driver}}"]).await }).await.ok().map(String::as_str)
+}
+
+/// How this node bounds a container's disk, when it's known already.
+pub fn disk_bound() -> Option<DiskBound> {
+    DISK_BOUND.get().copied()
+}
+
+/// Whether a container may be made with a quota: not once the node is known to have none.
+async fn tries_quota() -> bool {
+    match DISK_BOUND.get() {
+        Some(b) => *b == DiskBound::Quota,
+        None => match storage_driver().await {
+            Some(d) if QUOTA_DRIVERS.contains(&d) => true,
+            // Known not to hold it; with the driver unread nothing is decided yet.
+            Some(_) => {
+                let _ = DISK_BOUND.set(DiskBound::Watched);
+                false
+            }
+            None => false,
+        },
+    }
 }
 
 /// Make a cache volume (once): world-writable, so an image that runs as another user can use it.
@@ -472,25 +699,36 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
         args.extend(["--label".into(), format!("{LABEL}.port={port}")]);
     }
     match &job.network {
-        // Its own network, no route out: nothing published (the host reaches it at its
-        // address there), roll's products at the network's gateway. Its resolver is
-        // TEST-NET-1 (RFC 5737, never routed): Docker's embedded DNS still answers the
-        // network's own names, and an outside name (`<secret>.attacker.example`) is never
-        // forwarded anywhere it could be read, whatever the Docker version (from 26 Docker
-        // doesn't forward from an internal network; before, it did, from the host).
-        Some(n) => args.extend(["--network".into(), n.name.clone(), "--dns".into(), "192.0.2.1".into(), "--add-host".into(), format!("host.docker.internal:{}", n.gateway)]),
-        None => {
-            if let (Kind::Preview, Some(port)) = (job.kind, job.port) {
-                args.extend(["--publish".into(), format!("127.0.0.1::{port}")]);
+        // Its preview's own network: nothing published (the host reaches it at its address
+        // there), roll's products at the network's gateway.
+        Some(n) => {
+            args.extend(["--network".into(), n.name.clone(), "--add-host".into(), format!("host.docker.internal:{}", n.gateway)]);
+            // No route out: its resolver is TEST-NET-1 (RFC 5737, never routed). Docker's
+            // embedded DNS still answers the network's own names, and an outside name
+            // (`<secret>.attacker.example`) is never forwarded anywhere it could be read,
+            // whatever the Docker version (from 26 Docker doesn't forward from an internal
+            // network; before, it did, from the host).
+            if n.closed {
+                args.extend(["--dns".into(), "192.0.2.1".into()]);
             }
-            args.extend(["--add-host".into(), "host.docker.internal:host-gateway".into()]);
         }
+        // A check of roll CI's: the checks' network, below.
+        None if job.hardened => args.extend(["--add-host".into(), "host.docker.internal:host-gateway".into()]),
+        // Never Docker's default network: every container on it reaches every other at its
+        // address, so one project's code would read another's private preview around roll.
+        None => bail!("{} was given no network of its own: a preview's container is never made on Docker's default network", job.name),
     }
     args.extend(workdir);
-    if job.hardened {
-        args.extend(Hardening::current().args(job.network.is_none()).await?);
+    match job.hardened {
+        true => args.extend(Hardening::current().args(job.network.is_none()).await?),
+        false => args.extend(preview_hardening(job)),
     }
     args.extend(limits(job.memory_mb, job.cpus));
+    // Its own disk, where the storage driver holds a container to a size.
+    let quota = match job.disk_bytes {
+        Some(bytes) if tries_quota().await => Some(format!("size={bytes}")),
+        _ => None,
+    };
     let mut env: Vec<(String, String)> = Vec::new();
     // The volume the caller named: the repo's for the repo's own code, a preview's own for code
     // from outside it (docs/previews.md, "Shared images and caches"). None in an image built from
@@ -523,14 +761,42 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
     } else {
         args.extend(["--entrypoint".into(), "sh".into(), job.image.clone(), "-c".into(), job.run.clone()]);
     }
+    // The quota goes right after `create`: the first container made with one says whether this
+    // node's driver has it (overlay2 refuses it anywhere but xfs with `pquota`).
+    let with_quota: Option<Vec<String>> = quota.map(|q| args[..1].iter().cloned().chain(["--storage-opt".to_string(), q]).chain(args[1..].iter().cloned()).collect());
+    let made = match &with_quota {
+        Some(with) => match create_named(job, with, &by_name).await {
+            Ok(()) => {
+                let _ = DISK_BOUND.set(DiskBound::Quota);
+                Ok(())
+            }
+            // Refused with it and made without: no quota here, and its size is watched instead.
+            // Refused both ways: the error is the container's own, and nothing is decided.
+            Err(_) if DISK_BOUND.get().is_none() => {
+                let made = create_named(job, &args, &by_name).await;
+                if made.is_ok() {
+                    tracing::info!("this node's storage driver has no quota for a container's disk (--storage-opt size=): previews' services are watched instead");
+                    let _ = DISK_BOUND.set(DiskBound::Watched);
+                }
+                made
+            }
+            Err(e) => Err(e),
+        },
+        None => create_named(job, &args, &by_name).await,
+    };
+    drop(file);
+    made
+}
+
+/// `docker create` for `job` with `args`. The name can still be taken by a container whose
+/// removal is under way (a stop just before this start: `rm -f` returns while Docker is still
+/// removing it): removed again and tried twice more, a moment apart, before the start fails.
+async fn create_named(job: &Job, args: &[String], by_name: &[(String, String)]) -> anyhow::Result<()> {
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    // The name can still be taken by a container whose removal is under way (a stop just
-    // before this start: `rm -f` returns while Docker is still removing it): removed again
-    // and tried twice more, a moment apart, before the start fails.
     let mut tries = 0;
     loop {
-        match docker_with_env(&argv, &by_name).await {
-            Ok(_) => break,
+        match docker_with_env(&argv, by_name).await {
+            Ok(_) => return Ok(()),
             Err(e) if tries < 2 && e.to_string().contains("is already in use") => {
                 tries += 1;
                 remove(&job.name).await;
@@ -539,8 +805,6 @@ async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    drop(file);
-    Ok(())
 }
 
 /// What a committed image keeps of its container's environment (`docker commit --change`): each
@@ -920,6 +1184,24 @@ impl Isolation for Docker {
 
     async fn oom_killed(&self, name: &str) -> bool {
         docker(&["inspect", "-f", "{{.State.OOMKilled}}", name]).await.is_ok_and(|s| s == "true")
+    }
+
+    async fn network(&self, of: &str, closed: bool) -> anyhow::Result<Option<crate::isolation::Network>> {
+        preview_network(of, POOL.get().copied().unwrap_or(NETWORKS), closed).await.map(Some)
+    }
+
+    async fn remove_network(&self, of: &str) {
+        remove_preview_networks(of).await
+    }
+
+    /// Nothing to watch where the storage driver's quota holds it ([`DiskBound::Quota`]); else
+    /// the size of the container's own layer, as Docker measures it.
+    async fn over_disk(&self, name: &str, max: u64) -> Option<u64> {
+        if disk_bound() == Some(DiskBound::Quota) {
+            return None;
+        }
+        let bytes: u64 = docker(&["container", "inspect", "--size", "--format", "{{.SizeRw}}", name]).await.ok()?.trim().parse().ok()?;
+        (bytes > max).then_some(bytes)
     }
 }
 
