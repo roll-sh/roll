@@ -2963,7 +2963,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Editing an empty file previews its first lines as added, with no blank line removed.
 - The editor's Edit / Preview changes switch is a radio group's: one tab stop, the arrows move.
 
-## The editor's previews (#PREVIEWS)
+## The editor's previews (#2951)
 
 - A new file has Preview changes too (its lines, all added), and a Markdown file has Preview (the
   text as it reads, GitHub's editor's): the switch is Edit, Preview changes and, for Markdown,
