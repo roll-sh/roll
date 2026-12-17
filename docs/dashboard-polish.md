@@ -2977,7 +2977,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   up by changeset or by name (`Store::refs_matching`, chunked `IN` lists), instead of reading
   every ref and filtering (a repo with tens of thousands of tags paid for each history page).
 
-## Pull request list filters (#TAG)
+## Pull request list filters (#2955)
 
 - `GET …/changes` takes `author`, `label`, `review_requested` and `draft` (any case; `@me` is the
   caller, a bot's token as its bot); `list_changes` passes them through.
