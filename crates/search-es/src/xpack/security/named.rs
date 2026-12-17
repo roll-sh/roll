@@ -263,16 +263,59 @@ struct Key {
     expiration: Option<i64>,
 }
 
+/// The sources one record holds: a role's, an OpenSearch role's or an API key's.
+#[derive(Default)]
+struct Group {
+    sources: Vec<Source>,
+    /// The record couldn't be read through: every index's restrictions name every field.
+    unread: Option<String>,
+}
+
+/// One family's records' groups, by id.
+type Groups = Arc<BTreeMap<String, Arc<Group>>>;
+
+/// Each distinct list of names the sources hold, with how it is matched, and its number.
+#[derive(Clone, Default)]
+struct Patterns {
+    list: Vec<(Vec<String>, Raw)>,
+    numbers: std::collections::HashMap<(Vec<String>, bool), usize>,
+    /// Numbers whose list no source holds any more: emptied, and given to the next new list.
+    free: Vec<usize>,
+}
+
 /// Every [`Source`] of the cluster's roles and API keys, read once for each state of them:
 /// the families are held, and compared by identity (a family that changes is a new one).
+///
+/// A record's sources are read once for as long as the record stays the same. A cluster has
+/// thousands of API keys and one changes at a time: a family that is the one the last
+/// sources were read from keeps all its groups, and in a family that changed each record
+/// equal to the one read before keeps its own (with what its key's limits were worked out
+/// to). So a role put or a key made costs its own record, not every record's again.
 pub struct Sources {
     families: [Option<Arc<crate::xpack::store::Family>>; 3],
-    list: Vec<Source>,
-    /// Each distinct list of names the sources hold, with how it is matched: an index is
-    /// asked once of each, not once of each source.
-    patterns: Vec<(Vec<String>, Raw)>,
+    /// The groups of the roles, the API keys and the OpenSearch roles, as [`Self::families`].
+    groups: [Groups; 3],
+    /// The file roles': read again with every new state of a family.
+    files: Arc<Group>,
+    /// An index is asked once of each list of names, not once of each source. A list keeps
+    /// its number for as long as a source holds it ([`Source::pattern`]): carried groups name
+    /// it by that. One no source holds any more is emptied when the sources are read, and
+    /// its number goes to the next new list, so there are never more lists than the records
+    /// hold now, whatever was put and deleted before.
+    patterns: Arc<Patterns>,
     /// A record that couldn't be read through: every index's restrictions name every field.
     unread: Option<String>,
+}
+
+/// Whether a record is the one its sources were read from, compared in order: a record a
+/// state carries over is a copy, with its keys where they were. One whose keys come in
+/// another order reads as changed and is read again, never the other way round.
+fn unchanged(was: &Value, is: &Value) -> bool {
+    match (was, is) {
+        (Value::Obj(a), Value::Obj(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|((k, v), (l, w))| k == l && unchanged(v, w)),
+        (Value::Arr(a), Value::Arr(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, w)| unchanged(v, w)),
+        _ => was == is,
+    }
 }
 
 impl Sources {
@@ -290,41 +333,108 @@ impl Sources {
         if let Some(s) = kept.as_ref().filter(|s| s.families.iter().zip(&families).all(|(a, b)| same(a, b))) {
             return s.clone();
         }
-        let mut out = Sources { families, list: Vec::new(), patterns: Vec::new(), unread: None };
-        let mut interned = std::collections::HashMap::new();
-        for (_, role) in st.metadata.xpack.iter(super::users::ROLES) {
-            out.collect(role, &None, &mut interned, 0);
-        }
-        for role in super::file_roles(cluster).values() {
-            out.collect(role, &None, &mut interned, 0);
-        }
-        for (_, role) in super::opensearch::entries(st, super::opensearch::Kind::Roles) {
-            out.collect(&role, &None, &mut interned, 0);
-        }
-        for (id, key) in st.metadata.xpack.iter(super::api_keys::KEYS) {
-            // An invalidated key reads nothing; its record stays until it is removed.
-            if key.get("invalidated").and_then(Value::as_bool) == Some(true) {
-                continue;
+        // What the last sources read is carried over.
+        let before = kept.clone();
+        let mut patterns = before.as_ref().map(|s| s.patterns.clone()).unwrap_or_default();
+        // A family's groups: the last ones when the family is the same; else each record's
+        // own again when the record is equal to the one they were read from.
+        #[allow(clippy::type_complexity)]
+        let mut family = |n: usize, read: &mut dyn FnMut(&mut Arc<Patterns>, &mut BTreeMap<String, Arc<Group>>, &dyn Fn(&str, &Value) -> Option<Arc<Group>>)| -> Groups {
+            if let Some(b) = before.as_ref().filter(|b| same(&b.families[n], &families[n])) {
+                return b.groups[n].clone();
             }
-            let reads = Key {
-                id: id.clone(),
-                limited: Default::default(),
-                makers: Default::default(),
-                cross: key.get("type").and_then(Value::as_str) == Some("cross_cluster"),
-                expiration: key.get("expiration").and_then(Value::as_i64),
+            let again = |id: &str, record: &Value| -> Option<Arc<Group>> {
+                let b = before.as_ref()?;
+                unchanged(b.families[n].as_ref()?.get(id)?, record).then(|| b.groups[n].get(id).cloned()).flatten()
             };
-            out.collect(key, &Some(Arc::new(reads)), &mut interned, 0);
+            let mut out = BTreeMap::new();
+            read(&mut patterns, &mut out, &again);
+            Arc::new(out)
+        };
+        let roles = family(0, &mut |patterns, out, again| {
+            for (id, role) in st.metadata.xpack.iter(super::users::ROLES) {
+                out.insert(id.clone(), again(id, role).unwrap_or_else(|| Arc::new(Group::of(role, &None, patterns))));
+            }
+        });
+        let keys = family(1, &mut |patterns, out, again| {
+            for (id, key) in st.metadata.xpack.iter(super::api_keys::KEYS) {
+                // An invalidated key reads nothing; its record stays until it is removed.
+                if key.get("invalidated").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let group = again(id, key).unwrap_or_else(|| {
+                    let reads = Key {
+                        id: id.clone(),
+                        limited: Default::default(),
+                        makers: Default::default(),
+                        cross: key.get("type").and_then(Value::as_str) == Some("cross_cluster"),
+                        expiration: key.get("expiration").and_then(Value::as_i64),
+                    };
+                    Arc::new(Group::of(key, &Some(Arc::new(reads)), patterns))
+                });
+                out.insert(id.clone(), group);
+            }
+        });
+        // The OpenSearch roles come with the plugin's own: all of them again when the family changed.
+        let os = family(2, &mut |patterns, out, _| {
+            for (name, role) in super::opensearch::entries(st, super::opensearch::Kind::Roles) {
+                out.insert(name, Arc::new(Group::of(&role, &None, patterns)));
+            }
+        });
+        let mut files = Group::default();
+        for role in super::file_roles(cluster).values() {
+            files.collect(role, &None, &mut patterns, 0);
         }
+        let mut out = Sources { families, groups: [roles, keys, os], files: Arc::new(files), patterns, unread: None };
+        // The lists no source of these groups holds: emptied (an empty list reaches no index
+        // and costs nothing), and their numbers given to the next new lists. A carried group
+        // never names one: it is a group of these sources. Without this a list outlived its
+        // record: matched at every check and kept in memory, a role's or a key's every update
+        // leaving one more.
+        let mut held = vec![false; out.patterns.list.len()];
+        out.all().for_each(|s| held[s.pattern] = true);
+        if held.iter().zip(&out.patterns.list).any(|(held, (names, _))| !held && !names.is_empty()) {
+            let Patterns { list, numbers, free } = Arc::make_mut(&mut out.patterns);
+            for n in (0..list.len()).filter(|n| !held[*n]) {
+                let names = std::mem::take(&mut list[n].0);
+                if !names.is_empty() {
+                    numbers.remove(&(names, list[n].1 == Raw::Prefix));
+                    free.push(n);
+                }
+            }
+        }
+        let unread = out.groups().find_map(|g| g.unread.clone());
+        out.unread = unread;
         let out = Arc::new(out);
         *kept = Some(out.clone());
         out
+    }
+
+    /// Every group: the roles', the file roles', the OpenSearch roles', then the API keys'.
+    fn groups(&self) -> impl Iterator<Item = &Group> {
+        let of = |n: usize| self.groups[n].values().map(|g| &**g);
+        of(0).chain(std::iter::once(&*self.files)).chain(of(2)).chain(of(1))
+    }
+
+    /// Every source, in [`Self::groups`]' order.
+    fn all(&self) -> impl Iterator<Item = &Source> {
+        self.groups().flat_map(|g| g.sources.iter())
+    }
+}
+
+impl Group {
+    /// The sources of `record`.
+    fn of(record: &Value, key: &Option<Arc<Key>>, patterns: &mut Arc<Patterns>) -> Group {
+        let mut g = Group::default();
+        g.collect(record, key, patterns, 0);
+        g
     }
 
     /// Collects every index entry with a query found anywhere in `v`, at any depth, so a
     /// descriptor is found wherever its record keeps it (a role, an API key's
     /// `role_descriptors`, `limited_by` and its makers' limits). A record that happens to
     /// hold such a pair elsewhere adds names, never removes one.
-    fn collect(&mut self, v: &Value, key: &Option<Arc<Key>>, interned: &mut std::collections::HashMap<(Vec<String>, bool), usize>, depth: usize) {
+    fn collect(&mut self, v: &Value, key: &Option<Arc<Key>>, patterns: &mut Arc<Patterns>, depth: usize) {
         if depth > 64 {
             self.unread.get_or_insert_with(|| "a record nested too deep to read".into());
             return;
@@ -336,27 +446,40 @@ impl Sources {
                     if query.is_null() || query.as_str().is_some_and(|q| q.trim().is_empty()) {
                         continue;
                     }
-                    let patterns: Vec<String> = match names {
+                    let names: Vec<String> = match names {
                         Value::Arr(a) => a.iter().map(Value::to_es_string).collect(),
                         other => vec![other.to_es_string()],
                     };
-                    let pattern = *interned.entry((patterns.clone(), raw == Raw::Prefix)).or_insert_with(|| {
-                        self.patterns.push((patterns, raw));
-                        self.patterns.len() - 1
-                    });
-                    self.list.push(Source { pattern, query: query.clone(), named: Default::default(), key: key.clone() });
+                    // The lists are shared with the sources read before: copied only for a new one.
+                    let named = (names, raw == Raw::Prefix);
+                    let pattern = match patterns.numbers.get(&named) {
+                        Some(n) => *n,
+                        None => {
+                            let Patterns { list, numbers, free } = Arc::make_mut(patterns);
+                            let n = free.pop().unwrap_or_else(|| {
+                                list.push((Vec::new(), raw));
+                                list.len() - 1
+                            });
+                            list[n] = (named.0.clone(), raw);
+                            numbers.insert(named, n);
+                            n
+                        }
+                    };
+                    self.sources.push(Source { pattern, query: query.clone(), named: Default::default(), key: key.clone() });
                 }
-                m.values().for_each(|c| self.collect(c, key, interned, depth + 1));
+                m.values().for_each(|c| self.collect(c, key, patterns, depth + 1));
             }
-            Value::Arr(a) => a.iter().for_each(|c| self.collect(c, key, interned, depth + 1)),
+            Value::Arr(a) => a.iter().for_each(|c| self.collect(c, key, patterns, depth + 1)),
             _ => {}
         }
     }
+}
 
+impl Sources {
     /// For each list of names the sources hold, which of `reach` (an index's names) it
     /// reaches. A name with a substitution is the user's to fill in: it reaches them all.
     fn reached<'a>(&self, reach: &'a [String]) -> Vec<Vec<&'a String>> {
-        self.patterns.iter().map(|(patterns, raw)| reach.iter().filter(|name| patterns.iter().any(|p| p.contains("${") || privileges::index_pattern_matches(p, name, *raw))).collect()).collect()
+        self.patterns.list.iter().map(|(patterns, raw)| reach.iter().filter(|name| patterns.iter().any(|p| p.contains("${") || privileges::index_pattern_matches(p, name, *raw))).collect()).collect()
     }
 
     /// Whether `source` restricts some reader of an index reached by the names `named` (the
@@ -405,7 +528,7 @@ pub fn reaching(cluster: &Cluster, st: &ClusterState, idx: &IndexMeta, callers: 
     let now_ms = crate::time::now_millis();
     let reached = sources.reached(&reach);
     let add = |named: &mut Named, of_keys: bool| {
-        for source in sources.list.iter().filter(|s| s.key.is_some() == of_keys && sources.counts(s, &reached[s.pattern], now_ms)) {
+        for source in sources.all().filter(|s| s.key.is_some() == of_keys && sources.counts(s, &reached[s.pattern], now_ms)) {
             named.merge(source.named.get_or_init(|| {
                 let mut of = Named::default();
                 of.add_role_query(&source.query);
@@ -455,10 +578,194 @@ pub fn reaching(cluster: &Cluster, st: &ClusterState, idx: &IndexMeta, callers: 
 mod tests {
     use super::*;
 
+    /// A record's sources are read once while the record stays the same, and again when it
+    /// changes: what restricts an index follows every change of a role or a key, and nothing
+    /// else is read again for it.
+    #[tokio::test]
+    async fn a_records_sources_are_kept_while_the_record_is_the_same() {
+        let c = Cluster::in_memory("named-kept").await;
+        async fn call(c: &Cluster, method: &str, uri: &str, body: &str) -> Value {
+            let r = crate::rest::handle(c, crate::rest::EsRequest::json(method, uri, body.to_string())).await;
+            assert!(r.status < 300, "{method} {uri}: {} {}", r.status, String::from_utf8_lossy(&r.body));
+            crate::json::parse(&r.body).ok().flatten().unwrap_or(Value::Null)
+        }
+        let role = |field: &str| format!(r#"{{"indices":[{{"names":["i-*"],"privileges":["read"],"query":{{"exists":{{"field":"{field}"}}}}}}]}}"#);
+        let key = |name: &str, field: &str| format!(r#"{{"name":"{name}","role_descriptors":{{"d":{}}}}}"#, role(field));
+        let id = |v: &Value| v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        call(&c, "PUT", "/i-1", "{}").await;
+        call(&c, "PUT", "/_security/role/r1", &role("a")).await;
+        call(&c, "PUT", "/_security/role/r2", &role("b")).await;
+        // A role of other names: its list of names keeps its number while its sources are carried over.
+        call(&c, "PUT", "/_security/role/rj", &role("jf").replace("i-*", "j-*")).await;
+        let k1 = id(&call(&c, "POST", "/_security/api_key", &key("k1", "kf")).await);
+        let k2 = id(&call(&c, "POST", "/_security/api_key", &key("k2", "kg")).await);
+        let read = |c: &Cluster| {
+            let st = c.state();
+            let names: Vec<String> = reaching(c, &st, &st.metadata.indices["i-1"], &[]).names.into_keys().collect();
+            (Sources::of(c, &st), names.join(","))
+        };
+        let same = |a: &Arc<Sources>, b: &Arc<Sources>, family: usize, id: &str| Arc::ptr_eq(&a.groups[family][id], &b.groups[family][id]);
+        let (s1, names) = read(&c);
+        assert_eq!(names, "a,b,kf,kg");
+        assert!(Arc::ptr_eq(&s1, &read(&c).0), "the same state: the same sources");
+
+        // A role changes: its own sources are read again, the other role's and every key's are kept.
+        call(&c, "PUT", "/_security/role/r1", &role("a2")).await;
+        let (s2, names) = read(&c);
+        assert_eq!(names, "a2,b,kf,kg");
+        assert!(!same(&s1, &s2, 0, "r1") && same(&s1, &s2, 0, "r2") && Arc::ptr_eq(&s1.groups[1], &s2.groups[1]));
+
+        // A key is made: the roles' and the other keys' are kept.
+        let k3 = id(&call(&c, "POST", "/_security/api_key", &key("k3", "kh")).await);
+        let (s3, names) = read(&c);
+        assert_eq!(names, "a2,b,kf,kg,kh");
+        assert!(Arc::ptr_eq(&s2.groups[0], &s3.groups[0]) && same(&s2, &s3, 1, &k1) && same(&s2, &s3, 1, &k2) && s3.groups[1].contains_key(&k3));
+
+        // A key's descriptors change: that key's are read again, and the old name is gone.
+        call(&c, "PUT", &format!("/_security/api_key/{k1}"), &format!(r#"{{"role_descriptors":{{"d":{}}}}}"#, role("kz"))).await;
+        let (s4, names) = read(&c);
+        assert_eq!(names, "a2,b,kg,kh,kz");
+        assert!(!same(&s3, &s4, 1, &k1) && same(&s3, &s4, 1, &k2) && same(&s3, &s4, 1, &k3));
+
+        // A key is invalidated: it has none; a role is deleted: neither has it.
+        call(&c, "DELETE", "/_security/api_key", &format!(r#"{{"ids":["{k2}"]}}"#)).await;
+        call(&c, "DELETE", "/_security/role/r2", "").await;
+        let (s5, names) = read(&c);
+        assert_eq!(names, "a2,kh,kz");
+        assert!(!s5.groups[1].contains_key(&k2) && !s5.groups[0].contains_key("r2") && same(&s4, &s5, 1, &k3) && same(&s4, &s5, 0, "r1"));
+
+        // A record that only grows or shrinks: an entry more at the end of a role's `indices`
+        // (an array), a descriptor more on a key (an object). Everything that was there
+        // compares equal; the record does not.
+        let grown = role("a2").replace("}]}", r#"},{"names":["i-1"],"privileges":["read"],"query":{"exists":{"field":"a3"}}}]}"#);
+        call(&c, "PUT", "/_security/role/r1", &grown).await;
+        assert_eq!(read(&c).1, "a2,a3,kh,kz", "a role with an entry more");
+        call(&c, "PUT", "/_security/role/r1", &role("a2")).await;
+        assert_eq!(read(&c).1, "a2,kh,kz", "and with it gone again");
+        call(&c, "PUT", &format!("/_security/api_key/{k1}"), &format!(r#"{{"role_descriptors":{{"d":{},"d2":{}}}}}"#, role("kz"), role("ky"))).await;
+        assert_eq!(read(&c).1, "a2,kh,ky,kz", "a key with a descriptor more");
+        call(&c, "PUT", &format!("/_security/api_key/{k1}"), &format!(r#"{{"role_descriptors":{{"d":{}}}}}"#, role("kz"))).await;
+        assert_eq!(read(&c).1, "a2,kh,kz", "and with it gone again");
+
+        // Expiry is no change of a record: the clock is asked at every check, of the same sources.
+        let k4 = id(&call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"k4","expiration":"1d","role_descriptors":{{"d":{}}}}}"#, role("kx"))).await);
+        let (s6, names) = read(&c);
+        assert_eq!(names, "a2,kh,kx,kz");
+        {
+            let st = c.state();
+            let names = reach(&st, &st.metadata.indices["i-1"]);
+            let reached = s6.reached(&names);
+            let source = &s6.groups[1][&k4].sources[0];
+            let now = crate::time::now_millis();
+            assert!(s6.counts(source, &reached[source.pattern], now), "a live key's descriptor counts");
+            assert!(!s6.counts(source, &reached[source.pattern], now + 2 * 86_400_000), "past its expiry it doesn't, with nothing read again");
+        }
+        // An expiration written on the record is read with the record.
+        let expired = k4.clone();
+        c.update(move |st| {
+            if let Some(m) = crate::xpack::store::family_mut(st, super::super::api_keys::KEYS).get_mut(&expired).and_then(Value::as_object_mut) {
+                m.insert("expiration".into(), 1.into());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (s7, names) = read(&c);
+        assert_eq!(names, "a2,kh,kz");
+        assert!(!same(&s6, &s7, 1, &k4) && same(&s6, &s7, 1, &k3) && Arc::ptr_eq(&s6.groups[0], &s7.groups[0]));
+
+        // A restore of the cluster's state swaps whole families at once: a record that came
+        // back different is read again, one that is gone has none, a new one is read, and
+        // one that is equal keeps its own.
+        let (gone, changed) = (k3.clone(), k1.clone());
+        c.update(move |st| {
+            let roles = crate::xpack::store::family_mut(st, super::super::users::ROLES);
+            let r1 = roles.remove("r1").unwrap_or(Value::Null);
+            roles.insert("r9".into(), r1);
+            let keys = crate::xpack::store::family_mut(st, super::super::api_keys::KEYS);
+            let descriptors = keys.remove(&gone).and_then(|k| k.get("role_descriptors").cloned()).unwrap_or(Value::Null);
+            if let Some(m) = keys.get_mut(&changed).and_then(Value::as_object_mut) {
+                m.insert("role_descriptors".into(), descriptors);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (s8, names) = read(&c);
+        assert_eq!(names, "a2,kh", "the role that came back under another name, and the key with another key's descriptors");
+        assert!(!s8.groups[0].contains_key("r1") && s8.groups[0].contains_key("r9") && !s8.groups[1].contains_key(&k3));
+        assert!(!same(&s7, &s8, 1, &k1) && same(&s7, &s8, 1, &k4), "the changed key's are read again, the equal key's are kept");
+
+        // The first sources of a cluster with none kept read everything: the same answer.
+        *c.xpack.restriction_sources.lock() = None;
+        assert_eq!(read(&c).1, "a2,kh");
+    }
+
     fn named(q: &str) -> Named {
         let mut n = Named::default();
         n.add_json(&crate::json::parse(q.as_bytes()).unwrap().unwrap());
         n
+    }
+
+    /// The lists of names are as many as the records hold now, whatever was put and deleted
+    /// before: what a check matches an index's names against, and what the cache keeps in
+    /// memory, don't grow with a role's or a key's updates. (They did: a list outlived its
+    /// record, so 60 puts of one role left every later check 20 times slower.)
+    #[tokio::test]
+    async fn the_lists_of_names_are_as_many_as_the_records_hold() {
+        let c = Cluster::in_memory("named-flat").await;
+        async fn call(c: &Cluster, method: &str, uri: &str, body: &str) -> Value {
+            let r = crate::rest::handle(c, crate::rest::EsRequest::json(method, uri, body.to_string())).await;
+            assert!(r.status < 300, "{method} {uri}: {} {}", r.status, String::from_utf8_lossy(&r.body));
+            crate::json::parse(&r.body).ok().flatten().unwrap_or(Value::Null)
+        }
+        // A role or a descriptor of 50 names that no other record has, and that reach `i-1`.
+        let entry = |round: usize| {
+            let names: Vec<String> = (0..50).map(|n| format!(r#""x{round}-{n}-*""#)).chain([r#""i-*""#.to_string()]).collect();
+            format!(r#"{{"indices":[{{"names":[{}],"privileges":["read"],"query":{{"exists":{{"field":"f{round}"}}}}}}]}}"#, names.join(","))
+        };
+        call(&c, "PUT", "/i-1", "{}").await;
+        call(&c, "PUT", "/_security/role/steady", &entry(0)).await;
+        // What a check costs beside the sources themselves: the lists it matches the index's
+        // names against, and the names in them. And the numbers ever given out.
+        let measure = |c: &Cluster| {
+            let st = c.state();
+            let sources = Sources::of(c, &st);
+            let named: Vec<String> = reaching(c, &st, &st.metadata.indices["i-1"], &[]).names.into_keys().collect();
+            let lists = sources.patterns.list.iter().filter(|(names, _)| !names.is_empty()).count();
+            let names: usize = sources.patterns.list.iter().map(|(names, _)| names.len()).sum();
+            assert_eq!(sources.reached(&reach(&st, &st.metadata.indices["i-1"])).len(), sources.patterns.list.len(), "a check matches every numbered list");
+            (lists, names, sources.patterns.list.len(), named.join(","))
+        };
+        let (lists, names, numbers, named) = measure(&c);
+        assert_eq!((lists, names, named.as_str()), (1, 51, "f0"));
+
+        // One role put again and again with other names, a check between: one list more while it lives.
+        for round in 1..=40 {
+            call(&c, "PUT", "/_security/role/churn", &entry(round)).await;
+            let now = measure(&c);
+            assert_eq!((now.0, now.1, now.3.as_str()), (lists + 1, names + 51, format!("f0,f{round}").as_str()), "round {round}");
+            assert!(now.2 <= numbers + 2, "round {round}: numbers are given again, {} of them", now.2);
+        }
+        // The same through one API key's updates.
+        let key = call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"churn","role_descriptors":{{"d":{}}}}}"#, entry(100))).await;
+        let key = key.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        for round in 101..=140 {
+            call(&c, "PUT", &format!("/_security/api_key/{key}"), &format!(r#"{{"role_descriptors":{{"d":{}}}}}"#, entry(round))).await;
+            let now = measure(&c);
+            assert_eq!((now.0, now.1, now.3.as_str()), (lists + 2, names + 102, format!("f0,f{round},f40").as_str()), "round {round}");
+            assert!(now.2 <= numbers + 3, "round {round}: numbers are given again, {} of them", now.2);
+        }
+        // Deleted and invalidated: as before either was made.
+        call(&c, "DELETE", "/_security/role/churn", "").await;
+        call(&c, "DELETE", "/_security/api_key", &format!(r#"{{"ids":["{key}"]}}"#)).await;
+        let after = measure(&c);
+        assert_eq!((after.0, after.1, after.3.as_str()), (lists, names, "f0"), "after the role and the key are gone");
+        // A list that comes back takes a number again and is matched again.
+        call(&c, "PUT", "/_security/role/churn", &entry(7)).await;
+        let back = measure(&c);
+        assert_eq!((back.0, back.1, back.3.as_str()), (lists + 1, names + 51, "f0,f7"));
+        assert!(back.2 <= numbers + 3);
     }
 
     #[test]
