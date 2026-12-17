@@ -1688,6 +1688,81 @@ fn the_cluster_state_is_committed_in_one_place_behind_the_check() {
     assert!(matches!((check, save, publish), (Some(c), Some(s), Some(p)) if c < s && s < p), "Cluster::update checks the invariant, then saves, then publishes: {check:?} {save:?} {publish:?}");
 }
 
+/// The paths that make an index out of another: a shrink, a split, a downsample, a rollup
+/// job's index and a transform's destination. Each makes its index with mappings of its
+/// own, never what the templates alone make, so by a caller under a restriction that reaches
+/// the new index's name each is refused and makes nothing; the same request for a name no
+/// restriction reaches goes through, and so does the operator's. The source is one the
+/// caller reads whole, so nothing older than the check refuses first (a resize or a
+/// downsample of an index its caller reads under a restriction is refused before it runs).
+/// A follow is the same rule, in `search-server/tests/follow.rs` (it needs a leader).
+#[tokio::test]
+async fn an_index_made_from_another_is_made_under_the_check() {
+    let c = Cluster::in_memory("inv-made").await;
+    let blocked = r#"{"index.blocks.write":true}"#;
+    set_up(&c, &[
+        // `lvr` reads `lvo-*` whole and `lvr-*` under a restriction; `lvo` is the operator.
+        ("PUT", "/_security/role/lvr", &format!(r#"{{"cluster":["all"],"indices":[{{"names":["lvo-*"],"privileges":["all"]}},{{"names":["lvr-*"],"privileges":["all"],"query":{NOT_FLAGGED}}}]}}"#)),
+        ("PUT", "/_security/user/lvr", r#"{"password":"lvr-password-1","roles":["lvr"]}"#),
+        ("PUT", "/_security/role/lvo", r#"{"cluster":["all"],"indices":[{"names":["lvo-*","lvr-*"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/user/lvo", r#"{"password":"lvo-password-1","roles":["lvo"]}"#),
+        ("PUT", "/lvo-s", r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"tenant":{"type":"keyword"},"note":{"type":"keyword"},"flag":{"type":"keyword"},"n":{"type":"long"}}}}"#),
+        ("PUT", "/lvo-s/_doc/a?refresh=true", r#"{"@timestamp":"2026-01-01T00:10:00Z","tenant":"a","note":"a-only","flag":"no","n":1}"#),
+        ("PUT", "/lvo-s/_doc/b?refresh=true", r#"{"@timestamp":"2026-01-01T00:20:00Z","tenant":"b","note":"b-only","flag":"yes","n":2}"#),
+        ("PUT", "/lvo-s/_settings", blocked),
+        // A time series index, to downsample.
+        (
+            "PUT",
+            "/lvo-ts",
+            r#"{"settings":{"index.mode":"time_series","index.routing_path":["tenant"],"index.time_series.start_time":"2026-01-01T00:00:00Z","index.time_series.end_time":"2026-01-02T00:00:00Z"},"mappings":{"properties":{"@timestamp":{"type":"date"},"tenant":{"type":"keyword","time_series_dimension":true},"v":{"type":"double","time_series_metric":"gauge"}}}}"#,
+        ),
+        ("POST", "/lvo-ts/_doc?refresh=true", r#"{"@timestamp":"2026-01-01T00:10:00Z","tenant":"a","v":1.5}"#),
+        ("PUT", "/lvo-ts/_settings", blocked),
+        // Rollup jobs are made only where rollups are in use: an index that says it holds some.
+        ("PUT", "/lvo-rolled-before", r#"{"mappings":{"_meta":{"_rollup":{}}}}"#),
+    ])
+    .await;
+    let rollup = |index: &str| format!(r#"{{"index_pattern":"lvo-s","rollup_index":"{index}","cron":"0 0 0 1 1 ? 2099","page_size":10,"groups":{{"date_histogram":{{"field":"@timestamp","fixed_interval":"1h"}}}},"metrics":[{{"field":"n","metrics":["max"]}}]}}"#);
+    let transform = |index: &str| format!(r#"{{"source":{{"index":"lvo-s"}},"dest":{{"index":"{index}"}},"pivot":{{"group_by":{{"t":{{"terms":{{"field":"tenant"}}}}}},"aggregations":{{"n":{{"max":{{"field":"n"}}}}}}}}}}"#);
+    // (the path, the requests that make index `{t}` by it: the last is the one that makes it)
+    let paths: Vec<(&str, Vec<(&str, String, Box<dyn Fn(&str) -> String>)>)> = vec![
+        ("a shrink", vec![("PUT", "/lvo-s/_shrink/{t}".into(), Box::new(|_| String::new()))]),
+        ("a split", vec![("PUT", "/lvo-s/_split/{t}".into(), Box::new(|_| r#"{"settings":{"index.number_of_shards":2}}"#.to_string()))]),
+        ("a downsample", vec![("POST", "/lvo-ts/_downsample/{t}".into(), Box::new(|_| r#"{"fixed_interval":"1h"}"#.to_string()))]),
+        ("a rollup job's index", vec![("PUT", "/_rollup/job/{t}".into(), Box::new(move |t| rollup(t)))]),
+        ("a transform's destination", vec![("PUT", "/_transform/{t}".into(), Box::new(move |t| transform(t))), ("POST", "/_transform/{t}/_start".into(), Box::new(|_| String::new()))]),
+    ];
+    let exists = |index: String| {
+        let c = &c;
+        async move { call(c, "GET", &format!("/{index}"), "", None).await.0 == 200 }
+    };
+    let mut wrong = Vec::new();
+    for (n, (what, requests)) in paths.iter().enumerate() {
+        // (who asks, the index, whether it is made)
+        for (who, index, made) in [("lvr", format!("lvr-made{n}"), false), ("lvr", format!("lvo-made{n}"), true), ("lvo", format!("lvr-by-op{n}"), true)] {
+            let mut last = (0, Value::Null);
+            for (method, uri, body) in requests {
+                last = call(&c, method, &uri.replace("{t}", &index), &body(&index), Some(who)).await;
+                if last.0 >= 300 {
+                    break;
+                }
+            }
+            let there = exists(index.clone()).await;
+            let text: String = last.1.to_json().chars().take(260).collect();
+            match made {
+                false if !(last.0 == 403 && text.contains("document restriction")) || there => wrong.push(format!("{what} into [{index}] by {who} (under a restriction that reaches it): {} {text}; the index is there: {there}", last.0)),
+                true if last.0 >= 300 || !there => wrong.push(format!("{what} into [{index}] by {who}: {} {text}; the index is there: {there}", last.0)),
+                _ => {}
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} rows are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    // What the restricted caller made where no restriction reaches is the source's own
+    // documents, by its own read of them: nothing it couldn't read.
+    let (s, v) = call(&c, "POST", "/lvo-made0/_search", MATCH_ALL, Some("lvr")).await;
+    assert!(s == 200 && v.to_json().contains("b-only"), "{s} {}", v.to_json());
+}
+
 /// The source outside its tests, for [`families_in_source`]: each file's text and the
 /// `const`s it sets to a string (a literal, or another const).
 struct Scan {
