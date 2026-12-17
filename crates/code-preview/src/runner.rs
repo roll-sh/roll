@@ -14,8 +14,8 @@ use code_control::agents::sandbox::ResourceRates;
 use code_control::ci::{RunLog, mask, mask_tail};
 use code_control::ci_runners::{Dispatched, RunnerEnd, RunnerRun};
 use code_control::db::now;
-use code_control::model::{Change, Check, CheckStatus, RepoRow};
-use code_control::{About, Billing, Cause, JobEnd, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree, Warmth as RanWarmth};
+use code_control::model::{Change, ChangeState, Check, CheckStatus, Preview, RepoRow};
+use code_control::{About, Billing, Cause, JobEnd, PreviewKeys, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree, Warmth as RanWarmth};
 use parking_lot::Mutex;
 use std::future::Future;
 use std::path::Path;
@@ -35,8 +35,98 @@ pub struct CheckRunner {
     /// Runs at once from this node without a pool.
     slots: Semaphore,
     secrets: Option<Arc<dyn SecretEnv>>,
+    /// roll previews' keys, for checks that run on their change's preview (`preview = true`).
+    preview_keys: Option<Arc<dyn PreviewKeys>>,
     /// What runs cost where they run (docs/code/ci-runs.md, "Metering"); none: nothing.
     rates: Option<RunnerRates>,
+}
+
+/// The variable a check on its change's preview gets the preview's address in (its first
+/// service's; each web service's also in `ROLL_PREVIEW_URL_<NAME>`).
+pub const PREVIEW_URL_ENV: &str = "ROLL_PREVIEW_URL";
+/// The variable it gets its run's key in, to send as `x-roll-preview-bypass`: the repo's own
+/// code only.
+pub const PREVIEW_KEY_ENV: &str = "ROLL_PREVIEW_BYPASS";
+/// How often a check waiting for its change's preview, or running on it, reads the change again.
+const PREVIEW_POLL: Duration = Duration::from_secs(1);
+/// What a run's key for its preview is good for past the check's timeout: preparing its
+/// container ([`PREPARE_TIMEOUT`]) and a minute. It ends with the run whatever is left of it.
+const PREVIEW_KEY_MARGIN: Duration = Duration::from_secs(PREPARE_TIMEOUT.as_secs() + 60);
+
+/// A change's preview, up at the head a check runs for.
+struct OnPreview {
+    /// `pv_…`.
+    id: String,
+    /// roll's variables for it: [`PREVIEW_URL_ENV`] and each web service's.
+    env: Vec<(String, String)>,
+    /// How long the check waited for it.
+    waited: Duration,
+}
+
+/// Where a change's preview stands for the change's head, as the change's own record says it
+/// (roll previews reports it there: `code_control::model::PreviewEnvironment`).
+enum Stands {
+    Up { id: String, env: Vec<(String, String)> },
+    /// It failed at this head: why.
+    Failed(String),
+    /// None is coming at this head: why.
+    Never(String),
+    /// Not yet: what it waits for.
+    Waiting(String),
+}
+
+fn stands(c: &Change) -> Stands {
+    let Some((p, e)) = c.preview.as_ref().and_then(|p| p.environment.as_ref().map(|e| (p, e))) else {
+        // Its project's own filters left it out at this head: no preview is coming.
+        let left = c.preview_hold.as_ref().and_then(|h| h.left_out.values().find(|l| Preview::is_head(&l.head, &c.head)));
+        return match left {
+            Some(l) => Stands::Never(format!("its project's filters leave this change out of previews ({}): put [preview] in its title for one, or give the check paths", one_line(&l.why))),
+            None => Stands::Waiting("the change has no preview (does a project with previews on have its repo, and do its rules take this change?)".into()),
+        };
+    };
+    if !e.head.as_deref().is_some_and(|at| Preview::is_head(at, &c.head)) {
+        return Stands::Waiting(format!("its preview isn't at this head yet ({})", e.state));
+    }
+    match e.state.as_str() {
+        // A sleeping one is up: its first request wakes it.
+        "ready" | "sleeping" => {
+            let Some(first) = e.services.first() else {
+                return Stands::Never("its preview has no service at this head (no [preview] in roll.toml, no roll apps service): there's nothing to test".into());
+            };
+            let mut env = vec![(PREVIEW_URL_ENV.to_string(), first.url.clone())];
+            for s in &e.services {
+                let name: String = s.name.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_uppercase() } else { '_' }).collect();
+                env.push((format!("{PREVIEW_URL_ENV}_{name}"), s.url.clone()));
+            }
+            Stands::Up { id: e.id.clone(), env }
+        }
+        "failed" => Stands::Failed(p.error.as_deref().map(one_line).filter(|w| !w.is_empty()).unwrap_or_else(|| "roll previews says no more".into())),
+        "awaiting_approval" => Stands::Waiting("its preview waits for a writer to approve this head".into()),
+        state => Stands::Waiting(format!("its preview is {state}")),
+    }
+}
+
+/// The first line of what another product said, bounded, for a check's summary.
+fn one_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").chars().take(300).collect()
+}
+
+/// The change as it is now, while `change`'s head is still the one a check runs for.
+fn still(tree: &Tree<'_>, change: &Change) -> Option<Change> {
+    tree.code.change_or_404(&change.id).ok().filter(|c| c.head == change.head && matches!(c.state, ChangeState::Open | ChangeState::Queued))
+}
+
+/// A run's key for its preview, ended when the run is ([`PreviewKeys::end`]): on every way out
+/// of the run, a caller that gives up on it included.
+struct PreviewKey {
+    keys: Arc<dyn PreviewKeys>,
+    key: String,
+}
+
+impl Drop for PreviewKey {
+    fn drop(&mut self) {
+        self.keys.end(&self.key);
+    }
 }
 
 /// What a node's check runs cost their provider: an hour of a vCPU and of a GB of memory
@@ -82,17 +172,23 @@ impl RunnerRates {
 impl CheckRunner {
     /// Every run a container (or task) of its own on `isolation`, `concurrency` at once.
     pub fn new(isolation: Arc<dyn Isolation>, concurrency: usize) -> CheckRunner {
-        CheckRunner { isolation, pool: None, slots: Semaphore::new(concurrency.max(1)), secrets: None, rates: None }
+        CheckRunner { isolation, pool: None, slots: Semaphore::new(concurrency.max(1)), secrets: None, preview_keys: None, rates: None }
     }
 
     /// Every run on `pool` (`isolation` only clears what an older process left).
     pub fn pooled(isolation: Arc<dyn Isolation>, pool: Arc<Pool>) -> CheckRunner {
-        CheckRunner { isolation, pool: Some(pool), slots: Semaphore::new(1), secrets: None, rates: None }
+        CheckRunner { isolation, pool: Some(pool), slots: Semaphore::new(1), secrets: None, preview_keys: None, rates: None }
     }
 
     /// roll secrets, for checks that name an environment (`secrets = "development"`).
     pub fn with_secrets(mut self, s: Arc<dyn SecretEnv>) -> CheckRunner {
         self.secrets = Some(s);
+        self
+    }
+
+    /// roll previews' keys, for checks that run on their change's preview (`preview = true`).
+    pub fn with_preview_keys(mut self, k: Arc<dyn PreviewKeys>) -> CheckRunner {
+        self.preview_keys = Some(k);
         self
     }
 
@@ -198,10 +294,70 @@ impl Runner for CheckRunner {
         let Some(spec) = spec else {
             return Ok(finished(&check.name, CheckStatus::Skipped, format!("{FILE} no longer declares this check"), now()).into());
         };
+        if !spec.preview {
+            return self.run_spec(repo, change, tree, check, log, spec, None).await;
+        }
+        // A check on the change's preview (docs/previews.md, "Your own tests on the preview"):
+        // nothing of it starts (no room, no secret, no key) until the preview is up at this head.
+        let Some(change) = change else {
+            return Ok(finished(&check.name, CheckStatus::Skipped, "it runs on a change's preview (preview = true), and this run isn't a change's".into(), now()).into());
+        };
+        let (started, size) = (now(), (spec.cpus, spec.memory_mb));
+        let up = match self.await_preview(change, tree, &spec, &check.name).await {
+            Ok(up) => up,
+            Err(ran) => return Ok(ran),
+        };
+        // A new head ends it: the preview it tests moves on with the change.
+        let moved = async {
+            while still(tree, change).is_some() {
+                tokio::time::sleep(PREVIEW_POLL).await;
+            }
+        };
+        tokio::select! {
+            ran = self.run_spec(repo, Some(change), tree, check, log, spec, Some(up)) => ran,
+            () = moved => {
+                // Charged for the time its job had, as a run a person stops is.
+                let timings = log.metered().map(|(billing, had)| Timings { queued: Duration::ZERO, sync: Duration::ZERO, run: had, first_output: None, cpus: size.0, memory_mb: size.1, billing: Some(billing) });
+                let check = finished(&check.name, CheckStatus::Cancelled, "stopped: the change moved on while it ran on its preview".into(), started);
+                Ok(Ran { check, timings, outcome: RunOutcome::Ran, warmth: None, end: None, runner: None })
+            }
+        }
+    }
+}
+
+impl CheckRunner {
+    /// Wait until `change`'s preview is up at the change's head, for the check's `timeout` at
+    /// most. `Err`: the check's result without it (its preview failed, none is coming, it didn't
+    /// come up in time, or the change moved on), saying which.
+    async fn await_preview(&self, change: &Change, tree: &Tree<'_>, spec: &CheckSpec, name: &str) -> Result<OnPreview, Ran> {
+        let (started, begun) = (now(), Instant::now());
+        let failed = |why: String| Ran::from(finished(name, CheckStatus::Failure, why, started));
+        loop {
+            let Some(c) = still(tree, change) else {
+                return Err(finished(name, CheckStatus::Cancelled, "not run: the change moved on while it waited for its preview".into(), started).into());
+            };
+            let waits = match stands(&c) {
+                Stands::Up { id, env } => return Ok(OnPreview { id, env, waited: begun.elapsed() }),
+                Stands::Failed(why) => return Err(failed(format!("not run: its preview failed at this head: {why}"))),
+                Stands::Never(why) => return Err(failed(format!("not run: it runs on the change's preview (preview = true), and {why}"))),
+                Stands::Waiting(what) => what,
+            };
+            if begun.elapsed() >= spec.timeout {
+                return Err(failed(format!("not run: its preview wasn't ready at this head within {} (timeout): {waits}", secs(spec.timeout))));
+            }
+            tokio::time::sleep(PREVIEW_POLL).await;
+        }
+    }
+
+    /// Run `spec` in a container of its own; `on_preview`: on its change's preview, which is up.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_spec(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check, log: &RunLog, spec: CheckSpec, on_preview: Option<OnPreview>) -> anyhow::Result<Ran> {
         let begun = Instant::now();
         // A trusted tree of a repo whose managers enabled a runner of the owner's goes to it
-        // (docs/code/ci-runners.md): its values are read, and its log armed, there.
-        if tree.trusted {
+        // (docs/code/ci-runners.md): its values are read, and its log armed, there. Never a
+        // check on a preview: its key is made for a job roll starts itself, and stays on roll's
+        // runner.
+        if tree.trusted && on_preview.is_none() {
             let env: Vec<(String, String)> = spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(roll_env(repo, check, change)).collect();
             let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES).logging(log.clone())));
             let push = |b: &[u8]| tail.lock().push(b);
@@ -273,7 +429,27 @@ impl Runner for CheckRunner {
                 }
             }
         }
-        let env = roll_env(repo, check, change);
+        let mut env = roll_env(repo, check, change);
+        // Its preview's addresses and, for the repo's own code, a key for this one run, made
+        // last: a run waiting for room holds none. Code from outside the repo (a fork's approved
+        // head) never gets one: whoever wrote it could carry it out. roll previews refuses too.
+        let mut preview_key = None;
+        if let Some(p) = &on_preview {
+            env.extend(p.env.iter().cloned());
+            if tree.trusted
+                && let Some(keys) = &self.preview_keys
+            {
+                match keys.mint(&p.id, spec.timeout + PREVIEW_KEY_MARGIN) {
+                    Ok(Some(key)) => {
+                        masks.push(key.clone());
+                        env.push((PREVIEW_KEY_ENV.to_string(), key.clone()));
+                        preview_key = Some(PreviewKey { keys: keys.clone(), key });
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Ok(couldnt_run(&check.name, Cause::Roll, None, format!("couldn't get a key for its preview: {e:#}"), now())),
+                }
+            }
+        }
         // Values roll can't mask (too many, too long) mean the job doesn't run: never unmasked.
         if let Some(why) = code_control::ci::logs::too_many_to_mask(&masks) {
             return Ok(couldnt_run(&check.name, Cause::Spec, Some(About::Secrets), why, now()));
@@ -350,6 +526,11 @@ impl Runner for CheckRunner {
         };
         let line = match how {
             Some((_, h)) => format!("{line}, {h}"),
+            None => line,
+        };
+        let line = match &on_preview {
+            Some(p) if preview_key.is_some() => format!("{line}, on its preview (ready after {})", secs(p.waited)),
+            Some(_) => format!("{line}, on its preview without a key (code from outside the repo gets none)"),
             None => line,
         };
         Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: Some(job_end), runner: None })

@@ -456,6 +456,12 @@ impl Preview {
         up.then(|| self.environment.as_ref().and_then(|e| e.head.as_deref()).unwrap_or(""))
     }
 
+    /// Whether `head` (a change's, `cs_…`) is the head `at` names ([`Preview::up_at`],
+    /// [`Preview::failed_at`]): roll previews names a changeset by its bare id.
+    pub fn is_head(at: &str, head: &str) -> bool {
+        !at.is_empty() && at.trim_start_matches("cs_") == head.trim_start_matches("cs_")
+    }
+
     /// The head it failed at: a preview environment `failed` (its retries stay failed), else roll
     /// code's own preview failing.
     pub fn failed_at(&self) -> Option<&str> {
