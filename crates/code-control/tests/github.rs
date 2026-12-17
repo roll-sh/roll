@@ -585,7 +585,7 @@ impl code_control::PreviewBackend for Accepted {
         self.0.lock().push((change.id.clone(), by.to_string(), head.to_string()));
         Ok(())
     }
-    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str) -> anyhow::Result<String> {
+    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str, asker: &dyn code_control::ext::Asker) -> anyhow::Result<String> {
         self.0.lock().push((change.id.clone(), by.to_string(), format!("{action:?}")));
         Ok(format!("Done: {action:?}."))
     }
@@ -831,6 +831,7 @@ async fn connect_import_webhooks_and_mirror() {
             rehearsal: None,
             screenshot_url: None,
             expires_at: None,
+            with: Vec::new(),
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,

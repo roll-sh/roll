@@ -12,6 +12,17 @@ use std::path::Path;
 /// What `@roll preview …` asks of a change's preview.
 pub use code_review::commands::PreviewAction;
 
+/// Whoever wrote an `@roll preview …` command, as roll code vouches for them beyond the change's
+/// own repo (which the caller checked): a command that reaches another repo
+/// (`@roll preview with acme/api#481`) asks here before it reads anything of that repo.
+#[async_trait]
+pub trait Asker: Send + Sync {
+    /// Whether they can push to `repo` (`owner/name`, a name roll kept: a rename is followed)
+    /// too. `false` whenever roll code can't tell: no such repo, a repo on another host than
+    /// the one their comment came from, a host that can't say.
+    async fn can_push(&self, repo: &str) -> bool;
+}
+
 /// Creates and tears down a change's preview.
 #[async_trait]
 pub trait PreviewBackend: Send + Sync {
@@ -24,15 +35,15 @@ pub trait PreviewBackend: Send + Sync {
     async fn accept_visual(&self, _change: &Change, _by: &str, _head: &str) -> anyhow::Result<()> {
         anyhow::bail!("this preview backend has no visual review")
     }
-    /// `by` (someone who can write to the change's repo: the caller checked) asks `action` of the
-    /// change's preview (`@roll preview …`): what was done, said for the answer. Backends without
-    /// one can't.
     /// A review was just made on `change` and stored (its event sent): a preview's notes and
     /// their replies are reviews, so the backend can tell people about them. Best effort: nothing
     /// waits on it, and it never fails the review.
     async fn reviewed(&self, _change: &Change, _review: &crate::review::Review) {}
 
-    async fn act(&self, _change: &Change, _action: PreviewAction, _by: &str) -> anyhow::Result<String> {
+    /// `by` (someone who can write to the change's repo: the caller checked) asks `action` of the
+    /// change's preview (`@roll preview …`): what was done, said for the answer. `asker` is them
+    /// for what the action reaches beyond that repo. Backends without one can't.
+    async fn act(&self, _change: &Change, _action: PreviewAction, _by: &str, _asker: &dyn Asker) -> anyhow::Result<String> {
         anyhow::bail!("this change's previews can't be acted on from a comment")
     }
 }

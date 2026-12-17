@@ -296,6 +296,17 @@ impl CodeSource {
                 release_before_ms: p.release.as_ref().and_then(|x| x.before_ms),
                 main_on_change: p.main_on_change.as_ref().filter(|m| m.error.is_none()).map(|m| code_control::model::PreviewMainOnChange { asked: m.pages.len() as u32, broke: m.pages.iter().filter(|x| x.broke()).map(|x| (x.path.clone(), x.status, x.main_status)).collect() }),
                 expires_at: p.goes_at,
+                // Which change's head each paired repo's services run.
+                with: p
+                    .with
+                    .iter()
+                    .map(|w| code_control::model::PreviewWith {
+                        services: p.services.iter().filter(|x| x.repo == w.repo).map(|x| x.name.clone()).collect(),
+                        change: w.label(),
+                        head: w.head.clone(),
+                        url: w.url.clone(),
+                    })
+                    .collect(),
                 base_change: p.base_change.as_ref().map(|b| code_control::model::PreviewBaseChange { branch: b.branch.clone(), percent: b.percent, phone_percent: b.phone_percent, load_ms: b.load_ms, lcp_ms: b.lcp_ms, a11y_added: b.a11y_added, errors_added: b.errors_added,
                     text: b.text.as_ref().map(|t| code_control::model::PreviewTextDiff { added: t.added.clone(), removed: t.removed.clone(), added_n: t.added_n, removed_n: t.removed_n }),
                     links_added: b.links_added,
@@ -550,6 +561,20 @@ impl Source for CodeSource {
         let Some(c) = self.code.db.change(id)? else { return Ok(None) };
         let Some(r) = self.code.db.repo_by_id(&c.repo_id)? else { return Ok(None) };
         Ok(Some(self.info(&r, &c)))
+    }
+
+    async fn change_called(&self, repo: &str, number: i64) -> anyhow::Result<Option<ChangeInfo>> {
+        let (Ok(r), Ok(number)) = (self.repo(repo), u64::try_from(number)) else { return Ok(None) };
+        Ok(self.code.change_called(&r, number)?.map(|c| self.info(&r, &c)))
+    }
+
+    async fn change_url(&self, id: &str) -> Option<String> {
+        let c = self.code.db.change(id).ok().flatten()?;
+        // Its merge request on its host, where it's one; else its page in roll.
+        match c.github_url.filter(|u| u.starts_with("https://")) {
+            Some(url) => Some(url),
+            None => Some(format!("{}/changes/{}", self.code.web_url(&self.code.db.repo_by_id(&c.repo_id).ok()??), c.number)),
+        }
     }
 
     async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<GithubRepo>> {
@@ -983,7 +1008,7 @@ impl PreviewBackend for Backend {
         engine.accept_visual(&row.id, by, &[], true, None, Some(head), None).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str) -> anyhow::Result<String> {
+    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str, asker: &dyn code_control::ext::Asker) -> anyhow::Result<String> {
         use code_control::ext::PreviewAction::*;
         let engine = self.engine.get().and_then(Weak::upgrade).ok_or_else(|| anyhow::anyhow!("previews aren't running"))?;
         let row = engine.store.row_by_change(&change.id)?.ok_or_else(|| anyhow::anyhow!("this change has no preview"))?;
@@ -1008,6 +1033,23 @@ impl PreviewBackend for Backend {
                     (Some(page), None) => format!("This change is about `{page}`: its preview's link lands there once it has a service, and that page is taken first."),
                     (None, _) => "This change is about no one page again: its preview's link lands on its first page.".to_string(),
                 });
+            }
+            // Another repo of the project at another change's head: the engine checks the repo,
+            // the asker and the change, and says it in the activity with who asked.
+            With { repo, number } => {
+                let p = engine.pair(&id, &repo, number, by, asker).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                let w = p.with.iter().find(|w| w.repo.eq_ignore_ascii_case(&repo) || self.source.same_repo(&w.repo, &repo)).ok_or_else(|| anyhow::anyhow!("the preview didn't keep it"))?;
+                let head = &w.head[..w.head.len().min(12)];
+                return Ok(format!(
+                    "This preview runs `{}` at the head of `{}` (`{head}`) from now on, and follows it as it's pushed, until that change lands or closes. `@roll preview without {}` puts it back.",
+                    w.repo,
+                    w.label(),
+                    w.repo
+                ));
+            }
+            Without { repo } => {
+                engine.unpair(&id, &repo, by).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                return Ok(format!("This preview runs `{repo}` at its usual head again: its branch of this change's name when it has one, else its default branch."));
             }
         };
         let done = done.map_err(|e| anyhow::anyhow!("{e}"))?;

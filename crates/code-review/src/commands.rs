@@ -11,6 +11,8 @@
 //! @roll preview redeploy|reset|wake|sleep|keep [hours]
 //!                                    act on the change's preview (a pull request's conversation)
 //! @roll preview open /path           the page the change is about (`/`: none)
+//! @roll preview with owner/repo#n    another repo of the project runs at that change's head here
+//! @roll preview without owner/repo   that repo at its usual head again
 //! @roll <anything else>              a question, answered in the thread
 //! ```
 
@@ -50,13 +52,19 @@ pub enum PreviewAction {
     /// at [`PreviewAction::OPEN_MAX`] characters, `""` when there's none). Whether it's a page of
     /// the preview is the preview backend's to say.
     Open(String),
+    /// Another repo of the project runs at the head of its change `number` in this change's
+    /// preview: `repo` is `owner/name` as written. Who may ask, and whether that change's head may
+    /// run here, is roll code's and the preview backend's to say.
+    With { repo: String, number: u64 },
+    /// That repo runs at its usual head again.
+    Without { repo: String },
 }
 
 impl PreviewAction {
     /// What each does, for the answer to one it doesn't know.
     /// The most of `open`'s word that's carried (a page is shorter: the backend refuses the rest).
     pub const OPEN_MAX: usize = 256;
-    pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said), `@roll preview open /path` (the page this change is about: where its link lands and the page taken first; `/` for none), `@roll preview approve` (a fork's head runs, from someone who can push)";
+    pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said), `@roll preview open /path` (the page this change is about: where its link lands and the page taken first; `/` for none), `@roll preview with owner/repo#n` (another repo of the project runs at that change's head in this preview, for someone who can push to both; `@roll preview without owner/repo` puts it back), `@roll preview approve` (a fork's head runs, from someone who can push)";
 }
 
 /// The command in a comment, if it mentions `@roll` (not `@rollbar`, not inside code: a code
@@ -137,6 +145,9 @@ fn command(rest: &str) -> Command {
             ["keep", n, ..] => n.trim_end_matches(['h', '.']).parse().ok().map(PreviewAction::Keep),
             // A path's case is its own: the word as written, not lowered.
             ["open", ..] => Some(PreviewAction::Open(rest.split_whitespace().nth(2).unwrap_or("").chars().take(PreviewAction::OPEN_MAX).collect())),
+            // A repo's name as written (its case is its host's): `owner/repo#n`, or GitLab's `!n`.
+            ["with", ..] => rest.split_whitespace().nth(2).and_then(|w| w.split_once(['#', '!'])).and_then(|(repo, n)| Some(PreviewAction::With { repo: repo_name(repo)?, number: n.trim_end_matches(['.', ',']).parse().ok().filter(|n| *n > 0)? })),
+            ["without", ..] => rest.split_whitespace().nth(2).and_then(|w| repo_name(w.trim_end_matches(['.', ',']))).map(|repo| PreviewAction::Without { repo }),
             _ => None,
         }),
         _ => {
@@ -154,6 +165,14 @@ fn command(rest: &str) -> Command {
     }
 }
 
+/// `owner/name` as a command names a repo: two parts of letters, digits, `-`, `_` and `.`, at
+/// most 200 characters. Anything else isn't one (a URL, a path, a host's nested group).
+fn repo_name(word: &str) -> Option<String> {
+    let (owner, name) = word.split_once('/')?;
+    let part = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    (word.len() <= 200 && part(owner) && part(name)).then(|| word.to_string())
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -169,6 +188,11 @@ mod tests {
         assert_eq!(p("@roll preview"), Some(Command::Preview(None)));
         assert_eq!(p("@roll preview open /Checkout?step=2 please"), Some(Command::Preview(Some(PreviewAction::Open("/Checkout?step=2".into())))));
         assert_eq!(p("@roll preview open"), Some(Command::Preview(Some(PreviewAction::Open(String::new())))));
+        assert_eq!(p("@roll preview with Acme/api#481 please"), Some(Command::Preview(Some(PreviewAction::With { repo: "Acme/api".into(), number: 481 }))));
+        assert_eq!(p("@roll preview without acme/api."), Some(Command::Preview(Some(PreviewAction::Without { repo: "acme/api".into() }))));
+        for not_one in ["@roll preview with #481", "@roll preview with acme/api", "@roll preview with https://evil.example/a/b#1", "@roll preview with acme/api#0", "@roll preview without api"] {
+            assert_eq!(p(not_one), Some(Command::Preview(None)), "{not_one}");
+        }
     }
     use super::*;
 
