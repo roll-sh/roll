@@ -1724,6 +1724,7 @@ async fn a_restriction_changed_since_the_last_check_is_the_one_the_next_check_re
     let key_uri = format!("/_security/api_key/{key}");
     let two = reader(&["role_b", "role_c"]);
     let descriptor = |field: &str| format!(r#"{{"indices":[{{"names":["ag-1"],"privileges":["read"],"query":{{"range":{{"{field}":{{"lte":5}}}}}}}}]}}"#);
+    #[allow(clippy::type_complexity)]
     let steps: Vec<(&str, &str, &str, String, Option<&str>, Option<&str>)> = vec![
         ("a role's query names another field", "PUT", "/_security/role/agr", reader(&["role_b"]), Some("role_b"), Some("role_a")),
         ("a role gains an entry", "PUT", "/_security/role/agr", two, Some("role_c"), None),
@@ -1738,12 +1739,12 @@ async fn a_restriction_changed_since_the_last_check_is_the_one_the_next_check_re
     for (what, method, uri, body, named, freed) in &steps {
         set_up(&c, &[(*method, *uri, body.as_str())]).await;
         if let Some(field) = named {
-            let (uri, doc) = write(*field);
+            let (uri, doc) = write(field);
             let r = call(&c, "PUT", &uri, &doc, Some("agw")).await;
             assert!(refused(&r) && r.1.to_json().contains(*field), "{what}: [{field}] is named now: {} {}", r.0, r.1.to_json());
         }
         if let Some(field) = freed {
-            let (uri, doc) = write(*field);
+            let (uri, doc) = write(field);
             let r = call(&c, "PUT", &uri, &doc, Some("agw")).await;
             assert_eq!(r.0, 201, "{what}: [{field}] is named by nothing now: {}", r.1.to_json());
         }
