@@ -1379,6 +1379,104 @@ async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
     }
 }
 
+/// What roll previews writes into roll code for a person's own token is decided as that token's
+/// own request to roll code would be (MCP gap review 16): Ada's token that writes previews and
+/// the repo's code is listed her repo's bots, asks one about a note (her comment on the change)
+/// and makes the note a work item, where her token that only reads the code is refused each,
+/// saying why. Her session's rules hold only her projects' products, never roll code: they
+/// don't decide a write there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_token_that_writes_the_repo_asks_a_previews_bot() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+        ("ROLL_SECRET_KEY", "fake-deployment-key-for-the-previews-ask-test".to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let cookie = sign_in(&http, &api, &home.path().join("outbox"), "ada@example.com").await;
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let csrf = session["csrf"].as_str().unwrap().to_string();
+    // A request with a bearer token (the operator's, one of Ada's), or with her session (`None`).
+    let call = |bearer: Option<&str>, method: reqwest::Method, path: String, body: Option<serde_json::Value>| {
+        let mut req = http.request(method, format!("{api}{path}"));
+        req = match bearer {
+            Some(b) => req.bearer_auth(b),
+            None => req.header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf),
+        };
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let r = req.send().await.unwrap_or_else(|e| panic!("{path}: {e}"));
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let ok = |(status, body): (u16, serde_json::Value)| {
+        assert!(status < 300, "{status} {body}");
+        body
+    };
+    let (get, post, put) = (reqwest::Method::GET, reqwest::Method::POST, reqwest::Method::PUT);
+    // Ada's project with her own repo `ada/web` on its canvas and previews on; her bot `rev`,
+    // which may write the repo; a change, its preview, and her note on it.
+    let project = ok(call(None, post.clone(), "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "shop" }))).await)["id"].as_str().unwrap().to_string();
+    ok(call(Some(TOKEN), post.clone(), "/v1/code/repos".into(), Some(serde_json::json!({ "owner": "ada", "name": "web" }))).await);
+    ok(call(Some(TOKEN), post.clone(), "/v1/code/repos/ada/web/land".into(), Some(serde_json::json!({ "message": "one", "files": { "index.html": { "content": "one" } } }))).await);
+    ok(call(Some(TOKEN), put.clone(), format!("/v1/workspace/projects/{project}/resources/repo/ada%2Fweb"), Some(serde_json::json!({ "x": 0, "y": 0 }))).await);
+    ok(call(Some(TOKEN), put, format!("/v1/previews/projects/{project}/settings"), Some(serde_json::json!({ "enabled": true }))).await);
+    let bot = serde_json::json!({ "handle": "rev", "display_name": "Rev", "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "Fix what you're asked.", "access": [{ "repo": "ada/web", "level": "write" }] });
+    ok(call(Some(TOKEN), post.clone(), "/v1/code/agents/ada/bots".into(), Some(bot)).await);
+    let change = ok(call(Some(TOKEN), post.clone(), "/v1/code/repos/ada/web/changes".into(), Some(serde_json::json!({ "title": "two", "message": "two", "base": "main", "files": { "index.html": { "content": "two" } } }))).await)["id"].as_str().unwrap().to_string();
+    let preview = ok(call(Some(TOKEN), post.clone(), "/v1/previews".into(), Some(serde_json::json!({ "project": project, "repo": "ada/web", "change": change }))).await)["id"].as_str().unwrap().to_string();
+    let said = "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe Pay button is cut off";
+    let note = ok(call(None, post.clone(), format!("/v1/code/changes/{change}/reviews"), Some(serde_json::json!({ "verdict": "comment", "body": said }))).await)["id"].as_str().unwrap().to_string();
+    // Two tokens of hers, as she'd make them for an agent: both write previews; one writes roll
+    // code, the other only reads it.
+    let mut tokens = Vec::new();
+    for (name, code) in [("reads-code", serde_json::json!({ "read": "allow" })), ("writes-code", serde_json::json!({ "read": "allow", "write": "allow" }))] {
+        let rules = serde_json::json!([
+            { "product": "previews", "resources": "*", "actions": { "read": "allow", "write": "allow" } },
+            { "product": "code", "resources": "*", "actions": code },
+        ]);
+        tokens.push(ok(call(None, post.clone(), "/v1/access/tokens".into(), Some(serde_json::json!({ "name": name, "rules": rules }))).await)["token"].as_str().unwrap().to_string());
+    }
+    let (reads, writes) = (tokens[0].as_str(), tokens[1].as_str());
+    let ask = serde_json::json!({ "bot": "rev", "note": note, "text": "can you fix this?" });
+
+    // The one that only reads the code: told no bots and why, and neither asks nor files.
+    let (s, listed) = call(Some(reads), get.clone(), format!("/v1/previews/{preview}/ask"), None).await;
+    assert!(s == 200 && listed["bots"].as_array().is_some_and(Vec::is_empty) && listed["why"].as_str().is_some_and(|w| w.contains("this grant doesn't")), "{s} {listed}");
+    for (path, body) in [(format!("/v1/previews/{preview}/ask"), Some(ask.clone())), (format!("/v1/previews/{preview}/notes/{note}/work"), None)] {
+        let (s, refused) = call(Some(reads), post.clone(), path.clone(), body).await;
+        assert!(s == 403 && refused["error"].as_str().is_some_and(|e| e.contains("writes ada/web's code: this grant doesn't")), "{path}: {s} {refused}");
+    }
+    let conversation = || call(Some(TOKEN), get.clone(), format!("/v1/code/changes/{change}/comments"), None);
+    let before = ok(conversation().await);
+
+    // The one that writes it: roll code's own list of her bots there, and her comment on the
+    // change, mentioning the bot.
+    let (s, listed) = call(Some(writes), get.clone(), format!("/v1/previews/{preview}/ask"), None).await;
+    assert!(s == 200 && listed["bots"][0]["name"] == "rev", "{s} {listed}");
+    let (s, asked) = call(Some(writes), post.clone(), format!("/v1/previews/{preview}/ask"), Some(ask)).await;
+    assert!(s == 201 && asked["bot"] == "rev" && asked["comment"].is_string(), "{s} {asked}");
+    let after = ok(conversation().await);
+    assert!(before.to_string().matches("@rev can you fix this?").count() == 0 && after.to_string().matches("@rev can you fix this?").count() == 1, "one comment, after the token that writes asked: {after}");
+    let (s, work) = call(Some(writes), post, format!("/v1/previews/{preview}/notes/{note}/work"), None).await;
+    assert!(s == 200 && work["number"].is_u64(), "{s} {work}");
+}
+
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for
 /// it (as a person's token could make one before members: a create in someone else's project), is
 /// never handed to that project: at start its home is dropped and the cluster stays its owner's;

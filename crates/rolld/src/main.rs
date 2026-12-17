@@ -1187,6 +1187,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlb_", move |secret, _why| hooks.revoke_leaked_hook(secret));
         access.on_leaked("rpb_", move |secret, _why| e.revoke_leaked_bypass(secret));
     }
+    // What previews writes into roll code for a grant (a bot asked, a note's work item) is the
+    // gate's to decide, as that grant's own request to roll code would be.
+    if let Some(e) = &previews_engine {
+        let _ = e.gate.set(std::sync::Arc::new(access::PreviewsGate(access.clone())));
+    }
     // The audit log streamed to SIEMs (it needs ROLL_SECRET_KEY to keep each sink's secret).
     access::sinks(&access, args.deployment_key(), cluster.clone());
     access::event_hooks(&access, args.deployment_key());
