@@ -2876,7 +2876,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   typing stops, and always of the text as it is (a line its colours aren't of yet is drawn plain).
   A file over 200 KB, or of a language roll doesn't know, stays plain text.
 
-## The thirty-fourth review's fixes (#R34)
+## The thirty-fourth review's fixes (#2921)
 
 - A comment on a whole file never panics Azure DevOps' delivery (line 0 is refused there and said
   in the conversation, as on GitLab, Bitbucket and Gitea, naming the file); a roll review's file
