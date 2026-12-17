@@ -121,6 +121,26 @@ pub struct ExtSort {
     bounded: bool,
 }
 
+thread_local! {
+    /// Tests: sorts hold the rows `put` gives them as values, whatever their columns
+    /// (`holding_values`).
+    static HOLD_VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with every sort holding the rows it is given as values (tests compare the two).
+#[doc(hidden)]
+pub fn holding_values<R>(f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&HOLD_VALUES, true, "extsort::HOLD_VALUES");
+    f()
+}
+
+/// Sorts that held the rows they were given as their encoded bytes (`ExtSort::begin_values`;
+/// tests), and those that went back to values at a key that didn't pack (`unstore`).
+#[doc(hidden)]
+pub static VALUE_SORTS_STORED: crate::counter::Counter = crate::counter::Counter::new();
+#[doc(hidden)]
+pub static SORTS_UNSTORED: crate::counter::Counter = crate::counter::Counter::new();
+
 /// What a sort's rows come out of.
 pub enum Sorted {
     Mem(std::vec::IntoIter<Row>),
@@ -418,6 +438,7 @@ impl ExtSort {
             matches!(self.types[i], DataType::Numeric(_)) && self.mask.as_ref().is_none_or(|m| m.get(i).copied().unwrap_or(false))
         });
         let fits = numeric
+            && !HOLD_VALUES.with(|c| c.get())
             && self.appended == 0
             && self.width == self.full
             && self.order.is_none()
@@ -437,6 +458,7 @@ impl ExtSort {
             cols: Vec::new(),
             text: super::storedrow::text_cols(&self.types),
         }));
+        VALUE_SORTS_STORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
@@ -538,6 +560,7 @@ impl ExtSort {
         // (Values from here on, `put_sized`.)
         self.values = true;
         let Some(st) = self.stored.take() else { return Ok(()) };
+        SORTS_UNSTORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for i in 0..st.ends.len() {
             let b = st.row(i);
             let w = u32::from_le_bytes(b[..4].try_into().unwrap());
