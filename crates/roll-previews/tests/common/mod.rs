@@ -567,6 +567,10 @@ pub struct FakeApps {
     /// What a followed log gives, each line with whether it came on stderr (unset: the backend
     /// can't follow, so the engine reads `log` again and again).
     pub followed: Mutex<Option<Vec<(bool, String)>>>,
+    /// What it can keep of a project's rules (unset: everything, as Docker on one node).
+    pub can: Mutex<Option<roll_previews::ports::Can>>,
+    /// What it can keep can't be read (roll apps' catalog unreachable).
+    pub can_fails: Mutex<bool>,
     /// What each seed or release job was run able to reach.
     pub seed_egress: Mutex<Vec<roll_previews::settings::EgressRule>>,
     /// What each service was deployed able to reach.
@@ -1022,6 +1026,10 @@ impl Apps for FakeApps {
     }
     async fn egress_refused(&self, p: &str) -> Vec<String> {
         self.refused.lock().get(p).cloned().unwrap_or_default()
+    }
+    async fn can(&self, _: &str) -> anyhow::Result<roll_previews::ports::Can> {
+        anyhow::ensure!(!*self.can_fails.lock(), "the catalog couldn't be read");
+        Ok(self.can.lock().clone().unwrap_or_else(|| roll_previews::ports::Can::of("fake", code_preview::Can::ALL)))
     }
     async fn intercepted(&self, _: &str) -> Option<roll_previews::AppsIntercepted> {
         None

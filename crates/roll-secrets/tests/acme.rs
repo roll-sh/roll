@@ -1,13 +1,17 @@
 //! ACME on a project's CA (docs/secrets.md, "ACME"), driven by a real ACME client (instant-acme)
 //! in process: its HTTP goes straight to the router, and challenges are answered by a fake web
-//! server, a fake DNS zone and fake `acme-tls/1` servers. Nothing here reaches the internet. On SQLite by default;
+//! server, a fake DNS zone and fake `acme-tls/1` servers; devices' attestations by fake vendors
+//! whose roots the test trusts in place of Apple's and Google's, and Google's revocation list by a
+//! fake. Nothing here reaches the internet. On SQLite by default;
 //! `ROLL_CODE_TEST_DATABASE=postgres://…` runs it on Postgres.
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
-use instant_acme::{Account, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType, ExternalAccountKey, HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy, RevocationRequest};
+use instant_acme::{Account, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType, DeviceAttestation, ExternalAccountKey, HttpClient, Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy, RevocationRequest};
+use rcgen::{BasicConstraints, CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyPair, SigningKey};
+use roll_crypto::sha2::{Digest, Sha256};
 use roll_secrets::acme::AlpnFailure;
 use roll_secrets::{Keyring, Options, Secrets};
 use serde_json::{Value, json};
@@ -44,6 +48,23 @@ impl roll_secrets::acme::Checks for World {
             Some(d) if d[..] == digest[..] => Ok(()),
             Some(_) => Err(AlpnFailure::Incorrect("the acmeIdentifier isn't the key authorization's digest".into())),
         }
+    }
+}
+
+/// Google's revocation list of attestation certificates, as rolld's guarded client would fetch it.
+struct Google(Mutex<Vec<String>>);
+
+impl roll_secrets::Deliver for Google {
+    fn check(&self, _: &str) -> roll_secrets::Result<()> {
+        Ok(())
+    }
+    fn post(&self, _: &str, _: &str, _: &roll_secrets::Value, _: &Value) -> roll_secrets::Result<()> {
+        Ok(())
+    }
+    fn get(&self, url: &str, _: usize) -> roll_secrets::Result<Vec<u8>> {
+        assert_eq!(url, "https://android.googleapis.com/attestation/status");
+        let entries: serde_json::Map<String, Value> = self.0.lock().unwrap().iter().map(|s| (s.clone(), json!({ "status": "REVOKED", "reason": "KEY_COMPROMISE" }))).collect();
+        Ok(json!({ "entries": entries }).to_string().into_bytes())
     }
 }
 
@@ -96,6 +117,7 @@ struct Setup {
     root: Arc<Root>,
     db: code_sql::Db,
     project: String,
+    secrets: Arc<Secrets>,
     _dir: tempfile::TempDir,
 }
 
@@ -109,15 +131,15 @@ impl Setup {
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "secrets").unwrap();
         let opts = Options { keyring: Ok(Keyring::new(&"k".repeat(32), None).unwrap()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, gateways: None, clouds: None, workloads: None };
         let root = Arc::new(Root::default());
-        let opts = Options { people: Some(root.clone()), ..opts };
+        let opts = Options { people: Some(root.clone()), deliver: Some(Arc::new(Google(Mutex::new(vec!["fe1e".into()])))), ..opts };
         let secrets = Arc::new(Secrets::new(db.clone(), ws.clone(), opts).unwrap());
         secrets.watch_workspace();
         secrets.set_public_api(API.into());
         let world = Arc::new(World::default());
         secrets.set_acme_checks(world.clone());
-        let router = roll_workspace::router(ws).merge(roll_secrets::router(secrets));
+        let router = roll_workspace::router(ws).merge(roll_secrets::router(secrets.clone()));
         let client = InProcess { router: router.clone(), posts: Default::default() };
-        let mut s = Setup { router, client, world, root, db, project: String::new(), _dir: dir };
+        let mut s = Setup { router, client, world, root, db, project: String::new(), secrets, _dir: dir };
         s.project = s.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await.1["id"].as_str().unwrap().to_string();
         s
     }
@@ -304,4 +326,207 @@ async fn an_acme_client_gets_certificates_from_a_projects_ca_only_with_a_live_bi
     let root_account = s.account(&directory, Some(&theirs)).await.unwrap();
     s.root.demoted.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(problem(root_account.new_order(&NewOrder::new(&[dns("primary.db.svc.internal")])).await.err().unwrap()), "unauthorized");
+}
+
+// ── devices (device-attest-01) ──
+
+/// A fake device vendor: a root and an intermediate made here, standing in for Apple's or Google's.
+struct Vendor {
+    root: String,
+    intermediate: Vec<u8>,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+impl Vendor {
+    fn new(name: &str) -> Vendor {
+        let ca = |cn: String| {
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.distinguished_name.push(DnType::CommonName, cn);
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            p
+        };
+        let (root_params, root_key) = (ca(format!("{name} Test Attestation Root")), KeyPair::generate().unwrap());
+        let root = root_params.self_signed(&root_key).unwrap();
+        let (params, key) = (ca(format!("{name} Test Attestation Sub CA")), KeyPair::generate().unwrap());
+        let intermediate = params.signed_by(&key, &Issuer::new(root_params, root_key)).unwrap();
+        Vendor { root: root.pem(), intermediate: intermediate.der().to_vec(), issuer: Issuer::new(params, key) }
+    }
+
+    /// A device key's attestation certificate with `extensions` (OID, value): `x5c`, leaf first.
+    fn x5c(&self, device: &KeyPair, extensions: &[(&[u64], Vec<u8>)]) -> Vec<Vec<u8>> {
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.custom_extensions = extensions.iter().map(|(oid, v)| CustomExtension::from_oid_content(oid, v.clone())).collect();
+        vec![p.signed_by(device, &self.issuer).unwrap().der().to_vec(), self.intermediate.clone()]
+    }
+}
+
+/// Just enough CBOR to write an attestation object.
+fn cbor_head(major: u8, n: u64) -> Vec<u8> {
+    match n {
+        0..=23 => vec![major << 5 | n as u8],
+        24..=255 => vec![major << 5 | 24, n as u8],
+        256..=65535 => [vec![major << 5 | 25], (n as u16).to_be_bytes().to_vec()].concat(),
+        _ => [vec![major << 5 | 26], (n as u32).to_be_bytes().to_vec()].concat(),
+    }
+}
+
+fn cbor_text(s: &str) -> Vec<u8> {
+    [cbor_head(3, s.len() as u64), s.as_bytes().to_vec()].concat()
+}
+
+fn cbor_bytes(b: &[u8]) -> Vec<u8> {
+    [cbor_head(2, b.len() as u64), b.to_vec()].concat()
+}
+
+fn cbor_map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    [cbor_head(5, entries.len() as u64), entries.iter().flat_map(|(k, v)| [cbor_text(k), v.clone()].concat()).collect()].concat()
+}
+
+fn att_obj(fmt: &str, mut stmt: Vec<(&str, Vec<u8>)>, x5c: &[Vec<u8>]) -> Vec<u8> {
+    stmt.push(("x5c", [cbor_head(4, x5c.len() as u64), x5c.iter().flat_map(|c| cbor_bytes(c)).collect()].concat()));
+    cbor_map(&[("fmt", cbor_text(fmt)), ("attStmt", cbor_map(&stmt)), ("authData", cbor_bytes(b""))])
+}
+
+/// Apple's Managed Device Attestation: the nonce (SHA-256 of `token`) and the serial number.
+fn apple(vendor: &Vendor, device: &KeyPair, token: &str, serial: &str) -> Vec<u8> {
+    let x5c = vendor.x5c(device, &[(&[1, 2, 840, 113635, 100, 8, 11, 1], Sha256::digest(token.as_bytes()).to_vec()), (&[1, 2, 840, 113635, 100, 8, 9, 1], serial.as_bytes().to_vec())]);
+    att_obj("apple", vec![], &x5c)
+}
+
+/// DER, just enough for Android's key description.
+fn der(tag: &[u8], body: &[u8]) -> Vec<u8> {
+    let len = if body.len() < 128 { vec![body.len() as u8] } else { vec![0x82, (body.len() >> 8) as u8, body.len() as u8] };
+    [tag.to_vec(), len, body.to_vec()].concat()
+}
+
+/// `[n] EXPLICIT` around `inner`.
+fn tagged(n: u32, inner: Vec<u8>) -> Vec<u8> {
+    let tag = if n < 31 {
+        vec![0xa0 | n as u8]
+    } else {
+        let mut t = vec![(n & 0x7f) as u8];
+        let mut m = n >> 7;
+        while m > 0 {
+            t.insert(0, 0x80 | (m & 0x7f) as u8);
+            m >>= 7;
+        }
+        [vec![0xbf], t].concat()
+    };
+    der(&tag, &inner)
+}
+
+/// Android Key Attestation at `level` (1 a TEE, 2 StrongBox): the key description's challenge is
+/// SHA-256 of the key authorization, `sig` the device key's signature over it, and the serial
+/// number hardware-attested.
+fn android(vendor: &Vendor, device: &KeyPair, key_auth: &str, serial: &str, level: u8) -> Vec<u8> {
+    let enumerated = |n: u8| der(&[10], &[n]);
+    let int = |n: u8| der(&[2], &[n]);
+    let root_of_trust = der(&[0x30], &[der(&[4], &[7; 32]), der(&[1], &[0xff]), enumerated(0)].concat());
+    let hardware = [tagged(1, der(&[0x31], &int(2))), tagged(702, int(0)), tagged(704, root_of_trust), tagged(713, der(&[4], serial.as_bytes()))].concat();
+    let challenge = Sha256::digest(key_auth.as_bytes());
+    let description = der(&[0x30], &[int(100), enumerated(level), int(100), enumerated(level), der(&[4], &challenge), der(&[4], b""), der(&[0x30], b""), der(&[0x30], &hardware)].concat());
+    let x5c = vendor.x5c(device, &[(&[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17], description)]);
+    att_obj("android-key", vec![("alg", cbor_head(1, 6)), ("sig", cbor_bytes(&device.sign(key_auth.as_bytes()).unwrap()))], &x5c)
+}
+
+/// A device's CSR for `key` (its subject isn't read; it names nothing).
+fn device_csr(key: &KeyPair) -> Vec<u8> {
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.distinguished_name.push(DnType::CommonName, "whatever the MDM profile says");
+    p.serialize_request(key).unwrap().der().to_vec()
+}
+
+impl Setup {
+    /// A CA taking `device_attest`, the fake vendors' roots trusted, and an account.
+    async fn devices(&self, device_attest: Value, apple: &Vendor, google: &Vendor) -> (String, Account) {
+        let ca = self.ok(Method::POST, "/cas", Some(json!({ "name": "devices", "domains": ["svc.internal"] }))).await;
+        let id = ca["id"].as_str().unwrap().to_string();
+        self.secrets.trust_device_attest_roots_for_tests(&[&apple.root], &[&google.root]).unwrap();
+        let eab = self.ok(Method::POST, &format!("/cas/{id}/acme/eab"), Some(json!({ "label": "mdm" }))).await;
+        let account = self.account(&format!("{API}/v1/secrets/acme/{id}/directory"), Some(&eab)).await.unwrap();
+        // Off by default: no device is ordered.
+        assert_eq!(problem(account.new_order(&NewOrder::new(&[device("C02TEST0001")])).await.err().unwrap()), "rejectedIdentifier");
+        let set = self.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": device_attest }))).await;
+        assert_eq!(set["device_attest"], device_attest);
+        (id, account)
+    }
+}
+
+fn device(serial: &str) -> Identifier {
+    Identifier::PermanentIdentifier(serial.into())
+}
+
+/// An order for `serial`, its device-attest-01 answered with what `attest` makes of the token and
+/// key authorization: the order, and the challenge's outcome (its problem type).
+async fn attested(account: &Account, serial: &str, attest: impl FnOnce(&str, &str) -> Vec<u8>) -> (Order, Result<(), String>) {
+    let mut order = account.new_order(&NewOrder::new(&[device(serial)])).await.unwrap();
+    let outcome = {
+        let mut authzs = order.authorizations();
+        let mut a = authzs.next().await.unwrap().unwrap();
+        let mut ch = a.challenge(ChallengeType::DeviceAttest01).expect("a device-attest-01 challenge");
+        let att = attest(&ch.token.clone(), ch.key_authorization().as_str());
+        ch.send_device_attestation(&DeviceAttestation { att_obj: att.into() }).await.map(|_| ()).map_err(problem)
+    };
+    (order, outcome)
+}
+
+const FAST: std::time::Duration = std::time::Duration::from_millis(10);
+
+#[tokio::test]
+async fn an_apple_device_gets_a_certificate_for_the_key_it_attested() {
+    let s = Setup::new().await;
+    let (apple_vendor, google) = (Vendor::new("Apple"), Vendor::new("Google"));
+    let (id, account) = s.devices(json!({ "apple": true, "android": false, "require_strongbox": false }), &apple_vendor, &google).await;
+    let key = KeyPair::generate().unwrap();
+
+    // Issued: the certificate carries the attested key and names the device.
+    let (mut order, outcome) = attested(&account, "C02TEST0001", |token, _| apple(&apple_vendor, &key, token, "C02TEST0001")).await;
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(order.poll_ready(&RetryPolicy::new().initial_delay(FAST)).await.unwrap(), OrderStatus::Ready);
+    order.finalize_csr(&device_csr(&key)).await.unwrap();
+    let chain = order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap();
+    let pem = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next().unwrap().unwrap();
+    let leaf = pem.parse_x509().unwrap();
+    assert_eq!(leaf.public_key().subject_public_key.data.as_ref(), key.public_key_raw());
+    assert_eq!(leaf.subject().iter_common_name().next().and_then(|c| c.as_str().ok()), Some("C02TEST0001"));
+    let san = leaf.subject_alternative_name().unwrap().unwrap().value;
+    assert!(matches!(&san.general_names[..], [x509_parser::extensions::GeneralName::OtherName(oid, _)] if oid.to_id_string() == "1.3.6.1.5.5.7.8.3"), "{san:?}");
+    let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
+    assert_eq!(listed[0]["names"], json!(["permanent-identifier:C02TEST0001"]));
+    let audit = s.ok(Method::GET, "/audit", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "ca.acme.issue" && e["summary"].as_str().unwrap().contains("device C02TEST0001 (apple attestation)")), "{audit}");
+
+    // Refused: an attestation made for another challenge's token, of another device, or under a
+    // root that isn't the vendor's.
+    let (_, outcome) = attested(&account, "C02TEST0001", |_, _| apple(&apple_vendor, &key, "another challenge's token", "C02TEST0001")).await;
+    assert_eq!(outcome, Err("badAttestationStatement".into()));
+    let (_, outcome) = attested(&account, "C02TEST0001", |token, _| apple(&apple_vendor, &key, token, "C02OTHER0002")).await;
+    assert_eq!(outcome, Err("badAttestationStatement".into()));
+    let (_, outcome) = attested(&account, "C02TEST0001", |token, _| apple(&Vendor::new("Apple"), &key, token, "C02TEST0001")).await;
+    assert_eq!(outcome, Err("badAttestationStatement".into()));
+
+    // Refused at finalize: a CSR with another key than the one the device attested.
+    let (mut order, outcome) = attested(&account, "C02TEST0001", |token, _| apple(&apple_vendor, &key, token, "C02TEST0001")).await;
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(problem(order.finalize_csr(&device_csr(&KeyPair::generate().unwrap())).await.err().unwrap()), "badCSR");
+}
+
+#[tokio::test]
+async fn an_android_device_gets_a_certificate_for_the_key_its_tee_attested() {
+    let s = Setup::new().await;
+    let (apple_vendor, google) = (Vendor::new("Apple"), Vendor::new("Google"));
+    let (id, account) = s.devices(json!({ "apple": false, "android": true, "require_strongbox": false }), &apple_vendor, &google).await;
+    let key = KeyPair::generate().unwrap();
+    let (mut order, outcome) = attested(&account, "R5CT00TEST1", |_, key_auth| android(&google, &key, key_auth, "R5CT00TEST1", 1)).await;
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(order.poll_ready(&RetryPolicy::new().initial_delay(FAST)).await.unwrap(), OrderStatus::Ready);
+    order.finalize_csr(&device_csr(&key)).await.unwrap();
+    assert!(order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap().contains("BEGIN CERTIFICATE"));
+    let audit = s.ok(Method::GET, "/audit", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|e| e["summary"].as_str().unwrap().contains("device R5CT00TEST1 (android-key attestation, TEE)")), "{audit}");
+
+    // A CA that requires StrongBox refuses the same TEE attestation.
+    s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "android": true, "require_strongbox": true } }))).await;
+    let (_, outcome) = attested(&account, "R5CT00TEST1", |_, key_auth| android(&google, &key, key_auth, "R5CT00TEST1", 1)).await;
+    assert_eq!(outcome, Err("badAttestationStatement".into()));
 }

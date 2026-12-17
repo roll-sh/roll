@@ -379,7 +379,12 @@ impl Engine {
         let _ = self.store.add_run_usage(id, crate::runtime::BROWSER_GIB, started.elapsed().as_millis() as i64);
         let t = match tried {
             Ok(Some(t)) => t,
-            Ok(None) => return Err(Error::Conflict(format!("{svc} can't be driven here (a roll apps instance roll can't join: Fargate)"))),
+            Ok(None) => {
+                return Err(Error::Conflict(match self.apps.can(&row.project_id).await {
+                    Ok(can) if !can.browser => format!("{svc} can't be driven here: this server's runtime ({}) runs no browser beside a preview", can.runtime),
+                    _ => format!("{svc} can't be driven here (a roll apps instance roll can't join: Fargate)"),
+                }));
+            }
             Err(e) => return Err(Error::Conflict(self.mask_text(id, &format!("{e:#}")).await?)),
         };
         let values = self.masks(id).await?;

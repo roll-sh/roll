@@ -814,7 +814,7 @@ export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | und
           >
             <span className="text-muted">{shortId(row.range.changeset)}</span>
             {row.alone && firstLine(row.range.message) ? (
-              <span className="min-w-0 flex-1 truncate font-sans">{firstLine(row.range.message)}</span>
+              <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{firstLine(row.range.message)}</span>
             ) : (
               <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
             )}

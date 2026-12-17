@@ -1729,6 +1729,8 @@ async fn start_code(
         d.connections = args.db_budget()?.code;
     }
     // Docker on this host, or a Fargate task per run (ROLL_CODE_RUNNER; isolation.rs).
+    // Where every preview's own network takes its subnet, roll code's single-container ones too.
+    code_preview::docker::set_networks(args.previews_networks);
     let isolation = isolation::setup(home, &mut code_config.sandboxes, args.deployment_key()).await?;
     let code = code_control::Code::open(code_config, objects)?;
     // The engine starts once main has plugged in orgs, the gate and secrets (below, then main).

@@ -26,6 +26,8 @@ impl Engine {
             percent: level,
             spent_usd_month: (spent * 100.0).round() / 100.0,
             max_usd_month: s.max_usd_month,
+            action: s.budget_action,
+            lifted: None,
         };
         if let Err(e) = self.source.budget(repos, &alert).await {
             self.want(&project.id);
@@ -188,7 +190,7 @@ impl Engine {
         // Changes that match the rules and have no preview yet. One the project's own filters
         // leave out has none coming: roll code is told, so the project's `required` rules don't
         // hold it at that head (what its author chose still does).
-        let holding = !s.required_rules().is_empty();
+        let holding = !self.rules_held(project_id, s).await.is_empty();
         for c in open.values() {
             let wanted = self.wanted(s, c).await;
             if holding {
@@ -472,6 +474,12 @@ impl Engine {
         let spent: f64 = self.store.spent(project_id, month)? + rows.iter().filter_map(|r| self.store.cost(r).ok()).map(|c| c.month_to_date_usd).sum::<f64>();
         let over_budget = s.max_usd_month > 0.0 && spent >= s.max_usd_month;
         self.budget_alert(&project, &repos, s, spent, month).await;
+        // `budget_action: "sleep"`: the spent budget holds the project's previews asleep, until
+        // it's raised or the month ends.
+        if let Err(e) = self.budget_hold(&project, &repos, s, spent, month).await {
+            warn!(project = %project.id, error = %e, "previews: the spent budget's hold (tried again next pass)");
+            self.want(&project.id);
+        }
         self.masking_notice(&project, &repos, &rows).await;
         if over_budget {
             free = 0;
@@ -566,12 +574,33 @@ impl Engine {
         Ok(())
     }
 
+    /// The project's `required` rules that hold a change here ([`Settings::required_rules_here`]):
+    /// all of them but a visual review where no browser runs beside a preview. What runs the
+    /// project's code decides that, read only when it matters; when it can't be read every rule
+    /// holds (a rule is never let go of on an error).
+    pub(super) async fn rules_held(&self, project_id: &str, s: &Settings) -> Vec<String> {
+        let all = s.required_rules();
+        if !all.iter().any(|rule| rule == "visual") {
+            return all;
+        }
+        match self.apps.can(project_id).await {
+            Ok(can) => s.required_rules_here(&can),
+            Err(e) => {
+                warn!(project = %project_id, error = %e, "previews: reading what this server's runtime can keep (its rules all hold meanwhile)");
+                all
+            }
+        }
+    }
+
     /// Tell roll code which of the project's rules (`s`; `None`: none, its previews off or the
     /// project gone) hold the changes of the repos it stands for (`repos`), told again only when
     /// that changes (or after a restart, or after discovering was another node's job). A failure is
     /// told again on the next pass.
     pub(super) async fn tell_holds(&self, project_id: &str, repos: &[String], s: Option<&Settings>) {
-        let rules = s.map(|s| s.required_rules()).unwrap_or_default();
+        let rules = match s {
+            Some(s) => self.rules_held(project_id, s).await,
+            None => Vec::new(),
+        };
         let mut repos = if rules.is_empty() { Vec::new() } else { repos.to_vec() };
         repos.sort();
         repos.dedup();

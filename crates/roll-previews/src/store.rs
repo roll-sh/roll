@@ -363,6 +363,15 @@ CREATE TABLE IF NOT EXISTS budget_alerts (
     at INTEGER NOT NULL,
     PRIMARY KEY (project_id, month, max_usd, level)
 );
+CREATE TABLE IF NOT EXISTS budget_sleeps (
+    project_id TEXT NOT NULL,
+    month INTEGER NOT NULL,
+    max_usd REAL NOT NULL,
+    at INTEGER NOT NULL,
+    lifted_at INTEGER,
+    told INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, month)
+);
 CREATE TABLE IF NOT EXISTS masking_notices (
     project_id TEXT NOT NULL,
     resource TEXT NOT NULL,
@@ -2143,6 +2152,48 @@ impl Store {
         })
     }
 
+    /// The spent budget that holds `project`'s previews asleep now (`budget_action: "sleep"`), if
+    /// one does: every node reads it here, whichever node began it.
+    pub fn budget_sleep(&self, project: &str) -> Result<Option<BudgetSleep>> {
+        Ok(self.db.read(|c| {
+            c.query_row("SELECT month, max_usd, at, told FROM budget_sleeps WHERE project_id = ? AND lifted_at IS NULL ORDER BY month DESC LIMIT 1", [project], |r| {
+                Ok(BudgetSleep { month: r.get(0)?, max_usd: r.get(1)?, at: r.get(2)?, told: r.get::<_, i64>(3)? != 0 })
+            })
+            .optional()
+        })?)
+    }
+
+    /// `project`'s budget of `max_usd` is spent this `month`: its previews are held asleep from
+    /// now. `true` for the one write that began it (a month has one row: begun again after a
+    /// raise, it keeps whether its people were told).
+    pub fn begin_budget_sleep(&self, project: &str, month: i64, max_usd: f64) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let begun = c.execute(
+                "INSERT INTO budget_sleeps (project_id, month, max_usd, at) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT (project_id, month) DO UPDATE SET max_usd = excluded.max_usd, at = excluded.at, lifted_at = NULL WHERE budget_sleeps.lifted_at IS NOT NULL",
+                params![project, month, max_usd, now],
+            )?;
+            Ok::<_, Error>(begun > 0)
+        })
+    }
+
+    /// The hold of `month` ends (the budget raised, the rule turned off, a new month). `true` for
+    /// the one write that ended it: what says so says it once.
+    pub fn lift_budget_sleep(&self, project: &str, month: i64) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE budget_sleeps SET lifted_at = ? WHERE project_id = ? AND month = ? AND lifted_at IS NULL", params![now, project, month])? > 0))
+    }
+
+    /// The project's owners and admins were told of `month`'s hold (after they were: a crash
+    /// tells them again, never not at all).
+    pub fn set_budget_sleep_told(&self, project: &str, month: i64) -> Result<()> {
+        self.db.write(|c| {
+            c.execute("UPDATE budget_sleeps SET told = 1 WHERE project_id = ? AND month = ?", params![project, month])?;
+            Ok::<_, Error>(())
+        })
+    }
+
     /// The columns masked by default (`kind:parent`, column) `project` was told of.
     pub fn noticed_masks(&self, project: &str) -> Result<std::collections::BTreeSet<(String, String)>> {
         Ok(self.db.read(|c| {
@@ -2357,6 +2408,7 @@ impl Store {
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM budget_alerts WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM budget_sleeps WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM masking_notices WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_sessions WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_tickets WHERE project_id = ?", [project])?;
@@ -6996,6 +7048,19 @@ fn append(c: &Conn<'_>, id: &str, at: i64, message: &str) -> code_sql::Result<()
     c.execute("INSERT INTO activity (preview_id, seq, at, message) VALUES (?, ?, ?, ?)", params![id, seq, at, message])?;
     c.execute("DELETE FROM activity WHERE preview_id = ? AND seq <= ?", params![id, seq - ACTIVITY_KEEP])?;
     Ok(())
+}
+
+/// A spent budget holding a project's previews asleep (`budget_sleeps`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BudgetSleep {
+    /// The month it's of (its first millisecond): a new month ends it.
+    pub month: i64,
+    /// The budget that was spent.
+    pub max_usd: f64,
+    /// When it began: with `month`, which hold this is (one begun again after a raise is another).
+    pub at: i64,
+    /// Whether the project's owners and admins were told this month.
+    pub told: bool,
 }
 
 /// The first millisecond of `now`'s month (UTC).

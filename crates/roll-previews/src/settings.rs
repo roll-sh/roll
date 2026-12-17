@@ -43,6 +43,10 @@ pub struct Settings {
     /// What the project's previews may cost in a month, in USD (0: no cap). Once they've cost
     /// that this month, new previews wait (`queued`) and the running ones carry on.
     pub max_usd_month: f64,
+    /// What reaching `max_usd_month` does besides that (docs/previews.md, "A budget that stops
+    /// spending"): `notify` tells the project, `sleep` also puts its running previews to sleep and
+    /// stops its optional runs until the budget is raised or the month ends.
+    pub budget_action: BudgetAction,
     pub secrets: SecretsRule,
     pub env: BTreeMap<String, String>,
     /// Variables for a family of branches (Vercel's per-branch preview variables): a branch glob
@@ -449,6 +453,18 @@ pub enum BrowserChecksRule {
     Report,
     Check,
     Required,
+}
+
+/// What a project's previews do once the month's budget (`max_usd_month`) is spent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetAction {
+    /// The project is told, new previews wait, the running ones carry on.
+    #[default]
+    Notify,
+    /// And the running ones go to sleep, and the optional runs (flows, other browsers' runs,
+    /// `warm`) stop, until the budget is raised or the month ends.
+    Sleep,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1331,6 +1347,7 @@ impl Default for Settings {
             max_previews: 10,
             max_bytes: 10 << 30,
             max_usd_month: 0.0,
+            budget_action: BudgetAction::Notify,
             secrets: SecretsRule::default(),
             env: BTreeMap::new(),
             env_for: BTreeMap::new(),
@@ -1471,6 +1488,13 @@ pub fn upgrade(rules: &mut Value) -> Vec<String> {
     dropped
 }
 
+/// A rule a backend can't keep ([`Settings::unkept`]): its name in the settings, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unkept {
+    pub rule: &'static str,
+    pub why: String,
+}
+
 impl Settings {
     /// Rules as the store keeps them (JSON), read in today's shape ([`upgrade`]): `None` when they
     /// don't parse (a newer version's, say).
@@ -1497,6 +1521,74 @@ impl Settings {
         .filter(|(_, on)| *on)
         .map(|(r, _)| r.to_string())
         .collect()
+    }
+
+    /// [`Self::required_rules`] where a backend that `can` do only so much runs the project's
+    /// code: a visual review is never asked for where no browser runs beside a preview (no
+    /// screenshot would ever be taken, and the change would wait for good). `can` comes from what
+    /// runs the code ([`crate::ports::Apps::can`]), never from the project's rules or its code:
+    /// nothing a change's author sets lets go of a rule where it can run.
+    pub fn required_rules_here(&self, can: &crate::ports::Can) -> Vec<String> {
+        self.required_rules().into_iter().filter(|rule| rule != "visual" || can.browser).collect()
+    }
+
+    /// The rules among these a backend that `can` do only so much couldn't keep, each with why:
+    /// refused when they're saved (a 400 naming the first). `egress_forks: "roll"` isn't among
+    /// them: it's the default, so every project has it, and there's no rule that lets forks in
+    /// or keeps them out to refuse it with (a fork's head runs once a writer approves it). Where
+    /// it can't be kept an approved fork's preview doesn't start ([`Self::unkept_at_start`]),
+    /// and a save says so ([`Self::unkept_forks`]).
+    pub fn unkept(&self, can: &crate::ports::Can) -> Vec<Unkept> {
+        let mut out = Vec::new();
+        if self.egress == EgressRule::Roll
+            && let Some(why) = self.cant_close(can)
+        {
+            out.push(Unkept { rule: "egress", why: format!("\"roll\" can't be kept here: {why}, so the preview wouldn't start. Leave it \"open\", or run the project's previews where roll closes a network (Docker)") });
+        }
+        if self.visual_review == VisualReviewRule::Required && !can.browser {
+            out.push(Unkept {
+                rule: "visual_review",
+                why: format!("\"required\" can't be kept here: this server's runtime ({}) runs no browser beside a preview, so no screenshot is taken and a change it held could never be reviewed. \"check\" and \"off\" hold nothing; or run the project's previews where roll takes screenshots (Docker)", can.runtime),
+            });
+        }
+        out
+    }
+
+    /// Why `egress_forks: "roll"` (with `egress` open) can't be kept by a backend that `can` do
+    /// only so much, said when the rules are saved: an approved fork's preview won't start there.
+    pub fn unkept_forks(&self, can: &crate::ports::Can) -> Option<String> {
+        if self.egress != EgressRule::Open || self.egress_forks != EgressRule::Roll {
+            return None;
+        }
+        let why = self.cant_close(can)?;
+        Some(format!("egress_forks: \"roll\" can't be kept here: {why}. An approved fork's preview doesn't start (it never runs with the internet unasked); \"open\" lets it run reaching what the project's own previews do"))
+    }
+
+    /// Why a preview of a head that's `trusted` or not can't start on a backend that `can` do
+    /// only so much, under these rules (ones saved before a rule was refused at save, and
+    /// `egress_forks`' default): its code is held to roll's products where no network can be
+    /// closed. `None`: nothing keeps it from starting.
+    pub fn unkept_at_start(&self, trusted: bool, can: &crate::ports::Can) -> Option<String> {
+        if self.egress_for(trusted) != EgressRule::Roll {
+            return None;
+        }
+        let why = self.cant_close(can)?;
+        let rule = if self.egress == EgressRule::Roll { "egress" } else { "egress_forks" };
+        Some(format!("not started: {rule}: \"roll\" can't be kept here ({why}), and its code never runs with the internet unasked"))
+    }
+
+    /// Why a preview's code can't be held to roll's products where `can` says so: its services'
+    /// network, or (where something else closes that) a command's of the project's that roll's
+    /// own runtime runs.
+    fn cant_close(&self, can: &crate::ports::Can) -> Option<String> {
+        if !can.closed_egress {
+            return Some(format!("this server's runtime ({}) can't close a preview's network", can.runtime));
+        }
+        let job = [("seed", &self.seed), ("release", &self.release), ("teardown", &self.teardown)].into_iter().find(|(_, j)| j.is_some()).map(|(name, _)| name);
+        match job {
+            Some(name) if !can.closed_jobs => Some(format!("this server's runtime ({}) can't close the network its {name} command runs on", can.runtime)),
+            _ => None,
+        }
     }
 
     /// What a preview's code may reach: the project's rule, and for a fork's head (`trusted`

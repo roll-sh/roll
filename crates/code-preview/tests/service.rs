@@ -617,6 +617,9 @@ impl code_preview::Isolation for FakeIsolation {
     fn name(&self) -> &'static str {
         "fake"
     }
+    fn can(&self) -> code_preview::Can {
+        code_preview::Can::NOTHING
+    }
     async fn prepare(&self, _job: &code_preview::Job, tree: &Path) -> anyhow::Result<()> {
         assert!(tree.join("roll.toml").exists(), "the tree is checked out to copy");
         match *self.fail.lock() {

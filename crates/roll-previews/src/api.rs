@@ -2374,6 +2374,19 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     })
     .await?;
     e.check_masks(&old, &new).await?;
+    // A rule what runs the project's code here can't keep is refused, never saved to be ignored
+    // (docs/previews.md, "What a runtime can keep"): one this save sets or makes unkeepable. One
+    // saved before stays as it is (the form sends every rule back, and a project must still be
+    // able to change its others, turning its previews off included): it's refused where it
+    // would act, at a start.
+    let can = e.can(&project).await?;
+    let before = old.unkept(&can);
+    if let Some(u) = new.unkept(&can).into_iter().find(|u| !before.contains(u)) {
+        return Err(Error::BadRequest(format!("{}: {}", u.rule, u.why)));
+    }
+    // The forks' default isn't refused: said, so nobody waits for a fork's preview here.
+    let mut warnings = warnings;
+    warnings.extend(new.unkept_forks(&can));
     // A reference to an environment other than the one the previews follow routes its values into
     // code whoever pushes a branch controls: a new or changed one needs its writer's reveal there.
     let who = crate::ports::Asker::of(&ext);
@@ -2773,7 +2786,10 @@ async fn usage(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json
         // This month against the budget: live previews and the ones deleted this month.
         let now = e.store.now_ms()?;
         let spent = e.store.spent(&project, crate::store::month_start(now))? + t.month_to_date_usd;
-        let budget = e.store.settings(&project)?.max_usd_month;
+        let s = e.store.settings(&project)?;
+        let budget = s.max_usd_month;
+        // The spent budget that holds its previews asleep now (`budget_action: "sleep"`), since when.
+        let asleep_since = e.store.budget_sleep(&project)?.map(|h| h.at);
         Ok(json!({
             "previews": n,
             "sleeping_usd_month": t.sleeping_usd_month,
@@ -2782,6 +2798,8 @@ async fn usage(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json
             "bytes": t.bytes,
             "spent_usd_month": (spent * 1e6).round() / 1e6,
             "max_usd_month": budget,
+            "budget_action": s.budget_action,
+            "budget_asleep_since": asleep_since,
         }))
     })
     .await

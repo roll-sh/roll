@@ -5,6 +5,8 @@ import { codeApi, type Thread } from "@/lib/code-api";
 import { diffPrint } from "@/lib/diff-viewed";
 import { fileDiff, thread } from "@/test/fixtures";
 import { DiffViewer, type DiffReview } from "./diff";
+import { useState } from "react";
+import { selectionLabel, type LineSelection } from "@/lib/review";
 
 // PATCH (fixtures): ctx 1/1 "const a = 1;", del old 2 "const b = 2;", add new 2 "const b = 3;",
 // add new 3 "const c = 4;", ctx 3/4 "export { a };".
@@ -281,6 +283,56 @@ describe("DiffViewer: Viewed with roll", () => {
     expect(mark).not.toHaveBeenCalled();
     await userEvent.click(screen.getAllByRole("checkbox", { name: /^Viewed / })[1]);
     expect(mark).toHaveBeenCalledWith("src/b.ts", print);
+  });
+});
+
+describe("DiffViewer: Viewed that didn't reach roll", () => {
+  it("keeps a mark whose send failed, and sends it again when the page meets roll next", async () => {
+    localStorage.clear();
+    const files = [{ ...fileDiff(), path: "src/a.ts" }];
+    const print = diffPrint(files[0]);
+    let down = true;
+    let there: Record<string, string> = {};
+    const mark = vi.fn(async (path: string, at: string | null) => {
+      if (down) throw new Error("offline");
+      if (at) there = { ...there, [path]: at };
+    });
+    const sync = { read: async () => ({ ...there }), mark };
+    const { unmount } = render(<DiffViewer files={files} viewedScope="chg_7" viewedSync={sync} />);
+    await screen.findByText(/0 \/ 1 viewed/);
+    await userEvent.click(screen.getByRole("checkbox", { name: /^Viewed / }));
+    await waitFor(() => expect(mark).toHaveBeenCalledWith("src/a.ts", print));
+    unmount();
+    // roll never took it: the next visit still shows it, and sends it again.
+    down = false;
+    mark.mockClear();
+    render(<DiffViewer files={files} viewedScope="chg_7" viewedSync={sync} />);
+    await screen.findByText(/1 \/ 1 viewed/);
+    await waitFor(() => expect(there).toEqual({ "src/a.ts": print }));
+  });
+});
+
+describe("DiffViewer: a comment on the whole file", () => {
+  it("opens the composer for the file, and shows a file's thread under its header", async () => {
+    const { emptyPending } = await import("@/lib/review");
+    function Page() {
+      const [selection, setSelection] = useState<LineSelection | null>(null);
+      const review: DiffReview = {
+        threads: [thread({ id: "thr_f", path: "src/app.ts", line: 0, start_line: 0, body: "split this file?" })],
+        compose: {
+          selection,
+          onSelect: setSelection,
+          pending: emptyPending("chg_1", 1),
+          renderComposer: (sel) => <p>composing {selectionLabel(sel)}</p>,
+          renderDraft: () => null,
+        },
+      };
+      return <DiffViewer files={[fileDiff()]} review={review} />;
+    }
+    render(<Page />);
+    expect(screen.getByText("split this file?")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: `Comment on ${fileDiff().path}` }));
+    expect(screen.getByText("composing the whole file")).toBeTruthy();
   });
 });
 

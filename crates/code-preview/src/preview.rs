@@ -170,6 +170,8 @@ impl Previews {
                 info!(change = %id, "the repo moved to another node; stopping its preview here");
                 self.stop(&l).await;
                 self.live.lock().remove(&id);
+                // Its network was this node's: the repo's new owner makes its own.
+                self.isolation.remove_network(&id).await;
             }
         }
     }
@@ -366,8 +368,11 @@ impl Previews {
             // `idle` without a byte, if this node is gone and can't stop it.
             deadline: self.cfg.idle + Duration::from_secs(120),
             cache: None,
-            network: None,
+            // The change's own network, with its route out: never Docker's default one, where
+            // another repo's preview would reach this one at its address.
+            network: self.isolation.network(change_id, false).await?,
             hardened: false,
+            disk_bytes: None,
             keep: false,
             own_image: false,
         };
@@ -637,6 +642,7 @@ impl PreviewBackend for Previews {
         }
         // Whichever node started it.
         self.isolation.remove(&container_name(&change.id)).await;
+        self.isolation.remove_network(&change.id).await;
         if let Some(p) = &change.preview
             && let Some(data) = &self.data
         {

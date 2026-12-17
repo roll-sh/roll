@@ -1119,6 +1119,12 @@ impl Engine {
         Some(format!("previews' bypass secret of project {project}"))
     }
 
+    /// What runs `project`'s code here can keep of its rules ([`crate::ports::Apps::can`]): what
+    /// a save of its rules is checked against.
+    pub async fn can(&self, project: &str) -> Result<crate::ports::Can> {
+        self.apps.can(project).await.map_err(|e| Error::Internal(format!("reading what this server's runtime can keep: {e:#}")))
+    }
+
     /// Every live preview of `project` asked to converge again (its rules or its bypass secret
     /// changed): a settled one converges on nothing by itself. [`Engine::kick`] after it.
     pub fn reconverge(&self, project: &str) -> Result<()> {
@@ -2654,6 +2660,11 @@ impl Engine {
         if let Some(bytes) = self.over_cap(id, max)? {
             return Err(Error::Conflict(format!("its branches hold {bytes} bytes, over the project's max_bytes ({max}): reset it, or raise max_bytes")));
         }
+        // Asleep for the project's spent budget: a wake is someone who can write the project's
+        // (the route asks that), and it stays awake. In turn with the hold putting it to sleep.
+        let turn = self.budget_turn(id);
+        let _turn = turn.lock().await;
+        self.budget_woken(id, "woken")?;
         self.store.update(id, |row| {
             row.asleep = false;
             row.last_active_at = row.last_active_at.max(0);

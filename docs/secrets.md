@@ -5254,6 +5254,63 @@ eab ls NAME`).
   problem documents (`urn:ietf:params:acme:error:*`) and never hold key material. State lives in the
   database: any node of a fleet answers any request; claiming a challenge or an order, using a nonce
   and issuing are each one write, and challenges are checked outside any transaction.
+- **Devices (`device-attest-01`).** A CA can also certify managed Apple and Android devices by
+  their permanent identifier (a serial number, UDID or IMEI), each certificate bound to a hardware
+  attestation of the key it carries, per draft-ietf-acme-device-attest-10. Off by default: an admin
+  of the CA's project turns formats on (`PATCH …/cas/{id}/acme {device_attest: {apple?, android?,
+  require_strongbox?}}`, the ACME panel's Devices checkboxes; audited as `ca.acme`), and only then
+  does the CA take a `permanent-identifier` order. EAB is required as for names; a binding with
+  `names` takes no device (give the MDM a binding of its own, without names). Pre-authorized names
+  never cover a device.
+  - **The order** names one `permanent-identifier` and nothing else, the device's identifier
+    exactly as the device reports it (no assigner: `ABC/1.2.3` is refused; up to 64 printable
+    characters). `hardware-module` isn't taken. Its authorization has one challenge,
+    `device-attest-01`, and is never reused: each order is attested afresh.
+  - **The answer** is `{attObj}`, a WebAuthn-style attestation object (CBOR, 64 KiB at most; read
+    by hand, bounded by its bytes: 6 certificates in `x5c`, 64 entries a container, nothing sized
+    from a length the client sent). Its `fmt` is `apple` or `android-key`, and the CA must take
+    that format:
+    - `apple` (Managed Device Attestation): `attStmt` is `{x5c}`, which must chain to Apple's
+      Enterprise Attestation Root CA, every certificate within its dates. Apple's servers certify
+      the Secure Enclave's key before the account's key is known, so the draft's token-alone
+      construction applies: the nonce extension (1.2.840.113635.100.8.11.1) must be SHA-256 of the
+      challenge's token. The serial number (…100.8.9.1) or the UDID (…100.8.9.2) must be the
+      order's identifier. Apple publishes no revocation list for these short-lived certificates.
+    - `android-key` (Key Attestation): `attStmt` is `{alg, sig, x5c}`, which must chain to one of
+      Google's hardware attestation roots, every certificate above the leaf within its dates (a
+      leaf's dates are the app's choice). The key description's `attestationChallenge` must be
+      SHA-256 of the key authorization (token.thumbprint, so the attestation is bound to the
+      account's key too), and `sig` the attested key's signature over the key authorization (`alg`
+      ES256, ES384 or RS256). The attestation and KeyMint security levels are a TEE or StrongBox
+      (StrongBox only with `require_strongbox`); the key was generated on the device (origin
+      `GENERATED`), signs, isn't every app's, and the root of trust says a locked bootloader and
+      verified boot. A hardware-enforced attestation ID must be the identifier: the serial, either
+      IMEI or the MEID (ID attestation, which a device owner's app can ask for). No certificate in
+      the chain may be on Google's revocation list
+      (`https://android.googleapis.com/attestation/status`), read through rolld's guarded client
+      (public HTTPS, no redirects, 4 MiB at most) at most hourly per node; while it can't be read
+      the last list is used for a day, and with none no Android attestation is taken. A server that
+      fetches nothing can't turn Android on.
+    A refused attestation makes the challenge `invalid` with `badAttestationStatement` and why (never
+    the attestation). The vendors' roots are pinned in roll's code
+    (`crates/roll-secrets/src/acme/roots/`, never fetched; a test checks their fingerprints):
+    | Root | SHA-256 | Source |
+    |---|---|---|
+    | Apple Enterprise Attestation Root CA (P-384, to 2047) | `ccf59ef8…49f05b` | apple.com/certificateauthority |
+    | Google hardware attestation root `f92009e853b6b045` (RSA 4096, 2022–2042) | `cedb1cb6…800dfc` | android.googleapis.com/attestation/root |
+    | Google Key Attestation CA1 (P-384, 2025–2035) | `6d9db4ce…a4bcc0` | android.googleapis.com/attestation/root |
+    Google's ML-DSA root (PQC Key Attestation CA1) isn't pinned: roll verifies no ML-DSA signature
+    yet, so a device chaining only to it is refused.
+  - **Finalize** takes a CSR signed by the attested key (`badCSR` for any other key, or for an RFC
+    4043 `PermanentIdentifier` in its subjectAltName that isn't the order's). Nothing else it asks
+    for is read (Apple's payload sends the profile's Subject and SubjectAltName): the certificate
+    names only what the device attested. The certificate's subject
+    is `CN=<identifier>`, its subjectAltName the `PermanentIdentifier`, for client authentication
+    only (802.1X, VPN, mTLS), for 30 days or the CA's `max_days`. It's listed as
+    `permanent-identifier:<identifier>` (`source: "acme"`), and the issuance is audited
+    (`ca.acme.issue`) with the identifier and the attestation's format (and Android's TEE or
+    StrongBox), never the attestation. A format the CA stopped taking since the device attested is
+    refused (`unauthorized`).
 - The routes are outside the gate (`/v1/secrets/acme` is public in rolld's auth rules, as the CRL is):
   `directory` (GET), `new-nonce` (HEAD, GET), and POSTs to `new-account`, `acct/{id}`,
   `acct/{id}/orders`, `new-order`, `order/{id}`, `order/{id}/finalize`, `authz/{id}`, `chall/{id}`,
@@ -5298,6 +5355,44 @@ lego --server https://api.roll.example/v1/secrets/acme/ca_example/directory --ea
 
 Clients that check revocation (and TLS to the directory) trust rolld's public address as any HTTPS
 client does; the certificates themselves chain to the CA's certificate (`roll secrets cas cert NAME`).
+
+Apple devices enrolled in an MDM (iOS and iPadOS 16+, macOS 14+ on Apple silicon or a T2 chip)
+attest with the MDM's ACME payload (`com.apple.security.acme`): the device orders its
+`ClientIdentifier` as the `permanent-identifier`, answers `device-attest-01` with Apple's
+attestation, and finalizes with a CSR of its Secure Enclave key.
+
+```xml
+<key>PayloadType</key>        <string>com.apple.security.acme</string>
+<key>DirectoryURL</key>       <string>https://api.roll.example/v1/secrets/acme/ca_example/directory</string>
+<key>ClientIdentifier</key>   <string>$SERIALNUMBER</string>  <!-- the MDM's variable: the order's permanent-identifier -->
+<key>KeyType</key>            <string>ECSECPrimeRandom</string>
+<key>KeySize</key>            <integer>384</integer>
+<key>HardwareBound</key>      <true/>
+<key>Attest</key>             <true/>
+<key>Subject</key>            <array><array><array><string>CN</string><string>device</string></array></array></array>
+<key>ExtendedKeyUsage</key>   <array><string>1.3.6.1.5.5.7.3.2</string></array>
+```
+
+The payload's `ClientIdentifier` must be the device's serial number (or its UDID), which is what
+the attestation carries. Other identity payloads (Wi-Fi, VPN) then reference the ACME payload's
+UUID. **Apple's payload has no External Account Binding**, and every account on a roll CA needs
+one: a device's own ACME client can't make an account here yet, so today the payload works only
+through a client or proxy that adds the binding. Accounts without a binding that may order only
+devices (with an inventory of the fleet's serials) are the open question in
+`docs/secrets-next.md`.
+
+Android devices have no built-in ACME client: the device owner's app (an EMM's agent) does what
+an Android client of device-attest-01 does:
+
+1. Create an ACME account with the binding (any ACME library), order
+   `{type: "permanent-identifier", value: Build.getSerial()}` (the serial; an IMEI works too).
+2. Generate the key in Android Keystore with `setAttestationChallenge(SHA-256(keyAuthorization))`,
+   `setDevicePropertiesAttestationIncluded(true)` (or `setAttestationIds` for the serial or IMEI,
+   on Android 12 and later), and `setIsStrongBoxBacked(true)` where the CA requires StrongBox.
+3. Sign the key authorization with the key (`SHA256withECDSA`), and post `{attObj}` to the
+   challenge: CBOR `{"fmt": "android-key", "attStmt": {"alg": -7, "sig": <signature>, "x5c":
+   [<the key's certificate chain, leaf first>]}, "authData": h''}`, base64url.
+4. Finalize with a CSR signed by the same key.
 
 ### EST
 Each CA is an EST server too (Enrollment over Secure Transport, RFC 7030), as step-ca's and EJBCA's
@@ -10856,8 +10951,8 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/ocsp/{id}` | an OCSP request (DER) | an OCSP response (`application/ocsp-response`); no token |
 | `GET /v1/secrets/ocsp/{id}/{request}` | | the same, the request base64 and URL-encoded (RFC 6960 A.1); no token |
 | `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?, environment?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write` on the CA, `index: "ca:<id>"`, or as linking it; audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, an environment the CA doesn't list, or a pending CA |
-| `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
-| `PATCH /cas/{id}/acme` | `{pre_authorize}` | the same (`admin`, audited) |
+| `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, device_attest, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks; `device_attest` is `{apple, android, require_strongbox}`, all false by default); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
+| `PATCH /cas/{id}/acme` | `{pre_authorize?, device_attest?: {apple?, android?, require_strongbox?}}` (one or both) | the same (`admin`, audited); 400 for `require_strongbox` without `android`, or `android` on a server that fetches nothing |
 | `POST /cas/{id}/acme/eab` | `{label?, names?, days?}` | 201 `AcmeBinding` with `key_id`, `hmac_key` (base64url, this answer only) and `directory` (`admin`, audited) |
 | `DELETE /cas/{id}/acme/eab/{eab}` | | 204: its accounts stop at once (`admin`, audited) |
 | `GET /v1/secrets/acme/{ca}/directory` | | the directory (RFC 8555 §7.1.1), `externalAccountRequired: true`; no token ("ACME") |
@@ -10865,11 +10960,11 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/new-account` | JWS (`jwk`) of `{contact?, termsOfServiceAgreed?, onlyReturnExisting?, externalAccountBinding}` | 201 and `Location` (200 for the key's existing account); `externalAccountRequired` without a binding |
 | `POST /v1/secrets/acme/{ca}/acct/{id}` | JWS (`kid`): empty, `{contact}` or `{status: "deactivated"}` | the account |
 | `POST /v1/secrets/acme/{ca}/acct/{id}/orders` | JWS, empty | `{orders}`: its orders that haven't expired |
-| `POST /v1/secrets/acme/{ca}/new-order` | JWS of `{identifiers}` (`dns`, `ip`) | 201 order (a name the account proved reuses its valid authorization); `rejectedIdentifier` outside the CA's policy or the binding's names; `rateLimited` past 300 a day |
+| `POST /v1/secrets/acme/{ca}/new-order` | JWS of `{identifiers}` (`dns`, `ip`; or one `permanent-identifier`) | 201 order (a name the account proved reuses its valid authorization; a device's never does); `rejectedIdentifier` outside the CA's policy or the binding's names, or a device on a CA without device attestation, with a binding that has names, with an assigner or with another identifier; `unsupportedIdentifier` for `hardware-module`; `rateLimited` past 300 a day |
 | `POST /v1/secrets/acme/{ca}/order/{id}` | JWS, empty | the order: `pending`, `ready`, `processing`, `valid` (with `certificate`) or `invalid` |
-| `POST /v1/secrets/acme/{ca}/order/{id}/finalize` | JWS of `{csr}` | the order, `valid`; `orderNotReady`, `badCSR` (names other than the order's), `unauthorized` (a name the CA's policy or the binding no longer takes) |
+| `POST /v1/secrets/acme/{ca}/order/{id}/finalize` | JWS of `{csr}` | the order, `valid`; `orderNotReady`, `badCSR` (names other than the order's; a device's CSR with another key than the one it attested, or naming another permanent identifier; anything else a device's CSR asks for is ignored), `unauthorized` (a name the CA's policy or the binding no longer takes, or a device format the CA no longer takes) |
 | `POST /v1/secrets/acme/{ca}/authz/{id}` | JWS: empty or `{status: "deactivated"}` | the authorization and its challenges |
-| `POST /v1/secrets/acme/{ca}/chall/{id}` | JWS: empty, or `{}` to validate now | the challenge, `valid` or `invalid` with its `error` |
+| `POST /v1/secrets/acme/{ca}/chall/{id}` | JWS: empty, or `{}` to validate now (`device-attest-01`: `{attObj}`, the attestation object, base64url; `malformed` without it) | the challenge, `valid` or `invalid` with its `error` (`badAttestationStatement` for a refused attestation) |
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
