@@ -2132,7 +2132,7 @@ export interface CodeEvents {
   thread: Thread;
   push: PushEvent;
   /** A workspace project's previews passed a share of their monthly budget (roll previews). */
-  budget: { budget: { project: string; project_name: string; percent: number; spent_usd_month: number; max_usd_month: number }; dashboard_url: string | null };
+  budget: { budget: { project: string; project_name: string; percent: number; spent_usd_month: number; max_usd_month: number; action?: "notify" | "sleep"; lifted?: "raised" | "notify" | "month" }; dashboard_url: string | null };
   /** Columns of a workspace project's parents its previews masked by default, each said once (roll previews). */
   masking: { masking: { project: string; project_name: string; resources: { resource: string; columns: number }[] }; dashboard_url: string | null };
   /** A comment on a change or an issue (roll bots): its subject is `{kind, id, repo}`. */

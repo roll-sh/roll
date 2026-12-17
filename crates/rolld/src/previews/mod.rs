@@ -108,6 +108,25 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
         self.on_the_project(user, project)
     }
 
+    /// Whose visit wakes a preview asleep for a spent budget: an account that still signs in whose
+    /// own roles write the project's previews, as `POST …/wake` asks of a person.
+    fn writes(&self, user: &str, project: &str) -> bool {
+        match (self.accounts.user(user), self.workspace.memberships_of(user)) {
+            (Ok(u), Ok(m)) => !u.disabled && writes_previews(&m, project),
+            _ => false,
+        }
+    }
+
+    /// Who is mailed when a spent budget puts the project's previews to sleep: its owners and
+    /// admins, by their own roles or a group's.
+    fn managers(&self, project: &str) -> Vec<String> {
+        use roll_auth::roles::Role;
+        let mut users: Vec<String> = self.workspace.roles_in(project).unwrap_or_default().into_iter().filter(|(_, role)| matches!(role, Role::Owner | Role::Admin)).map(|(user, _)| user).collect();
+        users.sort();
+        users.dedup();
+        users
+    }
+
     /// A share link's maker: an account that still signs in (not disabled or deleted) and is an
     /// admin or still has a role that reveals the project's previews.
     fn maker_reaches(&self, user: &str, project: &str) -> bool {
@@ -147,6 +166,14 @@ fn opens_team_previews(memberships: &[roll_auth::roles::Membership], project: &s
     roll_auth::roles::session_scope(memberships).outcome(&Target::One(preview), Action::Reveal) == Outcome::Allow
 }
 
+/// Whether a person's roles let them write `project`'s previews (what the catalogue asks for a
+/// preview's wake): a developer whose environments take in `preview`, an admin or an owner.
+fn writes_previews(memberships: &[roll_auth::roles::Membership], project: &str) -> bool {
+    use roll_auth::scope::{Action, Outcome, Resource, Target};
+    let preview = Resource { project: Some(project.into()), environment: Some("preview".into()), protected: Some(false), ..Resource::new("previews", "") };
+    roll_auth::roles::session_scope(memberships).outcome(&Target::One(preview), Action::Write) == Outcome::Allow
+}
+
 #[cfg(test)]
 mod team_access_tests {
     use roll_auth::roles::{Membership, Role};
@@ -161,6 +188,9 @@ mod team_access_tests {
         assert!(opens(m(Role::Developer, Some(&["preview"]))));
         assert!(opens(m(Role::Admin, None)) && opens(m(Role::Owner, None)));
         assert!(!super::opens_team_previews(&m(Role::Owner, None), "prj_b"), "another project");
+        // Whose visit wakes a preview asleep for a spent budget: who can write it.
+        let writes = |ms: Vec<Membership>| super::writes_previews(&ms, "prj_a");
+        assert!(!writes(m(Role::Viewer, None)) && writes(m(Role::Developer, None)) && writes(m(Role::Admin, None)) && !super::writes_previews(&m(Role::Owner, None), "prj_b"));
     }
 
     /// A tenant's `@ops-alice` reaches nobody who isn't the project's: roll's admin with no role in

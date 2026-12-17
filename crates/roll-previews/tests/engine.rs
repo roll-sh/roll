@@ -2053,6 +2053,125 @@ async fn previews_wait_once_the_month_s_budget_is_spent() {
     assert_eq!(sent.iter().map(|(_, a)| a.percent).collect::<Vec<_>>(), [100, 80], "{sent:?}");
 }
 
+/// The project's owners and admins, and what each was mailed.
+struct BudgetMail(parking_lot::Mutex<Vec<(String, String)>>);
+
+impl roll_previews::ports::Visitors for BudgetMail {
+    fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+        false
+    }
+    fn managers(&self, _: &str) -> Vec<String> {
+        vec!["usr_owner".into(), "usr_admin".into()]
+    }
+    fn mail(&self, user: &str, _: &str, subject: &str, _: &str, _: Option<&str>) -> anyhow::Result<bool> {
+        self.0.lock().push((user.into(), subject.into()));
+        Ok(true)
+    }
+}
+
+/// A change's preview with a flow and another browser's run, ready and awake, whose project's
+/// month has cost more than the budget it's then given, under `action`; and who was mailed.
+async fn over_its_budget(action: &str) -> (Env, String, Arc<BudgetMail>) {
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true, "browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
+    let mail = Arc::new(BudgetMail(Default::default()));
+    let _ = e.engine.visitors.set(mail.clone());
+    let (id, ..) = flow_on_runtime(&e, "chg_bud").await;
+    let s = e.engine.store.settings(&e.project).unwrap();
+    assert!(matches!(s.patched(&json!({ "budget_action": "pause" })), Err(roll_previews::Error::BadRequest(_))), "notify or sleep, nothing else");
+    e.engine.store.put_settings(&e.project, &s.patched(&json!({ "max_usd_month": 0.01, "budget_action": action })).unwrap()).unwrap();
+    e.engine.reconverge(&e.project).unwrap();
+    passes_until(&e, "the project told its budget is spent", || e.code.budgets.lock().iter().any(|(_, a)| a.percent == 100)).await;
+    converged_again(&e).await;
+    (e, id, mail)
+}
+
+/// Every preview of the project converges once more, and what that asked for is done.
+async fn converged_again(e: &Env) {
+    for _ in 0..2 {
+        e.engine.reconverge(&e.project).unwrap();
+        e.engine.pass().await.unwrap();
+    }
+    passes_until(e, "nothing still running", || true).await;
+}
+
+fn said(e: &Env, id: &str, what: &str) -> usize {
+    e.engine.store.activity(id).unwrap().iter().filter(|a| a.message.contains(what)).count()
+}
+
+/// A project's month's budget spent (docs/previews.md, "A budget that stops spending"): under
+/// `budget_action: "sleep"` its running previews go to sleep, once, its owners and admins are
+/// mailed once, a wake by someone who can write the project holds, and a push takes its
+/// screenshots without the flows, the other browsers' runs or the warm-up. Under `"notify"`
+/// (the default) none of that: the previews carry on and every run starts.
+#[tokio::test]
+async fn a_spent_budget_puts_previews_to_sleep_and_stops_optional_runs_only_under_sleep() {
+    for action in ["notify", "sleep"] {
+        let sleeps = action == "sleep";
+        let (e, id, mail) = over_its_budget(action).await;
+        // Each of its services, once.
+        let slept = |e: &Env| e.apps.slept.lock().iter().filter(|(p, _)| *p == id).map(|(_, svc)| svc.clone()).collect::<Vec<_>>();
+        let services: Vec<String> = e.engine.store.services(&id).unwrap().into_iter().map(|s| s.name).collect();
+        let row = e.engine.store.row(&id).unwrap();
+        assert_eq!((row.state, slept(&e)), if sleeps { (State::Sleeping, services.clone()) } else { (State::Ready, Vec::new()) }, "{action}: put to sleep once, or left running");
+        assert_eq!(said(&e, &id, "asleep: the project's previews have cost its budget"), sleeps as usize, "{action}: its activity says why, once");
+        let told: Vec<String> = mail.0.lock().iter().map(|(user, _)| user.clone()).collect();
+        assert_eq!(told, if sleeps { vec!["usr_owner".to_string(), "usr_admin".to_string()] } else { Vec::new() }, "{action}: its owners and admins, once each");
+        let sent = e.code.budgets.lock().clone();
+        assert!(sent.iter().all(|(_, a)| serde_json::json!(a.action) == action && a.lifted.is_none()), "{action}: {sent:?}");
+        assert_eq!(e.engine.store.budget_sleep(&e.project).unwrap().is_some(), sleeps, "{action}");
+        // Kept down where a visit would wake it by itself (roll apps), converge after converge.
+        let kept_down = |e: &Env| e.apps.held.lock().iter().filter(|(p, ..)| *p == id).map(|(.., down)| *down).collect::<Vec<_>>();
+        assert_eq!(kept_down(&e), vec![true; if sleeps { services.len() } else { 0 }], "{action}");
+        // A wake by someone who can write the project: awake, and the same hold never puts it
+        // back to sleep.
+        e.engine.wake(&id).await.unwrap();
+        converged_again(&e).await;
+        assert_eq!(slept(&e), if sleeps { services.clone() } else { Vec::new() }, "{action}: no second sleep after a wake");
+        assert_eq!(said(&e, &id, "woken while the project's preview budget is spent"), sleeps as usize, "{action}");
+        assert_eq!(kept_down(&e).iter().filter(|down| !**down).count(), if sleeps { services.len() } else { 0 }, "{action}: let up by the wake");
+        // A push: its screenshots in Chromium, and under `sleep` nothing optional beside them.
+        e.apps.woken.lock().clear();
+        e.apps.flow_runs.lock().clear();
+        e.code.edit("chg_bud", |c| c.head = "cs_bud2".into());
+        passes_until(&e, "the push's screenshots", || shot_at(&e, &id, "cs_bud2")).await;
+        let flows = e.apps.flow_runs.lock().iter().filter(|(p, ..)| *p == id).count();
+        let firefox = e.engine.store.page_checks(&id).unwrap().iter().any(|p| p.path == "browser:firefox");
+        let warmed = e.apps.woken.lock().iter().any(|(p, _)| *p == id);
+        assert_eq!((flows > 0, firefox, warmed), (!sleeps, !sleeps, !sleeps), "{action}: flows replayed, Firefox's run, warmed");
+        assert_eq!(said(&e, &id, "its flows and other browsers' runs wait at this head"), sleeps as usize, "{action}");
+        // And nothing is taken again at that head while the budget holds.
+        let shots = |e: &Env| e.apps.shots.lock().iter().filter(|p| **p == id).count();
+        let taken = shots(&e);
+        converged_again(&e).await;
+        assert_eq!(shots(&e), taken, "{action}: no screenshot run again at the same head");
+    }
+}
+
+/// Raising the budget lifts a spent budget's hold: the project's repos hear it once (`lifted`),
+/// the preview's activity says so once, and what the push under the hold left out (its flows,
+/// the other browser's run) is taken at the same head.
+#[tokio::test]
+async fn raising_the_budget_lifts_a_spent_budgets_sleep() {
+    let (e, id, mail) = over_its_budget("sleep").await;
+    e.code.edit("chg_bud", |c| c.head = "cs_bud2".into());
+    passes_until(&e, "the push's screenshots", || shot_at(&e, &id, "cs_bud2")).await;
+    e.apps.flow_runs.lock().clear();
+    assert_eq!(said(&e, &id, "a push woke it while the project's preview budget is spent"), 1, "a push by someone who can is a wake");
+    assert!(e.engine.store.budget_sleep(&e.project).unwrap().is_some() && !e.engine.store.page_checks(&id).unwrap().iter().any(|p| p.path == "browser:firefox"));
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "max_usd_month": 100.0 })).unwrap();
+    e.engine.store.put_settings(&e.project, &s).unwrap();
+    e.engine.reconverge(&e.project).unwrap();
+    let optional = |e: &Env| e.apps.flow_runs.lock().iter().any(|(p, ..)| *p == id) && e.engine.store.page_checks(&id).unwrap().iter().any(|p| p.path == "browser:firefox");
+    passes_until(&e, "its flows and Firefox's run at the same head", || optional(&e)).await;
+    converged_again(&e).await;
+    assert_eq!(e.engine.store.row(&id).unwrap().head, "cs_bud2");
+    assert!(e.engine.store.budget_sleep(&e.project).unwrap().is_none(), "the hold is over");
+    assert_eq!(said(&e, &id, "the project's preview budget holds it no longer"), 1, "its activity says so once");
+    let lifted: Vec<Option<String>> = e.code.budgets.lock().iter().filter(|(_, a)| a.lifted.is_some()).map(|(_, a)| a.lifted.clone()).collect();
+    assert_eq!(lifted, [Some("raised".to_string())], "the project says so once");
+    assert_eq!(mail.0.lock().len(), 2, "nobody is mailed again");
+}
+
 #[tokio::test]
 async fn masked_postgres_is_masked_before_it_serves_and_new_rules_reach_it() {
     let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.email": "email" } } }));

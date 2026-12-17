@@ -393,9 +393,12 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     running ones carry on. Previews deleted this month still count (`spend`, a per-project,
     per-month ledger). When the month's cost passes 80% and then 100% of it, each of the
     project's repos gets a `budget` event (webhooks, the event stream and automations) with
-    `{budget: {project, project_name, percent, spent_usd_month, max_usd_month}, dashboard_url}`,
+    `{budget: {project, project_name, percent, spent_usd_month, max_usd_month, action, lifted?}, dashboard_url}`,
     once per level per month and budget (raising the budget alerts afresh). It's recorded after it's queued, so a
     crash repeats one rather than losing it, and every live preview's activity says so.
+  - `budget_action` (`"notify"` by default) is what a spent `max_usd_month` does besides that.
+    `"sleep"` also puts the project's running previews to sleep and stops its optional runs until
+    the budget is raised or the month ends ("A budget that stops spending", under Cost).
   - `max_bytes` (10 GiB by default) is a cap on the bytes a preview's branches and its earlier
     pushes' copies own. A preview over the cap goes to sleep with `error` and stays asleep until
     resetting it brings it back under or the cap is raised: a wake (`POST …/wake`, the sheet) is
@@ -3406,6 +3409,79 @@ own rates (the same ones its usage page shows).
 - Every preview shows `cost: {sleeping_usd_month, active_usd_hour, month_to_date_usd, runs_usd}`,
   and the project shows the total.
 
+### A budget that stops spending
+
+Vercel's spend management pauses a project's production deployments at its limit and Netlify
+pauses a site at its usage limit; a paused project answers nothing until someone resumes it.
+roll's is a rule beside the budget, `budget_action`:
+
+- `"notify"` (the default) is everything `max_usd_month` did before the rule: the project is told
+  at 80% and 100%, new previews wait, the running ones carry on.
+- `"sleep"` also stops what's spending once the month's cost reaches the budget. With no budget
+  (`max_usd_month` 0) it never happens. Any other value is a 400.
+
+**At 100% under `"sleep"`**, the project is *held* (`budget_sleeps`, one row a project and month):
+
+- **Its running previews go to sleep.** Each preview's services are stopped and it's `sleeping`,
+  once a hold; its activity says why and what wakes it. A preview already asleep is held too. On
+  roll apps its `pv-` environments are paused as over `max_bytes` (`held_down`), so a visit there
+  wakes nothing.
+- **Its optional runs don't start**, on any of its previews, woken or not. Optional is what a
+  preview runs beside what its reviews and checks need, and nothing else:
+  - the flows' replays, in Chromium and in every engine of `checks.flow_browsers`;
+  - the other browsers' screenshot runs (`checks.browsers`);
+  - `warm` (the services woken after a push).
+
+  A push still takes its screenshots in Chromium (the visual review and `roll/speed` read them);
+  its activity says once a head that the flows and the other browsers' runs wait. Everything else
+  runs as it did, because something waits on it: the data step, seeds, releases and their
+  rehearsals (`release_checks` can block a landing), builds and deploys, the health check,
+  Storybook's stories and the pages in the project's modes and widths (the visual review's),
+  main's code on the change's data, teardown jobs, and what a person asks for themself (`try`, a
+  shell, a reset). New previews wait as `queued`, as under `"notify"`.
+- **A wake is someone's who can write the project.** `POST …/wake` (the route asks for write), a
+  push that runs (a fork's only once a writer approved its head), or a visit by a person signed in
+  to roll whose roles write the project's previews (team access, where roll knows who visits)
+  wakes it, and it's then awake as any preview is until the hold ends: the same hold never puts it
+  back to sleep, and its optional runs still wait. A preview on roll apps is woken by a wake or a
+  push (a visit there reaches roll apps' "Paused" page, not roll's).
+- **A visitor who can't** (anyone under `link` or `public` access, a member who only reads) gets
+  roll's page on the preview's host and starts nothing: "This preview is asleep. The project's
+  preview budget for this month is spent, so its previews sleep until the budget is raised or the
+  month ends. Someone who can write the project can wake this one from roll. Its owners and admins
+  can raise the budget in the project's preview rules." A 503 as the waking page is, never the
+  page of a service that failed, with no amount on it; a signed-in member also gets the way to
+  its sheet. A service that's up (someone woke it) serves whoever comes and sleeps after
+  `sleep_after_s` as always.
+
+**It lifts** when the budget is raised above the month's cost or removed, the rule is `"notify"`
+again, or a new month begins. The project's repos get one `budget` event with `lifted`
+(`"raised"`, `"notify"` or `"month"`; `percent` is then the share spent now), each preview's
+activity says so once, a visit wakes a sleeping one again, and a head whose run left the flows
+and the other browsers out takes them at the same head (`budget_skipped`). Nothing is woken by
+the lift itself.
+
+**Who is told.** The project's owners and admins are mailed once a month, when the hold begins
+("its previews are asleep, the month's budget is spent", with what still wakes one and how to
+lift it): by their own role or a group's, to their own address, never roll's admins. A hold begun
+again in the same month (the budget raised, then spent) mails nobody twice. The `budget` event at
+100% carries `action` (`"sleep"`), so webhooks and automations know previews stopped; there was
+no budget mail before this, only that event.
+
+**On a fleet** the hold is one row in the shared store. The node that discovers the project
+begins it (`INSERT … ON CONFLICT`, re-begun only when lifted) and lifts it (`UPDATE … WHERE
+lifted_at IS NULL`), and only the write that changed the row says so, so a lift is said once
+whichever node made it. Each preview is put to sleep by its holder at its converge, which reads
+that row: its services stopped first and the preview's own fact (`budget_slept`: the hold's month
+and start, its head, `woken`) written last, so a crash in between stops them again and its
+activity says it once. A wake and the hold's sleep take turns on the holder (`budget_turns`): a
+wake that answered is never undone by the sleep it raced. The runtime asks the store only on a
+start (a service that's down), never for a request to a running one.
+
+`a_spent_budget_puts_previews_to_sleep_and_stops_optional_runs_only_under_sleep`,
+`raising_the_budget_lifts_a_spent_budgets_sleep`,
+`runtime::tests::a_preview_asleep_for_a_spent_budget_says_so_and_starts_nothing`.
+
 ### Measured on this machine
 
 `scripts/preview-cost.sh` runs a rolld of its own (ports 27xxx, home in `~/.cache`). It:
@@ -6308,7 +6384,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/session-filters` | | `{filters: [{id, name, filter, by, at}]}`: the project's saved filters of its sessions ("Saved filters"), in the order they were made; `filter` the list's own fields (`by`, `path`, `why`, `preview`, `branch`, `q`, `did`, `then`: a list), `by` who made it. Read on the project, as its flows; one whose `preview` the caller doesn't read isn't listed. No MCP tool (the dashboard's; `previews_project_sessions` takes the fields) |
 | `POST /v1/previews/projects/{project}/session-filters` | `{name, filter}` | 201 `{filter}`: one saved; `filter` checked as the list's address is (400 as there, for an unknown field, or for none), `name` one line of 1 to 60 characters; 409 for a name the project has or past 50. Admin on the project, as its rules |
 | `DELETE /v1/previews/projects/{project}/session-filters/{filter}` | | 204; 404 when the project has no such one. Admin on the project |
-| `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
+| `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month, budget_action, budget_asleep_since}`: `budget_asleep_since` the time (ms) the spent budget began holding its previews asleep under `budget_action: "sleep"`, `null` when it doesn't |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
 | `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, made_by, header, secret}`: a new secret, shown only here; the old one stops working. It's the caller's (the person signed in, or behind the token): it opens previews only while they still may |
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
@@ -6433,6 +6509,7 @@ type Settings = {
   max_previews: number;               // 10
   max_bytes: number;                  // 10 GiB
   max_usd_month: number;              // 0: no cap; once the month's cost reaches it, new previews wait
+  budget_action: "notify" | "sleep";  // "notify"; "sleep": a spent max_usd_month also puts running previews to sleep and stops flows, other browsers' runs and warm until it's raised or the month ends ("A budget that stops spending")
   secrets: { base: string; allow_production: boolean };      // "development", false
   env: Record<string, string>;        // overrides every service gets
   github: { comment: boolean; status: boolean; deployment: boolean };   // what's posted to a change's pull request: all true
@@ -7932,54 +8009,57 @@ logs; never on a fork's preview ("Ask a bot"). Then a repo's own
 Dockerfile: `[preview] dockerfile` is built once per preview, service and revision into the kept
 image its starts run from, under a build's rules (no secret, its context a copy, a fork's only
 once approved, on a BuildKit of its project's own with no way to this host), refused on Fargate
-saying why, and suggested for a repo that has one ("`[preview]`", "A repo's own Dockerfile").
+saying why, and suggested for a repo that has one ("`[preview]`", "A repo's own Dockerfile"). Then a
+budget that stops spending: with `budget_action: "sleep"`, a project whose month's budget is spent
+has its running previews put to sleep and its flows, other browsers' runs and `warm` stopped until
+the budget is raised or the month ends; someone who can write the project still wakes one, any
+other visitor gets a page saying the budget is spent, and its owners and admins are mailed once
+a month ("A budget that stops spending").
 
 1. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-2. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
-   stops optional runs (flows, other browsers, `warm`) at 100%.
-3. **A rule this runtime can't keep is refused, not ignored**: `visual_review: "required"`,
+2. **A rule this runtime can't keep is refused, not ignored**: `visual_review: "required"`,
    `egress: "roll"` and a fork's Roll-only egress on a runtime that can't keep them (Fargate today)
    are refused when they're saved and when a preview starts, saying why, and nothing is held for a
    review that can't run. One capability answer from the isolation, read by the settings, the
    runtime and the landing rules.
-4. **Checks on the fleet**: screenshots, the visual review, accessibility, flows, `try` and note
+3. **Checks on the fleet**: screenshots, the visual review, accessibility, flows, `try` and note
    crops for a preview on roll.sh, from a browser task of its own beside the services', reaching
    them through roll's proxy with the preview's key (Chromatic and Argos run each push in their own
    cloud).
-5. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+4. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-6. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
+5. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
    only way out is roll's proxy and the endpoints for images and bundles, so `egress: "roll"` and
    approved forks run on roll.sh (the stack's change is the operator's).
-7. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
+6. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
    branch from an outside provider's branch API (Neon's, by the project's own key in roll secrets),
    as Vercel's previews do through its integration; masks refused there, said so.
-8. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
+7. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-9. **Pull requests into another branch**: a pull request whose base isn't the default branch becomes
+8. **Pull requests into another branch**: a pull request whose base isn't the default branch becomes
    a change with its base branch kept, gets its preview and comment, and compares with that branch's
    preview (stacks, release branches); landing rules stay the default branch's.
-10. **Sign in with Google in a preview**: one stable callback host per project, registered once with
+9. **Sign in with Google in a preview**: one stable callback host per project, registered once with
     the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
     only, never a fork's.
-11. **A sign-off from the people you name**: a project (or a change) names who signs off, each
+10. **A sign-off from the people you name**: a project (or a change) names who signs off, each
     accepts the preview as a whole from the toolbar, and `roll/sign-off` passes once all have
     (Chromatic's UI Review), through `Code::blockers`.
-12. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
+11. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
     preview runs once its head is ready, with `ROLL_PREVIEW_URL` and the preview's key (trusted
     changes only), and reports as any check, with no CI workflow and bypass to set up.
-13. **The page a change is about**: `@roll preview open /checkout`, or a line in the description,
+12. **The page a change is about**: `@roll preview open /checkout`, or a line in the description,
     sets where the comment's link lands and which page is taken first (Netlify's `@netlify /path`).
-14. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
+13. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
     repo's service at that change's head here, for writers of both repos, never a fork's head
     (Signadot's route groups).
-15. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+14. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-16. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+15. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
