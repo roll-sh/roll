@@ -4785,6 +4785,14 @@ pub(super) fn column_made(plan: &Plan, col: usize) -> bool {
         Plan::Filter { input, .. } | Plan::Limit { input, .. } | Plan::Barrier { input, .. } => column_made(input, col),
         // (A sort of one column below is a sort of datums too: they go on as they came.)
         Plan::Sort { input, .. } => crate::sql::paths::analyzejoins::col_types(input).len() == 1 && column_made(input, col),
+        // (An aggregate's results after its group keys, which come from tuples it holds; a
+        // window's function columns after its input's, which come from its tuplestore; a
+        // set-returning function's rows; a VALUES list's expressions: all computed.)
+        Plan::Agg { groups, .. } => col >= groups.len(),
+        Plan::Window { input, .. } => col >= crate::sql::paths::analyzejoins::col_types(input).len(),
+        Plan::ProjectSet { .. } | Plan::Values { .. } => true,
+        // (An Append gives its children's rows as they are: made when every child's is.)
+        Plan::Append { inputs, .. } => !inputs.is_empty() && inputs.iter().all(|p| column_made(p, col)),
         _ => false,
     }
 }
