@@ -2100,6 +2100,27 @@ Where the build differs from this design, both here and in `http-api.md`:
 - A turn's token isn't deleted when the turn ends: its expiry moves to the end plus 10 minutes
   (`TURN_TOKEN_GRACE_S`), so a provider's last call still lands, and it's gone a day later. Each
   attempt at starting a turn mints one; none is reused.
+- **A turn's token starts with the flow guard's marks of what the turn holds** (docs/mcp.md, "Flow
+  guard", "Hand-offs carry the marks"; decided 2026-12-16, gap review 15). Without them a bot a
+  stranger summoned read a private repo and posted it on the public issue with nothing holding it,
+  and any marked token could hand its words to a fresh one. So, as the token is made
+  (`mcp_flow::start_turn`):
+  - `untrusted` when the turn is (`bot_turns.untrusted`, §7.8), saying what made it so: "the
+    turn's prompt: @bob's comment on acme/site#1" (an issue or a change from outside, an
+    outsider's comment, another bot's message, an unattended message, an untrusted note), or
+    "the turn's conversation" when an earlier turn of it was untrusted; and `private` as well when
+    its prompt is teammates' replies (§5.10);
+  - what the requests that started or messaged it handed it (`mcp_flow::hand`): the live marks of
+    the token that asked it (`ask_bot`, a summoning comment, a delegated issue or a review), sent
+    it a message (`message_bot`, `chat_bot`, `message_teammate`; a message that steers a running
+    turn adds them to that turn's token at once) or made or changed its routine (§5.12; kept on
+    the routine, `mcp_flow_handed`). A grant's come from rolld's gate on its request
+    (`roll_auth::mcp::FlowMarks`), an owner token's from control.db;
+  - the marks of the tokens of the turns it goes on from (the same conversation, or its recap),
+    and a carry-on's (§5.8) of the turn it carries on.
+
+  Each keeps the time of the read that set it, so it lasts the rest of that hour. A bot that
+  answers a stranger on a public repo still does, unless it reads something private first.
 - A bot's turn hands the provider roll code's MCP server as `roll`, and a worker's (not a lead's)
   the daemon's orchestrator server as `agents` beside it when `agents_per_turn` isn't 0 (§5.13):
   it hands work to bots through roll code (§5.10, §5.11) and starts agents on its home through the

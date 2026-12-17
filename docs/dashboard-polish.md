@@ -2905,6 +2905,26 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   release's `previous` comes from the API), kept until the land check allowed deleting a file
   #2708 added.
 
+## Update branch (#2932)
+
+- A pull request behind its default branch has Update branch (GitHub's) for its writers: the
+  default branch merged in as its next revision (`POST /changes/{id}/update`), a merge changeset
+  with main's head as its second parent, so the merge base moves (`Store::merge_edits`: what main
+  changed since, taken, or merged 3-way as the lander merges), and a pushed branch moves to it
+  (from the head the change has: a push meanwhile wins), so `git pull` brings it. A conflict changes
+  nothing and names its files; a host's pull request updates on the host; an agent merges on its
+  machine (403 `person_update`).
+
+## Update branch rebases (#2934)
+
+- Update branch replays the pull request's own commits onto the default branch (GitHub's "Update
+  with rebase"; `Store::rebase_onto`, the lander's per-file merge), instead of a merge commit: the
+  lander can't rebase a merge, so a merged-in change landed only while main stood still (on a busy
+  repo, or second in a queue batch, it was refused or ejected). Its branch moves non-fast-forward,
+  as GitHub's rebase does (pull with `--rebase`), as a `push` event. A branch of a repo a host keeps
+  updates on the host; a change already on main is a 409; the revision is made before the branch
+  moves (a crash between heals on its next push); only what it can't replay here is a 422.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2916,16 +2936,14 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-2. **A pull request's page, against GitHub's** (#2793's review): an update from the page (the files both changed are said since #2797; it needs a store
-   operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass.
+2. **A pull request's page, against GitHub's** (#2793's review): auto-land when checks pass.
 3. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a
    fork's blame in lockdown.
 4. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
    ref; a semicolon CSV is one column; the table isn't searchable or virtualized; an empty file
    edited previews a blank line removed.
-5. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
-   (exact renames only); a new file and Markdown have no preview; the editor's view switch has no
+5. **The twenty-fifth review's rest** (#2760-#2765): a new file and Markdown have no preview; the editor's view switch has no
    arrow keys; delete mode doesn't guard a typed message; opening the editor runs the folder's
    last-change scan it doesn't use.
 6. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
@@ -2954,7 +2972,6 @@ Ranked by what a person notices first. The top item is in progress.
    - A selection as long as the file keeps every one of its blocks drawn; the window's row height
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
-   - Renames with edits (under 100% similar) still read as a delete and an add.
 12. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.

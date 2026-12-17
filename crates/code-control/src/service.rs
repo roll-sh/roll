@@ -1151,6 +1151,61 @@ impl Code {
         Ok(c)
     }
 
+    /// GitHub's "Update branch" (with rebase): the change's own changesets replayed onto the default
+    /// branch's head as its next revision, each file merged 3-way as the lander merges, authors
+    /// and messages kept (`Store::rebase_onto`). Linear, so it lands as any change does. Its pushed
+    /// branch moves there too (from the head it had: a push meanwhile wins), as a `push`. A
+    /// conflict changes nothing and names its files (rebase on a machine).
+    pub async fn update_branch(&self, r: &RepoRow, caller: &Caller, c: &Change) -> Result<Change> {
+        if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
+            return Err(Error::Conflict(format!("change {} is {}", c.number, c.state.as_str())));
+        }
+        // A host's pull request takes its commits from the host, and so does a branch of a repo a
+        // host keeps (its next push there would no longer follow): update it there.
+        if c.github_pr.is_some() || c.origin.is_some() || (c.branch.is_some() && r.remote.is_some()) {
+            return Err(Error::Conflict("its branch follows the host: update it there".into()));
+        }
+        let head = self.store.resolve_or_404(&r.id, &c.head)?;
+        let main = self.head(r)?.ok_or_else(|| Error::Conflict(format!("{} has no changesets yet", r.default_branch)))?;
+        let base = match self.merge_base_with(r, &main, &head)? {
+            crate::review::MergeBase::At(b) => b,
+            crate::review::MergeBase::Unrelated => return Err(Error::Conflict(format!("it shares no history with {}", r.default_branch))),
+            crate::review::MergeBase::TooFar => return Err(Error::Conflict(format!("it's too far from {} to find where it left: rebase on a machine", r.default_branch))),
+        };
+        if base == head {
+            return Err(Error::Conflict(format!("its changes are on {} already", r.default_branch)));
+        }
+        if base == main {
+            return Err(Error::Conflict(format!("it has everything on {} already", r.default_branch)));
+        }
+        let rebased = match self.store.rebase_onto(&r.id, &head, &base, &main, &self.signature(caller, None)).await {
+            Ok(Ok(cs)) => cs,
+            Ok(Err(paths)) => {
+                let shown: Vec<&str> = paths.iter().take(20).map(String::as_str).collect();
+                let more = if paths.len() > shown.len() { format!(" and {} more", paths.len() - shown.len()) } else { String::new() };
+                return Err(Error::Conflict(format!("{} and it both changed {}{more}: rebase on a machine", r.default_branch, shown.join(", "))));
+            }
+            // What it can't replay here (a merge in it, a chain past the cap) is said; anything
+            // else (storage) is the server's.
+            Err(e) if e.to_string().contains("update it on a machine") || e.to_string().contains("changesets to replay") => return Err(Error::Unprocessable(e.to_string())),
+            Err(e) => return Err(Error::Internal(e)),
+        };
+        // The revision first: a crash before the branch moves leaves the change rebased and its
+        // branch where it was, which its next push revises again (never a branch ahead of it).
+        let c2 = self.revise_change_by(r, caller, c, &json!({ "changeset": cs_id(&rebased) }), None).await?;
+        if let Some(branch) = &c.branch {
+            let name = format!("refs/heads/{branch}");
+            if self.store.get_ref(&r.id, &name)? == Some(head) {
+                let moved = self.store.update_ref(&r.id, &name, code_store::Expect::Is(head), Some(rebased)).await.is_ok();
+                if moved {
+                    let hex = |cs: &ChangesetId| self.store.derive_git(&r.id, cs).ok().map(|(c, _)| c.hex());
+                    self.emit(&r.id, "push", json!({ "ref": name, "before": hex(&head), "after": hex(&rebased), "pusher": caller.identity(), "accepted": true, "reason": null }));
+                }
+            }
+        }
+        Ok(c2)
+    }
+
     /// Land a change on the default branch. Returns the land body; a conflict is
     /// [`Error::LandConflict`] (and the change records it). On a queue repo the change is
     /// queued instead (`status: "queued"`), unless an admin asks to `bypass` the queue.

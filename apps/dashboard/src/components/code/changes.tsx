@@ -587,7 +587,16 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             )}
             {c.state === "open" && c.queue?.state === "ejected" && c.queue.error && <EjectedNote reason={c.queue.error} output={c.queue.output ?? null} />}
             {conflict && c.state !== "landed" && <ConflictNote paths={conflict.paths} head={conflict.head} branch={r.default_branch} />}
-            {!conflict && c.state === "open" && diff && <BehindNote repo={r.full_name} head={c.head} branch={r.default_branch} diff={diff} />}
+            {!conflict && c.state === "open" && diff && (
+              <BehindNote
+                repo={r.full_name}
+                head={c.head}
+                branch={r.default_branch}
+                diff={diff}
+                // A writer brings it up to date here (a host's pull request on the host).
+                update={writer && !c.github_pr && !c.origin ? { run: () => run("update", () => codeApi.updateBranch(c.id)), busy: busy === "update", disabled: busy !== null } : undefined}
+              />
+            )}
             <ChangeAgent repo={r.full_name} number={c.number} conflict={!!conflict && c.state !== "landed" && c.state !== "closed"} />
 
             {/* The diff and the talk about it take the room; everything that decides whether it lands is one rail. */}
@@ -910,7 +919,20 @@ function ConflictNote({ paths, head, branch }: { paths: string[]; head: string; 
  * since this pull request left it, and the files both changed, where landing may conflict (roll
  * merges each file three ways: lines apart still merge).
  */
-function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; branch: string; diff: Compare }) {
+function BehindNote({
+  repo,
+  head,
+  branch,
+  diff,
+  update,
+}: {
+  repo: string;
+  head: string;
+  branch: string;
+  diff: Compare;
+  /** Update branch (GitHub's, with rebase): replayed on the default branch as the next revision. */
+  update?: { run: () => void; busy: boolean; disabled: boolean };
+}) {
   const [moved, setMoved] = useState<Compare | null>(null);
   useEffect(() => {
     setMoved(null);
@@ -955,6 +977,14 @@ function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; 
           ))}
           {both.length > 20 && <li className="font-sans text-subtle">and {both.length - 20} more</li>}
         </ul>
+      )}
+      {update && (
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button type="button" onClick={update.run} disabled={update.disabled} className={btn}>
+            {update.busy ? <span className="shimmer">Updating…</span> : "Update branch"}
+          </button>
+          <span className="text-[12px] text-subtle">replays it on {branch} as its next revision (pull with --rebase after)</span>
+        </div>
       )}
     </div>
   );

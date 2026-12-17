@@ -603,6 +603,14 @@ POST /v1/code/changes/{id}/reopen → Change     writers, people (403 `person_re
      open again at its head, checked in the write that opens it (409 when it isn't closed, landed included; a host's pull
      request, which reopens on the host; its branch gone, or moved on since it closed; another change open for its
      branch, which has its pushes now); its `change` event as a close's. Closing a closed change returns it as it is
+POST /v1/code/changes/{id}/update → Change     writers, people (403 `person_update` for a bot or an agent's token): GitHub's
+     Update branch (with rebase). The change's own changesets (its first-parent line since it left the default branch)
+     replayed onto the default branch's head, each file merged 3-way as the lander merges, authors and messages kept,
+     the caller their committer: linear, so it lands as any change does. It's the change's next revision; its pushed
+     branch moves there from the head the change had (a `push` event; a push meanwhile wins). 409 for a landed or closed
+     change, a host's pull request or a branch of a repo a host keeps (update it there), one already on the default
+     branch or with everything on it, no shared history or too far to find it, or a conflict (naming its files, at most
+     20: rebase on a machine; nothing changes); 422 for a merge in its line or more than 250 changesets to replay
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
      /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
         check of the same name, and its `skipped` passes nothing; source "runner" is refused (400).
