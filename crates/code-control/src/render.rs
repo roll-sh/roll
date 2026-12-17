@@ -368,6 +368,30 @@ pub fn web_url(url: &str) -> Option<String> {
     (ok(bare) && port_ok && ok(path) && !path.split('/').any(|p| p == "..")).then(|| format!("https://{host}/{path}"))
 }
 
+/// A repo's web page (`https://host/path`, from [`web_url`] or [`relative_url`]) at commit `sha`,
+/// in its host's own form: GitHub's and roll's `/tree/<sha>`, GitLab's `/-/tree/<sha>`,
+/// Bitbucket's `/src/<sha>/`, Gitea's and Forgejo's `/src/commit/<sha>`, Azure DevOps'
+/// `?version=GC<sha>`; none for a host it can't tell (its page is the repo's own address).
+pub fn at_commit(web: &str, sha: &str, roll_web: &str) -> Option<String> {
+    let host = web.strip_prefix("https://")?.split('/').next()?.to_ascii_lowercase();
+    let host = host.split(':').next().unwrap_or("");
+    let roll = roll_web.trim_end_matches('/');
+    let tail = if host == "github.com" || (!roll.is_empty() && web.starts_with(&format!("{roll}/"))) {
+        format!("/tree/{sha}")
+    } else if host == "gitlab.com" || host.starts_with("gitlab.") {
+        format!("/-/tree/{sha}")
+    } else if host == "bitbucket.org" {
+        format!("/src/{sha}/")
+    } else if ["codeberg.org", "gitea.com"].contains(&host) || host.starts_with("gitea.") || host.starts_with("forgejo.") {
+        format!("/src/commit/{sha}")
+    } else if host == "dev.azure.com" || host.ends_with(".visualstudio.com") {
+        format!("?version=GC{sha}")
+    } else {
+        return None;
+    };
+    Some(format!("{web}{tail}"))
+}
+
 /// A relative submodule address (`../lib`, git's: relative to the repo's own address) as the roll
 /// repo it names, `{web}/{owner}/{repo}`; anything that climbs out or isn't `owner/repo`, none.
 pub fn relative_url(url: &str, web: &str, full_name: &str) -> Option<String> {
@@ -619,6 +643,18 @@ mod tests {
             let tex = unit.repeat(4000 / unit.len());
             let _ = markdown(&format!("${tex}$"), &base());
         }
+    }
+
+    #[test]
+    fn a_submodule_links_its_commit_as_its_host_does() {
+        let at = |web: &str| at_commit(web, "abc123", "https://roll.sh");
+        assert_eq!(at("https://github.com/o/r").as_deref(), Some("https://github.com/o/r/tree/abc123"));
+        assert_eq!(at("https://roll.sh/o/r").as_deref(), Some("https://roll.sh/o/r/tree/abc123"));
+        assert_eq!(at("https://gitlab.com/g/sub/r").as_deref(), Some("https://gitlab.com/g/sub/r/-/tree/abc123"));
+        assert_eq!(at("https://bitbucket.org/o/r").as_deref(), Some("https://bitbucket.org/o/r/src/abc123/"));
+        assert_eq!(at("https://codeberg.org/o/r").as_deref(), Some("https://codeberg.org/o/r/src/commit/abc123"));
+        assert_eq!(at("https://dev.azure.com/org/p/_git/r").as_deref(), Some("https://dev.azure.com/org/p/_git/r?version=GCabc123"));
+        assert_eq!(at("https://git.example.com/o/r"), None);
     }
 
     #[test]

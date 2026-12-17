@@ -1367,6 +1367,10 @@ pub enum Envs {
         #[arg(long)]
         folder: Option<String>,
     },
+    /// What reads an environment as people (syncs, identities, hosts, shares, gateways), with the
+    /// lasting approval each was made under, or none: made before approved reveals were turned on
+    /// (its standing admins').
+    LastingAccess { slug: String },
 }
 
 #[derive(Subcommand)]
@@ -6138,6 +6142,22 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             json!({ "deleted": [folder] })
         }
         Envs::Unprotect { slug, folder: None } => c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(json!({ "protected": false }))).await?,
+        Envs::LastingAccess { slug } => {
+            let v = c.call(Method::GET, &format!("{}/lasting-access", c.env(&slug)), None).await?;
+            if !json_out {
+                let rows = v.as_array().map(Vec::as_slice).unwrap_or_default();
+                if rows.is_empty() {
+                    println!("Nothing reads {slug} as a person");
+                }
+                for r in rows {
+                    let approval = r["approval"].as_str().map_or_else(|| "no approval (made before)".to_string(), |a| format!("approved {a}"));
+                    let stopped = if r["active"] == false { "  (stopped)" } else { "" };
+                    println!("{:<9} {:<22} {:<20} {:>8}  {:<28} {}{stopped}", s(&r["lasting"]["registration"]), s(&r["id"]), s(&r["maker"]), ago(r["made_at"].as_i64().unwrap_or(0)), approval, s(&r["what"]));
+                }
+                return Ok(());
+            }
+            v
+        }
     };
     if json_out {
         println!("{}", serde_json::to_string_pretty(&v)?);

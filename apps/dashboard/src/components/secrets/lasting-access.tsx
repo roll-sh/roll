@@ -1,0 +1,117 @@
+import { ChevronRight, Fingerprint, Globe, Network, Send, Share2, type LucideIcon } from "lucide-react";
+import { useState } from "react";
+import { SecretsError, type Environment, type LastingAccess } from "@/lib/secrets-api";
+import { actorLabel } from "@/lib/secrets-people";
+import { confirmAction } from "@/components/confirm-dialog";
+import { usePeople } from "./people";
+import { useSecrets } from "./secrets-page";
+import { ago, ErrorNote, errorText, ghost, useLoad } from "./ui";
+
+const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe };
+
+/**
+ * "Reads as people" (docs/secrets.md, "Reviewing lasting access"): what reads a protected
+ * environment later as the person who made it, with the lasting approval each was made under or
+ * none (made before approved reveals were turned on). Its standing admins see it, under the
+ * environment's switches; a row is acted on through its registration's own route.
+ */
+export function LastingAccessList({ env }: { env: Environment }) {
+  const { api } = useSecrets();
+  // 404: not a standing admin here, so nothing to show.
+  const list = useLoad(() => api.lastingAccess(env.slug).catch((e) => (e instanceof SecretsError && e.status === 404 ? null : Promise.reject(e))), [api, env.slug]);
+  const [open, setOpen] = useState(false);
+  const rows = list.data;
+  if (!rows?.length) return list.error ? <ErrorNote error={list.error} className="mt-2 ml-12" /> : null;
+  const before = rows.filter((r) => !r.approval).length;
+  return (
+    <div className="mt-2 pl-12">
+      <button type="button" className={ghost} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        <ChevronRight className={`size-3.5 transition-transform duration-150 ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
+        Reads as people
+        <span className="font-mono text-subtle">{rows.length}</span>
+        {before > 0 && <span className="text-subtle">· {before} without an approval</span>}
+      </button>
+      {open && (
+        <ul className="rise mt-1 divide-y divide-line rounded-lg border border-line">
+          {rows.map((r) => (
+            <Row key={`${r.lasting.registration}:${r.id}`} env={env} row={r} onDone={list.reload} />
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; onDone: () => void }) {
+  const { api } = useSecrets();
+  const { dir, me } = usePeople();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const who = actorLabel(r.person, dir, me);
+  const Icon = ICONS[r.lasting.registration];
+  const path = r.lasting.paths[0] ?? "/";
+  const action = ((): { label: string; ask: string; run: () => Promise<unknown> } | null => {
+    switch (r.lasting.registration) {
+      case "sync":
+        return r.active ? { label: "Pause", ask: `Pause this ${r.lasting.name} sync? Resuming it asks for a lasting approval here.`, run: () => api.setSyncPaused(r.id, true) } : null;
+      case "identity":
+        return r.active ? { label: "Disable", ask: `Disable workload identity ${r.lasting.name}? Its live tokens are revoked.`, run: () => api.setIdentityDisabled(r.id, true) } : null;
+      case "hosts":
+        return { label: "Unbind", ask: `Unbind ${r.lasting.name} from its hosts? Its placeholders stop working at their next use.`, run: () => api.clearHosts(env.slug, r.lasting.name, path) };
+      case "export":
+        return {
+          label: "Unshare",
+          ask: `Stop sharing ${env.slug}:${path} with ${r.lasting.to}?`,
+          run: async () => {
+            const now = await api.exports(env.slug, path);
+            await api.setExports(
+              env.slug,
+              path,
+              now.map((x) => x.project).filter((p) => p !== r.lasting.to),
+            );
+          },
+        };
+      case "gateway":
+        return { label: "Remove", ask: `Remove gateway ${r.lasting.name}? Its link closes and its token is revoked.`, run: () => api.deleteGateway(r.id) };
+      default:
+        return null;
+    }
+  })();
+  const act = async () => {
+    if (!action || !(await confirmAction(action.ask, { action: action.label }))) return;
+    setBusy(true);
+    action.run().then(
+      () => (setError(null), setBusy(false), onDone()),
+      (e) => (setError(errorText(e)), setBusy(false)),
+    );
+  };
+  return (
+    <li className="px-3 py-2">
+      <div className="flex items-start gap-2.5">
+        <Icon className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.5} aria-hidden />
+        <div className="min-w-0 flex-1 leading-snug">
+          <div className={`text-[12.5px] ${r.active ? "" : "text-muted"}`}>
+            {r.what}
+            {!r.active && <span className="text-subtle"> (stopped)</span>}
+          </div>
+          <div className="text-[11.5px] text-subtle">
+            <span title={r.maker === r.person ? who.title : `${who.title} · made with ${r.maker}`}>{who.text}</span> · {ago(r.made_at)} ·{" "}
+            {r.approval ? (
+              <span title="The lasting approval it was made under">
+                approved, <span className="font-mono">{r.approval}</span>
+              </span>
+            ) : (
+              <span title="Made before approved reveals were turned on here, or while they were off: no one approved it">no approval</span>
+            )}
+          </div>
+        </div>
+        {action && (
+          <button type="button" className={ghost} disabled={busy} onClick={act}>
+            {action.label}
+          </button>
+        )}
+      </div>
+      <ErrorNote error={error} className="mt-1.5" />
+    </li>
+  );
+}
