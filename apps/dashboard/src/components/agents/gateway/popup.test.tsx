@@ -157,11 +157,17 @@ describe("the gateway's popup", () => {
     await waitFor(() => expect(api.revokeKey).toHaveBeenCalledWith("acme", "gwc_ci"));
   });
 
-  it("shares only a one-time link, with the manager's limits, then revokes it from the guest list", async () => {
+  it("shares a one-time link, cancels it and adjusts a claimed guest's own limits", async () => {
     const user = userEvent.setup();
     const link = { name: "Alex", id: "gwl_1", expires_at: Date.now() + DAY };
-    const call = vi.fn(async (method: string) => method === "GET" ? [] : method === "POST" ? { token: TOKEN, link } : null);
-    const { api } = setup({ get: async () => ({ ...PLAN, public: undefined }), guestLinks: createGatewayApi(call).guestLinks });
+    const claimed = { ...link, name: "CI", id: "gwl_2", client_id: "gwc_ci" };
+    let pending = false;
+    const call = vi.fn(async (method: string) => {
+      if (method === "GET") return pending ? [link, claimed] : [claimed];
+      pending = method === "POST";
+      return pending ? { token: TOKEN, link } : null;
+    });
+    const { api, h } = setup({ get: async () => ({ ...PLAN, public: pending ? PLAN.public : undefined }), guestLinks: createGatewayApi(call).guestLinks });
     const dialog = await open("Connect");
     await user.click(within(dialog).getByRole("button", { name: "Guest links" }));
     await user.click(within(dialog).getByRole("button", { name: "Create link" }));
@@ -184,6 +190,15 @@ describe("the gateway's popup", () => {
     await user.click(within(dialog).getByRole("button", { name: "Revoke access for Alex" }));
     await waitFor(() => expect(call).toHaveBeenCalledWith("DELETE", "/v1/code/agents/acme/gateway/links/gwl_1"));
     expect(within(dialog).queryByText("Alex")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Limits for CI" }));
+    const edit = await screen.findByRole("dialog", { name: "CI" });
+    const budget = within(edit).getByLabelText("Tokens a day");
+    await user.clear(budget);
+    await user.type(budget, "50,000");
+    await user.click(within(edit).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(h.command).toHaveBeenCalledWith(HOST.id, expect.any(String), {
+      type: "gateway.client.limits", client: "gwc_ci", limits: { models: ["claude-*"], daily_tokens: 50000 },
+    }));
   });
 });
 

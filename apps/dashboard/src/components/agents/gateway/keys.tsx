@@ -46,25 +46,47 @@ function colourOf(key: string): IdentityColor {
 
 const initial = (name: string) => (name.match(/[A-Za-z0-9]/)?.[0] ?? "?").toUpperCase();
 
-export function ConnectPane({ view, onGuests }: { view: GatewayView; onGuests: () => void }) {
-  const { services, owner } = useAgents();
-  const plan = view.plan!;
-  const pub = plan.public;
-  const keys = (view.info?.clients ?? []).filter((c) => c.public).sort((a, b) => a.created_at - b.created_at);
+/** Connect shows usage in the list. Guest access only asks for it when a guest's limits open. */
+export function useKeyDetails(view: GatewayView, showUsageInList = false) {
+  const [client, setClient] = useState<GatewayClient | null>(null);
+  const [open, setOpen] = useState(false);
   const to = useMemo(() => Math.ceil(Date.now() / DAY) * DAY, []);
-  const week = useUsage(view, to - 7 * DAY, to, "client", "day");
+  const week = useUsage(showUsageInList || client ? view : null, to - 7 * DAY, to, "client", "day");
   const used = useMemo(() => {
     const m = new Map<string, number>();
     for (const r of week.report?.rows ?? []) m.set(r.key, (m.get(r.key) ?? 0) + r.input_tokens + r.output_tokens + r.cache_read_tokens + r.cache_write_tokens);
     return m;
   }, [week.report]);
   const seen = new Map((view.status?.clients_seen ?? []).map((s) => [s.client, s.at]));
+  const openLimits = (c: GatewayClient) => {
+    setClient(c);
+    setOpen(true);
+  };
+  const limitsDialog = client && (
+    <LimitsDialog
+      key={client.id}
+      open={open}
+      client={client}
+      view={view}
+      tokens={week.report ? used.get(client.id) ?? 0 : undefined}
+      last={seen.get(client.id)}
+      onClose={() => setOpen(false)}
+      onExited={() => setClient(null)}
+    />
+  );
+  return { used, seen, openLimits, limitsDialog };
+}
+
+export function ConnectPane({ view, onGuests }: { view: GatewayView; onGuests: () => void }) {
+  const { services, owner } = useAgents();
+  const plan = view.plan!;
+  const pub = plan.public;
+  const keys = (view.info?.clients ?? []).filter((c) => c.public).sort((a, b) => a.created_at - b.created_at);
+  const { used, seen, openLimits, limitsDialog } = useKeyDetails(view, true);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [making, setMaking] = useState<{ n: number; open: boolean }>({ n: 0, open: false });
-  const [limits, setLimits] = useState<GatewayClient | null>(null);
-  const [limitsOpen, setLimitsOpen] = useState(false);
   const url = pub?.url;
 
   const setPublic = async (on: boolean) => {
@@ -98,11 +120,6 @@ export function ConnectPane({ view, onGuests }: { view: GatewayView; onGuests: (
       setProblem(message(e));
     }
   };
-  const openLimits = (c: GatewayClient) => {
-    setLimits(c);
-    setLimitsOpen(true);
-  };
-
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start gap-x-6 gap-y-3">
@@ -173,7 +190,7 @@ export function ConnectPane({ view, onGuests }: { view: GatewayView; onGuests: (
       )}
       <p className="text-[12px] text-subtle">{note ?? "Tokens are this week's. Click a row for its usage and limits."}</p>
       <NewKeyDialog key={making.n} open={making.open} onClose={() => setMaking((m) => ({ ...m, open: false }))} url={url} make={(k) => services!.gateway!.newKey(owner, k)} />
-      {limits && <LimitsDialog key={limits.id} open={limitsOpen} client={limits} view={view} tokens={used.get(limits.id) ?? 0} last={seen.get(limits.id)} onClose={() => setLimitsOpen(false)} onExited={() => setLimits(null)} />}
+      {limitsDialog}
     </div>
   );
 }
@@ -373,7 +390,7 @@ export function useLimitFields(l: KeyLimits) {
 }
 
 /** A key's usage this week and its limits: models, an end date, tokens a day. */
-function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: { open: boolean; client: GatewayClient; view: GatewayView; tokens: number; last?: number; onClose: () => void; onExited: () => void }) {
+function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: { open: boolean; client: GatewayClient; view: GatewayView; tokens?: number; last?: number; onClose: () => void; onExited: () => void }) {
   const [name, setName] = useState(client.name);
   const limits = useLimitFields(client.limits ?? {});
   const [busy, setBusy] = useState(false);
@@ -400,7 +417,7 @@ function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: {
       onExited={onExited}
       busy={busy}
       title={client.name}
-      lead={`This week: ${tokens ? `${compact(tokens)} tokens` : "no requests"} · last used ${last ? ago(last) : "never"}${client.last4 ? ` · key …${client.last4}` : ""}`}
+      lead={[tokens !== undefined && `${compact(tokens)} tokens this week`, `Last used ${last ? ago(last) : "never"}`, client.last4 && `key …${client.last4}`].filter(Boolean).join(" · ")}
       footer={
         <>
           <button type="button" onClick={onClose} className={textBtn}>

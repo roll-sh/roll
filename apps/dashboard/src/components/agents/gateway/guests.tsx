@@ -7,9 +7,8 @@ import { copySecret } from "@/lib/clipboard";
 import { guestLink } from "@/lib/gateway-connect";
 import { Dialog } from "../ui/dialog";
 import { useAgents } from "../use-agents";
-import { limitsWords, useLimitFields } from "./keys";
+import { limitsWords, useKeyDetails, useLimitFields } from "./keys";
 import type { GatewayView } from "./popup";
-import { setGatewayTab } from "./popup-state";
 import { Labeled, message, primaryBtn, Problem, smallBtn, textBtn, usePoll, useVisible } from "./shared";
 
 const when = (at: number) => new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -25,6 +24,7 @@ function Guests({ api, owner, view }: { api: GatewayLinksApi; owner: string; vie
   const [problem, setProblem] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<string | null>(null);
   const [dialog, setDialog] = useState({ n: 0, open: false });
+  const { openLimits, limitsDialog } = useKeyDetails(view);
   const panel = useRef<HTMLElement>(null);
   const revision = useRef(0);
   const reload = async () => {
@@ -39,7 +39,7 @@ function Guests({ api, owner, view }: { api: GatewayLinksApi; owner: string; vie
       if (read === revision.current) setProblem(message(e));
     }
   };
-  usePoll(useVisible(panel), 15_000, reload);
+  usePoll(useVisible(panel), links.some((l) => !l.client_id) ? 4_000 : 15_000, reload);
   const revoke = async (link: GatewayLink, name: string) => {
     const question = link.client_id ? `Revoke ${name}’s gateway key? Their next request will be refused.` : `Revoke ${name}’s link? If they just claimed it, their key will stop working too.`;
     if (!(await confirmAction(question, { action: "Revoke", keep: "Keep it" }))) return;
@@ -84,6 +84,11 @@ function Guests({ api, owner, view }: { api: GatewayLinksApi; owner: string; vie
                   <span className="block truncate text-[13px]">{name}</span>
                   <span className="block text-[12px] break-words text-subtle">{status}</span>
                 </span>
+                {client && (
+                  <button type="button" className={smallBtn} onClick={() => openLimits(client)} aria-label={`Limits for ${name}`}>
+                    Limits
+                  </button>
+                )}
                 <button type="button" disabled={!!revoking} className={`${textBtn} hover:text-danger`} onClick={() => void revoke(link, name)} aria-label={`Revoke access for ${name}`}>
                   {revoking === link.id ? "Revoking…" : "Revoke"}
                 </button>
@@ -92,11 +97,7 @@ function Guests({ api, owner, view }: { api: GatewayLinksApi; owner: string; vie
           })}
         </ul>
       )}
-      {links.some((l) => l.client_id) && (
-        <button type="button" className="text-[12px] text-accent hover:underline" onClick={() => setGatewayTab("connect")}>
-          View key usage and limits
-        </button>
-      )}
+      {limitsDialog}
       {links.length > 0 && !plan.public?.on && <p className="text-[12px] text-muted">Guest access is paused while the public address is off.</p>}
       {problem && <Problem>{problem}</Problem>}
       <GuestDialog

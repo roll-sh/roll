@@ -205,7 +205,7 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
             <NoGateway onSetup={() => one.start()} />
           ) : ROWS[tab] ? (
             <div className="px-1 pb-4 sm:px-3">
-              {tab === "machines" && <GuestAccess key={owner} view={view} />}
+              {tab === "machines" && <GuestAccess view={view} />}
               <GatewayRows g={g} onSetup={() => one.start(plan.host || undefined)} parts={ROWS[tab]} />
               {tab === "machines" && <MemberLimits view={view} />}
               {tab === "machines" && keys > 0 && (

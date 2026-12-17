@@ -549,8 +549,8 @@ Copy the link before closing the dialog and send it privately. **The first perso
 the key.** Anyone with the link can do that. Opening it or loading an email preview doesn't use it.
 The guest chooses **Get my key**, saves their key and the gateway URL, and can run `roll connect`
 to set up their tools. They need no roll account and get no access to the team or its projects.
-Use **Revoke** on the guest's row to cancel a pending link or stop a claimed key. **Connect**
-shows each key's usage and lets a manager change its limits.
+Use **Revoke** on the guest's row to cancel a pending link or stop a claimed key. After the guest
+claims it, **Limits** on that row shows the key's usage and lets a manager change its limits.
 
 - A link lasts 24 hours or until the key's earlier end date. Claiming it spends it. The key
   has its own end date and can keep working after the claim deadline. The initial limits are a
