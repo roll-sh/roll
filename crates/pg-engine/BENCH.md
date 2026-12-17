@@ -12189,6 +12189,89 @@ ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
 
+## A bitmap recheck's rows made of some columns, cand/a356-27 (2026-12-17, agent 356)
+
+HANDOFF "A bitmap recheck's rows made of the columns the scan and its quals read". Plain dist: **h33**
+origin's `b144de8c15` against **r66** the candidate on it (`e4405a9e8f`), gate2 g44; and, for q05 / q08
+and the bulk script, **h35** origin's `cc2c4b2306` against **r68** the candidate replayed on it
+(`a3928375bf`, the same code). User instructions throughout; 4 to 7 foreign cores on the lanes. Every
+run's lane window checked against the batch trains' (none ran during one).
+
+**The 22** (g44, `tpch/pair.sh`, two alternating pairs; result hashes equal; G, sum of the means):
+
+| | h33 | r66 | change |
+|---|---|---|---|
+| format 4 | 65.106 | 65.114 | +0.012% |
+| format 5 | 57.472 | 57.428 | -0.078% |
+
+Format 4: q05 +0.02%, q11 -0.31% (h33's own runs 482.5 / 478.1 M), the rest within ±0.15%. Format 5:
+**q05 -1.44%** (1,800.8 / 1,800.6 -> 1,775.0 / 1,774.8 M), **q08 -2.65%** (985.6 / 985.0 -> 959.6 /
+958.9 M), q11 -0.52%, q13 +0.39% (r66's runs 3,397 / 3,425 M, h33's 3,394 / 3,403 M), the rest within
+±0.15%.
+
+**On the later origin** (h35 / r68, `pair.sh` with `QS='q05 q08'`, both orders; M):
+
+| | h35 | r68 | change |
+|---|---|---|---|
+| q05, format 4 | 1,779.0 / 1,779.9 | 1,778.7 / 1,779.6 | -0.01% |
+| q08, format 4 | 1,013.3 / 1,013.2 | 1,012.9 / 1,012.8 | -0.04% |
+| q05, format 5 | 1,800.7 / 1,802.2 | 1,775.0 / 1,775.2 | **-1.46%** |
+| q08, format 5 | 983.9 / 985.5 | 959.7 / 959.2 | **-2.57%** |
+
+**Format 4 against format 5 on r66** (g44's `ft`, one run each): the 22 -11.83% (65.116 -> 57.413 G);
+**q05 -0.17%** (was +1.14% on r65); worse with format 5: q14 +0.43%, q16 +0.42%.
+
+**q05's call graphs** (`tpch/profcg4.sh`: LBR, `-c 4000003`, 10 runs; inclusive share of the query):
+
+| | format 4 (r65) | format 5 (r65) | format 5 (r66) |
+|---|---|---|---|
+| `HashJoinNode::build` | 19.12% | 20.58% | 19.24% |
+| `bitmap_keys` | 9.61% | 10.44% | 8.98% |
+| the fetch: `get_sorted_snap` / `get_sorted_snap_cols` | 3.35% | 4.26% | 2.93% |
+| `point::make_col_rows` | | 2.51% | 1.14% |
+
+**q13's +0.39% is layout:** its plan runs no bitmap scan (EXPLAIN with workers off: a hash right join of a
+seq scan on orders and an index-only scan on customer_pkey). `nm -S` of h33 against r66: of 43,205
+symbols only `ScanNode::begin` (23,695 -> 24,000 bytes: `run_bitmap` inlined there) and `bitmap_keys`
+(26,885 -> 27,256) change size; new: `recheck_cols`, `RECHECK_COLS`. `begin` runs once per scan.
+
+**Reads** (g44, 8 clients, instructions a read, format 4): point 43,102 / 41,310 -> 42,705 / 41,301
+(-0.48%), range 100 rows -0.03%, range 1,000 rows +0.05%.
+
+**The bulk script** (g46b on h35 / r68, `bench/pair.sh` and `bulkx.sh`, both orders; user instructions,
+G): every step within ±0.4% in both formats. The largest: CREATE INDEX +0.36% (format 4: 2.935 / 2.920 ->
+2.933 / 2.943) and +0.37% (format 5), within that cell's own spread (h35's runs differ by 0.5%; the same
+cell read -0.82% for `cand/a356-26`, which doesn't touch it either); UPDATE +0.24% (format 5) and -0.11%
+(format 4).
+
+**TPC-B-like** (agent 333's split measure, h33 r66 r66 h33; user instructions a transaction):
+
+| | h33 | r66 |
+|---|---|---|
+| format 4, 8 clients | 270,757 / 275,152 | 274,943 / 273,581 |
+| format 4, 32 clients | 279,886 / 269,883 | 274,783 / 275,158 |
+| format 5, 8 clients | 272,040 / 273,267 | 265,238 / 271,691 |
+| format 5, 32 clients | 274,927 / 275,654 | 270,700 / 276,069 |
+
+Format 4 +0.48% / +0.03%, format 5 -1.54% / -0.69%: within the plan mix's spread (r66's format 4 pair at
+8 clients with 10.4k / 10.7k autovacuum `born` against h33's 6.3k / 6.7k). The candidate isn't on
+TPC-B's path.
+
+**Correctness:**
+- `parallel_scan::bitmap_rechecks_over_column_blocks_match` and golden `a356_bitmap_recheck_cols`
+  (PostgreSQL 18.6) with the switch off and on, on every form: a852e340d8, e4405a9e8f (t65), 698b98ab42
+  (t67), a3928375bf (t68).
+- Mutants (`~/.cache/a356/t66.sh`, switch on):
+  - (a) the scan's columns dropped from the mask: fails both (on e4405a9e8f, 698b98ab42 and
+    a3928375bf);
+  - (b) the quals' columns dropped and (c) `!s.with_key` dropped: equivalent (HANDOFF says why).
+- quick-check `qc45` on 9b5a799c18:
+  - switch off, in two passes: 179 tests; regress 51,148 / 51,150 units match, 0 newly differing;
+    iso 1,647 / 1,648; dump 14,609 / 0; then checked;
+  - switch on, in three: 564 tests in 26 binaries; checked, both debug checks run over parallel_scan
+    and the golden suite; crash seeds 1-3 x 2 rounds and the power cuts;
+  - the column-block crash tests: rc=0.
+
 ## A bare count over a modelled heap's displaced rows, cand/a356-26 (2026-12-16, agent 356)
 
 HANDOFF "A bare count over a modelled heap's displaced rows counts them where they lie". Plain dist:

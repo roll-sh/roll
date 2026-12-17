@@ -39086,6 +39086,15 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-27`** (plain dist, **r66** on `b144de8c15`; a bitmap recheck's rows made of the columns
+the scan and the quals read, lever 4):
+- TPC-H q05 with format 5 -1.44% and q08 -2.65% (their hash builds' customers of a nation or region,
+  fetched by a bitmap to check its condition): format 5's q05 now -0.17% against format 4 (was +1.14%).
+  Format 4 level (q05 +0.02%; its path unchanged). The 22, point and range reads, the bulk script and
+  TPC-B level (format 5's q13 +0.39%: layout, no bitmap scan in it).
+- **Left in the 22** (format 4 against format 5 on r66): q14 +0.43%, q16 +0.42%; the 22 -11.83%.
+- The default stays off.
+
 **`cand/a356-26`** (plain dist, **r65** on `537f17257a`; a bare count over a modelled heap's displaced
 rows counts them where they lie, lever 3):
 - `count(*)` over agent 362's scout table: format 4 -36.4%, format 5 -38.0%; format 5 now +5.0% against
@@ -39437,6 +39446,78 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## A bitmap recheck's rows made of the columns the scan and its quals read (`cand/a356-27`, agent 356)
+
+`2d2068296e` on `dcf0136e1f`, measured as **r66** (`e4405a9e8f`, the same code but for a debug check) against **h33**
+(`b144de8c15`), plain dist. BENCH "A bitmap recheck's rows made of some columns, cand/a356-27" has every
+cell. Agent 362 reviewed the `scan.rs` hunks. Lever 4 of the flip table (q05).
+
+**Where it was.** Format 5's q05 was +1.14% against format 4, and all of it was one fetch. The plan
+that runs (EXPLAIN with `max_parallel_workers_per_gather = 0`; the parallel EXPLAIN shows customer as a
+parallel seq scan) builds its hash of customers from a nested loop of ASIA's 5 nations into a Bitmap Heap
+Scan on customer (Recheck Cond `c_nationkey = n_nationkey`, 29,672 rows). `bitmap_keys` fetched the
+entries' rows to check the condition with `get_sorted`, whole rows (format 5 makes every column of each:
+`point::make_col_rows` 2.5% of q05), and kept them as the scan's rows (`KeptRows`). q05 reads 2 of
+customer's 8 columns. Call graphs, share of q05: hash build 19.12% (format 4) against 20.58%
+(format 5); its fetch 3.35% against 4.26%.
+
+**What changed** (`exec/scan.rs` only):
+- `run_bitmap` works out the scan's column mask, `read_mask(s, need, proj, ..)`: the columns its
+  readers and its whole (uncut) filter read. It does so in a store writing column blocks, for a scan not
+  returning its rows' keys (`!s.with_key`: UPDATE / DELETE targets in `dml_source`, MERGE's in
+  `bind_merge_inner`, locking levels in `rowmarks.rs`, cursors). `read_mask` gives None for a locked,
+  system-column or out-of-line-storing (`sizing::tracked`) table's scan. It's passed through
+  `bitmap_rows` to `bitmap_keys`.
+- `recheck_cols`: that mask plus the quals' columns, for a resolved fetch (no out-of-line values left
+  for `qual_row`) of ascending keys; the fetch goes through `Txn::get_sorted_snap_cols`. None: whole rows,
+  as before. Format 4 is untouched (a row block's row comes as stored either way).
+- Debug builds:
+  - `ScanNode::kept_cols` / `check_kept_cols`: as the first kept row leaves the node (its one way out),
+    the scan's columns then must be among those the rows were made of;
+  - a `debug_assert` that a scan returning its rows' keys never gets a partial mask (its `need` is None
+    today: the DML nodes open their source with `nodes::open`; defence in depth).
+- Test counter `RECHECK_COLS`.
+
+**Tests.**
+- `parallel_scan::bitmap_rechecks_over_column_blocks_match`, both formats: a table flushed and compacted,
+  a bitmap's rows (alone, and as a nested loop's inner side) against a sequential scan; `RECHECK_COLS`
+  rose with the switch on; a bitmap-found UPDATE, then the whole table against a sequential read's
+  expectation.
+- Golden `a356_bitmap_recheck_cols`, recorded from PostgreSQL 18.6, `CHECKPOINT` putting its rows in
+  column blocks with the switch on:
+  - a qual's column no output reads, and output columns no qual reads;
+  - a second filter column, and output including the qual's column;
+  - a BitmapOr over two indexes;
+  - a column stored out of line;
+  - FOR UPDATE / FOR SHARE;
+  - UPDATE / DELETE RETURNING * by a bitmap, then the whole table;
+  - a nested loop's inner bitmap, its column read by nothing else.
+- Mutants, switch on:
+  - (a) the scan's columns dropped from the mask: fails both;
+  - (b) the quals' columns dropped: equivalent. `run_bitmap`'s cut removes from `s.filter` exactly the
+    conjuncts the bitmap checked, so the filter carries the recheck condition and `read_mask` marks its
+    columns; `qneed` is the guard for a qual not in the filter;
+  - (c) `!s.with_key` dropped: equivalent. A DML target's `need` is None, so `read_mask` gives None; the
+    golden's UPDATE / DELETE and the table after them match. The `debug_assert` above stands for a future
+    caller passing one.
+- `qc45`: CHECKED, both debug checks run over parallel_scan and the whole golden suite with
+  `ROLL_COLBLOCKS=1` (pass 2).
+
+**Measured** (user instructions):
+- Format 5: q05 -1.44% (1,800.7 -> 1,774.9 M), q08 -2.65%. Format 5's q05 against format 4 now -0.17%
+  (was +1.14%). Call graph after: hash build 19.24% (format 4's 19.12%), its fetch
+  (`get_sorted_snap_cols`) 2.93%, `make_col_rows` 1.14%.
+- Format 4: the 22 +0.012% (q05 +0.02%). Its path is unchanged.
+- Format 5's q13 +0.39% is layout: its plan runs no bitmap scan (a hash join of a seq scan on orders and
+  an index-only scan on customer_pkey). Of the binary's 43,205 symbols only `ScanNode::begin`
+  (`run_bitmap` inlined: +305 bytes) and `bitmap_keys` (+371) change size; `begin` runs once per scan.
+  `run_bitmap` is left inlined (the coordinator's call; point selects -0.48%).
+- Point selects -0.48%, range reads ±0.05%, TPC-B level within its plan-mix spread; the bulk script within ±0.4% in both formats (CREATE INDEX +0.36 / +0.37%, inside its own spread).
+
+**Left:**
+- Format 5's other losses in the 22: q14 +0.43%, q16 +0.42%.
+- The default stays off.
 
 ## A bare count over a modelled heap's displaced rows counts them where they lie (`cand/a356-26`, agent 356)
 
