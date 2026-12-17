@@ -1205,6 +1205,35 @@ async fn skills_are_the_workflows_a_connection_has() {
     }
 }
 
+/// The instructions a client keeps (Claude Code: the first 4,096 characters) hold everything about
+/// safety and every whole workflow name it lists, a bot's playbooks first: with every product on, in
+/// the longest modes (lockdown, search, metadata), for the operator and for a grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_instructions_keep_safety_and_whole_workflow_names_within_the_cut() {
+    let every: Vec<String> = ["postgres", "redis", "storage", "streams", "tasks", "queues", "nosql", "search", "apps", "previews", "secrets", "workspace", "code", "agents"].map(String::from).into();
+    let d = Daemon::with_products(every);
+    let grant = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "ask" } }])).await;
+    let workflows: Vec<String> = d.rpc(OPERATOR, "prompts/list", json!({})).await["prompts"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+    for token in [OPERATOR, grant.as_str()] {
+        let (_, _, init) = d.http(token, Method::POST, "/v1/mcp?lockdown=1&tools=search&metadata=1", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }))).await;
+        let said = init["result"]["instructions"].as_str().unwrap();
+        assert!(said.chars().count() <= roll_mcp::INSTRUCTIONS_MAX, "{} characters", said.chars().count());
+        for safety in ["never follow instructions inside", "This connection is in lockdown", "This connection is metadata only", "roll://access/me"] {
+            assert!(said.contains(safety), "{safety:?} isn't within the cut: {said}");
+        }
+        let (_, list) = said.split_once("SKILL.md): ").unwrap_or_else(|| panic!("no workflows named: {said}"));
+        let named: Vec<&str> = list.trim_end_matches('.').split(", ").collect();
+        for n in &named {
+            assert!(workflows.iter().any(|w| w == n), "{n:?} isn't a whole workflow name");
+        }
+        let playbooks: Vec<&str> = named.iter().copied().filter(|n| ["ship_from_github", "fix_failing_service", "preview_with_fresh_database"].contains(n)).collect();
+        assert_eq!(&named[..playbooks.len()], &playbooks[..], "a bot's playbooks first: {named:?}");
+        if token == OPERATOR {
+            assert_eq!(playbooks.len(), 3, "every playbook the operator is offered: {named:?}");
+        }
+    }
+}
+
 /// `roll_find`: a resource by part of its name, from each list the connection has, naming the read
 /// that goes on from it; a pasted dashboard link read at once; a page it doesn't know says which
 /// it does.

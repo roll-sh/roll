@@ -1459,7 +1459,7 @@ async fn roll_connect_sets_up_the_tools_it_finds_and_undoes_it() {
 /// A bot follows a playbook end to end (docs/code/bots.md §7.8, "Playbooks"): asked to deploy a
 /// repo with Postgres and Redis, its turn reads `ship_from_github` from its `platform` server and
 /// makes the project, the databases, the service linked to both (roll writes the connection
-/// strings; the bot never sees one), links again and redeploys, each step done or a card waiting on
+/// strings into it from the links), links again and redeploys, each step done or a card waiting on
 /// the person, and reports. It needs a rolld with every product on (`pnpm dev:rolld`), named by
 /// `ROLL_JOURNEY_API` with its operator token in `ROLL_JOURNEY_TOKEN`: this file's relay is roll
 /// code's alone. Postgres is still being built: `ROLL_JOURNEY_POSTGRES=1` adds its step where that

@@ -3327,7 +3327,7 @@ mod tests {
                 let argument = all().iter().any(|t| t.params.iter().any(|p| p.name == w));
                 // Another branch's tool a workflow names ahead of it (prompts::PENDING, held by
                 // `every_tool_a_workflow_names_exists`).
-                let pending = crate::prompts::PENDING.iter().any(|(n, _)| *n == w);
+                let pending = crate::prompts::PENDING.iter().any(|(n, ..)| *n == w);
                 if looks && !argument && !pending && !names.iter().any(|n| n == w) && !not_tools.contains(&w) {
                     dangling.push(format!("{whose}: {w}"));
                 }

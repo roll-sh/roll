@@ -1904,22 +1904,41 @@ listed in `skipped`, never cut silently.
 **Playbooks** (decided 2026-12-17). A bot that can reach the whole platform still has to know how
 to do a whole job without its person: deploy a GitHub repo with Postgres and Redis, fix a failing
 service on staging, make a preview on a fresh database branch, feed a search index from Postgres,
-keep something in the person's own profile. Those are roll's workflows (`crates/roll-mcp/src/prompts.rs`),
-one source that is at once an MCP prompt, an Agent Skill (`skill://roll/<name>/SKILL.md`) and a
-`roll_find_tools` workflow. Each is short imperative steps naming the exact tool, saying what asks
-the person (a card in the bot's chat, reported as waiting, never asked twice) and what to report:
-once, at the end, since the dashboard shows what the bot makes live (no polling or re-listing to
-show progress). Postgres is still being built: a playbook that uses it says to tell the person it
-isn't available here yet and carry on, and the deploy playbook is offered without it.
+ask for something to be kept in the person's own profile. Those are roll's workflows
+(`crates/roll-mcp/src/prompts.rs`, `PLAYBOOKS`), one source that is at once an MCP prompt, an Agent
+Skill (`skill://roll/<name>/SKILL.md`) and a `roll_find_tools` workflow. Each is short imperative
+steps naming the exact tool, saying what asks the person (a card in the bot's chat, reported as
+waiting, never asked twice) and what to report: once, at the end, since the dashboard shows what
+the bot makes live (no polling or re-listing to show progress). Their rules:
+- **Credentials.** A create answers connection strings to a grant that may reveal them, and the
+  turn's work log keeps tool answers, so a playbook says never to repeat, keep or pass one on, and
+  to name each resource by id; a service gets its connection strings from links, which roll writes
+  into it. (Redacting those fields from a bot turn's answers at the gate is the platform grant's
+  to do.)
+- **Production.** `fix_failing_service` never targets `env=production`. An environment without
+  data of its own (`data` isn't `"branch"`) runs on production's databases, so a rollback or deploy
+  there is a production change: proposed, not done. Per-environment settings go through
+  `apps_set_environment` (`run`); `apps_update_service` changes every environment, so it's
+  proposed too.
+- **Someone else's.** An existing preview may be a teammate's: it's branched again only when the
+  turn made it or the person asked for fresh data; otherwise the bot asks.
+- **Postgres** is still being built. It's unavailable only when its tool isn't listed or the
+  refusal says roll postgres is off on this node: then the bot says so and carries on. "Not
+  allowed", `approval_pending` or a timeout is a card or an error, never "unavailable". An app that
+  needs a database stops before its service is made, since a repo service deploys to production
+  at once.
+- **The person's profile.** A save is a request the person confirms; the bot reports it as
+  waiting for them.
 
 - **How they reach a turn.** Not through the turn's prompt: they're served by roll's platform MCP
   server (`/v1/mcp`), which a turn holds as its `platform` server (the platform grant). A provider
   CLI never invokes an MCP prompt, so the server says, in its `initialize` instructions, which
   workflows this connection has by name and how to get one's steps (`roll_find_tools` with
   `{"workflow": …}`), and each is also a resource the CLI can read (`resources/read` of its
-  `skill://` URI; `skills/list` for hosts that load skills over MCP). Claude Code puts a server's
-  instructions in its system prompt, so every CLI learns them the same way, from the server, and
-  the bot's own prompt stays byte for byte what it was. The instructions vary only with the
+  `skill://` URI; `skills/list` for hosts that load skills over MCP). The names come after
+  everything else in the instructions, a bot's playbooks first, each whole name only while it fits
+  under Claude Code's 4,096-character cut. Claude Code puts a server's instructions in its system
+  prompt, so every CLI learns them the same way, from the server, and the bot's own prompt stays byte for byte what it was. The instructions vary only with the
   connection's tools, so they're the same text every turn of the same bot.
 - **What a turn is offered.** The workflows whose tools the turn's grant has, as for any
   connection: a bot without Redis gets no Redis playbook. roll code's server (`roll`,
@@ -1929,7 +1948,9 @@ isn't available here yet and carry on, and the deploy playbook is offered withou
   fronts it (`code_…`), or, in a workflow's backticks, as a bot's `roll` server names it. A tool
   another branch is still adding goes on `prompts::PENDING` with that branch: a workflow that
   `needs` it isn't offered until it lands, a step naming it is skipped and said, and the test fails
-  once the tool exists (take the entry off) or once no workflow names it.
+  once the tool exists (take the entry off), once no workflow names it, or 21 days after the entry
+  was added (a misspelt name never lands: check it against the branch). `the_instructions_keep_safety_and_whole_workflow_names_within_the_cut`
+  holds the instructions, every product on and in the longest modes, under the cut with whole names.
 - **They're checked end to end.** The MCP sweep's journeys (`scripts/mcp-sweep.py`, `--writes`)
   run the deploy playbook's chain against a rolld with every product on: a project, Redis,
   Postgres when that rolld has it working, a service from an image linked to them, a deploy waited for, and no connection string in
