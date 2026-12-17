@@ -1225,14 +1225,9 @@ async fn a_change_into_another_branch_is_compared_with_that_branchs_preview() {
     // one into main is. Each says the branch it's into.
     assert_eq!((with("chg_1"), with("chg_2"), with("chg_3")), (Some(("release/2".into(), 0.0)), Some(("main".into(), 0.0)), Some(("main".into(), 0.0))));
     assert_eq!((seen("chg_1").base_branch, seen("chg_2").base_branch, seen("chg_3").base_branch), (Some("release/2".into()), Some("release/3".into()), None));
-    for _ in 0..3000 {
-        if !e.engine.shooting() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
     // The pictures are that branch's: `release/2` looks different from main, and the change
-    // into it looks like `release/2`.
+    // into it looks like `release/2` (no run of the passes below takes another over these).
+    *e.apps.shot.lock() = None;
     let main = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.is_baseline()).expect("main's preview");
     let chg = e.engine.store.row_by_change("chg_1").unwrap().unwrap();
     e.engine.store.set_screenshot(&main.id, "cs_main", &png(255), None, None).unwrap();

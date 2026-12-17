@@ -617,6 +617,7 @@ export interface Blocker {
     | "unresolved_threads"
     | "review_pending"
     | "review_required"
+    | "base_branch"
     | "visual"
     | "secret_leak"
     | "secret_missing"
@@ -1061,6 +1062,8 @@ export interface PreviewEnvironment {
   /** What went wrong while that page loaded (the page's own words). */
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null };
   /** How much its page differs from the project's preview of the default branch. */
+  /** The branch its change is into, when that isn't the default branch: `base_change.branch` says which branch's preview it was compared with. */
+  base_branch?: string;
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: { added: string[]; removed: string[]; added_n: number; removed_n: number } | null; links_added?: number | null; seo_added?: number | null; api?: { added: string[]; removed: string[]; added_n: number; removed_n: number } | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: { path: string; ms: number; status: number; main_ms: number | null; slower: boolean; shape_changes?: { path: string; main: string; now: string | null }[] }[] };
   /** The project's other pages (`checks.pages`): errors while each loaded, change since the push before, against the default branch. */
   /** The project's other pages: each one's checks too, and what of them is new against main's same page. */
@@ -1108,7 +1111,8 @@ export interface PreviewEnvironment {
 /** Something that happened to a change besides its pushes and comments (`…/events`). */
 export interface ChangeHistoryEvent {
   seq: number;
-  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened";
+  /** `retargeted`: its host's merge request is into another branch now (`data.from`, `data.to`: branch names). */
+  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "retargeted";
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
@@ -1148,6 +1152,11 @@ export interface Change {
   head: string;
   /** The git branch it was pushed as (GitHub's "from feature/x"); none for a change made through the API. */
   branch?: string | null;
+  /**
+   * The branch its host's merge request is into, when that isn't the repo's default branch (a stack's lower branch, a
+   * release branch): roll never lands it (a `base_branch` blocker; its host merges it). Absent: into the default branch.
+   */
+  base_branch?: string;
   revision: number;
   work_item: string | null;
   github_pr: number | null;

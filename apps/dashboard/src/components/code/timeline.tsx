@@ -1,4 +1,4 @@
-import { CircleCheck, CircleDashed, CircleX, Eye, GitCommitHorizontal, GitMerge, GitPullRequest, GitPullRequestClosed, ListOrdered, MessageSquare, Pencil, Tag } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleX, Eye, GitBranch, GitCommitHorizontal, GitMerge, GitPullRequest, GitPullRequestClosed, ListOrdered, MessageSquare, Pencil, Tag } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { changesetHref } from "@/components/repo/paths";
@@ -100,6 +100,13 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
       ],
       closed: [<GitPullRequestClosed key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "closed this"],
       reopened: [<GitPullRequest key="i" className={`${icon} text-ok`} strokeWidth={1.5} />, "reopened this"],
+      retargeted: [
+        <GitBranch key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />,
+        <>
+          changed the base branch from <span className="font-mono text-[12px] text-fg">{h.data.from}</span> to{" "}
+          <span className="font-mono text-[12px] text-fg">{h.data.to}</span>
+        </>,
+      ],
     };
     const [m, what] = said[h.kind] ?? [null, h.kind];
     mark = m;
