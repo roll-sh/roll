@@ -223,7 +223,7 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "
           installation_id?: number /* GitHub only */}
 GET    /v1/code/repos?owner=&topic= → Repo[]    `topic`: only the repos filed under it (any case; a word that isn't a
        topic lists nothing), among the ones the caller reads
-POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts)
+POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts). A bot's turn (bots.md §4.5) makes only an empty repo: `owner` left out is the turn's own space (its subject's repo's owner, its chat's repo's or chosen place, its person's own space for a personal bot); naming the other space, or an org bot's chat with no place yet, answers 202 `{approval: BotRequest}` (`place: {what, ask}`, options `space:<owner>` and `decline`), made as the person on their answer; 403 `personal_bots_off`, `personal_work_off`, `beyond_your_rights`. The bot gets write access to what it made.
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?,
                                       topics?: string[]} → Repo
@@ -1422,7 +1422,26 @@ POST   /v1/code/agents/{owner}/bots/{handle}/exchanges {to /* a handle, or owner
        answers read here aren't brought back.
 POST   /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo → BotAction
        the person the turn worked for, or an admin (404 others; 403 a bot): undoes it exactly. 409 `undone`, `in_use` (a
-       bot it made has worked since), `not_undoable`
+       bot it made has worked since), `not_undoable`. A receipt on the person's own profile (`profile.saved`,
+       `profile.forgotten`) is the person's alone: 404 for the owner's admins too.
+GET    /v1/code/agents/{owner}/bots/{handle}/profile → BotProfileRead
+       the bot's own turn only, for the person it works for (403 `not_a_turn` for anyone else: its admins, another bot, the
+       person's own token; 404 a turn for no person). Their `preferences` (empty, `preferences_off: true`, when they keep them
+       from bots that aren't theirs), and their `notes` in their own signed-in chat with it (null elsewhere). bots.md §7.9
+POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note", text} → 201 {status: "saved", entry: ProfileEntry, action}
+       {kind: "secret", name} → 202 {status: "waiting_on_person", approval: BotRequest}: a card (`profile_secret.name`)
+       asking the person for the value, which goes into their own roll secrets; a body with `text` or `value` is a 400.
+       Only in the person's own chat (403 `not_your_chat`), from a turn that read nothing untrusted (403 `untrusted_turn`).
+       400 a bad kind or name, 413 `too_large` (2 KiB), 429 `profile_full` (200 entries). A receipt with Undo, and no row in
+       the owner's audit log.
+DELETE /v1/code/agents/{owner}/bots/{handle}/profile/{id} → {status: "forgotten", action}
+       as POST: forgotten, undoable for 7 days. 404 not the person's.
+GET    /v1/code/me/profile → Profile                                  the person (any credential of theirs that isn't a bot's or an
+       agent's; the operator: 404, it isn't a person; an org's token: 403)
+POST   /v1/code/me/profile {kind: "preference" | "note", text} → 201 ProfileEntry   the person, in their session (403 `needs_session`)
+PATCH  /v1/code/me/profile/{id} {text} → ProfileEntry                the person, in their session; the source becomes them
+DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs)
+PUT    /v1/code/me/profile/settings {other_bots: boolean} → Profile   the person, in their session
 GET    /v1/code/agents/{owner}/bots/{handle}/audit?before= → AuditEntry[]             admin; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/usage?month=2026-12 → BotUsage            member; the month's turns that ran (this month by default; 400 a bad month)
 GET    /v1/code/agents/{owner}/bots/{handle}/chat?before=&limit= → Chat

@@ -1978,6 +1978,11 @@ fn audit_call(code: &Code, headers: &HeaderMap, name: &str, result: &Value) {
         Caller::App { owner_id, name: app, .. } => (owner_id.clone(), None, format!("app:{app}")),
         _ => return,
     };
+    // What a bot's turn writes to its person's own profile is theirs, never the owner's record
+    // (docs/code/bots.md §7.9): reading their preferences is all the owner's log says of it.
+    if bot.is_some() && crate::bots::profile::UNAUDITED_TOOLS.contains(&name) {
+        return;
+    }
     let actor = if matches!(caller, Caller::App { .. }) { token.clone() } else { code.bot_actor(&caller) };
     let s = &result["structuredContent"];
     let refused = matches!(s["code"].as_str(), Some(crate::mcp_flow::REFUSED | crate::mcp_policy::AGENTS_ASK)) || s["refused"].is_string();

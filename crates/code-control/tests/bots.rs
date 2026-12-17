@@ -4321,7 +4321,7 @@ async fn a_persons_profile_is_theirs_alone() {
     save(json!({ "kind": "note", "text": "release on Fridays" })).await;
     let (failed, secret) = save(json!({ "kind": "secret", "name": "OPENAI_API_KEY" })).await;
     assert!(!failed && secret["status"] == "waiting_on_person" && secret["approval"]["profile_secret"]["name"] == "OPENAI_API_KEY", "{secret}");
-    let (failed, e) = save(json!({ "kind": "secret", "name": "K", "value": "sk-1" })).await;
+    let (failed, e) = save(json!({ "kind": "secret", "name": "K", "text": "sk-1" })).await;
     assert!(failed && e.as_str().unwrap().contains("never goes through a bot"), "{e}");
     let (_, mine) = w.as_person("ana", "GET", "/v1/code/me/profile", None).await;
     assert_eq!((mine["preferences"][0]["text"].as_str(), mine["notes"][0]["text"].as_str(), mine["other_bots"].as_bool()), (Some("I prefer pnpm"), Some("release on Fridays"), Some(true)), "{mine}");
@@ -4333,7 +4333,7 @@ async fn a_persons_profile_is_theirs_alone() {
     assert_eq!(w.a.req("GET", "/v1/code/agents/acme/bots/rev/profile", None, A).await.0, StatusCode::FORBIDDEN);
     assert_eq!(w.a.req("GET", "/v1/code/me/profile", None, A).await.0, StatusCode::NOT_FOUND);
     let (_, audit) = w.a.req("GET", "/v1/code/agents/acme/bots/audit", None, A).await;
-    assert!(!audit.to_string().contains("profile") && !audit.to_string().contains("pnpm"), "the org's audit log knows nothing of it: {audit}");
+    assert!(!audit.to_string().contains("profile") && !audit.to_string().contains("pnpm"), "the org's audit log knows nothing of what she saved: {audit}");
     // The receipt is Ana's to undo, not an admin's.
     let v = w.chat_with_until("ana", "rev", "two receipts", |v| v["turns"][0]["actions"].as_array().is_some_and(|a| a.len() == 2)).await;
     let first = &v["turns"][0]["actions"][0];
@@ -4363,12 +4363,17 @@ async fn preferences_reach_their_persons_turns_and_nobody_elses() {
     w.set("bo", RepoPermission::Write);
     let (s, v) = w.as_person("ana", "POST", "/v1/code/me/profile", Some(json!({ "kind": "preference", "text": "Use pnpm, never npm." }))).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
-    w.mention("ana", "@rev add the lint step").await;
-    let (prompt, _) = turn_of(&home, "rev", 1).await;
+    let (_, first) = w.mention("ana", "@rev add the lint step").await;
+    let (prompt, token) = turn_of(&home, "rev", 1).await;
     assert!(prompt.contains("## @ana's preferences") && prompt.contains("Use pnpm, never npm."), "{prompt}");
-    w.mention("bo", "@rev add the lint step").await;
-    let (prompt, _) = turn_of(&home, "rev", 2).await;
+    let (_, second) = w.mention("bo", "@rev add the lint step").await;
+    let (prompt, token2) = turn_of(&home, "rev", 2).await;
     assert!(!prompt.contains("pnpm") && !prompt.contains("@ana's preferences"), "Bo's turn: {prompt}");
+    // Both done, so the plan has room for the next.
+    for (n, (session, token)) in [(first, token), (second, token2)].into_iter().enumerate() {
+        assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": "ok" })).await, StatusCode::NO_CONTENT);
+        home.finish(&format!("thr_bot{}", n + 1), 1, "completed");
+    }
     // Kept from bots that aren't hers: acme's bot no longer reads them, her own still does.
     let (s, v) = w.as_person("ana", "PUT", "/v1/code/me/profile/settings", Some(json!({ "other_bots": false }))).await;
     assert_eq!((s, v["other_bots"].as_bool()), (StatusCode::OK, Some(false)), "{v}");

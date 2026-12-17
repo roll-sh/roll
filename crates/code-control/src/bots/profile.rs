@@ -59,6 +59,9 @@ pub(crate) const ENTRIES: i64 = 200;
 pub(crate) const LOAD_MAX: usize = 8 << 10;
 /// How long a bot's forget can be undone.
 const FORGOTTEN_KEPT_S: i64 = 7 * 86_400;
+/// The tools whose calls by a bot's turn aren't in the bot owner's audit log (`mcp.call`): they
+/// write only the turn's own person's profile. `read_my_profile` is logged, by name.
+pub(crate) const UNAUDITED_TOOLS: [&str; 2] = ["save_to_profile", "forget_from_profile"];
 /// Where the person reads and changes their profile.
 const PAGE: &str = "/dashboard/settings/profile";
 
