@@ -166,7 +166,7 @@ impl Secrets {
         for (id, kind, path, keys, target, made_at, by, paused_at) in syncs {
             let keys: Option<Vec<String>> = keys.map(|k| from_json(&k));
             let target: serde_json::Value = serde_json::from_str(&target).unwrap_or_default();
-            out.push(Found { lasting: self.sync_lasting_of(&kind, slug, &path, &keys, &target), id, by, made_at, active: paused_at.is_none(), approval: None });
+            out.push(Found { lasting: self.sync_lasting_of(&kind, slug, &path, &keys, &target)?, id, by, made_at, active: paused_at.is_none(), approval: None });
         }
         for (i, jwks) in crate::identities::of_project(c, &env.project_id, LIST_MAX)? {
             let here = i.environments.as_ref().is_none_or(|e| e.iter().any(|e| e == slug));
@@ -198,7 +198,7 @@ impl Secrets {
         let schedule: Option<(String, String, i64, String, Option<i64>)> =
             c.query_row("SELECT bucket, recipient, created_at, created_by, paused_at FROM backup_schedules WHERE project_id = ?", [&env.project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
         if let Some((bucket, recipient, made_at, by, paused_at)) = schedule {
-            out.push(Found { id: env.project_id.clone(), lasting: crate::backup_schedule::lasting(slug, &bucket, &recipient), by, made_at, active: paused_at.is_none(), approval: None });
+            out.push(Found { id: env.project_id.clone(), lasting: crate::backup_schedule::lasting(self.keys()?, slug, &bucket, &recipient), by, made_at, active: paused_at.is_none(), approval: None });
         }
         // Promotes out of it, each under its own approval, used once: what happened, not what reads.
         let promotes: Vec<(String, String, String, i64)> = c.query(

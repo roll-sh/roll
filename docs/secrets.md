@@ -10216,9 +10216,13 @@ reads any key there alone.
   `trust` is who may log in as an identity: its `kind`, `issuer`, `audience`, `subject`, sorted
   `claims`, `keys` (SHA-256 of the keys it pins) and `allowed_ips`, shown to the approver.
   `bound` is a digest of what the definition holds beyond what's shown: a sync's whole target
-  (shown by host), a name or destination too long to show (shown shortened to 300 characters), a
-  backup's recipient key. Both are in the digest, so an approval for one identity's issuer or one
-  path of a host is for nothing else. The person opens a
+  (shown by host) and a backup's recipient key, as an HMAC-SHA256 under a key derived from the
+  deployment key for this one use (a target can hold a short webhook token, which a plain digest,
+  returned and stored, would let anyone check guesses against), and a name or destination too
+  long to show (shown shortened to 300 characters). Both are in the digest, so an approval for
+  one identity's issuer or one path of a host is for nothing else. A lasting request opened
+  before the deployment key was rotated names another digest, so the registration is refused as
+  if there were none, carrying the definition to ask again with. The person opens a
   **lasting** request with it as it is: `POST …/reveal-requests {"kind": "lasting", "lasting": …,
   reason}` (`roll secrets -e production reveal-requests open --lasting '<it>' --reason …`, or the
   dashboard). The approver sees what it is in roll's words (`what`: "a github sync pushes
