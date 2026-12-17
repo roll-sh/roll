@@ -305,7 +305,7 @@ impl Runner for CheckRunner {
         let (started, size) = (now(), (spec.cpus, spec.memory_mb));
         let up = match self.await_preview(change, tree, &spec, &check.name).await {
             Ok(up) => up,
-            Err(ran) => return Ok(ran),
+            Err(ran) => return Ok(*ran),
         };
         // A new head ends it: the preview it tests moves on with the change.
         let moved = async {
@@ -329,12 +329,12 @@ impl CheckRunner {
     /// Wait until `change`'s preview is up at the change's head, for the check's `timeout` at
     /// most. `Err`: the check's result without it (its preview failed, none is coming, it didn't
     /// come up in time, or the change moved on), saying which.
-    async fn await_preview(&self, change: &Change, tree: &Tree<'_>, spec: &CheckSpec, name: &str) -> Result<OnPreview, Ran> {
+    async fn await_preview(&self, change: &Change, tree: &Tree<'_>, spec: &CheckSpec, name: &str) -> Result<OnPreview, Box<Ran>> {
         let (started, begun) = (now(), Instant::now());
-        let failed = |why: String| Ran::from(finished(name, CheckStatus::Failure, why, started));
+        let failed = |why: String| Box::new(Ran::from(finished(name, CheckStatus::Failure, why, started)));
         loop {
             let Some(c) = still(tree, change) else {
-                return Err(finished(name, CheckStatus::Cancelled, "not run: the change moved on while it waited for its preview".into(), started).into());
+                return Err(Box::new(finished(name, CheckStatus::Cancelled, "not run: the change moved on while it waited for its preview".into(), started).into()));
             };
             let waits = match stands(&c) {
                 Stands::Up { id, env } => return Ok(OnPreview { id, env, waited: begun.elapsed() }),
