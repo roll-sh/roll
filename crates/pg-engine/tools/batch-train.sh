@@ -109,7 +109,7 @@ prune() {
   [ -d "$WT/target" ] || return 0
   if [ "${BT_KEEP_DEPS:-1}" != 0 ] && (
     cd "$WT" && export CARGO_TARGET_DIR="$WT/target" &&
-    for prof in dev verify verify-checked; do
+    for prof in dev verify verify-checked verify-power; do
       [ -d "$WT/target/$(echo $prof | sed 's/^dev$/debug/')" ] || continue
       cargo clean -q -p pg-engine -p pg-icu -p pg-snowball -p crossbeam-skiplist --profile $prof || exit 1
     done

@@ -8,9 +8,11 @@
 #
 # (under `sg docker`). Each build is made once and its test binaries run directly by every stage
 # that needs them, six lanes side by side from the end of the build (each lane's stages in order):
-#   build    `--profile verify` (release without LTO) every test binary, crash_random again with
-#            `--features powerloss`, and `--profile verify-checked` (debug assertions and overflow
-#            checks at release speed; it replaced the debug build); clippy alongside
+#   build    side by side: `--profile verify` (release without LTO) every test binary;
+#            crash_random again with `--features powerloss` (`--profile verify-power`: verify in
+#            a directory of its own, or cargo would hold it behind the verify build's lock);
+#            `--profile verify-checked` (debug assertions and overflow checks at release speed;
+#            it replaced the debug build); clippy
 #   lane 1   tests: every crate test binary (verify)
 #   lane 2   checked: every crate test binary (verify-checked)
 #   lane 3   regress: the full regression suite on a private reference (0 newly differing);
@@ -111,7 +113,8 @@ IREF=$(pick ${IRUN:+=$IRUN} ${TRAIN_ISO_REF:+${TRAIN_ISO_REF##*:}} $(cut -d, -f4
 echo "$RPORT,$IPORT,$DPORT,$IREF" >"$D/ports"
 export PATH="$HOME/.cargo/bin:$PATH"
 # A fresh build each train: incremental caches would only cost time and disk.
-export CARGO_INCREMENTAL=0 CARGO_PROFILE_VERIFY_CODEGEN_UNITS=16 CARGO_PROFILE_VERIFY_CHECKED_CODEGEN_UNITS=16
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_VERIFY_CODEGEN_UNITS=16 CARGO_PROFILE_VERIFY_CHECKED_CODEGEN_UNITS=16 \
+  CARGO_PROFILE_VERIFY_POWER_CODEGEN_UNITS=16
 [ -n "${TRAIN_JOBS:-}" ] && export CARGO_BUILD_JOBS="$TRAIN_JOBS"
 mkdir -p "$D/bin" "$D/pgr" "$D/iso" "$D/pgdump" "$D/tests"; : >"$D/status"
 # The last train's logs go: a stage this one doesn't run leaves no stale log behind.
@@ -157,6 +160,11 @@ if want checked; then
     2>"$D/build-checked.log" | artifacts >"$D/bins-checked" &
   CHECKED=$!
 fi
+if [ $POWER = 1 ] && [ -z "${TRAIN_PGO_PROFDATA:-}" ]; then
+  cargo test --profile verify-power -p pg-engine --features powerloss --no-run --test crash_random \
+    --message-format=json-render-diagnostics 2>"$D/build-power.log" | artifacts | sed 's/^crash_random /crash_random@power /' >"$D/bins-power" &
+  POWERB=$!
+fi
 : >"$D/bins"; rc=0
 if [ -n "$NEED" ]; then
   cargo test --profile verify -p pg-engine --no-run $NEED --message-format=json-render-diagnostics \
@@ -169,14 +177,13 @@ if [ -n "${TRAIN_PGO_PROFDATA:-}" ] && { want crash || want power; }; then
     --config "build.rustflags=['-Cprofile-use=$TRAIN_PGO_PROFDATA','-Cllvm-args=-no-pgo-warn-mismatch'${DIST_RUSTFLAGS:+,'$DIST_RUSTFLAGS'}]" \
     --message-format=json-render-diagnostics 2>>"$D/build.log" | artifacts >>"$D/bins"
 fi
-if [ $POWER = 1 ]; then
-  if [ -n "${TRAIN_PGO_PROFDATA:-}" ]; then
-    set -- --profile dist --config "build.rustflags=['-Cprofile-use=$TRAIN_PGO_PROFDATA','-Cllvm-args=-no-pgo-warn-mismatch'${DIST_RUSTFLAGS:+,'$DIST_RUSTFLAGS'}]"
-  else
-    set -- --profile verify
-  fi
-  cargo test "$@" -p pg-engine --features powerloss --no-run --test crash_random \
+if [ $POWER = 1 ] && [ -n "${TRAIN_PGO_PROFDATA:-}" ]; then
+  cargo test --profile dist --config "build.rustflags=['-Cprofile-use=$TRAIN_PGO_PROFDATA','-Cllvm-args=-no-pgo-warn-mismatch'${DIST_RUSTFLAGS:+,'$DIST_RUSTFLAGS'}]" \
+    -p pg-engine --features powerloss --no-run --test crash_random \
     --message-format=json-render-diagnostics 2>>"$D/build.log" | artifacts | sed 's/^crash_random /crash_random@power /' >>"$D/bins"
+elif [ $POWER = 1 ]; then
+  wait "$POWERB"
+  cat "$D/build-power.log" >>"$D/build.log"; cat "$D/bins-power" >>"$D/bins"; rm -f "$D/build-power.log" "$D/bins-power"
 fi
 if want checked; then
   wait "$CHECKED"

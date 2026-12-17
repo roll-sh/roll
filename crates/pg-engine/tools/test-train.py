@@ -18,7 +18,9 @@ failure in every stage:
 - the crash stages run beside the tests, not after them;
 - tests and checked run their binaries one after another, and with TRAIN_POOL=3 three at a time,
   the longest first, with the same runs, status lines and .fails;
-- every cargo builds with heavy.sh's jobs, and with TRAIN_JOBS's when that is set.
+- every cargo builds with heavy.sh's jobs, and with TRAIN_JOBS's when that is set;
+- the builds: verify, verify-checked, clippy, and the power cut build in `--profile verify-power`,
+  started before the verify build ends.
 Under a minute.
 """
 import json
@@ -35,13 +37,19 @@ SEEDS = ','.join(str(i) for i in range(1, 31))
 TESTS = {'crash_random': ['crash_random_child', 'random_crashes', 'power_cut_a', 'power_cut_b']}
 
 CARGO = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 a = sys.argv[1:]
-with open(os.path.join(os.environ['STUB_ROOT'], 'cargos'), 'a') as f:
-    f.write(json.dumps({'args': a[:3], 'jobs': os.environ.get('CARGO_BUILD_JOBS')}) + '\n')
+power = '--features' in a
+def note(what):
+    with open(os.path.join(os.environ['STUB_ROOT'], 'cargos'), 'a') as f:
+        f.write(json.dumps({'what': what, 'args': a[:3], 'power': power, 'jobs': os.environ.get('CARGO_BUILD_JOBS'), 'at': time.monotonic()}) + '\n')
+note('start')
 if a[0] == 'clippy':
     sys.exit(0)
-build = a[a.index('--profile') + 1] + ('+powerloss' if '--features' in a else '')
+# (The verify build takes a while: the power cut build is to start beside it.)
+time.sleep(0 if power else 0.5)
+# A run's build: its profile, verify-power as the verify it is, and the feature.
+build = a[a.index('--profile') + 1].replace('verify-power', 'verify') + ('+powerloss' if power else '')
 # (A target named twice is built once, as cargo does.)
 names = list(dict.fromkeys('lib' if x == '--lib' else a[i + 1] for i, x in enumerate(a) if x in ('--lib', '--test')))
 out = os.path.join(os.environ['STUB_ROOT'], 'built', build)
@@ -53,6 +61,7 @@ for n in names:
     os.chmod(exe, 0o755)
     print(json.dumps({'reason': 'compiler-artifact', 'executable': exe, 'profile': {'test': True},
                       'target': {'kind': ['lib' if n == 'lib' else 'test'], 'name': n}}))
+note('end')
 '''
 
 TESTBIN = r'''import json, os, sys, time
@@ -141,10 +150,7 @@ def train(script, fail, pool=None, jobs=None):
         fails = {f.name: sorted(l.split('\t')[0] for l in f.read_text().splitlines()) for f in sorted(td.glob('*.fails'))}
         trace = [json.loads(l) for l in (root / 'trace').read_text().splitlines()]
         cargos = [json.loads(l) for l in (root / 'cargos').read_text().splitlines()]
-        expect(sorted(c['args'][0] + ' ' + c['args'][2] for c in cargos),
-               ['clippy pg-engine', 'test verify', 'test verify', 'test verify-checked'], 'the builds')
-        expect({c['jobs'] for c in cargos}, {jobs or '2'}, f'cargo jobs (TRAIN_JOBS={jobs})')
-        return status, fails, trace
+        return status, fails, trace, cargos
 
 
 def runs(trace):
@@ -169,7 +175,12 @@ def at_once(trace, build):
 
 def check(script):
     for fail, pool, jobs in (('', None, None), (FAILING, None, None), ('', '3', '7'), (FAILING, '3', None)):
-        status, fails, trace = train(script, fail, pool, jobs)
+        status, fails, trace, cargos = train(script, fail, pool, jobs)
+        began = {c['args'][0] + ' ' + c['args'][2] + (' powerloss' if c['power'] else ''): c['at'] for c in cargos if c['what'] == 'start'}
+        expect(sorted(began), ['clippy pg-engine', 'test verify', 'test verify-checked', 'test verify-power powerloss'], 'the builds')
+        expect({c['jobs'] for c in cargos}, {jobs or '2'}, f'cargo jobs (TRAIN_JOBS={jobs})')
+        verify_done = [c['at'] for c in cargos if c['what'] == 'end' and c['args'][2] == 'verify'][0]
+        assert began['test verify-power powerloss'] < verify_done, 'the power cut build started after the verify build'
         seeds = {'CRASH_ROUNDS': '4', 'CRASH_SEEDS': SEEDS}
         want_runs = [dict(build=b, bin=n, args=[], env={}, threads='6')
                      for b in ('verify', 'verify-checked') for n in ('lib', 'alpha', 'beta', 'crash_random', 'golden')]
