@@ -463,15 +463,13 @@ mod tests {
                 p => p,
             })
             .collect();
-        let mut served = served;
-        served.sort_unstable();
-        served.dedup();
         // The gateway's routes for people sit under `/v1/mcp/upstreams` (`/v1/mcp` itself is the
         // MCP server's): the upstreams that take a person's own sign-in.
         assert!(matches!(super::RULES.iter().find(|r| r.route == "/v1/mcp/upstreams").map(|r| r.access), Some(Access::User(_))));
         let mut want: Vec<&str> = served.iter().copied().chain(["code", "agents", "mcp"]).collect();
         let mut reach = roll_access::USER_REACH.to_vec();
         want.sort_unstable();
+        want.dedup();
         reach.sort_unstable();
         assert_eq!(reach, want, "roll_access::USER_REACH against the gate's rules for people");
         for p in roll_auth::roles::MEMBER_PRODUCTS {
