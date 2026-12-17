@@ -1201,6 +1201,7 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     let to = json!({ "to": host });
     let public = json!({ "on": true });
     let key = json!({ "name": "laptop", "seal_key": "A".repeat(43) });
+    let guest = json!({ "name": "Lin" });
     let signin = json!({ "provider": "claude" });
     let paste = json!({ "sealed": { "v": 1, "epk": "E".repeat(43), "nonce": "N".repeat(16), "ct": "C".repeat(48) } });
     let pause = json!({ "paused": true });
@@ -1213,6 +1214,9 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
         ("POST", format!("{base}/move"), Some(&to)),
         ("PUT", format!("{base}/public"), Some(&public)),
         ("POST", format!("{base}/keys"), Some(&key)),
+        ("GET", format!("{base}/links"), None),
+        ("POST", format!("{base}/links"), Some(&guest)),
+        ("DELETE", format!("{base}/links/gwl_guest"), None),
         ("DELETE", format!("{base}/keys/gwc_0000000000000001"), None),
         ("GET", format!("{base}/me"), None),
         ("POST", format!("{base}/signins"), Some(&signin)),
@@ -1239,6 +1243,11 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     // The owner: nothing set up reads as null and is a 404 to change; then the plan, a join (the
     // host has no link: 409, it never said its seal key), a member that isn't one, and the plan removed.
     assert_eq!(a.req("GET", base, None, acme).await, (OK, serde_json::Value::Null));
+    // Claim takes just the one-time token in the body, even for an operator.
+    for who in [None, acme, agent, app_in, other, Some(ADMIN)] {
+        let claim = json!({ "token": "rgl_invalid", "seal_key": "A".repeat(43) });
+        assert_eq!(call(a, "POST", &format!("{base}/links/claim"), Some(&claim), who).await, NOT_FOUND);
+    }
     assert_eq!(call(a, "GET", &format!("{base}/me"), None, acme).await, NOT_FOUND, "no gateway: no page");
     // (A roll that serves no public addresses says so first: 409 below.)
     for (m, p, body) in routes.iter().filter(|(m, p, _)| *m != "PUT" && *m != "GET" && !p.ends_with("/keys")) {

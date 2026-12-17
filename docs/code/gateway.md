@@ -240,7 +240,7 @@ gateway's computer.
 |---|---|
 | Overview | Status (healthy, how long it's been up and where; an upstream that isn't answering or an account that needs a sign-in), this week's tokens and requests, the share of errors, and the accounts: each one's provider mark, state (resting while it cools down) and share of the week's tokens through accounts. |
 | Usage | Tokens, requests (against the span before) and what they're worth at list prices (and how much of it went through API keys), over a day, a week or a month; a stacked chart by model (each model's maker's mark in the legend when its name says); one list grouped by key, machine, model or account. All `gateway.usage` (by `client` and `account` too). |
-| Accounts, Machines and people, Request log, Settings | Gateway settings' own rows (`GatewayRows` with `parts`): the sign-ins, the members, the log, and the computer, upstreams, routes and options. Never a copy. |
+| Accounts, Machines and people, Request log, Settings | Gateway settings' own rows (`GatewayRows` with `parts`) show sign-ins, members, the log, and the computer, upstreams, routes and options. Machines and people also has Guest access for sharing a key by link. |
 | Connect | The public address: Public on or off, its URL, and its keys (name, the tools it was used from, its last four, its limits, this week's tokens and when it was last used). New key makes one (see "Keys"); a row opens its usage and limits; ⋯ has Copy setup (`roll connect`, which asks for the key), Limits and Revoke (asked first). |
 
 ## Your model access
@@ -537,6 +537,33 @@ the same requests. The relay keeps only what it needs to refuse at the edge.
   request log, a `Debug` or a command line roll runs.
 - **Moving** the gateway carries its public keys (their hashes, inside the sealed box) and keeps
   their ids, so the relay's records stay right and every key keeps working.
+
+### Guest links
+
+In the gateway's **Machines and people → Guest access**, choose **Create link**. Give the
+guest a name you'll recognize in usage reports. Check which models they can use, their daily
+token cap and their key's end date. If the public address is off, the button asks to turn it on.
+That also makes existing keys usable again.
+
+Copy the link before closing the dialog and send it privately. **The first person to claim it gets
+the key.** Anyone with the link can do that. Opening it or loading an email preview doesn't use it.
+The guest chooses **Get my key**, saves their key and the gateway URL, and can run `roll connect`
+to set up their tools. They need no roll account and get no access to the team or its projects.
+Use **Revoke** on the guest's row to cancel a pending link or stop a claimed key. **Connect**
+shows each key's usage and lets a manager change its limits.
+
+- A link lasts 24 hours or until the key's earlier end date. Claiming it spends it. The key
+  has its own end date and can keep working after the claim deadline. The initial limits are a
+  snapshot of the members' defaults unless the manager changes them. The daily budget is per key.
+- Only the manager creating the link gets its `rgl_` token. It goes after `#` in
+  `/agents/connect/<owner>#<token>`, outside the HTTP page request. Only an explicit claim sends
+  it to the API, with a fresh browser public key. The relay stores a hash and reserves the claim
+  while the host issues the key. It checks the manager and public address again before replacing
+  the hash with the client id in the same transaction that activates the key. If the host is
+  unavailable, the guest can retry. A leaked pending link is revoked by secret scanning.
+- The host seals the new key directly to the guest, as in "Keys". The manager who shared the
+  link is its `created_by`. Leaving the org invalidates that person's links and keys. No email
+  address or new membership is needed.
 
 ### `roll connect`
 
@@ -895,6 +922,10 @@ The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway
 | `PUT …/gateway/public` | Turn the public address on or off ("The public address") |
 | `POST …/gateway/keys` | A key for the public address, sealed to the asker |
 | `DELETE …/gateway/keys/{client}` | Revoke one (a member: one they made) |
+| `POST …/gateway/links` | Create a one-time guest link and show its token once |
+| `GET …/gateway/links` | List pending links and claimed guest keys |
+| `DELETE …/gateway/links/{id}` | Revoke a guest's link or key |
+| `POST …/gateway/links/claim` | Exchange a live link for a key sealed to the guest, without a roll account |
 | `GET …/gateway/me` | The person's own page ("Your model access") |
 | `POST …/gateway/signins`, `GET/DELETE …/gateway/signins/{id}`, `POST …/gateway/signins/{id}/finish` | A sign-in of the person's own, started, read, cancelled and finished on the host |
 | `PATCH/DELETE …/gateway/accounts/{account}` | Pause, resume or remove an account (a member: one they connected) |

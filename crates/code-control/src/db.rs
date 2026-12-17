@@ -721,6 +721,7 @@ impl Db {
             crate::agents::endpoints::SCHEMA,
             crate::agents::endpoint_refs::SCHEMA,
             crate::agents::gateway::SCHEMA,
+            crate::agents::gateway_links::SCHEMA,
             crate::agents::gateway_people::SCHEMA,
             crate::agents::automations::SCHEMA,
             crate::agents::linear::SCHEMA,

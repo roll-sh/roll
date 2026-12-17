@@ -21,6 +21,7 @@ import {
   type GatewayPlan,
   type GatewaySignin,
   type GatewaySigninStatus,
+  type KeyLimits,
   type MachineId,
   type SealedSecret,
   type SigninFlow,
@@ -28,12 +29,31 @@ import {
 } from "./agents-api";
 import type { Call } from "./automations-api";
 import { ApiError } from "./code-call";
-import { decode } from "./decode";
+import { array, decode, int, obj, optional, str } from "./decode";
 
 const enc = encodeURIComponent;
 
+/** Once claimed, client_id points at the guest's own key. Only creation returns a token. */
+export interface GatewayLink {
+  id: string;
+  name: string;
+  expires_at: number;
+  client_id?: string;
+}
+
+const linkD = obj<GatewayLink>({ id: str, name: str, expires_at: int, client_id: optional(str) });
+const createdD = obj<{ link: GatewayLink; token: string }>({ link: linkD, token: str });
+
+export interface GatewayLinksApi {
+  list(owner: string): Promise<GatewayLink[]>;
+  create(owner: string, guest: { name: string; limits: KeyLimits; enable_public?: boolean }): Promise<{ link: GatewayLink; token: string }>;
+  revoke(owner: string, id: string): Promise<void>;
+}
+
 /** The owner's gateway plan (owner only: agent tokens get a 403). `get` answers `null` before one is set. */
 export interface GatewayApi {
+  /** Guest links need a public relay. The in-memory demo has none. */
+  guestLinks?: GatewayLinksApi;
   get(owner: string): Promise<GatewayPlan | null>;
   /** Set the plan (host, URLs, toggles, the notice's acknowledgement). Changing the host while machines use it is refused. */
   save(owner: string, plan: GatewayPlan): Promise<GatewayPlan>;
@@ -74,6 +94,13 @@ export interface GatewayApi {
 export function createGatewayApi(call: Call): GatewayApi {
   const base = (owner: string) => `/v1/code/agents/${enc(owner)}/gateway`;
   return {
+    guestLinks: {
+      list: async (owner) => decode(array(linkD), await call("GET", `${base(owner)}/links`)),
+      create: async (owner, guest) => decode(createdD, await call("POST", `${base(owner)}/links`, guest)),
+      revoke: async (owner, id) => {
+        await call("DELETE", `${base(owner)}/links/${enc(id)}`);
+      },
+    },
     get: async (owner) => {
       const v = await call("GET", base(owner));
       return v === null || v === undefined || v === "" ? null : decode(gatewayPlanD, v);

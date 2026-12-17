@@ -2171,7 +2171,7 @@ POST /v1/code/agents/{owner}/gateway/keys GatewayKeyNew {name, seal_key, limits?
        daily tokens counted across all their keys), and limits they send are a 403. 400 a name (1 to 64 bytes, one line), a seal
        key or limits; 404 no plan; 409 no public addresses here, the host is gone, or it's too old to
        answer the key's hash (the key revoked again); a daemon's failure as for members. The commands
-       route refuses `gateway.client.issue` with `public` (403): only this route sends it.
+       route refuses `gateway.client.issue` with `public` (403). Only this route and a guest claim send it.
 DELETE /v1/code/agents/{owner}/gateway/keys/{client} → 204
        Revokes a public key: refused at the address at once, and `gateway.client.revoke` to the host
        now or at its next `hello`. A key that isn't there is revoked already (204). 404 no plan.
@@ -2181,6 +2181,28 @@ DELETE /v1/code/agents/{owner}/gateway/keys/{client} → 204
        at most 16 live ones (409; keys being made count, held in the write that counts them) and
        revokes only one they made (403 another's). At the public address a key works only while its
        maker is the owner or in its org, asked on every request (else it's answered as an unknown key).
+
+Guest access (docs/code/gateway.md, "Guest links"). Only managers create, list or revoke links
+(401 anonymous, 403 agents, review apps, members and other owners). A link is a bearer credential
+for one claim. No invitation, membership or roll session is created.
+
+POST /v1/code/agents/{owner}/gateway/links {name, limits?, enable_public?} → 201 {link: {id, name, expires_at}, token}
+       The `rgl_` token is returned once (`no-store`). The deadline in Unix milliseconds is 24 hours
+       from creation or the key's earlier end date. Limits default to the plan's current member limits
+       and apply to this key alone. `enable_public: true` explicitly turns on the public address
+       in the same transaction. 400 invalid name, limits or past expiry, 404 no plan, 409 public
+       address off or too many pending links.
+GET /v1/code/agents/{owner}/gateway/links → [{id, name, expires_at, client_id?}]
+       Unexpired pending links and claimed keys. `expires_at` is the claim deadline. A `client_id`
+       identifies the resulting key in `gateway.status`. No token or key is returned.
+DELETE /v1/code/agents/{owner}/gateway/links/{id} → 204
+       Cancel a pending link or revoke the key it issued, including a claim racing this request.
+       404 unknown link.
+POST /v1/code/agents/{owner}/gateway/links/claim {token, seal_key} → {sealed, url, limits}
+       Anonymous. The host seals a new public key to the recipient's one-time browser key with
+       `roll-gateway-public-key`. The response is `no-store`. The link is spent atomically with
+       activation. 400 invalid body or seal key, 404 missing, expired, used or revoked link or maker
+       no longer a manager, 409 public address off or a competing claim, 503 host unavailable.
 
 "Your model access" (docs/code/gateway.md): the owner's people (the owner, its org's admins and
 members, signed in; 401 anonymous, 403 agent tokens, bots, review apps and anyone else). A person's

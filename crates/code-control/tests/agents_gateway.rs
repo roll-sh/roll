@@ -800,6 +800,182 @@ async fn the_public_address_carries_a_keys_requests_to_the_host_until_its_revoke
     }
 }
 
+/// A guest can claim one individually limited key. Link previews, other accounts, a failed host
+/// and competing claims must never take its place or change what its manager agreed to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_link_yields_one_key_sealed_to_its_recipient() {
+    use agent_proto::gateway::PUBLIC_KEY_CONTEXT;
+    use agent_proto::seal::{key_pair, open_with, seal_with};
+    use roll_auth::credentials::{checksum_ok, new_secret};
+    use roll_crypto::sha2::{Digest, Sha256};
+    const BASE: &str = "/v1/code/agents/acme/gateway";
+    const LINKS: &str = "/v1/code/agents/acme/gateway/links";
+    const CLAIM: &str = "/v1/code/agents/acme/gateway/links/claim";
+    let w = Arc::new(world().await);
+    let (ana, _) = members(&w);
+    let (host, host_token) = w.machine("studio").await;
+    let mut p = plan(&host, "http://gw.local:8790");
+    p["member_limits"] = json!({ "models": ["claude-*"], "daily_tokens": 5000 });
+    assert_eq!(w.req("PUT", BASE, Some(p), &w.owner).await.0, StatusCode::OK);
+    let public = async |on| w.req("PUT", &format!("{BASE}/public"), Some(json!({ "on": on })), &w.owner).await.1;
+    let want = json!({ "name": "Lin" });
+    let make = async || w.req("POST", LINKS, Some(want.clone()), &w.owner).await;
+    let list = async || w.req("GET", LINKS, None, &w.owner).await.1;
+    assert_eq!(make().await.0, StatusCode::CONFLICT);
+    let bad = json!({"name":"Alex", "limits":{"expires_at":1}, "enable_public":true});
+    assert_eq!(w.req("POST", LINKS, Some(bad), &w.owner).await.0, StatusCode::BAD_REQUEST);
+    assert!(w.req("GET", BASE, None, &w.owner).await.1.get("public").is_none(), "failed creation must leave the address off");
+    let url = public(true).await["public"]["url"].clone();
+    assert_eq!(as_person(&w.a, "ana", &ana, "POST", LINKS, Some(want.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(as_person(&w.a, "ana", &ana, "GET", LINKS, None).await.0, StatusCode::FORBIDDEN);
+    for bad in [json!({"name": " "}), json!({"name": "Lin", "limits":{"daily_tokens":0}}), json!({"name": "Lin", "limits":{"expires_at":1}})] {
+        assert_eq!(w.req("POST", LINKS, Some(bad), &w.owner).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    let before = code_sql::now_ms();
+    let (s, made) = make().await;
+    assert_eq!(s, StatusCode::CREATED);
+    let token = made["token"].as_str().unwrap();
+    let id = made["link"]["id"].as_str().unwrap();
+    assert!(token.starts_with("rgl_") && checksum_ok(token));
+    assert!((before + 86_400_000..=code_sql::now_ms() + 86_400_000).contains(&made["link"]["expires_at"].as_i64().unwrap()));
+    assert_eq!(list().await, json!([made["link"]]));
+    let db = w.a.code.db.sql();
+    let hash: String = db.query_row("SELECT token_hash FROM agent_gateway_links WHERE id = ?", [id], |r| r.get(0)).unwrap();
+    assert_eq!(hash, hex::encode(Sha256::digest(token)));
+    let (secret, browser) = key_pair();
+    let claim = json!({ "token": token, "seal_key": browser });
+    let exchange = async |body: Value| w.a.req("POST", CLAIM, Some(body), None).await.0;
+    assert_eq!(w.a.req("GET", CLAIM, None, None).await.0, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(w.a.req("POST", "/v1/code/agents/ana/gateway/links/claim", Some(claim.clone()), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(exchange(json!({"token": token, "seal_key": browser, "limits": {}})).await, StatusCode::BAD_REQUEST);
+    assert_eq!(exchange(json!({"token": token, "seal_key": seal_key(0)})).await, StatusCode::BAD_REQUEST);
+    public(false).await;
+    assert_eq!(exchange(claim.clone()).await, StatusCode::CONFLICT);
+    public(true).await;
+    assert_eq!(exchange(claim.clone()).await, StatusCode::SERVICE_UNAVAILABLE, "offline leaves the link usable");
+    let mut h = connect(&w.url, &host_token, hello(1)).await;
+    let redeem = |b: Value| {
+        let w = w.clone();
+        tokio::spawn(async move {
+            let req = axum::http::Request::post(CLAIM).header("content-type", "application/json").body(axum::body::Body::from(b.to_string())).unwrap();
+            w.a.send(req).await
+        })
+    };
+    let pending = redeem(claim.clone());
+    let (cmd, issue) = command(&mut h).await;
+    let Command::GatewayClientIssue { name, machine, seal_key: to, public: true, by, limits } = issue else { panic!("expected a public key") };
+    assert_eq!((name.as_str(), machine, &to), ("Lin", None, &browser));
+    assert_eq!(by, Some(w.a.code.owner_or_404("acme").unwrap().id));
+    assert_eq!(limits.models, ["claude-*"]);
+    assert_eq!(limits.daily_tokens, Some(5000));
+    assert!(!limits.per_person);
+    assert_eq!(exchange(json!({"token": token, "seal_key": key_pair().1})).await, StatusCode::CONFLICT, "only one claim in flight");
+
+    let key = new_secret("rgk_");
+    let issued = IssuedClient {
+        client: GatewayClient { id: "gwc_guest".into(), name, created_by: by, public: true, limits, ..Default::default() },
+        sealed: seal_with(&to, PUBLIC_KEY_CONTEXT, &key).unwrap(),
+        key_hash: Some(hex::encode(Sha256::digest(&key))),
+    };
+    h.send(&DaemonFrame::Reply { id: cmd, result: Reply::GatewayClient(issued) }).await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(body["url"], url);
+    assert_eq!(body["limits"]["daily_tokens"], 5000);
+    assert!(!body.to_string().contains(&key) && !body.to_string().contains(token) && body.get("client").is_none());
+    let sealed: SealedSecret = serde_json::from_value(body["sealed"].clone()).unwrap();
+    assert_eq!(open_with(&secret, PUBLIC_KEY_CONTEXT, &sealed).unwrap().as_slice(), key.as_bytes());
+    assert!(open_with(&key_pair().0, PUBLIC_KEY_CONTEXT, &sealed).is_err());
+    assert_eq!(exchange(claim).await, StatusCode::NOT_FOUND);
+    assert_eq!(list().await[0]["client_id"], "gwc_guest");
+    let addr = format!("127.0.0.1:{}", w.url.rsplit(':').next().unwrap()).parse().unwrap();
+    let http = reqwest::Client::builder().resolve("gateway.localhost", addr).build().unwrap();
+    let lookup = async || http.get(format!("http://gateway.localhost:{}/v1/connect", addr.port())).bearer_auth(&key).send().await.unwrap().status();
+    assert_eq!(lookup().await, 200);
+    let revoking = {
+        let (w, path) = (w.clone(), format!("{LINKS}/{id}"));
+        tokio::spawn(async move { w.req("DELETE", &path, None, &w.owner).await.0 })
+    };
+    let (cmd, revoke) = command(&mut h).await;
+    assert!(matches!(revoke, Command::GatewayClientRevoke { client } if client == "gwc_guest"));
+    assert_eq!(lookup().await, 401, "revoked before the daemon answers");
+    h.send(&DaemonFrame::Reply { id: cmd, result: Reply::Ok }).await;
+    assert_eq!(revoking.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(list().await, json!([]));
+    for value in [token, &key, &sealed.ct] {
+        assert!(files_holding(w.a.dir.path(), value).is_empty());
+    }
+}
+
+/// Expiry, leak detection and an explicit revoke stop a link, even while the daemon is making a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_guest_link_never_hands_out_a_key() {
+    const BASE: &str = "/v1/code/agents/acme/gateway";
+    const LINKS: &str = "/v1/code/agents/acme/gateway/links";
+    const CLAIM: &str = "/v1/code/agents/acme/gateway/links/claim";
+    let w = Arc::new(world().await);
+    let (host, host_token) = w.machine("studio").await;
+    let mut h = connect(&w.url, &host_token, hello(1)).await;
+    w.req("PUT", BASE, Some(plan(&host, "http://gw.local:8790")), &w.owner).await;
+    let until = code_sql::now_ms() + 3_600_000;
+    let make = async || {
+        let (s, made) = w.req("POST", LINKS, Some(json!({"name":"Alex", "limits":{"expires_at":until}, "enable_public":true})), &w.owner).await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(made["link"]["expires_at"], until);
+        (made["link"]["id"].as_str().unwrap().to_string(), json!({"token": made["token"], "seal_key": agent_proto::seal::key_pair().1}))
+    };
+    let (id, expired) = make().await;
+    assert_eq!(w.req("GET", BASE, None, &w.owner).await.1["public"]["on"], true);
+    w.a.code.db.sql().execute("UPDATE agent_gateway_links SET expires_at = 1 WHERE id = ?", [id]).unwrap();
+    assert_eq!(w.a.req("POST", CLAIM, Some(expired), None).await.0, StatusCode::NOT_FOUND);
+    let (_, leaked) = make().await;
+    assert!(w.a.code.revoke_leaked_gateway_link(leaked["token"].as_str().unwrap()).is_some());
+    assert_eq!(w.a.req("POST", CLAIM, Some(leaked), None).await.0, StatusCode::NOT_FOUND);
+
+    let (id, claim) = make().await;
+    let pending = {
+        let (w, body) = (w.clone(), claim.clone());
+        tokio::spawn(async move { w.a.req("POST", CLAIM, Some(body), None).await })
+    };
+    let (cmd, issue) = command(&mut h).await;
+    let Command::GatewayClientIssue { limits, by, .. } = issue else { panic!("expected a key") };
+    assert_eq!(limits.expires_at, Some(until as u64));
+    assert_eq!(w.req("DELETE", &format!("{LINKS}/{id}"), None, &w.owner).await.0, StatusCode::NO_CONTENT);
+    let issued = IssuedClient {
+        client: GatewayClient { id: "gwc_late".into(), public: true, limits, created_by: by, ..Default::default() },
+        sealed: sealed_box("LATE"), key_hash: Some("a".repeat(64)),
+    };
+    h.send(&DaemonFrame::Reply { id: cmd, result: Reply::GatewayClient(issued) }).await;
+    let (cmd, revoke) = command(&mut h).await;
+    assert!(matches!(revoke, Command::GatewayClientRevoke { client } if client == "gwc_late"));
+    h.send(&DaemonFrame::Reply { id: cmd, result: Reply::Ok }).await;
+    let (s, body) = pending.await.unwrap();
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(body.get("sealed").is_none());
+    assert_eq!(w.a.code.db.sql().query_row("SELECT count(*) FROM agent_gateway_keys WHERE client_id = 'gwc_late'", (), |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(w.a.req("POST", CLAIM, Some(claim), None).await.0, StatusCode::NOT_FOUND);
+
+    // The person who shared it has to be a manager when the guest claims it too.
+    let (ana, _, reach) = people(&w);
+    let org = w.a.code.owner_or_404("acme").unwrap().id;
+    let access = code_control::OrgAccess { repos: None, manages: true };
+    let orgs = code_control::Orgs(Arc::new(std::collections::BTreeMap::from([(org, access)])));
+    reach.by_user.lock().unwrap().insert("usr_ana".into(), orgs.clone());
+    reach.by_owner.lock().unwrap().insert(ana.clone(), orgs);
+    let (status, made) = as_person(&w.a, "ana", &ana, "POST", LINKS, Some(json!({"name":"Guest"}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    reach.leave("ana", &ana);
+    let claim = json!({"token": made["token"], "seal_key": agent_proto::seal::key_pair().1});
+    assert_eq!(w.a.req("POST", CLAIM, Some(claim), None).await.0, StatusCode::NOT_FOUND);
+    let (_, old) = make().await;
+    assert_eq!(w.req("DELETE", BASE, None, &w.owner).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.req("GET", LINKS, None, &w.owner).await.1, json!([]));
+    assert_eq!(w.a.req("POST", CLAIM, Some(old), None).await.0, StatusCode::NOT_FOUND);
+}
+
 /// acme's people for "Your model access": ana and bo, members who don't manage it, by their roll
 /// user id and their roll code owner.
 #[derive(Default)]

@@ -7,10 +7,11 @@
  * its next request; no other key notices.
  */
 
-import { MoreHorizontal } from "lucide-react";
+import { Link2, MoreHorizontal } from "lucide-react";
 import { useMemo, useState } from "react";
 import { IDENTITY_COLORS, PUBLIC_KEY_CONTEXT, type GatewayClient, type GatewayKeyMade, type GatewayKeyNew, type IdentityColor, type KeyLimits } from "@/lib/agents-api";
 import { oneTimeKey } from "@/lib/agents-seal";
+import { connectCommand } from "@/lib/gateway-connect";
 import { compact } from "@/lib/agents-gateway";
 import { copyPlain, copySecret } from "@/lib/clipboard";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -25,25 +26,6 @@ import { useUsage } from "./panes";
 import { Labeled, message, primaryBtn, Problem, smallBtn, textBtn } from "./shared";
 
 const DAY = 86_400_000;
-/** Where `roll connect` asks for a gateway when it isn't told: roll's own. */
-const DEFAULT_GATEWAY = "https://gateway.roll.sh";
-
-/** `https://acme-x7k2.gateway.roll.sh` → `https://gateway.roll.sh`, the domain `roll connect` asks. */
-export function gatewayDomain(url: string): string {
-  try {
-    const u = new URL(url);
-    return `${u.protocol}//${u.host.split(".").slice(1).join(".")}`;
-  } catch {
-    return DEFAULT_GATEWAY;
-  }
-}
-
-/** The command that sets up a computer. It asks for the key (never an argument: that would put
- *  the key in the shell's history and the process list). */
-export function connectCommand(url: string): string {
-  const domain = gatewayDomain(url);
-  return ["roll connect", ...(domain === DEFAULT_GATEWAY ? [] : [`--gateway ${domain}`])].join(" ");
-}
 
 const day = (t: number) => new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 
@@ -64,7 +46,7 @@ function colourOf(key: string): IdentityColor {
 
 const initial = (name: string) => (name.match(/[A-Za-z0-9]/)?.[0] ?? "?").toUpperCase();
 
-export function ConnectPane({ view }: { view: GatewayView }) {
+export function ConnectPane({ view, onGuests }: { view: GatewayView; onGuests: () => void }) {
   const { services, owner } = useAgents();
   const plan = view.plan!;
   const pub = plan.public;
@@ -128,11 +110,16 @@ export function ConnectPane({ view }: { view: GatewayView }) {
           <h3 className="text-[15px] font-semibold tracking-[-0.02em]">Use it from any computer</h3>
           <p className="mt-1 text-[12.5px] text-muted">One address for everyone; each person or computer gets its own key. Revoke a key and only it stops.</p>
         </div>
-        <div className="flex shrink-0 items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-2.5 text-[12.5px] text-muted">
             Public
             <Switch checked={!!pub?.on} disabled={busy || !services?.gateway} onCheckedChange={(on) => void setPublic(on)} aria-label="Its public address answers" />
           </label>
+          {services?.gateway?.guestLinks && (
+            <button type="button" className={smallBtn} onClick={onGuests}>
+              <Link2 className="size-3.5" /> Guest links
+            </button>
+          )}
           <button type="button" disabled={!view.live || !services?.gateway} onClick={() => setMaking((m) => ({ n: m.n + 1, open: true }))} className={primaryBtn} title={view.live ? undefined : `${view.hostName} makes keys: it isn't connected`}>
             New key
           </button>
@@ -336,7 +323,7 @@ const field = cn(box, "w-full");
 
 /** The fields that say what a key may do (models, an end date, tokens a day), and what they say
  *  as limits, or why they can't. A per-person budget stays one. */
-function useLimitFields(l: KeyLimits) {
+export function useLimitFields(l: KeyLimits) {
   const [models, setModels] = useState<ModelChoice>(!l.models?.length ? "all" : l.models.length === 1 && l.models[0] === "claude-*" ? "claude" : "pick");
   const [patterns, setPatterns] = useState((l.models ?? []).join(", "));
   const [ends, setEnds] = useState(l.expires_at ? new Date(l.expires_at).toISOString().slice(0, 10) : "");

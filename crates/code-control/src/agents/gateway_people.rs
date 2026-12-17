@@ -279,6 +279,7 @@ impl Code {
                 params![now(), org, person],
             )?;
             c.execute("DELETE FROM agent_gateway_holds WHERE owner_id = ? AND person_id = ?", params![org, person])?;
+            c.execute("DELETE FROM agent_gateway_links WHERE owner_id = ? AND created_by = ?", params![org, person])?;
             // The org's bots' keys for the turns they asked.
             crate::bots::gateway::revoke_on(c, crate::bots::gateway::Keys::Person { owner: org, person })?;
             Ok(())
