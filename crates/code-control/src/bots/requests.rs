@@ -437,6 +437,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
+        "place": super::place::place_json(&p["data"]), "profile_secret": super::profile::secret_json(&p["data"]),
         "sandbox": sandbox, "platform": platform, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": answer, "parked": p["data"]["parked"] == true,
@@ -688,7 +689,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // A platform card's answer was decided in roll-access above: the bot's call (waiting, or
             // sent again) runs or is refused there. A turn that ended is carried on by its own
             // owner (§5.12, "Parked asks": after this match, a parked turn's yes carries it on).
-            ("approval", "manage" | "sandbox" | "platform") => {}
+            ("approval", "manage" | "sandbox" | "platform" | "place" | "profile_secret") => {}
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();
@@ -743,6 +744,12 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
         super::manage::approved(&code, &caller, &r.payload["data"]).await?;
+    }
+    // A placement card (§4.5): made where the person chose, as them.
+    if !expired && r.kind == "approval" && r.payload["data"]["for"] == "place"
+        && let Some(opt) = option.as_deref().filter(|o| o.starts_with("space:"))
+    {
+        super::place::approved(&code, &caller, &r.session, &r.payload, opt).await?;
     }
     if !expired && sandbox && option.as_deref() == Some("approve") {
         // A person can close the panel while the backend is responding. Keep the outcome

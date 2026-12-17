@@ -25,7 +25,7 @@ import {
 import { decode } from "./decode";
 import { agentsWorkspace, applyEvents, applySnapshot, emptyData, follow, type AgentsData } from "./agents-store";
 import { isAutomationEvent, type AutomationEvent } from "./automations-store";
-import { emitBot } from "./bots-events";
+import { emitBot, emitProfile } from "./bots-events";
 import { streamSse } from "./sse";
 
 export interface AgentsTransport {
@@ -259,6 +259,11 @@ export class AgentsClient {
     if (ev.type === "bot" || ev.type === "bot_session" || ev.type === "bot_request" || ev.type === "bot_routine") {
       for (const l of this.botListeners) l(ev);
       emitBot(ev, this.owner);
+      return;
+    }
+    // A person's own profile: theirs, on their own stream only (`bots-events.ts`).
+    if (ev.type === "profile") {
+      emitProfile(ev.profile);
       return;
     }
     if (ev.type === "delta" && ev.delta.type === "terminal") {

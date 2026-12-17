@@ -532,7 +532,7 @@ fn cursor_of(ev: &StreamEvent) -> Option<u64> {
         | StreamEvent::Automation { cursor, .. }
         | StreamEvent::AutomationRemoved { cursor, .. }
         | StreamEvent::AutomationRun { cursor, .. } => Some(*cursor),
-        StreamEvent::Delta { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } | StreamEvent::BotRoutine { .. } => None,
+        StreamEvent::Delta { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } | StreamEvent::BotRoutine { .. } | StreamEvent::Profile { .. } => None,
     }
 }
 
@@ -552,6 +552,7 @@ fn kind_of(ev: &StreamEvent) -> &'static str {
         StreamEvent::Bot { .. } => "bot",
         StreamEvent::BotRequest { .. } => "bot_request",
         StreamEvent::BotRoutine { .. } => "bot_routine",
+        StreamEvent::Profile { .. } => "profile",
     }
 }
 
@@ -570,7 +571,8 @@ impl Stream {
             | StreamEvent::BotSession { .. }
             | StreamEvent::Bot { .. }
             | StreamEvent::BotRequest { .. }
-            | StreamEvent::BotRoutine { .. } => true,
+            | StreamEvent::BotRoutine { .. }
+            | StreamEvent::Profile { .. } => true,
             StreamEvent::Delta { delta, .. } => match delta {
                 agent_proto::Delta::Text { thread, .. } | agent_proto::Delta::Output { thread, .. } => self.filter.threads.iter().any(|t| t == thread.as_str()),
                 agent_proto::Delta::Terminal { .. } => true,

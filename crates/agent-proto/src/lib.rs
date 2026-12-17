@@ -3280,6 +3280,10 @@ pub enum StreamEvent {
     /// `last` the run, its `standing` approvals), upserted by `routine.id`; `{id, bot, deleted:
     /// true}` once it's removed. No SSE `id:`; the newest `updated_at` wins.
     BotRoutine { routine: Box<Value> },
+    /// A person's own profile changed (docs/code/bots.md §7.9): the whole `Profile` of
+    /// `bots-api.ts`, sent only on that person's own owner's stream, which nobody else reads. No
+    /// SSE `id:`; `GET /v1/code/me/profile` reads it again.
+    Profile { profile: Box<Value> },
 }
 
 /// roll code's MCP server for one bot turn: its bearer token (the turn's, docs/code/bots.md
