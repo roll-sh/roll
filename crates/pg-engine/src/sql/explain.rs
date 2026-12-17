@@ -11815,13 +11815,19 @@ impl Builder<'_, '_> {
         agg.width = app.width;
         agg.startup_cost = app.total_cost + app.rows * costs::CPU_OPERATOR_COST * ncols as f64;
         agg.total_cost = agg.startup_cost + agg.rows * costs::CPU_TUPLE_COST;
+        // (Past work_mem its table spills, as the union's alone: what a LIMIT's bounded Sort
+        // over it starts from.)
+        let g = crate::sql::paths::Gucs::read(self.ctx);
+        let (spill_startup, spill_total, parts) = g.hashagg_spill(app.rows, app.width, agg.rows, 0, 0.0);
+        plan_partitions(&mut agg.details, parts);
+        agg.startup_cost += spill_startup;
+        agg.total_cost += spill_total;
         let list: Vec<String> = keys
             .iter()
             .map(|k| self.show(&k.expr, &exported, Cx::Upper) + &sort_suffix(k))
             .collect();
         let mut hs = ExNode::new("Sort");
         self.sort_costs(&mut hs, &agg);
-        let g = crate::sql::paths::Gucs::read(self.ctx);
         let types = crate::sql::paths::analyzejoins::col_types(arms[0]);
         let can_hash = all_hashable(self.ctx, &types);
         agg.disabled = !g.hashagg;
@@ -11996,24 +12002,39 @@ impl Builder<'_, '_> {
         // the sorted ones (Limit -> Sort -> HashAggregate).
         let mut others: Vec<ExNode> = Vec::new();
         let mut best = hs;
+        // (add_path between the union's two sorted paths, in one order: the one fuzzily no
+        // cheaper in total and no sooner to start than the other isn't kept, for a LIMIT
+        // either.)
+        let (keep_whole, keep_merged) = match (&sorted_whole, &merged) {
+            (Some((sb, _)), Some((mb, _))) => {
+                let keep_merged = !parallel::outdone(mb, sb);
+                (!parallel::outdone(sb, mb) || !keep_merged, keep_merged)
+            }
+            _ => (true, true),
+        };
         if led {
             // (The union's paths are in the ORDER BY's order as they are: the Append sorted
             // when it costs less than hashing and sorting; the arms merged when that
             // dominates what was kept, fuzzily, as add_path between paths in one order.)
+            let mut best_is_whole = false;
             if let Some((_, top)) = sorted_whole {
                 if !can_hash || parallel::cheaper(&top, &best) {
                     let hashed = std::mem::replace(&mut best, top);
+                    best_is_whole = true;
                     if can_hash {
                         others.push(hashed);
                     }
-                } else {
+                } else if keep_whole {
                     others.push(top);
                 }
             }
             if let Some((_, top)) = merged {
                 if parallel::dominates(&top, &best) {
-                    others.insert(0, std::mem::replace(&mut best, top));
-                } else {
+                    let old = std::mem::replace(&mut best, top);
+                    if !best_is_whole || keep_whole {
+                        others.insert(0, old);
+                    }
+                } else if keep_merged {
                     others.push(top);
                 }
             }

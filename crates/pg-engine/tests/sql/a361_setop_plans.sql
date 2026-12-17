@@ -27,6 +27,13 @@ EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1 LIMIT 200
 EXPLAIN SELECT n FROM (SELECT n FROM a361t_a UNION SELECT n FROM a361t_b) s ORDER BY 1 LIMIT 3;
 SELECT n FROM (SELECT n FROM a361t_a UNION SELECT n FROM a361t_b) s ORDER BY 1 LIMIT 3;
 EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b LIMIT 3;
+-- An OFFSET alone reads to the end: of the union's two sorted paths the one the other dominates isn't kept.
+EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1 OFFSET 5;
+-- Past work_mem the hashed form spills: the arms merged start sooner than a bounded Sort over it.
+SET work_mem = '64kB';
+EXPLAIN SELECT id FROM a361t_a UNION SELECT id FROM a361t_b ORDER BY 1 LIMIT 3;
+EXPLAIN SELECT id, t FROM a361t_a UNION SELECT id, t FROM a361t_b ORDER BY 1, 2 LIMIT 3;
+RESET work_mem;
 -- A subquery read as it is: its scan free, the projection above costing its expressions; read in another
 -- order, charged.
 EXPLAIN SELECT n, n + 1 AS m FROM (SELECT n FROM a361t_a UNION SELECT n FROM a361t_b) s;

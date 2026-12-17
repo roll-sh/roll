@@ -116,6 +116,32 @@ pub(super) fn dominates(a: &ExNode, b: &ExNode) -> bool {
     b.total_cost > a.total_cost * 1.000_000_000_1
 }
 
+/// add_path between two paths in one order where a low start counts (a LIMIT above may
+/// take it): whether `p` makes `o` redundant. `o` stays when it has fewer disabled nodes,
+/// is clearly (1%) cheaper in total, is clearly dearer in total but clearly sooner to start
+/// (compare_path_costs_fuzzily's COSTS_DIFFERENT), or is fuzzily as cheap in total and
+/// clearly sooner to start.
+pub(super) fn outdone(o: &ExNode, p: &ExNode) -> bool {
+    const FUZZ: f64 = 1.01;
+    let (d_o, d_p) = (disabled_nodes(o), disabled_nodes(p));
+    if d_o != d_p {
+        return d_o > d_p;
+    }
+    if o.total_cost > p.total_cost * FUZZ {
+        return p.startup_cost <= o.startup_cost * FUZZ;
+    }
+    if p.total_cost > o.total_cost * FUZZ {
+        return false;
+    }
+    if o.startup_cost > p.startup_cost * FUZZ {
+        return true;
+    }
+    if p.startup_cost > o.startup_cost * FUZZ {
+        return false;
+    }
+    o.total_cost >= p.total_cost
+}
+
 /// add_path with an unordered path `h` and one with pathkeys `s`: whether `h` stays
 /// (fewer disabled nodes, or fuzzily cheaper in total cost, or fuzzily the same total but
 /// cheaper to start; fuzzily the same, the ordered one dominates it).
