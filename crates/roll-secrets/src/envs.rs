@@ -1355,7 +1355,7 @@ pub(crate) fn drop_env(c: &Conn<'_>, env: &EnvRow) -> Result<()> {
     c.execute(&format!("{}env_id = ?)", crate::intercept::RECHECK_HOLDERS), [&env.id])?;
     c.execute("DELETE FROM key_hosts WHERE secret_id IN (SELECT id FROM secrets WHERE env_id = ?)", [&env.id])?;
     c.execute("DELETE FROM totp_checks WHERE secret_id IN (SELECT id FROM secrets WHERE env_id = ?)", [&env.id])?;
-    for t in ["secrets", "versions", "requests", "leases", "folders", "imports", "exports", "folder_policies", "placeholders", "freezes", "syncs", "notices", "read_bursts", "shares", "value_requests", "lasting_approvals"] {
+    for t in ["secrets", "versions", "requests", "leases", "folders", "imports", "exports", "folder_policies", "placeholders", "freezes", "syncs", "notices", "read_bursts", "shares", "value_requests", "lasting_approvals", "preview_reads"] {
         c.execute(&format!("DELETE FROM {t} WHERE env_id = ?"), [&env.id])?;
     }
     c.execute("DELETE FROM imports WHERE from_env_id = ?", [&env.id])?;
@@ -1413,5 +1413,5 @@ fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
         + count("SELECT COUNT(DISTINCT path) FROM exports WHERE env_id = ?", &env.id)?
         + count("SELECT COUNT(*) FROM gateways WHERE project_id = ?", &env.project_id)?
         + count("SELECT COUNT(*) FROM backup_schedules WHERE project_id = ?", &env.project_id)?
-        + count("SELECT COUNT(*) FROM lasting_approvals WHERE registration = 'preview' AND env_id = ?", &env.id)?)
+        + count("SELECT COUNT(*) FROM preview_reads WHERE env_id = ?", &env.id)?)
 }

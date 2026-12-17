@@ -37,6 +37,17 @@ CREATE TABLE IF NOT EXISTS lasting_approvals (
     PRIMARY KEY (registration, registration_id, env_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS lasting_approvals_env ON lasting_approvals (env_id);
+CREATE TABLE IF NOT EXISTS preview_reads (
+    project_id TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    env_id TEXT NOT NULL,
+    lasting TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    made_by TEXT NOT NULL,
+    made_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, rule, env_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS preview_reads_env ON preview_reads (env_id);
 ";
 
 /// The most rows of each kind listed.
@@ -240,13 +251,9 @@ impl Secrets {
         if let Some((bucket, recipient, made_at, by, paused_at)) = schedule {
             out.push(Found { id: env.project_id.clone(), lasting: crate::backup_schedule::lasting(self.keys()?, slug, &bucket, &recipient), by, made_at, active: paused_at.is_none(), approval: None });
         }
-        // roll previews' rules, each read by the project's trusted previews under its approval
-        // (`PreviewRead`): its maker is whoever asked for it, the credential that used it.
-        let previews: Vec<(String, String, String, i64)> = c.query(
-            "SELECT a.registration_id, q.lasting, q.requested_by, a.at FROM lasting_approvals a JOIN reveal_requests q ON q.id = a.request_id WHERE a.registration = 'preview' AND a.env_id = ? AND q.lasting IS NOT NULL ORDER BY a.at DESC LIMIT ?",
-            params![env.id, LIST_MAX],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+        // roll previews' rules its trusted previews read it by, as saved (`PreviewRead`).
+        let previews: Vec<(String, String, String, i64)> =
+            c.query("SELECT rule, lasting, made_by, made_at FROM preview_reads WHERE env_id = ? ORDER BY made_at DESC LIMIT ?", params![env.id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         for (id, lasting, by, made_at) in previews {
             let Ok(lasting) = serde_json::from_str::<Lasting>(&lasting) else { continue };
             out.push(Found { id, lasting, by, made_at, active: true, approval: None });
@@ -271,16 +278,19 @@ impl Secrets {
     /// roll previews saving a project's rules as `caller` (docs/previews.md, "Secrets"). Each of
     /// `asked` (read by trusted previews now and not before: `secrets.allow_production` turned on,
     /// a new base, a new reference) needs reveal on its folder and, where its environment asks for
-    /// approved reveals, a lasting approval for exactly it: every one is checked first, using none,
-    /// so one refused refuses them all and spends nothing; then each is used and recorded. Each of
-    /// `kept` (read before too: the dashboard's form sends every rule back) is asked nothing, but
-    /// one with no approval kept uses one that's waiting for it; those still without one are
-    /// answered (their definitions, to ask with). What the project's other rules recorded is
-    /// dropped. previews' rules are in its own database, so this is recorded before they're saved:
-    /// if that save fails, a record names a rule no preview reads by, which opens nothing (a
-    /// preview reads by its rules as saved, [`Secrets::preview_reads_unheld`]); it shows in the
-    /// list until the project's next save drops it.
+    /// approved reveals, a lasting approval for exactly it (none for a caller who waits on no one:
+    /// the operator, an admin's session, a token with no person): every one is checked first,
+    /// using none, so one refused refuses them all and spends nothing; then each is used, and what
+    /// was saved, by whom and under which approval is recorded here. Each of `kept` (read before
+    /// too: the dashboard's form sends every rule back) is asked nothing, but one with no record
+    /// here is recorded when it passes now (an approval that's waiting for it is used); those still
+    /// without one are answered (their definitions, to ask with). What the project's other rules
+    /// recorded is dropped. previews' rules are in its own database, so this is recorded before
+    /// they're saved: if that save fails, a record names a rule no preview reads by, which opens
+    /// nothing (a preview reads by its rules as saved, [`Secrets::preview_reads_unheld`]); it shows
+    /// in the list until the project's next save drops it.
     pub fn keep_preview_reads(&self, caller: &Caller, project: &str, asked: &[PreviewRead], kept: &[PreviewRead]) -> Result<Vec<Lasting>> {
+        let by = self.maker_of(caller)?;
         for r in asked {
             if !caller.allows(Action::Reveal, &r.scope(project)) {
                 return Err(Error::Forbidden(format!("{}: letting trusted previews read {}:{} needs reveal there in roll secrets", r.rule, r.environment, r.path)));
@@ -307,12 +317,23 @@ impl Secrets {
         let rules: Vec<&str> = asked.iter().chain(kept).map(|r| r.rule.as_str()).collect();
         let now = self.db.now_ms()?;
         self.db.write(|c| {
-            let recorded: Vec<String> = c.query("SELECT DISTINCT registration_id FROM lasting_approvals WHERE registration = 'preview' AND project_id = ?", [project], |r| r.get(0))?;
-            for id in recorded.iter().filter(|id| !rules.contains(&id.as_str())) {
-                c.execute("DELETE FROM lasting_approvals WHERE registration = 'preview' AND project_id = ? AND registration_id = ?", [project, id.as_str()])?;
+            let recorded: Vec<String> = c.query("SELECT DISTINCT rule FROM preview_reads WHERE project_id = ?", [project], |r| r.get(0))?;
+            for rule in recorded.iter().filter(|rule| !rules.contains(&rule.as_str())) {
+                c.execute("DELETE FROM preview_reads WHERE project_id = ? AND rule = ?", [project, rule.as_str()])?;
+                c.execute("DELETE FROM lasting_approvals WHERE registration = 'preview' AND project_id = ? AND registration_id = ?", [project, rule.as_str()])?;
             }
-            for (r, l) in &used {
-                l.record(c, project, "preview", &r.rule, None, now)?;
+            for (r, lasted) in &used {
+                c.execute("DELETE FROM preview_reads WHERE project_id = ? AND rule = ?", [project, r.rule.as_str()])?;
+                lasted.record(c, project, "preview", &r.rule, None, now)?;
+                // Only where the environment asks: nowhere else is it waited on.
+                let env: Option<String> = c.query_row(GATED_ENV, [project, r.environment.as_str()], |x| x.get(0)).optional()?;
+                if let Some(env) = env {
+                    let l = r.lasting();
+                    c.execute(
+                        "INSERT INTO preview_reads (project_id, rule, env_id, lasting, digest, made_by, made_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        params![project, r.rule, env, crate::json(&l), l.digest(project), by, now],
+                    )?;
+                }
             }
             Ok::<_, Error>(())
         })?;
@@ -320,10 +341,10 @@ impl Secrets {
     }
 
     /// Why each of `reads` (a project's trusted previews' rules as saved) may not read its
-    /// environment now, if it may not: the environment asks for approved reveals and no lasting
-    /// approval for exactly that rule is recorded (made before, or dropped), or whoever it was
-    /// approved for may no longer reveal there. Its trusted previews then resolve as untrusted.
-    /// Asked at every start and wake, never cached. Names only.
+    /// environment now, if it may not: the environment asks for approved reveals and nothing
+    /// saved exactly that rule here since (rules from before it was asked, or dropped), or whoever
+    /// saved it may no longer reveal there. Its trusted previews then resolve as untrusted. Asked
+    /// at every start and wake, never cached. Names only.
     pub fn preview_reads_unheld(&self, project: &str, reads: &[PreviewRead]) -> Result<Vec<String>> {
         Ok(self.unheld(project, reads)?.into_iter().flatten().collect())
     }
@@ -333,28 +354,17 @@ impl Secrets {
         for r in reads {
             let digest = r.lasting().digest(project);
             let kept: Option<Option<String>> = self.db.read(|c| {
-                let env: Option<String> = c
-                    .query_row(
-                        "SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1",
-                        [project, r.environment.as_str()],
-                        |x| x.get(0),
-                    )
-                    .optional()?;
+                let env: Option<String> = c.query_row(GATED_ENV, [project, r.environment.as_str()], |x| x.get(0)).optional()?;
                 let Some(env) = env else { return Ok(None) };
-                let by: Option<String> = c
-                    .query_row(
-                        "SELECT q.requested_by FROM lasting_approvals a JOIN reveal_requests q ON q.id = a.request_id WHERE a.registration = 'preview' AND a.registration_id = ? AND a.env_id = ? AND q.digest = ?",
-                        params![r.rule, env, digest],
-                        |x| x.get(0),
-                    )
-                    .optional()?;
+                let by: Option<String> =
+                    c.query_row("SELECT made_by FROM preview_reads WHERE project_id = ? AND rule = ? AND env_id = ? AND digest = ?", params![project, r.rule, env, digest], |x| x.get(0)).optional()?;
                 Ok::<_, Error>(Some(by))
             })?;
             out.push(match kept {
                 None => None,
                 Some(None) => Some(format!("{}: {} asks for approved reveals, and no lasting approval for this rule is kept", r.rule, r.environment)),
                 Some(Some(by)) if !self.registration_reaches(&by, &[(Action::Reveal, r.scope(project))])? => {
-                    Some(format!("{}: {by}, whose lasting approval it was saved under, may no longer reveal {}:{}", r.rule, r.environment, r.path))
+                    Some(format!("{}: {by}, who saved it, may no longer reveal {}:{}", r.rule, r.environment, r.path))
                 }
                 Some(Some(_)) => None,
             });
@@ -362,6 +372,9 @@ impl Secrets {
         Ok(out)
     }
 }
+
+/// An environment of a project (`?`, its slug `?`) that asks for approved reveals: its id.
+const GATED_ENV: &str = "SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1";
 
 /// A share's id here: the project it's shared with and the folder.
 pub(crate) fn export_id(to: &str, path: &str) -> String {
