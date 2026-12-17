@@ -188,7 +188,7 @@ impl Code {
                     None => super::sessions::asker(self, caller, bot)?,
                 };
                 let rights = self.bot_caller_with(bot.clone(), None, Some(a.principal.clone()))?;
-                if !rights.repos.contains_key(&r.id) {
+                if rights.permission_on(r).is_none() {
                     return Err(Error::Coded(403, "cannot_summon", format!("@{} has no access to {} within your rights.", bot.handle, r.full_name())));
                 }
                 Some(a)
@@ -296,7 +296,7 @@ impl Code {
         let Some(bot) = named_bot(self, r, &reviewer.name)? else { return Ok(None) };
         let a = super::sessions::asker(self, caller, &bot)?;
         let rights = self.bot_caller_with(bot.clone(), None, Some(a.principal.clone()))?;
-        if !rights.repos.contains_key(&r.id) {
+        if rights.permission_on(r).is_none() {
             return Err(Error::Coded(403, "cannot_summon", format!("@{} has no access to {}.", bot.handle, r.full_name())));
         }
         let as_reviewer = Reviewer::agent(&bot.handle);

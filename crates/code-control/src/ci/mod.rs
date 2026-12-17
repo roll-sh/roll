@@ -367,6 +367,13 @@ pub struct CouldntRun {
     pub about: Option<crate::About>,
 }
 
+/// Whether a check's table (its canonical JSON, as [`Ctx::specs`] keeps it) says it runs on the
+/// change's preview (`preview = true`; docs/previews.md, "Your own tests on the preview"). The
+/// tree's own table says it, as its own `image` and `run` are what a run of it runs.
+pub fn on_preview(table: &str) -> bool {
+    serde_json::from_str::<Value>(table).is_ok_and(|t| t.get("preview").and_then(Value::as_bool) == Some(true))
+}
+
 /// A check table's keys that only roll CI's decisions read (`paths`, `needs`, `reuse`): changing
 /// them changes nothing a runner is asked for.
 const DECISION_KEYS: [&str; 3] = ["paths", "needs", "reuse"];
@@ -597,7 +604,8 @@ impl Code {
             let tables = checks.iter().map(|(n, t)| (n.clone(), canonical(&serde_json::to_value(t).unwrap_or(Value::Null)))).collect();
             let ctx = self.ci_context(job, tables);
             for name in checks.keys().filter(|n| job.only.is_none_or(|o| o.contains(*n))) {
-                let d = if job.probe {
+                // A check on the change's preview is never probed: the default branch has none.
+                let d = if job.probe && !ctx.specs.get(name).is_some_and(|s| on_preview(s)) {
                     Decided { check: queued(name, decision(DecisionKind::Run, format!("runs: does it run on {} at all?", job.repo.default_branch))), key: None, rank: 0.0, run: None }
                 } else {
                     self.decide(job, &ctx, name)
@@ -986,6 +994,8 @@ impl Code {
             (None, Some(crate::JobEnd::OutOfMemory)) => ("out_of_memory", None),
             (None, None) if done.status == CheckStatus::Success => ("passed", None),
             (None, None) if done.status == CheckStatus::Skipped => ("not_run", None),
+            // The runner gave it up itself (a check on a preview whose change moved on).
+            (None, None) if done.status == CheckStatus::Cancelled => ("cancelled", None),
             (None, None) => ("failed", None),
         };
         let about = reported.and_then(|c| c.about).map(|a| match a {
@@ -1358,18 +1368,29 @@ impl Code {
         let run = |reason: String, key: Option<String>| Decided { check: queued(name, decision(DecisionKind::Run, format!("{reason}{brief}"))), key, rank: stats.rank(), run: None };
         // Asked for by a person: it runs, whatever a skip, a pass or history would say (a failure
         // is never reused anyway); its inputs are named as any run's, so its pass may be kept.
+        // A check on the change's preview (`preview = true`). Only a change has a preview: a
+        // queue batch's run, a landed head's and a probe settle it as skipped, saying so. On a
+        // change it runs at every head its `paths` don't skip: no pass stands for it and none of
+        // its own is kept (the preview's data is an input no key names), and it's never left to
+        // a later stage, which wouldn't run it.
+        let on_preview = ctx.specs.get(name).is_some_and(|s| on_preview(s));
+        if on_preview && (job.stage != Stage::Change || job.change.is_none() || job.probe) {
+            let reason = "skipped: it runs on a change's preview (preview = true), and only a change's own head has one".to_string();
+            return Decided { check: finished(name, CheckStatus::Skipped, decision(DecisionKind::Skipped, reason)), key: None, rank: 0.0, run: None };
+        }
+        let keyed = job.trusted && !on_preview;
         if let Some(r) = job.rerun.filter(|r| r.check == name) {
             let rule = job.settings.ci.checks.get(name).cloned().unwrap_or_default();
-            let key = if job.trusted { self.ci_inputs(job, ctx, name, &rule).ok() } else { None };
+            let key = if keyed { self.ci_inputs(job, ctx, name, &rule).ok() } else { None };
             let mut d = run(format!("runs again: {} asked for it", r.by), key);
             d.run = Some(r.number);
             return d;
         }
         let Some(rule) = job.settings.ci.checks.get(name) else {
-            let key = if job.trusted { self.ci_inputs(job, ctx, name, &CheckRule::default()).ok() } else { None };
+            let key = if keyed { self.ci_inputs(job, ctx, name, &CheckRule::default()).ok() } else { None };
             return run(format!("runs: {} doesn't declare it yet", job.repo.default_branch), key);
         };
-        let key = if job.trusted {
+        let key = if keyed {
             match self.ci_inputs(job, ctx, name, rule) {
                 Ok(k) => Some(k),
                 Err(e) => {
@@ -1461,7 +1482,7 @@ impl Code {
         // History: leave it to a later stage that still runs before (or right after) it lands.
         // Only a change's own head defers (the merge queue's run of what a change deferred, for
         // that change, never defers it again).
-        if job.stage == Stage::Change && job.change.is_some() && job.settings.ci.select == Select::Auto && job.trusted {
+        if job.stage == Stage::Change && job.change.is_some() && job.settings.ci.select == Select::Auto && job.trusted && !on_preview {
             let required = job.settings.change_checks(&job.repo.required_checks).iter().any(|c| c == name);
             let later = match job.repo.land_policy {
                 LandPolicy::Queue if job.settings.batch_checks().iter().any(|c| c == name) => Some(("queue", "the merge queue, which tests it before it lands")),
