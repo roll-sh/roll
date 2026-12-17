@@ -182,7 +182,7 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
   const r = x.request;
   const h = size === "card" ? "h-8 px-3" : "h-7 px-2.5";
   // A bot's change to bots is a yes or a no: Approve is the one press, and Decline ends nothing.
-  const manage = !!manageOf(r) || !!r.sandbox || !!r.platform;
+  const manage = !!manageOf(r) || !!r.sandbox || !!r.platform || !!r.place || !!r.profile_secret;
   const approval = r.kind === "approval" && !manage;
   // A platform card is a yes or a no to one call.
   const label = (o: BotRequest["options"][number]) => (r.platform ? (o.id === "approve" ? "Yes" : o.id === "decline" ? "No" : o.label) : o.label);
@@ -208,7 +208,8 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
       </button>
     );
   };
-  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => !approval || !DENIALS.has(o.id));
+  // A profile secret is saved from its own field, never by a bare "Save".
+  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved"));
   const no = approval ? r.options.map((o, i) => [o, i] as const).filter(([o]) => DENIALS.has(o.id)) : [];
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -233,7 +234,7 @@ export function DenialNote({ request: r }: { request: BotRequest }) {
 export function RequestWordsBox({ answering: x, handle, className = "" }: { answering: Answering; handle: string; className?: string }) {
   const r = x.request;
   // A yes or a no to a bot's change to bots, a sandbox or a platform call takes no words.
-  if (manageOf(r) || r.sandbox || r.platform)
+  if (manageOf(r) || r.sandbox || r.platform || r.place || r.profile_secret)
     return x.error ? (
       <p role="alert" className="mt-2 text-[12px] text-danger">
         {x.error}

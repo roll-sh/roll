@@ -17,6 +17,7 @@ import { BotAvatar } from "./bot-avatar";
 import { BotsCrumb, ShrinkButton } from "./expanded";
 import { useNow } from "./clock";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
+import { ProfileSecretForm } from "./space-cards";
 
 const KIND: Record<RequestKind, string> = {
   question: "Question",
@@ -234,6 +235,7 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
       </header>
       <div className="px-4 pt-3.5 pb-4">
         <RequestWords request={r} handle={item.bot.handle} owner={item.owner} />
+        {r.profile_secret && <ProfileSecretForm request={{ ...r, profile_secret: r.profile_secret }} owner={item.owner} onSaved={() => onAnswered(item, "Saved to your own secrets")} />}
         {!here && item.subject.title && subject && <p className="mt-2 truncate text-[12px] text-subtle">On “{item.subject.title}”</p>}
         {r.deadline && (
           <p className="mt-2 text-[12px] text-subtle">

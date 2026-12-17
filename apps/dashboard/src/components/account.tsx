@@ -15,6 +15,7 @@ import { LoadFailed } from "./loading";
 import { Connecting, EmptyPanel, Switch } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
 import { confirmAction } from "@/components/confirm-dialog";
+import { BotsKeep } from "./bots/my-profile";
 
 // An admin's enterprise sign-in section brings access' client: it loads when an admin's page shows it.
 const SsoSection = onDemand(() => import("./account-sso").then((m) => m.SsoSection));
@@ -96,6 +97,7 @@ export function AccountPage() {
           <SshKeys />
           <Sessions />
           <PreviewMail />
+          <BotsKeep handle={user.handle} />
           <RecentActivity me={user.id} />
           <YourData handle={user.handle} />
           {user.admin && <Resets me={user.id} />}
