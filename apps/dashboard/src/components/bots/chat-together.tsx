@@ -3,6 +3,7 @@ import { useState, type ReactNode } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { madeLine, type MadeLine } from "@/lib/bot-platform";
+import { ImportProgress } from "./github-cards";
 import { showAgents } from "@/lib/agents-surface";
 import { ApiError } from "@/lib/code-call";
 import { viewerBots, type BotAction, type Exchange, type LiveAgent } from "@/lib/bots-api";
@@ -199,6 +200,11 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
         <span className={`min-w-0 truncate ${gone ? "text-subtle line-through decoration-line-3" : "text-muted"}`}>
           {made ? <ReceiptText text={a.text} handle={made.handle} owner={made.owner} /> : thing ? <MadeText thing={thing} /> : a.text}
         </span>
+        {a.import && (
+          <span className="shrink-0 text-[11.5px]">
+            <ImportProgress imp={a.import} />
+          </span>
+        )}
         {thing && a.link && !gone && (
           <Link href={a.link} className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[12px] text-muted underline-offset-2 transition-colors outline-none hover:text-fg hover:underline focus-visible:ring-2 focus-visible:ring-accent/60">
             Open

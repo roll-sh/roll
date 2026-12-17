@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { request, T0 } from "@/test/bots";
@@ -40,4 +40,26 @@ it("forgets what a bot kept for the person with one press", async () => {
   await userEvent.click(within(prefs).getByRole("button", { name: "Forget" }));
   expect(bots.forgetProfileEntry).toHaveBeenCalledExactlyOnceWith("ppf_1");
   expect(screen.queryByText("I prefer pnpm")).toBeNull();
+});
+
+const code = vi.hoisted(() => ({ githubAuthorize: vi.fn(), githubInstall: vi.fn() }));
+vi.mock("@/lib/code-api", async (orig) => ({ ...(await orig()), codeApi: code }));
+const trip = vi.hoisted(() => ({ leaveFor: vi.fn() }));
+vi.mock("@/lib/github-trip", async (orig) => ({ ...(await orig()), leaveFor: trip.leaveFor }));
+
+it("sends the person to GitHub with the card, so coming back to this chat wakes the bot", async () => {
+  const { GithubConnectCard } = await import("./github-cards");
+  const r = {
+    ...request({ id: "brq_gh", kind: "github", title: "Connect GitHub so @scribe can import repos", options: [{ id: "done", label: "Done, carry on", primary: true }, { id: "decline", label: "Not now", primary: false }] }),
+    github: { action: "connect" as const, reason: "not_connected" as const, owner: "ada", repo: null },
+  };
+  code.githubAuthorize.mockResolvedValue({ url: "https://github.com/login/oauth/authorize?state=s" });
+  window.history.pushState({}, "", "/dashboard/bots/acme/scribe");
+  const answering = { request: r, text: "", setText: () => {}, busy: null, error: null, answer: vi.fn(), onKey: () => {} };
+  render(<GithubConnectCard request={r} handle="scribe" answering={answering} />);
+  await userEvent.click(screen.getByRole("button", { name: "Connect GitHub" }));
+  await waitFor(() => expect(trip.leaveFor).toHaveBeenCalled());
+  expect(code.githubAuthorize).toHaveBeenCalledExactlyOnceWith("ada", "/dashboard/bots/acme/scribe", "brq_gh");
+  expect(trip.leaveFor).toHaveBeenCalledWith("https://github.com/login/oauth/authorize?state=s");
+  expect(answering.answer).not.toHaveBeenCalled();
 });

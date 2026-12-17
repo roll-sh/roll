@@ -16,18 +16,34 @@ export function PlatformForm({ bot: b, canChange, onSave }: { bot: BotRow; canCh
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [more, setMore] = useState(false);
-  const save = async (platform: BotPlatformInput) => {
+  const save = (platform: BotPlatformInput) => act(() => onSave({ platform }));
+  const act = async (f: () => Promise<void>) => {
     setBusy(true);
     setError(null);
     try {
-      await onSave({ platform });
+      await f();
     } catch (e) {
       setError(errorText(e));
     } finally {
       setBusy(false);
     }
   };
-  if (!p.available.length) return <p className="text-[12.5px] text-subtle">This roll runs nothing a bot can use beside its repos.</p>;
+  const github = (
+    <div className="flex items-center gap-4">
+      <div className="min-w-0 flex-1">
+        <p className="text-[13px]">Use my GitHub sign-in</p>
+        <p className="text-[12px] text-subtle">{b.github_signin ? "It finds your repositories and asks before importing one." : "Off. It asks you to add repositories yourself."}</p>
+      </div>
+      <Switch checked={b.github_signin} disabled={!canChange || busy} onChange={(on) => void act(() => onSave({ github_signin: on }))} aria-label="Use my GitHub sign-in" />
+    </div>
+  );
+  if (!p.available.length)
+    return (
+      <div className="space-y-5">
+        {github}
+        <p className="text-[12.5px] text-subtle">This roll runs nothing else a bot can use beside its repos.</p>
+      </div>
+    );
 
   const products = p.products ?? p.available;
   const toggleProduct = (x: string) => {
@@ -45,6 +61,7 @@ export function PlatformForm({ bot: b, canChange, onSave }: { bot: BotRow; canCh
   const off = !canChange || busy;
   return (
     <div className="space-y-5">
+      {github}
       <div className="flex items-center gap-4">
         <div className="min-w-0 flex-1">
           <p className="text-[13px]">Make what it needs</p>
