@@ -302,7 +302,7 @@ function Projects({ pathname }: { pathname: string }) {
             <Link
               key={p.id}
               href={base}
-              className={`group/proj ${row} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
+              className={`group/proj ${row} ${ws.fresh?.has(p.id) ? "rise" : ""} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
             >
               <ProjectIcon project={p} className="size-6" />
               <span className="min-w-0 flex-1 leading-tight">

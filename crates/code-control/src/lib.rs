@@ -571,6 +571,10 @@ pub(crate) type SettingsAt = (Option<ChangesetId>, Arc<settings::Settings>);
 /// once per delivery (a redelivery of one already taken isn't passed on).
 pub type GitHubListener = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
+/// Where a repo's import state goes: its `owner/name`, `creating`, `ready` or `failed`, and why
+/// it failed ([`Code::on_provisioning`]).
+pub type ProvisioningHook = Arc<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
+
 pub struct Code {
     pub config: Config,
     pub store: Arc<Store>,
@@ -613,6 +617,8 @@ pub struct Code {
     pub(crate) flow_policy: std::sync::OnceLock<Arc<dyn FlowPolicy>>,
     /// The workspace's orgs: what a signed-in person reaches of each ([`Code::set_org_reach`]).
     pub(crate) org_reach: std::sync::OnceLock<Arc<dyn OrgReach>>,
+    /// Told when a repo's import starts, ends or fails ([`Code::on_provisioning`]).
+    pub(crate) provisioning: std::sync::OnceLock<ProvisioningHook>,
     pub(crate) queues: queue::Queues,
     pub(crate) settings_cache: Mutex<HashMap<String, SettingsAt>>,
     /// What roll couldn't run, per (repo, `queue` or `main`), on this node ([`ci::Trouble`]).
@@ -788,6 +794,7 @@ impl Code {
             grant_reach: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
             org_reach: std::sync::OnceLock::new(),
+            provisioning: std::sync::OnceLock::new(),
             queues: queue::Queues::default(),
             settings_cache: Mutex::new(HashMap::new()),
             ci_troubles: Mutex::new(HashMap::new()),
@@ -848,6 +855,30 @@ impl Code {
     /// Plug in roll-access's per-repo answer for scoped grants (searches across repos).
     pub fn set_grant_reach(&self, r: Arc<dyn GrantReach>) {
         let _ = self.grant_reach.set(r);
+    }
+
+    /// Tell `f` a repo's provisioning as its import goes (docs/workspace.md, "Provisioning"):
+    /// `creating` when it starts, `ready` when it's done, `failed` with why. rolld hands it to the
+    /// workspace, so every canvas the repo is on shows it live. Called with the same state again
+    /// is fine; it must not block for long.
+    pub fn on_provisioning(&self, f: ProvisioningHook) {
+        let _ = self.provisioning.set(f);
+    }
+
+    /// A repo's import moved to `state` (`importing`, `done`, `error`).
+    pub(crate) fn import_state(&self, repo_id: &str, state: &str, error: Option<&str>) {
+        let Some(f) = self.provisioning.get() else { return };
+        let state = match state {
+            "importing" => "creating",
+            "done" => "ready",
+            "error" => "failed",
+            _ => return,
+        };
+        match self.db.repo_by_id(repo_id) {
+            Ok(Some(r)) => f(&r.full_name(), state, error),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(repo = repo_id, error = %e, "reading a repo to tell its import's state"),
+        }
     }
 
     /// Plug in roll-access's flow guard policy and catalogue (roll code's own MCP server's guard).

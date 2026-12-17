@@ -1216,11 +1216,13 @@ impl Apps {
         let log = self.deploy_log(&d.id);
         let began = Instant::now();
         self.report(&d, "pending", "deploying").await;
+        self.provisioning(&d, None, true).await;
         let result = self.run_inner(&d, &log, cancel.clone()).await;
         self.cancels.lock().remove(&d.id);
         let id = d.id.clone();
         match result {
             Ok(()) => {
+                self.provisioning(&d, None, false).await;
                 let did = d.id.clone();
                 let now = self.db(move |s| Ok((s.deployment(&did)?.status, s.release_wait(&did)?))).await;
                 match now {
@@ -1239,6 +1241,7 @@ impl Apps {
             Err(e) if cancel.is_cancelled() => {
                 let _ = e;
                 self.report(&d, "failure", "canceled").await;
+                self.provisioning(&d, Some("its first deploy was canceled"), false).await;
             }
             Err(e) => {
                 // roll's words go out (the commit status, notifications); what the app or the
@@ -1252,13 +1255,39 @@ impl Apps {
                 if let Some(x) = &detail {
                     log.stream(Stream::System).line(x.clone());
                 }
-                let _ = self.db(move |s| s.fail_deployment(&id, &msg, detail.as_deref())).await;
+                let m = msg.clone();
+                let _ = self.db(move |s| s.fail_deployment(&id, &m, detail.as_deref())).await;
+                self.provisioning(&d, Some(&msg), false).await;
                 warn!(service = %d.service, env = %d.environment, deployment = %d.id, error = %e, "apps: a deploy failed");
             }
         }
         self.logs.flush().await;
         self.logs.retire(&format!("build:{}", d.id));
         self.changed(&d.service);
+    }
+
+    /// A service's provisioning on its project's canvas (docs/workspace.md, "Provisioning"):
+    /// `creating` while its first production deploy runs, `ready` once something serves, `failed`
+    /// with roll's words when that first deploy didn't make it. Only production, and only while
+    /// nothing is live there: a later deploy is the card's state, not its making.
+    async fn provisioning(self: &Arc<Self>, d: &Deployment, error: Option<&str>, starting: bool) {
+        if d.environment != PRODUCTION {
+            return;
+        }
+        let Some(ws) = self.deps.workspace.clone() else { return };
+        let (sid, env) = (d.service.clone(), d.environment.clone());
+        let Ok(live) = self.db(move |s| Ok(s.environment(&sid, &env)?.active.is_some())).await else { return };
+        let state = match (live, starting, error) {
+            (true, ..) => roll_workspace::Provisioning::Ready,
+            (false, true, _) => roll_workspace::Provisioning::Creating,
+            (false, false, Some(_)) => roll_workspace::Provisioning::Failed,
+            // Built, not live yet (waiting for a release): still being made.
+            (false, false, None) => return,
+        };
+        let (sid, error) = (d.service.clone(), error.map(str::to_string));
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || ws.provisioning(roll_workspace::Kind::Service, &sid, state, error.as_deref())).await {
+            warn!(service = %d.service, error = %e, "apps: telling the canvas a service's provisioning");
+        }
     }
 
     /// A repo deployment's progress as a commit status on its revision (`roll/apps/<service>/<env>`,

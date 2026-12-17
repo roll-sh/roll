@@ -946,6 +946,26 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(c) = &code {
         c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach { workspace: workspace.clone(), accounts: people.accounts.clone() }));
+        // A repo's import shows on every canvas it's on as it goes (docs/workspace.md,
+        // "Provisioning"): the workspace keeps it and tells the live feed.
+        let ws = workspace.clone();
+        c.code.on_provisioning(std::sync::Arc::new(move |repo, state, error| {
+            let state = match state {
+                "creating" => roll_workspace::Provisioning::Creating,
+                "ready" => roll_workspace::Provisioning::Ready,
+                _ => roll_workspace::Provisioning::Failed,
+            };
+            let go = || {
+                if let Err(e) = ws.provisioning(roll_workspace::Kind::Repo, repo, state, error) {
+                    tracing::warn!(repo, error = %e, "telling the workspace a repo's import");
+                }
+            };
+            // The workspace's database is blocking: off the runtime's worker where there is one.
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(go),
+                _ => go(),
+            }
+        }));
         // Sandboxes on roll's machines bill their project's namespace, else their owner's
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.

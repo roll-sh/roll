@@ -160,19 +160,42 @@ const FEEDS: &[Feed] = &[
     },
     Feed {
         name: "workspace.event",
-        description: "Who holds a role on a project changed: a member added, removed (left, removed or offboarded), deactivated or given another role; a group given a role or losing it; an invite sent, accepted or revoked. Never a token or code (an invite's email only for the project's admins). Give the project; filter by kinds (member.removed, or member.* for a family).",
+        description: "Something changed in a project: a member added, removed (left, removed or offboarded), deactivated or given another role; a group given a role or losing it; an invite sent, accepted or revoked; the project made, renamed, deleted or restored; a resource placed on its canvas, taken off, or its provisioning flipping (creating, ready, failed). Never a token or code (an invite's email only for the project's admins). Give the project; filter by kinds (resource.state, or member.* for a family).",
         tool: "workspace_list_members",
         product: "workspace",
         path: &[("project", "The project (prj_…)")],
         after: "/v1/workspace/projects/{project}/events?limit=100&after=",
         latest: "/v1/workspace/projects/{project}/events?latest=1",
-        filters: &[("kinds", "kind", "Only these kinds (member.added, member.removed, member.role_changed, member.deactivated, group.role_set, group.role_removed, invite.sent, invite.accepted, invite.revoked, or member.* for a family); all when left out")],
+        filters: &[("kinds", "kind", "Only these kinds (member.added, member.removed, member.role_changed, member.deactivated, group.role_set, group.role_removed, invite.sent, invite.accepted, invite.revoked, project.created, project.updated, project.deleted, project.restored, resource.placed, resource.removed, resource.state, or member.* for a family); all when left out")],
         payload: || {
             json!({ "type": "object", "properties": {
                 "seq": { "type": "integer" },
                 "at": { "type": "integer", "description": "Unix milliseconds" },
                 "kind": { "type": "string" },
                 "data": { "type": "object", "description": "Person and group ids, handles, roles and environments, reasons, and the actor; never a secret" },
+            } })
+        },
+        waits: false,
+    },
+    Feed {
+        name: "workspace.change",
+        description: "Something changed in any project you reach, as it's written: a resource placed on a canvas, taken off, or its provisioning flipping (creating, ready, failed with why); a project made, renamed, deleted or restored; members, groups and invites. Each event names its project; only the projects you reach now. Filter by kinds (resource.*, project.created) and project.",
+        tool: "workspace_list_projects",
+        product: "workspace",
+        path: &[],
+        after: "/v1/workspace/feed?limit=100&after=",
+        latest: "/v1/workspace/feed?latest=1",
+        filters: &[
+            ("kinds", "kind", "Only these kinds (resource.placed, resource.state, project.created), or a family ending in .* (resource.*); all when left out"),
+            ("project", "project", "Only this project's (prj_…)"),
+        ],
+        payload: || {
+            json!({ "type": "object", "properties": {
+                "seq": { "type": "integer" },
+                "project": { "type": "string" },
+                "at": { "type": "integer", "description": "Unix milliseconds" },
+                "kind": { "type": "string" },
+                "data": { "type": "object", "description": "The resource (kind, ref) and its place or state, the project's name, or the member's ids and role, and the actor; never a secret" },
             } })
         },
         waits: false,

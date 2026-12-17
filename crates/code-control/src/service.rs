@@ -429,7 +429,12 @@ impl Code {
         };
         self.store.create_repo(&row.id)?;
         match self.db.insert_repo(&row)? {
-            crate::db::NameClaim::Claimed => {}
+            crate::db::NameClaim::Claimed => {
+                // An import starts with it: its card shows it being made until it's done.
+                if row.import.is_some() {
+                    self.import_state(&row.id, "importing", None);
+                }
+            }
             claim => {
                 self.store.delete_repo(&row.id).await?;
                 return Err(Error::Conflict(match claim {
