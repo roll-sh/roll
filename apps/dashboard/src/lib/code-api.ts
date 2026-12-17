@@ -459,7 +459,8 @@ export interface TreeEntry {
   /** A folder holding only a folder (and so on): the path past it (`main/java`), shown folded. */
   fold?: string;
   /** A submodule's commit, and where it lives (from `.gitmodules`; null when it isn't a web address). */
-  submodule?: { commit: string; url: string | null };
+  /** `at`: its page at the commit, in its host's form (null: link `url`). */
+  submodule?: { commit: string; url: string | null; at?: string | null };
 }
 
 export interface Tree {
@@ -2337,6 +2338,8 @@ export function createCodeApi(
     closeChange: (id: string) => call<Change>("POST", `${ch(id)}/close`),
     /** A closed change open again (writers; 409 when its branch has another open change). */
     reopenChange: (id: string) => call<Change>("POST", `${ch(id)}/reopen`),
+    /** GitHub's Update branch (with rebase): the change replayed on the default branch as its next revision (409 on a conflict, naming its files). */
+    updateBranch: (id: string) => call<Change>("POST", `${ch(id)}/update`),
     reportCheck: (id: string, check: { name: string; status: CheckStatus; url?: string; summary?: string }) =>
       call<Change>("POST", `${ch(id)}/checks`, check),
     createPreview: (id: string) => call<Change>("POST", `${ch(id)}/preview`),
