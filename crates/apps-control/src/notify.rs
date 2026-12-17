@@ -80,7 +80,28 @@ pub const EVENTS: [&str; 48] = [
     // Every `audit.*` entry (who changed what), for a SIEM's webhook; never an on-call page.
     "audit",
 ];
-const DEFAULT_EVENTS: [&str; 31] = ["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left", "data.link_stopped"];
+pub(crate) const DEFAULT_EVENTS: [&str; 31] = ["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left", "data.link_stopped"];
+/// [`DEFAULT_EVENTS`] by when each joined them, oldest first (add a new default as a group of its
+/// own at the end): a target whose events are still the defaults of an earlier day hears what was
+/// added since ([`crate::store::Store`]'s `follow_default_events`; review 31, finding 8).
+pub(crate) const DEFAULTS_ADDED: [&[&str]; 16] = [
+    &["deploy.failed", "crash_loop", "spend.alert", "spend.limit", "alert.memory", "alert.errors", "alert.latency", "cron.failed"],
+    &["alert.log", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full"],
+    &["alert.capacity"],
+    &["error.new"],
+    &["rollout.waiting", "deploy.ready"],
+    &["check.down"],
+    &["heartbeat.missed"],
+    &["alert.slo"],
+    &["error.regressed"],
+    &["alert.cpu", "alert.metric"],
+    &["alert.anomaly"],
+    &["spend.spike"],
+    &["alert.route"],
+    &["check.slow"],
+    &["data.copy_expiring", "data.copy_slot_left"],
+    &["data.link_stopped"],
+];
 /// Whether a target with `events` hears an event: its own kind, or for a resolution, the alert's
 /// (whoever heard an alert hears it clear; there's nothing else to ask for).
 fn wants(events: &[String], kind: &str, data: &Value, oncall: bool) -> bool {

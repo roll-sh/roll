@@ -1452,6 +1452,8 @@ async fn private_network_on_docker(closed: bool) {
     }
     let peer = format!("roll-apps-peer-{}-{env}", id.trim_start_matches("svc_"));
     let ok = got == "private-hello";
+    // The tunnel reaches the forwarders' ports only, never the network behind it (review 31, finding 5).
+    let sysctls = docker(&["inspect", "-f", "{{json .HostConfig.Sysctls}}", &peer]).1;
     // A closed one still reaches nothing else: not the internet past its peer.
     let shut = !closed || fetch("http://1.1.1.1/") != "private-hello" && !fetch("http://1.1.1.1/").contains("<html");
     assert_eq!(call(&w.api, "DELETE", &url, None, "application/json", None).await.0, StatusCode::NO_CONTENT);
@@ -1464,6 +1466,7 @@ async fn private_network_on_docker(closed: bool) {
     assert!(ok, "through the tunnel: {got:?}");
     assert!(shut, "a closed environment reaches nothing past its routes");
     assert!(gone, "the peer and its forwarder removed");
+    assert!(sysctls.contains(r#""net.ipv4.ip_forward":"0""#), "the peer forwards nothing: {sysctls}");
 }
 
 /// A Tailscale node as a private network on real Docker: a Headscale control server and a
@@ -2868,6 +2871,9 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
     let relays = docker(&["ps", "--filter", &format!("name={}", apps_control::runtime::docker::open_build_relay_prefix(&dir.path().join("scratch"))), "--format", "{{.Names}}"]).await.unwrap();
     let relay = relays.lines().next().expect("the build proxy's relay").trim().to_string();
     assert_eq!(relays.lines().count(), 1, "{relays}");
+    // Never a router between the builders' networks (#2876; review 31, finding 4).
+    let sysctls = docker(&["inspect", "-f", "{{json .HostConfig.Sysctls}}", &relay]).await.unwrap();
+    assert!(sysctls.contains(r#""net.ipv4.ip_forward":"0""#), "the relay forwards nothing: {sysctls}");
     for e in [&egress, &theirs] {
         assert_eq!(format!("http://{}:3128", docker(&["inspect", "-f", &proxy_on(&e.network), &relay]).await.unwrap().trim()), e.proxy);
     }
