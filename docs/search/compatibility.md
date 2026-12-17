@@ -2560,7 +2560,9 @@ Checked against Elasticsearch 9.5.5 (captures in
     has a value of it, as on 9.5.5: `doc['hidden'].size()` is 0, `doc.containsKey` is true,
     `.value` is Elasticsearch's 400, and a mapped runtime field whose script reads one has
     no value while the rest of the request answers (roll answered every such read with a
-    400, wildcard reads of the index included). On the OpenSearch dialect a hidden or
+    400, wildcard reads of the index included). An alias of a hidden field is the same to
+    a script, whatever the alias's own name, and an aggregation's script reads as a
+    search's does. On the OpenSearch dialect a hidden or
     masked field stays unmapped to a script, which fails (400): what OpenSearch Security
     hands a script there wasn't checked, so that side stays closed.
   - **A bounding alias and field level security.** A restriction is built on the index's
@@ -3509,8 +3511,13 @@ the rest are skipped by the tests' own prerequisites.
   Elasticsearch scrolls across clusters without minimizing round trips; the pages hold the same
   hits. A remote that fails a later scroll page while it may not be skipped
   (`skip_unavailable: false`) fails that page, and the hits the clusters after it sent for that
-  page are lost to the scroll (Elasticsearch fails the shards' parts alike). Not across clusters
-  yet: suggesters.
+  page are lost to the scroll (Elasticsearch fails the shards' parts alike). The documents a
+  query names, a terms lookup's, a `percolate`'s stored document and an `indexed_shape`'s,
+  are the coordinating cluster's, read there as the request's reader (its document and
+  field level security) before any cluster searches, as on 9.5.5: a remote is sent the
+  values, and a name that isn't there is a 404 whatever the remote holds (roll sent the
+  remote the name, which it resolved against its own indices). On the OpenSearch dialect a
+  remote is still sent the query as written. Not across clusters yet: suggesters.
 - ES|QL across clusters (README.md, "Cross-cluster search") differs from Elasticsearch 9.5.5
   where roll plans per cluster rather than sending one physical plan: a field mapped with
   different types on different clusters is unsupported (null) in every cluster's part, where

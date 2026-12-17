@@ -427,14 +427,23 @@ fn tagged(n: u32, inner: Vec<u8>) -> Vec<u8> {
 /// SHA-256 of the key authorization, `sig` the device key's signature over it, and the serial
 /// number hardware-attested.
 fn android(vendor: &Vendor, device: &KeyPair, key_auth: &str, serial: &str, level: u8) -> Vec<u8> {
+    let x5c = android_x5c(vendor, device, key_auth, serial, level);
+    att_obj("android-key", vec![("alg", cbor_head(1, 6)), ("sig", cbor_bytes(&device.sign(key_auth.as_bytes()).unwrap()))], &x5c)
+}
+
+/// [`android`]'s `x5c`, leaf first.
+fn android_x5c(vendor: &Vendor, device: &KeyPair, key_auth: &str, serial: &str, level: u8) -> Vec<Vec<u8>> {
+    vendor.x5c(device, &[(&[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17], key_description(key_auth, serial, level))])
+}
+
+/// A key description attesting `serial` at `level`, its challenge SHA-256 of `key_auth`.
+fn key_description(key_auth: &str, serial: &str, level: u8) -> Vec<u8> {
     let enumerated = |n: u8| der(&[10], &[n]);
     let int = |n: u8| der(&[2], &[n]);
     let root_of_trust = der(&[0x30], &[der(&[4], &[7; 32]), der(&[1], &[0xff]), enumerated(0)].concat());
     let hardware = [tagged(1, der(&[0x31], &int(2))), tagged(702, int(0)), tagged(704, root_of_trust), tagged(713, der(&[4], serial.as_bytes()))].concat();
     let challenge = Sha256::digest(key_auth.as_bytes());
-    let description = der(&[0x30], &[int(100), enumerated(level), int(100), enumerated(level), der(&[4], &challenge), der(&[4], b""), der(&[0x30], b""), der(&[0x30], &hardware)].concat());
-    let x5c = vendor.x5c(device, &[(&[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17], description)]);
-    att_obj("android-key", vec![("alg", cbor_head(1, 6)), ("sig", cbor_bytes(&device.sign(key_auth.as_bytes()).unwrap()))], &x5c)
+    der(&[0x30], &[int(100), enumerated(level), int(100), enumerated(level), der(&[4], &challenge), der(&[4], b""), der(&[0x30], b""), der(&[0x30], &hardware)].concat())
 }
 
 /// A device's CSR for `key` (its subject isn't read; it names nothing).
@@ -532,6 +541,20 @@ async fn an_android_device_gets_a_certificate_for_the_key_its_tee_attested() {
     assert!(order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap().contains("BEGIN CERTIFICATE"));
     let audit = s.ok(Method::GET, "/audit", None).await;
     assert!(audit.as_array().unwrap().iter().any(|e| e["summary"].as_str().unwrap().contains("device R5CT00TEST1 (android-key attestation, TEE)")), "{audit}");
+
+    // An attested key's own certificate never issues: a device's app signing a certificate that
+    // claims another device's serial (and a key it holds in software) with its attested key is
+    // refused, though every signature in it checks.
+    let (attested_der, forged_key) = (android_x5c(&google, &key, "attacker-key-auth", "R5CT00TEST1", 1).remove(0), KeyPair::generate().unwrap());
+    let (_, outcome) = attested(&account, "R5CT00VICTIM", |_, key_auth| {
+        let issuer = Issuer::from_ca_cert_der(&attested_der.clone().into(), &key).unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.custom_extensions = vec![CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17], key_description(key_auth, "R5CT00VICTIM", 1))];
+        let x5c = vec![p.signed_by(&forged_key, &issuer).unwrap().der().to_vec(), attested_der.clone(), google.intermediate.clone()];
+        att_obj("android-key", vec![("alg", cbor_head(1, 6)), ("sig", cbor_bytes(&forged_key.sign(key_auth.as_bytes()).unwrap()))], &x5c)
+    })
+    .await;
+    assert_eq!(outcome, Err("badAttestationStatement".into()));
 
     // A CA that requires StrongBox refuses the same TEE attestation.
     s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "android": true, "require_strongbox": true } }))).await;

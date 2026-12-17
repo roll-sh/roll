@@ -5008,26 +5008,34 @@ pub(crate) const LOOKUP_TERM_VECTORS: &str = "indices:data/read/mtv[shard]";
 /// item without `_index`): not checked again, as OpenSearch's `search` action group, which
 /// doesn't hold term vectors, reads its own documents that way.
 pub(crate) fn lookup_source(ctx: &QueryCtx, action: &str, requested: Option<&str>, idx: &Arc<IndexMeta>, id: &str, routing: Option<&str>) -> EsResult<Option<(i64, Option<Value>)>> {
+    lookup_source_as(ctx.cluster, ctx.st, ctx.now_ms, &ctx.security, action, requested, idx, id, routing)
+}
+
+/// [`lookup_source`] for `reader`, outside a shard's query: a search over linked clusters
+/// reads its queries' documents here, before any cluster searches
+/// ([`crate::remote::lookups`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lookup_source_as(cluster: &Cluster, st: &ClusterState, now_ms: i64, reader: &query::Reader, action: &str, requested: Option<&str>, idx: &Arc<IndexMeta>, id: &str, routing: Option<&str>) -> EsResult<Option<(i64, Option<Value>)>> {
     let sec = match requested {
-        Some(r) => ctx.security.read_lookup(ctx.st, ctx.now_ms, action, r)?,
-        None => ctx.security.read_as()?,
+        Some(r) => reader.read_lookup(st, now_ms, action, r)?,
+        None => reader.read_as()?,
     };
     // The read's own document and field level security: the role entries granting `action`
     // (a role may grant gets alone, with a query of their own); for a read of the searched
     // index, the search's, which is what was authorized (a role granting searches only would
     // otherwise have no entry for `action`, and so no restriction at all).
     let restricted_as = if requested.is_some() { action } else { crate::xpack::security::dls::READ };
-    let engine = ctx.cluster.engine.index(ctx.cluster, ctx.st, idx)?;
+    let engine = cluster.engine.index(cluster, st, idx)?;
     let shard = engine.shard(crate::meta::routing::shard_for(idx, id, routing));
     let Some(doc) = shard.shard.get(id.as_bytes(), true).map_err(crate::engine::convert::index_error)? else { return Ok(None) };
-    let fields = match sec.map(|s| s.documents(ctx.cluster, restricted_as, &idx.name)).transpose()?.flatten() {
+    let fields = match sec.map(|s| s.documents(cluster, restricted_as, &idx.name)).transpose()?.flatten() {
         None => doc.fields,
         // Under document level security the document is read from the searcher the filter is
         // checked on (a document not searchable yet isn't visible).
         Some(q) => {
             let searcher = shard.searcher();
             match find_doc(&searcher, id) {
-                Some(d) if doc_allowed(ctx.cluster, ctx.st, idx, &engine.table(), &searcher, d, Some(&q))? => searcher.stored(d).map_err(crate::engine::convert::index_error)?,
+                Some(d) if doc_allowed(cluster, st, idx, &engine.table(), &searcher, d, Some(&q))? => searcher.stored(d).map_err(crate::engine::convert::index_error)?,
                 _ => return Ok(None),
             }
         }

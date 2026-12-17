@@ -4,7 +4,10 @@ use crate::git::{self, TreeEntry};
 use crate::ids::Oid;
 use crate::lander::ConflictKind;
 use crate::model::{FileChange, Mode};
-use crate::Store;
+use crate::ids::ChangesetId;
+use crate::path::RepoPath;
+use crate::tree::Overlay;
+use crate::{Edit, Store};
 use bytes::Bytes;
 use std::collections::HashMap;
 
@@ -111,5 +114,49 @@ impl Store {
             }
             None => Ok(Outcome::Conflict(ConflictKind::Content)),
         }
+    }
+}
+
+/// Files a merge of another line may change at most (GitHub's "Update branch" on a far-behind
+/// branch is the same kind of read): past it, an error asks for a merge on a machine.
+pub const MERGE_FILES_MAX: usize = 10_000;
+
+impl Store {
+    /// What a merge changeset with `ours` as its first parent and `theirs` as its second changes
+    /// (git's merge of `theirs` into `ours`, from their merge base `base`): each file `theirs`
+    /// changed since `base` that `ours` didn't is taken; one both changed is merged 3-way, as the
+    /// lander merges. `Err` names the paths that conflict (nothing is written).
+    pub async fn merge_edits(&self, repo: &str, base: &ChangesetId, ours: &ChangesetId, theirs: &ChangesetId) -> anyhow::Result<Result<Vec<(RepoPath, Edit)>, Vec<String>>> {
+        let theirs_changed = self.compare(repo, base, theirs)?;
+        if theirs_changed.len() > MERGE_FILES_MAX {
+            anyhow::bail!("{} files changed on the other line: more than {MERGE_FILES_MAX} to merge here", theirs_changed.len());
+        }
+        let (base_root, ours_root) = (self.root_tree(repo, base)?, self.root_tree(repo, ours)?);
+        let overlay = Overlay::default();
+        let file = |e: Option<TreeEntry>| e.filter(|e| !e.is_tree());
+        let mut pending = HashMap::new();
+        let (mut edits, mut conflicts) = (Vec::new(), Vec::new());
+        for d in theirs_changed {
+            let change = match (d.new_oid, d.new_mode) {
+                (Some(blob), Some(mode)) => FileChange::Modify { blob, mode },
+                _ => FileChange::Delete,
+            };
+            let was = file(self.lookup(repo, base_root, &d.path, &overlay)?);
+            let now = file(self.lookup(repo, ours_root, &d.path, &overlay)?);
+            // Their change applied to ours, as the lander applies a change to the branch it lands on.
+            match self.merge_file(repo, was.as_ref(), &change, now.as_ref(), &mut pending).await? {
+                Outcome::Take(FileChange::Modify { blob, mode }) => edits.push((
+                    d.path,
+                    match pending.remove(&blob) {
+                        Some(content) => Edit::Write { content, mode },
+                        None => Edit::Blob { oid: blob, mode },
+                    },
+                )),
+                Outcome::Take(FileChange::Delete) => edits.push((d.path, Edit::Delete)),
+                Outcome::Drop => {}
+                Outcome::Conflict(_) => conflicts.push(d.path.to_string()),
+            }
+        }
+        Ok(if conflicts.is_empty() { Ok(edits) } else { Err(conflicts) })
     }
 }
