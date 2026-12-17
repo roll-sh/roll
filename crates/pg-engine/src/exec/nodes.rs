@@ -482,6 +482,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             need: None,
             narrow: None,
             target: None,
+            below: None,
         }),
         // (Its row is its input's: what is read of it is read of that.)
         Plan::Barrier { input, .. } => return open_need(input, need.map(<[bool]>::to_vec), ctx),
@@ -749,6 +750,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     need: need.map(Box::from),
                     narrow: None,
                     target,
+                    below: Some(input.clone()),
                 }));
             }
             if let Some(d) = distinct_presort(plan, ctx) {
@@ -764,6 +766,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     need: None,
                     narrow: None,
                     target,
+                    below: None,
                 }));
             }
             let need = nd::add(need.map(<[bool]>::to_vec), nd::keys(keys));
@@ -783,6 +786,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 need: need.map(Box::from),
                 narrow: None,
                 target,
+                below: Some(input.clone()),
             })
         }
         Plan::Limit {
@@ -4760,6 +4764,29 @@ struct SortNode {
     narrow: Option<(Narrow, Vec<SortKey>)>,
     /// The tuple PostgreSQL's Sort holds, where the node above said (`ExecCtx::sort_target`).
     target: Option<Rc<[Expr]>>,
+    /// Its input's plan (a plan's Sort): read when its tuple is one column, for whether that
+    /// column's values are an expression's (`column_made`).
+    below: Option<Arc<Plan>>,
+}
+
+/// Whether column `col` of `plan`'s rows is an expression's result computed since a tuple was
+/// last formed: through projections that move it and nodes that pass rows on it is what it
+/// was below; a scan's column, and anything a node holds in tuples it forms (a join's, an
+/// aggregation's, a materialized set's, a sort of two columns or more), is not. A sort of
+/// one such column counts its varlena with a four-byte header (`ExtSort::made_datum`):
+/// PostgreSQL 18.6, by its Sort's Disk.
+pub(super) fn column_made(plan: &Plan, col: usize) -> bool {
+    match plan {
+        Plan::Project { input, exprs } => match exprs.get(col) {
+            Some(Expr::Col(i, _)) => column_made(input, *i),
+            Some(_) => true,
+            None => false,
+        },
+        Plan::Filter { input, .. } | Plan::Limit { input, .. } | Plan::Barrier { input, .. } => column_made(input, col),
+        // (A sort of one column below is a sort of datums too: they go on as they came.)
+        Plan::Sort { input, .. } => crate::sql::paths::analyzejoins::col_types(input).len() == 1 && column_made(input, col),
+        _ => false,
+    }
 }
 
 /// Rows held with only the columns read of them: a full sort's (the columns read above it
@@ -5095,6 +5122,7 @@ fn sort_presorted_node(
         need: None,
         narrow: None,
         target: None,
+        below: None,
     })
 }
 
@@ -5286,6 +5314,12 @@ impl SortNode {
                                         ));
                                         if let Some(t) = &self.target {
                                             s.layout(t);
+                                        }
+                                        // (A sort of one column that an expression made.)
+                                        if let (Some(c), Some(p)) = (s.datum_col(), &self.below)
+                                            && column_made(p, c)
+                                        {
+                                            s.made_datum();
                                         }
                                         s
                                     }
