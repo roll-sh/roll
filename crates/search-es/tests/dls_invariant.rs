@@ -1706,7 +1706,7 @@ async fn an_index_made_from_another_is_made_under_the_check() {
         ("PUT", "/_security/user/lvr", r#"{"password":"lvr-password-1","roles":["lvr"]}"#),
         ("PUT", "/_security/role/lvo", r#"{"cluster":["all"],"indices":[{"names":["lvo-*","lvr-*"],"privileges":["all"]}]}"#),
         ("PUT", "/_security/user/lvo", r#"{"password":"lvo-password-1","roles":["lvo"]}"#),
-        ("PUT", "/lvo-s", r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"tenant":{"type":"keyword"},"note":{"type":"keyword"},"flag":{"type":"keyword"},"n":{"type":"long"}}}}"#),
+        ("PUT", "/lvo-s", r#"{"settings":{"number_of_shards":2},"mappings":{"properties":{"@timestamp":{"type":"date"},"tenant":{"type":"keyword"},"note":{"type":"keyword"},"flag":{"type":"keyword"},"n":{"type":"long"}}}}"#),
         ("PUT", "/lvo-s/_doc/a?refresh=true", r#"{"@timestamp":"2026-01-01T00:10:00Z","tenant":"a","note":"a-only","flag":"no","n":1}"#),
         ("PUT", "/lvo-s/_doc/b?refresh=true", r#"{"@timestamp":"2026-01-01T00:20:00Z","tenant":"b","note":"b-only","flag":"yes","n":2}"#),
         ("PUT", "/lvo-s/_settings", blocked),
@@ -1727,7 +1727,7 @@ async fn an_index_made_from_another_is_made_under_the_check() {
     // (the path, the requests that make index `{t}` by it: the last is the one that makes it)
     let paths: Vec<(&str, Vec<(&str, String, Box<dyn Fn(&str) -> String>)>)> = vec![
         ("a shrink", vec![("PUT", "/lvo-s/_shrink/{t}".into(), Box::new(|_| String::new()))]),
-        ("a split", vec![("PUT", "/lvo-s/_split/{t}".into(), Box::new(|_| r#"{"settings":{"index.number_of_shards":2}}"#.to_string()))]),
+        ("a split", vec![("PUT", "/lvo-s/_split/{t}".into(), Box::new(|_| r#"{"settings":{"index.number_of_shards":4}}"#.to_string()))]),
         ("a downsample", vec![("POST", "/lvo-ts/_downsample/{t}".into(), Box::new(|_| r#"{"fixed_interval":"1h"}"#.to_string()))]),
         ("a rollup job's index", vec![("PUT", "/_rollup/job/{t}".into(), Box::new(move |t| rollup(t)))]),
         ("a transform's destination", vec![("PUT", "/_transform/{t}".into(), Box::new(move |t| transform(t))), ("POST", "/_transform/{t}/_start".into(), Box::new(|_| String::new()))]),
@@ -1748,9 +1748,12 @@ async fn an_index_made_from_another_is_made_under_the_check() {
                 }
             }
             let there = exists(index.clone()).await;
+            // The check's own refusal. A rollup job's put answers it as Elasticsearch
+            // answers an index it couldn't make: a 500 with the refusal as its cause.
+            let refusal = last.1.to_json().contains("document restriction") && (last.0 == 403 || (last.0 == 500 && what.starts_with("a rollup")));
             let text: String = last.1.to_json().chars().take(260).collect();
             match made {
-                false if !(last.0 == 403 && text.contains("document restriction")) || there => wrong.push(format!("{what} into [{index}] by {who} (under a restriction that reaches it): {} {text}; the index is there: {there}", last.0)),
+                false if !refusal || there => wrong.push(format!("{what} into [{index}] by {who} (under a restriction that reaches it): {} {text}; the index is there: {there}", last.0)),
                 true if last.0 >= 300 || !there => wrong.push(format!("{what} into [{index}] by {who}: {} {text}; the index is there: {there}", last.0)),
                 _ => {}
             }
