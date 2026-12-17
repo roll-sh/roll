@@ -1903,6 +1903,13 @@ async fn a_search_over_a_linked_remote_reads_its_queries_documents_here() {
     // In a scroll's first page too.
     let (s, v) = call(&c, "POST", "/far:rd/_search?scroll=1m", &terms("l1"), None).await;
     assert_eq!((s, ids(&v)), (200, vec!["v1".to_string()]), "a scroll: {}", v.to_json());
+    // And in a search of a point in time over the remote.
+    let (s, v) = call(&c, "POST", "/far:rd/_pit?keep_alive=1m", "", None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let pit = v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let (s, v) = call(&c, "POST", "/_search", &format!(r#"{{"pit":{{"id":"{pit}"}},"query":{{"terms":{{"tag":{{"index":"lk","id":"l1","path":"vals"}}}}}}}}"#), None).await;
+    assert_eq!((s, ids(&v)), (200, vec!["v1".to_string()]), "a point in time: {}", v.to_json());
+    assert!(sent().contains(r#""tag":["t1"]"#), "what the remote was sent: {}", sent());
 
     // What isn't here is Elasticsearch's 404, whatever the remote holds, and nothing is sent.
     let before = link.bodies.lock().unwrap().len();
