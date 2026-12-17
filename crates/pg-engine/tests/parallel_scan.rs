@@ -2405,6 +2405,8 @@ fn seq_projected_body() {
         ("k", " OFFSET 2990", 1),
         ("id, k", " LIMIT 6 OFFSET 1000", 1),
         ("length(big), k", " OFFSET 2990", 1),
+        // (Whole rows of the tracked table, `next`'s own way against `emit`'s.)
+        ("*", " OFFSET 2994", 0),
         ("id, length(big)", " OFFSET 2990", 0),
         ("big", " LIMIT 1 OFFSET 4", 1),
     ] {
