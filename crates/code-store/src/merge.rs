@@ -119,6 +119,17 @@ impl Store {
 /// Changesets one rebase replays at most (the lander's own limit is of the same kind).
 pub const REBASE_MAX: usize = 250;
 
+/// Why a rebase stopped short of a result (nothing it made is referenced).
+#[derive(Debug, PartialEq, Eq)]
+pub enum RebaseStop {
+    /// These paths conflict.
+    Conflict(Vec<String>),
+    /// A merge is in the line (its short id): it can't be replayed here.
+    Merge(String),
+    /// More than [`REBASE_MAX`] changesets to replay.
+    TooLong,
+}
+
 impl Store {
     /// The first-parent chain from `head` down to `base` (an ancestor of `onto`, their merge base)
     /// replayed onto `onto`, as the lander replays a change it lands: each changeset's files
@@ -126,18 +137,20 @@ impl Store {
     /// author and message kept, `committer` its committer. `Err` names the paths that conflict
     /// (nothing is kept but what was made before them, unreferenced). A merge in the chain, or
     /// more than [`REBASE_MAX`] changesets, is an error.
-    pub async fn rebase_onto(&self, repo: &str, head: &ChangesetId, base: &ChangesetId, onto: &ChangesetId, committer: &crate::model::Signature) -> anyhow::Result<Result<ChangesetId, Vec<String>>> {
+    /// A changeset whose files the new parent has already (one main took) is skipped, as git
+    /// skips a commit already upstream.
+    pub async fn rebase_onto(&self, repo: &str, head: &ChangesetId, base: &ChangesetId, onto: &ChangesetId, committer: &crate::model::Signature) -> anyhow::Result<Result<ChangesetId, RebaseStop>> {
         let mut chain = Vec::new();
         let mut cur = *head;
         while cur != *base {
             let m = self.meta_or_404(repo, &cur)?;
             if m.cs.parents.len() > 1 {
-                anyhow::bail!("{} is a merge: update it on a machine", cur.short());
+                return Ok(Err(RebaseStop::Merge(cur.short())));
             }
             let Some(p) = m.cs.parents.first().copied() else { anyhow::bail!("{} has no parent on the way to the merge base", cur.short()) };
             chain.push(m);
             if chain.len() > REBASE_MAX {
-                anyhow::bail!("more than {REBASE_MAX} changesets to replay");
+                return Ok(Err(RebaseStop::TooLong));
             }
             cur = p;
         }
@@ -166,7 +179,12 @@ impl Store {
                 }
             }
             if !conflicts.is_empty() {
-                return Ok(Err(conflicts));
+                return Ok(Err(RebaseStop::Conflict(conflicts)));
+            }
+            // Nothing left of it on the new parent: skipped (the line goes on from it).
+            if edits.is_empty() && !m.cs.files.is_empty() {
+                orig_parent = m.id;
+                continue;
             }
             let message = String::from_utf8_lossy(&m.cs.message).into_owned();
             let made = self
@@ -178,7 +196,7 @@ impl Store {
             // A file where the new parent has a folder (or the other way): a conflict on those paths.
             new_parent = match made {
                 Ok(id) => id,
-                Err(e) if e.to_string().contains("a file and a directory have the same path") => return Ok(Err(m.cs.files.keys().map(|p| p.to_string()).collect())),
+                Err(e) if e.to_string().contains("a file and a directory have the same path") => return Ok(Err(RebaseStop::Conflict(m.cs.files.keys().map(|p| p.to_string()).collect()))),
                 Err(e) => return Err(e),
             };
             orig_parent = m.id;

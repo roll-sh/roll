@@ -81,26 +81,27 @@ pub const EVENTS: [&str; 48] = [
     "audit",
 ];
 pub(crate) const DEFAULT_EVENTS: [&str; 31] = ["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left", "data.link_stopped"];
-/// [`DEFAULT_EVENTS`] by when each joined them, oldest first (add a new default as a group of its
-/// own at the end): a target whose events are still the defaults of an earlier day hears what was
-/// added since ([`crate::store::Store`]'s `follow_default_events`; review 31, finding 8).
-pub(crate) const DEFAULTS_ADDED: [&[&str]; 16] = [
-    &["deploy.failed", "crash_loop", "spend.alert", "spend.limit", "alert.memory", "alert.errors", "alert.latency", "cron.failed"],
-    &["alert.log", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full"],
-    &["alert.capacity"],
-    &["error.new"],
-    &["rollout.waiting", "deploy.ready"],
-    &["check.down"],
-    &["heartbeat.missed"],
-    &["alert.slo"],
-    &["error.regressed"],
-    &["alert.cpu", "alert.metric"],
-    &["alert.anomaly"],
-    &["spend.spike"],
-    &["alert.route"],
-    &["check.slow"],
-    &["data.copy_expiring", "data.copy_slot_left"],
-    &["data.link_stopped"],
+/// [`DEFAULT_EVENTS`] by when each joined them, oldest first, each with that time (unix ms: the
+/// merge to main that added it). Add a new default as a group of its own at the end, with its
+/// merge's time. A target made with the defaults of its day hears what was added since
+/// ([`crate::store::Store`]'s `follow_default_events`; review 31, finding 8; review 32, finding 7).
+pub(crate) const DEFAULTS_ADDED: [(i64, &[&str]); 16] = [
+    (1794579103000, &["deploy.failed", "crash_loop", "spend.alert", "spend.limit", "alert.memory", "alert.errors", "alert.latency", "cron.failed"]),
+    (1794758430000, &["alert.log", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full"]),
+    (1794816014000, &["alert.capacity"]),
+    (1794928241000, &["error.new"]),
+    (1794930492000, &["rollout.waiting", "deploy.ready"]),
+    (1795075957000, &["check.down"]),
+    (1795076197000, &["heartbeat.missed"]),
+    (1795076650000, &["alert.slo"]),
+    (1795149820000, &["error.regressed"]),
+    (1795286462000, &["alert.cpu", "alert.metric"]),
+    (1795390931000, &["alert.anomaly"]),
+    (1795407670000, &["spend.spike"]),
+    (1795530169000, &["alert.route"]),
+    (1795863171000, &["check.slow"]),
+    (1796308266000, &["data.copy_expiring", "data.copy_slot_left"]),
+    (1797422152000, &["data.link_stopped"]),
 ];
 /// Whether a target with `events` hears an event: its own kind, or for a resolution, the alert's
 /// (whoever heard an alert hears it clear; there's nothing else to ask for).

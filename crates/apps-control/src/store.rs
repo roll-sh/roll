@@ -2379,30 +2379,36 @@ impl Store {
         Ok(store)
     }
 
-    /// Targets still on the default events of when they were made (or last saved) hear the ones
-    /// added since (review 31, finding 8): a target's events are its own list, so a new default
-    /// otherwise reached only targets made after it. Once each time the defaults grow
-    /// (`notify-defaults`: how many there were last time), and then only from the defaults of that
-    /// time on: a target that leaves a newer event out by choice keeps it out. Rewritten only if
-    /// unchanged meanwhile, so a second node's pass, or an edit, wins.
+    /// Targets still on the default events of the day they were made hear the ones added since
+    /// (review 31, finding 8): a target's events are its own list, so a new default otherwise
+    /// reached only targets made after it. A target is matched only against the defaults in effect
+    /// at its `created_at` (review 32, finding 7): one that left out what was a default already
+    /// when it was made chose to, and keeps it out. Once each time a group joins the defaults
+    /// (`notify-default-groups`: how many there were last time), and then only for targets made
+    /// since. Rewritten only if unchanged meanwhile, so a second node's pass, or an edit, wins.
     fn follow_default_events(&self) -> Result<()> {
         use crate::notify::{DEFAULT_EVENTS, DEFAULTS_ADDED};
-        let groups: Vec<BTreeSet<&str>> = (1..=DEFAULTS_ADDED.len()).map(|k| DEFAULTS_ADDED[..k].concat().into_iter().collect()).collect();
-        debug_assert_eq!(groups.last(), Some(&DEFAULT_EVENTS.into_iter().collect()), "every default event is in DEFAULTS_ADDED, once");
-        let applied: usize = self.state("notify-defaults")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        if applied == DEFAULT_EVENTS.len() {
+        let all: BTreeSet<&str> = DEFAULTS_ADDED.iter().flat_map(|g| g.1.iter().copied()).collect();
+        debug_assert_eq!(all, DEFAULT_EVENTS.into_iter().collect(), "every default event is in DEFAULTS_ADDED, once");
+        let applied: usize = self.state("notify-default-groups")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if applied == DEFAULTS_ADDED.len() {
             return Ok(());
         }
-        let earlier: Vec<&BTreeSet<&str>> = groups[..groups.len() - 1].iter().filter(|g| g.len() >= applied).collect();
         let now = serde_json::to_string(&DEFAULT_EVENTS).expect("JSON");
-        let rows: Vec<(String, String)> = self.db.query("SELECT id, events FROM notify_targets", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
-        for (id, events) in rows {
+        let rows: Vec<(String, String, i64)> = self.db.query("SELECT id, events, created_at FROM notify_targets", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        for (id, events, made) in rows {
+            // The defaults when it was made: the groups that had joined by then.
+            let k = DEFAULTS_ADDED.iter().take_while(|g| g.0 <= made).count();
+            if k == 0 || k < applied || k == DEFAULTS_ADDED.len() {
+                continue;
+            }
+            let then: BTreeSet<&str> = DEFAULTS_ADDED[..k].iter().flat_map(|g| g.1.iter().copied()).collect();
             let had: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&events).unwrap_or_default().into_iter().collect();
-            if earlier.iter().any(|g| g.len() == had.len() && g.iter().all(|e| had.contains(*e))) {
+            if then.len() == had.len() && then.iter().all(|e| had.contains(*e)) {
                 self.execute("UPDATE notify_targets SET events = ? WHERE id = ? AND events = ?", params![now, id, events])?;
             }
         }
-        self.set_state("notify-defaults", &DEFAULT_EVENTS.len().to_string())
+        self.set_state("notify-default-groups", &DEFAULTS_ADDED.len().to_string())
     }
 
     /// Search drains made before `logs_stream` get it from their URL (`<endpoint>/<stream>/_bulk`).
@@ -8966,6 +8972,27 @@ mod tests {
         assert_eq!(s.publish_stale_audits(i64::MAX).unwrap().len(), 1);
         assert_eq!(entries(&s), ["audit.signing.set", "audit.environment"], "a change that never finished still has its entry");
         assert!(s.publish_stale_audits(i64::MAX).unwrap().is_empty(), "once");
+    }
+
+    /// A target on the defaults of the day it was made hears what joined them since; one made
+    /// after the newest joined that left it out keeps it out (review 32, finding 7).
+    #[test]
+    fn a_target_follows_only_the_defaults_of_its_day() {
+        use crate::notify::{DEFAULT_EVENTS, DEFAULTS_ADDED};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        let (newest, _) = DEFAULTS_ADDED[DEFAULTS_ADDED.len() - 1];
+        let before: Vec<&str> = DEFAULTS_ADDED[..DEFAULTS_ADDED.len() - 1].iter().flat_map(|g| g.1.iter().copied()).collect();
+        let events = serde_json::to_string(&before).unwrap();
+        for (id, made) in [("ntf_old", newest - 1), ("ntf_new", newest + 1)] {
+            s.execute("INSERT INTO notify_targets (id, project, kind, host, url_sealed, events, created_at) VALUES (?, 'prj_a', 'slack', 'h', 'u', ?, ?)", params![id, events, made]).unwrap();
+        }
+        s.execute("DELETE FROM state WHERE key = 'notify-default-groups'", params![]).unwrap();
+        s.follow_default_events().unwrap();
+        let of = |id: &str| s.db.query_row("SELECT events FROM notify_targets WHERE id = ?", params![id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(of("ntf_old"), serde_json::to_string(&DEFAULT_EVENTS).unwrap(), "made on the day before: hears the newest");
+        assert_eq!(of("ntf_new"), events, "made after it joined and left it out: kept out");
     }
 
     /// A node that sealed with its own key file, then was given the deployment key, still opens

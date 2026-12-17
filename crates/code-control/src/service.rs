@@ -1172,9 +1172,13 @@ impl Code {
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None, by)?;
         self.db.add_change_events(&c.id, &[("closed", json!({}))], by)?;
         // Closing turns auto-land off (as GitHub's auto-merge): a reopen waits for a person again.
-        if c.auto_land_by.is_some() {
+        if let Some(on_by) = &c.auto_land_by {
             self.db.set_auto_land(&c.id, None)?;
             self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": "closed" }))], None)?;
+            // Someone else closed it: the person waiting on it hears.
+            if by != Some(on_by.as_str()) {
+                self.db.write(|db| crate::inbox::auto_land(db, on_by, &c.id, &c.repo_id))?;
+            }
         }
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
@@ -1237,14 +1241,14 @@ impl Code {
         }
         let rebased = match self.store.rebase_onto(&r.id, &head, &base, &main, &self.signature(caller, None)).await {
             Ok(Ok(cs)) => cs,
-            Ok(Err(paths)) => {
+            Ok(Err(code_store::RebaseStop::Conflict(paths))) => {
                 let shown: Vec<&str> = paths.iter().take(20).map(String::as_str).collect();
                 let more = if paths.len() > shown.len() { format!(" and {} more", paths.len() - shown.len()) } else { String::new() };
                 return Err(Error::Conflict(format!("{} and it both changed {}{more}: rebase on a machine", r.default_branch, shown.join(", "))));
             }
-            // What it can't replay here (a merge in it, a chain past the cap) is said; anything
-            // else (storage) is the server's.
-            Err(e) if e.to_string().contains("update it on a machine") || e.to_string().contains("changesets to replay") => return Err(Error::Unprocessable(e.to_string())),
+            // What it can't replay here is said; anything else (storage) is the server's.
+            Ok(Err(code_store::RebaseStop::Merge(id))) => return Err(Error::Unprocessable(format!("{id} is a merge: update it on a machine"))),
+            Ok(Err(code_store::RebaseStop::TooLong)) => return Err(Error::Unprocessable(format!("more than {} changesets to replay: update it on a machine", code_store::REBASE_MAX))),
             Err(e) => return Err(Error::Internal(e)),
         };
         // The revision first: a crash before the branch moves leaves the change rebased and its

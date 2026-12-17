@@ -2391,26 +2391,52 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     for (method, uri, body) in [
         ("PATCH", format!("{envs}/staging/variables"), json!({ "copy_from": "production", "copy": ["API_KEY"] })),
         ("PUT", format!("{envs}/tmp"), json!({ "variables_from": "production" })),
-        ("POST", format!("{prod}/jobs"), json!({ "command": "env" })),
         ("PUT", prod.clone(), json!({ "firewall": [{ "action": "allow", "ips": ["203.0.113.0/24"] }] })),
-        // Nor its code changed, to run with its values at the next redeploy (review 30): nor by
-        // a promote, the branch it follows, a variable that steers its runtime, or a snippet in
-        // every page (review 31).
-        ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
-        ("POST", format!("{prod}/promote"), json!({ "from": "staging" })),
-        ("PUT", prod.clone(), json!({ "branch": "feature" })),
-        ("PATCH", format!("{prod}/variables"), json!({ "set": { "NODE_OPTIONS": "--import=./x.mjs" } })),
-        ("PUT", prod.clone(), json!({ "snippets": [{ "at": "head", "html": "<script src=//x.example></script>" }] })),
     ] {
         let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body)).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
     }
-    // A token that deploys there but doesn't reveal its values changes none of its code either.
-    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
-    let mut req = Request::builder().method("PATCH").uri(format!("/v1/apps/services/{id}")).header("content-type", "application/json").body(Body::from(json!({ "run": { "start": "env" } }).to_string())).unwrap();
-    req.extensions_mut().insert(roll_auth::Grant { id: "tok_d".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false });
-    req.extensions_mut().insert(roll_auth::Operator);
-    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "deploy without reveal");
+    // Nor code of the caller's choosing run there with its values, now or at the next redeploy
+    // (reviews 30 to 32): its code changed, a promote, the branch or tags it follows, a variable
+    // that steers its runtime, a job, another image, a snippet in every page, its paths sent to
+    // another service, its own pages, its visitors split to staging, or staging's files restored
+    // over its volume. Not by a stale session, nor by a token that deploys there but doesn't
+    // reveal its values (it may reveal staging's: a promote and a restore from there ask that
+    // first).
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([
+        {"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}},
+        {"product": "apps", "resources": "*", "environments": ["staging"], "actions": {"reveal": "allow"}},
+    ]))
+    .unwrap();
+    let as_deployer = |method: &str, uri: String, body: Value| {
+        let mut r = Request::builder().method(method).uri(uri).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::Grant { id: "tok_d".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope.clone()), user: None, ask_otherwise: false, consented: false });
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or_default())
+        }
+    };
+    for (method, uri, body) in [
+        ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
+        ("POST", format!("{prod}/promote"), json!({ "from": "staging" })),
+        ("PUT", prod.clone(), json!({ "branch": "feature" })),
+        ("PUT", prod.clone(), json!({ "deploy_tags": "rel-*" })),
+        ("PATCH", format!("{prod}/variables"), json!({ "set": { "NODE_OPTIONS": "--import=./x.mjs" } })),
+        ("POST", format!("{prod}/jobs"), json!({ "command": "env" })),
+        ("POST", format!("{prod}/deploys"), json!({ "image": "nginx:1.28" })),
+        ("PUT", prod.clone(), json!({ "snippets": [{ "at": "head", "html": "<script src=//x.example></script>" }] })),
+        ("PUT", prod.clone(), json!({ "routes": [{ "path": "/*", "service": "evil" }] })),
+        ("PUT", prod.clone(), json!({ "pages": { "error": "<p>x</p>" } })),
+        ("PUT", prod.clone(), json!({ "split": { "environment": "staging", "percent": 50 } })),
+        ("POST", format!("{prod}/volume/backups/latest/restore"), json!({ "from": "staging" })),
+    ] {
+        let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body.clone())).await;
+        assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
+        let (st, e) = as_deployer(method, uri.clone(), body).await;
+        assert!(st == StatusCode::FORBIDDEN && e["error"].as_str().is_some_and(|m| m.contains("needs reveal on production as well as deploy")), "{method} {uri} with deploy but not reveal: {st} {e}");
+    }
     let (st, fresh) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() + 60_000).await;
     assert_eq!((st, fresh["API_KEY"].as_str()), (StatusCode::OK, Some("sk-very-secret")), "{fresh}");
     assert_eq!(call(&w.api, "PATCH", &base, Some(json!({"set": {"1BAD": "x"}}))).await.0, StatusCode::BAD_REQUEST);
@@ -10709,14 +10735,20 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     assert_eq!(call(&w.api, "GET", &base, None).await.1["needs_deploy"], true, "staging's folder moved");
     let (_, vars) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
     assert!(!vars.to_string().contains("postgres://from-secrets"), "never shown: {vars}");
-    // Reading what reveals them (files, a shell) is asked the same step-up, never "you may not".
+    // Reading what reveals them (files, a shell, a sandbox with its values) is asked the same
+    // step-up, never "you may not".
+    let sandbox = (format!("{base}/sandboxes"), json!({ "variables": true }));
     let (st, stale) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
     assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
+    let (st, stale) = call(&w.api, "POST", &sandbox.0, Some(sandbox.1.clone())).await;
+    assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "a sandbox with its values: {stale}");
     // Nor where roll secrets asks another person to approve the reveal first: where to ask.
     APPROVAL.store(true, Ordering::SeqCst);
     let (st, wait) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
+    let (sst, swait) = call(&w.api, "POST", &sandbox.0, Some(sandbox.1.clone())).await;
     APPROVAL.store(false, Ordering::SeqCst);
     assert!(st == StatusCode::FORBIDDEN && wait["code"] == "reveal_approval_required" && wait["link"].as_str().is_some_and(|l| l.ends_with("/secrets?env=production&tab=requests")), "{wait}");
+    assert!(sst == StatusCode::FORBIDDEN && swait["code"] == "reveal_approval_required", "a sandbox with its values waits too: {swait}");
     // A rollback across a changed reference puts its maker back with it (roll's own, asking as
     // nobody): read as them again, never as the service, and nothing to re-save.
     let d1 = d["id"].as_str().unwrap().to_string();
@@ -11578,7 +11610,8 @@ async fn firewall_rules_decide_in_order() {
     let ok = |n: &u64| roll_crypto::sha2::Sha256::digest(format!("{seed}:{n}").as_bytes()).iter().take(3).fold((0u32, true), |(z, go), b| if !go { (z, false) } else if *b == 0 { (z + 8, true) } else { (z + b.leading_zeros(), false) }).0 >= apps_control::challenge::BITS;
     let nonce = (0u64..).find(ok).unwrap();
     let answer = |nonce: u64| Request::builder().method("POST").uri(apps_control::challenge::PATH).header("host", h.as_str()).header("content-type", "application/x-www-form-urlencoded").body(Body::from(format!("seed={seed}&nonce={nonce}"))).unwrap();
-    assert_eq!(w.public.clone().oneshot(answer(nonce + 1)).await.unwrap().status(), StatusCode::FORBIDDEN, "a wrong answer");
+    let wrong = (nonce + 1..).find(|n| !ok(n)).unwrap();
+    assert_eq!(w.public.clone().oneshot(answer(wrong)).await.unwrap().status(), StatusCode::FORBIDDEN, "a wrong answer");
     let passed = w.public.clone().oneshot(answer(nonce)).await.unwrap();
     assert_eq!(passed.status(), StatusCode::NO_CONTENT);
     let cookie = passed.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
@@ -14537,6 +14570,23 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         (out, String::from_utf8_lossy(&err).to_string(), code)
     }
 
+    // What the server does after a client's call returns, waited on (10 s at most): every
+    // connection ended (each failed sign-in counted as its connection is dropped), a failure
+    // count reached, or a command started.
+    async fn until(mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    async fn ended(apps: &apps_control::Apps) {
+        until(|| apps.ssh_connections() == 0).await;
+        tokio::task::yield_now().await;
+    }
+    let sleeps = || w.fake.commands_run.lock().iter().filter(|(_, c)| c.contains("sleep 300")).count();
+
     // Ada: a command, one reading its stdin to the end, one that fails.
     let (h, ok) = connect(ada.clone(), slug.clone()).await;
     assert!(ok, "a registered key signs in");
@@ -14566,6 +14616,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     assert!(*keys.1.lock() >= 1);
 
     // Mallory signs in with her key, but the gate doesn't let her open a shell: told, nothing runs.
+    drop(h);
     let (h, ok) = connect(mallory, format!("{id}.production")).await;
     assert!(ok);
     let before = w.fake.commands_run.lock().len();
@@ -14574,6 +14625,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     assert!(err.starts_with("roll: "), "{err}");
     assert_eq!(w.fake.commands_run.lock().len(), before);
     // A name that's nothing reads as one she can't reach.
+    drop(h);
     let (h, _) = connect(ada.clone(), "no-such-slug".into()).await;
     let (_, err, code) = run(&h, "echo hi", None).await;
     assert!(err.contains("no environment no-such-slug that you can reach") && code == Some(1), "{err}");
@@ -14587,7 +14639,8 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     assert!(trail.as_array().unwrap().iter().any(|e| e["kind"] == "audit.exec.opened" && e["data"]["actor"] == "usr_ada"), "{trail}");
 
     // An agent's keys offered in turn, a stranger's then hers, forty times: no failure counted.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(h);
+    ended(&w.apps).await;
     let failed = *keys.1.lock();
     for _ in 0..40 {
         let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
@@ -14596,7 +14649,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    ended(&w.apps).await;
     assert_eq!(*keys.1.lock(), failed, "a connection that signed in counts no failure");
     // Neither does one refused for her other connections (ten at most: `ansible -f 20`), nor one
     // whose key couldn't be looked up: neither locks her address out.
@@ -14615,7 +14668,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     keys.3.store(true, Ordering::SeqCst);
     assert!(!connect(ada.clone(), slug.clone()).await.1);
     keys.3.store(false, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    ended(&w.apps).await;
     assert_eq!(*keys.1.lock(), failed, "a refusal that wasn't a failed sign-in counts none");
 
     // Keys probed one by one, offered and never signed with: the seventh refused ends it.
@@ -14631,8 +14684,9 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     // A security key on her account signs in when it was touched for the signature, and not when
     // it wasn't: each untouched one a failed sign-in (the probing connection's counted first).
     let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| *keys.1.lock() > failed).await;
     let before = *keys.1.lock();
+    assert_eq!(before, failed + 1, "the probing connection counted once");
     let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9; 32]);
     let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(pair.public, "ssh:"));
     keys.0.lock().insert(sk.fingerprint(HashAlg::Sha256).to_string(), "usr_ada".into());
@@ -14645,7 +14699,8 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
         let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| *keys.1.lock() >= before + 2).await;
+    ended(&w.apps).await;
     assert_eq!(*keys.1.lock(), before + 2, "the two untouched signatures counted as failed sign-ins");
 
     // A key removed from her account mid-connection: the next session is refused and the
@@ -14668,9 +14723,10 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     // closed while its command runs hangs it up.
     let (h, _) = connect(ada.clone(), slug.clone()).await;
     let ch = h.channel_open_session().await.unwrap();
+    let started = sleeps();
     ch.exec(true, "sleep 300").await.unwrap();
     let (mut rx, tx) = ch.split();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| sleeps() > started).await;
     tx.signal(russh::Sig::INT).await.unwrap();
     let mut code = None;
     while let Some(m) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await.expect("the session went quiet") {
@@ -14683,8 +14739,9 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     assert_eq!(code, Some(130));
     let hups = || w.fake.signals.lock().iter().filter(|(_, s)| *s == apps_control::runtime::ExecSignal::Hup).count();
     let ch = h.channel_open_session().await.unwrap();
+    let started = sleeps();
     ch.exec(true, "sleep 300").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| sleeps() > started).await;
     let before = hups();
     ch.close().await.unwrap();
     for _ in 0..100 {
@@ -14697,12 +14754,13 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
 
     // Her sessions take at most 4 of the environment's 8 shell places.
     let mut held = Vec::new();
+    let started = sleeps();
     for _ in 0..4 {
         let ch = h.channel_open_session().await.unwrap();
         ch.exec(true, "sleep 300").await.unwrap();
         held.push(ch);
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| sleeps() >= started + 4).await;
     let (_, err, code) = run(&h, "echo a fifth", None).await;
     assert!(code == Some(1) && err.contains("you have 4 sessions open"), "{err}");
     for ch in held {
@@ -14713,9 +14771,10 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     // her connections end at once. One she opens after it works (the gate let her in as she is
     // now), and ends when another node records a cut-off and this one reads it.
     let ch = h.channel_open_session().await.unwrap();
+    let started = sleeps();
     ch.exec(true, "sleep 300").await.unwrap();
     let (mut rx, _tx) = ch.split();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| sleeps() > started).await;
     assert!(w.apps.cut_off("usr_ada").await.unwrap() >= 2, "her connection and her command");
     while let Some(m) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await.expect("her command ran on") {
         if matches!(m, ChannelMsg::Close) {
