@@ -517,7 +517,8 @@ the same requests. The relay keeps only what it needs to refuse at the edge.
 - **Made on the host.** `gateway.client.issue {public: true, machine: null, limits, by}` mints
   `rgk_` + 260 random bits + a CRC-32 checksum (`roll_auth::credentials`, like roll's tokens), keeps
   its SHA-256 only, and answers it sealed to the asker's one-time browser key with
-  `roll-gateway-public-key` (never as an endpoint's key), with its hash. The dashboard opens it and
+  `roll-gateway-public-key` (never as an endpoint's key), with its hash. The browser uses a fresh
+  P-256 key so the same flow works with a relay or host in FIPS mode. The dashboard opens it and
   shows it once. The relay keeps the hash (`agent_gateway_keys`), never the key; a host too old to
   answer the hash has the key revoked again (409).
 - **Checked twice, every request, never cached.** The relay refuses a key that isn't a live public

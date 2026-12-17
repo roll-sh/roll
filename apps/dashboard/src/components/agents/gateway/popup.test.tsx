@@ -134,7 +134,7 @@ describe("the gateway's popup", () => {
 
     expect(await screen.findByText("Lin's laptop is ready")).toBeInTheDocument();
     // Only this browser's one-time public key went out; the key came back sealed and is opened here.
-    expect(newKey).toHaveBeenCalledWith("acme", { name: "Lin's laptop", seal_key: expect.stringMatching(/^[\w-]{43}$/) });
+    expect(newKey).toHaveBeenCalledWith("acme", { name: "Lin's laptop", seal_key: expect.stringMatching(/^[\w-]{87}$/) });
     expect(screen.getByText(KEY)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Done" }));
     await waitFor(() => expect(document.body.innerHTML).not.toContain(KEY));
@@ -225,7 +225,7 @@ it("claims only on a click, without credentials, retries an offline host and ope
     expect(String(endpoint)).toMatch(/\/v1\/code\/agents\/acme\/gateway\/links\/claim$/);
     expect(init).toMatchObject({ method: "POST", cache: "no-store", credentials: "omit", redirect: "error" });
     expect(init?.headers).toEqual({ "content-type": "application/json" });
-    expect(JSON.parse(String(init?.body))).toEqual({ token: TOKEN, seal_key: expect.stringMatching(/^[\w-]{43}$/) });
+    expect(JSON.parse(String(init?.body))).toEqual({ token: TOKEN, seal_key: expect.stringMatching(/^[\w-]{87}$/) });
   }
   await user.click(screen.getByRole("button", { name: "Copy your key" }));
   expect(await navigator.clipboard.readText()).toBe(KEY);
