@@ -2915,7 +2915,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   nothing and names its files; a host's pull request updates on the host; an agent merges on its
   machine (403 `person_update`).
 
-## Update branch rebases (#REBASE)
+## Update branch rebases (#2934)
 
 - Update branch replays the pull request's own commits onto the default branch (GitHub's "Update
   with rebase"; `Store::rebase_onto`, the lander's per-file merge), instead of a merge commit: the
