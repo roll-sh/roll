@@ -532,6 +532,10 @@ impl Code {
         if let Err(e) = self.objects.delete_prefix(&crate::releases::assets_prefix(&r.id)).await {
             tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's release files");
         }
+        // Its comments' pictures, the same way.
+        if let Err(e) = self.objects.delete_prefix(&crate::attachments::prefix(&r.id)).await {
+            tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's pictures");
+        }
         // Its queue worker notices the repo is gone and stops.
         self.unsettle(&r.id);
         self.drop_worktrees(&r.id);
