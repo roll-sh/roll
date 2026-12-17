@@ -117,6 +117,11 @@ pub enum Preview {
         /// A change id (`chg_…`).
         #[arg(long)]
         change: Option<String>,
+        /// The page it's about (`/checkout`; `/` for none): where `roll preview open` and the
+        /// pull request's link land, and the page its screenshots take first. Also sets it on
+        /// the preview the branch or change already has.
+        #[arg(long)]
+        page: Option<String>,
         /// Then wait until it's ready (as `roll preview wait`).
         #[arg(long)]
         wait: bool,
@@ -537,7 +542,8 @@ pub enum Preview {
         service: Option<String>,
     },
     /// Print a service's link (with its access token when the preview is private); `--browser`
-    /// opens it.
+    /// opens it. The first service's lands on the page the change is about, when someone said
+    /// one (`@roll preview open /checkout`, a `Preview:` line in its description, `--page`).
     Open {
         preview: String,
         #[arg(long, short)]
@@ -1204,9 +1210,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             }
             v
         }
-        Preview::Create { project, repo, branch, change, wait: then_wait, timeout } => {
+        Preview::Create { project, repo, branch, change, page, wait: then_wait, timeout } => {
             let project = project_id(api, &project).await?;
-            let body = json!({ "project": project, "repo": repo, "branch": branch, "change": change });
+            let body = json!({ "project": project, "repo": repo, "branch": branch, "change": change, "page": page });
             let v = in_project(api, &project).post("/v1/previews", body).await?;
             if then_wait {
                 let id = v["id"].as_str().unwrap_or_default().to_string();
@@ -1696,7 +1702,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             if svc["worker"] == true {
                 bail!("{} is a worker: it serves nothing, so there's nothing to open (its output: roll preview logs {preview} -s {})", s(&svc["name"]), s(&svc["name"]));
             }
-            let url = svc["share_url"].as_str().or(svc["url"].as_str()).unwrap_or_default().to_string();
+            // The first service's, at the page the change is about (roll's own link: `open_url`).
+            let landing = p["open_url"].as_str().filter(|_| services.first().is_some_and(|first| first["name"] == svc["name"]));
+            let url = landing.or(svc["share_url"].as_str()).or(svc["url"].as_str()).unwrap_or_default().to_string();
             if browser {
                 let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
                 std::process::Command::new(opener).arg(&url).status()?;

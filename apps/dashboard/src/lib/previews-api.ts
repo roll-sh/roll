@@ -149,6 +149,10 @@ export interface Preview {
   url: string | null;
   /** `url` with the access token, when the project's previews need a link. */
   share_url: string | null;
+  /** The page the change is about (`@roll preview open /checkout`, a `Preview:` line in its description): a path of the first service's. Left out: its first page. */
+  page?: string;
+  /** Where Open lands when it has a `page`: `share_url` at that page. */
+  open_url?: string;
   services: PreviewService[];
   resources: PreviewResource[];
   cost: PreviewCost;
@@ -1689,8 +1693,8 @@ export const BUSY: ReadonlySet<PreviewState> = new Set(["creating", "updating", 
 /** Production's environment names (crates/roll-previews `is_production`). */
 export const isProduction = (env: string) => ["production", "prod", "live"].includes(env.toLowerCase());
 
-/** The URL to open: with the access token when the preview is private. */
-export const openUrl = (x: { url: string | null; share_url?: string | null }) => x.share_url ?? x.url ?? undefined;
+/** The URL to open: with the access token when the preview is private, and (a preview's own) at the page its change is about. */
+export const openUrl = (x: { url: string | null; share_url?: string | null; open_url?: string }) => x.open_url ?? x.share_url ?? x.url ?? undefined;
 
 /** How a load compares with the default branch's, past the noise (100 ms and a tenth): "300 ms slower than main"; the comment says the same. */
 export function thanMain(now: number, main: number | null | undefined, branch: string): string | null {
