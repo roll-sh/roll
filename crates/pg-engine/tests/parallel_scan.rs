@@ -2443,6 +2443,92 @@ fn seq_projected_body() {
     assert!(ids.windows(2).any(|w| w[0] > w[1]), "rows out of their keys' order");
 }
 
+/// A sort whose rows have a numeric column holds them as their encoded bytes
+/// (`ExtSort::begin_values`, counted by `VALUE_SORTS_STORED`), its numeric key packed
+/// (`fastsort::Packer`): the rows, their order (equal numerics of different scales among
+/// them) and EXPLAIN ANALYZE's Sort lines are those of the sort that holds values, in memory
+/// and through runs, for one column and several, under a UNION's Sorts too; a numeric of
+/// more than nineteen digits sends the sort back to values where it meets one.
+#[test]
+fn a_sort_of_numerics_holds_their_bytes() {
+    on_session_thread(numeric_sort_body);
+}
+
+fn numeric_sort_body() {
+    use pg_engine::exec::extsort::{SORTS_UNSTORED, VALUE_SORTS_STORED, holding_values};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    // (`m`: 40 values, each written at three scales, with NULLs, NaN and the infinities;
+    // `n`: every row its own value, negatives among them; `sm` an int2 beside it.)
+    s.query("CREATE TABLE sv (id int, n numeric, m numeric, sm int2, t text)").unwrap();
+    s.query(
+        "INSERT INTO sv SELECT i, CASE WHEN i % 97 = 0 THEN NULL ELSE (i - 15000) / 8.0 END, \
+         CASE WHEN i % 89 = 0 THEN NULL WHEN i % 1013 = 0 THEN 'NaN' WHEN i % 2003 = 0 THEN '-Infinity' WHEN i % 3001 = 0 THEN 'Infinity' \
+         ELSE (i % 40) + CASE i % 3 WHEN 0 THEN 0.0 WHEN 1 THEN 0.00 ELSE 0.000 END END, (i % 5)::int2, 'v' || i FROM generate_series(1, 30000) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    let explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ";
+    for mem in ["64kB", "1MB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        for (q, stored) in [
+            ("SELECT m FROM sv ORDER BY 1", 1),
+            ("SELECT n FROM sv ORDER BY n DESC NULLS LAST", 1),
+            ("SELECT m FROM sv ORDER BY m NULLS FIRST", 1),
+            ("SELECT m, sm FROM sv ORDER BY m, sm DESC", 1),
+            ("SELECT id, n, t FROM sv ORDER BY n", 1),
+            ("SELECT n, m FROM sv ORDER BY sm, id", 1),
+            ("SELECT m FROM sv UNION SELECT m + 20 FROM sv ORDER BY 1", 2),
+            // (A numeric and an int4 key are seventeen bytes; a text key packs nothing; no
+            // numeric among the columns; a bound.)
+            ("SELECT id, m FROM sv ORDER BY m, id", 0),
+            ("SELECT m, t FROM sv ORDER BY t", 0),
+            ("SELECT id, sm FROM sv ORDER BY sm, id", 0),
+            ("SELECT m FROM sv ORDER BY 1 LIMIT 50", 0),
+        ] {
+            let before = VALUE_SORTS_STORED.load(Relaxed);
+            let got = out(&mut s, q);
+            assert_eq!(VALUE_SORTS_STORED.load(Relaxed) - before, stored, "{q} at {mem}: sorts that held encoded rows");
+            let plan = out(&mut s, &format!("{explain}{q}"));
+            let before = VALUE_SORTS_STORED.load(Relaxed);
+            let (values, values_plan) = holding_values(|| (out(&mut s, q), out(&mut s, &format!("{explain}{q}"))));
+            assert_eq!(VALUE_SORTS_STORED.load(Relaxed), before, "{q}: held as values when told to");
+            assert_eq!(got, values, "{q} at {mem}");
+            assert_eq!(plan, values_plan, "{q} at {mem}: EXPLAIN ANALYZE");
+            assert!(!got.is_empty() && !got[0].starts_with("ERROR"), "{q}: {:?}", got.first());
+        }
+    }
+    // (A whole-row sort by a numeric key holds its scan's rows as stored, round 45's path.)
+    let before = pg_engine::exec::nodes::STORED_SORTS.load(Relaxed);
+    let whole = out(&mut s, "SELECT * FROM sv ORDER BY n, sm");
+    assert_eq!(pg_engine::exec::nodes::STORED_SORTS.load(Relaxed), before + 1, "a whole-row sort by a numeric key");
+    assert_eq!(whole, holding_values(|| without_serial_inline_rows(&mut s, "SELECT * FROM sv ORDER BY n, sm")));
+    // (Numerics of over nineteen digits, one row in fifty: the sort goes back to values at
+    // the first, the rows held till then made, and the order is the values'.)
+    s.query("CREATE TABLE sb (id int, n numeric)").unwrap();
+    s.query(
+        "INSERT INTO sb SELECT i, CASE WHEN i % 50 = 7 THEN 12345678901234567890123 + i ELSE i * 1.5 - 9000 END FROM generate_series(1, 12000) i",
+    )
+    .unwrap();
+    for mem in ["64kB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        let q = "SELECT n FROM sb ORDER BY n DESC";
+        let (stored, back) = (VALUE_SORTS_STORED.load(Relaxed), SORTS_UNSTORED.load(Relaxed));
+        let got = out(&mut s, q);
+        assert_eq!((VALUE_SORTS_STORED.load(Relaxed) - stored, SORTS_UNSTORED.load(Relaxed) - back), (1, 1), "{q} at {mem}");
+        assert_eq!(got, holding_values(|| out(&mut s, q)), "{q} at {mem}");
+        assert_eq!(got.len(), 12000);
+    }
+}
+
+/// `out` of `q` with the scans' chunks off (`without_serial_inline`).
+fn without_serial_inline_rows(s: &mut Session, q: &str) -> Vec<String> {
+    pg_engine::exec::parscan::without_serial_inline(|| out(s, q))
+}
+
 /// A full sort over a sequential scan holds the scan's rows as they are stored
 /// (`SortNode::sort_stored`): the same rows in the same order as the sort of rows made one
 /// at a time, in memory and through runs, by one key and two, with NULLs, descending, with
