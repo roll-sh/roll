@@ -225,6 +225,8 @@ static REWIND_DIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// The reads `main`'s fake query route ran (`<as> <ref> <sql>`), and whether its makers may still
 /// read it (rolld asks roll-access).
 static PG_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The catalog reads (the Data tab's tables and columns) `main`'s fake query route ran, as `PG_READS`.
+static PG_CATALOG_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PG_MAY_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// While set, `main`'s reads wait (10 s at most), counted in `PG_HELD` while they do.
 static PG_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -236,6 +238,16 @@ impl apps_control::integrations::Resources for FakeResources {
     async fn pg_read(&self, who: &apps_control::integrations::Acting, r#ref: &str, _branch: Option<&str>, sql: &str, _rows: usize, _bytes: usize) -> apps_control::Result<apps_control::integrations::PgRows> {
         if r#ref != "main" {
             return Err(apps_control::Error::NotFound(format!("no Postgres project {ref}")));
+        }
+        // The Data tab's catalog reads: kept apart, so they never count as the box's.
+        let cells = |r: &[Option<&str>]| r.iter().map(|c| c.map(str::to_string)).collect::<Vec<_>>();
+        if sql.contains("FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace") || sql.contains("FROM pg_catalog.pg_attribute") {
+            PG_CATALOG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
+            let (columns, rows) = match sql.contains("pg_attribute") {
+                true => (vec!["attname".into()], vec![cells(&[Some("id")]), cells(&[Some("total")])]),
+                false => (vec!["nspname".into(), "relname".into(), "case".into(), "reltuples".into()], vec![cells(&[Some("public"), Some("users"), Some("table"), Some("3")]), cells(&[Some("sales"), Some("orders"), Some("view"), None])]),
+            };
+            return Ok(apps_control::integrations::PgRows { columns, rows, cut: false });
         }
         PG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
         if PG_HOLD.load(Ordering::SeqCst) {
@@ -3457,6 +3469,36 @@ async fn a_linked_postgres_query_is_saved_run_and_shared_at_its_makers_rights() 
         assert_eq!(h.await.unwrap().0, StatusCode::OK);
     }
     assert_eq!(third, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// A linked roll Postgres' tables and columns in the Data tab (README, "Data tab"): read as the
+/// person who asks, through roll Postgres' own read-only route, on `?source=pg:<ref>`; a column's
+/// table and schema reach it as hex, never as SQL text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_linked_postgres_lists_its_tables_and_columns_as_the_caller() {
+    let w = world().await;
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "api", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "links": [{"kind": "postgres", "ref": "main"}] }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let base = format!("/v1/apps/services/{}/environments/production/template/tables", svc["id"].as_str().unwrap());
+    let as_ada = |path: String| {
+        let mut r = Request::builder().uri(path).body(Body::empty()).unwrap();
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: i64::MAX, session: "ses_1".into() });
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let (st, t) = as_ada(format!("{base}?source=pg:main")).await;
+    assert_eq!((st, &t["template"], &t["cut"]), (StatusCode::OK, &json!("postgres"), &json!(false)), "{t}");
+    assert_eq!(t["tables"], json!([{ "database": "public", "name": "users", "kind": "table", "rows": 3 }, { "database": "sales", "name": "orders", "kind": "view", "rows": null }]));
+    assert!(PG_CATALOG_READS.lock().last().is_some_and(|r| r.starts_with("usr_ada main SELECT n.nspname")), "as Ada");
+    let (st, c) = as_ada(format!("{base}/it's/columns?source=pg:main&schema=sales")).await;
+    assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["id", "total"])), "{c}");
+    let read = PG_CATALOG_READS.lock().iter().rfind(|r| r.contains("pg_attribute")).cloned().unwrap();
+    assert!(read.starts_with("usr_ada main ") && read.contains("decode('73616c6573', 'hex')") && read.contains("decode('69742773', 'hex')") && !read.contains("it's"), "{read}");
+    assert_eq!(as_ada(format!("{base}?source=pg:orders")).await.0, StatusCode::NOT_FOUND, "a Postgres it doesn't link");
+    assert_eq!(as_ada(format!("{base}/users/columns?source=pg:main&database=sales")).await.0, StatusCode::BAD_REQUEST, "a Postgres' schema is schema");
 }
 
 /// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by

@@ -2248,6 +2248,9 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/secrets/projects/{project}/cas/{id}/acme", "secrets", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/cas/{id}/acme/eab", "secrets", ADMIN, one(&["project"], "project")).reveals(&["hmac_key"]),
     row("DELETE", "/v1/secrets/projects/{project}/cas/{id}/acme/eab/{eab}", "secrets", ADMIN, one(&["project"], "project")),
+    row("GET", "/v1/secrets/projects/{project}/cas/{id}/acme/devices", "secrets", ADMIN, one(&["project"], "project")),
+    row("POST", "/v1/secrets/projects/{project}/cas/{id}/acme/devices", "secrets", ADMIN, one(&["project"], "project")),
+    row("POST", "/v1/secrets/projects/{project}/cas/{id}/acme/devices/remove", "secrets", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/secrets/projects/{project}/cas/{id}/est", "secrets", R, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/cas/{id}/est/bindings", "secrets", ADMIN, one(&["project"], "project")).reveals(&["password"]),
     row("DELETE", "/v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}", "secrets", ADMIN, one(&["project"], "project")),
@@ -2519,6 +2522,8 @@ static ROWS: &[Row] = &[
     // variables' values are (a query only reads: the server's session is read-only).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/tables", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // A collection's field names can be its data (a map keyed by email): reveal, as the queries are.
+    // Both take `?source=pg:<ref>`: a linked Postgres' names, which reach the caller only through
+    // roll Postgres' own read-only query route at their own rights there (`read` on the endpoint).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/query", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     // Saved queries: their text can hold a value and running one reads rows, so all of it is

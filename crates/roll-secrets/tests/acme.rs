@@ -476,7 +476,7 @@ const FAST: std::time::Duration = std::time::Duration::from_millis(10);
 async fn an_apple_device_gets_a_certificate_for_the_key_it_attested() {
     let s = Setup::new().await;
     let (apple_vendor, google) = (Vendor::new("Apple"), Vendor::new("Google"));
-    let (id, account) = s.devices(json!({ "apple": true, "android": false, "require_strongbox": false }), &apple_vendor, &google).await;
+    let (id, account) = s.devices(json!({ "apple": true, "android": false, "require_strongbox": false, "no_binding": false }), &apple_vendor, &google).await;
     let key = KeyPair::generate().unwrap();
 
     // Issued: the certificate carries the attested key and names the device.
@@ -515,7 +515,7 @@ async fn an_apple_device_gets_a_certificate_for_the_key_it_attested() {
 async fn an_android_device_gets_a_certificate_for_the_key_its_tee_attested() {
     let s = Setup::new().await;
     let (apple_vendor, google) = (Vendor::new("Apple"), Vendor::new("Google"));
-    let (id, account) = s.devices(json!({ "apple": false, "android": true, "require_strongbox": false }), &apple_vendor, &google).await;
+    let (id, account) = s.devices(json!({ "apple": false, "android": true, "require_strongbox": false, "no_binding": false }), &apple_vendor, &google).await;
     let key = KeyPair::generate().unwrap();
     let (mut order, outcome) = attested(&account, "R5CT00TEST1", |_, key_auth| android(&google, &key, key_auth, "R5CT00TEST1", 1)).await;
     assert_eq!(outcome, Ok(()));
@@ -529,4 +529,49 @@ async fn an_android_device_gets_a_certificate_for_the_key_its_tee_attested() {
     s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "android": true, "require_strongbox": true } }))).await;
     let (_, outcome) = attested(&account, "R5CT00TEST1", |_, key_auth| android(&google, &key, key_auth, "R5CT00TEST1", 1)).await;
     assert_eq!(outcome, Err("badAttestationStatement".into()));
+}
+
+/// Apple's MDM ACME payload sends no External Account Binding: with `no_binding` on, such an account
+/// orders only a device on the CA's inventory, and taking it off revokes what it got.
+#[tokio::test]
+async fn a_device_on_the_inventory_enrolls_without_a_binding() {
+    let s = Setup::new().await;
+    let (apple_vendor, google) = (Vendor::new("Apple"), Vendor::new("Google"));
+    let (id, _) = s.devices(json!({ "apple": true, "android": false, "require_strongbox": false, "no_binding": false }), &apple_vendor, &google).await;
+    let directory = format!("{API}/v1/secrets/acme/{id}/directory");
+
+    // Off (the default): no account without a binding, as before.
+    assert_eq!(problem(s.account(&directory, None).await.err().unwrap()), "externalAccountRequired");
+    s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "apple": true, "no_binding": true } }))).await;
+    assert_eq!(s.ok(Method::GET, &directory[API.len()..], None).await["meta"]["externalAccountRequired"], false);
+    let account = s.account(&directory, None).await.unwrap();
+
+    // Refused: a device that isn't on the inventory, and any DNS name.
+    assert_eq!(problem(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0001")])).await.err().unwrap()), "rejectedIdentifier");
+    assert_eq!(problem(account.new_order(&NewOrder::new(&[dns("api.svc.internal")])).await.err().unwrap()), "rejectedIdentifier");
+
+    // On the inventory (matched without regard to case): issued for the key it attested.
+    let added = s.ok(Method::POST, &format!("/cas/{id}/acme/devices"), Some(json!({ "devices": [{ "identifier": "fake-serial-0001", "label": "test ipad" }, { "identifier": "FAKE-SERIAL-0002" }] }))).await;
+    assert_eq!((added["added"].as_u64(), added["total"].as_i64()), (Some(2), Some(2)), "{added}");
+    let key = KeyPair::generate().unwrap();
+    let (mut order, outcome) = attested(&account, "FAKE-SERIAL-0001", |token, _| apple(&apple_vendor, &key, token, "FAKE-SERIAL-0001")).await;
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(order.poll_ready(&RetryPolicy::new().initial_delay(FAST)).await.unwrap(), OrderStatus::Ready);
+    order.finalize_csr(&device_csr(&key)).await.unwrap();
+    let chain = order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap();
+    let leaf = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next().unwrap().unwrap();
+    let serial: String = leaf.parse_x509().unwrap().raw_serial().iter().map(|b| format!("{b:02x}")).collect();
+
+    // Taken off: no new order, and its certificate is revoked.
+    let page = s.ok(Method::GET, &format!("/cas/{id}/acme/devices?limit=1"), None).await;
+    assert_eq!((page["devices"][0]["identifier"].as_str(), page["next"].as_str(), page["total"].as_i64()), (Some("FAKE-SERIAL-0001"), Some("FAKE-SERIAL-0001"), Some(2)), "{page}");
+    let removed = s.ok(Method::POST, &format!("/cas/{id}/acme/devices/remove"), Some(json!({ "identifiers": ["FAKE-SERIAL-0001"] }))).await;
+    assert_eq!((removed["removed"].as_u64(), removed["revoked"].as_u64()), (Some(1), Some(1)), "{removed}");
+    assert_eq!(problem(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0001")])).await.err().unwrap()), "rejectedIdentifier");
+    let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
+    assert!(listed.as_array().unwrap().iter().any(|c| c["serial"] == serial.as_str() && c["revoked_at"].is_i64()), "{listed}");
+
+    // Turned off again: the account stops at once.
+    s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "apple": true } }))).await;
+    assert_eq!(problem(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0002")])).await.err().unwrap()), "unauthorized");
 }
