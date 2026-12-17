@@ -13,6 +13,9 @@ SELECT id FROM a362_os OFFSET 3000;
 SELECT id FROM a362_os OFFSET 5000;
 SELECT k + 1, id FROM a362_os OFFSET 2997;
 SELECT id FROM a362_os WHERE k = 7 OFFSET 70;
+-- (A set-returning function in the list: its rows are the ones counted.)
+SELECT generate_series(1, 2), id FROM a362_os OFFSET 5997;
+SELECT id, generate_series(1, id % 3) FROM a362_os LIMIT 4 OFFSET 2990;
 SELECT 1 / (id - 5) FROM a362_os OFFSET 100;
 SELECT 1 / (id - 500) FROM a362_os LIMIT 2 OFFSET 100;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a362_os OFFSET 2990;
