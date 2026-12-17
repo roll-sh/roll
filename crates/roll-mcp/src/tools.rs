@@ -2251,6 +2251,7 @@ static TOOLS: &[Tool] = &[
             b("max_previews", Ty::Int, "At most this many at once"),
             b("max_bytes", Ty::Int, "At most this much branched data"),
             b("max_usd_month", Ty::Num, "New previews wait once the month's cost reaches it (0: no cap)"),
+            b("budget_action", Ty::Str, "What a spent max_usd_month does besides that: notify (tell the project) or sleep (also put its running previews to sleep and stop flows, other browsers' runs and warm until it's raised or the month ends)"),
             b("feedback", Ty::Bool, "A feedback button on its pages for people who came in through roll"),
             b("note_mail", Ty::Bool, "Mail about notes: a new note to the change's author, a reply or a resolve to the note's author"),
             b("flags", Ty::Arr, "[{name, options}]: feature flags a reviewer may set for their own view from the page's toolbar (sent as x-roll-flags)"),

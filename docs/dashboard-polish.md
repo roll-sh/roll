@@ -2841,6 +2841,34 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   view is marked, and a click goes to it. Files opens and closes it, remembered in the browser; a
   phone keeps the list.
 
+## Mentions in review threads (#2913)
+
+- A review thread's reply, a line comment, a draft's edit and the review's summary offer people as
+  `@` is typed, as the conversation's box does (its list, its keys), people only: a review
+  thread's mention tells the person (their inbox) and summons no bot. The pull request's page gives
+  the box (`ReviewTextBox`); the diff's other pages keep a plain textarea, loading nothing more.
+
+## Comments on a whole file (#2915)
+
+- A file in a pull request's diff has Comment on this file in its header (GitHub's file comment):
+  its threads, drafts and composer sit under the header, not at a line. The API takes `subject:
+  "file"` (kept as line 0), on a binary file too; it follows the file to new revisions, mirrors to
+  and from GitHub as a file comment, and its suggestions don't apply. MCP's comment tool takes it.
+
+## A pending review's comments follow a new revision (#2918)
+
+- Comments written on an older revision of a pull request move to where their lines are now, as
+  its threads do (`lib/draft-carry.ts`, the server's `lines::carry` in the browser: every line
+  unchanged and still together), once the files at both heads are read. One whose lines changed is
+  kept, marked outdated in the review's list to copy, and never sent (it would land on the wrong
+  lines); a comment on the whole file follows the file; the old side's stay (the merge base).
+
+## Search in commits, pull requests and issues (#2919)
+
+- A repo's search has Code, Commits, Pull requests and Issues under its box (GitHub's scopes): the
+  same words in the default branch's commit messages and in every pull request's and issue's title,
+  whatever its state, each its list's own search.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2852,14 +2880,13 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
-   - Search shows at most 500 matches, and searches code only.
+   - Search shows at most 500 matches.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): an update from the page (the files both changed are said since #2797; it needs a store
-   operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass; a pending review's drafts kept on a
-   new revision at stale lines; mentions; file-level comments.
+   operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass.
 4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
    fork's blame in lockdown.

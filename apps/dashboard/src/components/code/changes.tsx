@@ -11,6 +11,7 @@ import { checkRows } from "@/lib/ci";
 import { ChangeChecks } from "./ci-runs";
 import { canWrite, isAdmin, landSummary, landVerb } from "@/lib/queue";
 import { canManageRepo } from "@/lib/code-perms";
+import { carryDrafts } from "@/lib/draft-carry";
 import { addDraft, draftFor, emptyPending, removeDraft, reviewHeadline, reviewPayload, updateDraft, type LineSelection } from "@/lib/review";
 import { CodeShell } from "./shell";
 import { MuteToggle } from "./mute-toggle";
@@ -51,6 +52,8 @@ import {
   useRepoEvents,
 } from "./shared";
 import { RepoConversation } from "@/components/bots/comments";
+import { MentionTextarea } from "@/components/bots/mention-list";
+import { ReviewTextBox, type ReviewTextProps } from "./review-text";
 import { LinkedIssue } from "./linked-issue";
 import { useReactions } from "@/components/bots/reactions";
 import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
@@ -245,12 +248,39 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
   const [pick, setPick, pickWaiting] = usePick(change?.id, change?.revision);
   const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
+  // A pending review written on an older revision: its line comments move to where their lines
+  // are now (or are kept as outdated), as threads do, once both heads' files can be read.
+  const draftsFrom = pending.revision;
+  const draftsTo = change?.revision;
+  const draftsHead = change?.head;
+  const draftsRepo = repo?.full_name;
+  useEffect(() => {
+    if (!draftsRepo || !draftsHead || draftsTo == null || draftsFrom === draftsTo || !pending.comments.some((d) => !d.outdated)) return;
+    const from = revisions.find((r) => r.revision === draftsFrom)?.head;
+    if (!from) return;
+    let alive = true;
+    const was = pending;
+    const read = async (rev: string, path: string) => {
+      const b = await codeApi.blob(draftsRepo, rev, path).catch(() => null);
+      return b ? new TextDecoder().decode(b.bytes) : null;
+    };
+    void carryDrafts(was, draftsTo, from, draftsHead, read).then((next) => {
+      // Comments written meanwhile wait for the next pass (this one read the drafts as they were).
+      if (alive) setPending((p) => (p.revision === was.revision && p.comments === was.comments ? { ...next, body: p.body } : p));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [draftsRepo, draftsHead, draftsTo, draftsFrom, revisions, pending.comments]); // eslint-disable-line react-hooks/exhaustive-deps
   // Another pull request (the same page, a link followed) starts on all its changes.
   const changeKey = change?.id;
   useEffect(() => setSince(false), [changeKey]);
   // By name and ids, never the objects: the repo is read again every few seconds and the reviews on
   // every event, and a diff fetched again redraws (its scroll, folds and find gone).
   const repoName = repo?.full_name;
+  // Review comments mention people as the conversation's comments do (a thread's mention tells a
+  // person and summons no bot: people only).
+  const mentionBox = useMemo(() => (repoName ? (p: ReviewTextProps) => <MentionTextarea {...p} repo={repoName} peopleOnly /> : null), [repoName]);
   const reviewedHead = reviewed?.head;
   // Nothing newer to compare with (reviewed again, at this head): the whole diff, and so after the next push too.
   useEffect(() => {
@@ -436,6 +466,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
         const enqueue = (lane?: Lane) => land(lane === "urgent" ? "enqueue-urgent" : "land", () => codeApi.enqueue(c.id, lane));
 
         return (
+          <ReviewTextBox.Provider value={mentionBox}>
           <CodeShell
             crumb={crumb}
             actions={
@@ -652,6 +683,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           onVerdict={setVerdict}
                           onBody={(body) => setPending((p) => ({ ...p, body }))}
                           onJump={(d) => document.getElementById(`diff-${d.path}`)?.scrollIntoView({ block: "start", behavior: "smooth" })}
+                          onDrop={(d) => setPending((p) => removeDraft(p, d.id))}
                           onSubmit={submitReview}
                           onDiscard={discard}
                           busy={busy}
@@ -829,6 +861,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               </aside>
             </div>
           </CodeShell>
+          </ReviewTextBox.Provider>
         );
       }}
     </RepoGate>

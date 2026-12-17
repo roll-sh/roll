@@ -26,6 +26,8 @@ impl Engine {
             percent: level,
             spent_usd_month: (spent * 100.0).round() / 100.0,
             max_usd_month: s.max_usd_month,
+            action: s.budget_action,
+            lifted: None,
         };
         if let Err(e) = self.source.budget(repos, &alert).await {
             self.want(&project.id);
@@ -472,6 +474,12 @@ impl Engine {
         let spent: f64 = self.store.spent(project_id, month)? + rows.iter().filter_map(|r| self.store.cost(r).ok()).map(|c| c.month_to_date_usd).sum::<f64>();
         let over_budget = s.max_usd_month > 0.0 && spent >= s.max_usd_month;
         self.budget_alert(&project, &repos, s, spent, month).await;
+        // `budget_action: "sleep"`: the spent budget holds the project's previews asleep, until
+        // it's raised or the month ends.
+        if let Err(e) = self.budget_hold(&project, &repos, s, spent, month).await {
+            warn!(project = %project.id, error = %e, "previews: the spent budget's hold (tried again next pass)");
+            self.want(&project.id);
+        }
         self.masking_notice(&project, &repos, &rows).await;
         if over_budget {
             free = 0;

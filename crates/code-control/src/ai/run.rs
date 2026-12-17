@@ -396,6 +396,7 @@ impl Code {
                                     start_line: Some(f.start_line),
                                     side: Some(f.side.clone()),
                                     body: engine::render_finding(&f, show),
+                                    subject: None,
                                 };
                                 if me.create_thread(&r2, &c2, &Reviewer::roll(), &t, &Origin::ROLL).await.is_ok() {
                                     streamed2.lock().push(f);

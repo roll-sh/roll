@@ -225,6 +225,12 @@ impl Code {
     /// its reviews and the secrets it adds (from the review config and facts last read;
     /// [`mergeable`](Self::mergeable) reads them first).
     pub fn blockers(&self, r: &RepoRow, c: &Change, settings: &Settings) -> Vec<Blocker> {
+        self.blockers_seen(r, c, settings, &self.unstored_validity(r, c))
+    }
+
+    /// [`blockers`](Self::blockers) with the validity answers already read for this request
+    /// (a change's view reads them once for its blockers and notices).
+    pub(crate) fn blockers_seen(&self, r: &RepoRow, c: &Change, settings: &Settings, validity: &crate::secret_leaks::Validity) -> Vec<Blocker> {
         let mut out = Self::base_blockers(r, c, settings);
         // roll couldn't run the queue's checks lately: said on each change waiting for it.
         if r.land_policy == LandPolicy::Queue
@@ -235,7 +241,7 @@ impl Code {
         out.extend(self.review_blockers(r, c));
         out.extend(self.bot_blocker(r, c));
         out.extend(self.leak_blockers(r, c));
-        out.extend(self.unstored_findings(r, c, settings, true));
+        out.extend(self.unstored_findings(r, c, settings, true, validity));
         out
     }
 
