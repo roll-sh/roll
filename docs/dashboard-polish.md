@@ -2935,11 +2935,18 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   timeline, as are turning it on and off. A queue repo's Land waits for its checks already; a
   host's pull request auto-merges on the host; an agent can't turn it on (`person_auto_land`).
 
-## Auto-land lands only at its person's rights now (#RIGHTS)
+## The thirty-fifth review's fixes: auto-land and Update branch (#RIGHTS)
 
-- Auto-land lands as the person who turned it on only while they may write the repo at that
-  moment (their access read at each attempt, never as it was): no longer, it goes off, said on the
-  timeline ("who turned it on can't write the repo now").
+- Auto-land waits for every check it must have, reported at its head (the repo's required and each
+  `roll.toml` declares): a revision starts with none, so it no longer landed untested code right
+  after a push or an Update. A finished check tells it (it waited for an unrelated event before),
+  and a tell during an attempt runs another after it.
+- It lands only the head it checked, claimed in one write while open with auto-land on (a push, a
+  close or Turn off meanwhile wins); closing turns it off; an attempt cut short by a node going away
+  is open again when the repo resumes; every blocker holds it, an outsider's change's too.
+- Turning it on is `deploy` for a scoped token, as Land is (a write-only token landed through it);
+  it lands only while its person may write the repo then (it goes off, said, when they can't).
+- Update branch revises only from the head it rebased (a push meanwhile is a 409, never dropped).
 
 ## Next
 

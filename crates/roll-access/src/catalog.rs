@@ -2952,6 +2952,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/changes/{id}/", "code", M, one(PG, "change")),
     row("POST", "/v1/code/changes/{id}/land", "code", Act::Body(code_land_action), one(PG, "change")),
     row("POST", "/v1/code/changes/{id}/enqueue", "code", DEPLOY, one(PG, "change")),
+    // Auto-land lands it later, as Land would: deploy (turning it off stays a write).
+    row("PUT", "/v1/code/changes/{id}/auto-land", "code", DEPLOY, one(PG, "change")),
     row("PATCH", "/v1/code/changes/{id}/enqueue", "code", DEPLOY, one(PG, "change")),
     // Running a fork's code with the repo's data is the repo's owner's call.
     row("POST", "/v1/code/changes/{id}/approve-run", "code", ADMIN, one(PG, "change")),
