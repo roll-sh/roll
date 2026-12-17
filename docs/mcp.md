@@ -99,7 +99,13 @@ that list takes 6.5 ms at p50 and 15.5 ms at p99 in release, in process (`tools_
 ignored test that calls the router directly: linear in the tools, 3.2 ms for 149). End to end, over
 HTTP on 127.0.0.1 to a debug rolld, the whole list took 322 ms at p50 (2026-12-04, with the host's
 load at 110-165 from other work; a release build is several times faster). A client keeps it for a
-minute (`ttlMs`). Connect to `/v1/mcp?toolsets=postgres,code` (or send `X-MCP-Toolsets: postgres,code`) to
+minute (`ttlMs`). roll code's tool definitions are built once, as are the fronted set's renamed ones, and found by
+name: each call used to build them again, several times. In a debug rolld on 127.0.0.1 (2026-12-17,
+load 5-7, p50, the same commit with and without the change), a fronted `code_read_file` costs 15 ms
+on `/v1/mcp` (71 ms before) against 3-6 ms for its route over HTTP, and `read_file` costs 6 ms on
+`/v1/code/mcp` (21 ms). The flow guard reads the repos of a list's rows in one query:
+`code_list_repos` on `/v1/mcp` costs 14, 46 and 143 ms for 2, 53 and 202 repos (70, 100 and
+198 ms before), against 3, 23 and 71 ms over HTTP. What remains grows with the answer's size. Connect to `/v1/mcp?toolsets=postgres,code` (or send `X-MCP-Toolsets: postgres,code`) to
 list only those products' tools, as GitHub's MCP server does; the access tools (approvals,
 `access_check`) are always listed. Redis alone is 13 tools and the access tools 19, ~4.5k
 tokens instead of ~94k. A product too big for some clients on its own splits into areas, as GitHub's server splits its
