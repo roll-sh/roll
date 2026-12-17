@@ -352,6 +352,11 @@ fn turn_of(code: &Code, grant: &str) -> Option<(String, String, String, bool)> {
         .flatten()
 }
 
+/// The project a grant's turn puts new things in (`X-Roll-Project`), when it has one.
+fn home_of(code: &Code, grant: &str) -> Option<String> {
+    code.db.sql().query_row("SELECT project FROM bot_platform_grants WHERE grant_id = ?", [grant], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten()
+}
+
 /// The turn's grant read outside text (either credential did): it can't show or hand out a
 /// credential from now on.
 fn lose_reveal(code: &Code, grant: &str) {
@@ -438,6 +443,15 @@ impl Code {
         let Ok(Some(t)) = super::turn::turn_by_id(self.db.sql(), &turn) else { return };
         let Ok(Some(bot)) = super::bot_by_id(self.db.sql(), &bot_id) else { return };
         let summary = approval["summary"].as_str().unwrap_or_default();
+        // What and where, for the card's one line ("Create Redis cache in project Shop"): a make's
+        // name and the project it goes in (the one it names, else the turn's home), and the
+        // environment it's about.
+        let make = approval["action"] == "write";
+        let name = approval["args"]["name"].as_str().filter(|_| make);
+        let project = make
+            .then(|| approval["args"]["workspace_project"].as_str().map(str::to_string).or_else(|| home_of(self, grant)))
+            .flatten()
+            .map(|p| self.platform.get().and_then(|x| x.project_name(&p)).unwrap_or(p));
         let mut body = vec![summary.to_string(), "Approve: it runs once, as you. Decline: nothing changes.".to_string()];
         if let Some(why) = approval["flow"].as_str() {
             body.insert(1, format!("roll's flow guard asks because {why}."));
@@ -446,7 +460,7 @@ impl Code {
             "title": format!("@{} asks to: {}", bot.handle, super::turn::first_line(summary, 150)),
             "body": body.join("\n\n"),
             "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Decline" }],
-            "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"] },
+            "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"], "name": name, "project": project, "environment": approval["environment"] },
         });
         let deadline = approval["expires_at"].as_i64().map(|ms| ms / 1000);
         if let Err(e) = super::requests::approval(self, &session, &t.id, &t.principal, &payload, deadline, &format!("platform:{id}")) {

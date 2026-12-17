@@ -10,6 +10,7 @@ import { errorText } from "./app-ui";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
 import { afterManage, putTeamAnswer } from "@/lib/bots-team";
+import { isPlatformAsk, PlatformWords } from "./platform-card";
 
 /**
  * A bot's request answered in place, the one way everywhere it shows (Needs you, the session, the
@@ -116,6 +117,7 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
  */
 export function RequestWords({ request: r, handle, owner, size = "card" }: { request: BotRequest; handle: string; owner?: string; size?: "card" | "inline" }) {
   const head = size === "card" ? "text-[14px] leading-snug" : "text-[13.5px]";
+  if (isPlatformAsk(r)) return <PlatformWords request={r} size={size} />;
   if (r.sandbox)
     return (
       <>
@@ -180,8 +182,10 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
   const r = x.request;
   const h = size === "card" ? "h-8 px-3" : "h-7 px-2.5";
   // A bot's change to bots is a yes or a no: Approve is the one press, and Decline ends nothing.
-  const manage = !!manageOf(r) || !!r.sandbox;
+  const manage = !!manageOf(r) || !!r.sandbox || !!r.platform;
   const approval = r.kind === "approval" && !manage;
+  // A platform card is a yes or a no to one call.
+  const label = (o: BotRequest["options"][number]) => (r.platform ? (o.id === "approve" ? "Yes" : o.id === "decline" ? "No" : o.label) : o.label);
   const button = (o: BotRequest["options"][number], i: number) => {
     const stop = (approval && o.id === "cancel") || (r.sandbox === "delete" && o.id === "approve");
     return (
@@ -189,13 +193,13 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
         key={o.id}
         type="button"
         disabled={x.busy !== null}
-        onClick={() => void x.answer(o.id, o.label)}
+        onClick={() => void x.answer(o.id, label(o))}
         title={approval && o.id === "decline" ? "It doesn't run this, and tries another way" : approval && stop ? "It doesn't run this, and its turn ends" : undefined}
         className={`inline-flex ${h} items-center gap-2 rounded-lg text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 max-sm:min-h-9 ${
           stop ? "border border-danger/40 text-danger hover:border-danger/70" : o.primary || (manage && o.id === "approve") ? "bg-fg text-bg hover:opacity-90" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
         }`}
       >
-        {x.busy === o.id ? <Busy on>{o.label}…</Busy> : o.label}
+        {x.busy === o.id ? <Busy on>{label(o)}…</Busy> : label(o)}
         {keys && !r.sandbox && r.options.length > 1 && i < 9 && (
           <kbd aria-hidden className={`hidden font-mono text-[10.5px] font-normal opacity-0 transition-opacity duration-150 group-focus-within/card:opacity-60 sm:inline ${o.primary ? "text-bg" : "text-subtle"}`}>
             {i + 1}
@@ -228,8 +232,8 @@ export function DenialNote({ request: r }: { request: BotRequest }) {
 /** The line for words: an answer on its own, or a note with a choice (an approval's or whose plan pays). */
 export function RequestWordsBox({ answering: x, handle, className = "" }: { answering: Answering; handle: string; className?: string }) {
   const r = x.request;
-  // A yes or a no to a bot's change to bots takes no words.
-  if (manageOf(r) || r.sandbox)
+  // A yes or a no to a bot's change to bots, a sandbox or a platform call takes no words.
+  if (manageOf(r) || r.sandbox || r.platform)
     return x.error ? (
       <p role="alert" className="mt-2 text-[12px] text-danger">
         {x.error}

@@ -1622,7 +1622,8 @@ BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, aut
 BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" | "approval" | "credential" | "blocked" | …, for_user: string | null,
                thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
                sandbox: "create" | "start" | "stop" | "update" | "delete" | null /* sandbox approval below */,
-               platform: {approval /* apr_… */, tool, product, action, resource} | null /* a call on roll's platform that asked its
+               platform: {approval /* apr_… */, tool, product, action, resource, name /* a make's */, project /* a make's, by name */,
+                         environment} | null /* a call on roll's platform that asked its
                          person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,

@@ -461,6 +461,12 @@ export interface PlatformAsk {
   product: string;
   action: string;
   resource: string | null;
+  /** A make's name (its `name` argument), for the card's line. */
+  name?: string | null;
+  /** A make's project, by name: the one it names, else the turn's home. */
+  project?: string | null;
+  /** The environment it's about (a deploy's). */
+  environment?: string | null;
 }
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 export interface BotRequest {

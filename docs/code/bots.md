@@ -1215,7 +1215,8 @@ nothing.
 answers `approval_pending` with the approval. roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
-`data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
+`data.approval = "apr_…"`, and for its one line what a make is called, the project it goes in and
+the environment, for the turn's person, its deadline the approval's own, `decline` on
 it). The card's options are `approve` and `decline`. The person's answer, in their signed-in session
 only (§4.2), decides the approval in roll-access as them (`Access::decide`: two-person rules and a
 fresh second factor hold as on the approvals page, whose refusals the answer returns). So:

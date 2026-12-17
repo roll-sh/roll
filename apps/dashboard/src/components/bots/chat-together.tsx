@@ -1,6 +1,8 @@
-import { Bot as BotIcon, Box, CalendarClock, Check, ChevronDown, Palette, Pause, Pencil, Play, Square, Target, Workflow, X } from "lucide-react";
+import { ArrowUpRight, Bot as BotIcon, Box, CalendarClock, Check, ChevronDown, Palette, Pause, Pencil, Play, Square, Target, Workflow, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
+import { madeLine, type MadeLine } from "@/lib/bot-platform";
 import { showAgents } from "@/lib/agents-surface";
 import { ApiError } from "@/lib/code-call";
 import { viewerBots, type BotAction, type Exchange, type LiveAgent } from "@/lib/bots-api";
@@ -159,8 +161,11 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
   const [undone, setUndone] = useState<number | null>(a.undone_at);
   const gone = undone ?? a.undone_at;
   const made = a.kind === "bot.created" && !gone ? team.bots.find((b) => b.id === a.target) : undefined;
+  // What it made on roll's platform: its Undo deletes it, as the person pressing it, so it asks first.
+  const thing = madeLine(a);
   const Icon = ACTION_ICON[a.kind] ?? BotIcon;
   const undo = async () => {
+    if (thing && !(await confirmAction(`Delete ${thing.thing} ${thing.id}? @${handle} made it in this chat.`, { action: "Delete", danger: true, keep: "Keep it" }))) return;
     setBusy(true);
     setError(null);
     try {
@@ -187,8 +192,14 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
           </span>
         )}
         <span className={`min-w-0 truncate ${gone ? "text-subtle line-through decoration-line-3" : "text-muted"}`}>
-          {made ? <ReceiptText text={a.text} handle={made.handle} owner={made.owner} /> : a.text}
+          {made ? <ReceiptText text={a.text} handle={made.handle} owner={made.owner} /> : thing ? <MadeText thing={thing} /> : a.text}
         </span>
+        {thing && a.link && !gone && (
+          <Link href={a.link} className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[12px] text-muted underline-offset-2 transition-colors outline-none hover:text-fg hover:underline focus-visible:ring-2 focus-visible:ring-accent/60">
+            Open
+            <ArrowUpRight aria-hidden className="size-3" />
+          </Link>
+        )}
         {gone ? (
           <span className="shrink-0 text-[11.5px] text-subtle">Undone</span>
         ) : (
@@ -201,6 +212,20 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
       </div>
       {error && <p className="fade-in mt-0.5 pl-[26px] text-[12px] text-danger">{error}</p>}
     </li>
+  );
+}
+
+/** "Made Redis rds_1 in Shop": its id in mono, its project in the foreground. */
+function MadeText({ thing: t }: { thing: MadeLine }) {
+  return (
+    <>
+      Made {t.thing} <span className="font-mono text-[0.95em] text-fg/85">{t.id}</span>
+      {t.project && (
+        <>
+          {" "}in <span className="text-fg/85">{t.project}</span>
+        </>
+      )}
+    </>
   );
 }
 
