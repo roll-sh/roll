@@ -2184,7 +2184,8 @@ DELETE /v1/code/agents/{owner}/gateway/keys/{client} → 204
 
 Guest access (docs/code/gateway.md, "Guest links"). Only managers create, list or revoke links
 (401 anonymous, 403 agents, review apps, members and other owners). A link is a bearer credential
-for one claim. No invitation, membership or roll session is created.
+for one claim. No invitation, membership or roll session is created. Both claiming a link and
+using the resulting key require its creator to still manage this gateway.
 
 POST /v1/code/agents/{owner}/gateway/links {name, limits?, enable_public?} → 201 {link: {id, name, expires_at}, token}
        The `rgl_` token is returned once (`no-store`). The deadline in Unix milliseconds is 24 hours

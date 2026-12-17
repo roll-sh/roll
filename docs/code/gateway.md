@@ -563,8 +563,9 @@ claims it, **Limits** on that row shows the key's usage and lets a manager chang
   the hash with the client id in the same transaction that activates the key. If the host is
   unavailable, the guest can retry. A leaked pending link is revoked by secret scanning.
 - The host seals the new key directly to the guest, as in "Keys". The manager who shared the
-  link is its `created_by`. Leaving the org invalidates that person's links and keys. No email
-  address or new membership is needed.
+  link is its `created_by`. If they lose management rights, claims and guest keys pause. The
+  guest keeps their individual limits if access resumes. Leaving the org invalidates that
+  person's links and keys. No email address or new membership is needed.
 
 ### `roll connect`
 

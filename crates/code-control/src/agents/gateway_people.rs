@@ -5,11 +5,11 @@
 //!   for someone who doesn't manage it, counted with what they hold in the same write, so requests
 //!   side by side never pass [`gateway_limits::PERSON_KEYS`] or [`gateway_limits::PERSON_ACCOUNTS`]
 //!   together.
-//! - **Members' limits** ([`apply_member_limits`]): every key of someone who doesn't manage the
-//!   gateway takes the plan's `member_limits` (a daily budget being the person's, across all their
-//!   keys, on the host), as it's made, as a manager changes them, and as the host next connects.
-//! - **Makers** ([`maker_in`]): a public key works only while whoever made it is the owner or in
-//!   its org, asked on every request.
+//! - **Members' limits** ([`apply_member_limits`]): each member's own keys take the plan's
+//!   `member_limits` (a daily budget across that person's keys on the host) at creation, when a
+//!   manager changes them and when the host reconnects. A guest has their own limits.
+//! - **Makers** ([`maker_in`]): on every request a public key's maker must still belong to the
+//!   org or be its owner. A guest key's maker must also still manage the gateway.
 //! - **Leaving** ([`Code::gateway_person_left`]): a person out of the org has their keys revoked
 //!   and the accounts they connected paused on the host, now or as it next connects
 //!   (`agent_gateway_departed`); they may still pause or remove those accounts themselves.
@@ -130,17 +130,18 @@ pub(super) fn release_signin(code: &Code, owner_id: &str, signin: &str) {
     }
 }
 
-/// Whether `maker` (a key's `created_by`) may still use the owner's gateway: the owner, the
-/// operator, or in its org now. A key from before makers were recorded is the owner's admins'.
-/// Asked on every request; a failed lookup is a no.
-pub(crate) fn maker_in(code: &Code, owner_id: &str, maker: Option<&str>) -> bool {
-    match maker {
-        None => true,
-        Some(m) if m == owner_id || m == "admin" => true,
-        Some(m) => code.orgs_of_owner(m).map(|o| o.get(owner_id).is_some()).unwrap_or_else(|e| {
+/// A member can use their own key. Sharing with a guest also requires management rights,
+/// including after the claim. Keys from before makers were recorded belong to the admins.
+pub(crate) fn maker_in(code: &Code, owner_id: &str, maker: Option<&str>, guest: bool) -> bool {
+    let Some(maker) = maker else { return !guest };
+    match role_now(code, owner_id, maker) {
+        Ok(Some(GatewayRole::Admin | GatewayRole::Owner)) => true,
+        Ok(Some(GatewayRole::Member)) => !guest,
+        Ok(None) => false,
+        Err(e) => {
             tracing::warn!(error = %e, "reading a gateway key's maker's orgs");
             false
-        }),
+        }
     }
 }
 
@@ -161,9 +162,8 @@ pub(super) fn key_limits(plan: &agent_proto::GatewayPlan, manages: bool, asked: 
     if manages { asked } else { plan.member_limits.for_member() }
 }
 
-/// Every public key of someone who doesn't manage the gateway now, as the host last reported its
-/// keys, takes the members' limits: those that differ are changed there. Best effort; what isn't
-/// changed now is as the host next connects.
+/// Change a member's own keys that differ from the members' limits, as the host last reported
+/// them. Best effort. The host can catch up when it next connects.
 pub(crate) async fn apply_member_limits(code: &Code, owner_id: &str, host: &MachineRow, by: &str) {
     let Ok(Some(p)) = plan(code.db.sql(), owner_id) else { return };
     if p.host.0 != host.id {
@@ -173,7 +173,13 @@ pub(crate) async fn apply_member_limits(code: &Code, owner_id: &str, host: &Mach
     crate::bots::gateway::sync_limits(code, owner_id, host).await;
     let wanted = p.member_limits.for_member();
     let clients = host.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_deref()).map(|g| g.clients.clone()).unwrap_or_default();
-    for c in clients.into_iter().filter(|c| c.public && c.limits != wanted) {
+    // A guest of a demoted manager is paused. Applying the members' defaults could erase
+    // the guest's end date or replace a narrower model list when access resumes.
+    let guests = match code.db.sql().query("SELECT client_id FROM agent_gateway_links WHERE owner_id = ? AND client_id IS NOT NULL", [owner_id], |r| r.get::<_, String>(0)) {
+        Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),
+        Err(e) => return tracing::warn!(error = %e, "reading guest keys for the members' limits"),
+    };
+    for c in clients.into_iter().filter(|c| c.public && c.limits != wanted && !guests.contains(&c.id)) {
         let Some(maker) = c.created_by.as_deref() else { continue };
         match role_now(code, owner_id, maker) {
             Ok(Some(GatewayRole::Member)) => {}

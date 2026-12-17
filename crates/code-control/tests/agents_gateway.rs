@@ -812,7 +812,8 @@ async fn a_guest_link_yields_one_key_sealed_to_its_recipient() {
     const LINKS: &str = "/v1/code/agents/acme/gateway/links";
     const CLAIM: &str = "/v1/code/agents/acme/gateway/links/claim";
     let w = Arc::new(world().await);
-    let (ana, _) = members(&w);
+    let (ana, bo, reach) = people(&w);
+    let org = w.a.code.owner_or_404("acme").unwrap().id;
     let (host, host_token) = w.machine("studio").await;
     let mut p = plan(&host, "http://gw.local:8790");
     p["member_limits"] = json!({ "models": ["claude-*"], "daily_tokens": 5000 });
@@ -833,7 +834,8 @@ async fn a_guest_link_yields_one_key_sealed_to_its_recipient() {
     }
 
     let before = code_sql::now_ms();
-    let (s, made) = make().await;
+    reach.set_role("ana", &ana, &org, true);
+    let (s, made) = as_person(&w.a, "ana", &ana, "POST", LINKS, Some(want)).await;
     assert_eq!(s, StatusCode::CREATED);
     let token = made["token"].as_str().unwrap();
     let id = made["link"]["id"].as_str().unwrap();
@@ -866,7 +868,7 @@ async fn a_guest_link_yields_one_key_sealed_to_its_recipient() {
     let (cmd, issue) = command(&mut h).await;
     let Command::GatewayClientIssue { name, machine, seal_key: to, public: true, by, limits } = issue else { panic!("expected a public key") };
     assert_eq!((name.as_str(), machine, &to), ("Lin", None, &browser));
-    assert_eq!(by, Some(w.a.code.owner_or_404("acme").unwrap().id));
+    assert_eq!(by.as_ref(), Some(&ana));
     assert_eq!(limits.models, ["claude-*"]);
     assert_eq!(limits.daily_tokens, Some(5000));
     assert!(!limits.per_person);
@@ -878,6 +880,7 @@ async fn a_guest_link_yields_one_key_sealed_to_its_recipient() {
         sealed: seal_with(&to, PUBLIC_KEY_CONTEXT, &key).unwrap(),
         key_hash: Some(hex::encode(Sha256::digest(&key))),
     };
+    let guest = issued.client.clone();
     h.send(&DaemonFrame::Reply { id: cmd, result: Reply::GatewayClient(issued) }).await;
     let response = pending.await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -894,6 +897,19 @@ async fn a_guest_link_yields_one_key_sealed_to_its_recipient() {
     let addr = format!("127.0.0.1:{}", w.url.rsplit(':').next().unwrap()).parse().unwrap();
     let http = reqwest::Client::builder().resolve("gateway.localhost", addr).build().unwrap();
     let lookup = async || http.get(format!("http://gateway.localhost:{}/v1/connect", addr.port())).bearer_auth(&key).send().await.unwrap().status();
+    assert_eq!(lookup().await, 200);
+    // A guest's key pauses with its manager. On reconnect only bo's own key takes the
+    // members' limits. The guest keeps their individual cap and model restrictions.
+    reach.set_role("ana", &ana, &org, false);
+    assert_eq!(lookup().await, 401);
+    drop(h);
+    let mut reporting = hello_with_keys(&ana, &bo);
+    reporting.settings.as_mut().unwrap().gateway.as_mut().unwrap().clients[0] = guest;
+    let mut h = connect(&w.url, &host_token, reporting).await;
+    let (cmd, change) = next_command(&mut h).await;
+    assert!(matches!(change, Command::GatewayClientLimits { client, .. } if client == "gwc_bo"));
+    h.send(&DaemonFrame::Reply { id: cmd, result: Reply::Ok }).await;
+    reach.set_role("ana", &ana, &org, true);
     assert_eq!(lookup().await, 200);
     let revoking = {
         let (w, path) = (w.clone(), format!("{LINKS}/{id}"));
@@ -961,10 +977,7 @@ async fn a_closed_guest_link_never_hands_out_a_key() {
     // The person who shared it has to be a manager when the guest claims it too.
     let (ana, _, reach) = people(&w);
     let org = w.a.code.owner_or_404("acme").unwrap().id;
-    let access = code_control::OrgAccess { repos: None, manages: true };
-    let orgs = code_control::Orgs(Arc::new(std::collections::BTreeMap::from([(org, access)])));
-    reach.by_user.lock().unwrap().insert("usr_ana".into(), orgs.clone());
-    reach.by_owner.lock().unwrap().insert(ana.clone(), orgs);
+    reach.set_role("ana", &ana, &org, true);
     let (status, made) = as_person(&w.a, "ana", &ana, "POST", LINKS, Some(json!({"name":"Guest"}))).await;
     assert_eq!(status, StatusCode::CREATED);
     reach.leave("ana", &ana);
@@ -985,6 +998,13 @@ struct People {
 }
 
 impl People {
+    fn set_role(&self, user: &str, id: &str, org: &str, manages: bool) {
+        let access = code_control::OrgAccess { repos: Some(code_control::RepoPermission::Read), manages };
+        let orgs = code_control::Orgs(Arc::new(std::collections::BTreeMap::from([(org.to_owned(), access)])));
+        self.by_user.lock().unwrap().insert(format!("usr_{user}"), orgs.clone());
+        self.by_owner.lock().unwrap().insert(id.to_owned(), orgs);
+    }
+
     /// `user` (roll code owner `id`) is out of every org now.
     fn leave(&self, user: &str, id: &str) {
         self.by_user.lock().unwrap().remove(&format!("usr_{user}"));
@@ -1017,10 +1037,7 @@ fn people(w: &World) -> (String, String, Arc<People>) {
     let mut ids = vec![];
     for name in ["ana", "bo"] {
         let id = w.a.code.create_user_owner(name, &name.to_uppercase()).unwrap().unwrap();
-        let access = code_control::OrgAccess { repos: Some(code_control::RepoPermission::Read), manages: false };
-        let orgs = code_control::Orgs(Arc::new(std::collections::BTreeMap::from([(acme.clone(), access)])));
-        reach.by_user.lock().unwrap().insert(format!("usr_{name}"), orgs.clone());
-        reach.by_owner.lock().unwrap().insert(id.clone(), orgs);
+        reach.set_role(name, &id, &acme, false);
         ids.push(id);
     }
     w.a.code.set_org_reach(reach.clone());
