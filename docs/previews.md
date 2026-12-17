@@ -460,6 +460,51 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     preview's 2 MiB Redis copy at 1 MiB, a visit to its service answers 503, and a wake under a
     raised cap lifts the pause. `a_preview_over_its_size_cap_stays_asleep`.
 
+### Pull requests into another branch
+
+A pull request whose base isn't its repo's default branch (a stack's upper pull request, one into
+a release branch) is a change like any other in roll code, with its base branch kept
+(`Change.base_branch`; docs/code/hosts.md, "Merge requests into another branch"). So it gets its
+preview and its comment by the same rules as one into the default branch: the project's
+`branches`, `drafts`, labels and title words decide, and a fork's waits for `approve-run` at its
+head. This holds on GitHub and on every other host roll code connects.
+
+- **What it's compared with.** Its base branch's preview, when the project has one of that branch
+  of the same repo:
+  - a preview of the branch itself (`roll preview create --branch release/2`, a branch the
+    project previews), first;
+  - else the preview of the change whose branch it is (a stack's lower pull request).
+
+  With neither, it's compared with main's preview, as a change into the default branch is (the
+  repo's default branch's, else the project's baseline). One choice serves its pages (the visual
+  review and `roll/visual`), its routes and its errors (`roll/regressions`).
+- **Saying which.** Every comparison keeps the branch it was made with (`base_change.branch`,
+  `visual_review.branch`, `slower_routes.branch`, `new_errors.branch`), and the comment's lines
+  name it. A preview of such a change also carries `base_branch`, and its comment says, once it
+  has been compared, either "Into `release/2`: compared with `release/2`'s preview." or "Into
+  `release/2`, which has no preview in this project: compared with `main`'s instead."
+- **Where it left the branch.** Compared with its base branch's own preview, the pictures are the
+  ones that preview kept at the head where the change left the branch (as with main's), else its
+  latest. A change's preview keeps no history by head, so a stack's upper change is compared with
+  the lower one's latest pictures.
+- **When the lower one moves.** After a change's own screenshot run, the changes into its branch
+  are compared again, and report when their comparison moved.
+- **When its base moves.** Retargeted on its host (or moved to the default branch when the branch
+  under it merged), the same change follows in roll code, and its preview with it: discovery
+  reads the new `base_branch`, compares its pages with that branch's preview at once, says so in
+  its activity and reports. Nothing is made twice.
+- **Which `roll.toml`.** Its services, seed, release and checks are its own head's, as any
+  change's. The rules that hold a landing are the project's and the default branch's. They're
+  still shown on it, and decide nothing: roll never lands a change into another branch (its host
+  merges it), so no `required` rule is lifted by being into another branch, and none is needed.
+- **What stays main's.** Main's code on its migrated data, the replay of main's requests, the
+  toolbar's Main and the stories main's preview takes for its changes are about the default
+  branch, and stay so.
+
+Tests: `a_change_into_another_branch_is_compared_with_that_branchs_preview` (previews);
+`a_pull_request_into_another_branch_is_a_change_its_host_lands` (GitHub) and
+`a_merge_request_into_another_branch_is_a_change_its_host_lands` (another host) in roll code.
+
 ### Converging
 
 Every preview row holds the desired state (`active`, or `deleted` once it should go), what was
@@ -6862,6 +6907,7 @@ type Preview = {
   release_checks?: "check" | "required" | null; // the project's rule for its release at each head, where it has a Postgres branch to rehearse on
   regressions_accepted?: { head: string; by: string; at: number } | null;
   regressions_compared?: boolean;     // compared with main's preview at its head (errors; routes too with traces)
+  base_branch?: string;               // the branch its change is into, when that isn't its repo's default branch: compared with that branch's preview when the project has one, else main's ("Pull requests into another branch")
   timeline?: { head: string; started_at: number; steps: { step: "data" | "copies" | "setup" | "deploy" | "checks" | "ready"; at: number }[] };
                                       // how its head came up: each step once, when it first finished
   waiting?: { review: boolean; assigned: number; mentions: number }; // what of it waits on the caller: only on GET /v1/previews?for=me's rows
@@ -8432,7 +8478,12 @@ browser task of its own, which gets its job in its bundle, comes in through roll
 key for that one run (one preview, minutes, reads only unless the run signs in, never code held
 to roll, ended with the run) and hands its results back through a presigned PUT; on only when
 the stack's template and the node both say so, and a node that hasn't read the template yet
-gives no answer, so no rule is let go of meanwhile ("Checks on the fleet").
+gives no answer, so no rule is let go of meanwhile ("Checks on the fleet"). Then pull requests into another branch: a pull request whose base
+isn't the default branch (a stack's upper one, one into a release branch) is a change with its
+base branch kept, on GitHub and every other host, with its preview and comment; it's compared with
+its base branch's preview when the project has one and with main's otherwise, the comment saying
+which; roll never lands it (its host does), and retargeted, the same change follows ("Pull
+requests into another branch").
 Then your own tests on the preview, run by roll: a `roll.toml` check that says `preview = true`
 waits until its change's preview is ready at the same head, then runs on roll's runner with
 `ROLL_PREVIEW_URL` (and each service's) and, for the repo's own code only, a key for that one
@@ -8457,22 +8508,19 @@ timeout, and a new head cancels it ("Your own tests on the preview").
 5. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-6. **Pull requests into another branch**: a pull request whose base isn't the default branch becomes
-   a change with its base branch kept, gets its preview and comment, and compares with that branch's
-   preview (stacks, release branches); landing rules stay the default branch's.
-7. **Sign in with Google in a preview**: one stable callback host per project, registered once with
+6. **Sign in with Google in a preview**: one stable callback host per project, registered once with
     the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
     only, never a fork's.
-8. **A sign-off from the people you name**: a project (or a change) names who signs off, each
+7. **A sign-off from the people you name**: a project (or a change) names who signs off, each
     accepts the preview as a whole from the toolbar, and `roll/sign-off` passes once all have
     (Chromatic's UI Review), through `Code::blockers`.
-9. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
-    repo's service at that change's head here, for writers of both repos, never a fork's head
-    (Signadot's route groups).
-10. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+8. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
+   repo's service at that change's head here, for writers of both repos, never a fork's head
+   (Signadot's route groups).
+9. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-11. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+10. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

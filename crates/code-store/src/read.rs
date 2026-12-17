@@ -188,6 +188,16 @@ fn shared_bytes(a: &HashMap<&[u8], u32>, b: &[u8]) -> u64 {
     shared
 }
 
+type RefRow = (String, Vec<u8>, Option<Vec<u8>>, i64, i64, i64, Option<Vec<u8>>);
+
+const REF_SELECT: &str = "SELECT r.name, r.cs, r.tag, r.version, r.updated_at, c.generation, g.commit_oid
+     FROM refs r JOIN changesets c ON c.repo = r.repo AND c.id = r.cs
+     LEFT JOIN cs_git g ON g.repo = r.repo AND g.cs = r.cs";
+
+fn ref_row(r: &code_sql::Row<'_>) -> code_sql::Result<RefRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+}
+
 impl Store {
     pub fn info(&self, repo: &str, id: &ChangesetId) -> anyhow::Result<Option<ChangesetInfo>> {
         let Some(m) = self.meta(repo, id)? else { return Ok(None) };
@@ -215,14 +225,33 @@ impl Store {
     }
 
     pub fn refs(&self, repo: &str) -> anyhow::Result<Vec<RefInfo>> {
-        type Row = (String, Vec<u8>, Option<Vec<u8>>, i64, i64, i64, Option<Vec<u8>>);
-        let rows: Vec<Row> = self.db.query(
-            "SELECT r.name, r.cs, r.tag, r.version, r.updated_at, c.generation, g.commit_oid
-             FROM refs r JOIN changesets c ON c.repo = r.repo AND c.id = r.cs
-             LEFT JOIN cs_git g ON g.repo = r.repo AND g.cs = r.cs
-             WHERE r.repo = ? ORDER BY r.name", [repo], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
-        })?;
+        let rows: Vec<RefRow> = self.db.query(&format!("{REF_SELECT} WHERE r.repo = ? ORDER BY r.name"), [repo], ref_row)?;
+        self.ref_infos(repo, rows)
+    }
+
+    /// Only the refs at these changesets (`at`) or with these names (`named`, full: `refs/heads/…`,
+    /// `refs/tags/…`), by name: a lookup, never a read of every ref (a repo can have tens of
+    /// thousands of tags).
+    pub fn refs_matching(&self, repo: &str, at: &[ChangesetId], named: &[String]) -> anyhow::Result<Vec<RefInfo>> {
+        use code_sql::ValueRef;
+        const CHUNK: usize = 64;
+        let mut rows: Vec<RefRow> = Vec::new();
+        let cs: Vec<Vec<u8>> = at.iter().map(|c| c.0.to_vec()).collect();
+        for (col, values) in [("r.cs", cs.iter().map(|b| ValueRef::Blob(b)).collect::<Vec<_>>()), ("r.name", named.iter().map(|n| ValueRef::Text(n)).collect())] {
+            let sql = format!("{REF_SELECT} WHERE r.repo = ? AND {col} IN ({})", vec!["?"; CHUNK].join(", "));
+            for chunk in values.chunks(CHUNK) {
+                // One statement shape for every chunk: a short one repeats its last value.
+                let mut params = vec![ValueRef::Text(repo)];
+                params.extend((0..CHUNK).map(|i| chunk[i.min(chunk.len() - 1)]));
+                rows.extend(self.db.query(&sql, params.as_slice(), ref_row)?);
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.dedup_by(|a, b| a.0 == b.0);
+        self.ref_infos(repo, rows)
+    }
+
+    fn ref_infos(&self, repo: &str, rows: Vec<RefRow>) -> anyhow::Result<Vec<RefInfo>> {
         let mut out = Vec::with_capacity(rows.len());
         for (name, cs, tag, version, updated_at, generation, git) in rows {
             if crate::is_internal_ref(&name) {

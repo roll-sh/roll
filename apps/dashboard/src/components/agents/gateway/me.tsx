@@ -27,7 +27,8 @@ import { ACCOUNT_STATE, MarkChip, SubscriptionSignIn, tileClass } from "../model
 import { ago } from "../shared";
 import { cn, Popover, PopoverPopup, PopoverTrigger, Segmented, Select } from "../ui";
 import { Dialog, DialogSheet, DialogTitle } from "../ui/dialog";
-import { connectCommand, CopyButton, limitsWords, NewKeyDialog } from "./keys";
+import { connectCommand } from "@/lib/gateway-connect";
+import { CopyButton, limitsWords, NewKeyDialog } from "./keys";
 import { Bar, Big, ModelMark, Panel, pct } from "./panes";
 import { closeGatewayMe, openGatewayPopup, useGatewayMe, type GatewayTab } from "./popup-state";
 import { message, primaryBtn, Problem, textBtn } from "./shared";

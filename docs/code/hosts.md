@@ -17,11 +17,51 @@ The rules are the same for every host. They are described in
 - **Import.** roll fetches every branch and tag over git and imports them byte for byte, so
   commit ids match the host's. A big history comes in batches, each stored before the next
   (architecture.md, "Import"); a host without partial fetches (`filter`) sends it in one pack. Open issues become work items (`<host>#<number>`). Open merge
-  requests into the default branch become changes. The host decides the default branch and,
+  requests become changes. The host decides the default branch and,
   unless you say otherwise, whether the repo is private.
-- **Merge requests.** A merge request into the default branch is a change. A merge request from a
+- **Merge requests.** A merge request is a change. A merge request from a
   fork is untrusted (`trusted: false`), so roll doesn't run its checks or start its preview until
-  a writer approves its head. Merge requests into other branches are ignored.
+  a writer approves its head.
+- **Merge requests into another branch.** A merge request into a branch other than the default
+  one (a stack's upper merge request, one into a release branch) is a change too, with that
+  branch kept as its `base_branch`. The rules, the same on GitHub and every host here:
+  - **Its base** is where its head left that branch as roll has it, so a stack's upper change
+    shows its own commits, not the ones under it. A base branch roll doesn't have yet counts as
+    the default branch until the merge request is read again.
+  - **roll doesn't land it.** roll's lander and merge queue land on the default branch only, so
+    the change has a `base_branch` blocker ("into release/2, not main: roll lands on main only,
+    so it's merged on GitLab") and `land` and `enqueue` answer 422 with it. No bypass lands it:
+    an admin's bypass of a queue repo's queue lands on the default branch, which this change was
+    never for. Its host merges it; merged there, the change is `landed` with its `base_branch`
+    kept and no `landed_as`. Landing its head on the default branch by hand (`POST …/land` with
+    its changeset, a push to the default branch) is a landing of its own: on a queue repo it
+    becomes another change, into the default branch, never this one.
+  - **Landing rules stay the default branch's.** Its own checks and preview read `roll.toml` at
+    its own head, as any change's do. The rules that hold a landing (`roll.toml`'s settings,
+    `.roll/review.yaml`, CODEOWNERS) are read from the default branch's head and still shown on
+    it; they decide nothing here, because roll lands nothing.
+  - **What still counts from the default branch.** Only the change's `base` (the diff its page
+    shows) follows its base branch. Everything that decides or scans reads all it holds since it
+    left the default branch, as for any change: its review's paths and code owners, roll's
+    reviewer, its checks' path filters and the secrets scan. So a stack's upper change also
+    counts what's under it, and a release branch's own commits are never left unread because
+    the change is into that branch.
+  - **When its base moves.** The host retargets it (by hand, or to the default branch when the
+    branch under it merges and is deleted): the same change follows, its `base_branch` and base
+    updated, with a `retargeted` line on its timeline, never a second change. Into the default
+    branch it lands like any other; moved off it while queued, it leaves the merge queue. A look
+    (the reconcile) notices a retarget no delivery told of.
+  - **Forks.** A fork's merge request into another branch is untrusted like any fork's, until a
+    writer approves its head (`approve-run`).
+  - **Two from one branch.** One branch can be the head of two merge requests, into different
+    branches. Each is its own change; the second doesn't take the branch (its merge request's
+    deliveries move it, not the branch's pushes).
+  - **A draft that names no base branch** is read again from the host, and refused if it still
+    names none: roll would take it for one into the default branch and offer to land it there.
+  - **Made in roll**, a change is always into the default branch: no API body sets
+    `base_branch`.
+  - Its preview compares with its base branch's preview (docs/previews.md, "Pull requests into
+    another branch").
 - **Who opened it.** A change made from a merge request is by the account that opened it, as the
   host shows the account (GitLab's, Gitea's and Bitbucket Data Center's username, Bitbucket Cloud's
   nickname, Azure DevOps' unique name): its `author`, and `origin.author`, which says it's an

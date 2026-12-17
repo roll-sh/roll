@@ -1573,6 +1573,7 @@ mod tests {
             number: 1,
             title: "t".into(),
             branch: Some("feat/x".into()),
+            base_branch: None,
             head: "cs_1".into(),
             open: true,
             queued: false,

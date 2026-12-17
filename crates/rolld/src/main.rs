@@ -1162,10 +1162,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // The tokens that name a service by its id hold its transfer to another owner.
         a.apps.set_service_grants(std::sync::Arc::new(apps::AccessGrants(access.clone())));
     }
-    // …and model gateways' public keys (`rgk_`): the relay refuses one at once, its gateway forgets it.
+    // …and model gateways' public keys and unclaimed guest links.
     if let Some(c) = &code {
         let code = c.code.clone();
         access.on_leaked("rgk_", move |secret, _why| code.revoke_leaked_gateway_key(secret));
+        let code = c.code.clone();
+        access.on_leaked("rgl_", move |secret, _why| code.revoke_leaked_gateway_link(secret));
     }
     // …and project invites' (`rlv_`).
     {
