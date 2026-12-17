@@ -2995,6 +2995,19 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   links to its filter. The writer's board reads the same qualifiers on the issues it already has
   (`workMatches`). The parser is `lib/change-query.ts`, both lists'.
 
+## Pictures in comments (#2960)
+
+- `POST /repos/{owner}/{repo}/attachments` takes a picture from anyone who may comment (signed in,
+  reads the repo): PNG, JPEG, GIF or WebP by its bytes (never SVG), 10 MiB each, 200 MiB a person a
+  day, 2 GiB a repo, one object each under the repo's prefix, gone with the repo. `GET …/{id}` serves
+  it to the repo's readers as only an image (nosniff, a sandbox CSP, cached privately).
+- The conversation's box takes pictures pasted, dropped or picked (its picture button), holding
+  GitHub's "Uploading…" line at the caret until the markdown takes its place; sending waits. The
+  pull request's review boxes take them pasted or dropped.
+- Comments show `![alt](url)` as a picture only when it's one of roll's own; any other image stays
+  a link (a comment never makes its readers' browsers ask another server). A private repo's picture
+  is read again with the viewer's credentials when the browser can't load it.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3002,7 +3015,6 @@ Ranked by what a person notices first. The top item is in progress.
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
    - Pull request list: sort (recently updated, most commented); the filters are done.
    - Issue list: sort (newest, recently updated); the filters are done.
-   - Images in comments (paste, drop, pick): attachment storage.
    - Email for notifications, with preferences.
    - A merge method per pull request or repo (squash, rebase, merge commit): the lander.
    - Closing keywords ("Fixes #12", across repos).
