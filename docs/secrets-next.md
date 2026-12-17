@@ -14,7 +14,7 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
   - High: an identity's lasting approval carries its trust (issuer, subject, claims, pinned keys, addresses). Re-keying and bootstrap tokens ask for an approval of their own.
   - Medium: scheduled backups are lasting access (asked, listed, paused when the protection turns on). Inventory misses all answer alike and probes are capped (IPv6 by /64). A gated promote out of a gated environment uses a `promote` approval.
   - Low: `use_once` keeps the gate; a sync's whole target is bound into its digest; a device's inventory end caps its certificate; Google's revocation list is fetched one at a time with backoff; an optional Android app allowlist.
-- roll MCP's own PR (gap review 15) refuses reveals and lasting registrations through MCP in gated environments, so an agent never spends a person's approval.
+- Open, roll MCP's: #2933 (gap review 15) refuses reveals and lasting registrations through MCP in gated environments, so an agent never spends a person's approval. Until it lands, an agent on a person's session can.
 
 Ranked next:
 1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
