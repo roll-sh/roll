@@ -47,6 +47,7 @@ pub use vacuum::apply_rewrite_views;
 mod vacreport;
 mod parbuild;
 mod idxprogress;
+mod reindexcc;
 
 pub(crate) use stored::mentions;
 pub(crate) use table::rowid_sequence;
