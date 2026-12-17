@@ -3418,6 +3418,10 @@ struct ScanNode {
 #[doc(hidden)]
 pub static INDEX_RESCANS: crate::counter::Counter = crate::counter::Counter::new();
 
+/// Rows a sequential scan passed over unmade for an OFFSET (`ScanNode::skip_rows`; tests).
+#[doc(hidden)]
+pub static SEQ_SKIPPED: crate::counter::Counter = crate::counter::Counter::new();
+
 /// Sequential scans that made their rows of the columns a projection above reads alone
 /// (`ScanNode::project_columns`; tests: that the path ran).
 #[doc(hidden)]
@@ -8222,6 +8226,47 @@ impl Node for ScanNode {
         }
         self.proj = Some(cols.into());
         true
+    }
+
+    /// (A scan `next` makes the rows of itself, `plain_rows`, reading them serially: a row
+    /// passed over is read from the batch and counted as `next` counts it, its pages pruned
+    /// as the scan passes them (`next_raw_ref`), and never decoded. The first row goes
+    /// through `next`, which decides how the scan reads.)
+    fn skip_rows(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
+        let mut k = 0;
+        if n > 0 && !self.par_tried {
+            if self.next(ctx)?.is_none() {
+                return Ok(0);
+            }
+            k = 1;
+        }
+        let unmade = self.par.is_none() && self.plan.limit.is_none() && !self.point && self.plain_rows();
+        while k < n {
+            if !unmade {
+                if self.next(ctx)?.is_none() {
+                    break;
+                }
+                k += 1;
+                continue;
+            }
+            ctx.check()?;
+            if !self.next_raw_ref(ctx)? {
+                self.count_kill_reads(ctx);
+                break;
+            }
+            // (A row `next_raw` made, not the batch's: `next`'s way.)
+            if let Some((key, bytes)) = self.one.take() {
+                if self.emit(&key, &bytes, ctx)?.is_some() {
+                    k += 1;
+                }
+                continue;
+            }
+            self.count_row(ctx);
+            self.emitted += 1;
+            k += 1;
+            SEQ_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(k)
     }
 
     /// (A sequential scan: a projection whose every row is read asks its chunks for the
