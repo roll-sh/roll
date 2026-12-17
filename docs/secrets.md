@@ -5299,8 +5299,11 @@ eab ls NAME`).
     project (`maker_reaches`, as with bindings). **Taking one off** stops its orders at once and, in
     the same write, revokes the unexpired certificates it got through the inventory
     (`affiliationChanged`, on the CRL and OCSP at once; certificates a device got with a binding
-    are left alone). A CA keeps at most 10,000 unrevoked certificates from CSRs and ACME ("The
-    CA's cap"), so a fleet past that needs a second CA.
+    are left alone). **A device keeps two certificates** through the inventory: issuing a third
+    revokes its oldest (`superseded`, in the same write and audit row), as EST's renewal does, so
+    a renewal and the one it renews overlap while the device moves. They count against the
+    inventory (at most 200,000 on a CA), not the CA's cap of 10,000 certificates from CSRs ("The
+    CA's cap"), so one CA serves the whole inventory and its fleet never stops its other signing.
   - **The order** names one `permanent-identifier` and nothing else, the device's identifier
     exactly as the device reports it (no assigner: `ABC/1.2.3` is refused; up to 64 printable
     characters). `hardware-module` isn't taken. Its authorization has one challenge,
@@ -5534,7 +5537,8 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   certificate it renews and revoked.
 - **The CA's cap.** A CA keeps at most 10,000 unrevoked certificates from CSRs (`…/sign`, ACME,
   EST) valid at once; revoked ones don't count, so renewals that revoke can't stop every team's
-  signing on the CA.
+  signing on the CA. Nor do those devices got through the CA's inventory: they count against it,
+  two a device (ACME's "The inventory").
 - **What isn't served.** `csrattrs` is a 404, which RFC 7030 §4.5.2 allows: roll asks for no
   attribute (it reads only the key and names). `serverkeygen` isn't served: a key roll made would
   cross the CDN in the clear, and few devices take one encrypted to a key of their own.

@@ -1079,7 +1079,8 @@ pub(crate) type KeptAnswer = (i64, u64, Arc<Vec<u8>>);
 /// The most unrevoked certificates from CSRs one CA keeps valid at once (each is on its list until
 /// it expires). Revoked ones don't count: an EST reenroll revokes what it renews, so counting them
 /// would let one binding's loop stop every CSR, ACME and EST signing on the CA (est.rs bounds its
-/// reenrolls instead).
+/// reenrolls instead). Nor do those devices got through the CA's inventory: they count against it
+/// ([`crate::acme::DEVICE_CERTS_MAX`] a device), so a fleet's devices never stop its other signing.
 const CSR_MAX: i64 = 10_000;
 
 /// A CSR's key is what its signature algorithm says (rcgen reads the key's type from the
@@ -1450,11 +1451,11 @@ impl Secrets {
 
     /// Sign a device's key for its permanent identifier, which ACME's device-attest-01 proved
     /// (acme/attest.rs): recorded as `permanent-identifier:<identifier>`, otherwise as
-    /// [`Secrets::sign_read`]. `until` (ms): it ends no later (the device's place on the CA's
-    /// inventory).
+    /// [`Secrets::sign_read`], except that one got `via` the CA's inventory isn't counted against
+    /// [`CSR_MAX`] (`commit` keeps the device's own count).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sign_device(&self, project: &str, id: &str, public_key: rcgen::SubjectPublicKeyInfo, identifier: &str, until: Option<i64>, source: &str, by: &str, commit: impl FnMut(&code_sql::Conn<'_>, &Signed, i64) -> Result<()>) -> Result<Signed> {
-        self.sign_for(project, id, public_key, Subject::Device(identifier, until), None, source, by, commit)
+    pub(crate) fn sign_device(&self, project: &str, id: &str, public_key: rcgen::SubjectPublicKeyInfo, identifier: &str, via: DeviceVia, source: &str, by: &str, commit: impl FnMut(&code_sql::Conn<'_>, &Signed, i64) -> Result<()>) -> Result<Signed> {
+        self.sign_for(project, id, public_key, Subject::Device(identifier, via), None, source, by, commit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1476,7 +1477,7 @@ impl Secrets {
         }
         let longest = ca.longest();
         let mut minutes = minutes.unwrap_or((30 * 24 * 60).min(longest));
-        if let Subject::Device(identifier, Some(until)) = &subject {
+        if let Subject::Device(identifier, DeviceVia::Inventory(Some(until))) = &subject {
             let left = (until - self.db.now_ms()?).div_euclid(60_000);
             if left < 5 {
                 return Err(Error::Forbidden(format!("{identifier}'s place on {ca_name}'s device inventory ends in under 5 minutes: no certificate is made for it")));
@@ -1489,7 +1490,19 @@ impl Secrets {
         }
         let ca_key = rcgen::KeyPair::from_pem(ca.key.expose()).map_err(|e| Error::Internal(format!("the CA's key: {e}")))?;
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.certificate, &ca_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
-        let live: i64 = self.db.read(|c| c.query_row("SELECT COUNT(*) FROM ca_certs WHERE ca_id = ? AND source IN ('csr', 'acme', 'est') AND not_after >= ? AND revoked_at IS NULL", params![id, self.db.now_ms()?], |r| r.get(0)))?;
+        let counted = !matches!(subject, Subject::Device(_, DeviceVia::Inventory(_)));
+        let live: i64 = if counted {
+            self.db.read(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM ca_certs k WHERE k.ca_id = ? AND k.source IN ('csr', 'acme', 'est') AND k.not_after >= ? AND k.revoked_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM acme_certs a WHERE a.ca_id = k.ca_id AND a.serial = k.serial AND a.device IS NOT NULL)",
+                    params![id, self.db.now_ms()?],
+                    |r| r.get(0),
+                )
+            })?
+        } else {
+            0
+        };
         if live >= CSR_MAX {
             return Err(Error::Conflict("limit", format!("{ca_name} has {CSR_MAX} certificates from CSRs still valid: that's the most one CA keeps")));
         }
@@ -1634,8 +1647,15 @@ impl Secrets {
 /// device's attested permanent identifier.
 enum Subject<'a> {
     Names(Vec<String>),
-    /// A device, and when its certificate ends at the latest (ms).
-    Device(&'a str, Option<i64>),
+    Device(&'a str, DeviceVia),
+}
+
+/// How a device orders its certificate: through an account with a binding (counted against the
+/// CA's [`CSR_MAX`]), or through the CA's inventory (counted against the inventory instead), its
+/// certificate ending no later than its place there (ms; `None`: until it's removed).
+pub(crate) enum DeviceVia {
+    Binding,
+    Inventory(Option<i64>),
 }
 
 /// 2027-03-31 from unix ms.
