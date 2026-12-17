@@ -33094,6 +33094,36 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## EXPLAIN ANALYZE shows a node never read as "never executed" (candidate 5) (agent 360)
+
+Handed in as `cand/a360-30`, after candidate 4. Files `exec/mod.rs` (`InstrNode`) and `sql/explain.rs`. Not
+measured: `InstrNode` wraps nodes only under EXPLAIN ANALYZE, so no plain query runs the changed lines.
+
+**What was wrong.** PostgreSQL 18.6 counts a node's loop when a loop first calls it (InstrStartNode, InstrEndLoop): a
+node opened and never read (a hash join's outer side over an empty inner side, a Limit 0's input) shows `(never
+executed)`. roll's `InstrNode::wrap` counted a loop as it wrapped the node, so those showed `(actual rows=0.00
+loops=1)`. 3a, 3b and candidate 4 read such scans' lines through filter functions for it.
+
+**The change.**
+
+- `InstrNode` counts its loop at its first call (`called`), in the update `next` already makes: every pull path under
+  EXPLAIN ANALYZE reaches `next` (the trait's other pulls default to it or to "unsupported"), and a rescan opens the
+  node again (`rescan` isn't forwarded), so a wrap is a loop's start.
+- EXPLAIN shows a node with figures and no loop as never executed (`header_stats(..).filter(loops > 0)`), as 18.6 a
+  node with nloops 0: no division by zero for a node another path counted without calling it.
+
+**Correctness.**
+
+- *Golden* `a360_never_executed`, recorded from PostgreSQL 18.6, the whole EXPLAIN ANALYZE output compared: a hash
+  join's outer Bitmap Heap / Index Scan over an empty inner side, a Limit 0's input, an InitPlan never needed (its
+  Aggregate and Seq Scan), a nested loop's inner scan over 3 outer rows (loops=3) and over none (never executed).
+- Mutant m42-1, a loop counted as the node is wrapped (as before): fails it on the hash join's outer side and the
+  Limit 0's input. (The InitPlan's nodes and the empty nested loop's inner scan were already never executed: roll
+  opens those lazily.)
+- QC_CHECKED=1 on this head: tests 189, checked 189, regress 51148/51150 (0 newly differing, 0 newly matching; the
+  two differing units, `join` and `partition_prune`, are the baseline's, neither a "never executed" line), iso
+  1647/1648, dump 14609. The whole golden suite (824 files) is unchanged.
+
 ## An index scan's run-time keys are evaluated at its first read (candidate 4) (agent 360)
 
 BENCH "An index scan's run-time keys are evaluated at its first read" has the tables. Measured on `b144de8c15` (B2
@@ -33273,7 +33303,7 @@ the 22 65.080 -> 65.102 G (+0.03%, hashes equal).
 - The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
   `QC_CHECKED=1` on this head: see the hand-in.
 
-**Open, found on the way.** EXPLAIN ANALYZE of a node that is opened and never read: roll shows `(actual rows=0.00
+**Open, found on the way (since fixed by candidate 5: `InstrNode` counts a loop at its first call).** EXPLAIN ANALYZE of a node that is opened and never read: roll shows `(actual rows=0.00
 loops=1)` where 18.6 shows `(never executed)`. `InstrNode::wrap` counts a loop as it wraps the node, where 18.6 counts
 one when the node is first called in that loop (InstrStartNode / InstrEndLoop). It shows wherever a node isn't read
 (a hash join's outer side over an empty inner side, a Limit 0's input), not only in scans. The golden reads the
