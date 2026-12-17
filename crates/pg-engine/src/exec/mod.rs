@@ -407,6 +407,14 @@ pub trait Node {
     /// index scans read together: `NestLoopNode::ahead`).
     fn read_whole(&mut self, _ctx: &ExecCtx) {}
 
+    /// Asked by a projection whose every row is read (`whole_in_order`), before
+    /// `project_columns`: this node gives such a reader the columns from its chunks
+    /// (`compute_in_workers`, `Computed::whole` with `proj`), which costs less a row than
+    /// rows made of them one at a time. A sequential scan.
+    fn chunks_for_whole(&self) -> bool {
+        false
+    }
+
     /// Before its first row: every row of this node will be read, in its order
     /// (`nodes::read_in_chunks`). A projection over a sequential scan then has the scan make
     /// its rows of the columns the expressions read, a chunk at a time on this thread
