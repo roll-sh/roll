@@ -43,15 +43,16 @@ it("puts a pasted picture in the comment once it's uploaded", async () => {
   paste(shot);
   expect(upload).toHaveBeenCalledWith("acme/web", shot);
   expect((box as HTMLTextAreaElement).value).toMatch(/^See:\n!\[Uploading shot\.png \(\d+\)…\]\(\)\n$/);
-  expect(screen.getByRole("status")).toHaveTextContent("Uploading a picture…");
+  expect(screen.getByRole("status")).toHaveTextContent("Uploading…");
   expect(screen.getByRole("button", { name: "Comment" })).toBeDisabled();
-  await act(async () => done({ markdown: "![shot.png](https://api/x/attachments/att_1)" }));
-  expect(box).toHaveValue("See:\n![shot.png](https://api/x/attachments/att_1)\n");
+  // Its markdown as given: a `$` in a name is only a character.
+  await act(async () => done({ markdown: "![shot $&.png](https://api/x/attachments/att_1)" }));
+  expect(box).toHaveValue("See:\n![shot $&.png](https://api/x/attachments/att_1)\n");
 
   paste(new File(["gif"], "big.gif", { type: "image/gif" }));
   await screen.findByRole("alert");
   expect(screen.getByRole("alert")).toHaveTextContent("big.gif didn't upload: 413 too large");
-  expect(box).toHaveValue("See:\n![shot.png](https://api/x/attachments/att_1)\n");
+  expect(box).toHaveValue("See:\n![shot $&.png](https://api/x/attachments/att_1)\n");
   fireEvent.drop(box, { dataTransfer: { files: [new File(["x"], "notes.pdf", { type: "application/pdf" })], types: ["Files"] } });
   expect(screen.getByRole("alert")).toHaveTextContent("notes.pdf isn't a PNG, JPEG, GIF or WebP picture.");
   expect(upload).toHaveBeenCalledTimes(2);

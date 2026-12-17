@@ -140,7 +140,9 @@ export async function changeset(repo: Repo, id: string) {
 
 export async function changes(repo: Repo, tab: read.ChangeTab, page: { before?: number; q?: string } = {}) {
   // `@me` is the viewer: only their own session can say who that is (the route loads it here).
-  if (inBrowser(repo) || (asSomeone() && namesViewer(page.q))) return read.readChanges(viewerCode(), repo.full_name, tab, page);
+  // Signed out, it's nobody: nothing matches (never an error page).
+  if (namesViewer(page.q) && !asSomeone()) return { changes: [], capped: false, now: read.nowSeconds() };
+  if (inBrowser(repo) || namesViewer(page.q)) return read.readChanges(viewerCode(), repo.full_name, tab, page);
   const { loadChanges } = await import("./repo-server");
   return loadChanges({ data: { repo: repo.full_name, tab, ...page } });
 }
@@ -164,7 +166,8 @@ export async function run(repo: Repo, number: string) {
 }
 
 export async function work(repo: Repo, tab: read.WorkTab = "active", page: { before?: number; q?: string } = {}) {
-  if (inBrowser(repo) || (asSomeone() && namesViewer(page.q))) return read.readWork(viewerCode(), repo.full_name, tab, page);
+  if (namesViewer(page.q) && !asSomeone()) return { items: [], capped: false, now: read.nowSeconds() };
+  if (inBrowser(repo) || namesViewer(page.q)) return read.readWork(viewerCode(), repo.full_name, tab, page);
   const { loadWork } = await import("./repo-server");
   return loadWork({ data: { repo: repo.full_name, tab, ...page } });
 }

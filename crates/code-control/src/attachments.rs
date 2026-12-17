@@ -36,8 +36,10 @@ CREATE INDEX IF NOT EXISTS attachments_by ON attachments (by_id, created_ms);
 
 /// The largest picture (GitHub's is 10 MB).
 pub const MAX_IMAGE: usize = 10 << 20;
-/// What one person uploads in a day, every repo together.
+/// What one person (or bot) uploads in a day, every repo together.
 pub const MAX_DAY_BYTES: i64 = 200 << 20;
+/// How many pictures one person (or bot) uploads in a day: small ones too add up to rows.
+pub const MAX_DAY_COUNT: i64 = 300;
 /// What one repo holds, every picture together.
 pub const MAX_REPO_BYTES: i64 = 2 << 30;
 const MAX_NAME: usize = 200;
@@ -46,7 +48,7 @@ const DAY_MS: i64 = 86_400_000;
 pub fn routes() -> Router<Arc<Code>> {
     Router::new()
         .route("/v1/code/repos/{owner}/{repo}/attachments", post(upload))
-        .route("/v1/code/repos/{owner}/{repo}/attachments/{id}", get(download))
+        .route("/v1/code/repos/{owner}/{repo}/attachments/{id}", get(download).delete(remove))
 }
 
 /// Where a repo's pictures live in object storage: theirs alone (keys carry roll's own ids).
@@ -81,7 +83,7 @@ struct Named {
 /// quota, 415 for anything but PNG, JPEG, GIF or WebP.
 async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Query(q): Query<Named>, body: axum::body::Body) -> Result<(StatusCode, Json<Value>)> {
     let r = code.readable(&caller, &owner, &repo)?;
-    uploader(&code, &caller, &r)?;
+    let by = uploader(&code, &caller, &r)?;
     let name: String = q.name.as_deref().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
     let name = if name.is_empty() { "image".to_string() } else { name };
     // Read whole, at most one byte past the limit: pictures are small, and nothing is stored
@@ -92,32 +94,33 @@ async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
     }
     let content_type = image_type(&bytes).ok_or_else(|| Error::Coded(415, "not_an_image", "a comment's picture is a PNG, JPEG, GIF or WebP".into()))?;
     let sha256 = hex::encode(Sha256::digest(&bytes));
-    let by = code.credit(&caller).map(|c| c.owner_id);
     let id = new_id("att");
     let size = bytes.len() as i64;
     let now = code_store::now_ms();
+    let key = format!("{}{id}", prefix(&r.id));
+    // The bytes first, then the row: a crash in between leaves an object no row counts (the repo's
+    // prefix still takes it with the repo), never a row that reads as missing.
+    code.objects.put(&key, bytes).await.map_err(Error::Internal)?;
     // The quotas and the row in one write: two uploads at once can't both take the last room.
-    code.db.sql().write(|c| {
+    let kept = code.db.sql().write(|c| {
         let held: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE repo_id = ?", params![r.id], |x| x.get(0))?;
         if held + size > MAX_REPO_BYTES {
             return Err(Error::Coded(413, "repo_attachments_full", format!("a repo's pictures are at most {} GiB together", MAX_REPO_BYTES >> 30)));
         }
-        if let Some(by) = &by {
-            let today: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE by_id = ? AND created_ms > ?", params![by, now - DAY_MS], |x| x.get(0))?;
-            if today + size > MAX_DAY_BYTES {
-                return Err(Error::Coded(413, "attachments_quota", format!("a person uploads at most {} MiB of pictures a day", MAX_DAY_BYTES >> 20)));
-            }
+        let (count, today): (i64, i64) =
+            c.query_row("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM attachments WHERE by_id = ? AND created_ms > ?", params![by, now - DAY_MS], |x| Ok((x.get(0)?, x.get(1)?)))?;
+        if count >= MAX_DAY_COUNT || today + size > MAX_DAY_BYTES {
+            return Err(Error::Coded(413, "attachments_quota", format!("one uploads at most {MAX_DAY_COUNT} pictures, {} MiB, a day", MAX_DAY_BYTES >> 20)));
         }
         c.execute(
             "INSERT INTO attachments (id, repo_id, by_id, name, content_type, size, sha256, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             params![id, r.id, by, name, content_type, size, sha256, now],
         )?;
         Ok(())
-    })?;
-    if let Err(e) = code.objects.put(&format!("{}{id}", prefix(&r.id)), bytes).await {
-        // Not stored: its row goes too (a crash in between leaves a row that reads as missing).
-        let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM attachments WHERE id = ?", params![id])?));
-        return Err(Error::Internal(e));
+    });
+    if let Err(e) = kept {
+        let _ = code.objects.delete(&key).await;
+        return Err(e);
     }
     let url = format!("{}/v1/code/repos/{}/attachments/{id}", code.config.api_url.trim_end_matches('/'), r.full_name());
     // Brackets in the alt text would end it early.
@@ -132,7 +135,18 @@ async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
 /// as the image it is and nothing else: no sniffing, no script, kept privately (a CDN caches by
 /// extension and keys on no cookie).
 async fn download(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(String, String, String)>, headers: axum::http::HeaderMap) -> Result<Response> {
-    let r = code.readable(&caller, &owner, &repo)?;
+    let r = match code.readable(&caller, &owner, &repo) {
+        // A renamed or moved repo's pictures keep working where comments link them.
+        Err(Error::Moved(to)) => {
+            // Only an id roll made goes into the address (`att_` and letters and digits).
+            if !id.strip_prefix("att_").is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric())) {
+                return Err(Error::NotFound(format!("picture {id}")));
+            }
+            let to = format!("/v1/code/repos/{to}/attachments/{id}");
+            return Ok((StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, HeaderValue::from_str(&to).map_err(|e| Error::Internal(e.into()))?)]).into_response());
+        }
+        r => r?,
+    };
     let missing = || Error::NotFound(format!("picture {id}"));
     let (content_type, sha256): (String, String) = code
         .db
@@ -162,13 +176,34 @@ async fn download(State(code): S, caller: Caller, Path((owner, repo, id)): Path<
 /// Whoever may comment on `r` may upload there: a person, or a bot that reads it (as a comment's
 /// author). Nobody signed in is a 401; the operator, an org's token or an app is nobody to post a
 /// picture as (`not_a_person`, as rolld's gate answers first).
-fn uploader(code: &Code, caller: &Caller, r: &crate::model::RepoRow) -> Result<()> {
+/// Who it counts against: the person, or the bot itself (`bot:<id>`, an org's too).
+fn uploader(code: &Code, caller: &Caller, r: &crate::model::RepoRow) -> Result<String> {
     code.check_comment(caller, r)?;
-    let person = match caller {
-        Caller::Owner { id, .. } => caller.bot().is_some() || code.db.owner_by_id(id)?.is_some_and(|o| o.kind == crate::model::OwnerKind::User),
-        _ => false,
-    };
-    if person { Ok(()) } else { Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::PICTURES.into())) }
+    if let Some(b) = caller.bot() {
+        return Ok(format!("bot:{}", b.bot.id));
+    }
+    match caller {
+        Caller::Owner { id, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == crate::model::OwnerKind::User) => Ok(id.clone()),
+        _ => Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::PICTURES.into())),
+    }
+}
+
+/// `DELETE /repos/{owner}/{repo}/attachments/{id}`: a picture taken down (it stops showing where
+/// comments link it), by whoever uploaded it or a writer of the repo. 204; 404 for one that isn't
+/// the repo's, or the repo for someone who doesn't read it.
+async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(String, String, String)>) -> Result<StatusCode> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let by: Option<Option<String>> = code.db.sql().query_row("SELECT by_id FROM attachments WHERE id = ? AND repo_id = ?", params![id, r.id], |x| x.get(0)).optional()?;
+    let Some(by) = by else { return Err(Error::NotFound(format!("picture {id}"))) };
+    let mine = uploader(&code, &caller, &r).ok().is_some_and(|me| by.as_deref() == Some(me.as_str()));
+    if !mine && !Code::writes(&caller, &r) {
+        return Err(Error::Forbidden(format!("a picture is taken down by whoever uploaded it or a writer of {}", r.full_name())));
+    }
+    code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM attachments WHERE id = ? AND repo_id = ?", params![id, r.id])?))?;
+    if let Err(e) = code.objects.delete(&format!("{}{id}", prefix(&r.id))).await {
+        tracing::warn!(picture = %id, error = %e, "removing a picture's bytes");
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn too_large() -> Error {
