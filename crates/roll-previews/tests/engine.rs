@@ -2780,6 +2780,145 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
     assert!(reveal.0.lock().iter().any(|(_, u)| !*u), "a trusted change's preview is asked as trusted");
 }
 
+/// The page a change is about, said by someone who can push (`@roll preview open /checkout`, as
+/// roll code hands a writer's command to the preview backend): the pull request's comment links
+/// the first service there (a plain link: the comment can be public), roll's own link (`open_url`)
+/// lands there with the preview's token, and `/` puts the first page back.
+#[tokio::test]
+async fn a_writers_comment_sets_the_page_and_the_comment_links_to_it() {
+    use code_control::ext::PreviewBackend as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let admin = code_control::Caller::Admin;
+    let toml = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" }, "roll.toml": { "content": toml } } }), None).await.unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store.clone(), ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source);
+    backend.attach(&engine);
+    code.set_preview_backend(backend.clone());
+    for _ in 0..2 {
+        engine.pass().await.unwrap();
+        engine.tick().await.unwrap();
+    }
+    let id = store.row_by_change(&c.id).unwrap().expect("its preview").id;
+    let web = store.preview(&id).unwrap().url.expect("its first service's address");
+    let comment = || code_control::github::preview_comment_for(code.change_or_404(&c.id).unwrap().preview.as_ref(), "<!-- m -->", None);
+    assert!(comment().contains(&format!("| web | {web} |")), "{}", comment());
+
+    // The command as roll code reads it in a writer's comment, handed to the backend as theirs.
+    let said = |body: &str| match code_review::commands::parse(body) {
+        Some(code_review::commands::Command::Preview(Some(action))) => action,
+        other => panic!("{body}: {other:?}"),
+    };
+    let change = code.change_or_404(&c.id).unwrap();
+    let answer = backend.act(&change, said("@roll preview open /Checkout?step=2"), "@octo").await.unwrap();
+    assert!(answer.contains(&format!("{web}/Checkout?step=2")), "{answer}");
+    let p = store.preview(&id).unwrap();
+    let token = store.access(&id).unwrap().and_then(|a| a.link_token().map(str::to_string)).expect("a link's token");
+    assert_eq!((p.page.as_deref(), p.open_url), (Some("/Checkout?step=2"), Some(format!("{web}/Checkout?step=2&roll_access={token}"))));
+    assert!(comment().contains(&format!("| web | [{web}/Checkout?step=2]({web}/Checkout?step=2) |")) && !comment().contains("roll_access"), "{}", comment());
+    assert!(store.activity(&id).unwrap().iter().any(|a| a.message == "@octo said the page this change is about: /Checkout?step=2"));
+
+    // `/` is no one page: the first service's own address again.
+    backend.act(&change, said("@roll preview open /"), "@octo").await.unwrap();
+    assert_eq!((store.preview(&id).unwrap().page, store.preview(&id).unwrap().open_url), (None, None));
+    assert!(comment().contains(&format!("| web | {web} |")), "{}", comment());
+}
+
+/// Only a page of the preview is one: anything that could lead off its address (a scheme, `//`,
+/// a backslash, a fragment, markup) is refused saying why, by whoever says it, and nothing is
+/// kept. And the description of a change from outside the repository names no page until a
+/// writer approved its head; inside, a later comment wins over the description's line, and
+/// clearing the line puts the first page back.
+#[tokio::test]
+async fn a_page_off_the_preview_or_from_outside_is_refused() {
+    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" } }));
+    e.code.open(change("chg_in", 4));
+    e.code.open(ChangeInfo { trusted: false, description_page: Some("/admin".into()), ..change("chg_fork", 5) });
+    e.engine.pass().await.unwrap();
+    let inside = e.engine.store.row_by_change("chg_in").unwrap().unwrap().id;
+    let fork = e.engine.store.row_by_change("chg_fork").unwrap().unwrap().id;
+    let page = |id: &str| e.engine.store.preview(id).unwrap().page;
+
+    for off in ["https://evil.example/", "//evil.example/x", "/x//evil.example", "/\\evil.example", "checkout", "/a#b", "/a b", "/<script>", "/a|b", "/a)b"] {
+        let refused = e.engine.set_page(&inside, off, "ada").await;
+        assert!(matches!(&refused, Err(roll_previews::Error::BadRequest(why)) if why.contains("isn't a page of this preview")), "{off}: {:?}", refused.map(|p| p.page));
+    }
+    assert!(e.engine.set_page(&inside, &format!("/{}", "a".repeat(200)), "ada").await.is_err(), "past 200 characters");
+    assert_eq!(page(&inside), None, "nothing kept of a refusal");
+
+    // The fork's description: nothing while its head waits, heeded once a writer approved it.
+    assert_eq!((e.engine.store.row(&fork).unwrap().state, page(&fork)), (State::AwaitingApproval, None));
+    e.code.edit("chg_fork", |c| c.approved = true);
+    e.engine.pass().await.unwrap();
+    assert_eq!(page(&fork).as_deref(), Some("/admin"));
+    // A new head waits again, and so does what its description says meanwhile.
+    e.code.edit("chg_fork", |c| {
+        c.head = "cs_5b".into();
+        c.approved = false;
+        c.description_page = Some("/elsewhere".into());
+    });
+    e.engine.pass().await.unwrap();
+    assert_eq!(page(&fork).as_deref(), Some("/admin"));
+
+    // Inside: the description's line, then a later comment over it, then the line cleared.
+    e.code.edit("chg_in", |c| c.description_page = Some("/pricing".into()));
+    e.engine.pass().await.unwrap();
+    assert_eq!(page(&inside).as_deref(), Some("/pricing"));
+    e.engine.set_page(&inside, "/checkout", "@octo").await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(page(&inside).as_deref(), Some("/checkout"), "the same line isn't heeded twice");
+    e.code.edit("chg_in", |c| c.description_page = Some("https://evil.example".into()));
+    e.engine.pass().await.unwrap();
+    assert_eq!(page(&inside).as_deref(), Some("/checkout"), "a line that isn't a page changes nothing");
+    assert!(e.engine.store.activity(&inside).unwrap().iter().any(|a| a.message.starts_with("its description's Preview: line changes nothing: `https://evil.example` isn't a page")));
+    e.code.edit("chg_in", |c| c.description_page = None);
+    e.engine.pass().await.unwrap();
+    assert_eq!(page(&inside), None);
+}
+
+/// The page a change is about leads its screenshot run, ahead of the project's other widths and
+/// `checks.pages`, listed there or not, and leads its other pages wherever they're listed; it
+/// stays the change's across pushes, and main's preview takes it too, for the comparison.
+#[tokio::test]
+async fn the_page_a_change_is_about_is_taken_first() {
+    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "checks": { "screenshot": true, "pages": ["/about", "/pricing"], "widths": [768] } }));
+    let mut png = Vec::new();
+    image::RgbaImage::new(4, 4).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    *e.apps.shot.lock() = Some(png);
+    e.code.open(ChangeInfo { description_page: Some("/checkout".into()), ..change("chg_pg", 6) });
+    e.engine.pass().await.unwrap();
+    let id = e.engine.store.row_by_change("chg_pg").unwrap().unwrap().id;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.is_baseline()).expect("main's preview").id;
+    let asked = |of: &str| e.apps.asked_pages.lock().iter().rev().find(|(pv, _)| pv == of).map(|(_, pages)| pages.clone());
+    let listed = || e.engine.store.preview(&id).unwrap().pages.into_iter().map(|p| p.path).collect::<Vec<_>>();
+    passes_until(&e, "its pages taken", || listed().len() == 4).await;
+    assert_eq!(asked(&id).unwrap(), ["/checkout", "@768", "/about", "/pricing"], "not listed: added, first");
+    assert_eq!(listed(), ["/checkout", "/about", "/pricing", "@768"], "and first among its pages");
+    // Main's takes it beside its own, so the change's has something to be compared with.
+    passes_until(&e, "main's preview asked for it", || asked(&base).is_some_and(|p| p.contains(&"/checkout".to_string()))).await;
+    assert_eq!(asked(&base).unwrap(), ["@768", "/about", "/pricing", "/checkout"]);
+    passes_until(&e, "compared with main's", || e.engine.store.preview(&id).unwrap().pages.iter().any(|p| p.path == "/checkout" && p.base_percent == Some(0.0))).await;
+
+    // A writer names a listed one: it moves to the front, once, at the same head.
+    let runs = e.apps.asked_pages.lock().iter().filter(|(pv, _)| *pv == id).count();
+    e.engine.set_page(&id, "/pricing", "@octo").await.unwrap();
+    passes_until(&e, "taken again with it first", || asked(&id).is_some_and(|p| p[0] == "/pricing")).await;
+    assert_eq!(asked(&id).unwrap(), ["/pricing", "@768", "/about"]);
+    assert_eq!(e.apps.asked_pages.lock().iter().filter(|(pv, _)| *pv == id).count(), runs + 1);
+    // Kept across a push.
+    e.code.edit("chg_pg", |c| c.head = "cs_6b".into());
+    passes_until(&e, "the next head's run", || e.engine.store.preview(&id).unwrap().screenshot_at.is_some() && e.apps.asked_pages.lock().iter().filter(|(pv, _)| *pv == id).count() == runs + 2).await;
+    assert_eq!(asked(&id).unwrap()[0], "/pricing");
+}
+
 /// A Storybook another service serves (`checks.storybook`): its stories are pages of their own
 /// (`story:<id>`), kept with the rest of that service's pages while it runs what it ran.
 #[tokio::test]

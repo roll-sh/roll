@@ -813,6 +813,7 @@ async fn connect_import_webhooks_and_mirror() {
             slug: "pr5-shop".into(),
             state: state.into(),
             services: vec![code_control::model::PreviewServiceLink { name: "web".into(), url: "http://web-pr5-shop.preview.test".into(), state: "sleeping".into() }],
+            page: None,
             resources: Vec::new(),
             sleeping_usd_month: 0.01,
             active_usd_hour: 0.002,
@@ -1393,6 +1394,12 @@ async fn roll_commands_from_github_comments() {
     // (Its mentions are broken, as in every answer roll posts: `@roll` can be someone's login.)
     until("the list of preview commands", || async { pr_comments(&g.mock).iter().any(|b| b.contains("roll preview redeploy")) }).await;
     assert_eq!(backend.0.lock().len(), 1, "a reader can't act on it");
+    // The page the change is about reaches the backend as the writer wrote it (its case kept),
+    // and only a writer's.
+    hook(&a, "issue_comment", "ic-p4", &convo("created", 923, "viewer", "@roll preview open /Admin", &issue), SECRET).await;
+    hook(&a, "issue_comment", "ic-p5", &convo("created", 924, "octo", "@roll preview open /Checkout?step=2", &issue), SECRET).await;
+    until("the page's answer", || async { pr_comments(&g.mock).iter().any(|b| b.contains("Done: Open(\"/Checkout?step=2\").")) }).await;
+    assert_eq!(backend.0.lock().len(), 2, "a reader's page isn't heard");
     // Learnings from the conversation.
     hook(&a, "issue_comment", "ic-9", &convo("created", 908, "octo", "@roll don't flag TODO comments", &issue), SECRET).await;
     until("the learning", || async { a.ok("GET", "/v1/code/repos/acme/app/learnings", None).await.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("TODO")) }).await;
