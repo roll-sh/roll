@@ -1772,6 +1772,14 @@ mod preview_tests {
         timed.speed_budget = None;
         timed.base_change = Some(crate::model::PreviewBaseChange { branch: "main".into(), percent: 0.0, phone_percent: None, load_ms: Some(900), lcp_ms: None, a11y_added: None, errors_added: None, text: None, links_added: None, seo_added: None, api: None, api_breaking: Vec::new(), api_unread: false, endpoints: Vec::new() });
         assert!(page_checks(&timed).unwrap().contains("loads in 1.2 s, 300 ms slower than main</summary>"));
+        // A pull request into another branch says which branch's preview it was compared with: its
+        // base branch's, or (the project previews none of that branch) the default branch's instead.
+        assert_eq!(into_line(&timed), None, "into the default branch: nothing to say");
+        timed.base_branch = Some("release/2".into());
+        assert_eq!(into_line(&timed).as_deref(), Some("Into `release/2`, which has no preview in this project: compared with `main`'s instead.\n\n"));
+        timed.base_change.as_mut().unwrap().branch = "release/2".into();
+        assert_eq!(into_line(&timed).as_deref(), Some("Into `release/2`: compared with `release/2`'s preview.\n\n"));
+        (timed.base_branch, timed.base_change.as_mut().unwrap().branch) = (None, "main".into());
         // Routes slower than main's preview's: in the summary, and named where nothing in a name
         // can close its code span.
         timed.slower_routes = Some(crate::model::PreviewSlowerRoutes { branch: "main".into(), routes: vec![crate::model::PreviewSlowerRoute { name: "GET /a`b\n".into(), p50_ms: 420, main_p50_ms: 120, grew: Some(("SELECT items".into(), 300, 0)), budget_ms: None }] });

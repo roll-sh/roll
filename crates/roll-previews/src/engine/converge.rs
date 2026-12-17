@@ -2019,8 +2019,13 @@ impl Engine {
             })
         };
         for r in rows.into_iter().filter(|x| x.change_id.is_some() && x.desired == Desired::Active && x.id != b.id) {
-            if b.change_id.is_some() && !self.compared_with(&r).await.ok().flatten().is_some_and(|base| base.id == b.id) {
-                continue;
+            // After a change's: only one into its branch, when that's what it's compared with (the
+            // branch's own preview comes first).
+            if b.change_id.is_some() {
+                let into = b.branch.is_some() && r.repo == b.repo && self.base_branch(&r).ok().flatten() == b.branch;
+                if !into || !self.compared_with(&r).await.ok().flatten().is_some_and(|base| base.id == b.id) {
+                    continue;
+                }
             }
             let before = compared(&r.id);
             self.compare_with_default_branch(&r).await;
