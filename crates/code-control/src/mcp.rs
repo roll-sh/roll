@@ -895,7 +895,7 @@ fn every_tool() -> Vec<Value> {
             "list_work",
             "List issues (work items)",
             "A repository's issues (work items), 500 at most (finished ones newest first): page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)") }),
             &["repo"],
             true,
         ),
@@ -2285,7 +2285,14 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "list_work" => {
             let base = c.repo(args)?;
-            pass(c.get(&format!("{base}/work{}", query(&[("state", opt(args, "state")), ("label", opt(args, "label")), ("before", opt(args, "before")), ("q", opt(args, "q"))]))).await)
+            pass(c.get(&format!("{base}/work{}", query(&[
+                ("state", opt(args, "state")),
+                ("label", opt(args, "label")),
+                ("before", opt(args, "before")),
+                ("q", opt(args, "q")),
+                ("author", opt(args, "author")),
+                ("assignee", opt(args, "assignee")),
+            ]))).await)
         }
         "create_work" => {
             let base = c.repo(args)?;

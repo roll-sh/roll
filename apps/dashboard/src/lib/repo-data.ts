@@ -14,7 +14,7 @@ import { ROLL_API } from "./roll-api";
 import { createReleasesApi, type ReleasesApi } from "./releases-api";
 import * as read from "./repo-read";
 import { hintIn } from "./signed-in-hint";
-import { namesViewer } from "./change-query";
+import { namesViewer } from "./list-query";
 
 /** Whether this browser reads as someone (a session, or a saved token). Never on the server. */
 export function asSomeone(): boolean {
@@ -164,7 +164,7 @@ export async function run(repo: Repo, number: string) {
 }
 
 export async function work(repo: Repo, tab: read.WorkTab = "active", page: { before?: number; q?: string } = {}) {
-  if (inBrowser(repo)) return read.readWork(viewerCode(), repo.full_name, tab, page);
+  if (inBrowser(repo) || (asSomeone() && namesViewer(page.q))) return read.readWork(viewerCode(), repo.full_name, tab, page);
   const { loadWork } = await import("./repo-server");
   return loadWork({ data: { repo: repo.full_name, tab, ...page } });
 }
