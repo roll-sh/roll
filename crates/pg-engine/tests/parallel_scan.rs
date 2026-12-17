@@ -2364,7 +2364,8 @@ fn seq_projected_body() {
     for (q, unmade) in [
         ("SELECT * FROM sp OFFSET 19990", 19989),
         ("SELECT id, k FROM sp LIMIT 4 OFFSET 12345", 12344),
-        ("SELECT ctid, t FROM sp OFFSET 19996", 19995),
+        // (A system column is a value the projection makes: its rows are made.)
+        ("SELECT ctid, t FROM sp OFFSET 19996", 0),
         ("SELECT k FROM sp OFFSET 30000", 19999),
         ("SELECT k + 1 FROM sp OFFSET 19990", 0),
         ("SELECT * FROM sp WHERE id > 0 OFFSET 19990", 0),
