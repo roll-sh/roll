@@ -53,6 +53,8 @@ pub(super) fn data_wanted(project: &roll_workspace::Project, s: &Settings, trust
 const UNKEPT: &str = "unkept";
 /// The runtime fact of a preview no screenshot is taken of, for want of a browser (what it said).
 const NO_BROWSER: &str = "no_browser";
+/// What a browser that's a task of its own leaves out of a preview's run, as said (a runtime fact).
+const BROWSER_APART: &str = "browser_apart";
 
 impl Engine {
     pub(super) async fn converge_one(&self, r: Row) {
@@ -305,6 +307,21 @@ impl Engine {
         let held = if required { "; visual_review: \"required\" holds no change here" } else { "" };
         let said = format!("no screenshots: this server's runtime ({}) runs no browser beside a preview, so its pages aren't compared with main's, its flows aren't replayed and its notes get no crop{held}", can.runtime);
         if self.store.set_runtime_fact(&r.id, NO_BROWSER, Some(&said)).unwrap_or(false) {
+            let _ = self.store.log(&r.id, &said);
+        }
+    }
+
+    /// roll's browser is a task of its own where `r`'s project's code runs (`can`): it takes
+    /// Chromium's run, and the activity says what the project asks for beyond it, once (and
+    /// again when that changes).
+    fn say_browser_apart(&self, r: &Row, can: &crate::ports::Can, flows: bool, browsers: bool, stories: bool) {
+        let left: Vec<&str> = [(flows, "its flows aren't replayed"), (browsers, "its first page isn't taken in the other browsers"), (stories, "its Storybook's stories aren't taken")].into_iter().filter(|(asked, _)| *asked).map(|(_, what)| what).collect();
+        if left.is_empty() {
+            let _ = self.store.set_runtime_fact::<String>(&r.id, BROWSER_APART, None);
+            return;
+        }
+        let said = format!("screenshots here come from a browser task of its own (this server's runtime is {}), which takes Chromium's pages only: {}", can.runtime, left.join(", "));
+        if self.store.set_runtime_fact(&r.id, BROWSER_APART, Some(&said)).unwrap_or(false) {
             let _ = self.store.log(&r.id, &said);
         }
     }
@@ -1277,6 +1294,7 @@ impl Engine {
                 self.compare_with_default_branch(r).await;
                 let threshold = self.store.settings(&r.project_id).map_or(0.0, |s| s.checks.visual_threshold);
                 let _ = self.store.carry_acceptance(&r.id, threshold);
+                self.compare_waiting(r).await;
             } else {
                 self.store.keep_base_history(&r.id, r.build())?;
                 self.compare_waiting(r).await;
@@ -1459,13 +1477,24 @@ impl Engine {
         let Ok(Some(first)) = self.store.web_services(&r.id).map(|v| v.into_iter().next()) else { return false };
         // Where no browser runs beside a preview nothing is asked for: said, then remembered for
         // the head as any run that took nothing is.
-        if let Ok(can) = self.apps.can(&r.project_id).await
-            && !can.browser
-        {
+        let can = match self.apps.can(&r.project_id).await {
+            Ok(can) => can,
+            // Not read yet (a node that hasn't heard whether a browser runs here, a catalog that
+            // didn't answer): no answer, so nothing is taken and nothing is recorded as tried.
+            // Asked again after the next pass.
+            Err(e) => {
+                warn!(preview = %r.id, error = %e, "previews: reading whether a browser runs here (its screenshot waits)");
+                self.shots_wanted.lock().insert(r.id.clone());
+                return false;
+            }
+        };
+        if !can.browser {
             self.say_no_browser(r, &can);
             let _ = self.store.set_screenshot_tried(&r.id, r.build());
             return false;
         }
+        // A browser that's a task of its own takes Chromium's run only (below).
+        let apart = Some(&can).filter(|c| !c.browser_beside);
         let (mut entries, mut hide, widths, openapi, endpoints, mut states, browsers, storybook, modes) = self
             .store
             .settings(&r.project_id)
@@ -1478,6 +1507,9 @@ impl Engine {
         let browsers = if budget_spent { Vec::new() } else { browsers };
         // Its Storybook's service and where it serves it (`checks.storybook`).
         let storybook: Option<(String, String)> = storybook.as_deref().and_then(crate::settings::storybook_entry).map(|(s, p)| (s.to_string(), p.to_string()));
+        let (asks_browsers, asks_stories) = (other_browsers, storybook.is_some());
+        let (browsers, storybook) = if apart.is_some() { (Vec::new(), None) } else { (browsers, storybook) };
+        let other_browsers = other_browsers && apart.is_none();
         // What the first service's own repo says its screenshots take, at the revision it runs
         // (versioned with the code it names), joined with the project's (a state name the
         // project has wins): a service on roll apps from its `[app.previews.screenshots]` (roll
@@ -1556,6 +1588,13 @@ impl Engine {
             warn!(preview = %r.id, error = %e, "previews: reading the project's flows");
             Vec::new()
         });
+        let flows = match apart {
+            Some(can) => {
+                self.say_browser_apart(r, can, !flows.is_empty(), asks_browsers, asks_stories);
+                Vec::new()
+            }
+            None => flows,
+        };
         let flows = if budget_spent {
             // What this head's run leaves out is taken once the budget holds no longer.
             if (other_browsers || !flows.is_empty()) && self.store.set_runtime_fact(&r.id, super::budget::SKIPPED, Some(&r.build().to_string())).unwrap_or(false) {
@@ -1797,6 +1836,8 @@ impl Engine {
                     if self.store.carry_acceptance(&r.id, threshold).unwrap_or(false) {
                         let _ = self.store.log(&r.id, "its pages look exactly as when they were accepted: the acceptance carries over");
                     }
+                    // The changes into its branch (a stack's upper ones) are compared with it.
+                    self.compare_waiting(r).await;
                 } else if kept {
                     if !asked_first.is_empty() {
                         // Everything asked for at this head so far, this run's with it.
@@ -2029,16 +2070,20 @@ impl Engine {
         r.is_baseline() || (default.is_some() && r.branch == default)
     }
 
+    /// Compare change preview `r`'s pages with the preview it's compared with
+    /// ([`Engine::compared_with`]): the branch its change is into when the project previews it
+    /// (a stack's lower change, a release branch), else the repo's own default branch's, else
+    /// the project's baseline (of another of its repos).
     pub(super) async fn compare_with_default_branch(&self, r: &Row) {
-        let Ok(Some(default)) = self.source.default_branch(&r.repo).await else { return };
-        let Ok(rows) = self.store.rows(Some(&r.project_id)) else { return };
-        let rows: Vec<Row> = rows.into_iter().filter(|x| x.change_id.is_none() && x.desired == Desired::Active).collect();
-        // The repo's own default branch, else the project's baseline (of another of its repos).
-        let own = rows.iter().find(|x| x.repo == r.repo && x.branch.as_deref() == Some(default.as_str()));
-        let Some(base) = own.or_else(|| rows.iter().find(|x| x.is_baseline())) else { return };
+        let Ok(Some(base)) = self.compared_with(r).await else { return };
         let Some(branch) = base.branch.as_deref() else { return };
-        // Where the change left the branch (Chromatic's ancestor build), when roll code knows.
-        let at = self.source.merge_base(&r.repo, r.build()).await.ok().flatten();
+        // Where the change left the branch (Chromatic's ancestor build), when roll code knows:
+        // the branch it's into when that's what it's compared with, else the default branch.
+        let into = self.base_branch(r).ok().flatten().filter(|b| b == branch && base.repo == r.repo);
+        let at = match &into {
+            Some(b) => self.source.merge_base_on(&r.repo, r.build(), b).await.ok().flatten(),
+            None => self.source.merge_base(&r.repo, r.build()).await.ok().flatten(),
+        };
         // Decoding and comparing PNGs: off the runtime's workers.
         let (store, id, base_id, branch) = (self.store.clone(), r.id.clone(), base.id.clone(), branch.to_string());
         match tokio::task::spawn_blocking(move || store.compare_with_base(&id, &base_id, &branch, at.as_deref())).await {
@@ -2050,6 +2095,8 @@ impl Engine {
 
     /// After branch preview `b`'s screenshot: the project's changes not compared with the default
     /// branch yet (their screenshots came first, as a new baseline's does) are now, and say so.
+    /// After a change's own screenshot (`b` a change's preview): only the changes compared with
+    /// it, the ones into its branch (a stack's upper changes).
     pub(super) async fn compare_waiting(&self, b: &Row) {
         let Ok(rows) = self.store.rows(Some(&b.project_id)) else { return };
         // Every change again, not only those not compared yet: a change's screenshot run may
@@ -2063,7 +2110,15 @@ impl Engine {
                 serde_json::to_string(&(&p.base_change, pages)).unwrap_or_default()
             })
         };
-        for r in rows.into_iter().filter(|x| x.change_id.is_some() && x.desired == Desired::Active) {
+        for r in rows.into_iter().filter(|x| x.change_id.is_some() && x.desired == Desired::Active && x.id != b.id) {
+            // After a change's: only one into its branch, when that's what it's compared with (the
+            // branch's own preview comes first).
+            if b.change_id.is_some() {
+                let into = b.branch.is_some() && r.repo == b.repo && self.base_branch(&r).ok().flatten() == b.branch;
+                if !into || !self.compared_with(&r).await.ok().flatten().is_some_and(|base| base.id == b.id) {
+                    continue;
+                }
+            }
             let before = compared(&r.id);
             self.compare_with_default_branch(&r).await;
             if compared(&r.id) != before {

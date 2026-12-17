@@ -2013,16 +2013,21 @@ impl Secrets {
         let versions = if p.expect.is_some() { versions } else { Vec::new() };
         self.check_items(project, to, &items, caller)?;
         // Out of an environment whose reveals wait on approval, a copy stays where it lands: a
-        // lasting approval for exactly this one in each environment its values live in, used by
-        // it (its last refusal before the write). All are asked before any is used, so one
-        // missing never spends another.
+        // lasting approval for exactly this one in each environment its values live in. All are
+        // asked here, and used in the write that makes the copy (or opens its change request):
+        // that and every approval happen together or not at all, so a race or a stale plan spends
+        // none.
         let lasting = self.promote_approvals(project, from, to, &path, p.keys.as_deref(), gated, &sources, caller)?;
         for (env, l) in &lasting {
             caller.need_lasting_unspent(&Scope::env(project, env), PROMOTE_GATED, l.clone())?;
         }
-        for (env, l) in lasting {
-            caller.need_lasting(&Scope::env(project, &env), PROMOTE_GATED, l)?.not_kept();
-        }
+        let approvals = |c: &Conn<'_>, now: i64| -> Result<()> {
+            let Some(g) = caller.reveal_gate() else { return Ok(()) };
+            for (env, l) in &lasting {
+                g.lasting_in(c, caller, project, &crate::reveal_requests::Lasting { environment: env.clone(), ..l.clone() }, now)?;
+            }
+            Ok(())
+        };
         let message = p.message.unwrap_or_else(|| format!("promoted {} from {from}", plural(items.len(), "key")));
         names::message(&message)?;
         // Into a protected environment, or a folder with a change policy, a promotion is a change
@@ -2036,10 +2041,11 @@ impl Secrets {
             if items.is_empty() {
                 return Ok(Applied { change: None, items: vec![], warnings: vec![], request: None, pending: None });
             }
-            let request = self.open_request_items(project, to, &path, message, items, &versions, caller)?;
+            let now = self.db.now_ms()?;
+            let request = self.open_request_hooked(project, to, &path, message, items, &versions, None, caller, &|c, _| approvals(c, now))?;
             return Ok(Applied { change: None, items: vec![], warnings: vec![], request: Some(request), pending: None });
         }
-        self.commit_with(project, to, items, &versions, Via::Promote, &message, None, false, caller)
+        self.commit_then(project, to, items, &versions, Via::Promote, &message, None, false, caller, &|c, _, _, now| approvals(c, now))
     }
 
     /// A person whose reveals wait in `from` (docs/secrets.md, "Approved reveals") never copies its

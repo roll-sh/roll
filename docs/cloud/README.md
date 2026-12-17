@@ -357,6 +357,21 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   when it grew and fits, one PUT with `If-None-Match: *`). A build of code from outside the repo
   has no cache: its bundle names none, its `fetch` and its guard get no `--cache` flags, and no
   URL is signed for it.
+- **A preview's browser** (docs/previews.md, "Checks on the fleet") is a task of its own when
+  this node (`ROLL_CODE_FARGATE_BROWSER=1`) and the preview template's `fetch` container (the
+  Docker label `sh.roll.fetch.browser = "1"`) both say it can; the stack's `PreviewsBrowser`
+  parameter sets both, and is `false` by default. It runs from the copy of the preview template
+  a build's task uses, with roll's browser image as `run`, in the group `roll-browser`, at 1 vCPU
+  and 2 GiB. Its bundle carries roll's driver, the pages to take and a key for that run as
+  files and env (none of it in `RunTask`), and is deleted as soon as `fetch` has exited, while
+  the run goes on (the URL that opens it is in `RunTask`). Its guard is `roll-fetch pack` on the
+  one folder the driver writes (`/app/out`, at most 64 MiB): once `run` has ended the node sends
+  it a presigned PUT for `code/runs/<run>.out.tgz` with the task's token, reads the files back
+  by the tree's rules (64 MiB and 64 entries at most, by the node's own count) and deletes the
+  object. A node told to run a browser reads the preview template until it's read (2 s to a
+  minute between tries) and every 10 minutes after; until the first read it doesn't say whether
+  a browser runs, which roll previews takes as no answer, never as "no". The task reaches no other task: it loads the preview's pages on
+  their public host, through roll's proxy.
 - **Every task ends by itself.** A check's `guard` exits at its deadline (timeout + 11 minutes),
   which stops the task; a preview's `guard` is its proxy and exits once no byte has gone either
   way for the preview's idle time plus two minutes. So a node that dies mid-run leaves nothing
@@ -411,6 +426,10 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
     `sh.roll.fetch.caches`, and for `fetch --cache`, `pack --cache…` and the handoff's `cache`
     line: an image from before the label would refuse the flags, so the label goes in with a
     tag built from a commit that has it.
+  - A preview's browser task pulls its image (`mcr.microsoft.com/playwright`, arm64, about
+    1 GB compressed) for every run, as every task does: its start isn't measured yet. It takes
+    Chromium's pages only: no flows, `try`, other browsers or stories (docs/previews.md, "Checks
+    on the fleet").
   - A start that builds itself (no kept build) gets no package cache, and why a cache wasn't
     saved is only in rolld's log (docs/previews.md, "The repo's package cache").
 
@@ -640,6 +659,8 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CODE_FARGATE_PREVIEW_PORT` | `9970` | where nodes reach a preview task |
 | `ROLL_CODE_FARGATE_BUCKET`, `_PREFIX` | `ROLL_S3_BUCKET`, `code/runs/` | where bundles go |
 | `ROLL_CODE_FARGATE_BUILDS`, `_BUILDS_PREFIX` | `1`, `code/builds/` | a preview's `build` kept once per revision for a service with `build_keeps = "tree"`, and where (docs/previews.md, "On the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.builds`) |
+| `ROLL_CODE_FARGATE_BROWSER` | unset (`1` with `PreviewsBrowser=true`) | a preview's browser as a task of its own, for screenshots and the visual review (docs/previews.md, "Checks on the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.browser`) |
+| `ROLL_PREVIEWS_BROWSER_TASKS` | `4` (1 to 32) | how many browser tasks a node waits on at once (a project has one at a time); apart from `ROLL_PREVIEWS_SCREENSHOT_SLOTS`, which are Docker's |
 | `ROLL_PREVIEWS_BUILD_MAX_GB` | `4` (at most 6) | the most a kept build's files may hold, unpacked |
 | `ROLL_PREVIEWS_CACHE_MAX_GB` | `2` (at most 4; `0`: none) | the most a repo's package cache may hold, unpacked: a build that leaves more saves none and is kept all the same |
 | `ROLL_PREVIEWS_IMAGES_MAX_GB` | `200` | the most kept builds hold, the whole fleet's; past it the project holding the most loses its oldest first |

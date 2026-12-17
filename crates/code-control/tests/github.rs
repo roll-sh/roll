@@ -852,6 +852,7 @@ async fn connect_import_webhooks_and_mirror() {
             regressions: None,
             regressions_accepted_by: None,
             regressions_compared: false,
+            base_branch: None,
             visual_review: None,
             notes: Vec::new(),
             issues: Vec::new(),
@@ -1615,6 +1616,120 @@ fn mark(a: &App, key: &str) -> Option<String> {
     a.code.db.sql().query_row("SELECT value FROM github_marks WHERE key = ?", [key], |r| r.get(0)).ok()
 }
 
+/// A pull request into another branch than the default one (a stack's upper pull request, one
+/// into a release branch) is a change with its base branch kept: its base is where it left that
+/// branch, roll never lands it (no queue, no bypass: GitHub merges it), a fork's is as untrusted
+/// as any, the reconcile brings in one no delivery told of, and retargeted on GitHub the same
+/// change follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_into_another_branch_is_a_change_its_host_lands() {
+    let g = github_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let w = seed(home, &format!("{}/git/acme/app.git", g.base));
+    // A stack on `feature`: `upper`, and beside it `upper2` and a fork's `upper3`.
+    for b in ["upper", "upper2", "upper3"] {
+        git(home, &w, &["checkout", "-qb", b, "feature"]);
+        write(&w, &format!("{b}.txt"), "stacked\n");
+        git(home, &w, &["add", "-A"]);
+        git(home, &w, &["commit", "-qm", &format!("{b} work")]);
+    }
+    git(home, &w, &["checkout", "-q", "main"]);
+    git(home, &w, &["push", "-q", "origin", "upper", "upper2", "upper3"]);
+    let (main_sha, feature_sha) = (rev(home, &w, "main"), rev(home, &w, "feature"));
+    let a = app(None);
+    enable(&a, &g, quiet_mirror());
+    let a = &a;
+    let repo_id = connect(a).await;
+    let into_feature = |n: u64, branch: &str| {
+        let mut pr = pr_json(&g.mock, n, branch, &rev(home, &w, branch), &feature_sha);
+        pr["base"]["ref"] = json!("feature");
+        pr
+    };
+    let pr_ev = |action: &str, pr: &Value| json!({ "action": action, "number": pr["number"], "pull_request": pr, "repository": repo_json(&g.mock), "installation": { "id": INSTALLATION } });
+    let of = |n: u64| async move { a.ok("GET", "/v1/code/repos/acme/app/changes", None).await.as_array().unwrap().iter().filter(|c| c["github_pr"] == n).cloned().collect::<Vec<_>>() };
+    let git_of = |cs: &Value| a.code.store.derive_git(&repo_id, &a.code.store.resolve(&repo_id, cs.as_str().unwrap()).unwrap().unwrap()).unwrap().0.hex();
+    let blocked = |c: &Value, kind: &str| c["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == kind);
+
+    // Opened into `feature`: a change, its base where it left `feature` (its own commit only).
+    let mut pr4 = into_feature(4, "upper");
+    g.mock.pulls.lock().insert(4, pr4.clone());
+    assert_eq!(hook(a, "pull_request", "s-1", &pr_ev("opened", &pr4), SECRET).await, StatusCode::OK);
+    let c4 = of(4).await.pop().expect("a change for the pull request into feature");
+    assert_eq!((c4["base_branch"].as_str(), c4["trusted"].as_bool(), c4["state"].as_str()), (Some("feature"), Some(true), Some("open")), "{c4}");
+    assert_eq!(git_of(&c4["base"]), feature_sha, "it left feature, not main");
+    let said = c4["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "base_branch").unwrap_or_else(|| panic!("{c4}"))["message"].as_str().unwrap().to_string();
+    assert!(said.contains("into feature, not main") && said.contains("GitHub"), "{said}");
+
+    // roll doesn't land it: not by hand, not through the queue, not with an admin's bypass of
+    // a queue repo's queue (which lands on the default branch).
+    let id = c4["id"].as_str().unwrap().to_string();
+    let land = |body: Option<Value>| {
+        let path = format!("/v1/code/changes/{id}/land");
+        async move { a.req("POST", &path, body, None).await }
+    };
+    let (s, b) = land(None).await;
+    assert_eq!((s, b["blockers"][0]["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("base_branch")), "{b}");
+    a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "land_policy": "queue" }))).await;
+    for body in [None, Some(json!({ "bypass": true }))] {
+        let (s, b) = land(body.clone()).await;
+        assert_eq!((s, b["blockers"][0]["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("base_branch")), "{body:?}: {b}");
+    }
+    assert_eq!(a.req("POST", &format!("/v1/code/changes/{id}/enqueue"), None, None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Landing its head on main by hand is another change, into main: never this one, queued.
+    a.ok("POST", "/v1/code/repos/acme/app/queue/pause", None).await;
+    let (s, queued) = a.req("POST", "/v1/code/repos/acme/app/land", Some(json!({ "changeset": c4["head"] })), None).await;
+    assert_eq!((s, queued["change"]["id"] != id.as_str(), queued["change"]["base_branch"].is_null()), (StatusCode::ACCEPTED, true, true), "{queued}");
+    a.ok("POST", &format!("/v1/code/changes/{}/close", queued["change"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(of(4).await.pop().unwrap()["state"], "open", "the pull request's change is where it was");
+    assert_eq!(a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"], main_sha.as_str(), "nothing landed on main");
+    a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "land_policy": "post_merge" }))).await;
+
+    // One no delivery told of: the reconcile brings it in, once.
+    g.mock.pulls.lock().insert(6, into_feature(6, "upper2"));
+    assert_eq!(a.code.github_reconcile_now(&repo_id).await.unwrap().pulls, 1);
+    assert_eq!(of(6).await.pop().expect("the reconcile's change")["base_branch"], "feature");
+    assert_eq!(a.code.github_reconcile_now(&repo_id).await.unwrap().pulls, 0, "a second look finds nothing new");
+
+    // A fork's into another branch: untrusted until a writer approves its head, like any fork's.
+    let mut pr8 = into_feature(8, "upper3");
+    pr8["head"]["repo"] = json!({ "id": 99, "name": "app", "full_name": "eve/app", "private": false, "default_branch": "main", "fork": true,
+        "owner": { "login": "eve", "id": 99, "type": "User" }, "clone_url": format!("{}/git/acme/app.git", g.base), "html_url": "https://github.com/eve/app" });
+    g.mock.pulls.lock().insert(8, pr8.clone());
+    assert_eq!(hook(a, "pull_request", "s-2", &pr_ev("opened", &pr8), SECRET).await, StatusCode::OK);
+    let c8 = of(8).await.pop().expect("the fork's change");
+    assert_eq!((c8["base_branch"].as_str(), c8["trusted"].as_bool(), c8["run_approved"].as_bool()), (Some("feature"), Some(false), Some(false)), "{c8}");
+    assert!(blocked(&c8, "untrusted") && blocked(&c8, "base_branch"), "{c8}");
+
+    // Retargeted to main on GitHub (as when the branch under it merges): the same change, into
+    // the default branch now, its base where it left main, and landable like any other.
+    pr4["base"] = json!({ "ref": "main", "sha": main_sha, "repo": repo_json(&g.mock) });
+    g.mock.pulls.lock().insert(4, pr4.clone());
+    assert_eq!(hook(a, "pull_request", "s-3", &pr_ev("edited", &pr4), SECRET).await, StatusCode::OK);
+    let all = of(4).await;
+    assert_eq!((all.len(), all[0]["id"].as_str(), all[0]["base_branch"].is_null(), all[0]["revision"].as_u64()), (1, Some(id.as_str()), true, Some(1)), "{all:?}");
+    assert!(!blocked(&all[0], "base_branch"), "{all:?}");
+    assert_eq!(git_of(&all[0]["base"]), main_sha, "it left main now");
+    let events = a.ok("GET", &format!("/v1/code/changes/{id}/events"), None).await;
+    let moved: Vec<&Value> = events.as_array().unwrap().iter().filter(|e| e["kind"] == "retargeted").collect();
+    assert_eq!((moved.len(), moved[0]["data"]["from"].as_str(), moved[0]["data"]["to"].as_str()), (1, Some("feature"), Some("main")), "{events}");
+    // And back into `feature`: it follows again, and is its host's to land again.
+    pr4["base"] = json!({ "ref": "feature", "sha": feature_sha, "repo": repo_json(&g.mock) });
+    g.mock.pulls.lock().insert(4, pr4.clone());
+    assert_eq!(hook(a, "pull_request", "s-4", &pr_ev("edited", &pr4), SECRET).await, StatusCode::OK);
+    let c4 = of(4).await.pop().unwrap();
+    assert_eq!((c4["base_branch"].as_str(), git_of(&c4["base"])), (Some("feature"), feature_sha.clone()), "{c4}");
+
+    // Merged on GitHub into `feature`: landed where it was for, its base branch kept, main as it was.
+    pr4["state"] = json!("closed");
+    pr4["merged"] = json!(true);
+    pr4["merged_at"] = json!("2026-12-17T10:00:00Z");
+    assert_eq!(hook(a, "pull_request", "s-5", &pr_ev("closed", &pr4), SECRET).await, StatusCode::OK);
+    let c4 = of(4).await.pop().unwrap();
+    assert_eq!((c4["state"].as_str(), c4["base_branch"].as_str()), (Some("landed"), Some("feature")), "{c4}");
+    assert_eq!(a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"], main_sha.as_str());
+}
+
 /// Push webhooks beyond the default branch's fast-forward and merge: a pushed branch opens its
 /// change and later pushes revise it (a repeat doesn't), deleting the branch closes it (unless a
 /// PR owns it), tags (annotated and lightweight) come and go, roll's own bot echo is ignored, a
@@ -2023,11 +2138,14 @@ async fn pull_request_issue_and_installation_actions() {
     let cs = a.ok("GET", &format!("/v1/code/repos/acme/app/changesets/{}", landed["head"].as_str().unwrap()), None).await;
     assert_eq!(cs["change"]["number"], landed["number"], "{cs}");
 
-    // Into another branch: not a change. A draft PR: a draft change.
+    // Into another branch: a change of its own beside PR 3's (the same head branch, another
+    // base), its base branch kept (`a_pull_request_into_another_branch_is_a_change_its_host_lands`).
+    // A draft PR: a draft change.
     let mut pr6 = pr_json(&g.mock, 6, "feature", &feature_sha, &main_sha);
     pr6["base"]["ref"] = json!("release");
     assert_eq!(hook(a, "pull_request", "p-10", &pr_ev("opened", &pr6), SECRET).await, StatusCode::OK);
-    assert!(find(6).await.is_none());
+    let c6 = find(6).await.expect("PR 6's change");
+    assert_eq!((c6["base_branch"].as_str(), c6["id"] != c3.as_str(), find(3).await.unwrap()["base_branch"].is_null()), (Some("release"), true, true), "{c6}");
     let mut pr7 = pr_json(&g.mock, 7, "side", &rev(home, &w, "side"), &main_sha);
     pr7["draft"] = json!(true);
     assert_eq!(hook(a, "pull_request", "p-11", &pr_ev("opened", &pr7), SECRET).await, StatusCode::OK);

@@ -382,6 +382,7 @@ impl Engine {
             Ok(None) => {
                 return Err(Error::Conflict(match self.apps.can(&row.project_id).await {
                     Ok(can) if !can.browser => format!("{svc} can't be driven here: this server's runtime ({}) runs no browser beside a preview", can.runtime),
+                    Ok(can) if !can.browser_beside => format!("{svc} can't be driven here: this server's runtime ({}) runs its browser as a task of its own, which takes screenshots and starts too slowly for a try", can.runtime),
                     _ => format!("{svc} can't be driven here (a roll apps instance roll can't join: Fargate)"),
                 }));
             }

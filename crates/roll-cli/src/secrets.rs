@@ -9681,18 +9681,21 @@ async fn devices(c: &Client<'_>, cmd: DevicesCmd, json_out: bool) -> anyhow::Res
             }
             let id = ca_id(c, &ca).await?;
             let end = days.map(|d| chrono::Utc::now().timestamp_millis() + i64::from(d) * 86_400_000);
-            let (mut added, mut updated, mut total) = (0, 0, 0);
+            let (mut added, mut updated, mut revoked, mut total) = (0, 0, 0, 0);
             for chunk in lines.chunks(DEVICES_PER_CALL) {
                 let list: Vec<Value> = chunk.iter().map(|d| json!({ "identifier": d.identifier, "label": d.label.clone().or_else(|| label.clone()), "expires_at": d.end.or(end) })).collect();
                 let v = c.call(Method::POST, &at(&id), Some(json!({ "devices": list }))).await?;
                 added += v["added"].as_u64().unwrap_or_default();
                 updated += v["updated"].as_u64().unwrap_or_default();
+                revoked += v["revoked"].as_u64().unwrap_or_default();
                 total = v["total"].as_i64().unwrap_or_default();
             }
             if json_out {
-                println!("{}", json!({ "added": added, "updated": updated, "total": total }));
+                println!("{}", json!({ "added": added, "updated": updated, "revoked": revoked, "total": total }));
             } else {
-                println!("{ca}: {added} added, {updated} updated; {total} on the inventory");
+                // Certificates that ended after a device's new, earlier end.
+                let revoked = if revoked > 0 { format!("; {revoked} certificate{} revoked", if revoked == 1 { "" } else { "s" }) } else { String::new() };
+                println!("{ca}: {added} added, {updated} updated; {total} on the inventory{revoked}");
             }
         }
         DevicesCmd::Ls { ca, prefix } => {
