@@ -169,6 +169,7 @@ fn everywhere_paths() -> Vec<(Path, Option<(&'static str, &'static str)>)> {
         (path("a stored script", "PUT", "/_scripts/inv-script", r#"{"script":{"lang":"painless","source":"doc['flag'].value == 'no'"}}"#), None),
         (path("a synonym set", "PUT", "/_synonyms/inv-syn", r#"{"synonyms_set":[{"id":"s1","synonyms":"open, secret"}]}"#), None),
         (path("a query ruleset", "PUT", "/_query_rules/inv-rules", r#"{"rules":[{"rule_id":"r1","type":"pinned","criteria":[{"type":"always"}],"actions":{"ids":["b"]}}]}"#), None),
+        (path("a GeoIP database", "PUT", "/_ingest/ip_location/database/inv-geo", r#"{"name":"GeoIP2-City","maxmind":{"account_id":"1234"}}"#), None),
         (path("a cluster setting", "PUT", "/_cluster/settings", r#"{"persistent":{"search.default_search_timeout":"30s"}}"#), Some(("/_cluster/settings", r#"{"persistent":{"search.default_search_timeout":null}}"#))),
     ]
 }
@@ -1688,6 +1689,232 @@ fn the_cluster_state_is_committed_in_one_place_behind_the_check() {
     assert!(matches!((check, save, publish), (Some(c), Some(s), Some(p)) if c < s && s < p), "Cluster::update checks the invariant, then saves, then publishes: {check:?} {save:?} {publish:?}");
 }
 
+/// The paths that make an index out of another: a shrink, a split, a downsample, a rollup
+/// job's index and a transform's destination. Each makes its index with mappings of its
+/// own, never what the templates alone make, so by a caller under a restriction that reaches
+/// the new index's name each is refused and makes nothing; the same request for a name no
+/// restriction reaches goes through, and so does the operator's. The source is one the
+/// caller reads whole, so nothing older than the check refuses first (a resize or a
+/// downsample of an index its caller reads under a restriction is refused before it runs).
+/// A follow is the same rule, in `search-server/tests/follow.rs` (it needs a leader).
+#[tokio::test]
+async fn an_index_made_from_another_is_made_under_the_check() {
+    let c = Cluster::in_memory("inv-made").await;
+    let blocked = r#"{"index.blocks.write":true}"#;
+    set_up(&c, &[
+        // `lvr` reads `lvo-*` whole and `lvr-*` under a restriction; `lvo` is the operator.
+        ("PUT", "/_security/role/lvr", &format!(r#"{{"cluster":["all"],"indices":[{{"names":["lvo-*"],"privileges":["all"]}},{{"names":["lvr-*"],"privileges":["all"],"query":{NOT_FLAGGED}}}]}}"#)),
+        ("PUT", "/_security/user/lvr", r#"{"password":"lvr-password-1","roles":["lvr"]}"#),
+        ("PUT", "/_security/role/lvo", r#"{"cluster":["all"],"indices":[{"names":["lvo-*","lvr-*"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/user/lvo", r#"{"password":"lvo-password-1","roles":["lvo"]}"#),
+        ("PUT", "/lvo-s", r#"{"settings":{"number_of_shards":2},"mappings":{"properties":{"@timestamp":{"type":"date"},"tenant":{"type":"keyword"},"note":{"type":"keyword"},"flag":{"type":"keyword"},"n":{"type":"long"}}}}"#),
+        ("PUT", "/lvo-s/_doc/a?refresh=true", r#"{"@timestamp":"2026-01-01T00:10:00Z","tenant":"a","note":"a-only","flag":"no","n":1}"#),
+        ("PUT", "/lvo-s/_doc/b?refresh=true", r#"{"@timestamp":"2026-01-01T00:20:00Z","tenant":"b","note":"b-only","flag":"yes","n":2}"#),
+        ("PUT", "/lvo-s/_settings", blocked),
+        // A time series index, to downsample.
+        (
+            "PUT",
+            "/lvo-ts",
+            r#"{"settings":{"index.mode":"time_series","index.routing_path":["tenant"],"index.time_series.start_time":"2026-01-01T00:00:00Z","index.time_series.end_time":"2026-01-02T00:00:00Z"},"mappings":{"properties":{"@timestamp":{"type":"date"},"tenant":{"type":"keyword","time_series_dimension":true},"v":{"type":"double","time_series_metric":"gauge"}}}}"#,
+        ),
+        ("POST", "/lvo-ts/_doc?refresh=true", r#"{"@timestamp":"2026-01-01T00:10:00Z","tenant":"a","v":1.5}"#),
+        ("PUT", "/lvo-ts/_settings", blocked),
+        // Rollup jobs are made only where rollups are in use: an index that says it holds some.
+        ("PUT", "/lvo-rolled-before", r#"{"mappings":{"_meta":{"_rollup":{}}}}"#),
+    ])
+    .await;
+    let rollup = |index: &str| format!(r#"{{"index_pattern":"lvo-s","rollup_index":"{index}","cron":"0 0 0 1 1 ? 2099","page_size":10,"groups":{{"date_histogram":{{"field":"@timestamp","fixed_interval":"1h"}}}},"metrics":[{{"field":"n","metrics":["max"]}}]}}"#);
+    let transform = |index: &str| format!(r#"{{"source":{{"index":"lvo-s"}},"dest":{{"index":"{index}"}},"pivot":{{"group_by":{{"t":{{"terms":{{"field":"tenant"}}}}}},"aggregations":{{"n":{{"max":{{"field":"n"}}}}}}}}}}"#);
+    // (the path, the requests that make index `{t}` by it: the last is the one that makes it)
+    #[allow(clippy::type_complexity)]
+    let paths: Vec<(&str, Vec<(&str, String, Box<dyn Fn(&str) -> String>)>)> = vec![
+        ("a shrink", vec![("PUT", "/lvo-s/_shrink/{t}".into(), Box::new(|_| String::new()))]),
+        ("a split", vec![("PUT", "/lvo-s/_split/{t}".into(), Box::new(|_| r#"{"settings":{"index.number_of_shards":4}}"#.to_string()))]),
+        ("a downsample", vec![("POST", "/lvo-ts/_downsample/{t}".into(), Box::new(|_| r#"{"fixed_interval":"1h"}"#.to_string()))]),
+        ("a rollup job's index", vec![("PUT", "/_rollup/job/{t}".into(), Box::new(move |t| rollup(t)))]),
+        ("a transform's destination", vec![("PUT", "/_transform/{t}".into(), Box::new(move |t| transform(t))), ("POST", "/_transform/{t}/_start".into(), Box::new(|_| String::new()))]),
+    ];
+    let exists = |index: String| {
+        let c = &c;
+        async move { call(c, "GET", &format!("/{index}"), "", None).await.0 == 200 }
+    };
+    let mut wrong = Vec::new();
+    for (n, (what, requests)) in paths.iter().enumerate() {
+        // (who asks, the index, whether it is made)
+        for (who, index, made) in [("lvr", format!("lvr-made{n}"), false), ("lvr", format!("lvo-made{n}"), true), ("lvo", format!("lvr-by-op{n}"), true)] {
+            let mut last = (0, Value::Null);
+            for (method, uri, body) in requests {
+                last = call(&c, method, &uri.replace("{t}", &index), &body(&index), Some(who)).await;
+                if last.0 >= 300 {
+                    break;
+                }
+            }
+            let there = exists(index.clone()).await;
+            // The check's own refusal. A rollup job's put answers it as Elasticsearch
+            // answers an index it couldn't make: a 500 with the refusal as its cause.
+            let refusal = last.1.to_json().contains("document restriction") && (last.0 == 403 || (last.0 == 500 && what.starts_with("a rollup")));
+            let text: String = last.1.to_json().chars().take(260).collect();
+            match made {
+                false if !refusal || there => wrong.push(format!("{what} into [{index}] by {who} (under a restriction that reaches it): {} {text}; the index is there: {there}", last.0)),
+                true if last.0 >= 300 || !there => wrong.push(format!("{what} into [{index}] by {who}: {} {text}; the index is there: {there}", last.0)),
+                _ => {}
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} rows are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    // What the restricted caller made where no restriction reaches is the source's own
+    // documents, by its own read of them: nothing it couldn't read.
+    let (s, v) = call(&c, "POST", "/lvo-made0/_search", MATCH_ALL, Some("lvr")).await;
+    assert!(s == 200 && v.to_json().contains("b-only"), "{s} {}", v.to_json());
+}
+
+/// The source outside its tests, for [`families_in_source`]: each file's text and the
+/// `const`s it sets to a string (a literal, or another const).
+struct Scan {
+    files: Vec<(String, String)>,
+    defined: Vec<std::collections::BTreeMap<String, String>>,
+}
+
+impl Scan {
+    fn stem(file: &str) -> &str {
+        file.trim_end_matches(".rs").trim_end_matches("/mod")
+    }
+
+    fn set_to(&self, file: usize, name: &str) -> Option<&str> {
+        self.defined[file].get(name).map(String::as_str)
+    }
+
+    /// The files a module path names: its last module's (`api_keys::KEYS`), the file's own
+    /// parent's for `super`, the file itself for none.
+    fn named_in(&self, file: usize, path: &[&str]) -> Vec<usize> {
+        let modules: Vec<&str> = path.iter().copied().filter(|s| !matches!(*s, "super" | "crate" | "self")).collect();
+        let all = 0..self.files.len();
+        match modules.last() {
+            Some(m) => all.filter(|f| Self::stem(&self.files[*f].0).split('/').any(|part| part == *m)).collect(),
+            None if path.contains(&"super") => {
+                let dir: Vec<&str> = Self::stem(&self.files[file].0).split('/').collect();
+                let up = path.iter().filter(|s| **s == "super").count().min(dir.len());
+                let parent = dir[..dir.len() - up].join("/");
+                all.filter(|f| Self::stem(&self.files[*f].0) == parent).collect()
+            }
+            None => vec![file],
+        }
+    }
+
+    /// The strings `expr` (a store call's family argument, or what a const is set to) stands
+    /// for, as written in `file`: pushed with the file that spells each. An expression that
+    /// is no literal and no const (a parameter, a call) is someone else's to name.
+    fn value(&self, expr: &str, file: usize, depth: usize, out: &mut Vec<(String, String)>, lost: &mut Vec<String>) {
+        let expr = expr.trim().trim_start_matches('&').trim_end_matches(".0").trim_end_matches(".clone(").trim();
+        if let Some(l) = expr.strip_prefix('"').and_then(|l| l.strip_suffix('"')) {
+            out.push((l.to_string(), self.files[file].0.clone()));
+            return;
+        }
+        let path: Vec<&str> = expr.split("::").collect();
+        let name = path.last().copied().unwrap_or_default();
+        let constant = name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !constant || depth > 8 || !expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+            return;
+        }
+        // A bare name is the file's own, or one it `use`s.
+        let mut places: Vec<usize> = if path.len() > 1 {
+            self.named_in(file, &path[..path.len() - 1])
+        } else if self.set_to(file, name).is_some() {
+            vec![file]
+        } else {
+            let used = regex::Regex::new(&format!(r"use\s+([\w:]+?)::(?:\{{[^}}]*\b{name}\b[^}}]*\}}|{name}\b)")).unwrap();
+            match used.captures(&self.files[file].1) {
+                Some(c) => self.named_in(file, &c[1].split("::").collect::<Vec<_>>()),
+                None => Vec::new(),
+            }
+        };
+        places.retain(|f| self.set_to(*f, name).is_some());
+        if places.is_empty() {
+            // Not where its path says: anywhere it is defined, rather than nowhere.
+            places = (0..self.files.len()).filter(|f| self.set_to(*f, name).is_some()).collect();
+        }
+        if places.is_empty() {
+            lost.push(format!("{expr} (src/{})", self.files[file].0));
+        }
+        for f in places {
+            if let Some(set_to) = self.set_to(f, name) {
+                self.value(set_to, f, depth + 1, out, lost);
+            }
+        }
+    }
+}
+
+/// Every x-pack family the source names outside its tests, with the file that spells it,
+/// and the names the scan couldn't follow to a string. A family is a string handed to the
+/// store (`store::put`, `family_mut`, `xpack.get` and the rest): a literal, a `const`
+/// (followed through an alias, a `use` and a module path), the first of a pair of strings,
+/// or what a `fn family` answers.
+fn families_in_source() -> (std::collections::BTreeMap<String, String>, Vec<String>) {
+    use regex::Regex;
+    let handed = Regex::new(r"(?:family_mut|store::put|store::remove|store::clear|store::ensure_home)\(\s*[\w.&()]+\s*,\s*([^,)]+)[,)]|xpack\s*\.\s*(?:get|iter|family|family_shared|len)\(\s*([^,)]+)[,)]").unwrap();
+    let constant = Regex::new(r#"const\s+([A-Z][A-Z0-9_]*)\s*:\s*(?:&(?:'static\s+)?str\s*=\s*([^;]+);|\(&str,\s*&str\)\s*=\s*\(\s*([^,]+),)"#).unwrap();
+    let answers = Regex::new(r"fn family\(&?self\)\s*->\s*&'static str\s*\{").unwrap();
+    let literal = Regex::new(r#""([^"]+)""#).unwrap();
+    let shaped = Regex::new(r"^[a-z0-9_]+(\.[a-z0-9_]+)*$").unwrap();
+    let files: Vec<(String, String)> = sources().into_iter().map(|(p, t)| (p.split("/src/").last().unwrap_or_default().to_string(), t.split("\n#[cfg(test)]\nmod tests {").next().unwrap_or_default().to_string())).collect();
+    let defined = files.iter().map(|(_, t)| constant.captures_iter(t).map(|c| (c[1].to_string(), c.get(2).or(c.get(3)).map_or("", |m| m.as_str()).trim().to_string())).collect()).collect();
+    let scan = Scan { files, defined };
+    let (mut found, mut lost) = (Vec::new(), Vec::new());
+    for (n, (file, text)) in scan.files.iter().enumerate() {
+        for c in handed.captures_iter(text) {
+            scan.value(c.get(1).or(c.get(2)).map_or("", |m| m.as_str()), n, 0, &mut found, &mut lost);
+        }
+        for m in answers.find_iter(text) {
+            let (mut depth, mut end) = (1, text.len());
+            for (i, ch) in text[m.end()..].char_indices() {
+                depth += (ch == '{') as i32 - (ch == '}') as i32;
+                if depth == 0 {
+                    end = m.end() + i;
+                    break;
+                }
+            }
+            found.extend(literal.captures_iter(&text[m.end()..end]).map(|l| (l[1].to_string(), file.clone())));
+        }
+    }
+    lost.sort();
+    lost.dedup();
+    (found.into_iter().filter(|(f, _)| shaped.is_match(f)).collect(), lost)
+}
+
+/// A new x-pack family can't slip past the invariant: every family the source names has a
+/// decision by name in `invariant::FAMILIES` (inert, read by what a restriction may run, or
+/// the cluster's own to act by). Without one, a family under an inert prefix (`roll.`,
+/// `security.`) was outside the check with nobody having decided, and any other was refused
+/// to restricted callers with nobody knowing why. The table is checked against what the
+/// check does in `invariant`'s own tests.
+#[test]
+fn every_x_pack_family_the_code_defines_has_a_decision() {
+    use search_es::xpack::security::invariant::{FAMILIES, FamilyClass, family_class, inert_family};
+    let (found, lost) = families_in_source();
+    assert!(lost.is_empty(), "a family is handed to the store by a name this test can't follow to a string: name it by a `const` of its file (or a literal), or teach `families_in_source`: {lost:?}");
+    assert!(found.len() >= 70, "the scan found only {} families: it lost its way", found.len());
+    let undecided: Vec<String> = found
+        .iter()
+        .filter(|(f, _)| family_class(f).is_none())
+        .map(|(f, file)| format!("  [{f}] (src/{file}): today {}", if inert_family(f) { "an inert prefix covers it, so the check doesn't see it" } else { "it is in every index's fingerprint, so a caller under a document restriction is refused any change of it" }))
+        .collect();
+    assert!(
+        undecided.is_empty(),
+        "{} x-pack families have no decision. Add each to FAMILIES in src/xpack/security/invariant.rs (docs/search/dls-invariant.md, \"x-pack records\") as\n  \
+         FamilyClass::Inert: no query, no pipeline's processor and no analyzer reads it, and the cluster acts on no index by it. Also list it in INERT_FAMILIES unless a prefix there covers it.\n  \
+         FamilyClass::Read: a query, a pipeline's processor or an analyzer reads it, so a restriction's query may. Leave it out of INERT_FAMILIES.\n  \
+         FamilyClass::Denied: the cluster acts on indices by it with its own rights (a lifecycle policy, a stream's routing). Leave it out of INERT_FAMILIES.\n{}",
+        undecided.len(),
+        undecided.join("\n")
+    );
+    let gone: Vec<&str> = FAMILIES.iter().map(|(f, _)| *f).filter(|f| !found.contains_key(*f)).collect();
+    assert!(gone.is_empty(), "FAMILIES has rows for families the source no longer names (or names in a way `families_in_source` can't follow): {gone:?}");
+    // What a restriction's query, or the pipeline of a document it reads, looks up.
+    for read in ["inference", "inference_secret", "query_rules", "ingest.geoip_database", "enrich.policy", "ml.trained_model"] {
+        assert_eq!(family_class(read), Some(FamilyClass::Read), "{read}");
+    }
+}
+
 /// A restriction that changed since the last check is the one the next check reads: the
 /// records are read once and kept (`named::Sources`), and a kept one must not outlive its record.
 #[tokio::test]
@@ -1776,6 +2003,7 @@ fn work_a_request_hands_to_another_task_carries_its_callers() {
         ("rest/mod.rs", "spawn_charged itself, and a request moved off the reactor whole"),
         ("xpack/security/mapping.rs", "compiling role mappings on a deeper stack, joined"),
         ("xpack/security/patterns.rs", "its tests: a small stack and racing askers"),
+        ("xpack/security/named.rs", "freeing the restriction sources read before, off the check's path: no state read or changed"),
         ("notify/testing.rs", "a test server"),
         ("xpack/async_results.rs", "a test"),
         ("api/snapshots/elastic.rs", "reading files, off the reactor"),

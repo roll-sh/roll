@@ -951,6 +951,10 @@ pub struct Asker<'a> {
     pub operator: bool,
     pub user: Option<&'a roll_auth::SignedIn>,
     pub grant: Option<&'a roll_auth::Grant>,
+    /// A tool call through roll's MCP server (`roll_access::evaluate::McpCall` on the request):
+    /// roll secrets answers it as its own routes answer one (an approved reveal is a person's to
+    /// spend, never their agent's).
+    pub mcp: bool,
 }
 
 /// What a reveal would show of the variables roll secrets gave ([`SecretSource::may_reveal`]).

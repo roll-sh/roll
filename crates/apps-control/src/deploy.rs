@@ -382,6 +382,19 @@ impl Apps {
         Ok(())
     }
 
+    /// [`Self::check_promote_source`]'s rule for a data copy into production from a `roll://`
+    /// reference of another environment (review 33, finding 2): never a preview's (`pv-`,
+    /// ephemeral) or an untrusted one's, whose values may be a fork's. An environment of roll
+    /// secrets this service doesn't have is judged by its name.
+    pub async fn check_copy_source(self: &Arc<Self>, service: &str, from: &str) -> Result<()> {
+        let (sid, f) = (service.to_string(), from.to_string());
+        let (row, access) = self.db(move |s| Ok((s.environment_if(&sid, &f)?, s.access(&sid, &f)?))).await?;
+        if from.starts_with("pv-") || row.is_some_and(|r| r.ephemeral) || access.is_some_and(|a| a.untrusted) {
+            return Err(Error::BadRequest(format!("production's database never takes a copy from a preview or an untrusted environment ({from}): its source may be code from outside the repo, made without its data")));
+        }
+        Ok(())
+    }
+
     /// `POST …/environments/{env}/promote` `{from}`: deploy what `from` runs (its image, the
     /// revision it was built from) to `env`, without a build, with `env`'s own variables and the
     /// service's current settings (Railway's promotion: staging's tested image to production).

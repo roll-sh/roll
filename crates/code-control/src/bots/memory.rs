@@ -167,8 +167,7 @@ fn memory_repo(code: &Code, bot: &BotRow, v: Option<&Value>) -> Result<Option<Re
     };
     let (o, n) = name.split_once('/').ok_or_else(|| Error::Invalid("repo is \"owner/name\"".into()))?;
     let r = code.find_repo(o, n).map_err(|_| Error::Invalid(format!("@{} has no access to {name}", bot.handle)))?;
-    let has: bool = code.db.sql().query_row("SELECT EXISTS (SELECT 1 FROM bot_access WHERE bot_id = ? AND repo_id = ?)", params![bot.id, r.id], |row| row.get(0))?;
-    if !has {
+    if code.bot_caller_with(bot.clone(), None, None)?.permission_on(&r).is_none() {
         return Err(Error::Invalid(format!("@{} has no access to {name}", bot.handle)));
     }
     Ok(Some(r))

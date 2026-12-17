@@ -2174,6 +2174,9 @@ impl Store {
         // An email target's recipients (`owner`, `admins`, `members`, `author`); one made before
         // is the owner's, as it was.
         db.add_column("notify_targets", "email_to", "TEXT")?;
+        // How many groups of default events the node had when the target was made or last saved
+        // (`notify::DEFAULTS_ADDED`): what its events are matched against (review 33, finding 9).
+        db.add_column("notify_targets", "defaults_seen", "INTEGER")?;
         db.add_column("notify_deliveries", "escalated", "INTEGER NOT NULL DEFAULT 0")?;
         // A card's step and the press that holds it (a database made before cards were claimed).
         db.add_column("chat_cards", "share", "INTEGER")?;
@@ -2376,16 +2379,58 @@ impl Store {
         store.quote_log_patterns()?;
         store.fill_drain_streams()?;
         store.follow_default_events()?;
+        store.link_functions_services()?;
         Ok(store)
+    }
+
+    /// The Web service a site made to run its functions ("Run its functions", `functions_for`):
+    /// by the id kept when it was made, while it's still a `functions` build in the site's
+    /// project (review 33, finding 3). Never a service by its name.
+    pub fn functions_of(&self, site: &str) -> Result<Option<String>> {
+        let Some(id) = self.get_state(&functions_key(site))? else { return Ok(None) };
+        let (Ok(site), Ok(f)) = (self.service(site), self.service(&id)) else { return Ok(None) };
+        Ok((f.project == site.project && f.build.builder == crate::model::Builder::Functions && f.run.kind == crate::model::RunType::Web).then_some(id))
+    }
+
+    /// The site whose functions `service` runs ([`Self::functions_of`]).
+    pub fn site_of_functions(&self, service: &str) -> Result<Option<ServiceRow>> {
+        let svc = self.service(service)?;
+        for site in self.services(Some(&svc.project))? {
+            if site.id != svc.id && self.functions_of(&site.id)?.as_deref() == Some(service) {
+                return Ok(Some(site));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Once (`functions-of-linked`): sites whose functions ran before they were kept by id get the
+    /// service "Run its functions" made then: `<site>-fn` in the same project, a `functions` build
+    /// of the site's own source (what it copies). A service of that name made any other way is
+    /// left out, and the site's edge functions aren't run until its functions are run again.
+    fn link_functions_services(&self) -> Result<()> {
+        if self.get_state("functions-of-linked")?.is_some() {
+            return Ok(());
+        }
+        let all = self.services(None)?;
+        for site in all.iter().filter(|s| s.build.builder != crate::model::Builder::Functions) {
+            let name: String = format!("{}-fn", site.name).chars().take(40).collect();
+            let made = all.iter().find(|f| f.project == site.project && f.name == name && f.build.builder == crate::model::Builder::Functions && f.source == site.source);
+            if let Some(f) = made {
+                self.state_or(&functions_key(&site.id), &f.id)?;
+            }
+        }
+        self.set_state("functions-of-linked", "1")
     }
 
     /// Targets still on the default events of the day they were made hear the ones added since
     /// (review 31, finding 8): a target's events are its own list, so a new default otherwise
     /// reached only targets made after it. A target is matched only against the defaults in effect
-    /// at its `created_at` (review 32, finding 7): one that left out what was a default already
-    /// when it was made chose to, and keeps it out. Once each time a group joins the defaults
-    /// (`notify-default-groups`: how many there were last time), and then only for targets made
-    /// since. Rewritten only if unchanged meanwhile, so a second node's pass, or an edit, wins.
+    /// when it was made or last saved: the groups its node had then (`defaults_seen`; review 33,
+    /// finding 9), or for a target from before that was kept, the groups joined by its
+    /// `created_at` (review 32, finding 7). One that left out what was a default already then
+    /// chose to, and keeps it out. Once each time a group joins the defaults
+    /// (`notify-default-groups`: how many there were last time). Rewritten only if unchanged
+    /// meanwhile, so a second node's pass, or an edit, wins.
     fn follow_default_events(&self) -> Result<()> {
         use crate::notify::{DEFAULT_EVENTS, DEFAULTS_ADDED};
         let all: BTreeSet<&str> = DEFAULTS_ADDED.iter().flat_map(|g| g.1.iter().copied()).collect();
@@ -2395,17 +2440,28 @@ impl Store {
             return Ok(());
         }
         let now = serde_json::to_string(&DEFAULT_EVENTS).expect("JSON");
-        let rows: Vec<(String, String, i64)> = self.db.query("SELECT id, events, created_at FROM notify_targets", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        for (id, events, made) in rows {
-            // The defaults when it was made: the groups that had joined by then.
-            let k = DEFAULTS_ADDED.iter().take_while(|g| g.0 <= made).count();
-            if k == 0 || k < applied || k == DEFAULTS_ADDED.len() {
+        let rows: Vec<(String, String, i64, Option<i64>)> = self.db.query("SELECT id, events, created_at, defaults_seen FROM notify_targets", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        for (id, events, made, seen) in rows {
+            // The defaults when it was made or saved: the groups its node had, else those that
+            // had joined by its making.
+            let k = match seen {
+                Some(n) => (n.max(0) as usize).min(DEFAULTS_ADDED.len()),
+                None => DEFAULTS_ADDED.iter().take_while(|g| g.0 <= made).count(),
+            };
+            // Every target behind is looked at, not only those made since the last pass: one a
+            // node behind made after it has fewer groups than were applied.
+            if k == 0 || k == DEFAULTS_ADDED.len() {
                 continue;
             }
-            let then: BTreeSet<&str> = DEFAULTS_ADDED[..k].iter().flat_map(|g| g.1.iter().copied()).collect();
+            // On the defaults of its day, or of a later one (a pass before this one rewrote it).
             let had: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&events).unwrap_or_default().into_iter().collect();
-            if then.len() == had.len() && then.iter().all(|e| had.contains(*e)) {
-                self.execute("UPDATE notify_targets SET events = ? WHERE id = ? AND events = ?", params![now, id, events])?;
+            let on_defaults = (k..DEFAULTS_ADDED.len()).any(|j| {
+                let then: BTreeSet<&str> = DEFAULTS_ADDED[..j].iter().flat_map(|g| g.1.iter().copied()).collect();
+                then.len() == had.len() && then.iter().all(|e| had.contains(*e))
+            });
+            if on_defaults {
+                // On today's defaults now, so the next group to join reaches it too.
+                self.execute("UPDATE notify_targets SET events = ?, defaults_seen = ? WHERE id = ? AND events = ?", params![now, DEFAULTS_ADDED.len() as i64, id, events])?;
             }
         }
         self.set_state("notify-default-groups", &DEFAULTS_ADDED.len().to_string())
@@ -3554,8 +3610,8 @@ impl Store {
         let url_sealed = self.sealer.seal(&format!("notify:{id}:url"), url);
         let secret_sealed = secret.map(|s| self.sealer.seal(&format!("notify:{id}:secret"), s));
         self.execute(
-            "INSERT INTO notify_targets (id, project, kind, host, url_sealed, secret_sealed, events, created_at, environments, services, previews, escalate, email_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![id, project, kind, host, url_sealed, secret_sealed, serde_json::to_string(events).expect("JSON"), now, to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), to.map(EmailTo::as_str)],
+            "INSERT INTO notify_targets (id, project, kind, host, url_sealed, secret_sealed, events, created_at, environments, services, previews, escalate, email_to, defaults_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, project, kind, host, url_sealed, secret_sealed, serde_json::to_string(events).expect("JSON"), now, to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), to.map(EmailTo::as_str), crate::notify::DEFAULTS_ADDED.len() as i64],
         )?;
         Ok(NotifyTarget {
             id,
@@ -3576,8 +3632,8 @@ impl Store {
     /// (`None`: as it was).
     pub fn update_target(&self, project: &str, id: &str, events: &[String], filters: &TargetFilters, to: Option<EmailTo>) -> Result<NotifyTarget> {
         let n = self.execute(
-            "UPDATE notify_targets SET events = ?, environments = ?, services = ?, previews = ?, escalate = ?, email_to = COALESCE(?, email_to), host = COALESCE(?, host) WHERE id = ? AND project = ?",
-            params![serde_json::to_string(events).expect("JSON"), to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), to.map(EmailTo::as_str), to.map(EmailTo::describe), id, project],
+            "UPDATE notify_targets SET events = ?, environments = ?, services = ?, previews = ?, escalate = ?, email_to = COALESCE(?, email_to), host = COALESCE(?, host), defaults_seen = ? WHERE id = ? AND project = ?",
+            params![serde_json::to_string(events).expect("JSON"), to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), to.map(EmailTo::as_str), to.map(EmailTo::describe), crate::notify::DEFAULTS_ADDED.len() as i64, id, project],
         )?;
         if n == 0 {
             return Err(Error::NotFound(format!("no notification target {id}")));
@@ -6693,9 +6749,7 @@ impl Store {
         let open = |s: &str| self.sealer.open(&format!("config:{service}:{env}"), s);
         let current = open(&sealed)?;
         let (Some(previous), Some(at)) = (previous, rotated) else { return Ok(Some((current, None))) };
-        let svc = self.service(service)?;
-        let fn_name: String = format!("{}-fn", svc.name).chars().take(40).collect();
-        let functions = self.services(Some(&svc.project))?.into_iter().find(|s| s.name == fn_name && s.build.builder == crate::model::Builder::Functions).map(|s| s.id);
+        let functions = self.functions_of(service)?;
         let live_before = [Some(service.to_string()), functions].into_iter().flatten().any(|id| {
             self.environment(&id, env).ok().and_then(|e| e.active).and_then(|a| self.deployment(&a).ok()).is_some_and(|d| d.created_at < at)
         });
@@ -8675,6 +8729,11 @@ impl Store {
     }
 }
 
+/// The `state` key holding the id of the functions service a site made ([`Store::functions_of`]).
+pub(crate) fn functions_key(site: &str) -> String {
+    format!("functions_of:{site}")
+}
+
 const TARGET_COLS: &str = "id, project, kind, host, events, created_at, environments, services, previews, escalate, email_to";
 
 /// A drain's sources, filters and headers, checked. No `Debug`: its headers' values are a
@@ -8988,11 +9047,14 @@ mod tests {
         for (id, made) in [("ntf_old", newest - 1), ("ntf_new", newest + 1)] {
             s.execute("INSERT INTO notify_targets (id, project, kind, host, url_sealed, events, created_at) VALUES (?, 'prj_a', 'slack', 'h', 'u', ?, ?)", params![id, events, made]).unwrap();
         }
+        // Made after the newest's merge on a node that didn't have it yet (review 33, finding 9).
+        s.execute("INSERT INTO notify_targets (id, project, kind, host, url_sealed, events, created_at, defaults_seen) VALUES ('ntf_lagging', 'prj_a', 'slack', 'h', 'u', ?, ?, ?)", params![events, newest + 1, DEFAULTS_ADDED.len() as i64 - 1]).unwrap();
         s.execute("DELETE FROM state WHERE key = 'notify-default-groups'", params![]).unwrap();
         s.follow_default_events().unwrap();
         let of = |id: &str| s.db.query_row("SELECT events FROM notify_targets WHERE id = ?", params![id], |r| r.get::<_, String>(0)).unwrap();
         assert_eq!(of("ntf_old"), serde_json::to_string(&DEFAULT_EVENTS).unwrap(), "made on the day before: hears the newest");
         assert_eq!(of("ntf_new"), events, "made after it joined and left it out: kept out");
+        assert_eq!(of("ntf_lagging"), serde_json::to_string(&DEFAULT_EVENTS).unwrap(), "made on a node without the newest: hears it");
     }
 
     /// A node that sealed with its own key file, then was given the deployment key, still opens

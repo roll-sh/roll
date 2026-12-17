@@ -136,9 +136,9 @@ impl Apps {
     /// it, but a client that goes away doesn't stop it between the server and the store.
     pub async fn rotate_template(self: &Arc<Self>, service: &str, env: &str, who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<TemplateRotation> {
         let (this, service, env) = (self.clone(), service.to_string(), env.to_string());
-        let (operator, user, grant) = (who.operator, who.user.cloned(), who.grant.cloned());
+        let (operator, user, grant, mcp) = (who.operator, who.user.cloned(), who.grant.cloned(), who.mcp);
         tokio::spawn(async move {
-            let who = crate::integrations::Asker { operator, user: user.as_ref(), grant: grant.as_ref() };
+            let who = crate::integrations::Asker { operator, user: user.as_ref(), grant: grant.as_ref(), mcp };
             this.rotate_template_in(&service, &env, who, actor).await
         })
         .await
