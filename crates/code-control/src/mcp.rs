@@ -1952,7 +1952,7 @@ fn audit_call(code: &Code, headers: &HeaderMap, caller: &crate::Result<Caller>, 
         Caller::App { owner_id, name: app, .. } => (owner_id.clone(), None, format!("app:{app}")),
         _ => return,
     };
-    let actor = if matches!(caller, Caller::App { .. }) { token.clone() } else { code.bot_actor(&caller) };
+    let actor = if matches!(caller, Caller::App { .. }) { token.clone() } else { code.bot_actor(caller) };
     let s = &result["structuredContent"];
     let refused = matches!(s["code"].as_str(), Some(crate::mcp_flow::REFUSED | crate::mcp_policy::AGENTS_ASK)) || s["refused"].is_string();
     let outcome = if result["isError"] != true {

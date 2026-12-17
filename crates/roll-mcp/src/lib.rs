@@ -1670,11 +1670,11 @@ async fn ask_for_missing(ctx: &Arc<Ctx>, name: &str, args: &mut Value, params: &
     if !tool_names(ctx).iter().any(|n| n == name) {
         return None;
     }
-    if let Some(form) = ask_for_missing_id(ctx, &def, title, args).await {
+    if let Some(form) = ask_for_missing_id(ctx, def, title, args).await {
         return Some(form);
     }
     // Then a fixed set (a role, a rollout's action): no list to read, the set is the tool's own.
-    let (param, values) = ask::missing_choice(&def, args)?;
+    let (param, values) = ask::missing_choice(def, args)?;
     Some(ask::input_required(title, &param, &values, false))
 }
 
