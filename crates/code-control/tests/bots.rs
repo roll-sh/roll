@@ -4169,3 +4169,177 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     }
     assert_eq!(state, "landed");
 }
+
+// ── routines that run unattended to the end (§5.12) ──
+
+/// roll apps and roll-access as a routine reads them as its maker: acme's service `svc_web`
+/// (`web`) has `staging`, `production` and `gated` (which asks for approvals); its environments'
+/// `attention` is what the test sets.
+#[derive(Default)]
+struct FakeApps {
+    attention: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl code_control::AppsReach for FakeApps {
+    async fn environment(&self, _person: &str, service: &str, env: &str) -> Result<Value, String> {
+        if service != "svc_web" || !["staging", "production", "gated"].contains(&env) {
+            return Err("not found".into());
+        }
+        Ok(json!({ "name": env, "attention": *self.attention.lock().unwrap(), "approvals": if env == "gated" { 1 } else { 0 }, "ephemeral": false }))
+    }
+
+    async fn service(&self, _person: &str, service: &str) -> Result<Value, String> {
+        (service == "svc_web").then(|| json!({ "id": "svc_web", "name": "web" })).ok_or_else(|| "not found".to_string())
+    }
+
+    async fn check(&self, _person: &str, _rules: &Value, _method: &str, _path: &str) -> Result<String, String> {
+        Ok("allow".into())
+    }
+}
+
+impl World {
+    /// Fire routine `id` now, as its cron would.
+    fn fire(&self, id: &str) {
+        self.a.code.db.sql().execute("UPDATE automations SET next_at = ? WHERE id = ?", code_sql::params![code_control::db::now_ms(), format!("aut_{id}")]).unwrap();
+    }
+
+    /// acme/rev's routine `id` as Ana lists it, once `f` holds.
+    async fn routine_until(&self, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let (_, list) = self.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/schedules", None).await;
+            if let Some(r) = list.as_array().and_then(|l| l.iter().find(|r| r["id"] == id)).filter(|r| f(r)) {
+                return r.clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{what}: {list}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// §5.12: a routine names its repo, and its turns check out that one, not the chat's best (rev
+/// writes acme/web, so a chat works there); one the bot can't reach for its maker is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_with_a_repo_checks_out_that_repo() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let (s, v) = w.as_person("ana", "POST", path, Some(json!({ "message": "Tidy notes.", "cron": "0 9 * * *", "repo": "ana/notes" }))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("no_access")), "{v}");
+    let (s, r) = w.as_person("ana", "POST", path, Some(json!({ "message": "Check the infra repo's alerts.", "cron": "0 9 * * *", "repo": "acme/infra" }))).await;
+    assert_eq!((s, r["repo"].as_str()), (StatusCode::CREATED, Some("acme/infra")), "{r}");
+    let (s, t) = w.as_person("ana", "POST", &format!("{path}/{}/run", r["id"].as_str().unwrap()), Some(json!({ "key": "now-1" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let (_, start) = home.nth("bot.start", 1).await;
+    let Command::BotStart { project, title, .. } = &start else { panic!("{start:?}") };
+    assert_eq!((project.as_ref().map(|p| p.0.as_str()), title.as_str()), (Some("prj_infra"), "@rev with @ana"), "its own repo's checkout");
+}
+
+/// §5.12: `only_if: service_failing` reads the roll apps environment as the routine's maker before
+/// the model runs: a healthy night asks nothing and says so; a failed deploy asks the bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_failing_skips_a_healthy_night() {
+    let w = world().await;
+    let apps = Arc::new(FakeApps::default());
+    w.a.code.set_apps_reach(apps.clone());
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let unknown = json!({ "message": "Fix staging.", "cron": "0 3 * * *", "only_if": { "kind": "service_failing", "service": "svc_nope", "environment": "staging" } });
+    assert_eq!(w.as_person("ana", "POST", path, Some(unknown)).await.1["code"].as_str(), Some("unknown_service"));
+    let body = json!({ "message": "If staging is failing, open a fix.", "cron": "0 3 * * *", "only_if": { "kind": "service_failing", "service": "svc_web", "environment": "staging" } });
+    let (s, r) = w.as_person("ana", "POST", path, Some(body)).await;
+    assert_eq!((s, r["only_if"]["kind"].as_str()), (StatusCode::CREATED, Some("service_failing")), "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    w.fire(&id);
+    w.routine_until(&id, "the healthy night's note", |r| r["note"] == "Skipped: svc_web's staging is healthy.").await;
+    assert!(home.sent("bot.start").is_empty(), "no model on a healthy night");
+    apps.attention.lock().unwrap().push("deploy_failed");
+    w.fire(&id);
+    let (_, start) = home.nth("bot.start", 1).await;
+    let Command::BotStart { prompt, .. } = &start else { panic!("{start:?}") };
+    assert!(prompt.contains("If staging is failing, open a fix."), "{prompt}");
+}
+
+/// §5.12: a routine carries its maker's standing approvals, each a service's deploy to an
+/// environment that isn't production or protected; each run's grant gets exactly those as `allow`
+/// rules, checked again as it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routines_standing_approvals_never_reach_production() {
+    let w = world().await;
+    let apps = Arc::new(FakeApps::default());
+    w.a.code.set_apps_reach(apps.clone());
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let with = |env: &str, action: &str| json!({ "message": "Redeploy staging when it fails.", "cron": "0 3 * * *", "standing": [{ "action": action, "service": "svc_web", "environment": env }] });
+    for (env, action) in [("production", "deploy"), ("gated", "deploy"), ("staging", "delete")] {
+        let (s, v) = w.as_person("ana", "POST", path, Some(with(env, action))).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("not_standing")), "{env} {action}: {v}");
+    }
+    let (s, r) = w.as_person("ana", "POST", path, Some(with("staging", "deploy"))).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    assert_eq!((r["standing"][0]["service_name"].as_str(), r["standing"][0]["environment"].as_str(), r["standing"][0]["by"].as_str()), (Some("web"), Some("staging"), Some("ana")), "{r}");
+    let id = r["id"].as_str().unwrap();
+    let (_, t) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
+    home.nth("bot.start", 1).await;
+    let rules = code_control::bots::unattended::rules_for_turn(&w.a.code, t["id"].as_str().unwrap()).await.unwrap();
+    assert_eq!(serde_json::to_value(&rules).unwrap(), json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "environments": ["staging"], "actions": { "write": "allow" } }]));
+    // A turn of the chat that isn't the routine's carries none.
+    w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "hi", "key": "c1" }))).await;
+    let chat = w.chat_until("ana", "Ana's own turn", |v| v["turns"].as_array().is_some_and(|t| t.len() == 2)).await;
+    let mine = chat["turns"].as_array().unwrap().iter().find(|t| t["origin"] == "chat").unwrap()["id"].as_str().unwrap().to_string();
+    assert!(code_control::bots::unattended::rules_for_turn(&w.a.code, &mine).await.unwrap().is_empty());
+}
+
+/// §5.12, "Parked asks": a routine's turn that meets an ask with no one there ends parked, its
+/// card waiting in its maker's chat ("Waiting on @ana: …"); the routine's next firing skips while
+/// it waits; Ana's yes queues the carry-on (durably, through `bot_inbox`), which continues the
+/// conversation and makes the call again with the approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ask_parks_and_resumes_on_yes() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let (_, r) = w.as_person("ana", "POST", path, Some(json!({ "message": "Redeploy staging if it's failing.", "cron": "0 3 * * *" }))).await;
+    let id = r["id"].as_str().unwrap().to_string();
+    let (_, t) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
+    let turn = t["id"].as_str().unwrap().to_string();
+    let chat = t["session"].as_str().unwrap().to_string();
+    let (_, start) = home.nth("bot.start", 1).await;
+    let (_, _, _, _, token) = started(&(String::new(), start));
+    // The turn's platform grant asked (feat/bots-platform-reach's card): a card for Ana.
+    let card = json!({ "title": "Deploy web to staging", "body": "flow guard: …", "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Deny", "primary": false }],
+        "data": { "for": "platform", "approval": "apr_test" } });
+    w.a.code.db.sql().execute(
+        "INSERT INTO bot_requests (id, session_id, turn_id, kind, for_user, payload, deadline, key, created_at) VALUES ('brq_park', ?, ?, 'approval', ?, ?, ?, 'platform:apr_test', ?)",
+        code_sql::params![chat, turn, w.ids["ana"], card.to_string(), code_control::db::now() + 86_400, code_control::db::now()],
+    ).unwrap();
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Waiting for Ana's yes to deploy staging." })).await, StatusCode::NO_CONTENT);
+    let v = w.chat_until("ana", "the turn parked", |v| v["turns"][0]["reason"] == "parked").await;
+    assert_eq!((v["turns"][0]["state"].as_str(), v["turns"][0]["reason_text"].as_str()), (Some("done"), Some("Waiting on @ana: Deploy web to staging")), "{v}");
+    w.fire(&id);
+    w.routine_until(&id, "the next firing waits", |r| r["note"] == "Skipped: the last run waits on @ana.").await;
+    let (s, answered) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/requests/brq_park/answer", Some(json!({ "option": "approve" }))).await;
+    assert_eq!((s, answered["parked"].as_bool()), (StatusCode::OK, Some(true)), "{answered}");
+    let next = answered["answer"]["turn"].as_str().expect("the carry-on").to_string();
+    let inbox: i64 = w.a.code.db.sql().query_row("SELECT COUNT(*) FROM bot_inbox WHERE key = 'resume:brq_park'", (), |r| r.get(0)).unwrap();
+    assert_eq!(inbox, 1, "its wake-up is durable");
+    let (_, start) = home.nth("bot.start", 2).await;
+    let Command::BotStart { prompt, thread, .. } = &start else { panic!("{start:?}") };
+    assert!(prompt.contains("approval apr_test") && prompt.contains("@ana approved"), "{prompt}");
+    assert_eq!(thread.as_ref().map(|t| t.0.as_str()), Some("thr_bot1"), "it goes on in the parked turn's conversation");
+    let v = w.chat_until("ana", "the carry-on", |v| v["turns"].as_array().unwrap().iter().any(|t| t["id"] == next.as_str() && t["origin"] == "carry_on")).await;
+    assert!(v["turns"].as_array().unwrap().iter().any(|t| t["id"] == next.as_str() && t["attended"] == false), "{v}");
+}
