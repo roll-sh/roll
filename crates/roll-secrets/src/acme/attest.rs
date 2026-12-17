@@ -586,9 +586,12 @@ struct Auths<'a> {
     application: Option<&'a [u8]>,
 }
 
+/// Package names and signers' digests, as an attestation names them.
+type App<'a> = (Vec<&'a [u8]>, Vec<&'a [u8]>);
+
 /// An `AttestationApplicationId`'s package names and signing certificates' SHA-256 digests:
 /// `SEQUENCE { SET OF SEQUENCE { packageName OCTET STRING, version INTEGER }, SET OF OCTET STRING }`.
-fn application(der: &[u8]) -> Result<(Vec<&[u8]>, Vec<&[u8]>), String> {
+fn application(der: &[u8]) -> Result<App<'_>, String> {
     let bad = || "the attestation's application id isn't what Android writes".to_string();
     let mut outer = Der(der);
     let mut d = Der(outer.expect(16).map_err(|_| bad())?);
