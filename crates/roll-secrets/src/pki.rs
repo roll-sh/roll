@@ -1450,10 +1450,11 @@ impl Secrets {
 
     /// Sign a device's key for its permanent identifier, which ACME's device-attest-01 proved
     /// (acme/attest.rs): recorded as `permanent-identifier:<identifier>`, otherwise as
-    /// [`Secrets::sign_read`].
+    /// [`Secrets::sign_read`]. `until` (ms): it ends no later (the device's place on the CA's
+    /// inventory).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sign_device(&self, project: &str, id: &str, public_key: rcgen::SubjectPublicKeyInfo, identifier: &str, source: &str, by: &str, commit: impl FnMut(&code_sql::Conn<'_>, &Signed, i64) -> Result<()>) -> Result<Signed> {
-        self.sign_for(project, id, public_key, Subject::Device(identifier), None, source, by, commit)
+    pub(crate) fn sign_device(&self, project: &str, id: &str, public_key: rcgen::SubjectPublicKeyInfo, identifier: &str, until: Option<i64>, source: &str, by: &str, commit: impl FnMut(&code_sql::Conn<'_>, &Signed, i64) -> Result<()>) -> Result<Signed> {
+        self.sign_for(project, id, public_key, Subject::Device(identifier, until), None, source, by, commit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1474,7 +1475,14 @@ impl Secrets {
             allowed(names, &ca.policy)?;
         }
         let longest = ca.longest();
-        let minutes = minutes.unwrap_or((30 * 24 * 60).min(longest));
+        let mut minutes = minutes.unwrap_or((30 * 24 * 60).min(longest));
+        if let Subject::Device(identifier, Some(until)) = &subject {
+            let left = (until - self.db.now_ms()?).div_euclid(60_000);
+            if left < 5 {
+                return Err(Error::Forbidden(format!("{identifier}'s place on {ca_name}'s device inventory ends in under 5 minutes: no certificate is made for it")));
+            }
+            minutes = minutes.min(left as u64);
+        }
         if !(5..=longest).contains(&minutes) {
             let why = if longest < u64::from(ca.policy.max_days) * 24 * 60 { format!(": its own certificate ends on {}, and no certificate it signs outlives it", chrono_day(ca.end.unix_timestamp() * 1000)) } else { String::new() };
             return Err(Error::BadRequest(format!("a certificate from {ca_name} lives 5 minutes to {} days{why}", longest / (24 * 60))));
@@ -1488,7 +1496,7 @@ impl Secrets {
         let urls = ca_urls(&self.public_api, id, ca.generation);
         let (params, names) = match subject {
             Subject::Names(names) => (leaf(ca.end, &names, minutes, urls)?, names),
-            Subject::Device(identifier) => (device_leaf(ca.end, identifier, minutes, urls), vec![format!("permanent-identifier:{identifier}")]),
+            Subject::Device(identifier, _) => (device_leaf(ca.end, identifier, minutes, urls), vec![format!("permanent-identifier:{identifier}")]),
         };
         let not_after = (params.not_after.unix_timestamp_nanos() / 1_000_000) as i64;
         let serial = hex(&serial_of(&params));
@@ -1626,7 +1634,8 @@ impl Secrets {
 /// device's attested permanent identifier.
 enum Subject<'a> {
     Names(Vec<String>),
-    Device(&'a str),
+    /// A device, and when its certificate ends at the latest (ms).
+    Device(&'a str, Option<i64>),
 }
 
 /// 2027-03-31 from unix ms.

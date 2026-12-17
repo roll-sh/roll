@@ -958,6 +958,8 @@ impl Secrets {
         // orders came from (counted per hour), and the device a certificate went to through the
         // CA's inventory (revoked when it's taken off).
         db.add_column("acme_accounts", "ip", "TEXT")?;
+        // When an account without a binding last made an order: one that never did goes after a day.
+        db.add_column("acme_accounts", "ordered_at", "INTEGER")?;
         db.add_column("acme_orders", "ip", "TEXT")?;
         db.add_column("acme_certs", "device", "TEXT")?;
         db.ensure_schema(acme::INDEXES)?;

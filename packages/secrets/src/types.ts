@@ -323,7 +323,8 @@ export type ChangeRequest = {
 export type RevealRequestState = "open" | "approved" | "denied" | "used" | "expired";
 /** What a lasting-access approval is for: one registration that reads an environment as its maker until it's removed. Names and places, never a credential; sent back as a `lasting_approval_required` answer gave it. */
 export type Lasting = {
-  registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway";
+  /** `bootstrap` (one more machine of a workload identity) and `promote` (a copy into another environment) are made once; `backup` is the project's schedule. */
+  registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote";
   /** Which one: a sync's kind, an identity's name, a reference's reader, a gateway's name, a key, a folder. */
   name: string;
   environment: string;
@@ -332,6 +333,21 @@ export type Lasting = {
   keys?: string[];
   /** Where the values go, or what it may do. */
   to: string;
+  /** Who may log in as it: an identity's, a bootstrap token's. */
+  trust?: LastingTrust;
+  /** SHA-256 of what it holds beyond what's shown (a sync's whole target, a long name, a backup's key): bound, never shown. */
+  bound?: string;
+};
+/** Who may log in as a workload identity, as a lasting approval names it: public parts only. */
+export type LastingTrust = {
+  kind: "oidc" | "aws" | "machine";
+  issuer?: string;
+  audience?: string;
+  subject?: string;
+  claims?: Record<string, string>;
+  /** SHA-256 of the issuer keys it pins; absent: fetched from the issuer. */
+  keys?: string;
+  allowed_ips?: string[];
 };
 export type RevealRequest = {
   id: string;
@@ -718,7 +734,16 @@ export type Ca = {
 /** An ACME External Account Binding on a CA: what an account made with it may order (`names`: each takes every name under it; none: the CA's whole policy). */
 export type AcmeBinding = { id: string; label: string; names: string[] | null; expires_at: number | null; created_at: number; created_by: string; revoked_at: number | null; revoked_by: string | null; used_at: number | null; accounts: number };
 /** The device attestations a CA's ACME server takes for a device's permanent identifier (`device-attest-01`): Apple's Managed Device Attestation, Android's Key Attestation (a TEE's or StrongBox's; `require_strongbox`: StrongBox only). `no_binding`: accounts without an External Account Binding (Apple's MDM ACME payload sends none), which order only devices on the CA's inventory; only with `apple` or `android`. All off by default. */
-export type DeviceAttest = { apple: boolean; android: boolean; require_strongbox: boolean; no_binding: boolean };
+export type DeviceAttest = {
+  apple: boolean;
+  android: boolean;
+  require_strongbox: boolean;
+  no_binding: boolean;
+  /** Android keys of these apps only (`attestationApplicationId`'s package names); absent: any app's. */
+  android_packages?: string[];
+  /** Android keys of apps signed by these only (SHA-256 of a signing certificate, hex); absent: any signer's. */
+  android_signers?: string[];
+};
 /** A CA's ACME directory, whether its bindings' names are pre-authorized (no challenge), the challenges it validates for names, the device attestations it takes, and its bindings (`GET …/cas/{id}/acme`). */
 export type AcmeSettings = { directory: string; pre_authorize: boolean; challenges: ("http-01" | "dns-01" | "tls-alpn-01")[]; device_attest: DeviceAttest; devices: number; bindings: AcmeBinding[] };
 /** A device on a CA's ACME inventory: its permanent identifier (a serial number, UDID or IMEI, kept upper-case), which an account without a binding may order until `expires_at` (ms; null: until it's removed). */

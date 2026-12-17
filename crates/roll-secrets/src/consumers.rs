@@ -337,8 +337,10 @@ impl Secrets {
         // Read with the caller's rights, never as a runtime (so a sensitive key is refused unless
         // it's opted in for this use and the value goes only to `to`: `consumer_entry`), and named
         // for the resource (with a `:`, so no person's own overrides are read: `Caller::personal`).
+        // It's the caller's own request: their step-up and approved reveals still ask, and the
+        // value uses a look approval as any reveal does.
         let by = caller.made_by().to_string();
-        let mut reader = caller.clone().not_runtime().acting_as(format!("{} for {by}", resource.consumer()));
+        let mut reader = caller.clone().not_runtime().shown_as(format!("{} for {by}", resource.consumer()));
         reader.maker = Some(by);
         let resource = &ResourceRef { placeholders: false, ..resource.clone() };
         self.resolve_one(&project, &r.env, &r.path, &r.key, &reader, resource.untrusted, resource, Some(crate::read::Once { by: caller, use_id, opt_in: &opt_in, purpose, to }))
