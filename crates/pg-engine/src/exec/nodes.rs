@@ -3319,7 +3319,8 @@ impl ProjectNode {
             let n = Narrow { cols, width: need.len() };
             let mapped = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>();
             // (Not when they read every column of the input's rows: nothing to leave out. Where
-            // the input doesn't say how many it has, every column up to their last.)
+            // the input doesn't say how many it has, every column up to their last. An input that
+            // says no goes on to the arms below, as one never asked.)
             if (n.cols.len() < need.len() || self.input.row_width().is_some_and(|w| n.cols.len() < w))
                 && !by_chunks
                 && let Some(mapped) = &mapped
