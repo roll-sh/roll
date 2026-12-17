@@ -8,7 +8,7 @@ import { repoHead } from "@/lib/code-meta";
 import { reviewHeadline } from "@/lib/review";
 import { CHANGES_PAGE } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
-import { namesViewer } from "@/lib/list-query";
+import { namesViewer } from "@/lib/change-query";
 import { useViewer } from "@/lib/viewer";
 
 const FILTERS = [
@@ -27,7 +27,7 @@ const QUICK = [
 export const Route = createFileRoute("/$owner/$repo/changes/")({
   // Each tab asks the server for its own states (an older open one was missing past the newest 200).
   // A page is `before` the last one's number; `q` is GitHub's search box (title words and
-  // qualifiers, lib/list-query.ts).
+  // qualifiers, lib/change-query.ts).
   loaderDeps: ({ search }) => {
     const s = search as { state?: string; before?: string | number; q?: string };
     const before = Number(s.before);

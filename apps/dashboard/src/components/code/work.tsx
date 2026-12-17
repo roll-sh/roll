@@ -1,7 +1,7 @@
 import { Bot, ExternalLink, FileText, GitPullRequest, Plus, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { FIND_FROM } from "@/lib/find";
-import { parseWorkQuery, workMatches } from "@/lib/list-query";
+import { parseWorkQuery, workMatches } from "@/lib/change-query";
 import { useViewer } from "@/lib/viewer";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { namesViewer, parseChangeQuery, parseWorkQuery, workMatches } from "./list-query";
+import { namesViewer, parseChangeQuery, parseWorkQuery, workMatches } from "./change-query";
 
 describe("parseChangeQuery", () => {
   it("reads GitHub's qualifiers and leaves the rest to the title", () => {

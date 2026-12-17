@@ -10,7 +10,7 @@ import { filterQuery, type CommitFilter } from "./commit-filter";
 import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { topRepos } from "./owner-page";
 import type { ReleasesApi } from "./releases-api";
-import { parseChangeQuery, parseWorkQuery } from "./list-query";
+import { parseChangeQuery, parseWorkQuery } from "./change-query";
 
 /** The current time in Unix seconds. */
 export const nowSeconds = () => Date.now() / 1000;
@@ -310,7 +310,7 @@ export const CHANGES_PAGE = 200;
 
 /** A tab's pull requests, a page at a time, asked of the server by state (the newest 200 of every
  *  state, filtered here, left an older open one out of Open) and by the search box (`q`: title
- *  words and GitHub's qualifiers, `list-query.ts`). `capped`: there may be more, the next page
+ *  words and GitHub's qualifiers, `change-query.ts`). `capped`: there may be more, the next page
  *  is `before` the last one's number. */
 export async function readChanges(code: CodeApi, repo: string, tab: ChangeTab = "open", page: { before?: number; q?: string } = {}) {
   const changes = (await orNull(code.changes(repo, TAB_STATES[tab], { before: page.before, ...parseChangeQuery(page.q) }))) ?? [];

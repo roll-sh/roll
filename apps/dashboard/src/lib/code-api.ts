@@ -11,7 +11,7 @@ import { ApiError, codeCall } from "./code-call";
 import { ROLL_API } from "./roll-api";
 import type { WorkPerson } from "./bots-api";
 import { streamSse } from "./sse";
-import type { ChangeQuery, WorkQuery } from "./list-query";
+import type { ChangeQuery, WorkQuery } from "./change-query";
 
 // ── owners and names ──
 

@@ -12,7 +12,7 @@ import { canChange, useViewer } from "@/lib/viewer";
 import { lazy, Suspense } from "react";
 import { input } from "@/components/ui";
 import { Markdown } from "@/components/code/markdown";
-import { namesViewer } from "@/lib/list-query";
+import { namesViewer } from "@/lib/change-query";
 
 // The server filters each tab (`readWork`); these are its names.
 const FILTERS = [
@@ -33,7 +33,7 @@ const stateLabel: Record<WorkItem["state"], string> = {
 /** Work items (≈ issues): what agents pull, who holds what, and what it became. */
 export const Route = createFileRoute("/$owner/$repo/work/")({
   // Each tab asks the server for its own states, a page `before` the last one's number, and `q`
-  // is GitHub's search box (title words and qualifiers, lib/list-query.ts).
+  // is GitHub's search box (title words and qualifiers, lib/change-query.ts).
   loaderDeps: ({ search }) => {
     const s = search as { state?: string; before?: string | number; q?: string };
     const before = Number(s.before);

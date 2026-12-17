@@ -2982,7 +2982,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - `GET …/changes` takes `author`, `label`, `review_requested` and `draft` (any case; `@me` is the
   caller, a bot's token as its bot); `list_changes` passes them through.
 - The list's search box reads GitHub's qualifiers (`author:ana label:"needs review"
-  review-requested:@me is:draft`, `-is:draft`; `lib/list-query.ts`); words left search titles.
+  review-requested:@me is:draft`, `-is:draft`; `lib/change-query.ts`); words left search titles.
   "Review requested" and "Yours" sit beside it for someone signed in. A search naming `@me`
   loads in the browser as the viewer (the server reads public repos anonymously).
 
@@ -2993,7 +2993,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   shares the name checks (`name_filter`, `person_filter`).
 - The issue list's box reads `author:`, `assignee:`, `no:assignee` and `label:`; a label chip
   links to its filter. The writer's board reads the same qualifiers on the issues it already has
-  (`workMatches`). The parser is `lib/list-query.ts`, both lists'.
+  (`workMatches`). The parser is `lib/change-query.ts`, both lists'.
 
 ## Next
 
