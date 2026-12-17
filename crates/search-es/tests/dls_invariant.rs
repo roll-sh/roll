@@ -169,6 +169,7 @@ fn everywhere_paths() -> Vec<(Path, Option<(&'static str, &'static str)>)> {
         (path("a stored script", "PUT", "/_scripts/inv-script", r#"{"script":{"lang":"painless","source":"doc['flag'].value == 'no'"}}"#), None),
         (path("a synonym set", "PUT", "/_synonyms/inv-syn", r#"{"synonyms_set":[{"id":"s1","synonyms":"open, secret"}]}"#), None),
         (path("a query ruleset", "PUT", "/_query_rules/inv-rules", r#"{"rules":[{"rule_id":"r1","type":"pinned","criteria":[{"type":"always"}],"actions":{"ids":["b"]}}]}"#), None),
+        (path("a GeoIP database", "PUT", "/_ingest/ip_location/database/inv-geo", r#"{"name":"GeoIP2-City","maxmind":{"account_id":"1234"}}"#), None),
         (path("a cluster setting", "PUT", "/_cluster/settings", r#"{"persistent":{"search.default_search_timeout":"30s"}}"#), Some(("/_cluster/settings", r#"{"persistent":{"search.default_search_timeout":null}}"#))),
     ]
 }
