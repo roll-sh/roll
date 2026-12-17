@@ -575,7 +575,7 @@ pub async fn sync(v: &Values, sink: &mut Sink<'_>, full: bool, cursor: &Value, e
     for t in &tables {
         let key = format!("{schema}.{}", t.name);
         let since = if full { None } else { next.get(&key).and_then(Value::as_str).map(str::to_string) };
-        let read = Read { database: &database, schema: &schema, table: t, col: incremental_col.as_deref(), since: since.as_deref(), fetch, ts: &ts, naming: Naming::Elastic };
+        let read = Read { database: &database, schema: &schema, table: t, col: incremental_col.as_deref(), since: since.as_deref(), fetch, ts: &ts, naming: Naming::Elastic, progress: None };
         if let Some(max) = read_table(&mut conn, sink, &read).await? {
             next.insert(key, max.into());
         }
@@ -644,7 +644,8 @@ async fn column_types(conn: &Conn, sink: &Sink<'_>, from: &str, names: &[String]
 /// Syncs one linked source (`roll_postgres`) connected as `target`: its rows in key order, each
 /// a document of its columns as they're named, `_id` its key's values joined by `_`. The new
 /// cursor (`{"source": value}`: the incremental column's maximum in the last snapshot).
-pub async fn sync_linked(target: &Target, src: &Source, sink: &mut Sink<'_>, full: bool, cursor: &Value) -> Result<Value, Stop> {
+/// `progress` hears the documents indexed so far after each page.
+pub async fn sync_linked(target: &Target, src: &Source, sink: &mut Sink<'_>, full: bool, cursor: &Value, progress: &(dyn Fn(u64) + Sync)) -> Result<Value, Stop> {
     let mut conn = tokio::select! {
         c = connect(target) => c?,
         s = sink.stopped() => return Err(s),
@@ -688,7 +689,7 @@ pub async fn sync_linked(target: &Target, src: &Source, sink: &mut Sink<'_>, ful
     let since = if full { None } else { cursor.get("source").and_then(Value::as_str).map(str::to_string) };
     let ts = super::now_nanos_string();
     let fetch = src.fetch.clamp(1, PAGE_DOCS);
-    let read = Read { database: &target.database, schema: &src.schema, table: &table, col: src.incremental.as_deref(), since: since.as_deref(), fetch, ts: &ts, naming: Naming::Plain };
+    let read = Read { database: &target.database, schema: &src.schema, table: &table, col: src.incremental.as_deref(), since: since.as_deref(), fetch, ts: &ts, naming: Naming::Plain, progress: Some(progress) };
     let max = read_table(&mut conn, sink, &read).await?;
     conn.window.report(sink);
     // Nothing new read: the cursor stays where it was.
@@ -709,6 +710,8 @@ struct Read<'a> {
     fetch: usize,
     ts: &'a str,
     naming: Naming,
+    /// Hears the documents indexed so far after each page.
+    progress: Option<&'a (dyn Fn(u64) + Sync)>,
 }
 
 /// A page's query: at most `n` rows after `after` (the last key's values as text), cut by the
@@ -832,6 +835,9 @@ async fn read_table(conn: &mut Conn, sink: &mut Sink<'_>, r: &Read<'_>) -> Resul
             break;
         }
         sink.send(page).await?;
+        if let Some(p) = r.progress {
+            p(sink.counters.indexed);
+        }
     }
     window.open(CATALOG_WINDOW);
     wait(sink, &window, &label, tx.commit()).await?;

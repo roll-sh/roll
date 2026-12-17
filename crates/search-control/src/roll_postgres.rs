@@ -17,19 +17,30 @@
 //! The routes beside it list the cluster's linked connectors, show one with its last job, pause
 //! and resume its schedules, and delete it.
 //!
+//! **Live state.** Each link's state (`copying` with its count so far, `syncing`, `synced`,
+//! `lagging`, `paused`, `failed` with why; `search_es::…::roll_postgres::state_name`) is on the
+//! cluster's status (`GET /v1/search/clusters/{id}`, `status.connectors`): from the cluster's own
+//! documents while it's loaded, and from what its syncs last reported here while it sleeps. Every
+//! change is a [`ConnectorEvent`] on [`Control::connector_events`] (and a log line), which a live
+//! feed carries; a link that falls behind its schedule turns `lagging` on the next background
+//! pass ([`Control::sweep_postgres_lag`]).
+//!
 //! rolld installs roll Postgres ([`crate::Control::set_postgres`]); without it a link is refused
-//! and a connector's sync fails.
+//! and a connector's sync fails. Its source side ([`Databases`], search-es's `RollPostgres`) is
+//! all roll Postgres' existing interface: its catalog, its own SQL (`SqlAs::Internal`) and its
+//! connection strings, so another engine can stand behind the same trait.
 
 use crate::control::{Control, ControlError, Result};
 use async_trait::async_trait;
 use roll_crypto::sha2::{Digest, Sha256};
 use search_es::EsRequest;
-use search_es::xpack::entsearch::sync::roll_postgres::{LINK_HEADER, Link, RollPostgres, SERVICE, shown};
+use search_es::xpack::entsearch::sync::roll_postgres::{LINK_HEADER, Link, Phase, Report, RollPostgres, SERVICE, shown, state_name};
 /// What rolld returns (its crate doesn't name search-es).
 pub use search_es::xpack::entsearch::sync::roll_postgres::Login;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const OFF: &str = "roll Postgres isn't available on this node";
 /// A new link's schedules: incremental every 15 minutes (a sync wakes the database's compute,
@@ -64,10 +75,124 @@ pub trait Databases: Send + Sync {
     async fn revoke(&self, project: &str, branch: &str, role: &str) -> std::result::Result<(), String>;
 }
 
-/// The node's roll Postgres: rolld's, once it installs it.
-#[derive(Default)]
+/// A change in what a link is doing ([`Control::connector_events`]): `kind` is always
+/// `search.connector.state`. Never a credential or a row.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ConnectorEvent {
+    pub kind: &'static str,
+    /// The cluster's id.
+    pub cluster: String,
+    pub connector: String,
+    pub service: &'static str,
+    pub state: &'static str,
+    /// The state before (`None`: the first this node heard of it).
+    pub previous: Option<&'static str>,
+    /// Documents indexed: so far while copying or syncing, else by the last sync.
+    pub indexed: Option<u64>,
+    /// Why it failed.
+    pub error: Option<String>,
+    /// When a sync last completed (Unix ms).
+    pub last_synced: Option<i64>,
+    pub at: i64,
+}
+
+/// What a link last reported here.
+#[derive(Clone, Debug, Default)]
+struct Live {
+    running: bool,
+    synced_before: bool,
+    failed: Option<String>,
+    paused: bool,
+    indexed: Option<u64>,
+    last_synced: Option<i64>,
+    every_ms: Option<i64>,
+    state: Option<&'static str>,
+    /// When progress was last sent as an event.
+    told_at: i64,
+}
+
+impl Live {
+    fn state(&self, now: i64) -> &'static str {
+        state_name(self.paused, self.running, self.synced_before, self.failed.is_some(), self.last_synced, self.every_ms, now)
+    }
+}
+
+/// The least time between two progress events of one running sync.
+const PROGRESS_EVERY_MS: i64 = 2_000;
+
+/// The node's roll Postgres: rolld's, once it installs it; and what its links last reported.
 pub(crate) struct Hub {
     inner: OnceLock<Arc<dyn Databases>>,
+    live: Mutex<HashMap<(String, String), Live>>,
+    events: tokio::sync::broadcast::Sender<ConnectorEvent>,
+}
+
+impl Default for Hub {
+    fn default() -> Hub {
+        Hub { inner: OnceLock::new(), live: Mutex::default(), events: tokio::sync::broadcast::channel(256).0 }
+    }
+}
+
+impl Hub {
+    /// Updates link `(cluster, connector)` with `f` and tells of a new state, or of progress at
+    /// most every [`PROGRESS_EVERY_MS`].
+    fn update(&self, cluster: &str, connector: &str, f: impl FnOnce(&mut Live)) {
+        let now = crate::meter::now_ms();
+        let event = {
+            let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+            let l = live.entry((cluster.to_string(), connector.to_string())).or_default();
+            let (before, counted) = (l.state, l.indexed);
+            f(l);
+            let state = l.state(now);
+            let moved = before != Some(state);
+            let progressed = matches!(state, "copying" | "syncing") && counted != l.indexed && now - l.told_at >= PROGRESS_EVERY_MS;
+            l.state = Some(state);
+            if !moved && !progressed {
+                None
+            } else {
+                l.told_at = now;
+                Some(ConnectorEvent {
+                    kind: "search.connector.state",
+                    cluster: cluster.to_string(),
+                    connector: connector.to_string(),
+                    service: SERVICE,
+                    state,
+                    previous: before,
+                    indexed: l.indexed,
+                    error: l.failed.clone().filter(|_| state == "failed"),
+                    last_synced: l.last_synced,
+                    at: now,
+                })
+            }
+        };
+        if let Some(e) = event {
+            if e.previous != Some(e.state) {
+                tracing::info!(cluster = e.cluster, connector = e.connector, state = e.state, previous = e.previous, indexed = e.indexed, "a roll Postgres search link's state changed");
+            }
+            let _ = self.events.send(e);
+        }
+    }
+
+    /// Link `(cluster, connector)`'s state as last reported here: `{connector, state, indexed,
+    /// error, last_synced, every_ms}` for each.
+    fn reported(&self, cluster: &str) -> Vec<Value> {
+        let now = crate::meter::now_ms();
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out: Vec<Value> = live
+            .iter()
+            .filter(|((c, _), _)| c == cluster)
+            .map(|((_, id), l)| {
+                let state = l.state(now);
+                json!({ "connector": id, "state": state, "indexed": l.indexed, "error": l.failed.clone().filter(|_| state == "failed"), "last_synced": l.last_synced, "every_ms": l.every_ms })
+            })
+            .collect();
+        out.sort_by(|a, b| a["connector"].as_str().cmp(&b["connector"].as_str()));
+        out
+    }
+
+    fn forget(&self, cluster: &str, connector: &str) {
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&(cluster.to_string(), connector.to_string()));
+    }
 }
 
 impl Hub {
@@ -88,6 +213,28 @@ impl RollPostgres for Hub {
         }
         db.login(&link.project, &link.branch, &link.role).await
     }
+
+    fn report(&self, r: Report) {
+        let now = crate::meter::now_ms();
+        self.update(&r.cluster, &r.connector, |l| {
+            l.every_ms = r.every_ms;
+            l.synced_before = l.synced_before || r.synced_before;
+            l.paused = false;
+            match r.phase {
+                Phase::Running { indexed, .. } => {
+                    l.running = true;
+                    l.indexed = Some(indexed);
+                }
+                Phase::Synced { indexed } => {
+                    (l.running, l.failed, l.synced_before) = (false, None, true);
+                    l.indexed = Some(indexed);
+                    l.last_synced = Some(now);
+                }
+                Phase::Failed(why) => (l.running, l.failed) = (false, Some(why)),
+                Phase::Canceled | Phase::Suspended => l.running = false,
+            }
+        });
+    }
 }
 
 /// The role roll makes for connector `connector` of cluster `cluster` (its catalog id):
@@ -101,6 +248,64 @@ pub fn role_for(cluster: &str, connector: &str) -> String {
 /// Whether `role` is a name [`role_for`] makes: no other role is ever altered or dropped.
 pub fn valid_role(role: &str) -> bool {
     role.strip_prefix("roll_srch_").is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// What marks a role roll made for a connector ([`reader_sql`]): its comment. Only a role with it,
+/// and nothing past reading, is ever given a password or dropped on a link's word.
+pub const READER_MARK: &str = "roll:search-reader";
+
+/// Raises unless the role in `r` is a reader roll made: marked, with no attribute and no
+/// membership but `pg_read_all_data`.
+const READER_CHECK: &str = "IF pg_catalog.shobj_description(r.oid, 'pg_authid') IS DISTINCT FROM 'roll:search-reader' \
+     OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls \
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles g ON g.oid = m.roleid WHERE m.member = r.oid AND g.rolname <> 'pg_read_all_data') THEN \
+       RAISE EXCEPTION 'the role % is not a reader roll made', r.rolname USING ERRCODE = 'insufficient_privilege'; \
+     END IF;";
+
+/// The SQL that makes connector role `role` ([`valid_role`]), again if it's there, as roll's own
+/// SQL on the branch (rolld: pg-control's `SqlAs::Internal`, catalog names only, no trigger of the
+/// owner's fires): it reads every table (`pg_read_all_data`), can't write (no write grant, and its
+/// sessions' transactions are read-only), opens at most two sessions, and is marked
+/// [`READER_MARK`]. With `login` (a SCRAM verifier, and when it stops working) it may sign in until
+/// then; without, it can't. A role of that name that isn't such a reader is refused, never changed.
+/// Plain Postgres (14 and later): nothing of an engine's own.
+pub fn reader_sql(role: &str, login: Option<(&str, &str)>) -> String {
+    debug_assert!(valid_role(role));
+    let login = match login {
+        Some((verifier, until)) => format!("EXECUTE pg_catalog.format('ALTER ROLE {role} LOGIN PASSWORD %L VALID UNTIL %L', '{}', '{}');", verifier.replace('\'', "''"), until.replace('\'', "''")),
+        None => format!("EXECUTE 'ALTER ROLE {role} NOLOGIN PASSWORD NULL';"),
+    };
+    format!(
+        "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; BEGIN \
+           SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname = '{role}'; \
+           IF NOT FOUND THEN \
+             EXECUTE 'CREATE ROLE {role} NOLOGIN CONNECTION LIMIT 2'; \
+             EXECUTE 'COMMENT ON ROLE {role} IS ''{READER_MARK}'''; \
+             SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname = '{role}'; \
+           END IF; \
+           {READER_CHECK} \
+           EXECUTE 'ALTER ROLE {role} INHERIT CONNECTION LIMIT 2'; \
+           EXECUTE 'GRANT pg_read_all_data TO {role}'; \
+           EXECUTE 'ALTER ROLE {role} SET default_transaction_read_only = on'; \
+           {login} \
+         END $roll_reader$;"
+    )
+}
+
+/// The SQL that ends connector role `role`'s sessions and drops it; one that isn't there is done.
+/// A role of that name that isn't a reader roll made is refused, never dropped.
+pub fn drop_reader_sql(role: &str) -> String {
+    debug_assert!(valid_role(role));
+    format!(
+        "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; BEGIN \
+           SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname = '{role}'; \
+           IF NOT FOUND THEN RETURN; END IF; \
+           {READER_CHECK} \
+           PERFORM pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = '{role}'; \
+           EXECUTE 'DROP OWNED BY {role}'; \
+           EXECUTE 'DROP ROLE {role}'; \
+         END $roll_reader$;"
+    )
 }
 
 /// A key: one column, or several (`["a", "b"]` or `"a,b"`).
@@ -243,6 +448,35 @@ fn summary(c: &Value) -> Value {
 }
 
 impl Control {
+    /// Every change in what a `roll_postgres` link is doing, as this node hears of it.
+    pub fn connector_events(&self) -> tokio::sync::broadcast::Receiver<ConnectorEvent> {
+        self.postgres.events.subscribe()
+    }
+
+    /// The cluster's `roll_postgres` links and what each is doing (its status' `connectors`): from
+    /// its documents while it's loaded here, else as its syncs last reported here.
+    pub(crate) fn postgres_states(&self, c: &crate::store::SearchCluster) -> Vec<Value> {
+        match self.node.get_loaded(&c.name) {
+            Some(l) => {
+                let st = l.cluster.state();
+                search_es::xpack::entsearch::sync::roll_postgres::states(&st, crate::meter::now_ms())
+                    .into_iter()
+                    .filter_map(|v| serde_json::from_str(&v.to_json()).ok())
+                    .collect()
+            }
+            None => self.postgres.reported(&c.id),
+        }
+    }
+
+    /// Links whose syncs fell behind their schedule turn `lagging` (with an event): asked on the
+    /// background pass, since no sync reports what doesn't happen.
+    pub(crate) fn sweep_postgres_lag(&self) {
+        let keys: Vec<(String, String)> = self.postgres.live.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
+        for (cluster, connector) in keys {
+            self.postgres.update(&cluster, &connector, |_| {});
+        }
+    }
+
     /// Installs roll Postgres (rolld's), once.
     pub fn set_postgres(&self, db: Arc<dyn Databases>) {
         let _ = self.postgres.inner.set(db);
@@ -381,6 +615,10 @@ impl Control {
         });
         let mut out = summary(&v);
         out["last_job"] = job.unwrap_or(Value::Null);
+        if let Some(s) = self.postgres_states(&c).into_iter().find(|s| s["connector"] == cid) {
+            out["state"] = s["state"].clone();
+            out["indexed"] = s["indexed"].clone();
+        }
         Ok(out)
     }
 
@@ -397,6 +635,10 @@ impl Control {
         if resp.status >= 300 {
             return Err(refused(resp.status, &resp.body));
         }
+        self.postgres.update(&c.id, cid, |l| {
+            l.paused = paused;
+            l.running = false;
+        });
         if paused {
             for status in ["pending", "in_progress", "suspended"] {
                 let jobs = self.call_as_roll(&c, EsRequest::new("GET", &format!("/_connector/_sync_job?connector_id={cid}&status={status}&size=100")), true).await;
@@ -425,6 +667,7 @@ impl Control {
         if resp.status >= 300 {
             return Err(refused(resp.status, &resp.body));
         }
+        self.postgres.forget(&c.id, cid);
         // The role is named by the cluster and the connector, on the database the connector
         // shows; a role that isn't there (re-aimed, or its project gone) has nothing to drop.
         let (project, branch) = (config_value(&v, "project"), config_value(&v, "branch"));

@@ -1330,6 +1330,7 @@ impl Control {
                 }
                 c.wake_for_suggestions().await;
                 c.wake_for_streams().await;
+                c.sweep_postgres_lag();
             }
         });
     }
@@ -3091,6 +3092,16 @@ impl Control {
     /// asks its owner (`crate::cluster::on_owner`); a list shows a cluster loaded on another
     /// live node as `loaded` there (`node`), from the catalog (no lease read per cluster).
     pub async fn status(&self, c: &SearchCluster) -> Value {
+        let mut v = self.status_of(c).await;
+        // What its roll Postgres links are doing, live (`crate::roll_postgres`).
+        let links = self.postgres_states(c);
+        if !links.is_empty() {
+            v["connectors"] = Value::Array(links);
+        }
+        v
+    }
+
+    async fn status_of(&self, c: &SearchCluster) -> Value {
         match self.node.get_loaded(&c.name) {
             Some(l) => {
                 let st = l.cluster.state();

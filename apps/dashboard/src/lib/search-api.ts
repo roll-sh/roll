@@ -105,6 +105,8 @@ export interface SearchStatus {
   cluster_uuid?: string;
   /** Asleep: when a background job (a watch, a transform, ILM, a rollup) wakes it (unix s). */
   wakes_at?: number;
+  /** Its roll Postgres links and what each is doing, live (absent without any). */
+  connectors?: ConnectorLiveState[];
 }
 
 export interface SearchSettings {
@@ -496,6 +498,19 @@ export interface PostgresLinkSpec {
   full_interval?: string;
 }
 
+/** What a roll Postgres link is doing (docs/search/architecture.md, "roll Postgres", "Live state"). */
+export type PostgresLinkState = "copying" | "syncing" | "synced" | "lagging" | "paused" | "failed" | "pending";
+
+/** A link's live state on its cluster's status (`status.connectors`), and in a `search.connector.state` event. */
+export interface ConnectorLiveState {
+  connector: string;
+  state: PostgresLinkState;
+  indexed: number | null;
+  error: string | null;
+  last_synced: number | null;
+  every_ms: number | null;
+}
+
 /** A connector fed from roll Postgres, as `…/connectors/roll-postgres` answers it. */
 export interface PostgresLink {
   id: string;
@@ -516,6 +531,9 @@ export interface PostgresLink {
   last_synced: string | null;
   last_indexed_document_count: number | null;
   last_deleted_document_count: number | null;
+  /** Only on one link's answer: what it's doing now, and its count so far while it reads. */
+  state?: PostgresLinkState;
+  indexed?: number | null;
   /** Only on one link's answer: its newest job. */
   last_job?: {
     id: string;

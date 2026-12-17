@@ -929,9 +929,12 @@ pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::s
 }
 
 /// roll Postgres for roll search's `roll_postgres` connectors (docs/search/architecture.md, "roll
-/// Postgres"): pg-control in process, its own SQL (`SqlAs::Internal`) for the connector's reader
-/// role, and roll-access for whether the connector's maker may still reveal the database, asked on
-/// every sync (`search_control::roll_postgres::Databases`).
+/// Postgres"), on roll Postgres' existing interface only: its catalog (projects, branches, their
+/// primary endpoints), its own SQL in process (`SqlAs::Internal`: catalog names only, no trigger of
+/// the owner's fires, checked to be the superuser) for the connector's reader role
+/// (`search_control::roll_postgres::reader_sql`), and its connection strings. roll-access says
+/// whether the connector's maker may still reveal the database, on every sync
+/// (`search_control::roll_postgres::Databases`).
 pub struct PostgresForSearch {
     pub control: Arc<pg_control::Control>,
     pub access: Arc<roll_access::Access>,
@@ -940,6 +943,20 @@ pub struct PostgresForSearch {
 /// The longest a reader's password works: a sync's longest (`roll.connectors.max_sync_duration`,
 /// 6 hours by default) and some slack.
 const READER_LOGIN_S: i64 = 6 * 3600 + 600;
+
+impl PostgresForSearch {
+    /// The project and the primary endpoint of its branch `branch` (by name or id), when `role` is
+    /// one roll makes for a connector.
+    fn endpoint(&self, project: &str, branch: &str, role: &str) -> Result<Option<(pg_control::store::Project, pg_control::store::Endpoint)>, String> {
+        if !search_control::roll_postgres::valid_role(role) {
+            return Err("a role roll doesn't make for a connector".into());
+        }
+        let c = &self.control;
+        let Some(p) = c.store.project(project).map_err(|e| e.to_string())? else { return Ok(None) };
+        let Ok(b) = c.branch_in(&p.id, branch) else { return Ok(None) };
+        Ok(c.store.endpoint_for_branch(&b.id).map_err(|e| e.to_string())?.map(|ep| (p, ep)))
+    }
+}
 
 #[async_trait::async_trait]
 impl search_control::roll_postgres::Databases for PostgresForSearch {
@@ -976,28 +993,28 @@ impl search_control::roll_postgres::Databases for PostgresForSearch {
     }
 
     async fn issue(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {
-        if !search_control::roll_postgres::valid_role(role) {
-            return Err("a role roll doesn't make".into());
-        }
-        self.control.make_reader(project, branch, role).await.map_err(|e| format!("making the connector's role failed: {e}"))
+        let (_, ep) = self.endpoint(project, branch, role)?.ok_or("the database's branch is gone")?;
+        let sql = search_control::roll_postgres::reader_sql(role, None);
+        self.control.query(&ep.id, &sql, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| format!("making the connector's role failed: {e}"))
     }
 
     async fn login(&self, project: &str, branch: &str, role: &str) -> Result<search_control::roll_postgres::Login, String> {
-        if !search_control::roll_postgres::valid_role(role) {
-            return Err("a role roll doesn't make".into());
-        }
-        let uri = self.control.reader_login(project, branch, role, READER_LOGIN_S).await.map_err(|e| format!("signing the connector's role in failed: {e}"))?;
-        // Parsed here, never logged or put in an error: it holds the password.
-        let u = url::Url::parse(&uri).map_err(|_| "roll Postgres' connection string doesn't parse".to_string())?;
+        let (p, ep) = self.endpoint(project, branch, role)?.ok_or("the database's branch is gone")?;
+        let password: String = roll_crypto::random_array::<24>().iter().map(|b| format!("{b:02x}")).collect();
+        let until = (chrono::Utc::now() + chrono::Duration::seconds(READER_LOGIN_S)).to_rfc3339();
+        // Its SCRAM verifier only, on a session whose statements aren't tracked or logged.
+        let sql = search_control::roll_postgres::reader_sql(role, Some((&pg_control::roles::scram_verifier(&password), &until)));
+        self.control.query_internal_after(&ep.id, pg_control::roles::QUIET, &sql).await.map_err(|e| format!("signing the connector's role in failed: {e}"))?;
+        // Where the endpoint is, as roll Postgres writes it for clients (through its proxy).
+        let u = url::Url::parse(&self.control.connection_uri(&p, &ep.id)).map_err(|_| "roll Postgres' connection string doesn't parse".to_string())?;
         let host = u.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
         let port = u.port().unwrap_or(5432);
         let addr = tokio::net::lookup_host((host.as_str(), port)).await.ok().and_then(|mut a| a.next()).ok_or_else(|| format!("roll Postgres' host {host} doesn't resolve"))?;
         let query = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
-        let password = urlencoding::decode(u.password().unwrap_or_default()).map(|p| p.into_owned()).unwrap_or_default();
         Ok(search_control::roll_postgres::Login {
             host,
             addr,
-            user: u.username().to_string(),
+            user: role.to_string(),
             password,
             database: u.path().trim_start_matches('/').to_string(),
             options: query("options").unwrap_or_default(),
@@ -1006,9 +1023,9 @@ impl search_control::roll_postgres::Databases for PostgresForSearch {
     }
 
     async fn revoke(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {
-        if !search_control::roll_postgres::valid_role(role) {
-            return Err("a role roll doesn't make".into());
-        }
-        self.control.drop_reader(project, branch, role).await.map_err(|e| format!("dropping the connector's role failed: {e}"))
+        // A project or branch that's gone took the role with it.
+        let Some((_, ep)) = self.endpoint(project, branch, role)? else { return Ok(()) };
+        let sql = search_control::roll_postgres::drop_reader_sql(role);
+        self.control.query(&ep.id, &sql, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| format!("dropping the connector's role failed: {e}"))
     }
 }

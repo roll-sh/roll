@@ -17,6 +17,12 @@
 //!   of its columns as named, `_id` its key's values joined by `_`. Incremental syncs read rows
 //!   whose `incremental_column` is at or after the last sync's maximum; full syncs read every row
 //!   and delete what they didn't see.
+//! - **Live state.** A sync reports what it's doing as it goes ([`RollPostgres::report`]: copying
+//!   or syncing with its count so far, then synced or failed with why), and [`states`] reads the
+//!   same from a loaded cluster's documents ([`state_name`] decides both, `lagging` included), so
+//!   the cluster's status and roll's events say it live.
+//! - **The source** is behind [`RollPostgres`]: a login and a reader for one sync. Another
+//!   engine serving roll Postgres implements it the same way.
 
 use super::postgres::{Source, Target, sync_linked};
 use super::{Sink, Stop};
@@ -99,12 +105,105 @@ pub struct Login {
     pub tls: bool,
 }
 
-/// roll Postgres as the node reaches it (rolld's, in process).
+/// What a sync of a link is doing, as it reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Reading, `full` or not, with the documents indexed so far.
+    Running { full: bool, indexed: u64 },
+    /// Done: every row it read is indexed.
+    Synced { indexed: u64 },
+    /// Stopped with why (never a credential).
+    Failed(String),
+    /// Canceled (paused, or by `_cancel`).
+    Canceled,
+    /// Its cluster unloaded mid-sync: the next owner runs it again.
+    Suspended,
+}
+
+/// One report of a sync ([`RollPostgres::report`]).
+#[derive(Clone, Debug)]
+pub struct Report {
+    /// The cluster's id in roll's catalog.
+    pub cluster: String,
+    pub connector: String,
+    pub phase: Phase,
+    /// Whether a sync of it ever completed before this one.
+    pub synced_before: bool,
+    /// The incremental schedule's period (ms), when it has one on.
+    pub every_ms: Option<i64>,
+}
+
+/// roll Postgres as the node reaches it (rolld's, in process): the connector's source side, which
+/// another engine can implement.
 #[async_trait]
 pub trait RollPostgres: Send + Sync {
     /// A login of `link.role` for one sync, once `link.maker` may still reveal the project.
     /// Never stored; its error never holds a credential.
     async fn open(&self, link: &Link) -> Result<Login, String>;
+    /// What a sync is doing now: at its start, after each page, and as it ends.
+    fn report(&self, _report: Report) {}
+}
+
+/// A link's state: `paused` (its schedules off), `copying` (its first sync is reading), `syncing`,
+/// `failed` (its last sync did), `pending` (nothing completed yet), `lagging` (no sync completed in
+/// twice its schedule's period and a minute), else `synced`.
+pub fn state_name(paused: bool, running: bool, synced_before: bool, failed: bool, last_synced: Option<i64>, every_ms: Option<i64>, now_ms: i64) -> &'static str {
+    match () {
+        _ if paused && !running => "paused",
+        _ if running && !synced_before => "copying",
+        _ if running => "syncing",
+        _ if failed => "failed",
+        _ if last_synced.is_none() => "pending",
+        _ if every_ms.is_some_and(|e| last_synced.unwrap_or(0) + 2 * e + 60_000 < now_ms) => "lagging",
+        _ => "synced",
+    }
+}
+
+/// The incremental schedule's period (ms) of connector `c`, when it's on.
+fn every_ms(c: &Value, now_ms: i64) -> Option<i64> {
+    let s = c.pointer(&["scheduling", "incremental"])?;
+    if s.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let cron = s.get("interval").and_then(Value::as_str)?;
+    let a = super::next_fire(cron, now_ms)?;
+    Some(super::next_fire(cron, a)? - a)
+}
+
+fn paused(c: &Value) -> bool {
+    ["full", "incremental"].iter().all(|k| c.pointer(&["scheduling", k, "enabled"]).and_then(Value::as_bool) != Some(true))
+}
+
+/// Every linked `roll_postgres` connector of a loaded cluster and what it's doing, from its
+/// documents (a running job's counts are as of its last heartbeat): `{connector, state, indexed,
+/// error, last_synced, every_ms}`.
+pub fn states(st: &crate::meta::ClusterState, now_ms: i64) -> Vec<Value> {
+    use crate::xpack::entsearch::connectors::{CONNECTORS, SYNC_JOBS};
+    let mut out = Vec::new();
+    for (id, c) in st.metadata.xpack.iter(CONNECTORS) {
+        if super::str_of(c, "service_type") != SERVICE || c.get("deleted") == Some(&Value::Bool(true)) || link_of(st, id).is_none() {
+            continue;
+        }
+        let running = st.metadata.xpack.iter(SYNC_JOBS).filter(|(_, j)| super::connector_of(j) == id).find(|(_, j)| matches!(super::str_of(j, "status"), "in_progress" | "canceling"));
+        let last_synced = super::instant_ms(c.get("last_synced"));
+        let failed = super::str_of(c, "last_sync_status") == "error";
+        let every = every_ms(c, now_ms);
+        let state = state_name(paused(c), running.is_some(), last_synced.is_some(), failed, last_synced, every, now_ms);
+        let indexed = match running {
+            Some((_, j)) => j.get("indexed_document_count").cloned().unwrap_or(Value::Null),
+            None => c.get("last_indexed_document_count").cloned().unwrap_or(Value::Null),
+        };
+        let error = if state == "failed" { c.get("last_sync_error").cloned().unwrap_or(Value::Null) } else { Value::Null };
+        out.push(obj! {
+            "connector" => id.clone(),
+            "state" => state,
+            "indexed" => indexed,
+            "error" => error,
+            "last_synced" => last_synced.map(Value::from).unwrap_or(Value::Null),
+            "every_ms" => every.map(Value::from).unwrap_or(Value::Null),
+        });
+    }
+    out
 }
 
 /// The node's roll Postgres ([`crate::cluster::ClusterConfig::roll_postgres`]).
@@ -166,6 +265,13 @@ pub async fn sync(cluster: &crate::cluster::Cluster, cid: &str, values: &super::
         l = pg.0.open(&link) => l.map_err(Stop::Failed)?,
         s = sink.stopped() => return Err(s),
     };
+    let (state, now) = (cluster.state(), crate::time::now_millis());
+    let c = state.metadata.xpack.get(crate::xpack::entsearch::connectors::CONNECTORS, cid).cloned().unwrap_or(Value::Null);
+    drop(state);
+    let report = |phase: Phase| {
+        pg.0.report(Report { cluster: crate::branch::cluster_id(cluster), connector: cid.to_string(), phase, synced_before: c.get("last_synced").is_some_and(|v| !v.is_null()), every_ms: every_ms(&c, now) })
+    };
+    report(Phase::Running { full, indexed: 0 });
     let secret = login.password.clone();
     let target = Target { host: login.host, addr: login.addr, user: login.user, password: Some(login.password), database: login.database, options: login.options, tls: login.tls.then_some(None) };
     let src = Source {
@@ -176,10 +282,18 @@ pub async fn sync(cluster: &crate::cluster::Cluster, cid: &str, values: &super::
         incremental: values.text("incremental_column"),
         fetch: values.int("fetch_size", 100).map_err(Stop::Failed)?.max(1) as usize,
     };
-    sync_linked(&target, &src, sink, full, cursor).await.map_err(|s| match s {
+    let progress = |indexed: u64| report(Phase::Running { full, indexed });
+    let result = sync_linked(&target, &src, sink, full, cursor, &progress).await.map_err(|s| match s {
         Stop::Failed(e) => Stop::Failed(e.replace(&secret, "[redacted]")),
         other => other,
-    })
+    });
+    report(match &result {
+        Ok(_) => Phase::Synced { indexed: sink.counters.indexed },
+        Err(Stop::Failed(e)) => Phase::Failed(super::capped(e.clone())),
+        Err(Stop::Canceled) => Phase::Canceled,
+        Err(Stop::Suspended) => Phase::Suspended,
+    });
+    result
 }
 
 #[cfg(test)]

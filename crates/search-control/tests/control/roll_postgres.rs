@@ -43,28 +43,22 @@ impl Databases for Fake {
     async fn issue(&self, _project: &str, _branch: &str, role: &str) -> Result<(), String> {
         self.issued.lock().unwrap().push(role.to_string());
         if let Some(addr) = &self.pg {
-            // As rolld's reader: reads every table, read-only sessions, no login yet.
-            superuser(addr)
-                .await
-                .batch_execute(&format!(
-                    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN CREATE ROLE {role} NOLOGIN; END IF; END $$; \
-                     GRANT pg_read_all_data TO {role}; ALTER ROLE {role} SET default_transaction_read_only = on;"
-                ))
-                .await
-                .map_err(|e| e.to_string())?;
+            // rolld's own SQL for it, as the superuser.
+            superuser(addr).await.batch_execute(&search_control::roll_postgres::reader_sql(role, None)).await.map_err(|e| e.to_string())?;
         }
         Ok(())
     }
     async fn login(&self, _project: &str, _branch: &str, role: &str) -> Result<Login, String> {
         let addr = self.pg.clone().ok_or("no Postgres here")?;
         let password = format!("pw{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        superuser(&addr).await.batch_execute(&format!("ALTER ROLE {role} LOGIN PASSWORD '{password}'")).await.map_err(|e| e.to_string())?;
+        let until = "2999-01-01 00:00:00+00";
+        superuser(&addr).await.batch_execute(&search_control::roll_postgres::reader_sql(role, Some((&password, until)))).await.map_err(|e| e.to_string())?;
         *self.last.lock().unwrap() = Some((role.to_string(), password.clone()));
         Ok(Login { host: "127.0.0.1".into(), addr: addr.parse().unwrap(), user: role.into(), password, database: SUPERUSER.2.into(), options: String::new(), tls: false })
     }
     async fn revoke(&self, _project: &str, _branch: &str, role: &str) -> Result<(), String> {
         if let Some(addr) = &self.pg {
-            superuser(addr).await.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).await.map_err(|e| e.to_string())?;
+            superuser(addr).await.batch_execute(&search_control::roll_postgres::drop_reader_sql(role)).await.map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -185,6 +179,7 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     let c = e.post("/v1/search/clusters", json!({ "name": "catalog" })).await;
     let id = c["id"].as_str().unwrap().to_string();
     let path = format!("/v1/search/clusters/{id}/connectors/roll-postgres");
+    let mut events = e.control.connector_events();
     let (code, v) = e.call(reqwest::Method::POST, &path, Some(json!({ "project": "shop", "schema": schema, "table": "products", "incremental_column": "updated_at", "id": "products" }))).await;
     assert_eq!(code, 201, "{v}");
     assert_eq!((v["index_name"].as_str(), v["paused"].as_bool(), v["table"].as_str()), (Some("content-products"), Some(false), Some("products")), "{v}");
@@ -194,6 +189,17 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     assert_eq!(e.pg_count(&id, "content-products").await, 3);
     let doc = e.pg_console(&id, "GET", "/content-products/_doc/2", None).await;
     assert_eq!((doc["_source"]["name"].as_str(), doc["_source"]["price"].as_f64()), (Some("cake"), Some(7.0)), "{doc}");
+    // Live: the first sync was told as copying, then synced; the cluster's status says synced.
+    let mut told = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if ev.connector == "products" {
+            told.push((ev.state, ev.indexed));
+        }
+    }
+    assert_eq!((told.first().map(|t| t.0), told.last().copied()), (Some("copying"), Some(("synced", Some(3)))), "{told:?}");
+    let status = e.get(&format!("/v1/search/clusters/{id}")).await;
+    let live = status["status"]["connectors"].as_array().and_then(|a| a.iter().find(|x| x["connector"] == "products").cloned()).unwrap_or_default();
+    assert_eq!((live["state"].as_str(), live["indexed"].as_i64()), (Some("synced"), Some(3)), "{status}");
 
     // The role the sync signed in as reads, and can't write, even outside a read-only transaction.
     let (role, password) = f.last.lock().unwrap().clone().unwrap();
@@ -205,6 +211,27 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     }
     drop(reader);
     assert_eq!(su.query_one(&format!("SELECT count(*) FROM {schema}.products WHERE price > 0"), &[]).await.unwrap().get::<_, i64>(0), 3);
+    // A role of a connector's kind of name that isn't a reader roll made: never taken over.
+    let other = "roll_srch_ffffffffffffffff";
+    su.batch_execute(&format!("DROP ROLE IF EXISTS {other}; CREATE ROLE {other} LOGIN PASSWORD 'mine' CREATEDB")).await.unwrap();
+    for sql in [search_control::roll_postgres::reader_sql(other, None), search_control::roll_postgres::drop_reader_sql(other)] {
+        let err = su.batch_execute(&sql).await.unwrap_err();
+        assert!(format!("{err:?}").contains("not a reader"), "{err:?}");
+    }
+    su.batch_execute(&format!("DROP ROLE {other}")).await.unwrap();
+    // A linked query calling a function that writes (the superuser's, SECURITY DEFINER): the sync's
+    // transaction is read-only, so it fails and writes nothing.
+    su.batch_execute(&format!("CREATE FUNCTION {schema}.scribble() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ INSERT INTO {schema}.products (id, name, price) VALUES (77, 'x', 1) RETURNING 1 $$")).await.unwrap();
+    let (code, v) = e.call(reqwest::Method::POST, &path, Some(json!({ "project": "shop", "query": format!("SELECT id, {schema}.scribble() AS s FROM {schema}.products"), "key_column": "id", "index_name": "content-scribble", "id": "scribble" }))).await;
+    assert_eq!(code, 201, "{v}");
+    let j = e.pg_job_done(&id, "scribble").await;
+    assert_eq!(j["status"], "error", "{j}");
+    assert!(j["error"].as_str().unwrap().contains("read-only"), "{j}");
+    assert_eq!(su.query_one(&format!("SELECT count(*) FROM {schema}.products"), &[]).await.unwrap().get::<_, i64>(0), 3, "a linked query wrote");
+    let status = e.get(&format!("/v1/search/clusters/{id}")).await;
+    let failed = status["status"]["connectors"].as_array().and_then(|a| a.iter().find(|x| x["connector"] == "scribble").cloned()).unwrap_or_default();
+    assert!(failed["state"] == "failed" && failed["error"].as_str().is_some_and(|e| e.contains("read-only")), "{status}");
+    e.call(reqwest::Method::DELETE, &format!("{path}/scribble"), None).await;
 
     // A changed row and a new one: the next incremental sync reads them, by updated_at.
     su.batch_execute(&format!("UPDATE {schema}.products SET name = 'carrot cake', updated_at = now() + interval '1 second' WHERE id = 2; INSERT INTO {schema}.products (id, name, price, updated_at) VALUES (4, 'bread', 2, now() + interval '1 second');")).await.unwrap();
@@ -218,7 +245,7 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     assert_eq!(doc["_source"]["name"], "carrot cake", "{doc}");
 
     // A query, keyed by its id column.
-    let (code, v) = e.call(reqwest::Method::POST, &path, Some(json!({ "project": "shop", "query": format!("SELECT id, upper(name) AS shout FROM {schema}.products WHERE price > 3"), "key_column": "id", "index_name": "content-dear", "id": "dear" }))).await;
+    let (code, v) = e.call(reqwest::Method::POST, &path, Some(json!({ "project": "shop", "query": format!("SELECT id, upper(name) AS shout FROM {schema}.products WHERE price > 4"), "key_column": "id", "index_name": "content-dear", "id": "dear" }))).await;
     assert_eq!(code, 201, "{v}");
     let j = e.pg_job_done(&id, "dear").await;
     assert_eq!((j["status"].as_str(), j["indexed_document_count"].as_i64()), (Some("completed"), Some(2)), "{j}");

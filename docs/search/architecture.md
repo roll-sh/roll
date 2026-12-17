@@ -1650,20 +1650,29 @@ through its own context.
   `connector.roll` record; the configuration only shows it. A connector made, or re-aimed,
   through the cluster's own endpoint doesn't run (its sync compares the two), and a branch never
   inherits a link (`stream::forget_links`), so a branch never reads its parent's database.
+- **On roll Postgres' interface only.** roll Postgres is still being built (its engine
+  included), so the connector uses only what it exposes today: its catalog (projects, branches,
+  their primary endpoints), roll's own SQL in process (pg-control's `SqlAs::Internal`), and its
+  connection strings through its proxy. It changes nothing in pg-control or the engine and uses
+  nothing past plain Postgres 14 (`pg_read_all_data`, `DO`, role comments). The source side is two
+  small traits: search-es's `RollPostgres` (a login for one sync, and its reports) and
+  search-control's `Databases` (resolve, reaches, issue, login, revoke), which rolld implements
+  (`search::PostgresForSearch`); another engine stands behind the same traits.
 - **The role.** `roll_srch_` and 16 hex digits of a hash of the cluster's id and the connector's,
-  so nothing has to remember it (pg-control `make_reader`, `roles::reader_sql`), made with roll's
-  own SQL (`SqlAs::Internal`: catalog names only, `NO_TRIGGERS`, checked to be the superuser),
-  never the console's `/query` (the operator's `SqlAs::Owner`). It holds `pg_read_all_data` and
+  so nothing has to remember it. Its SQL is search-control's (`roll_postgres::reader_sql`,
+  `drop_reader_sql`), run as roll's own SQL (`SqlAs::Internal`: catalog names only, no trigger of
+  the owner's fires, checked to be the superuser), never the console's `/query` (the operator's
+  `SqlAs::Owner`). It holds `pg_read_all_data` and
   nothing else, its sessions' transactions are read-only (`ALTER ROLE … SET
   default_transaction_read_only`), it opens at most two sessions, and it is marked
-  (`COMMENT ON ROLE … 'roll:reader'`): a role of that name that isn't marked, or has any attribute
+  (`COMMENT ON ROLE … 'roll:search-reader'`): a role of that name that isn't marked, or has any attribute
   or membership beyond reading, is refused, never changed or dropped, so a link can't take over an
   app's role. It has no password between syncs.
 - **A sync's login.** Every sync asks rolld (`RollPostgres::open`): roll-access says whether the
   maker may still reveal the database (a revoked token or a person who left stops the next sync),
   then the role gets a new random password valid for a sync's longest (6 h 10 min) and the login
-  goes to the sync in memory (`reader_login`, its SCRAM verifier sent on a session whose statements
-  aren't tracked or logged, `roles::QUIET`). It's never stored, never in a job's error (scrubbed),
+  goes to the sync in memory (its SCRAM verifier sent on a session whose statements aren't tracked
+  or logged: pg-control's `query_internal_after` with `roles::QUIET`). It's never stored, never in a job's error (scrubbed),
   never shown; the next sync's password ends it. The sync connects through roll Postgres' proxy
   (`options=endpoint=<id>`, or the endpoint's name under the fleet's domain over TLS), which wakes
   a sleeping compute, to the address rolld gave: no egress check is involved, and no tenant input
@@ -1676,11 +1685,12 @@ through its own context.
   at most 64 KiB, read as a subquery, so a data-changing `WITH` is refused by Postgres) needs
   `key_column`. A key must be unique and never NULL: a NULL key's row is never read. Each row is a
   document of its columns as named (plus `_timestamp`), `_id` its key's values joined by `_`.
-- **Incremental, not logical replication.** Incremental syncs read rows whose `incremental_column`
+- **Incremental; logical replication later.** Incremental syncs read rows whose `incremental_column`
   is at or after the last sync's maximum in its snapshot (`sync_cursor.source`); full syncs read
   everything and delete documents of rows gone since. The default schedules are an incremental
-  sync every 15 minutes and a full one daily at 03:00 UTC; the first sync is full. Logical
-  replication was the other way. It isn't used: a replication slot pins WAL on a compute that
+  sync every 15 minutes and a full one daily at 03:00 UTC; the first sync is full. This works on any
+  Postgres the connector can read. Logical replication stays a later option, once roll Postgres
+  offers it as an interface of its own. It isn't used now: a replication slot pins WAL on a compute that
   scales to zero and whose WAL lives in object storage, so a cluster asleep for a week would hold
   a week of WAL and keep the database from suspending cleanly; the connector would need
   `REPLICATION` (a role that reads the whole WAL stream, every table's, beyond what the link
@@ -1688,6 +1698,21 @@ through its own context.
   forces a full copy anyway. A cursor needs none of that and reuses the bounded reader. Its
   limits are a timestamp cursor's ([`postgresql`](#connectors): a row committed late with an
   older value is caught by the next full sync) and that deletes wait for the full sync.
+- **Live state.** What each link is doing is on the cluster's status (`GET
+  /v1/search/clusters/{id}`, `status.connectors: [{connector, state, indexed, error, last_synced,
+  every_ms}]`) and on the link's own answer (`state`, `indexed`). The states are `copying` (the
+  first sync is reading, with its count so far), `syncing`, `synced`, `lagging` (no sync completed in
+  twice the incremental schedule's period and a minute), `paused`, `failed` (with why: the job's
+  error, scrubbed) and `pending` (`roll_postgres::state_name`). While the cluster is loaded they
+  come from its documents (a running job's count is as of its last 10-second heartbeat). While it
+  sleeps they come from what its syncs last reported on this node (`RollPostgres::report`: at a
+  sync's start, after each page, at its end). Every change, and a running sync's progress at most
+  every 2 seconds, is a `search.connector.state` event on `Control::connector_events` (an
+  in-process broadcast of `{kind, cluster, connector, service, state, previous, indexed, error,
+  last_synced, at}`, never a credential or a row) and a log line, for the workspace's live feed to
+  carry. A link that falls behind its schedule turns `lagging` on the control plane's background
+  pass, since no sync reports what doesn't happen. A takeover's new owner knows a sleeping
+  cluster's links only from their documents, once it loads it.
 - **Pause, resume, delete.** Pausing turns both schedules off and cancels a job waiting or
   running; resuming turns them on and starts an incremental sync. Deleting removes the connector
   and its jobs, then drops the role and ends its sessions (`drop_reader`); the index stays. A
