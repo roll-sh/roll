@@ -495,6 +495,19 @@ impl FieldTable {
         FieldTable { source_filter: Some(Arc::new(f.clone())), base: Some(base), ..self.filtered(|n| if flat_object(n) { f.searchable_flat_object(n) } else { f.searchable(n) }) }
     }
 
+    /// The field `name` when the index maps it and this table's reader may not see it (field
+    /// level security). To a script such a field is mapped and no document has a value of
+    /// it, as Elasticsearch's reader over the index is (`FieldSubsetReader`; 9.5.5: a
+    /// script's `doc['hidden'].size()` is 0). `None` on the OpenSearch dialect, where it
+    /// wasn't checked: there a hidden field stays unmapped to scripts.
+    pub fn hidden(&self, name: &str) -> Option<&Arc<FieldInfo>> {
+        self.source_filter.as_ref().filter(|f| !f.searchable(name))?;
+        if crate::opensearch::active() {
+            return None;
+        }
+        self.base.as_ref()?.get(name)
+    }
+
     /// A document's `_source` as this table's reader may see it.
     pub fn visible_source(&self, v: crate::json::Value) -> crate::json::Value {
         match &self.source_filter {
@@ -506,6 +519,11 @@ impl FieldTable {
     /// `KeyedFlattenedFieldType`: `root.key` of a `flattened` field `root` (the longest
     /// mapped flattened prefix), as a field over its `._keyed` terms.
     pub fn keyed(&self, path: &str) -> Option<Arc<FieldInfo>> {
+        // Under field level security a key is hidden by its own path (`flat.*`, `flat.k`),
+        // whatever its root is.
+        if self.source_filter.as_ref().is_some_and(|f| !f.searchable(path)) {
+            return None;
+        }
         let (root, key) = path.match_indices('.').rev().find_map(|(i, _)| {
             let f = self.get(&path[..i])?;
             (f.kind == Kind::Flattened && f.keyed_field.is_some()).then(|| (f.clone(), &path[i + 1..]))
