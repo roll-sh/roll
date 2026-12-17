@@ -888,7 +888,8 @@ behind the `Apps` trait:
     `a_previews_runtime_output_goes_to_the_projects_log_drains_masked`,
     `a_previews_runtime_lines_reach_only_drains_that_take_previews`.
 - The tree is copied into the container, never bind-mounted.
-- Each service answers at `<service>-<slug>.<domain>`.
+- Each service answers at `<service>-<slug>.<domain>` (a worker answers nowhere: "`[preview]`",
+  "Workers").
   - `<slug>` is `pr<number>` for a GitHub PR, `c<number>` for a roll code change, or the branch
     name for a branch preview, then `-<project name>`.
   - Example: `web-pr482-shop.preview.roll.site`.
@@ -1002,7 +1003,8 @@ behind the `Apps` trait:
 
      With two resources of a kind, the first one takes the plain name and the others add
      `_<NAME>` (`DATABASE_URL_ANALYTICS`).
-  5. `ROLL_PREVIEW`, `ROLL_PREVIEW_URL`, and `ROLL_PREVIEW_URL_<SERVICE>` for each service, so
+  5. `ROLL_PREVIEW`, `ROLL_PREVIEW_URL`, and `ROLL_PREVIEW_URL_<SERVICE>` for each service that
+     answers (a worker has no URL, and gets the web services' as they do), so
      services find each other, and `ROLL_PREVIEW_KEY`, which a service sends in
      `x-roll-preview-key` to get through a private preview's gate to another (Safety, "Its own
      services"); `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
@@ -1062,8 +1064,8 @@ pages = ["/pricing"]         # more pages for its screenshots; hide = [".clock"]
 ```
 
 `image`, `run` and `port` are required (or `dockerfile` and `port`, for a repo that builds from
-its own Dockerfile: "A repo's own Dockerfile" below); `build` and `run` are shell commands
-(`sh -c`, 8 KiB at most).
+its own Dockerfile: "A repo's own Dockerfile" below; a worker has no `port`: "Workers" below);
+`build` and `run` are shell commands (`sh -c`, 8 KiB at most).
 
 **Several services from one repo** (Vercel's root directory per project, Render's blueprints,
 Railway's services of one repo). A monorepo's web and api both run with `[[preview.services]]`,
@@ -1095,7 +1097,7 @@ health = "/healthz"
 ```
 
 - **The keys.** Each service takes `[preview]`'s keys (`image`, `dockerfile`, `build`, `build_keeps`, `run`, `port`,
-  `health`, `watch`, `memory`, `cpus`, `env`, `skew_protection`, `pages`, `hide`,
+  `worker`, `health`, `watch`, `memory`, `cpus`, `env`, `skew_protection`, `pages`, `hide`,
   `[[preview.services.states]]`) plus `name` and `dir`. `postgres`, `redis` and `auto` stay
   `[preview]`'s: they're roll code's own single-container previews', which run one `[preview]`
   only (a repo with `[[preview.services]]` says so there).
@@ -1126,6 +1128,103 @@ health = "/healthz"
   `several_services_from_one_repo_run_each_in_its_own_dir`,
   `a_services_dir_never_leaves_its_tree`,
   `preview_and_preview_services_together_is_a_config_error`.
+
+**Workers** (Render's background workers, Railway's services without a domain, Heroku's
+`worker:` process). A queue's consumer, a scheduler or a mailer runs beside the web services with
+`worker = true`:
+
+```toml
+[[preview.services]]
+name = "web"
+image = "node:22-slim"
+run = "node server.js"
+port = 3000
+
+[[preview.services]]
+name = "jobs"
+worker = true                # no port, no health, no host: it serves nothing
+image = "node:22-slim"
+build = "npm ci"
+build_keeps = "tree"
+run = "node jobs.js"
+memory = 256
+```
+
+- **The key.** `worker = true` on `[preview]` or on one of `[[preview.services]]`. A worker serves
+  nothing, so every key that only means something for what's served is a `roll.toml` error on
+  it, naming the key and why: `port` ("nothing listens for the preview's visitors"), `health`
+  ("there's no path to ask: it counts as up while its command runs"), `host` ("it gets no host
+  and no URL"), and `skew_protection`, `pages`, `hide` and `states` (no page is loaded from it or
+  screenshot). `host` is never a key of any service: roll names hosts. Everything else is as for
+  a web service: `image` and `run` (or `dockerfile`, with `run` optional), `build`, `build_keeps`,
+  `dir`, `watch`, `memory`, `cpus` and `env`.
+- **A repo with only workers** is allowed. A project's preview joins its repos' services, so the
+  web service may be another repo's (a `jobs` repo beside `web`): `roll.toml` is one repo's and
+  can't know. roll code's own single-container previews run no worker: `[preview] worker = true`
+  there says it belongs to a project's previews.
+- **What it's given.** A start's environment, as a web service's: its `env`, the secrets
+  environment, the project's and the preview's variables, the branches' data URLs, `ROLL_PREVIEW`
+  and every web service's `ROLL_PREVIEW_URL_<NAME>`. `ROLL_PREVIEW_URL` is the preview's own (its
+  first web service's), not set when the preview has none. No `PORT`, and no
+  `ROLL_PREVIEW_URL_<NAME>` of a worker goes to anyone: there's nothing at one.
+- **Builds** are a service's: `build` once per preview, service and revision, kept as an image
+  (Docker) or as its tree's files with `build_keeps = "tree"` (the fleet), the `build:<service>`
+  job, the repo's package cache, eviction and the cap, all unchanged ("Build once, start fast");
+  a `dockerfile` is built the same way ("A repo's own Dockerfile") and needs no `port`.
+- **Started with the web services.** Nothing visits a worker, so a visit can't start it: a start
+  of any of the preview's web services (a first visit, a wake, a thaw, `warm`, a health probe)
+  starts the preview's workers beside it, at the same time, not after it. A worker is up once its
+  container runs; nothing waits for it, and the preview is `ready` on its web services' health
+  alone.
+- **Slept with them.** A worker stops when the last of the preview's web services awake on its
+  node sleeps (idle past `sleep_after`, frozen, put to sleep, redeployed), and it's looked at
+  again every 15 s. It's stopped, never frozen: a paused worker would hold its queue's
+  connection and its jobs' locks for as long as the preview slept, and a frozen web service
+  thaws without it in milliseconds while the worker starts again beside it. A worker gets
+  `SIGTERM` at every sleep, as any service does: it should finish or hand back its job then.
+- **It keeps nothing awake.** Idleness is the web services' traffic alone. A worker has no
+  requests to count, so it's never idle by itself and never the reason a preview stays up;
+  starting one, or starting it again, touches neither a service's idle clock nor the preview's
+  "last used". A preview is `ready` (not `sleeping`) while a web service runs; a worker running
+  by itself doesn't make it so.
+- **Asked for by itself.** A wake of the preview wakes its workers too (`POST …/wake`, the
+  sheet's Wake, `roll preview wake`), and a terminal in a worker starts it (`roll preview shell
+  <id> -s jobs`). One asked for that way stays up for `sleep_after` after it was last asked
+  for, web services awake or not, then sleeps; put to sleep by hand before that, it stays asleep.
+  That is also all a preview with no web service at all has: its workers run after a wake, for `sleep_after`, and it's `ready` while one does.
+- **A worker that exits** (any exit code: a worker is meant to keep running) is started again
+  with a wait that doubles: 10 s, 20, 40, 80, 160, then 5 minutes each time, counted afresh after
+  a run of a minute or more and after a new deploy. The preview's activity says so each time
+  ("jobs failed: its command exited; starting it again in 10 s"), its service is `failed` with
+  its last 30 lines (masked) until it's up again, and its whole output is kept as a failed
+  start's is ("Kept output"). A start that fails (its image, its build) waits the same way. It's
+  started again only while it would run at all: with a web service awake, or asked for lately.
+- **No host, no URL.** Its record has `worker: true`, `url: ""` and `share_url: null`, after the
+  web services in `services` (so the preview's `url` and every "first service" is one that
+  answers). It has a row and a container named as a service's are, and no request is ever routed
+  to it: its name under the preview domain is a 404, like any name that isn't a preview's. Pages,
+  screenshots, flows, share links, webhook URLs, earlier pushes' URLs and main's code on the
+  change's data are the web services' only; logs, the kept output, a terminal, metrics, traces
+  and log drains take a worker as any service. The pull request's comment and roll code's
+  `preview` record list only what there is to open.
+- **Cost.** Its running time is a service's: counted while its container runs, at its `memory`,
+  into the preview's `active_usd_hour` and month to date ("Cost"), and under `max_usd_month`.
+- **In the dashboard** it's among the preview's services with its state and its last deploy, and
+  no link or phone code: the row in the list reads `jobs worker`, the sheet says there's nothing
+  to open (`previews-tab.test.tsx`). `roll preview show` prints its line the same way, and `roll
+  preview open -s jobs` refuses, naming `roll preview logs` instead.
+- **On the fleet** (Fargate) a worker is a task of its own, as each of a preview's services is
+  (a service was never a container in another's task). Its task has no port for a node to
+  reach, so its guard isn't the proxy that ends an idle preview's task but the task's deadline
+  (`roll-fetch deadline`, a check's guard): six hours, after which the task ends by itself and
+  the worker is started again as one that exited is. Nothing else would stop a worker whose node
+  went away, and a worker is stopped at every sleep anyway. On Docker there's no deadline.
+- **Not suggested yet.** A repo without `[preview]` is suggested its web service only ("A repo
+  without `[preview]`"): roll apps' detector plans one process of a Procfile at a time, and says
+  nothing of a `worker:` beside `web:`, so a worker is written by hand.
+  `a_worker_starts_and_sleeps_with_its_previews_web_services`,
+  `a_worker_with_a_port_a_health_path_or_a_host_is_a_config_error`,
+  `a_worker_is_a_task_of_its_own_that_nothing_reaches`.
 
 **Build once, start fast** (Vercel, Render and Railway build once per commit and wake from the
 result). Without `build`, `run` does everything at every start: the first visit, every push and
@@ -6424,7 +6523,7 @@ type Preview = {
   error: string | null;
   attempts: number;                   // converges that failed in a row (0 once one works)
   next_at: number | null;             // a failed one's next try on the backoff (ms); null while it's tried, or otherwise
-  url: string | null;                 // the first service's URL
+  url: string | null;                 // the first service's URL (one that answers: workers come last, and have none)
   share_url: string | null;           // url with its access token (link access; plain otherwise): the one to hand out
   services: Service[]; resources: Resource[];
   cost: { sleeping_usd_month: number; active_usd_hour: number; month_to_date_usd: number; runs_usd: number; bytes: number }; // runs_usd: of month_to_date, its browsers' and jobs' containers
@@ -6472,7 +6571,8 @@ type Preview = {
                                       // keys it holds as placeholders, and what egress proxies swapped or refused
 };
 type Service = { name: string; repo: string; url: string; share_url: string | null; revision: string | null; deployed: string | null;
-                 state: "pending" | "deploying" | "running" | "sleeping" | "failed"; error: string | null };
+                 state: "pending" | "deploying" | "running" | "sleeping" | "failed"; error: string | null;
+                 worker?: true };  // a worker (`roll.toml` `worker = true`): url is "" and share_url null; left out otherwise
 type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch" | "schema" | "subset";
                   state: "pending" | "ready" | "resetting" | "failed" | "deleting"; error: string | null; bytes: number };
 type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
@@ -6579,7 +6679,7 @@ Until 2026-12 the check rules were `github`'s keys (`github.screenshot`). Those 
 ## Surfaces
 
 - **roll code change**: `Change.preview` carries the environment: its state, the first URL,
-  `environment: {id, slug, state, services: [{name, url, state}], resources: [{kind, parent, ref}],
+  `environment: {id, slug, state, services: [{name, url, state}] (the ones that answer: never a worker), resources: [{kind, parent, ref}],
   sleeping_usd_month, active_usd_hour, dashboard_url, github}` (docs/code/http-api.md). A change whose repo is in
   a project with previews on gets its preview from here instead of code-preview's single
   container.
@@ -8014,52 +8114,52 @@ budget that stops spending: with `budget_action: "sleep"`, a project whose month
 has its running previews put to sleep and its flows, other browsers' runs and `warm` stopped until
 the budget is raised or the month ends; someone who can write the project still wakes one, any
 other visitor gets a page saying the budget is spent, and its owners and admins are mailed once
-a month ("A budget that stops spending").
+a month ("A budget that stops spending"). Then workers in a preview:
+`worker = true` is a service with no port, health or host, started beside the preview's web services
+and slept with them, keeping nothing awake, started again after a growing wait when it exits, a task
+of its own on the fleet, and listed with no link ("`[preview]`", "Workers"). Then two security fixes
+from the third gap review: a rule the runtime can't keep is refused, not ignored (Roll-only egress
+and a required visual review on Fargate: "What a runtime can keep"), and on Docker every preview has
+a network of its own, hardened as a check is, with its services' disks bounded ("A network of its
+own", "A service's disk").
 
-1. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
-   with the preview's web services.
-2. **A rule this runtime can't keep is refused, not ignored**: `visual_review: "required"`,
-   `egress: "roll"` and a fork's Roll-only egress on a runtime that can't keep them (Fargate today)
-   are refused when they're saved and when a preview starts, saying why, and nothing is held for a
-   review that can't run. One capability answer from the isolation, read by the settings, the
-   runtime and the landing rules.
-3. **Checks on the fleet**: screenshots, the visual review, accessibility, flows, `try` and note
+1. **Checks on the fleet**: screenshots, the visual review, accessibility, flows, `try` and note
    crops for a preview on roll.sh, from a browser task of its own beside the services', reaching
    them through roll's proxy with the preview's key (Chromatic and Argos run each push in their own
    cloud).
-4. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+2. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-5. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
+3. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
    only way out is roll's proxy and the endpoints for images and bundles, so `egress: "roll"` and
    approved forks run on roll.sh (the stack's change is the operator's).
-6. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
+4. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
    branch from an outside provider's branch API (Neon's, by the project's own key in roll secrets),
    as Vercel's previews do through its integration; masks refused there, said so.
-7. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
+5. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-8. **Pull requests into another branch**: a pull request whose base isn't the default branch becomes
+6. **Pull requests into another branch**: a pull request whose base isn't the default branch becomes
    a change with its base branch kept, gets its preview and comment, and compares with that branch's
    preview (stacks, release branches); landing rules stay the default branch's.
-9. **Sign in with Google in a preview**: one stable callback host per project, registered once with
+7. **Sign in with Google in a preview**: one stable callback host per project, registered once with
     the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
     only, never a fork's.
-10. **A sign-off from the people you name**: a project (or a change) names who signs off, each
+8. **A sign-off from the people you name**: a project (or a change) names who signs off, each
     accepts the preview as a whole from the toolbar, and `roll/sign-off` passes once all have
     (Chromatic's UI Review), through `Code::blockers`.
-11. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
+9. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
     preview runs once its head is ready, with `ROLL_PREVIEW_URL` and the preview's key (trusted
     changes only), and reports as any check, with no CI workflow and bypass to set up.
-12. **The page a change is about**: `@roll preview open /checkout`, or a line in the description,
+10. **The page a change is about**: `@roll preview open /checkout`, or a line in the description,
     sets where the comment's link lands and which page is taken first (Netlify's `@netlify /path`).
-13. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
+11. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
     repo's service at that change's head here, for writers of both repos, never a fork's head
     (Signadot's route groups).
-14. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+12. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-15. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+13. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
@@ -8081,7 +8181,7 @@ Blocked on other threads or unowned:
 
 1. **Postgres and roll apps on roll.sh**: the fleet's `ROLL_PRODUCTS` has neither, so a preview
    there has no copy-on-write Postgres and nothing routed through a `pv-` environment (Compose
-   import, template data); items 7 and 8 above are the previews side's way around it meanwhile.
+   import, template data); items 4 and 5 above are the previews side's way around it meanwhile.
 2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
 3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage

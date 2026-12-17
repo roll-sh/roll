@@ -415,7 +415,7 @@ impl Engine {
             }
             // Unused for a while, nothing running: let the branches drop what they keep warm.
             if r.last_active_at + IDLE_AFTER_MS <= now && matches!(r.state, State::Ready | State::Sleeping) && !self.store.idled(&r.id)? {
-                let running = self.store.services(&r.id)?.iter().any(|x| x.state == ServiceState::Running);
+                let running = crate::awake(&self.store.services(&r.id)?);
                 if !running {
                     for res in self.store.resources(&r.id)? {
                         let (Some(branch), Ok(b)) = (&res.r#ref, self.brancher(res.kind)) else { continue };

@@ -8,8 +8,9 @@ use code_sql::OptionalExtension;
 use std::sync::Arc;
 
 /// A rule's environments, folders and actions, checked: at least one action, real slugs and
-/// folders, and never more than `caller` has.
-pub(crate) type Scoped = (Option<Vec<String>>, Option<Vec<String>>, Vec<Action>);
+/// folders, and never more than `caller` has; and the lasting approvals it used, for the
+/// identity's write to record.
+pub(crate) type Scoped = (Option<Vec<String>>, Option<Vec<String>>, Vec<Action>, crate::lasting::Lasted);
 
 /// A rule for workload identity `name`, checked: at least one action, real slugs and folders, never
 /// more than `caller` has; and a rule that reveals where approved reveals are asked needs lasting
@@ -37,22 +38,28 @@ pub(crate) fn scope(project: &str, name: &str, environments: Option<Vec<String>>
             None => caller.need_ungated(*a, &Scope::project(project))?,
         }
     }
-    identity_lasting(project, name, &environments, &paths, &actions, caller)?;
-    Ok((environments, paths, actions))
+    let lasted = identity_lasting(project, name, &environments, &paths, &actions, caller)?;
+    Ok((environments, paths, actions, lasted))
 }
 
 /// A workload identity's rule that reveals is lasting access ([`Caller::need_lasting`]): in each
 /// environment it names (none: every one) that asks for approved reveals, it needs an approval for
 /// exactly this rule, its folders and actions included. A look approval never pays for it.
-pub(crate) fn identity_lasting(project: &str, name: &str, environments: &Option<Vec<String>>, paths: &Option<Vec<String>>, actions: &[Action], caller: &Caller) -> Result<()> {
+pub(crate) fn identity_lasting(project: &str, name: &str, environments: &Option<Vec<String>>, paths: &Option<Vec<String>>, actions: &[Action], caller: &Caller) -> Result<crate::lasting::Lasted> {
     if !actions.contains(&Action::Reveal) {
-        return Ok(());
+        return Ok(Default::default());
     }
     let to = actions.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ");
     let l = crate::reveal_requests::Lasting::new("identity", name, "", paths.clone().unwrap_or_else(|| vec!["/".into()]), None, to);
     let what = "giving a workload identity reveal";
     match environments {
-        Some(envs) => envs.iter().try_for_each(|e| caller.need_lasting(&Scope::env(project, e), what, l.clone())),
+        Some(envs) => {
+            let mut lasted = crate::lasting::Lasted::default();
+            for e in envs {
+                lasted.extend(caller.need_lasting(&Scope::env(project, e), what, l.clone())?);
+            }
+            Ok(lasted)
+        }
         None => caller.need_lasting(&Scope::project(project), what, l),
     }
 }

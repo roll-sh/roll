@@ -53,7 +53,8 @@ pub struct Job {
     pub env: Vec<(String, String)>,
     pub memory_mb: u32,
     pub cpus: f64,
-    /// A preview's app port.
+    /// A preview's app port. None for a worker (and for a build): nothing is published or
+    /// proxied, and it's started with [`Isolation::start_worker`].
     pub port: Option<u16>,
     /// The change a preview is for.
     pub change: Option<String>,
@@ -330,6 +331,11 @@ pub trait Isolation: Send + Sync {
     }
     /// Start a prepared preview whose app listens on `port`: where this node reaches it.
     async fn start(&self, name: &str, port: u16) -> anyhow::Result<SocketAddr>;
+    /// Start a prepared preview job that listens nowhere (a worker: [`Job::port`] is None). It's
+    /// reached by nothing, so there's no address: it's up while [`Isolation::running`] says so.
+    async fn start_worker(&self, _name: &str) -> anyhow::Result<()> {
+        anyhow::bail!("this runtime starts no workers")
+    }
     async fn running(&self, name: &str) -> bool;
     /// The end of a job's output (why a preview didn't start).
     async fn logs_tail(&self, name: &str, lines: usize) -> String;

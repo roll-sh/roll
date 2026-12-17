@@ -310,24 +310,23 @@ fn draft(th: &Thread, body: &str) -> DraftReviewComment {
 /// review id is kept on it, and the mark says it went).
 pub(crate) async fn post_review(code: &Code, hub: &Hub, id: &str) -> Result<()> {
     let Some(v) = code.db.review(id)? else { return Ok(()) };
-    if v.source != "roll" || v.external_id.is_some() || v.dismissed {
+    if v.source != "roll" || v.dismissed {
         return Ok(());
     }
     let c = code.change_or_404(&v.change)?;
     let Some((_, l, pr, commit)) = pr_and_commit(code, &c)? else { return Ok(()) };
     let key = format!("gh-review:{id}");
-    if super::notify::done(code, &key)? {
-        return Ok(());
-    }
-    let threads: Vec<Thread> = code.db.threads(&c.id)?.into_iter().filter(|t| t.review.as_deref() == Some(id) && t.external_id.is_none() && !t.outdated).collect();
-    let comments: Vec<DraftReviewComment> = threads.iter().filter_map(|t| t.comments.first().map(|cm| draft(t, &signed_gh(&cm.author, &cm.body)))).collect();
-    let event = match v.verdict {
-        Verdict::Approve => "APPROVE",
-        Verdict::RequestChanges => "REQUEST_CHANGES",
-        Verdict::Comment => "COMMENT",
-    };
-    let req = CreateReview { commit_id: commit.clone(), body: signed_gh(&v.reviewer, &v.body), event: event.into(), comments };
-    {
+    let ours = |t: &Thread| t.review.as_deref() == Some(id) && t.external_id.is_none() && !t.outdated;
+    if v.external_id.is_none() && !super::notify::done(code, &key)? {
+        // A review takes comments on lines; one on a whole file goes after it, on its own.
+        let threads: Vec<Thread> = code.db.threads(&c.id)?.into_iter().filter(|t| ours(t) && t.line != 0).collect();
+        let comments: Vec<DraftReviewComment> = threads.iter().filter_map(|t| t.comments.first().map(|cm| draft(t, &signed_gh(&cm.author, &cm.body)))).collect();
+        let event = match v.verdict {
+            Verdict::Approve => "APPROVE",
+            Verdict::RequestChanges => "REQUEST_CHANGES",
+            Verdict::Comment => "COMMENT",
+        };
+        let req = CreateReview { commit_id: commit.clone(), body: signed_gh(&v.reviewer, &v.body), event: event.into(), comments };
         let posted = match hub.client.create_review(l.installation_id, &l.owner, &l.repo, pr, &req).await {
             Ok(p) => p,
             // GitHub refuses some verdicts from Apps (or on their own PRs): post it as a comment.
@@ -344,7 +343,7 @@ pub(crate) async fn post_review(code: &Code, hub: &Hub, id: &str) -> Result<()> 
         if !threads.is_empty() {
             let made = hub.client.review_comments(l.installation_id, &l.owner, &l.repo, pr, posted.id).await.map_err(gh)?;
             for t in &threads {
-                if let Some(m) = made.iter().find(|m| m.path == t.path && (m.line.or(m.original_line) == Some(t.line) || (t.line == 0 && m.subject_type.as_deref() == Some("file")))) {
+                if let Some(m) = made.iter().find(|m| m.path == t.path && m.line.or(m.original_line) == Some(t.line)) {
                     code.db.set_thread_external(&t.id, &m.id.to_string())?;
                     if let Some(first) = t.comments.first() {
                         code.db.set_comment_external(&first.id, &m.id.to_string())?;
@@ -352,8 +351,17 @@ pub(crate) async fn post_review(code: &Code, hub: &Hub, id: &str) -> Result<()> 
                 }
             }
         }
+        set_mark(code, &key, "done")?;
     }
-    set_mark(code, &key, "done")
+    // Its comments on whole files (GitHub's file comments, `subject_type: "file"`), each keyed by
+    // the comment it made: what a retry finds keyed already isn't sent again.
+    for t in code.db.threads(&c.id)?.into_iter().filter(|t| ours(t) && t.line == 0) {
+        let Some(first) = t.comments.first() else { continue };
+        let p = hub.client.create_review_comment(l.installation_id, &l.owner, &l.repo, pr, &commit, &draft(&t, &signed_gh(&first.author, &first.body))).await.map_err(gh)?;
+        code.db.set_thread_external(&t.id, &p.id.to_string())?;
+        code.db.set_comment_external(&first.id, &p.id.to_string())?;
+    }
+    Ok(())
 }
 
 /// Comments made in roll on a pull request's change: a new thread starts one on GitHub, a

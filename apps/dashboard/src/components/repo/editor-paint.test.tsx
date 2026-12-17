@@ -11,4 +11,10 @@ describe("EditorPaint", () => {
     // The second line's tokens are of what it was: drawn plain, as it is.
     expect(container.querySelectorAll("pre > span")[1].querySelector("span")).toBeNull();
   });
+
+  it("keeps a line's colours when a line is put in above it, and colours a CRLF file", () => {
+    const tokens = [[{ t: "let", c: "sh-keyword" }, { t: " x;" }]];
+    const { container } = render(<EditorPaint text={"// new\r\nlet x;\r"} tokens={tokens} />);
+    expect(container.querySelector(".sh-keyword")?.textContent).toBe("let");
+  });
 });

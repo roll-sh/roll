@@ -274,6 +274,9 @@ export function PreviewSheet({
                       {metrics.get(s.name) && <span className="font-mono text-[10.5px] text-subtle">{metricsText(metrics.get(s.name)!)}</span>}
                       {s.deployed && <span className="ml-auto font-mono text-[10.5px] text-subtle">{s.deployed.slice(0, 8)}</span>}
                     </div>
+                    {s.worker ? (
+                      <p className="mt-0.5 min-h-6 text-[11px] leading-6 text-subtle">A worker: nothing to open. It runs while a web service is awake.</p>
+                    ) : (
                     <div className="mt-0.5 flex items-center gap-2">
                       <a href={openUrl(s)} target="_blank" rel="noreferrer" className="flex min-h-6 min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline">
                         <span className="truncate">{host(s.url)}</span>
@@ -291,6 +294,7 @@ export function PreviewSheet({
                         <Smartphone className="size-3.5" strokeWidth={1.5} />
                       </button>
                     </div>
+                    )}
                     {phoneFor === s.name && <PhoneCode id={p.id} service={s.name} />}
                     {s.error && <p className="mt-0.5 text-[11px] break-words whitespace-pre-line text-danger">{s.error}</p>}
                   </div>

@@ -290,7 +290,8 @@ impl Secrets {
         // Lasting access where approved reveals are asked: an approval for exactly this binding.
         let reader = resource.consumer();
         let l = crate::reveal_requests::Lasting::new("reference", reader.clone(), &r.env, [r.path.clone()], Some(vec![r.key.clone()]), reader);
-        caller.need_lasting(&crate::access::Scope::at(&project, &r.env, &r.path), "binding a roll:// reference read as you at every use", l)?;
+        // The product keeps the binding, so the approval isn't recorded here (`lasting.rs`).
+        caller.need_lasting(&crate::access::Scope::at(&project, &r.env, &r.path), "binding a roll:// reference read as you at every use", l)?.not_kept();
         let maker = match runtime_env {
             Some(env) if env == r.env => Maker(format!("{by}{RUNTIME}{env}")),
             _ => Maker(by),
