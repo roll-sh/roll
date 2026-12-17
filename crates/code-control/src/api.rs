@@ -503,9 +503,13 @@ async fn list_repos(State(code): S, caller: Caller, Q(q): Q<OwnerQuery>) -> Resu
     Ok(Json(code.repo_views(&caller, &rows).await?))
 }
 
-async fn create_repo(State(code): S, caller: Caller, Body(b): Body) -> Result<(StatusCode, Json<Repo>)> {
+async fn create_repo(State(code): S, caller: Caller, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    // A bot's turn makes it where the turn works, or asks its person (docs/code/bots.md §4.5).
+    if caller.bot().is_some() {
+        return crate::bots::place::create_repo(&code, &caller, &b).await;
+    }
     let r = code.create_repo(&caller, &b).await?;
-    Ok((StatusCode::CREATED, Json(code.repo_view(&caller, &r).await?)))
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(code.repo_view(&caller, &r).await?).map_err(|e| Error::Internal(e.into()))?)))
 }
 
 async fn get_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Repo>> {

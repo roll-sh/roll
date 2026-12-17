@@ -346,6 +346,11 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
     if let Some(s) = loaded["skipped"].as_array_mut() {
         s.extend(skipped);
     }
+    // The person's own preferences, in their own turns (§7.9): the count, never the text, in
+    // what the turn loaded.
+    let (profile, preferences) = super::profile::prompt_part(code, a.rights, a.owner)?;
+    loaded["preferences"] = json!(preferences);
+    parts.extend(profile);
     // The repo's own, from the default branch's head.
     if let Some(repo) = a.repo
         && let Some(head) = code.head(repo)?
@@ -479,6 +484,10 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
             repo = repo.full_name(),
         ));
     }
+    // Where new things go (§4.5).
+    if let Some(place) = super::place::prompt_part(code, a.bot, a.turn) {
+        parts.push(place);
+    }
     let person = a.chat_with.or(a.asked_by.as_deref()).unwrap_or("the person you work for");
     if a.bot.can_lead {
         parts.push(team_text(code, a.bot, person, a.repo.is_some())?);
@@ -511,7 +520,6 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
         handle = a.bot.handle,
         session = a.session,
     ));
-    let _ = a.turn;
     let message = a.message_untrusted.then(|| format!("{asker}'s message"));
     Ok((parts.join("\n\n"), loaded, started.or(subject).or(comment).or(message).or(noted)))
 }

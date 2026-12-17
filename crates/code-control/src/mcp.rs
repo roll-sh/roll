@@ -584,6 +584,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("remember", "POST", "/v1/code/agents/{owner}/bots/{handle}/memory"),
     ("message_teammate", "POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges"),
     ("teammate_replies", "GET", "/v1/code/agents/{owner}/bots/{handle}/exchanges"),
+    ("save_to_profile", "POST", "/v1/code/agents/{owner}/bots/{handle}/profile"),
+    ("read_my_profile", "GET", "/v1/code/agents/{owner}/bots/{handle}/profile"),
+    ("forget_from_profile", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/profile/{id}"),
     ("make_bot", "POST", "/v1/code/agents/{owner}/bots"),
     ("change_bot", "PATCH", "/v1/code/agents/{owner}/bots/{handle}"),
     ("delete_bot", "DELETE", "/v1/code/agents/{owner}/bots/{handle}"),
@@ -1110,6 +1113,35 @@ fn every_tool() -> Vec<Value> {
             true,
         ),
         tool(
+            "save_to_profile",
+            "Save to your person's profile",
+            "For a bot, with its turn's own token, in its person's own chat with it: keep a preference (\"I prefer pnpm\") or a note in that person's own profile, which is theirs whatever org they work in, never the bot's owner's. A preference loads into every turn they ask for; a note only in their chat. For a key, token or password, kind secret with only its name: roll asks the person for the value in a card (status waiting_on_person); never send a value. A receipt on the turn they can undo. Refused outside their chat (not_your_chat) and from a turn that read outside words (untrusted_turn).",
+            json!({
+                "owner": s("Owner of the bot (you)"), "bot": s("Your handle"),
+                "kind": json!({ "type": "string", "enum": ["preference", "note", "secret"] }),
+                "text": s("The preference or note (at most 2 KiB); not for kind secret"),
+                "name": s("kind secret only: the key's name (letters, digits, _), never its value"),
+            }),
+            &["owner", "bot", "kind"],
+            false,
+        ),
+        tool(
+            "read_my_profile",
+            "Read your person's profile",
+            "For a bot, with its turn's own token: the preferences of the person the turn works for (unless they keep them from bots that aren't theirs: preferences_off), and in their own chat their notes too (null elsewhere). Nobody else's.",
+            json!({ "owner": s("Owner of the bot (you)"), "bot": s("Your handle") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "forget_from_profile",
+            "Forget from your person's profile",
+            "For a bot, with its turn's own token, in its person's own chat with it: forget one entry of their profile (its id from read_my_profile). A receipt they can undo for a week.",
+            json!({ "owner": s("Owner of the bot (you)"), "bot": s("Your handle"), "id": s("The entry's id (ppf_…)") }),
+            &["owner", "bot", "id"],
+            false,
+        ),
+        tool(
             "make_bot",
             "Make a bot",
             "Make a bot for the owner, as its admins do, or (a bot, with its turn's token) for the person waiting on you when they manage the owner's bots: within their rights, at most 5 a turn. Only handle is required; roll fills in the rest (a home, a provider, a face and colour, what it may reach). A bot never chooses how a bot pays, a budget, an allow-list or a lead. Each one is a receipt on your turn the person can undo.",
@@ -1365,15 +1397,15 @@ fn every_tool() -> Vec<Value> {
         tool(
             "create_repo",
             "Create a repository",
-            "A new, empty repository under an owner you manage, to land into: `owner/name`, its default branch and visibility (409 if the name is taken). Connecting a GitHub repository is an admin's call.",
+            "A new, empty repository under an owner you manage, to land into: `owner/name`, its default branch and visibility (409 if the name is taken). Connecting a GitHub repository is an admin's call. A bot's turn leaves owner out to make it where the turn works (its person's own space or the org's); naming the other one, or a chat with no place yet, answers an approval: its person decides where.",
             json!({
-                "owner": s("The owner it goes under"),
+                "owner": s("The owner it goes under (a bot's turn: leave it out for the turn's own space)"),
                 "name": s("Its name: letters, digits, - and _"),
                 "description": s("One line on it"),
                 "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "Default public: anyone can read it. private: only the owner can" }),
                 "default_branch": s("Default \"main\""),
             }),
-            &["owner", "name"],
+            &["name"],
             false,
         ),
         tool(
@@ -2382,6 +2414,19 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let owner = c.owner(args)?;
             let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
             pass(c.post(&format!("/v1/code/agents/{}/bots/{}/exchanges", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
+        }
+        "save_to_profile" | "read_my_profile" | "forget_from_profile" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            let base = format!("/v1/code/agents/{}/bots/{}/profile", seg(owner), seg(bot));
+            pass(match name {
+                "save_to_profile" => c.post(&base, body_of(args, &["owner", "bot"])).await,
+                "read_my_profile" => c.get(&base).await,
+                _ => {
+                    let id = str_arg(args, "id").ok_or_else(|| fail("id is required (the entry's, from read_my_profile)"))?;
+                    c.delete(&format!("{base}/{}", seg(id))).await
+                }
+            })
         }
         "teammate_replies" => {
             let owner = c.owner(args)?;

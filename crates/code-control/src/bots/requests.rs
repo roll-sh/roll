@@ -430,6 +430,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
+        "place": super::place::place_json(&p["data"]), "profile_secret": super::profile::secret_json(&p["data"]),
         "sandbox": sandbox, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": answer,
@@ -663,7 +664,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             }
             // Apply the exact change after this write on approval. The card records the
             // outcome, so answering it doesn't start another model turn.
-            ("approval", "manage" | "sandbox") => {}
+            ("approval", "manage" | "sandbox" | "place" | "profile_secret") => {}
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();
@@ -713,6 +714,12 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
         super::manage::approved(&code, &caller, &r.payload["data"]).await?;
+    }
+    // A placement card (§4.5): made where the person chose, as them.
+    if !expired && r.kind == "approval" && r.payload["data"]["for"] == "place"
+        && let Some(opt) = option.as_deref().filter(|o| o.starts_with("space:"))
+    {
+        super::place::approved(&code, &caller, &r.session, &r.payload, opt).await?;
     }
     if !expired && sandbox && option.as_deref() == Some("approve") {
         // A person can close the panel while the backend is responding. Keep the outcome
