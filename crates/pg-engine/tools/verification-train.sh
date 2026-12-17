@@ -7,17 +7,22 @@
 #     tools/verification-train.sh
 #
 # (under `sg docker`). Each build is made once and its test binaries run directly by every stage
-# that needs them, three lanes side by side (each lane's stages in order):
+# that needs them, six lanes side by side from the end of the build (each lane's stages in order):
 #   build    `--profile verify` (release without LTO) every test binary, crash_random again with
 #            `--features powerloss`, and `--profile verify-checked` (debug assertions and overflow
 #            checks at release speed; it replaced the debug build); clippy alongside
-#   lane 1   tests: every crate test binary (verify); crash: crash_random seeds 1-30 x 4 rounds;
-#            power: the power_cut tests, then seeds 1-30 x 4 with CRASH_POWER=1, with and without
-#            CRASH_ASYNC=1 (HANDOFF "Crash recovery", power loss)
+#   lane 1   tests: every crate test binary (verify)
 #   lane 2   checked: every crate test binary (verify-checked)
 #   lane 3   regress: the full regression suite on a private reference (0 newly differing);
 #            iso: isolation (1,647 / 1,648); dump: pg_dump_tap (14,609 passed)
-# Results in $TRAIN_DIR/status, one line a stage: "<stage> <exit> <detail> <time>" (then
+#   lane 4   crash: crash_random seeds 1-30 x 4 rounds (crash-binary after it, TRAIN_ENGINE_BIN);
+#            power-cut: the power_cut tests
+#   lane 5   crash-power: seeds 1-30 x 4 with CRASH_POWER=1 (HANDOFF "Crash recovery", power loss)
+#   lane 6   crash-power-async: the same with CRASH_ASYNC=1
+# (Lanes 4 to 6 ran after lane 1's tests until agent 363: 24 minutes at the end of a train, with
+# nothing else of it running. Each crash run has a directory of its own and its kills come at
+# seeded points of its own steps, so they share nothing with the other lanes but the CPUs.)
+# Results in $TRAIN_DIR/status, one line a stage as it ends: "<stage> <exit> <detail> <time>" (then
 # "done 0"); the detail of a failed stage says why (the failing tests, the newly differing units,
 # "engine did not start", a panic's message). Logs in $TRAIN_DIR/<stage>.log, the tests' per
 # binary in $TRAIN_DIR/tests/; each failing test, one "<name>\t<message>" line, in
@@ -210,10 +215,10 @@ lane3() {
   fi
 }
 
-# --- lane 1: release tests and the crash stages ------------------------------------------------
-lane1() {
-  want tests && crate_tests tests "$D/bins"
-  SEEDS=$(seq -s, 1 30)
+# --- lane 1: release tests; lanes 4 to 6: the crash stages -------------------------------------
+lane1() { want tests && crate_tests tests "$D/bins"; }
+SEEDS=$(seq -s, 1 30)
+lane4() {
   if want crash; then
     CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random >"$D/crash.log" 2>&1; rc=$?
     st crash "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash.log" crash_random "$D/crash.fails")")"
@@ -229,16 +234,25 @@ lane1() {
     run crash_random@power power_cut >"$D/power-cut.log" 2>&1; rc=$?
     [ $rc = 0 ] || python3 -I "$TOOLS/train-why.py" libtest crash_random@power "$D/power-cut.log" "$D/power-cut.fails"
     st power-cut "$rc $(grep -o '[0-9]* passed' "$D/power-cut.log" | tail -1)$([ $rc = 0 ] || echo "; $(cut -f1 "$D/power-cut.fails" | paste -sd' ' -)")"
-    CRASH_POWER=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power.log" 2>&1; rc=$?
-    st crash-power "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power.log" crash-power "$D/crash-power.fails")")"
-    CRASH_POWER=1 CRASH_ASYNC=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power-async.log" 2>&1; rc=$?
-    st crash-power-async "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power-async.log" crash-power-async "$D/crash-power-async.fails")")"
   fi
+}
+lane5() {
+  [ $POWER = 1 ] || return 0
+  CRASH_POWER=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power.log" 2>&1; rc=$?
+  st crash-power "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power.log" crash-power "$D/crash-power.fails")")"
+}
+lane6() {
+  [ $POWER = 1 ] || return 0
+  CRASH_POWER=1 CRASH_ASYNC=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power-async.log" 2>&1; rc=$?
+  st crash-power-async "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power-async.log" crash-power-async "$D/crash-power-async.fails")")"
 }
 
 lane3 & L3=$!
 if want checked; then crate_tests checked "$D/bins-checked" & L2=$!; fi
+lane4 & L4=$!
+lane5 & L5=$!
+lane6 & L6=$!
 lane1
 want checked && wait "$L2"
-wait "$L3"
+wait "$L3" "$L4" "$L5" "$L6"
 st done 0
