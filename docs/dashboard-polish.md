@@ -2869,6 +2869,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   same words in the default branch's commit messages and in every pull request's and issue's title,
   whatever its state, each its list's own search.
 
+## The editor highlights the text (#EDITHL)
+
+- The browser's file editor colours its text as the file page does (shiki, loaded when first
+  needed): the colours are drawn behind the textarea, moved with its scroll, a moment after the
+  typing stops, and always of the text as it is (a line its colours aren't of yet is drawn plain).
+  A file over 200 KB, or of a language roll doesn't know, stays plain text.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2879,7 +2886,6 @@ Ranked by what a person notices first. The top item is in progress.
    days, #2708's.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
-   - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
    - Search shows at most 500 matches.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
