@@ -1,6 +1,6 @@
 import { useSigninHref } from "@/lib/signin-href";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Trash2 } from "lucide-react";
+import { ImagePlus, Trash2 } from "lucide-react";
 import { EditableBody } from "@/components/code/edit-in-place";
 import { Markdown } from "@/components/code/markdown";
 import { useDraft, useLeaveGuard } from "@/lib/drafts";
@@ -17,6 +17,7 @@ import { AckRow } from "./ack-row";
 import { LiveBotAvatar } from "./live-avatar";
 import { BotChip } from "./bot-chip";
 import { MentionTextarea } from "./mention-list";
+import { usePictures } from "@/components/code/use-pictures";
 import { ReactionBar, useReactions, type Reactions } from "./reactions";
 import { TrackingComment, type ViewerSeat } from "./tracking-comment";
 import { useConversation, type ConvSubject, type Shown } from "./use-conversation";
@@ -323,7 +324,11 @@ export function Composer({
   useLeaveGuard(body.trim().length > 0);
   const [sending, setSending] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const ready = body.trim().length > 0 && body.length <= MAX && !sending;
+  // Pictures pasted, dropped or picked go up while the text holds their place; sending waits for them.
+  const box = useRef<HTMLTextAreaElement>(null);
+  const pick = useRef<HTMLInputElement>(null);
+  const pictures = usePictures(repo, body, setBody, box);
+  const ready = body.trim().length > 0 && body.length <= MAX && !sending && !pictures.busy;
   const send = async () => {
     if (!ready) return;
     const text = body;
@@ -345,7 +350,8 @@ export function Composer({
       }}
       className="rounded-xl border border-line bg-panel transition-colors focus-within:border-line-2"
     >
-      <div className="flex items-center gap-1 border-b border-line px-2 pt-1.5" role="tablist" aria-label="Write or preview">
+      <div className="flex items-center gap-1 border-b border-line px-2 pt-1.5">
+        <div className="flex items-center gap-1" role="tablist" aria-label="Write or preview">
         {(
           [
             ["Write", false],
@@ -363,6 +369,27 @@ export function Composer({
             {label}
           </button>
         ))}
+        </div>
+        <button
+          type="button"
+          onClick={() => pick.current?.click()}
+          title="Attach a picture (or paste or drop one)"
+          aria-label="Attach a picture"
+          className="ml-auto inline-flex size-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
+        >
+          <ImagePlus className="size-3.5" strokeWidth={1.5} />
+        </button>
+        <input
+          ref={pick}
+          type="file"
+          accept="image/png,image/jpeg,image/gif,image/webp"
+          multiple
+          hidden
+          onChange={(e) => {
+            pictures.add(e.target.files ?? []);
+            e.target.value = "";
+          }}
+        />
       </div>
       {preview ? (
         <div className="min-h-[84px] px-4 py-3" role="tabpanel" aria-label="Preview">
@@ -375,6 +402,10 @@ export function Composer({
         repo={repo}
         onBots={onBots}
         rows={3}
+        inputRef={box}
+        onPaste={pictures.onPaste}
+        onDrop={pictures.onDrop}
+        onDragOver={pictures.onDragOver}
         aria-label="Comment"
         placeholder={`Comment on this ${kind === "change" ? "pull request" : "issue"}. Type @ to mention a person or a bot.`}
         onKeyDown={(e) => {
@@ -387,9 +418,13 @@ export function Composer({
       />
       )}
       <div className="flex items-center justify-between gap-3 border-t border-line px-3 py-2">
-        {note ? (
+        {note || pictures.note ? (
           <p role="alert" className="min-w-0 text-[12px] text-danger">
-            {note}
+            {note ?? pictures.note}
+          </p>
+        ) : pictures.busy ? (
+          <p role="status" className="truncate text-[12px] text-subtle">
+            Uploading {pictures.busy === 1 ? "a picture" : `${pictures.busy} pictures`}…
           </p>
         ) : (
           <p className="truncate text-[12px] text-subtle">
