@@ -335,14 +335,15 @@ impl Engine {
 /// Nothing of one preview: no secrets environment (`pv-<id>`, so no dynamic credential, followed
 /// key or placeholder), no per-branch variable (`env_for`), no variable of the preview's own, no
 /// branch's URL or credential, no mail catcher's, traces' or OIDC variable, and none of
-/// `ROLL_PREVIEW*` and `ROLL_CHANGE`, whoever set them. A mail provider's API key never goes to
-/// it either: a start whose mail is caught gets none, and a build sends no mail.
+/// `ROLL_PREVIEW*` and `ROLL_CHANGE` (only a start sets them: `roll.toml` and the project's rules
+/// both refuse a `ROLL_*` name). A mail provider's API key never goes to it either: a start
+/// whose mail is caught gets none, and a build sends no mail.
 pub(crate) fn shared_build_env(spec: &ServiceSpec, s: &Settings, repo: &str, revision: &str) -> Vec<(String, String)> {
     let mut env = spec.env.clone();
     for (k, v) in s.env.iter().filter(|(_, v)| !crate::settings::is_reference(v)) {
         set(&mut env, k, v.clone());
     }
-    env.retain(|(k, _)| !(k.starts_with("ROLL_PREVIEW") || k == "ROLL_CHANGE" || MAIL_API_KEYS.contains(&k.as_str())));
+    env.retain(|(k, _)| !MAIL_API_KEYS.contains(&k.as_str()));
     if !spec.worker {
         set(&mut env, "PORT", spec.port.to_string());
     }

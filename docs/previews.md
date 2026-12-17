@@ -1549,8 +1549,8 @@ port = 8080
   - the branched resources' URLs and credentials (`DATABASE_URL`, `REDIS_URL`, the table under
     "Services");
   - `ROLL_PREVIEW`, `ROLL_PREVIEW_URL`, every `ROLL_PREVIEW_URL_<SERVICE>`, `ROLL_PREVIEW_KEY` and
-    `ROLL_CHANGE`. A name that starts `ROLL_PREVIEW` is dropped even when `roll.toml` or the
-    project's `env` set it, so a build can tell it's shared by `ROLL_PREVIEW` being unset;
+    `ROLL_CHANGE`. Neither `roll.toml` nor the project's `env` can set a `ROLL_*` name, so a
+    build can tell it's shared by `ROLL_PREVIEW` being unset;
   - the mail catcher's settings (`SMTP_*`, `MAIL_*`, `EMAIL_*`), traces' (`OTEL_*`), a cloud's
     OIDC variables (`ROLL_OIDC_URL`, `ROLL_OIDC_AUDIENCE`) and the interception's
     `ROLL_INTERCEPT_CA`;

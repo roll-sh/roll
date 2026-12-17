@@ -6509,7 +6509,7 @@ async fn only_the_builds_of_pushes_it_keeps_stay() {
 #[tokio::test]
 async fn previews_of_one_revision_share_one_build_under_build_env_project() {
     use roll_previews::ports::Apps;
-    let rules = json!({ "enabled": true, "env": { "NODE_ENV": "production", "RESEND_API_KEY": "re_live_1", "ROLL_PREVIEW_URL": "https://set.by.hand" }, "env_for": { "feat/*": { "PER_BRANCH": "1" } } });
+    let rules = json!({ "enabled": true, "env": { "NODE_ENV": "production", "RESEND_API_KEY": "re_live_1" }, "env_for": { "feat/*": { "PER_BRANCH": "1" } } });
     let e = env(rules);
     e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
     *e.code.build.lock() = Some("npm ci && npm run build".into());
