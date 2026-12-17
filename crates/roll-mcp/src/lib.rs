@@ -1182,7 +1182,7 @@ impl Ctx {
             let asks = match (tools::by_name(name), self.upstream.iter().find(|o| o.name == name)) {
                 (Some(tool), _) => {
                     let actions = &tool.ask_scope().actions;
-                    self.might_ask(tool.product, tool.ask_scope(), policy) || self.guard_asks(tool.egress() || writes_repo(tool.product, actions), actions, policy)
+                    self.might_ask(tool.product, tool.ask_scope(), policy) || self.guard_asks(tool.egress() || tool.lands_somewhere() || writes_repo(tool.product, actions), actions, policy)
                 }
                 // An upstream's tool: an `approval` of its own is its own argument and stays;
                 // roll's is there only where a call of its pinned action can wait.
