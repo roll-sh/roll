@@ -31,6 +31,7 @@ pub mod setspill;
 pub mod sizing;
 pub mod skipcount;
 pub mod spill;
+mod storedrow;
 pub mod replication;
 pub mod rowsize;
 pub mod toast;
@@ -85,6 +86,27 @@ pub struct Computed {
     /// sequential scan reads its chunks on this thread, with workers on or off, where its
     /// serial path makes each row at a higher cost. With `proj`, of those columns alone.
     pub whole: bool,
+}
+
+/// A batch of a scan's rows as they are stored (`Node::next_stored_batch`): each row's encoded
+/// values (`storage::row::encode_row`'s bytes: its header gone, its out-of-line values put
+/// back, every column of the table there) one after another, and where each ends.
+#[derive(Default)]
+pub struct StoredBatch {
+    pub bytes: Vec<u8>,
+    pub ends: Vec<u32>,
+}
+
+impl StoredBatch {
+    /// The rows, in the scan's order.
+    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
+        let mut from = 0;
+        self.ends.iter().map(move |&e| {
+            let r = &self.bytes[from..e as usize];
+            from = e as usize;
+            r
+        })
+    }
 }
 
 /// What a bounded sort wants of the rows below it (`Node::topk_below`): its bound, and its
@@ -316,6 +338,22 @@ pub trait Node {
     /// row from the first: no row of it is made a vector.
     fn next_flat(&mut self, _ctx: &ExecCtx) -> Result<Option<(Vec<Value>, usize)>> {
         Err(crate::error::internal("a node without batches was asked for one"))
+    }
+
+    /// Before this node's first row, asked by a reader of every row in the scan's order that
+    /// holds them as bytes (a Sort, `ExtSort::put_stored`): whether its rows come as they are
+    /// stored, a batch at a time (`next_stored_batch`), no value made of them here. An unfiltered
+    /// sequential scan that reads its chunks on this thread (`Computed::whole`) says yes;
+    /// its rows are then read through `next_stored_batch` alone. False: nothing was changed but
+    /// what `Computed::whole` changes (`nodes::read_in_chunks` need not ask again).
+    fn stored_rows(&mut self, _ctx: &ExecCtx) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// The next batch of this node's rows as stored; None: the end. Asked only of a node
+    /// that said yes to `stored_rows`, and then for every row.
+    fn next_stored_batch(&mut self, _ctx: &ExecCtx) -> Result<Option<StoredBatch>> {
+        Err(crate::error::internal("a node without stored rows was asked for them"))
     }
 
     /// A bounded sort above reads this node's rows (before its first) and wants only those
@@ -2208,6 +2246,19 @@ impl<'a> ExecCtx<'a> {
     }
 }
 
+thread_local! {
+    /// The rows `collect` has returned on this thread: plans run to their end with every row
+    /// held.
+    static COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Testing: how many rows `collect` has held and returned on this thread (a node that reads
+/// an input as it comes adds none).
+#[doc(hidden)]
+pub fn rows_collected_for_test() -> usize {
+    COLLECTED.with(|n| n.get())
+}
+
 /// Run a plan to completion (as a statement of its own when none runs in `ctx`).
 pub fn collect(plan: &Arc<Plan>, ctx: &ExecCtx, limit: Option<usize>) -> Result<Vec<Row>> {
     let run = || ctx.statement(|| {
@@ -2223,6 +2274,7 @@ pub fn collect(plan: &Arc<Plan>, ctx: &ExecCtx, limit: Option<usize>) -> Result<
                 break;
             }
         }
+        COLLECTED.with(|n| n.set(n.get() + out.len()));
         Ok(out)
     });
     // A materialized SQL-function call ends its executor before returning its value.

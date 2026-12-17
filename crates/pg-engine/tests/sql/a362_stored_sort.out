@@ -1,0 +1,350 @@
+> CREATE TABLE a362_ss (id int, k int, g int8, d date, f float8, n numeric, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a362_ss SELECT i, CASE WHEN i % 17 = 0 THEN NULL ELSE i * 7919 % 13 END, i % 5 - 2, date '2020-01-01' + i % 7,
+>   CASE WHEN i % 31 = 0 THEN 'NaN' WHEN i % 29 = 0 THEN NULL ELSE (i % 4) / 2.0 - 0.5 END,
+>   CASE WHEN i % 23 = 0 THEN NULL ELSE (i % 1000) * 123.456 END, left(repeat('ab', 70), i % 140)
+>   FROM generate_series(1, 60000) i
+-- INSERT 0 60000
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY k OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+58412 | NULL | 0 | 2020-01-05 | -0.5 | 50863.872 | 32
+58463 | NULL | 1 | 2020-01-07 | 1 | 57160.128 | 83
+58191 | NULL | -1 | 2020-01-01 | 1 | 23580.096 | 91
+58293 | NULL | 1 | 2020-01-05 | 0 | 36172.608 | 53
+58225 | NULL | -2 | 2020-01-07 | 0 | 27777.600 | 125
+58276 | NULL | -1 | 2020-01-02 | -0.5 | 34073.856 | 36
+58208 | NULL | 1 | 2020-01-04 | -0.5 | 25678.848 | 108
+58259 | NULL | 2 | 2020-01-06 | 1 | NULL | 19
+58310 | NULL | -2 | 2020-01-01 | 0.5 | 38271.360 | 70
+58378 | NULL | 1 | 2020-01-06 | 0.5 | 46666.368 | 138
+58429 | NULL | 2 | 2020-01-01 | 0 | 52962.624 | 49
+58361 | NULL | -1 | 2020-01-03 | 0 | 44567.616 | 121
+58446 | NULL | -1 | 2020-01-04 | 0.5 | 55061.376 | 66
+58395 | NULL | -2 | 2020-01-02 | 1 | 48765.120 | 15
+58242 | NULL | 0 | 2020-01-03 | 0.5 | 29876.352 | 2
+-- SELECT 15
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY k DESC NULLS LAST, g OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+54604 | NULL | 2 | 2020-01-05 | -0.5 | 74567.424 | 4
+54434 | NULL | 2 | 2020-01-03 | 0.5 | 53579.904 | 114
+54519 | NULL | 2 | 2020-01-04 | 1 | 64073.664 | 59
+54689 | NULL | 2 | 2020-01-06 | 0 | 85061.184 | 89
+53414 | NULL | 2 | 2020-01-05 | 0.5 | 51110.784 | 74
+53244 | NULL | 2 | 2020-01-03 | NULL | 30123.264 | 44
+53159 | NULL | 2 | 2020-01-02 | 1 | 19629.504 | 99
+53329 | NULL | 2 | 2020-01-04 | 0 | 40617.024 | 129
+53499 | NULL | 2 | 2020-01-06 | 1 | 61604.544 | 19
+53669 | NULL | 2 | 2020-01-01 | 0 | 82592.064 | 49
+53584 | NULL | 2 | 2020-01-07 | -0.5 | 72098.304 | 104
+54179 | NULL | 2 | 2020-01-07 | 1 | 22098.624 | 139
+54349 | NULL | 2 | 2020-01-02 | 0 | NULL | 29
+54094 | NULL | 2 | 2020-01-06 | 0.5 | 11604.864 | 54
+54264 | NULL | 2 | 2020-01-01 | -0.5 | 32592.384 | 84
+-- SELECT 15
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY g, d DESC OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+53529 | 3 | 2 | 2020-01-01 | 0 | 65308.224 | 49
+53634 | 5 | 2 | 2020-01-01 | 0.5 | 78271.104 | 14
+53494 | 11 | 2 | 2020-01-01 | 0.5 | 60987.264 | 14
+53704 | 2 | 2 | 2020-01-01 | -0.5 | 86913.024 | 84
+53669 | NULL | 2 | 2020-01-01 | 0 | 82592.064 | 49
+53739 | 7 | 2 | 2020-01-01 | 1 | 91233.984 | 119
+54229 | 12 | 2 | 2020-01-01 | 0 | 28271.424 | 49
+54369 | 6 | 2 | 2020-01-01 | 0 | 45555.264 | 49
+54264 | NULL | 2 | 2020-01-01 | -0.5 | 32592.384 | 84
+54194 | 7 | 2 | 2020-01-01 | 0.5 | 23950.464 | 14
+54334 | 1 | 2 | 2020-01-01 | 0.5 | 41234.304 | 14
+54299 | 9 | 2 | 2020-01-01 | 1 | 36913.344 | 119
+54159 | 2 | 2 | 2020-01-01 | 1 | 19629.504 | 119
+54089 | 5 | 2 | 2020-01-01 | 0 | 10987.584 | 49
+54124 | 10 | 2 | 2020-01-01 | -0.5 | 15308.544 | 84
+-- SELECT 15
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY f DESC, g OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+54324 | 7 | 2 | 2020-01-05 | -0.5 | 39999.744 | 4
+54164 | 12 | 2 | 2020-01-06 | -0.5 | 20246.784 | 124
+54304 | 6 | 2 | 2020-01-06 | -0.5 | 37530.624 | 124
+54264 | NULL | 2 | 2020-01-01 | -0.5 | 32592.384 | 84
+54344 | 8 | 2 | 2020-01-04 | -0.5 | 42468.864 | 24
+54124 | 10 | 2 | 2020-01-01 | -0.5 | 15308.544 | 84
+54084 | 8 | 2 | 2020-01-03 | -0.5 | 10370.304 | 44
+54284 | 5 | 2 | 2020-01-07 | -0.5 | 35061.504 | 104
+54144 | 11 | 2 | 2020-01-07 | -0.5 | 17777.664 | 104
+54184 | 0 | 2 | 2020-01-05 | -0.5 | 22715.904 | 4
+54384 | 10 | 2 | 2020-01-02 | -0.5 | 47407.104 | 64
+54364 | 9 | 2 | 2020-01-03 | -0.5 | 44937.984 | 44
+54244 | 3 | 2 | 2020-01-02 | -0.5 | 30123.264 | 64
+54104 | 9 | 2 | 2020-01-02 | -0.5 | 12839.424 | 64
+54204 | 1 | 2 | 2020-01-04 | -0.5 | 25185.024 | 24
+-- SELECT 15
+
+> SELECT * FROM a362_ss ORDER BY d, k NULLS FIRST OFFSET 59997
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | t:text
+6 | 12 | -1 | 2020-01-07 | 0.5 | 740.736 | ababab
+279 | 12 | 2 | 2020-01-07 | NaN | 34444.224 | abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababa
+97 | 12 | 0 | 2020-01-07 | 0 | 11975.232 | ababababababababababababababababababababababababababababababababababababababababababababababababa
+-- SELECT 3
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ss ORDER BY k OFFSET 0) x
+md5:text
+c11b651812a55eb3648b35aeab2b8198
+-- SELECT 1
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ss ORDER BY g DESC, d OFFSET 0) x
+md5:text
+f5a20cc2cd9a584231fbbb37d0213283
+-- SELECT 1
+
+> SET work_mem = '1MB'
+-- SET
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY k OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+35564 | NULL | 2 | 2020-01-05 | -0.5 | 69629.184 | 4
+37757 | NULL | 0 | 2020-01-07 | 0 | 93456.192 | 97
+34697 | NULL | 0 | 2020-01-06 | 0 | 86048.832 | 117
+35972 | NULL | 0 | 2020-01-07 | -0.5 | NULL | 132
+32725 | NULL | -2 | 2020-01-01 | 0 | 89505.600 | 105
+33473 | NULL | 1 | 2020-01-07 | 0 | 58394.688 | 13
+32980 | NULL | -2 | 2020-01-04 | -0.5 | 120986.880 | 80
+36907 | NULL | 0 | 2020-01-04 | 1 | 111974.592 | 87
+35139 | NULL | 2 | 2020-01-07 | 1 | 17160.384 | 139
+36550 | NULL | -2 | 2020-01-04 | 0.5 | 67900.800 | 10
+34714 | NULL | 2 | 2020-01-02 | 0.5 | 88147.584 | 134
+33592 | NULL | 0 | 2020-01-07 | -0.5 | 73085.952 | 132
+35309 | NULL | 2 | 2020-01-02 | NaN | 38147.904 | 29
+33694 | NULL | 2 | 2020-01-04 | 0.5 | 85678.464 | 94
+38352 | NULL | 0 | 2020-01-07 | -0.5 | 43456.512 | 132
+-- SELECT 15
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY k DESC NULLS LAST, g OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+26129 | NULL | 2 | 2020-01-06 | NULL | 15925.824 | 89
+29274 | NULL | 2 | 2020-01-01 | 0.5 | 33826.944 | 14
+32164 | NULL | 2 | 2020-01-07 | -0.5 | 20246.784 | 104
+31569 | NULL | 2 | 2020-01-07 | 0 | 70246.464 | 69
+30804 | NULL | 2 | 2020-01-05 | -0.5 | 99258.624 | 4
+29189 | NULL | 2 | 2020-01-07 | 0 | 23333.184 | 69
+32334 | NULL | 2 | 2020-01-02 | 0.5 | 41234.304 | 134
+29359 | NULL | 2 | 2020-01-02 | 1 | 44320.704 | 99
+30294 | NULL | 2 | 2020-01-06 | 0.5 | 36296.064 | 54
+28424 | NULL | 2 | 2020-01-05 | -0.5 | 52345.344 | 4
+28084 | NULL | 2 | 2020-01-01 | -0.5 | 10370.304 | 84
+28934 | NULL | 2 | 2020-01-04 | 0.5 | NULL | 94
+28254 | NULL | 2 | 2020-01-03 | 0.5 | 31357.824 | 114
+30719 | NULL | 2 | 2020-01-04 | 1 | 88764.864 | 59
+26979 | NULL | 2 | 2020-01-02 | 1 | NULL | 99
+-- SELECT 15
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY g, d DESC OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+45934 | NULL | 2 | 2020-01-01 | 0.5 | 115307.904 | 14
+51429 | 2 | 2 | 2020-01-01 | NaN | 52962.624 | 49
+50694 | NULL | 2 | 2020-01-01 | 0.5 | 85678.464 | 14
+48594 | 0 | 2 | 2020-01-01 | 0.5 | 73332.864 | 14
+49574 | 10 | 2 | 2020-01-01 | 0.5 | 70863.744 | 14
+46494 | 12 | 2 | 2020-01-01 | 0.5 | 60987.264 | 14
+45409 | 0 | 2 | 2020-01-01 | 0 | 50493.504 | 49
+48699 | 2 | 2 | 2020-01-01 | 1 | 86295.744 | 119
+48874 | 1 | 2 | 2020-01-01 | 0.5 | 107900.544 | 14
+47999 | 6 | 2 | 2020-01-01 | 1 | 123332.544 | 119
+49889 | 3 | 2 | 2020-01-01 | 0 | 109752.384 | 49
+49819 | 6 | 2 | 2020-01-01 | 1 | 101110.464 | 119
+45969 | 2 | 2 | 2020-01-01 | 0 | 119628.864 | 49
+49259 | 4 | 2 | 2020-01-01 | NaN | 31975.104 | 119
+48454 | 6 | 2 | 2020-01-01 | 0.5 | 56049.024 | 14
+-- SELECT 15
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY f DESC, g OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+29684 | 10 | 2 | 2020-01-05 | -0.5 | 84443.904 | 4
+29664 | 9 | 2 | 2020-01-06 | -0.5 | 81974.784 | 124
+29644 | 8 | 2 | 2020-01-07 | -0.5 | 79505.664 | 104
+29624 | 7 | 2 | 2020-01-01 | -0.5 | NULL | 84
+27204 | 3 | 2 | 2020-01-03 | -0.5 | 25185.024 | 44
+29604 | 6 | 2 | 2020-01-02 | -0.5 | 74567.424 | 64
+26404 | 2 | 2 | 2020-01-01 | -0.5 | NULL | 84
+29584 | 5 | 2 | 2020-01-03 | -0.5 | 72098.304 | 44
+29564 | 4 | 2 | 2020-01-04 | -0.5 | 69629.184 | 24
+27184 | 2 | 2 | 2020-01-04 | -0.5 | 22715.904 | 24
+31804 | 12 | 2 | 2020-01-04 | -0.5 | 99258.624 | 24
+29544 | 3 | 2 | 2020-01-05 | -0.5 | 67160.064 | 4
+29524 | 2 | 2 | 2020-01-06 | -0.5 | 64690.944 | 124
+29504 | 1 | 2 | 2020-01-07 | -0.5 | 62221.824 | 104
+27164 | 1 | 2 | 2020-01-05 | -0.5 | 20246.784 | 4
+-- SELECT 15
+
+> SELECT * FROM a362_ss ORDER BY d, k NULLS FIRST OFFSET 59997
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | t:text
+4738 | 12 | 1 | 2020-01-07 | 0.5 | NULL | ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab
+1007 | 12 | 0 | 2020-01-07 | 1 | 864.192 | abababababababababababababa
+5102 | 12 | 0 | 2020-01-07 | 0.5 | 12592.512 | ababababababababababababababababababababababababababababababab
+-- SELECT 3
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ss ORDER BY k OFFSET 0) x
+md5:text
+b175752a1beca160317eb7814d838b2b
+-- SELECT 1
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ss ORDER BY g DESC, d OFFSET 0) x
+md5:text
+c7025bd99504adf6e2f0a622ccdd631a
+-- SELECT 1
+
+> SET work_mem = '64MB'
+-- SET
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY k OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+1547 | NULL | 0 | 2020-01-01 | 1 | 67530.432 | 7
+14025 | NULL | -2 | 2020-01-05 | 0 | 3086.400 | 25
+7106 | NULL | -1 | 2020-01-02 | 0.5 | 13086.336 | 106
+26061 | NULL | -1 | 2020-01-01 | 0 | 7530.816 | 21
+38080 | NULL | -2 | 2020-01-01 | -0.5 | 9876.480 | 0
+32674 | NULL | 2 | 2020-01-06 | NaN | 83209.344 | 54
+204 | NULL | 2 | 2020-01-02 | -0.5 | 25185.024 | 64
+23256 | NULL | -1 | 2020-01-03 | -0.5 | 31604.736 | 16
+38063 | NULL | 1 | 2020-01-05 | 1 | 7777.728 | 123
+29699 | NULL | 2 | 2020-01-06 | 1 | 86295.744 | 19
+14042 | NULL | 0 | 2020-01-01 | 0.5 | 5185.152 | 42
+48892 | NULL | 0 | 2020-01-05 | -0.5 | 110122.752 | 32
+17493 | NULL | 1 | 2020-01-01 | 0 | 60863.808 | 133
+19397 | NULL | 0 | 2020-01-01 | 0 | 49012.032 | 77
+38046 | NULL | -1 | 2020-01-02 | 0.5 | 5678.976 | 106
+-- SELECT 15
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY k DESC NULLS LAST, g OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+57919 | NULL | 2 | 2020-01-02 | 1 | 113456.064 | 99
+46019 | NULL | 2 | 2020-01-02 | 1 | 2345.664 | 99
+47634 | NULL | 2 | 2020-01-07 | 0.5 | 78271.104 | 34
+31229 | NULL | 2 | 2020-01-03 | 0 | 28271.424 | 9
+26554 | NULL | 2 | 2020-01-04 | 0.5 | 68394.624 | 94
+36584 | NULL | 2 | 2020-01-03 | -0.5 | 72098.304 | 44
+14824 | NULL | 2 | 2020-01-06 | -0.5 | 101727.744 | 124
+24769 | NULL | 2 | 2020-01-04 | NaN | 94937.664 | 129
+6834 | NULL | 2 | 2020-01-03 | 0.5 | 102962.304 | 114
+34884 | NULL | 2 | 2020-01-04 | -0.5 | 109135.104 | 24
+13039 | NULL | 2 | 2020-01-06 | 1 | 4814.784 | 19
+50694 | NULL | 2 | 2020-01-01 | 0.5 | 85678.464 | 14
+21709 | NULL | 2 | 2020-01-03 | 0 | 87530.304 | 9
+43129 | NULL | 2 | 2020-01-03 | 0 | 15925.824 | 9
+45934 | NULL | 2 | 2020-01-01 | 0.5 | 115307.904 | 14
+-- SELECT 15
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY g, d DESC OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+5999 | 12 | 2 | 2020-01-01 | 1 | 123332.544 | 119
+19439 | 8 | 2 | 2020-01-01 | 1 | 54197.184 | 119
+25949 | 2 | 2 | 2020-01-01 | 0 | 117159.744 | 49
+31969 | 4 | 2 | 2020-01-01 | 0 | 119628.864 | 49
+34419 | 3 | 2 | 2020-01-01 | 1 | 51728.064 | 119
+38969 | 3 | 2 | 2020-01-01 | 0 | 119628.864 | 49
+16989 | 9 | 2 | 2020-01-01 | 0 | 122097.984 | 49
+7399 | 4 | 2 | 2020-01-01 | 1 | 49258.944 | 119
+1099 | 1 | 2 | 2020-01-01 | 1 | 12222.144 | 119
+10339 | 8 | 2 | 2020-01-01 | 1 | 41851.584 | 119
+54859 | NULL | 2 | 2020-01-01 | 1 | 106048.704 | 119
+19474 | 0 | 2 | 2020-01-01 | 0.5 | 58518.144 | 14
+5474 | NULL | 2 | 2020-01-01 | 0.5 | NULL | 14
+46284 | 8 | 2 | 2020-01-01 | NULL | 35061.504 | 84
+44569 | 10 | 2 | 2020-01-01 | 0 | 70246.464 | 49
+-- SELECT 15
+
+> SELECT id, k, g, d, f, n, length(t) FROM (SELECT * FROM a362_ss ORDER BY f DESC, g OFFSET 59985) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4
+24444 | 8 | 2 | 2020-01-01 | -0.5 | 54814.464 | 84
+57184 | 7 | 2 | 2020-01-02 | -0.5 | 22715.904 | 64
+28764 | NULL | 2 | 2020-01-02 | -0.5 | 94320.384 | 64
+11544 | 0 | 2 | 2020-01-02 | -0.5 | 67160.064 | 64
+52304 | 10 | 2 | 2020-01-01 | -0.5 | 37530.624 | 84
+11524 | 12 | 2 | 2020-01-03 | -0.5 | 64690.944 | 44
+50204 | 9 | 2 | 2020-01-01 | -0.5 | 25185.024 | 84
+25884 | 2 | 2 | 2020-01-06 | -0.5 | 109135.104 | 124
+51944 | 5 | 2 | 2020-01-05 | -0.5 | 116542.464 | 4
+46704 | 3 | 2 | 2020-01-01 | -0.5 | 86913.024 | 84
+11504 | 11 | 2 | 2020-01-04 | -0.5 | 62221.824 | 24
+42744 | 0 | 2 | 2020-01-03 | -0.5 | 91851.264 | 44
+28744 | 2 | 2 | 2020-01-03 | -0.5 | 91851.264 | 44
+40204 | 3 | 2 | 2020-01-04 | -0.5 | NULL | 24
+7184 | 3 | 2 | 2020-01-03 | -0.5 | 22715.904 | 44
+-- SELECT 15
+
+> SELECT * FROM a362_ss ORDER BY d, k NULLS FIRST OFFSET 59997
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | t:text
+51967 | 12 | 0 | 2020-01-07 | 1 | 119381.952 | abababababababababababababa
+23484 | 12 | 2 | 2020-01-07 | -0.5 | 59752.704 | abababababababababababababababababababababababababababababababababababababababababababababababababababab
+58155 | 12 | -2 | 2020-01-07 | 1 | 19135.680 | abababababababababababababababababababababababababababa
+-- SELECT 3
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ss ORDER BY k OFFSET 0) x
+md5:text
+eed8cb43c250e85f457d1120a7974214
+-- SELECT 1
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ss ORDER BY g DESC, d OFFSET 0) x
+md5:text
+3a85788583c9abf11291e83f0f8d4fd3
+-- SELECT 1
+
+> ALTER TABLE a362_ss ADD COLUMN z int DEFAULT 3
+-- ALTER TABLE
+
+> INSERT INTO a362_ss SELECT i, i % 13, i % 5 - 2, date '2020-01-01' + i % 7, 0.5, 1.5, 'late', i % 3 FROM generate_series(60001, 60400) i
+-- INSERT 0 400
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT id, k, g, d, f, n, length(t), z FROM (SELECT * FROM a362_ss ORDER BY z, k OFFSET 60385) x
+id:int4 | k:int4 | g:int8 | d:date | f:float8 | n:numeric | length:int4 | z:int4
+32895 | NULL | -2 | 2020-01-03 | 1 | 110493.120 | 135 | 3
+32674 | NULL | 2 | 2020-01-06 | NaN | 83209.344 | 54 | 3
+32946 | NULL | -1 | 2020-01-05 | 0.5 | 116789.376 | 46 | 3
+32827 | NULL | 0 | 2020-01-05 | 1 | 102098.112 | 67 | 3
+32912 | NULL | 0 | 2020-01-06 | -0.5 | 112591.872 | 12 | 3
+32810 | NULL | -2 | 2020-01-02 | 0.5 | 99999.360 | 50 | 3
+32708 | NULL | 1 | 2020-01-05 | -0.5 | 87406.848 | 88 | 3
+32793 | NULL | 1 | 2020-01-06 | 0 | 97900.608 | 33 | 3
+32691 | NULL | -1 | 2020-01-02 | 1 | 85308.096 | 71 | 3
+32776 | NULL | -1 | 2020-01-03 | -0.5 | 95801.856 | 16 | 3
+32929 | NULL | 2 | 2020-01-02 | 0 | 114690.624 | 29 | 3
+32759 | NULL | 2 | 2020-01-07 | 1 | 93703.104 | 139 | 3
+32725 | NULL | -2 | 2020-01-01 | 0 | 89505.600 | 105 | 3
+32861 | NULL | -1 | 2020-01-04 | 0 | 106295.616 | 101 | 3
+32878 | NULL | 1 | 2020-01-07 | 0.5 | 108394.368 | 118 | 3
+-- SELECT 15
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ss ORDER BY k, z DESC OFFSET 0) x
+md5:text
+3f5f969f5d5252905e3fae4189683358
+-- SELECT 1
+
+> ALTER TABLE a362_ss DROP COLUMN f
+-- ALTER TABLE
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ss ORDER BY g, z OFFSET 0) x
+md5:text
+5a3753246200ecca821132c1848c1c12
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a362_ss
+-- DROP TABLE
+

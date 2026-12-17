@@ -7982,6 +7982,38 @@ impl Node for ScanNode {
         self.par.as_ref().is_some_and(|p| p.flat()) && self.plan.filter.is_none() && self.plan.limit.is_none()
     }
 
+    /// (A sequential scan that reads its chunks on this thread for a reader of every row,
+    /// `Computed::whole`, hands them on as they are stored: `ParScan::take_stored`.)
+    fn stored_rows(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        if self.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?.is_none() {
+            return Ok(false);
+        }
+        Ok(self.plan.filter.is_none() && self.plan.limit.is_none() && self.par.as_mut().is_some_and(|p| p.take_stored()))
+    }
+
+    /// (A batch counted where `next_par` counts its rows, the scan's end as `next_flat`'s.)
+    fn next_stored_batch(&mut self, ctx: &ExecCtx) -> Result<Option<super::StoredBatch>> {
+        ctx.check()?;
+        let Some(par) = self.par.as_mut() else {
+            return Err(crate::error::internal("a scan without stored rows was asked for them"));
+        };
+        match par.next_stored()? {
+            Some((b, read)) => {
+                self.count_read(read as i64, ctx);
+                self.emitted += b.ends.len();
+                Ok(Some(b))
+            }
+            None => {
+                let n = par.trailing() as i64;
+                self.count_read(n, ctx);
+                self.count_ios_vis(ctx);
+                // (A modelled heap's pages, as the serial scan's end prunes them.)
+                self.prune_to(self.nblocks, ctx);
+                Ok(None)
+            }
+        }
+    }
+
     /// (A parallel scan's batch whole, counted where `next_par` counts its rows: the rows
     /// read once a batch, the scan's end as there.)
     fn next_flat(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<Value>, usize)>> {

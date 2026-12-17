@@ -4214,6 +4214,95 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## INTERSECT and EXCEPT: a row a group, or two Sorts (2026-12-16, agent 361)
+
+cand/a361-36 (HANDOFF "INTERSECT and EXCEPT read their inputs as they come"). A hashed INTERSECT or EXCEPT
+ran both inputs to their end with every row held before it built its table, for any type; a sorted one of
+numerics or bpchar did the same before sorting. The hashed form now keeps a row a group of its first input
+and counts the second, as PostgreSQL's HashSetOp; the sorted one reads both inputs into the plan's Sorts
+past work_mem and counts the second into the first's groups within it.
+
+Builds: verify, e0 = origin f9455043e6's sources, e1 = the candidate's, both `cargo build --profile verify
+--bin roll-engine`; ed1 = a plain dist build of the candidate (`tools/dist.sh`) for the comparison with
+PostgreSQL 18.6. Tables: `a361g_t` `(id int, k int, t text, f float8)`, 1,000,000 rows, `k = id % 40`,
+`t = 'v' || id`, `f = id / 3.0`; `a361n_t` `(id int, n numeric, m numeric)`, 1,000,000 rows, `n = id` and
+`m = id % 40`, each written with one, two or three zero decimals by `id % 3`. The statements, each ending in
+an OFFSET past its rows: hashed `SELECT k FROM a361g_t INTERSECT (EXCEPT) SELECT k + 20 FROM a361g_t` and
+`SELECT m FROM a361n_t INTERSECT SELECT m + 20 FROM a361n_t`; sorted `SELECT n FROM a361n_t WHERE id <=
+600000 INTERSECT (EXCEPT) SELECT n FROM a361n_t WHERE id > 400000 ORDER BY 1` and the same of `id` over
+`a361g_t`.
+
+**Peak memory.** The server's RssAnon sampled every 50 ms while the statement runs once in a fresh server, MB
+over its RssAnon before; PostgreSQL's from its container's cgroup. Two passes of e0 and e1:
+
+| statement | origin | the candidate | PostgreSQL 18.6 |
+|---|---|---|---|
+| hashed INTERSECT, ints of 40 values | 161.6 164.1 | 42.0 42.3 | 3.6 |
+| hashed EXCEPT, the same | 164.5 154.5 | 42.2 42.2 | 2.5 |
+| hashed INTERSECT, numerics of 40 values | 298.6 306.2 | 31.1 30.8 | 3.7 |
+| control: a bare scan of the int table | 40.3 40.0 | 40.4 40.3 |  |
+| control: a bare scan of the numeric table | 29.3 28.9 | 29.2 29.3 |  |
+| sorted INTERSECT, 600,000 + 600,000 numerics, work_mem 256MB | 348.5 335.3 | 203.0 206.4 | 65.9 |
+| the same, 4MB | 267.6 269.6 | 65.5 65.2 | 16.3 |
+| sorted EXCEPT of them, 256MB | 332.9 349.0 | 220.7 214.7 |  |
+| the same, 4MB | 264.4 262.8 | 71.0 74.6 | 16.3 |
+| sorted INTERSECT, 600,000 + 600,000 ints, 256MB | 218.1 218.4 | 157.5 151.2 |  |
+| the same, 4MB | 63.8 70.9 | 69.0 71.4 | 15.0 |
+| control: a plain Sort of 600,000 numerics, 256MB | 151.8 145.3 | 156.3 147.1 |  |
+| the control at 4MB | 58.6 56.9 | 59.4 53.1 |  |
+| a sorted UNION of ints (unchanged path) | 74.3 74.3 | 74.0 74.2 |  |
+| a sorted UNION of numerics at three scales (unchanged path) | 342.4 352.9 | 356.9 356.8 |  |
+
+The hashed forms come down to what a bare scan of their table holds in roll (40 and 29 MB; PostgreSQL's
+whole statement holds 2.5 to 3.7). The sorted ones are under two of roll's plain Sorts of their inputs at
+256MB and at 4MB; what is left to PostgreSQL there is a Sort's own footprint (the section below).
+
+**Instructions**, M user instructions a statement, two passes of each build:
+
+| statement | origin | the candidate | |
+|---|---|---|---|
+| hashed INTERSECT, ints of 40 values | 5,631.6 5,663.2 | 5,606.6 5,600.9 | level |
+| hashed EXCEPT, the same | 5,623.4 5,629.0 | 5,622.0 5,604.2 | level |
+| hashed INTERSECT, numerics of 40 values | 7,313.7 7,289.6 | 7,251.7 7,310.0 | level |
+| sorted INTERSECT, numerics, work_mem 256MB | 6,283.7 6,283.6 | 6,132.6 6,141.4 | -2.3% |
+| the same, 4MB | 8,216.8 8,210.3 | 9,930.8 9,931.7 | +20.9% |
+| sorted EXCEPT, numerics, 256MB | 6,941.4 6,940.6 | 6,823.2 6,776.4 | -2.0% |
+| the same, 4MB | 8,230.1 8,222.4 | 9,960.7 9,961.2 | +21.1% |
+| sorted INTERSECT, ints, 256MB | 5,356.2 5,267.7 | 5,110.3 5,103.9 | -3.9% |
+| the same, 4MB | 6,429.2 6,428.6 | 6,437.9 6,429.4 | level |
+| UNION of ints under ORDER BY | 5,206.9 5,206.0 | 5,217.4 5,210.6 | level |
+| UNION of numerics at three scales under ORDER BY | 12,728.5 12,658.2 | 12,657.1 12,648.7 | level |
+| UNION of numerics at one scale under ORDER BY | 6,404.4 6,388.6 | 6,345.3 6,346.6 | level |
+| UNION of mostly distinct numerics under ORDER BY | 7,244.3 7,244.2 | 7,245.4 7,244.1 | level |
+| UNION with no ORDER BY | 4,744.9 4,764.3 | 4,745.0 4,741.4 | level |
+| UNION ALL | 5,518.2 5,533.3 | 5,519.0 5,516.0 | level |
+
+**The one cost: a sorted INTERSECT or EXCEPT past work_mem, +21%.** Origin sorted its first input wholly in
+memory whatever work_mem said (the 268 MB above at a 4MB setting) and hashed the second. Both inputs now go
+through Sorts that spill, PostgreSQL 18.6's plan for the statement (a SetOp over two Sorts, `external
+merge`): the second input can't be counted against the first's groups without sorting it or holding those
+groups. The same statement at 256MB, where nothing spills, is 2.3% cheaper than origin, and its peak falls
+from 342 to 205 MB.
+
+**Against PostgreSQL 18.6**, the dist build, two passes each:
+
+| statement | the candidate, dist | PostgreSQL 18.6 | |
+|---|---|---|---|
+| hashed INTERSECT, ints of 40 values | 4,928.7 4,915.6 | 1,874.7 1,865.1 | 2.6x |
+| hashed EXCEPT, the same | 4,924.9 4,916.3 | 1,871.4 1,862.0 | 2.6x |
+| hashed INTERSECT, numerics of 40 values | 6,447.9 6,398.0 | 3,356.3 3,352.8 | 1.9x |
+| sorted INTERSECT, numerics, work_mem 256MB | 5,503.4 5,587.6 | 2,289.8 2,277.3 | 2.4x |
+| the same, 4MB | 8,661.6 8,658.7 | 4,667.3 4,645.4 | 1.9x |
+| sorted EXCEPT, numerics, 4MB | 8,642.1 8,640.1 | 3,849.9 3,838.1 | 2.2x |
+| sorted INTERSECT, ints, 4MB | 5,428.2 5,435.0 | 2,575.7 2,566.0 | 2.1x |
+| control: the two scans alone, `SELECT k FROM a361g_t UNION ALL SELECT k + 20 FROM a361g_t` | 3,986.8 3,996.2 | 1,152.3 1,145.0 | 3.5x |
+
+roll is at about twice PostgreSQL's instructions on every cell, and the control shows where: the two scans
+alone cost 3,990 M against 1,150 (a sequential scan of `a361g_t`, 1,000,000 rows of four columns, giving
+`k`, and one giving `k + 20`). Less the scans, the hashed INTERSECT's own work is about 930 M against 720,
+30% over. The sorted cells carry roll's Sorts on top (1.9 to 2.4 times in all). The scan is its own item,
+routed by the coordinator; the statement and the table above are where to start from.
+
 ## A sorted UNION's memory: its Sorts', and work_mem's (2026-12-16, agent 361)
 
 cand/a361-35 (HANDOFF "A sorted UNION reads its arms into its Sorts: work_mem, then disk"). The sorted forms of
@@ -9355,6 +9444,166 @@ Level: each cell's pairs cross or follow the order (the second server of a hold 
 read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
+
+## Sorts and groupings, round 45: a Sort over a sequential scan holds the scan's rows as they are stored (2026-12-15, agent 362)
+
+HANDOFF "Sorts and groupings, round 45" has what it means. Plain dist builds, exact user
+instructions a statement of the server, workers off: **b68** origin `499c690250`, **n71**
+the change on it (the code as handed in but for a rename and comments), **pg** PostgreSQL
+18.6. A fresh server an arm; each arm twice, alternated, in one lane-C hold (the two runs
+within 0.01% but where both are given; the figure is the lesser).
+
+EXPLAIN ANALYZE's Sort Method and kB are the same on b68, n71 and 18.6 in every cell, and
+say nothing of this change: under EXPLAIN ANALYZE a scan makes no chunks, so the Sort there
+holds values. That the stored rows are counted as PostgreSQL counts its tuples is the
+golden `a362_stored_sort`'s (the order of rows of one key through runs follows where each
+run ends) and a unit test's (a sort fed stored rows and one fed their values: the same
+method, kB and order).
+
+**The tables** (1M rows each; `bench/sortcell.sh`): `s32` (id int, k int, r int8) and `s40`
+(id int, r int8, k int), agent 361's window's rows kept (r = its row number in k's
+partition, k = id % 40); `sw`, twelve columns (ints, an int8, an int2, a numeric, a date, a
+short text, a boolean) of `s40`'s rows; `stx` (id, t text of 7 bytes, r).
+
+**Sorts that qualify** (M; change against b68; n71 against 18.6):
+
+| statement | work_mem | b68 | n71 | | 18.6 | |
+|---|---|---|---|---|---|---|
+| `id, k, r FROM s32 ORDER BY r, id OFFSET 999999` | 4MB | 3,609.6 | 2,397.4 | -33.58% | 2,410.2 | -0.5% |
+| | 8MB | 3,590.7 | 2,366.7 | -34.09% | 2,431.9 | -2.7% |
+| | 1GB | 2,683.1 | 2,178.1 | -18.82% | 2,060.4 | +5.7% |
+| `id, r, k FROM s40 ...` (a 40-byte tuple: 16 runs at 4MB, one more pass) | 4MB | 4,655.8 | 3,446.4 | -25.98% | 3,182.3 | +8.3% |
+| | 8MB | 3,591.7 | 2,370.5 | -34.00% | 2,429.9 | -2.4% |
+| | 1GB | 2,682.4 | 2,177.4 | -18.83% | 2,065.8 | +5.4% |
+| `id, k, r FROM s32 ORDER BY r, id` (every row returned) | 4MB | 4,417.8 | 3,205.6 | -27.44% | 4,101.6 | -21.8% |
+| | 8MB | 4,398.9 | 3,174.8 | -27.83% | 4,124.6 | -23.0% |
+| | 1GB | 3,491.3 | 2,986.3 | -14.47% | 3,755.5 | -20.5% |
+| `... FROM s32 ORDER BY r DESC, id DESC OFFSET 999999` | 4MB | 3,636.7 | 2,424.6 | -33.33% | 2,404.2 | +0.8% |
+| | 8MB | 3,601.2 | 2,377.1 | -33.99% | 2,417.7 | -1.7% |
+| | 1GB | 2,677.3 | 2,172.3 | -18.86% | 2,044.0 | +6.3% |
+| `... FROM s32 ORDER BY id OFFSET 999999` (one key) | 4MB | 3,058.7 | 2,205.5 | -27.90% | 2,016.1 | +9.4% |
+| | 8MB | 3,035.4 | 2,174.6 | -28.36% | 1,972.6 | +10.2% |
+| | 1GB | 2,192.8 | 2,102.1 | -4.14% | 1,404.2 | +49.7% |
+| `* FROM sw ORDER BY r, id OFFSET 999999` (twelve columns) | 4MB | 10,059.8 | 7,051.6 | -29.90% | 3,605.3 | +95.6% |
+| | 8MB | 7,418.1 | 4,381.6 | -40.93% | 2,631.3 | +66.5% |
+| | 1GB | 4,806.0 | 4,553.4 (4,562.1) | -5.26% | 2,095.4 | +117.3% |
+
+**Sorts that don't** (level or better: the last commit's, below):
+
+| statement | work_mem | b68 | n71 | | 18.6 |
+|---|---|---|---|---|---|
+| `id, r FROM sw ORDER BY r, id OFFSET 999999` (two of twelve columns: held narrowed) | 4MB / 8MB / 1GB | 3,106.1 / 3,085.1 / 2,285.5 | 3,090.1 (3,099.4) / 3,069.0 (3,077.6) / 2,269.5 | -0.51% / -0.52% / -0.70% | 2,869.5 / 2,892.3 / 2,521.2 |
+| `id, t, r FROM stx ORDER BY t, id OFFSET 999999` (a text key) | 4MB / 8MB / 1GB | 6,906.0 / 5,336.4 / 3,760.2 | 6,886.7 / 5,315.7 / 3,741.3 | -0.28% / -0.39% / -0.50% | 4,143.2 / 3,306.2 / 3,303.2 |
+| the window statement, `id, k, row_number() OVER (PARTITION BY k ORDER BY id) ... ORDER BY r, id OFFSET 999999` | 4MB / 8MB / 1GB | 7,208.9 / 7,217.6 / 5,323.6 | 7,174.2 / 7,182.6 / 5,288.6 | -0.48% / -0.48% / -0.66% | 7,886.2 / 8,067.7 / 7,223.9 |
+
+**The sort and grouping set** (G; the 1M-row `bulk` table of (id, a, b text of about 20
+bytes, c float8) and its neighbours; four runs an arm, equal to 0.01%; results equal):
+
+| cell | b68 | n71 | |
+|---|---|---|---|
+| `SELECT a FROM bulk ORDER BY a OFFSET 999999` | 2.2127 | 2.1967 | -0.72% |
+| `SELECT b FROM bulk ORDER BY b OFFSET 999999` (through runs) | 3.6623 | 3.6443 | -0.49% |
+| `SELECT id ... ORDER BY a % 1000, c DESC OFFSET 999999` | 4.4321 | 4.4161 | -0.36% |
+| the window cell | 7.2831 | 7.2641 | -0.26% |
+| `SELECT count(DISTINCT b) FROM bulk` | 5.2372 | 5.2322 | -0.09% |
+| 100,000 groups; a text grouping; the 1M join | 1.3977; 0.8565; 6.6575 | 1.3976; 0.8566; 6.6557 | +0.00%; +0.01%; -0.03% |
+
+Peak anon + shmem of the server over an arm's whole run of the record's cells: b68 694 and
+695 MB, n71 678 and 711 MB (the earlier builds of the change read 679 to 705 in ten such
+runs, the base 694 to 715 in twelve: the run at 711 is inside the base's own range, and
+did not repeat); 18.6 519 MB.
+
+TPC-H SF1, the 22 (b68 against n68, the build before the off-path fixes below, which
+touch no code a TPC-H statement runs; G): 65.132 -> 65.118 and 65.098 -> 65.085 (-0.02%
+twice), every hash equal, none past 0.3% (q11 +0.20%, q10 +0.13%). A second pass of the base
+read 100.6 G from q11 on with the same hashes (something else in its window): discarded.
+
+**The gated tip against its own origin** (b72 = `4ac15dc251`, n72 = the four commits the
+quick-check passed on it, clippy's fixes among them; A B A B):
+
+| | b72 | n72 | |
+|---|---|---|---|
+| `SELECT a FROM bulk ORDER BY a OFFSET 999999` (G) | 2.2127, 2.2127 | 2.1967, 2.1967 | -0.72% |
+| `SELECT b FROM bulk ORDER BY b OFFSET 999999` (G) | 3.6623, 3.6620 | 3.6443, 3.6443 | -0.49% |
+| `id, k, r FROM s32 ORDER BY r, id OFFSET 999999`, 4MB (M) | 3,614.0, 3,614.2 | 2,412.3, 2,412.4 | -33.25% |
+| the same, 1GB (M) | 2,687.2, 2,687.4 | 2,191.2, 2,191.2 | -18.46% |
+| TPC-H SF1, the 22 (G), three passes an arm | 65.099, 65.106, 65.089 | 65.103, 65.101, 65.092 | +0.01%, -0.01%, +0.00% |
+
+Every hash of the 22 equal. q13 reads at two levels by server start in both arms (b72
+3.503, 3.498, 3.518; n72 3.521, 3.503, 3.499); nothing else past 0.11%. The two-int-key
+cells are 0.3 to 0.4 of a point under n71's (about 11 instructions a row: `storedrow::
+measure`'s loop is an iterator over the types here, a counted loop there; not traced
+further). In the build `<SortNode as Node>::next` is 40 bytes and `SortNode::first` its own
+symbol; memchr_aligned has 82 call sites in both, none in `ExtSort::dump`. Peak of these
+short runs: 290 and 289 MB, 308 and 289.
+
+**The tip as handed in against its origin** (b73 = `d34066d91b`, n73 = the five commits
+replayed onto it; A B A B). Agent 361's sorted UNION landed between the two origins: it
+reads its arms' Sorts through `Sorted::next` from a place of its own
+(`setop_sorted.rs`), the function this round gives one more arm, so its cells are here.
+
+| | b73 | n73 | |
+|---|---|---|---|
+| `SELECT a FROM bulk ORDER BY a OFFSET 999999` (G) | 2.2127, 2.2127 | 2.1967, 2.1967 | -0.72% |
+| `SELECT b FROM bulk ORDER BY b OFFSET 999999` (G) | 3.6623, 3.6623 | 3.6439, 3.6443 | -0.50% |
+| `id, k, r FROM s32 ORDER BY r, id OFFSET 999999`, 4MB (M) | 3,614.2, 3,614.0 | 2,412.4, 2,412.3 | -33.25% |
+| the same, 1GB (M) | 2,687.4, 2,687.4 | 2,191.1, 2,191.1 | -18.47% |
+| `SELECT id FROM s32 UNION SELECT id FROM s40 ORDER BY 1 OFFSET 999999`, 256MB (M) | 5,780.4, 5,761.5 | 5,769.1, 5,776.1 | +0.03% |
+| the same, 4MB (M) | 8,136.5, 8,127.1 | 8,128.2, 8,135.7 | +0.00% |
+| `SELECT id, k FROM s32 UNION SELECT id, k FROM s40 ORDER BY 1, 2 OFFSET 999999`, 256MB (M) | 6,571.2, 6,570.8 | 6,571.9, 6,572.3 | +0.02% |
+| the same, 4MB, after the three cells above in its server (M) | 9,713.5, 9,656.8 | 9,676.9, 9,761.5 | +0.35%, inside either arm's own 0.6% to 0.9% |
+| the same, 4MB, alone in a fresh server, four times an arm (M) | 9,631.3, 9,629.8, 9,639.4, 9,633.2 | 9,634.1, 9,637.5, 9,640.2, 9,649.6 | +0.07% |
+
+Both UNIONs run the sorted form (two Sorts: external merge, Disk 11768kB and 17704kB each;
+quicksort, 24577kB and 48014kB), the same in both arms. The two-column UNION at 4MB reads
+by where it comes in its server, in both arms: last of four it spread 0.6% and 0.9% over
+two runs of one binary, alone 0.10% and 0.16%. Peak of the sort cells' short runs: 291 and
+290 MB, 291 and 289. Not run on this tip: TPC-H's 22, the rest of the record's cells.
+
+**What it reads.** The sort through runs gains a quarter to two fifths: the scan's rows are
+not made (about 1,100 instructions a row of three columns), nor encoded again for the run.
+In memory less, 14% to 19%: there every row is made once all the same, when it is handed
+up (an OFFSET's skipped rows too), and what goes is the scan's dearer way of making it and
+the key and length from values. One key in memory gains 4%, nearly all of it the last
+commit's: its base is a sort of one packed word with nothing else to save. The wide table
+gains 30% to 41% on disk and 5% in memory, and stays the furthest from 18.6 (2.2 times in
+memory): twelve values made a row at hand-up.
+
+**`SortNode::next`, by an exact count** (Intel PT, `bench/ptcell.sh`: 100,000 rows of
+`bulk`'s shape, every thread of the server, one statement; instructions):
+
+| | b68 (origin) | the change without the last commit (n70) | n71 |
+|---|---|---|---|
+| `<SortNode as Node>::next`, 100,001 calls | 6,401,798 | 6,702,209 | 900,009 (9.0 a call) |
+| `SortNode::first`, one call (reading the input: 39 a row) | in `next` | in `next` | 3,902,212 |
+| a call of `next` on its own | about 25 | about 28 | 9 |
+| `SELECT a ... ORDER BY a OFFSET 99999` in memory, the statement | 149,586,243 | 149,874,547 (+288,304) | 147,985,043 (-1,601,200: 16.0 a row) |
+| `SELECT b ... ORDER BY b OFFSET 99999` at 256kB, the statement | 403,105,512 | 403,328,498 (+222,986) | 401,433,199 (-1,672,313) |
+
+In the dist build `<SortNode as Node>::next` is 40 bytes and `SortNode::first` a function
+of its own (15.5 kB).
+
+**On the way** (the same cells, earlier builds of the change, each against its base; M but
+where said):
+
+| | base | the build | |
+|---|---|---|---|
+| `Sorted::next` not inlined with the new variant's work in it: two of twelve / a text key / the window statement, 1GB | 2,285.5 / 3,760.3 / 5,323.7 | 2,310.5 / 3,782.3 / 5,370.7 | +1.10% / +0.59% / +0.88% |
+| no numerics read in place (each row made, counted, encoded, made again): the twelve columns, 1GB | 4,806.2 | 7,193.9 | +49.68% |
+| numerics found, but two walks of the row and the numeric made for its length: the same | 4,806.1 | 5,129.2 | +6.72% |
+| a second caller of `Packer::key` (the fallback's): two of twelve, 4MB / 8MB; the window, 4MB / 8MB | 3,106.1 / 3,085.1; 7,209.0 / 7,217.6 | 3,119.1 / 3,094.7; 7,228.7 / 7,233.8 | +0.42% / +0.31%; +0.27% / +0.22% |
+| `storedrow::measure` a function of its own (two callers): two int keys, 1GB | 2,683.0 | 2,236.1 | -16.66% (-17.19% inlined) |
+| the stored rows' case in `ExtSort::dump` (then out of line but called from it, n69): one text column through runs; `count(DISTINCT b)` (G) | 3.6623; 5.2372 | 3.6862; 5.2550 | +0.65%; +0.34% |
+| the same by an exact count, 100,000 rows: memchr_aligned / `ExtSort::dump` / the statement | 676,462 (10,924 calls) / 16,836,677 / 403,105,512 | 6,644,693 (100,002 calls) / 12,824,130 / 405,581,281 | +24.8 a row: memchr no longer inlined where `dump` sorts a run of strings |
+| `dump` as origin's, `sort_stored` out of line, `next` not yet split (n70): the int sort (G) | 2.2127 | 2.2157 | +0.14% |
+
+(Sampled profile diffs moved ±50 M a symbol against differences of 3 M to 24 M, and an LBR
+profile of the twelve-column cell put 17% in frames without names, which full stacks
+showed were the Sort's own. The exact counts placed each difference in one run.)
+
+**The reference cells before the change**, for the items left (b59, origin `01a7217f64`,
+against 18.6; M): a text key of 7 bytes 6,895 / 4,143 at 4MB and 3,763 / 3,303 in memory;
+one int key 3,057 / 2,019 and 2,191 / 1,404.
 
 ## Sorts and groupings, round 44: the ranking pass ranks a batch's rows under one hold of the lock (2026-12-14, agent 362)
 

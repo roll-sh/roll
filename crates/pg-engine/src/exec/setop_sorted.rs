@@ -341,44 +341,56 @@ fn identical(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// A sorted INTERSECT or EXCEPT [ALL]: `first` is the input the SetOp reads first (EXCEPT's
-/// left; INTERSECT's with fewer groups), sorted here as the Sort below it sorts it; each of its
-/// groups comes out as its first row, as many times as the operation keeps it against
-/// `second`'s rows of the group.
+/// A sorted INTERSECT or EXCEPT [ALL] whose first input fits in work_mem: `first` is the input
+/// the SetOp reads first (EXCEPT's left; INTERSECT's with fewer groups), sorted here as the
+/// Sort below it sorts it; each of its groups is its first row and how many times the operation
+/// keeps it against the second input's rows of the group. The second input is read
+/// a row at a time (`second`) and only counted, into the first's groups: what is held is the
+/// first input and one entry a group of it.
 pub(super) fn nonunion(
     intersect: bool,
     all: bool,
     first: Vec<Row>,
-    second: Vec<Row>,
+    second: &mut dyn FnMut() -> Result<Option<Row>>,
     order: &Order,
     norms: &[Option<KeyNorm>],
     ctx: &ExecCtx,
-) -> Result<Vec<Row>> {
+) -> Result<Vec<(Row, usize)>> {
     let first = order.sorted(first, None, ctx)?;
-    let mut counts: std::collections::HashMap<Vec<Value>, usize> = std::collections::HashMap::new();
-    for r in &second {
-        ctx.check()?;
-        *counts.entry(group_key(r, norms)).or_insert(0) += 1;
-    }
-    drop(second);
-    let mut out = Vec::new();
-    let mut rows = first.into_iter().peekable();
-    while let Some(row) = rows.next() {
+    // (Each group of the first input: its first row in the Sort's order, its rows, the second
+    // input's rows of it.)
+    let mut groups: Vec<(Row, usize, usize)> = Vec::new();
+    let mut index: super::fasthash::HashMap<Vec<Value>, usize> = Default::default();
+    let mut last: Option<Vec<Value>> = None;
+    for row in first {
         ctx.check()?;
         let k = group_key(&row, norms);
-        let mut l = 1usize;
-        while rows.peek().is_some_and(|r| group_key(r, norms) == k) {
-            rows.next();
-            l += 1;
+        if last.as_ref() == Some(&k) {
+            groups.last_mut().expect("a group").1 += 1;
+            continue;
         }
-        let r = counts.get(&k).copied().unwrap_or(0);
+        index.insert(k.clone(), groups.len());
+        groups.push((row, 1, 0));
+        last = Some(k);
+    }
+    while let Some(r) = second()? {
+        ctx.check()?;
+        if let Some(&g) = index.get(&group_key(&r, norms)[..]) {
+            groups[g].2 += 1;
+        }
+    }
+    drop(index);
+    let mut out = Vec::new();
+    for (row, l, r) in groups {
         let n = match (intersect, all) {
             (true, false) => usize::from(r > 0),
             (true, true) => l.min(r),
             (false, false) => usize::from(r == 0),
             (false, true) => l.saturating_sub(r),
         };
-        out.extend(std::iter::repeat_n(row, n));
+        if n > 0 {
+            out.push((row, n));
+        }
     }
     Ok(out)
 }
