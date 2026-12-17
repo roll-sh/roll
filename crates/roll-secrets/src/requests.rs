@@ -733,15 +733,10 @@ impl Secrets {
 
     /// Open a request for `items` (a batch's, or a promotion's into a protected environment).
     /// `expect`: check-and-set, checked as the request is opened, in the write that records what
-    /// it's based on (applying it later needs the environment unchanged since).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_request_items(&self, project: &str, slug: &str, path: &str, message: String, items: Vec<Item>, expect: &[(usize, i64)], caller: &Caller) -> Result<Request> {
-        self.open_request_hooked(project, slug, path, message, items, expect, None, caller, &|_, _| Ok(()))
-    }
-
-    /// [`Self::open_request_items`], running `hook` with the request's id in the transaction that
-    /// opens it (it may run again when the write retries: database only). `if_seq`: a batch's, the
-    /// environment unchanged since that change (409 `stale` otherwise), as a direct change checks.
+    /// it's based on (applying it later needs the environment unchanged since). `hook` runs with
+    /// the request's id in the transaction that opens it (it may run again when the write retries:
+    /// database only). `if_seq`: a batch's, the environment unchanged since that change (409
+    /// `stale` otherwise), as a direct change checks.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_request_hooked(&self, project: &str, slug: &str, path: &str, message: String, items: Vec<Item>, expect: &[(usize, i64)], if_seq: Option<i64>, caller: &Caller, hook: &dyn Fn(&Conn<'_>, &str) -> Result<()>) -> Result<Request> {
         // A personal value is no part of a change request. A request shows its reviewers what
