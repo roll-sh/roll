@@ -175,7 +175,7 @@ fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty())
 }
 
-fn bearer(h: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer(h: &HeaderMap) -> Option<String> {
     let v = header_str(h, "authorization")?;
     let (scheme, t) = v.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then(|| t.trim().to_string())
@@ -2070,7 +2070,7 @@ fn lockdown_asked(uri: &axum::http::Uri, headers: &HeaderMap) -> std::result::Re
 pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
     let reads = crate::mcp_flow::Reads::default();
     let mut result = guarded(api, headers, extensions, None, &reads, name, args).await;
-    if result["isError"] != true && read_only(name) && !reads.private(code, name, args) {
+    if result["isError"] != true && read_only(name) && !reads.private(code, name, args, &result["structuredContent"]) {
         result["_meta"][roll_auth::mcp::PUBLIC_READ] = Value::Bool(true);
     }
     result

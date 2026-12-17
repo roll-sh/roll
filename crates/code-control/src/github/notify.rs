@@ -1224,6 +1224,21 @@ pub(crate) fn preview_statuses(c: &Change) -> Vec<(&'static str, &'static str, S
     out
 }
 
+/// A service's address at the page the change is about, as a link in the comment's table. The
+/// page is host text (a comment's or a description's word), so it's checked again here, where it's
+/// written: one `/` then only what can't end a link, a table cell or the address's own origin.
+/// `None` (the service's plain address stays) for anything else.
+fn page_link(url: &str, page: &str) -> Option<String> {
+    let ok = page.starts_with('/') && !page.contains("//") && page.len() <= 200 && page.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%?=&+/".contains(&b));
+    if !ok || !(url.starts_with("https://") || url.starts_with("http://")) || url.contains([')', '(', ' ', '\n', '|', '<', '>']) {
+        return None;
+    }
+    let at = format!("{}{page}", url.trim_end_matches('/'));
+    // Its words as they are: `_` and `~` would be read as emphasis in a link's text.
+    let text = at.replace('_', "\\_").replace('~', "\\~");
+    Some(format!("[{text}]({at})"))
+}
+
 /// The preview's comment for a host: the pull request's, ended by `marker`.
 pub(crate) fn preview_comment_on_host(code: &Code, c: &Change, marker: &str) -> Result<String> {
     let teardown = if c.preview.is_none() { mark(code, &format!("pv-teardown:{}", c.id))?.filter(|t| !t.is_empty()) } else { None };
@@ -1279,8 +1294,13 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             out.push_str(&notes_block(&e.notes));
             if !e.services.is_empty() {
                 out.push_str("| Service | URL |\n| --- | --- |\n");
-                for s in &e.services {
-                    out.push_str(&format!("| {} | {} |\n", s.name, s.url));
+                // The first service's link lands on the page the change is about.
+                let landing = e.page.as_deref().zip(e.services.first()).and_then(|(page, s)| page_link(&s.url, page));
+                for (i, s) in e.services.iter().enumerate() {
+                    match landing.as_ref().filter(|_| i == 0) {
+                        Some(link) => out.push_str(&format!("| {} | {link} |\n", s.name)),
+                        None => out.push_str(&format!("| {} | {} |\n", s.name, s.url)),
+                    }
                 }
                 out.push('\n');
             }
@@ -1565,6 +1585,7 @@ mod preview_tests {
             slug: "pr7-shop".into(),
             state: "ready".into(),
             services: vec![PreviewServiceLink { name: "web".into(), url: "https://web-pr7-shop.preview.roll.site".into(), state: "sleeping".into() }],
+            page: None,
             resources: vec![PreviewResourceLink { kind: "postgres".into(), parent: "prj_a".into(), r#ref: Some("br_b".into()), data: None }],
             sleeping_usd_month: 0.0123,
             active_usd_hour: 0.0143,

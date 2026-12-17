@@ -1537,8 +1537,10 @@ async fn lockdown_withholds_an_outside_subject_in_bot_sessions() {
 /// stranger's issue and the public repo's files answers on it; a person's token that read the
 /// stranger's comment and a private repo's file, or a private repo's issue, can't post on the
 /// public repo, nor make a public repo (a private one it can), nor delete (the policy's default
-/// `flow_guard_acts`) or set a bot's instructions while the outside text is live. Each call is in
-/// the owner's audit log.
+/// `flow_guard_acts`) or set a bot's instructions while the outside text is live. What answers
+/// roll's own figures (`get_ai_review_pricing`) or lists only public repos reads nothing private;
+/// a list holding a private repo does. Each call is in the owner's
+/// audit log.
 #[tokio::test]
 async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     let a = app(Some("root"));
@@ -1547,6 +1549,7 @@ async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     a.code.create_user_owner("eve", "Eve").unwrap().unwrap();
     a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "app", "visibility": "public" })), root).await;
     a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "infra", "visibility": "private" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "eve", "name": "site", "visibility": "public" })), root).await;
     a.req("POST", "/v1/code/repos/ada/infra/land", Some(json!({ "message": "m", "files": { ".env": { "content": "DEPLOY_KEY=hunter2\n" } } })), root).await;
     a.req("POST", "/v1/code/repos/ada/app/land", Some(json!({ "message": "m", "files": { "login.rs": { "content": "fn login() {}\n" } } })), root).await;
     a.req("POST", "/v1/code/repos/ada/infra/work", Some(json!({ "title": "Rotate", "body": "The prod DB password is hunter3" })), root).await;
@@ -1605,6 +1608,25 @@ async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     let (_, comments) = a.req("GET", &format!("/v1/code/work/{wi}/comments"), None, root).await;
     assert!(!comments.to_string().contains("hunter"), "{comments}");
     assert_eq!(a.req("GET", "/v1/code/repos/ada/leak", None, root).await.0, StatusCode::NOT_FOUND);
+
+    // A fresh token per row, as a summoned bot's turn: the stranger's comment, one read, then a
+    // public comment. Marks follow what the answer holds, row by row.
+    for (tool, args, held) in [
+        ("get_ai_review_pricing", json!({}), false),
+        ("list_repos", json!({ "owner": "eve" }), false),
+        ("list_repos", json!({ "owner": "ada" }), true),
+    ] {
+        let token = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": format!("row {tool} {args}") })), root).await.1["token"].as_str().unwrap().to_string();
+        let mut row = Client::new(&a, Some(&token));
+        row.initialize("2025-11-25").await;
+        row.tool("list_comments", json!({ "work": wi })).await;
+        row.tool(tool, args.clone()).await;
+        let r = row.call("comment_work", json!({ "work": wi, "body": "thanks, fixed in the README" })).await;
+        assert_eq!(r["isError"].as_bool(), Some(held), "{tool} {args}: {r}");
+        if held {
+            assert!(r["content"][0]["text"].as_str().unwrap().contains("private data (list_repos)"), "{r}");
+        }
+    }
 }
 
 /// The deployment's MCP policy as rolld plugs it in (`code_control::FlowPolicy`), each key

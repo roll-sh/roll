@@ -4,7 +4,9 @@ use crate::git::{self, TreeEntry};
 use crate::ids::Oid;
 use crate::lander::ConflictKind;
 use crate::model::{FileChange, Mode};
-use crate::Store;
+use crate::ids::ChangesetId;
+use crate::tree::Overlay;
+use crate::{Edit, Store};
 use bytes::Bytes;
 use std::collections::HashMap;
 
@@ -111,5 +113,76 @@ impl Store {
             }
             None => Ok(Outcome::Conflict(ConflictKind::Content)),
         }
+    }
+}
+
+/// Changesets one rebase replays at most (the lander's own limit is of the same kind).
+pub const REBASE_MAX: usize = 250;
+
+impl Store {
+    /// The first-parent chain from `head` down to `base` (an ancestor of `onto`, their merge base)
+    /// replayed onto `onto`, as the lander replays a change it lands: each changeset's files
+    /// merged 3-way onto the new parent (taken, dropped when it already has them, merged), its
+    /// author and message kept, `committer` its committer. `Err` names the paths that conflict
+    /// (nothing is kept but what was made before them, unreferenced). A merge in the chain, or
+    /// more than [`REBASE_MAX`] changesets, is an error.
+    pub async fn rebase_onto(&self, repo: &str, head: &ChangesetId, base: &ChangesetId, onto: &ChangesetId, committer: &crate::model::Signature) -> anyhow::Result<Result<ChangesetId, Vec<String>>> {
+        let mut chain = Vec::new();
+        let mut cur = *head;
+        while cur != *base {
+            let m = self.meta_or_404(repo, &cur)?;
+            if m.cs.parents.len() > 1 {
+                anyhow::bail!("{} is a merge: update it on a machine", cur.short());
+            }
+            let Some(p) = m.cs.parents.first().copied() else { anyhow::bail!("{} has no parent on the way to the merge base", cur.short()) };
+            chain.push(m);
+            if chain.len() > REBASE_MAX {
+                anyhow::bail!("more than {REBASE_MAX} changesets to replay");
+            }
+            cur = p;
+        }
+        chain.reverse();
+        let overlay = Overlay::default();
+        let file = |e: Option<TreeEntry>| e.filter(|e| !e.is_tree());
+        let (mut orig_parent, mut new_parent) = (*base, *onto);
+        for m in chain {
+            let (was_root, now_root) = (self.root_tree(repo, &orig_parent)?, self.root_tree(repo, &new_parent)?);
+            let mut pending = HashMap::new();
+            let (mut edits, mut conflicts) = (Vec::new(), Vec::new());
+            for (path, change) in &m.cs.files {
+                let was = file(self.lookup(repo, was_root, path, &overlay)?);
+                let now = file(self.lookup(repo, now_root, path, &overlay)?);
+                match self.merge_file(repo, was.as_ref(), change, now.as_ref(), &mut pending).await? {
+                    Outcome::Take(FileChange::Modify { blob, mode }) => edits.push((
+                        path.clone(),
+                        match pending.remove(&blob) {
+                            Some(content) => Edit::Write { content, mode },
+                            None => Edit::Blob { oid: blob, mode },
+                        },
+                    )),
+                    Outcome::Take(FileChange::Delete) => edits.push((path.clone(), Edit::Delete)),
+                    Outcome::Drop => {}
+                    Outcome::Conflict(_) => conflicts.push(path.to_string()),
+                }
+            }
+            if !conflicts.is_empty() {
+                return Ok(Err(conflicts));
+            }
+            let message = String::from_utf8_lossy(&m.cs.message).into_owned();
+            let made = self
+                .create_changeset(
+                    repo,
+                    crate::NewChangeset { base: Some(new_parent), other_parents: Vec::new(), author: m.cs.author.clone(), committer: Some(committer.clone()), message, edits },
+                )
+                .await;
+            // A file where the new parent has a folder (or the other way): a conflict on those paths.
+            new_parent = match made {
+                Ok(id) => id,
+                Err(e) if e.to_string().contains("a file and a directory have the same path") => return Ok(Err(m.cs.files.keys().map(|p| p.to_string()).collect())),
+                Err(e) => return Err(e),
+            };
+            orig_parent = m.id;
+        }
+        Ok(Ok(new_parent))
     }
 }

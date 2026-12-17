@@ -414,11 +414,12 @@ CREATE INDEX IF NOT EXISTS sync_tombstones_at ON sync_tombstones (deleted_at);
 ";
 
 /// A sync as lasting access to what it pushes (docs/secrets.md, "Approved reveals"): its kind,
-/// folder, keys and where it pushes them, with no credential in it.
+/// folder, keys and where it pushes them, with no credential in it. Its URLs are shown by host, and
+/// the whole target is bound (a digest), so an approval for one path of a host isn't for another.
 fn sync_lasting(t: &dyn SyncTarget, environment: &str, path: &str, keys: &Option<Vec<String>>, target: &Json) -> crate::reveal_requests::Lasting {
     let mut shown = target.clone();
     mask_target(&mut shown);
-    crate::reveal_requests::Lasting::new("sync", t.kind(), environment, [path.to_string()], keys.clone(), t.place(&shown))
+    crate::reveal_requests::Lasting::new("sync", t.kind(), environment, [path.to_string()], keys.clone(), t.place(&shown)).binding(&json(target))
 }
 
 impl Secrets {
@@ -429,7 +430,7 @@ impl Secrets {
             Err(_) => {
                 let mut shown = target.clone();
                 mask_target(&mut shown);
-                crate::reveal_requests::Lasting::new("sync", kind, environment, [path.to_string()], keys.clone(), default_place(&shown))
+                crate::reveal_requests::Lasting::new("sync", kind, environment, [path.to_string()], keys.clone(), default_place(&shown)).binding(&json(target))
             }
         }
     }

@@ -197,6 +197,7 @@ pub(crate) fn open_session(code: &Code, o: &Opening<'_>) -> Result<(String, bool
             "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
             params![turn, session, o.key, o.origin, o.asked_by, o.principal, o.attended as i64, o.message, o.model, t],
         )?;
+        crate::mcp_flow::hand(c, &turn)?;
         c.wake("roll_automations");
         c.execute(
             "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -274,6 +275,8 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         list.push(json!({ "text": message, "by": by, "at": t, "key": key }));
         c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
     }
+    // The running turn reads these words now: its token takes the sender's marks.
+    crate::mcp_flow::hand(c, &turn)?;
     c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'steer', ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -318,6 +321,7 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
             "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?, 'queued', ?)",
             params![new_turn, s.id, seq, turn_key, a.by, a.principal, a.attended as i64, message, model, t],
         )?;
+        crate::mcp_flow::hand(c, &new_turn)?;
         c.wake("roll_automations");
         c.execute(
             "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'message', ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -421,6 +425,7 @@ pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, s
         "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, direct_chat, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
         params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t],
     )?;
+    crate::mcp_flow::hand(c, &turn)?;
     c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",

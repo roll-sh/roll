@@ -5273,11 +5273,20 @@ eab ls NAME`).
     device's. Every other identifier is refused (`rejectedIdentifier`), and nothing is
     pre-authorized. It's looked up on every request: turning `no_binding` (or both formats) off stops
     every such account at once (`unauthorized`). Accounts with a binding are unchanged and don't
-    read the inventory. Limits, all constants: one client address makes at most 500 such accounts on
-    a CA an hour and 1,000 such orders an hour; one such account makes at most 10 orders an hour
-    (and 300 a day, as any). Its client address is kept on the account and its orders for counting
-    (no other account's is). One that has had no order for 30 days goes in the sweep. Its issuances
-    are `issued_by: "acme:account:<id>"` and audited as made with no binding.
+    read the inventory. **Every device the inventory doesn't take gets one answer**
+    (`rejectedIdentifier`, the same words whether it isn't on it, its place ended, or whoever added
+    it can't administer the project any more), so asking can't read the inventory; why goes to the
+    project's audit log only (`ca.acme.device.refused`). Limits, all constants: one client address
+    (an IPv6 one by its /64) makes at most 500 such accounts on a CA an hour and 1,000 such orders
+    an hour, and asks for at most 60 devices a minute (on each node, counted before the inventory is
+    read, taken or not); every address together makes at most 5,000 such accounts and 10,000 such
+    orders on a CA an hour, and asks for 1,000 devices a minute; one such account makes at most 10
+    orders an hour (and 300 a day, as any). Its client address (or /64) is kept on the account and
+    its orders for counting (no other account's is). One that never ordered goes in the sweep after
+    a day, one that has had no order for 30 days after that. Its issuances are `issued_by:
+    "acme:account:<id>"` and audited as made with no binding, and a certificate a device gets
+    through the inventory ends no later than its place on it (`expires_at`; refused within 5
+    minutes of it).
   - **The inventory** (`…/cas/{id}/acme/devices`, admin-only to read and write; `roll secrets cas
     devices add|ls|rm NAME`, the ACME panel's Inventory): the permanent identifiers (serial numbers,
     UDIDs, IMEIs) an account without a binding may order, each with an optional label and end. An
@@ -5315,12 +5324,16 @@ eab ls NAME`).
       (StrongBox only with `require_strongbox`); the key was generated on the device (origin
       `GENERATED`), signs, isn't every app's, and the root of trust says a locked bootloader and
       verified boot. A hardware-enforced attestation ID must be the identifier: the serial, either
-      IMEI or the MEID (ID attestation, which a device owner's app can ask for). No certificate in
-      the chain may be on Google's revocation list
+      IMEI or the MEID (ID attestation, which a device owner's app can ask for). Optionally, only
+      some apps' keys (`device_attest: {…, android_packages?, android_signers?}`, 1–50 each, off
+      by default): the key description's `attestationApplicationId` must name one of the package
+      names, and one of its signing certificates' SHA-256 (hex) must be among the signers. No
+      certificate in the chain may be on Google's revocation list
       (`https://android.googleapis.com/attestation/status`), read through rolld's guarded client
-      (public HTTPS, no redirects, 4 MiB at most) at most hourly per node; while it can't be read
-      the last list is used for a day, and with none no Android attestation is taken. A server that
-      fetches nothing can't turn Android on.
+      (public HTTPS, no redirects, 4 MiB at most) at most hourly per node, one read at a time (the
+      others meanwhile take the list it had), and after a failed read at most one a minute; while
+      it can't be read the last list is used for a day, and with none no Android attestation is
+      taken. A server that fetches nothing can't turn Android on.
     A refused attestation makes the challenge `invalid` with `badAttestationStatement` and why (never
     the attestation). The vendors' roots are pinned in roll's code
     (`crates/roll-secrets/src/acme/roots/`, never fetched; a test checks their fingerprints):
@@ -7939,7 +7952,9 @@ that opens them: the recipient's secret key restores one as above. One node runs
 is claimed by moving its next time on). Setting one up asks what a backup asks (admin and reveal
 over the whole project) and records its maker (the person behind a session or their own token); it
 runs only while they may still manage and reveal the whole project, as they are then, and only into
-a bucket the project still has. A token's schedule carries what a token's backup does: registrations and encryption
+a bucket the project still has. Where an environment asks for approved reveals, a person's
+schedule is lasting access ("Approved reveals"): setting one up asks a lasting approval in each,
+and turning the protection on pauses one already there. A token's schedule carries what a token's backup does: registrations and encryption
 keys by name only, syncs without their credentials (`registrations: false`). An incident's cut-off pauses it (`paused_at`, `paused_why`); setting it
 up again lifts that. `GET …/backup/schedule` says when the
 last one landed, its key, and why the last attempt failed; `DELETE` stops it (what's in the bucket
@@ -10188,11 +10203,22 @@ reads any key there alone.
 - **Lasting access waits on its own kind of approval.** A registration that reads the environment
   as its maker later is lasting access, which **a look approval never pays for**: a sync made,
   edited or resumed (whatever its kind), a `roll://` reference bound for a product (roll apps, roll
-  MCP's gateway…), a workload identity's rule that reveals there (made, enabled again, or brought
-  back by a restore; the rule's own folders are what's asked), hosts a key is bound to, a folder
-  shared with another project, and a gateway (in each environment that asks). It answers 403
+  MCP's gateway…), a workload identity's rule that reveals there (made, enabled again, brought
+  back by a restore, or its pinned keys replaced; the rule's own folders are what's asked, and
+  **who may log in as it**: `trust`, below), a bootstrap token for a machine identity whose rule
+  reveals there (one more machine reads as it, whoever made the identity: `registration:
+  "bootstrap"`, its token's and credentials' lifetimes, and the addresses it works from), hosts a
+  key is bound to, a folder shared with another project, a gateway, and a backup schedule (every
+  value sealed to a key its maker chose: `registration: "backup"`, the key by its fingerprint) (a
+  gateway and a backup schedule in each environment that asks). It answers 403
   `lasting_approval_required`, carrying the registration as `lasting: {registration, name,
-  environment, paths, keys?, to}` (names and places, never a credential). The person opens a
+  environment, paths, keys?, to, trust?, bound?}` (names and places, never a credential).
+  `trust` is who may log in as an identity: its `kind`, `issuer`, `audience`, `subject`, sorted
+  `claims`, `keys` (SHA-256 of the keys it pins) and `allowed_ips`, shown to the approver.
+  `bound` is a digest of what the definition holds beyond what's shown: a sync's whole target
+  (shown by host), a name or destination too long to show (shown shortened to 300 characters), a
+  backup's recipient key. Both are in the digest, so an approval for one identity's issuer or one
+  path of a host is for nothing else. The person opens a
   **lasting** request with it as it is: `POST …/reveal-requests {"kind": "lasting", "lasting": …,
   reason}` (`roll secrets -e production reveal-requests open --lasting '<it>' --reason …`, or the
   dashboard). The approver sees what it is in roll's words (`what`: "a github sync pushes
@@ -10204,13 +10230,18 @@ reads any key there alone.
   every environment needs one in each environment that asks. Registrations made before the
   protection was turned on **keep running**: turning it on revokes nothing (its audit row counts
   them: "reveal approval on (3 registrations made before it keep running)"); review them in
-  what reads the environment as people (below) and stop the ones you don't want.
+  what reads the environment as people (below) and stop the ones you don't want. The one
+  exception is a backup schedule a person set up (or a token of theirs): turning approved reveals
+  on pauses it in the same write (`paused_why` says so), until it's set up again with a lasting
+  approval in each environment that asks.
 - **Reviewing lasting access.** `GET …/environments/{env}/lasting-access` (`roll secrets envs
   lasting-access production`; the dashboard's environment settings, "Reads as people" under the
   "Approved reveals" switch) lists every registration that reads the environment later as a
   person: its maker is a person (`usr_…`) or a token of theirs. That's its syncs, the workload
-  identities whose rule reveals there, its keys bound to hosts, its folders shared with other
-  projects, and the project's gateways. Each row is the registration as a lasting request names
+  identities whose rule reveals there (each with who may log in as it, `lasting.trust`), its keys
+  bound to hosts, its folders shared with other projects, the project's gateways and its backup
+  schedule (`id` the project's), and, as what happened, the promotes made out of it under a
+  lasting approval. Each row is the registration as a lasting request names
   it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
   by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and
   the person behind them, when it was made, whether it reads now (`active`: a paused sync or a
@@ -10221,14 +10252,18 @@ reads any key there alone.
   people who decide its reveal requests (an elevation doesn't show it), and the operator: 404 to
   anyone else. It changes nothing. Its approvers act on a row through the registration's own
   route, audited as always: pause a sync, disable an identity, unbind a key's hosts, unshare a
-  folder, remove a gateway. References a product bound (`roll://`, read as its maker) are that
+  folder, remove a gateway, stop the backups. References a product bound (`roll://`, read as its maker) are that
   product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
   maker.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an
   environment that doesn't ask (403): they'd read them there alone. Into another environment that
-  asks, the promote uses an approval as any reveal does; its plan (`dry_run`) shows
-  fingerprints only, so it asks that one covers it and uses none. The deployment's operator token
-  still promotes anywhere.
+  asks, the copy stays where it lands (under that environment's approvers, and after it stops
+  asking), so it's lasting access: `lasting: {registration: "promote", name: <from>, environment:
+  <from>, paths: [folder], keys?, to: <to>}`, approved for exactly that promote and used by it,
+  once; a look approval doesn't pay for it. Its plan (`dry_run`) shows fingerprints only, so it
+  asks that the approval is there and uses none. Each such promote is listed in what reads the
+  environment as people (below) as what happened (`active: false`, its approval the request
+  used). The deployment's operator token still promotes anywhere.
 - **Who waits:** a person, through their session (a member's, or an admin account's), or a token of
   theirs (`rlt_…` they made, `roll login`'s connection): their token acts as them, as step-up's
   maker rules count it. **Never a machine**, which can't wait on anyone: roll's runtimes (roll apps'
@@ -10824,7 +10859,7 @@ isn't in the workspace is 404.
 | `POST /backup/verify` | `Archive` (an opened backup; a body up to 65 MiB) | `{project, at, v, environments, keys, registrations, identities, syncs, refused, names, settings, left_out, live_keys}` (admin and reveal over the whole project; nothing written; 10 a minute for anyone but the operator, then 429): each part `{archive, live, missing, extra, changed, counts}`, by name; a token's has `names: false`, counts only and no `refused` |
 | `GET /backup/latest` | | `{sealed, context, key}`: the schedule's newest backup, still sealed (admin; 404 with no schedule or none landed yet) |
 | `GET /backup/schedule` | | `BackupSchedule` or null (admin): bucket, recipient, `every_hours`, `keep`, `next_at`, `last_at`, `last_key`, `last_error`, `created_by`, `registrations`, `paused_at`, `paused_why` |
-| `PUT /backup/schedule` | `{bucket, recipient, every_hours?, keep?}` | `BackupSchedule` (admin and reveal over the whole project; one of the project's roll buckets; the first backup at once; lifts a cut-off's pause) |
+| `PUT /backup/schedule` | `{bucket, recipient, every_hours?, keep?}` | `BackupSchedule` (admin and reveal over the whole project; one of the project's roll buckets; the first backup at once; lifts a pause; a person's 403 `lasting_approval_required` in each environment that asks for approved reveals, without its lasting approval) |
 | `DELETE /backup/schedule` | | 204 (admin; the backups made stay) |
 | `POST /restore` | `Archive` (an opened backup, version 1 or 2; a body up to 65 MiB) | `{environments, secrets, registrations, identities, syncs, resumed, warnings}` (admin; an archive with protection, folder policies or `breakglass` a standing admin's signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`; an empty project, or one a restore of the same backup stopped part-way in, which it finishes: `resumed`; identities disabled and syncs paused until an admin resumes them) |
 | `GET /suggestions` | | `Suggestion[]`: canvas resources linked nowhere yet, with their usual keys and where they'd go |
@@ -10885,8 +10920,8 @@ isn't in the workspace is 404.
 | `POST /identities` | `NewIdentity` | 201 `Identity` |
 | `DELETE /identities/{id}` | | 204 (its tokens, and a machine identity's machines, revoked) |
 | `PATCH /identities/{id}` | `{disabled}` | `Identity` (admin; a person's): `false` enables one a cut-off disabled, `true` disables it and revokes its live logins |
-| `PUT /identities/{id}/jwks` | `{jwks}` | `Identity` (admin; a person's): its pinned keys replaced, its id kept (400 for an `aws` or `machine` one) |
-| `POST /identities/{id}/bootstrap` | `{minutes?, allowed_ips?, credential_hours?}` | 201 `{identity, chain, secret, expires_at}` (admin; a person's; a `machine` identity's single-use `rlbt_…`, "On a VM") |
+| `PUT /identities/{id}/jwks` | `{jwks}` | `Identity` (admin; a person's): its pinned keys replaced, its id kept (400 for an `aws` or `machine` one; who logs in as it changes, so a rule that reveals where approved reveals are asked is 403 `lasting_approval_required` again, for it with these keys) |
+| `POST /identities/{id}/bootstrap` | `{minutes?, allowed_ips?, credential_hours?}` | 201 `{identity, chain, secret, expires_at}` (admin; a person's; a `machine` identity's single-use `rlbt_…`, "On a VM"; where its rule reveals in an environment that asks for approved reveals, 403 `lasting_approval_required` with a `bootstrap` registration of its own) |
 | `GET /identities/{id}/machines` | | `MachineChain[]` newest first (admin): `{chain, state, credential_hours, created_at, created_by, refreshed_at, expires_at, revoked_at, revoked_why}`, `state` `waiting` (its bootstrap token not exchanged yet), `live`, `ended` or `revoked`; never a secret |
 | `DELETE /identities/{id}/machines/{chain}` | | 204 (admin, audited as `identity.machine.revoke`): the machine's credential and its logins' tokens revoked at once; it needs a new bootstrap token |
 | `POST /identities/{id}/machines/prune` | | `{pruned}` (admin, audited as `identity.machine.prune` when any): forgets the machines whose last credential has ended, revoked or not; one still within its credential's life stays (it holds its place in the 1,000) |
@@ -11012,8 +11047,8 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/ocsp/{id}` | an OCSP request (DER) | an OCSP response (`application/ocsp-response`); no token |
 | `GET /v1/secrets/ocsp/{id}/{request}` | | the same, the request base64 and URL-encoded (RFC 6960 A.1); no token |
 | `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?, environment?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write` on the CA, `index: "ca:<id>"`, or as linking it; audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, an environment the CA doesn't list, or a pending CA |
-| `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, device_attest, devices, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks; `device_attest` is `{apple, android, require_strongbox, no_binding}`, all false by default; `devices` counts the inventory); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
-| `PATCH /cas/{id}/acme` | `{pre_authorize?, device_attest?: {apple?, android?, require_strongbox?, no_binding?}}` (one or both; `device_attest` replaces the whole setting) | the same (`admin`, audited); 400 for `require_strongbox` without `android`, `no_binding` without `apple` or `android`, or `android` on a server that fetches nothing |
+| `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, device_attest, devices, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks; `device_attest` is `{apple, android, require_strongbox, no_binding, android_packages?, android_signers?}`, all false or absent by default; `devices` counts the inventory); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
+| `PATCH /cas/{id}/acme` | `{pre_authorize?, device_attest?: {apple?, android?, require_strongbox?, no_binding?, android_packages?, android_signers?}}` (one or both; `device_attest` replaces the whole setting) | the same (`admin`, audited); 400 for `require_strongbox`, `android_packages` or `android_signers` without `android` (1–50 package names; 1–50 SHA-256 digests in hex), `no_binding` without `apple` or `android`, or `android` on a server that fetches nothing |
 | `GET /cas/{id}/acme/devices` | `?after=&limit=&prefix=` (`limit` 1–1,000, 100 by default; `prefix` an identifier's start) | `{devices: AcmeDevice[], next, total}` in identifier order; `next` is the next page's `after`, null on the last (`admin`); a device is `{identifier, label, expires_at, added_at, added_by}` |
 | `POST /cas/{id}/acme/devices` | `{devices: [{identifier, label?, expires_at?}]}` (1–10,000; `expires_at` ms, in the future) | `{added, updated, total}`: one on it has its label and end replaced (`admin`, audited once); 409 past 100,000 on the CA |
 | `POST /cas/{id}/acme/devices/remove` | `{identifiers: [...]}` (1–10,000) | `{removed, revoked, total}`: their orders stop, and `revoked` counts their unexpired certificates from the inventory, revoked (`admin`, audited once) |
@@ -11091,7 +11126,8 @@ type Environment = {
   branches?: Branch[]; // an ephemeral one's branched resources (absent: none)
   step_up: boolean; reveal_approval: boolean; // a session's recent sign-in asked ("Step-up"); people's reveals wait on an approval ("Approved reveals")
 };
-type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway"; name: string; environment: string; paths: string[]; keys?: string[]; to: string }; // what a lasting approval is for; never a credential
+type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote"; name: string; environment: string; paths: string[]; keys?: string[]; to: string; trust?: LastingTrust; bound?: string /* SHA-256 of what isn't shown */ }; // what a lasting approval is for; never a credential
+type LastingTrust = { kind: "oidc" | "aws" | "machine"; issuer?: string; audience?: string; subject?: string; claims?: Record<string, string>; keys?: string /* SHA-256 of the pinned keys */; allowed_ips?: string[] }; // who may log in as an identity
 type LastingAccess = { id: string /* a sync's, an identity's or a gateway's id; the key's secret id (hosts); <project>:<folder> (export) */; lasting: Lasting; what: string; maker: string /* usr_… or token:<id> */; person: string /* usr_… */; made_at: number; approval?: string /* the lasting reveal request it was made under; absent: made before approved reveals were turned on, or while they were off */; active: boolean };
 type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
 type Branch = { kind: string; parent: string }; // a resource a preview branched: links to it aren't followed

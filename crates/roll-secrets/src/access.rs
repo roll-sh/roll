@@ -1180,6 +1180,16 @@ impl Caller {
         }
     }
 
+    /// [`Caller::need_lasting`] that only asks that the approval is there, using none: a plan of
+    /// what the registration would do.
+    pub(crate) fn need_lasting_unspent(&self, at: &Scope<'_>, what: &str, l: crate::reveal_requests::Lasting) -> crate::Result<()> {
+        self.need_fresh(at.project, at.env, what)?;
+        match &self.reveal_gate {
+            Some(g) => g.lasting_asked(self, at.project, &crate::reveal_requests::Lasting { environment: at.env.unwrap_or_default().to_string(), ..l }),
+            None => Ok(()),
+        }
+    }
+
     fn need_gated(&self, action: Action, at: &Scope<'_>, spend: Option<crate::reveal_requests::Spend>) -> crate::Result<()> {
         if self.allows(action, at) {
             if action == Action::Reveal {
