@@ -118,6 +118,8 @@ POST /v1/code/changes/{id}/checks
 POST /v1/code/changes/{id}/close
 POST /v1/code/changes/{id}/reopen
 POST /v1/code/changes/{id}/update
+PUT /v1/code/changes/{id}/auto-land
+DELETE /v1/code/changes/{id}/auto-land
 DELETE /v1/code/changes/{id}/enqueue
 DELETE /v1/code/changes/{id}/preview
 POST /v1/code/changes/{id}/preview
