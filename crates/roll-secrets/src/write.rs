@@ -2002,7 +2002,7 @@ impl Secrets {
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
         }
-        let (items, stamps, versions) = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        let Promotion { items, stamps, versions, sources } = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
         if let Some(expect) = &p.expect
             && *expect != stamps
         {
@@ -2013,9 +2013,15 @@ impl Secrets {
         let versions = if p.expect.is_some() { versions } else { Vec::new() };
         self.check_items(project, to, &items, caller)?;
         // Out of an environment whose reveals wait on approval, a copy stays where it lands: a
-        // lasting approval for exactly this one, used by it (its last refusal before the write).
-        if gated {
-            caller.need_lasting(&Scope::env(project, from), "promoting values that wait on approval into another environment", promote_lasting(from, to, &path, p.keys.as_deref()))?.not_kept();
+        // lasting approval for exactly this one in each environment its values live in, used by
+        // it (its last refusal before the write). All are asked before any is used, so one
+        // missing never spends another.
+        let lasting = self.promote_approvals(project, from, to, &path, p.keys.as_deref(), gated, &sources, caller)?;
+        for (env, l) in &lasting {
+            caller.need_lasting_unspent(&Scope::env(project, env), PROMOTE_GATED, l.clone())?;
+        }
+        for (env, l) in lasting {
+            caller.need_lasting(&Scope::env(project, &env), PROMOTE_GATED, l)?.not_kept();
         }
         let message = p.message.unwrap_or_else(|| format!("promoted {} from {from}", plural(items.len(), "key")));
         names::message(&message)?;
@@ -2041,7 +2047,8 @@ impl Secrets {
     /// Into another environment that asks, the copy outlives any one look (it's there under other
     /// approvers, and stays if `to` stops asking), so it's lasting access: an approval for exactly
     /// that promote ([`promote_lasting`]), used once. The deployment's operator token, which waits
-    /// on no one, still may. `true`: the caller's reveals wait in `from`.
+    /// on no one, still may. `true`: the caller's reveals wait in `from`. Asked of the promote's
+    /// source, and of every environment a value it copies lives in ([`Secrets::promote_approvals`]).
     fn no_gated_copy(&self, project: &str, from: &str, to: &str, caller: &Caller) -> Result<bool> {
         let Some(g) = caller.reveal_gate() else { return Ok(false) };
         if !g.asks(project, from)? {
@@ -2058,18 +2065,19 @@ impl Secrets {
     pub fn promote_plan(&self, project: &str, to: &str, from: &str, p: &Promote, caller: &Caller) -> Result<PromotePlan> {
         let path = names::path(p.path.as_deref().unwrap_or("/"))?;
         // Fingerprints only: an approval is asked (the promote itself uses it), never used.
-        match self.no_gated_copy(project, from, to, caller)? {
-            true => {
-                caller.need_ungated(Action::Reveal, &Scope::at(project, from, &path))?;
-                caller.need_lasting_unspent(&Scope::env(project, from), "promoting values that wait on approval into another environment", promote_lasting(from, to, &path, p.keys.as_deref()))?;
-            }
+        let gated = self.no_gated_copy(project, from, to, caller)?;
+        match gated {
+            true => caller.need_ungated(Action::Reveal, &Scope::at(project, from, &path))?,
             false => caller.need_unspent(Action::Reveal, &Scope::at(project, from, &path))?,
         }
         caller.need(Action::Write, &Scope::at(project, to, &path))?;
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
         }
-        let (items, stamps, _) = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        let Promotion { items, stamps, sources, .. } = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        for (env, l) in self.promote_approvals(project, from, to, &path, p.keys.as_deref(), gated, &sources, caller)? {
+            caller.need_lasting_unspent(&Scope::env(project, &env), PROMOTE_GATED, l)?;
+        }
         let dek = self.project(project)?;
         let target = self.view(project, to, &path, caller, true, Action::Read)?;
         let to_link = |key: &str| target.iter().find(|t| t.row.owner.is_empty() && t.row.key == key).and_then(|t| t.row.link.clone());
@@ -2094,15 +2102,31 @@ impl Secrets {
         Ok(PromotePlan { from: from.into(), to: to.into(), path, request, rows })
     }
 
+    /// The lasting approvals a promote needs (docs/secrets.md, "Approved reveals", "Copies out of
+    /// it"), each with the environment it's asked in: `from`'s own when the caller's reveals wait
+    /// there (`gated`), and one in each other environment a value it copies lives in (an import's,
+    /// the base's) that asks, as if the promote were out of it: refused outright into a `to` that
+    /// doesn't ask ([`Secrets::no_gated_copy`]), else an approval for exactly those values' folders
+    /// and keys. A look approval never pays for a copy, wherever the value lives.
+    #[allow(clippy::too_many_arguments)]
+    fn promote_approvals(&self, project: &str, from: &str, to: &str, path: &str, keys: Option<&[String]>, gated: bool, sources: &Sources, caller: &Caller) -> Result<Vec<(String, crate::reveal_requests::Lasting)>> {
+        let mut out = Vec::new();
+        if gated {
+            out.push((from.to_string(), promote_lasting(from, from, to, [path.to_string()], keys.map(<[String]>::to_vec))));
+        }
+        for (env, (paths, theirs)) in sources.iter().filter(|(env, _)| *env != from) {
+            if self.no_gated_copy(project, env, to, caller)? {
+                out.push((env.clone(), promote_lasting(from, env, to, paths.iter().cloned(), keys.map(|_| theirs.iter().cloned().collect()))));
+            }
+        }
+        Ok(out)
+    }
+
     /// The items that make `to` match `from` for `keys` (default: every key that differs), and each
     /// one's source stamp ([`PromoteRow::source_stamp`]): a digest of the row's id and version (a
     /// new value is a new version), comment, tags, link and expiry, never of a value or a
     /// fingerprint.
-    /// The items a promotion writes, each key's stamp (its source row and the target's own row, as
-    /// they were read), and the target's own version under each item (0: none) for the write to
-    /// check again.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn promotion(&self, project: &str, from: &str, to: &str, path: &str, keys: Option<&[String]>, caller: &Caller) -> Result<(Vec<Item>, BTreeMap<String, String>, Vec<(usize, i64)>)> {
+    pub(crate) fn promotion(&self, project: &str, from: &str, to: &str, path: &str, keys: Option<&[String]>, caller: &Caller) -> Result<Promotion> {
         let dek = self.project(project)?;
         // As the caller: what shows through the source's imports and base is only what it may read.
         let source = self.view(project, from, path, caller, true, Action::Reveal)?;
@@ -2114,6 +2138,7 @@ impl Secrets {
         let mut items = vec![];
         let mut stamps = BTreeMap::new();
         let mut versions = Vec::new();
+        let mut sources = Sources::new();
         let shared: std::collections::HashMap<&str, &crate::read::Entry> = target.iter().filter(|t| t.row.owner.is_empty()).map(|t| (t.row.key.as_str(), t)).collect();
         let wanted: Option<BTreeSet<&str>> = keys.map(|k| k.iter().map(String::as_str).collect());
         // A folder another project shares isn't this project's to copy: the target imports it too, or not.
@@ -2130,6 +2155,9 @@ impl Secrets {
                 continue;
             }
             let link = e.row.link.clone();
+            let (paths, theirs) = sources.entry(e.env.clone()).or_default();
+            paths.insert(e.row.path.clone());
+            theirs.insert(e.row.key.clone());
             // The target's own row too: a plan approved over one target value never overwrites a newer one.
             let target_own = t.filter(|t| t.source == crate::read::Source::Own).map(|t| (t.row.id.clone(), t.row.version));
             versions.push((items.len(), target_own.as_ref().map_or(0, |(_, v)| *v)));
@@ -2151,7 +2179,7 @@ impl Secrets {
         {
             return Err(Error::NotFound(format!("no secret {k} in {from}:{path}")));
         }
-        Ok((items, stamps, versions))
+        Ok(Promotion { items, stamps, versions, sources })
     }
 
     pub fn changes(&self, project: &str, slug: &str, before: Option<i64>, limit: Option<i64>, caller: &Caller) -> Result<Vec<Change>> {
@@ -2330,10 +2358,28 @@ pub(crate) fn open_parts(dek: &Dek, project: &str, state: &Json) -> Result<BTree
     Ok(parts.into_iter().map(|(k, v)| (k, Value::new(v))).collect())
 }
 
-/// A promote out of `from` (folder `path`, its `keys` or every key) into `to` as lasting access to
-/// `from`: made once, so its approval is used by that one copy.
-fn promote_lasting(from: &str, to: &str, path: &str, keys: Option<&[String]>) -> crate::reveal_requests::Lasting {
-    crate::reveal_requests::Lasting::new("promote", from, from, [path.to_string()], keys.map(<[String]>::to_vec), to)
+/// What a promote's lasting approval is asked for, in its refusal.
+const PROMOTE_GATED: &str = "promoting values that wait on approval into another environment";
+
+/// What a promotion writes ([`Secrets::promotion`]): its items, each key's stamp (its source row
+/// and the target's own row, as they were read), the target's own version under each item (0:
+/// none) for the write to check again, and where the copied values live.
+pub(crate) struct Promotion {
+    pub items: Vec<Item>,
+    pub stamps: BTreeMap<String, String>,
+    pub versions: Vec<(usize, i64)>,
+    pub sources: Sources,
+}
+
+/// Each environment a promotion's values live in (`from`, an import's, the base's): their folders
+/// there and their keys.
+pub(crate) type Sources = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
+
+/// A promote out of `from` (into `to`) as lasting access to `env`, where the values it copies from
+/// `paths` (their `keys`, or every key) live: `from` itself, or an environment `from` reads them
+/// from. Made once, so its approval is used by that one copy.
+fn promote_lasting(from: &str, env: &str, to: &str, paths: impl IntoIterator<Item = String>, keys: Option<Vec<String>>) -> crate::reveal_requests::Lasting {
+    crate::reveal_requests::Lasting::new("promote", from, env, paths, keys, to)
 }
 
 pub(crate) fn plural(n: usize, w: &str) -> String {

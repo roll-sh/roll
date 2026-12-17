@@ -79,10 +79,10 @@ fn a_month() -> u32 {
 
 /// A schedule as lasting access to `environment` (docs/secrets.md, "Approved reveals"): every value
 /// leaves in each backup, sealed to a key its maker chose, shown by its fingerprint and bound whole.
-pub(crate) fn lasting(environment: &str, bucket: &str, recipient: &str) -> crate::reveal_requests::Lasting {
+pub(crate) fn lasting(ring: &crate::Keyring, environment: &str, bucket: &str, recipient: &str) -> crate::reveal_requests::Lasting {
     use roll_crypto::sha2::Digest as _;
     let fp: String = roll_crypto::sha2::Sha256::digest(recipient.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
-    crate::reveal_requests::Lasting::new("backup", bucket, environment, ["/".to_string()], None, format!("key {fp} (a key of the maker's choosing) in bucket {bucket}")).binding(recipient)
+    crate::reveal_requests::Lasting::new("backup", bucket, environment, ["/".to_string()], None, format!("key {fp} (a key of the maker's choosing) in bucket {bucket}")).binding(ring, recipient)
 }
 
 impl Secrets {
@@ -136,7 +136,7 @@ impl Secrets {
         }
         // A key that can't be sealed to is refused now, not at 3 a.m.
         crate::crypto::seal_to(&n.recipient, "roll-secrets:backup-check", b"").map_err(|why| Error::BadRequest(format!("recipient: {why}")))?;
-        let lasted = caller.need_lasting(&Scope::project(project), "scheduling backups that seal every value to a key you chose", lasting("", &n.bucket, &n.recipient))?;
+        let lasted = caller.need_lasting(&Scope::project(project), "scheduling backups that seal every value to a key you chose", lasting(self.keys()?, "", &n.bucket, &n.recipient))?;
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             c.execute(

@@ -9,6 +9,9 @@
 //!   still administer the project, checked at new-order and again at finalize.
 //! - Removing a device stops its orders at once and revokes the certificates it got through the
 //!   inventory that haven't expired (`affiliationChanged`).
+//! - A device keeps at most [`DEVICE_CERTS_MAX`] unrevoked certificates through it: a new one
+//!   revokes the oldest past that (`superseded`), as EST's renewal does. They count against the
+//!   inventory, not the CA's cap on certificates from CSRs (pki.rs `CSR_MAX`).
 
 use super::attest::IDENTIFIER_MAX;
 use crate::access::{Action, Caller, Scope};
@@ -19,6 +22,9 @@ use serde::{Deserialize, Serialize};
 /// Devices added or removed in one call, and kept on one CA.
 pub const DEVICES_PER_CALL: usize = 10_000;
 pub const DEVICES_MAX: i64 = 100_000;
+/// The most unrevoked certificates one device holds through the inventory: the one it renews and
+/// its renewal, while the device moves to the new one.
+pub const DEVICE_CERTS_MAX: usize = 2;
 /// The most of a list read at once (100 by default).
 const PAGE_MAX: usize = 1_000;
 /// Identifiers an audit row names; the rest are counted.
@@ -265,6 +271,25 @@ impl Secrets {
 /// What an account without a binding hears for a device the inventory doesn't take, whatever the
 /// reason (not on it, its place ended, whoever added it gone): the same answer for every one.
 pub(super) const NOT_TAKEN: &str = "this CA doesn't issue to that device for an account without an external account binding: an admin of its project adds the device to its inventory (roll secrets cas devices add)";
+
+/// In the write that issues `serial` to `device` (its [`device_key`]) through the inventory: revoke
+/// the device's other unexpired, unrevoked certificates through it past the newest
+/// [`DEVICE_CERTS_MAX`] `- 1`, oldest first, as `superseded`. Answers their serials.
+pub(super) fn supersede(c: &code_sql::Conn<'_>, ca: &str, device: &str, serial: &str, now: i64, by: &str) -> Result<Vec<String>> {
+    let others: Vec<String> = c.query(
+        "SELECT a.serial FROM acme_certs a JOIN ca_certs k ON k.ca_id = a.ca_id AND k.serial = a.serial
+         WHERE a.ca_id = ? AND a.device = ? AND a.serial <> ? AND a.not_after >= ? AND k.revoked_at IS NULL ORDER BY k.issued_at DESC, a.serial",
+        params![ca, device, serial, now],
+        |r| r.get(0),
+    )?;
+    let mut revoked = vec![];
+    for old in others.into_iter().skip(DEVICE_CERTS_MAX - 1) {
+        if c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ?, reason = ? WHERE ca_id = ? AND serial = ? AND revoked_at IS NULL", params![now, by, pki::CaRevokeReason::Superseded.code(), ca, old])? == 1 {
+            revoked.push(old);
+        }
+    }
+    Ok(revoked)
+}
 
 /// Whether `identifier` is on the inventory now, inside the write that issues its certificate.
 pub(super) fn still_inventoried(c: &code_sql::Conn<'_>, ca: &str, identifier: &str, now: i64) -> Result<bool> {
