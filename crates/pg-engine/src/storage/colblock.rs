@@ -1880,6 +1880,164 @@ mod tests {
         }
     }
 
+    /// Every block of rows the encoder takes comes back from its section byte for byte, and it
+    /// takes exactly the blocks whose header numbers are under 2^63. 3,000 random blocks (a fixed
+    /// seed), both entry points (`encode`, and `encode_lens`, a compaction's), columns of every
+    /// layout and the values at their edges: NULLs (none, some, all), empty strings, strings of
+    /// 127 / 128 bytes and of 70,000, few distinct strings (a dictionary) and all distinct,
+    /// numerics NaN / ±Infinity / zero / of up to 40 digits and of one scale or several, fixed
+    /// widths at their limits and NaN floats, booleans, columns of mixed types (char, interval,
+    /// timetz, macaddr, tid among them); xmin and a TID's block and offset at every varint
+    /// length's edge up to u64::MAX. This, not a round trip of every block, is what checks the
+    /// encoder in release builds (`made_back` runs in debug builds alone).
+    #[test]
+    fn random_blocks_come_back_or_stay_rows() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                // (splitmix64.)
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+            fn pick<T: Clone>(&mut self, xs: &[T]) -> T {
+                xs[self.below(xs.len() as u64) as usize].clone()
+            }
+        }
+        let mut g = Rng(0x0356_5EED);
+        // (Each varint length's edges below 2^63.)
+        let edges: Vec<u64> = [0u64, 1, 127, 128, (1 << 14) - 1, 1 << 14, (1 << 21) - 1, 1 << 21, (1 << 28) - 1, 1 << 28, 1 << 35, 1 << 42, 1 << 49, (1 << 56) - 1, 1 << 56, (1 << 63) - 1].to_vec();
+        let text = |g: &mut Rng| -> String {
+            let len = match g.below(400) {
+                0 => 70_000,
+                1..=40 => 0,
+                41..=80 => g.pick(&[1, 7, 8, 9, 127, 128, 129, 255, 256]),
+                _ => g.below(300) as usize,
+            };
+            (0..len).map(|_| (b'a' + g.below(26) as u8) as char).collect()
+        };
+        let numeric = |g: &mut Rng, scale: u32| -> Value {
+            let n = match g.below(30) {
+                0 => Numeric::NaN,
+                1 => Numeric::PosInf,
+                2 => Numeric::NegInf,
+                3 => Numeric::parse_pg(&format!("0.{}", "0".repeat(scale as usize))).unwrap(),
+                _ => {
+                    let most = if g.below(4) == 0 { 40 } else { 12 };
+                    let digits = 1 + g.below(most) as usize;
+                    let mut d: String = (0..digits).map(|_| (b'0' + g.below(10) as u8) as char).collect();
+                    let sc = (scale as usize).min(digits);
+                    if sc > 0 {
+                        d.insert(digits - sc, '.');
+                    }
+                    let sign = if g.below(3) == 0 { "-" } else { "" };
+                    Numeric::parse_pg(&format!("{sign}{d}")).unwrap()
+                }
+            };
+            Value::numeric(n)
+        };
+        let mut sections = 0;
+        for case in 0..3000u32 {
+            let most = if g.below(8) == 0 { 300 } else { 40 };
+            let n = 1 + g.below(most) as usize;
+            let ncols = 1 + g.below(12) as usize;
+            let tid = g.below(2) == 0;
+            // (One block in 20 has a header number of 2^63 or more: no section.)
+            let huge = g.below(20) == 0;
+            let kinds: Vec<(u64, u64, u32, Vec<String>)> = (0..ncols)
+                .map(|_| {
+                    let pool: Vec<String> = (0..1 + g.below(40)).map(|_| text(&mut g)).collect();
+                    (g.below(15), g.pick(&[0, 0, 10, 50, 100]), g.below(9) as u32, pool)
+                })
+                .collect();
+            let value = |g: &mut Rng, kind: u64, scale: u32, pool: &[String]| -> Value {
+                let (x, y, z) = (g.next(), g.next(), g.next());
+                match kind {
+                    0 => Value::Int2(g.pick(&[i16::MIN, -1, 0, 1, i16::MAX, x as i16])),
+                    1 => Value::Int4(g.pick(&[i32::MIN, -1, 0, 1, i32::MAX, x as i32])),
+                    2 => Value::Int8(g.pick(&[i64::MIN, -1, 0, 1, i64::MAX, x as i64])),
+                    3 => Value::Float4(g.pick(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, f32::from_bits(x as u32)])),
+                    4 => Value::Float8(g.pick(&[f64::NAN, f64::INFINITY, -0.0, f64::from_bits(x)])),
+                    5 => Value::Date(x as i32),
+                    6 => g.pick(&[Value::Timestamp(x as i64), Value::Timestamptz(y as i64), Value::Time(z as i64 & 0xFF_FFFF_FFFF)]),
+                    7 => g.pick(&[Value::Oid(x as u32), Value::Money(y as i64), Value::PgLsn(z), Value::Xid8(x ^ y)]),
+                    8 => {
+                        let sc = if g.below(5) == 0 { g.below(9) as u32 } else { scale };
+                        numeric(g, sc)
+                    }
+                    9 => Value::Text(g.pick(pool).into()),
+                    10 => Value::Text(text(g).into()),
+                    11 => Value::Bytea(text(g).into_bytes().into()),
+                    12 => Value::Bool(g.below(2) == 0),
+                    13 => Value::Null,
+                    _ => match g.below(8) {
+                        0 => Value::Char(x as u8),
+                        1 => Value::Interval(crate::types::Interval { months: x as i32, days: y as i32, micros: z as i64 }),
+                        2 => Value::Timetz(x as i64 & 0xFF_FFFF_FFFF, (y % 100_000) as i32 - 50_000),
+                        3 => Value::Macaddr(x.to_le_bytes()[..6].try_into().unwrap()),
+                        4 => Value::Tid(x as u32, y as u16),
+                        5 => Value::Text(text(g).into()),
+                        6 => {
+                            let sc = g.below(9) as u32;
+                            numeric(g, sc)
+                        }
+                        _ => Value::Int4(x as i32),
+                    },
+                }
+            };
+            let num = |g: &mut Rng| {
+                if g.below(10) == 0 {
+                    return g.pick(&edges);
+                }
+                let bits = g.below(40);
+                g.below(1 << bits)
+            };
+            let mut rows: Vec<Vec<u8>> = Vec::with_capacity(n);
+            let big_row = g.below(n as u64) as usize;
+            for r in 0..n {
+                let mut b = vec![if tid { ROW_HEADER_TID } else { ROW_HEADER }];
+                let mut h = [num(&mut g), num(&mut g), num(&mut g)];
+                if huge && r == big_row {
+                    h[g.below(if tid { 3 } else { 1 }) as usize] = g.pick(&[1u64 << 63, u64::MAX]);
+                }
+                for x in &h[..if tid { 3 } else { 1 }] {
+                    put_varint(&mut b, *x);
+                }
+                let vals: Vec<Value> = kinds.iter().map(|(k, nulls, sc, pool)| if g.below(100) < *nulls { Value::Null } else { value(&mut g, *k, *sc, pool) }).collect();
+                b.extend(row::encode_row(&vals));
+                rows.push(b);
+            }
+            let vbase = g.below(16) as usize;
+            let mut out = vec![7u8; vbase];
+            let refs: Vec<&[u8]> = rows.iter().map(|v| v.as_slice()).collect();
+            let ok = match case % 2 {
+                0 => encode(&refs, vbase, &mut out),
+                _ => {
+                    let lens: Vec<u32> = rows.iter().map(|r| r.len() as u32).collect();
+                    encode_lens(&rows.concat(), &lens, &[], &[], vbase, &mut out)
+                }
+            };
+            assert_eq!(ok, !huge, "case {case}: n {n} ncols {ncols} tid {tid}");
+            if !ok {
+                assert_eq!(out, vec![7u8; vbase], "case {case}");
+                continue;
+            }
+            sections += 1;
+            let d = ColDir::parse(&out, vbase, out.len()).unwrap();
+            assert_eq!(d.rows(&out), rows.concat(), "case {case}: n {n} ncols {ncols} tid {tid}");
+            let r = g.below(n as u64) as usize;
+            let mut one = Vec::new();
+            d.row(&out, r, &mut one);
+            assert_eq!(one, rows[r], "case {case} row {r}");
+        }
+        assert!(sections > 2500, "{sections}");
+    }
+
     /// A block's keys written as a key column (table rows' keys: a prefix, a row id, a version)
     /// are found by a seek at their rows, and from any row before (`key_seek_from`); keys out of
     /// order never make a key column.
