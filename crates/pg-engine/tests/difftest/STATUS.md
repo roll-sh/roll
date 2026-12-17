@@ -504,7 +504,10 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
    power_cut tests, the seeds as power cuts, and those with CRASH_ASYNC (`--features powerloss`,
    built once). Until agent 363 (2026-12-17) the crash and power stages ran after lane 1's tests,
    24 minutes with nothing else of the train running. `TRAIN_STAGES` and `TRAIN_TESTS` run a
-   part (the batch train's re-runs). `tools/test-train.py` runs the script's stages on stand-in
+   part (the batch train's re-runs). `TRAIN_JOBS`, `TRAIN_THREADS` and `TRAIN_POOL` (cargo's
+   jobs, a test binary's threads, test binaries at once in tests and in checked) are the train's
+   own caps: batch-train.sh takes them from `~/.cache/pg-engine-train/caps` (`jobs N`, `threads
+   N`, `pool N`), heavy.sh's cap and one binary at a time without it. `tools/test-train.py` runs the script's stages on stand-in
    binaries (no compiler): which binaries run and how, the status lines and `.fails`, and with
    `--against <another version of the script>` that both versions do the same.
 

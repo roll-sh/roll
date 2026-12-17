@@ -46,6 +46,8 @@
 #                  builds --lib and runs server::tests::x --exact; wire::protocol_cases builds
 #                  --test wire and runs protocol_cases --exact)
 #   TRAIN_PLAN=1   print the cargo targets and each binary's tests for TRAIN_TESTS, run nothing
+#   TRAIN_JOBS     each cargo's build jobs (default heavy.sh's cap, CARGO_BUILD_JOBS; three
+#                  cargos build at once: verify, verify-checked and clippy)
 #   TRAIN_THREADS  each test binary's threads (default heavy.sh's cap, else 6: two crate-test
 #                  lanes on 12 CPUs)
 #   TRAIN_POOL     the test binaries tests and checked each run at once (default 1: one after
@@ -110,6 +112,7 @@ echo "$RPORT,$IPORT,$DPORT,$IREF" >"$D/ports"
 export PATH="$HOME/.cargo/bin:$PATH"
 # A fresh build each train: incremental caches would only cost time and disk.
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_VERIFY_CODEGEN_UNITS=16 CARGO_PROFILE_VERIFY_CHECKED_CODEGEN_UNITS=16
+[ -n "${TRAIN_JOBS:-}" ] && export CARGO_BUILD_JOBS="$TRAIN_JOBS"
 mkdir -p "$D/bin" "$D/pgr" "$D/iso" "$D/pgdump" "$D/tests"; : >"$D/status"
 # The last train's logs go: a stage this one doesn't run leaves no stale log behind.
 rm -rf "$D"/*.log "$D"/*.fails "$D/infra" "$D/tests" "$D/pgr/report" "$D/iso/report" "$D/pgdump/report" \

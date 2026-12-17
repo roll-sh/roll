@@ -41,6 +41,11 @@
 # 0-5,18-23), BT_DRY=1 (train and judge, push nothing), BT_KEEP_TARGET=1 (keep the worktree's
 # build for the next batch; it is deleted after each batch otherwise), BT_TRAIN_SCRIPT (another
 # train script, to test this one).
+#
+# The train's own caps, $BT_HOME/caps: lines "jobs N" (each cargo's build jobs, TRAIN_JOBS),
+# "threads N" (each test binary's threads, TRAIN_THREADS) and "pool N" (test binaries at once in
+# tests and in checked, TRAIN_POOL), read before each pass. A line that is missing leaves
+# heavy.sh's cap (its $LOCK.jobs, for every agent's heavy job) and one binary at a time.
 set -u
 BRANCH=docs/postgres-architecture-strategy
 H=${BT_HOME:-$HOME/.cache/pg-engine-train}
@@ -119,7 +124,11 @@ train() {
   PD=$RUN/pass.$PASS
   log "train pass $PASS: stages ${1:-all}${2:+, tests $2}"
   echo "=== pass $PASS" >>"$RUN/train.log"
+  cap() { awk -v k="$1" '$1 == k && $2 ~ /^[1-9][0-9]*$/ {print $2; exit}' "$H/caps" 2>/dev/null; }
+  J=$(cap jobs) T=$(cap threads) PL=$(cap pool)
+  [ -n "$J$T$PL" ] && log "caps: ${J:+jobs $J }${T:+threads $T }${PL:+pool $PL}"
   taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" \
+    ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
     ${RP:+TRAIN_PORTS="$RP"} ${IREF:+TRAIN_ISO_REF="127.0.0.1:$IREF"} TRAIN_NO_CHECKOUT=1 CARGO_TARGET_DIR="$WT/target" \
     TRAIN_STAGES="${1:-build,clippy,tests,checked,crash,power,regress,iso,dump}" TRAIN_TESTS="${2:-}" \
     "${BT_TRAIN_SCRIPT:-$WT/crates/pg-engine/tools/verification-train.sh}" >>"$RUN/train.log" 2>&1
