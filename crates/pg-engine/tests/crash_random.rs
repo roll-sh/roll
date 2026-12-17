@@ -23,7 +23,8 @@
 //! step's statements to the file; `CRASH_SAVE=<dir>` keeps each crashed state, which
 //! `CRASH_INSPECT=<dir>/s<seed>-r<round>` (with `CRASH_SEED`) recovers and checks again.
 //! `CRASH_POWER=1` (with `--features powerloss`) makes every crash a power cut: what no fsync
-//! covered is lost too.
+//! covered is lost too. `CRASH_JOBS=n` runs the seeds on n threads (each seed its own directory
+//! and child; its rounds in order): the runs wait on fsyncs far more than they compute.
 
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::session::Session;
@@ -774,12 +775,35 @@ fn random_crashes() {
         .map(|v| v.split(',').map(|x| x.trim().parse().unwrap()).collect())
         .unwrap_or_else(|_| vec![1]);
     let rounds: u64 = std::env::var("CRASH_ROUNDS").map_or(3, |v| v.parse().unwrap());
-    for seed in seeds {
+    let jobs: usize = std::env::var("CRASH_JOBS").map_or(1, |v| v.parse().unwrap());
+    let run = |seed: u64| {
         let tmp = tempfile::tempdir().unwrap();
         for round in 0..rounds {
             crash_round(tmp.path(), seed, round);
         }
+    };
+    if jobs <= 1 {
+        seeds.into_iter().for_each(run);
+        return;
     }
+    // Each thread takes the next seed not yet begun; the first seed to fail fails the test.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..jobs.min(seeds.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    while let Some(&seed) = seeds.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        run(seed);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            if let Err(panic) = t.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    });
 }
 
 /// `settle` fails on a recovered state with part of the in-flight step's writes (its txlog

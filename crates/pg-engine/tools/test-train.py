@@ -18,7 +18,8 @@ failure in every stage:
 - the crash stages run beside the tests, not after them;
 - tests and checked run their binaries one after another, and with TRAIN_POOL=3 three at a time,
   the longest first, with the same runs, status lines and .fails;
-- every cargo builds with heavy.sh's jobs, and with TRAIN_JOBS's when that is set;
+- every cargo builds with heavy.sh's jobs, and with TRAIN_JOBS's when that is set; the crash
+  stages get CRASH_JOBS from TRAIN_CRASH_JOBS, and none without it;
 - the builds: verify, verify-checked, clippy, and the power cut build in `--profile verify-power`,
   started before the verify build ends.
 Under a minute.
@@ -103,7 +104,7 @@ FAILING = ' '.join([
 ])
 
 
-def train(script, fail, pool=None, jobs=None):
+def train(script, fail, pool=None, jobs=None, crash=None):
     """Run `script` in a scratch checkout: its status lines (times out), .fails and runs."""
     with tempfile.TemporaryDirectory(prefix='train-check-') as d:
         root = Path(d)
@@ -136,6 +137,10 @@ def train(script, fail, pool=None, jobs=None):
         env['CARGO_BUILD_JOBS'] = '2'
         if jobs:
             env['TRAIN_JOBS'] = jobs
+        if crash:
+            env['TRAIN_CRASH_JOBS'] = crash
+        else:
+            env.pop('TRAIN_CRASH_JOBS', None)
         for k in ('TRAIN_TESTS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), *(() if jobs else ('TRAIN_JOBS',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
                   'TRAIN_PLAN', 'RUST_TEST_THREADS', 'CARGO_TARGET_DIR'):
             env.pop(k, None)
@@ -174,19 +179,21 @@ def at_once(trace, build):
 
 
 def check(script):
-    for fail, pool, jobs in (('', None, None), (FAILING, None, None), ('', '3', '7'), (FAILING, '3', None)):
-        status, fails, trace, cargos = train(script, fail, pool, jobs)
+    for fail, pool, jobs, crash in (('', None, None, None), (FAILING, None, None, None), ('', '3', '7', '4'), (FAILING, '3', None, None)):
+        status, fails, trace, cargos = train(script, fail, pool, jobs, crash)
         began = {c['args'][0] + ' ' + c['args'][2] + (' powerloss' if c['power'] else ''): c['at'] for c in cargos if c['what'] == 'start'}
         expect(sorted(began), ['clippy pg-engine', 'test verify', 'test verify-checked', 'test verify-power powerloss'], 'the builds')
         expect({c['jobs'] for c in cargos}, {jobs or '2'}, f'cargo jobs (TRAIN_JOBS={jobs})')
         verify_done = [c['at'] for c in cargos if c['what'] == 'end' and c['args'][2] == 'verify'][0]
         assert began['test verify-power powerloss'] < verify_done, 'the power cut build started after the verify build'
-        seeds = {'CRASH_ROUNDS': '4', 'CRASH_SEEDS': SEEDS}
+        # (TRAIN_CRASH_JOBS: CRASH_JOBS for every run of the crash lanes, the seeds as before.)
+        cj = {'CRASH_JOBS': crash} if crash else {}
+        seeds = dict(cj, CRASH_ROUNDS='4', CRASH_SEEDS=SEEDS)
         want_runs = [dict(build=b, bin=n, args=[], env={}, threads='6')
                      for b in ('verify', 'verify-checked') for n in ('lib', 'alpha', 'beta', 'crash_random', 'golden')]
         want_runs += [
             dict(build='verify', bin='crash_random', args=[], env=seeds, threads=None),
-            dict(build='verify+powerloss', bin='crash_random', args=['power_cut'], env={}, threads=None),
+            dict(build='verify+powerloss', bin='crash_random', args=['power_cut'], env=cj, threads=None),
             dict(build='verify+powerloss', bin='crash_random', args=['--exact', 'random_crashes'],
                  env=dict(seeds, CRASH_POWER='1'), threads=None),
             dict(build='verify+powerloss', bin='crash_random', args=['--exact', 'random_crashes'],

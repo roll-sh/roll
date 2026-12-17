@@ -57,8 +57,9 @@
 # $BT_HOME/icu4c/<hash of pg-icu's build.rs>, the newest kept.
 #
 # The train's own caps, $BT_HOME/caps: lines "jobs N" (each cargo's build jobs, TRAIN_JOBS),
-# "threads N" (each test binary's threads, TRAIN_THREADS) and "pool N" (test binaries at once in
-# tests and in checked, TRAIN_POOL), read before each pass. A line that is missing leaves
+# "threads N" (each test binary's threads, TRAIN_THREADS), "pool N" (test binaries at once in
+# tests and in checked, TRAIN_POOL) and "crash N" (the threads a crash stage runs its seeds on,
+# TRAIN_CRASH_JOBS), read before each pass. A line that is missing leaves
 # heavy.sh's cap (its $LOCK.jobs, for every agent's heavy job) and one binary at a time.
 set -u
 BRANCH=docs/postgres-architecture-strategy
@@ -163,13 +164,13 @@ train() {
   log "train pass $PASS: stages ${1:-all}${2:+, tests $2}"
   echo "=== pass $PASS" >>"$RUN/train.log"
   cap() { awk -v k="$1" '$1 == k && $2 ~ /^[1-9][0-9]*$/ {print $2; exit}' "$H/caps" 2>/dev/null; }
-  J=$(cap jobs) T=$(cap threads) PL=$(cap pool)
-  [ -n "$J$T$PL" ] && log "caps: ${J:+jobs $J }${T:+threads $T }${PL:+pool $PL}"
+  J=$(cap jobs) T=$(cap threads) PL=$(cap pool) CJ=$(cap crash)
+  [ -n "$J$T$PL$CJ" ] && log "caps: ${J:+jobs $J }${T:+threads $T }${PL:+pool $PL }${CJ:+crash $CJ}"
   ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
   mkdir -p "$ICU"
   # (No heavy slot: agents' parked jobs hold them while a train runs, heavy.sh's header.)
   HEAVY_NO_SLOT=1 taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" PG_ICU_CACHE="$ICU" \
-    ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
+    ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} ${CJ:+TRAIN_CRASH_JOBS="$CJ"} \
     ${RP:+TRAIN_PORTS="$RP"} ${IREF:+TRAIN_ISO_REF="127.0.0.1:$IREF"} TRAIN_NO_CHECKOUT=1 CARGO_TARGET_DIR="$WT/target" \
     TRAIN_STAGES="${1:-build,clippy,tests,checked,crash,power,regress,iso,dump}" TRAIN_TESTS="${2:-}" \
     "${BT_TRAIN_SCRIPT:-$WT/crates/pg-engine/tools/verification-train.sh}" >>"$RUN/train.log" 2>&1
