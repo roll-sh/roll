@@ -2863,6 +2863,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   kept, marked outdated in the review's list to copy, and never sent (it would land on the wrong
   lines); a comment on the whole file follows the file; the old side's stay (the merge base).
 
+## Search in commits, pull requests and issues (#2919)
+
+- A repo's search has Code, Commits, Pull requests and Issues under its box (GitHub's scopes): the
+  same words in the default branch's commit messages and in every pull request's and issue's title,
+  whatever its state, each its list's own search.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2874,7 +2880,7 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
-   - Search shows at most 500 matches, and searches code only.
+   - Search shows at most 500 matches.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
