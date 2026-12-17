@@ -83,6 +83,8 @@ impl Access {
     /// `usr_…`; `None`: the operator's turn), made for `bot` (its id). The person must be able to
     /// sign in now. Its secret is returned this once.
     pub async fn mint_turn(self: &Arc<Self>, new: NewGrant, until: i64, user: Option<&str>, bot: &str) -> Result<(store::Grant, String)> {
+        // Roll's token policy and products' caps hold for it as for any grant.
+        self.meets_policy(&new.rules, Some(until), None)?;
         if let Some(u) = user {
             let people = self.people.get().cloned().ok_or_else(|| Error::Forbidden("no accounts here".into()))?;
             if people.person(u).await.map_err(Error::Internal)?.is_none() {
