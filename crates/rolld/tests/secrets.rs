@@ -1701,7 +1701,8 @@ async fn a_variables_reference_reads_only_what_its_setter_may_reveal() {
     r.call(reqwest::Method::PUT, &format!("{secrets}/API_KEY?path=/services/{id}"), Some(json!({ "value": "fake-api-key" }))).await;
     let rules = json!([
         { "product": "secrets", "resources": [{ "project": project }], "environments": ["production"], "paths": [format!("/services/{id}")], "actions": { "read": "allow", "reveal": "allow" } },
-        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow" } },
+        // `reveal` too: a write of production's variables asks it (review 31, finding 2).
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow", "reveal": "allow" } },
     ]);
     let token = r.post("/v1/access/tokens", json!({ "name": "api-deployer", "rules": rules })).await["token"].as_str().unwrap().to_string();
     let set = |value: String| {
