@@ -382,7 +382,14 @@ const FUNCTIONS_OF: &str = "#functions";
 
 pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral: bool) -> roll_auth::scope::Resource {
     let environment = if ephemeral { "preview".to_string() } else { env.to_string() };
-    roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), environment: Some(environment), ..Default::default() }
+    roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), protected: env_protected(&environment), environment: Some(environment), ..Default::default() }
+}
+
+/// Whether an environment is protected, as rolld's resolver tells the gate (docs/members.md):
+/// production is, and nothing else is, so a developer's default (rules for what isn't protected)
+/// reaches every other environment in a second check too.
+pub fn env_protected(env: &str) -> Option<bool> {
+    Some(env == model::PRODUCTION)
 }
 
 /// What a request that changes the code production runs brings to [`Apps::check_production_code`]
@@ -3064,7 +3071,7 @@ impl Apps {
         if let Some(g) = grant {
             let sid = service.to_string();
             let project = self.db(move |s| s.service(&sid)).await?.project;
-            let on = |e: &str| roll_auth::scope::Resource { product: "apps".into(), id: Some(service.to_string()), project: Some(project.clone()), environment: Some(e.to_string()), ..Default::default() };
+            let on = |e: &str| roll_auth::scope::Resource { product: "apps".into(), id: Some(service.to_string()), project: Some(project.clone()), environment: Some(e.to_string()), protected: env_protected(e), ..Default::default() };
             if g.allows(&on(from), roll_auth::scope::Action::Read) != roll_auth::scope::Outcome::Allow {
                 return Err(Error::Forbidden(format!("comparing with {from} needs read on {from}")));
             }
@@ -5255,7 +5262,7 @@ impl Apps {
             // A grant decides whenever there is one: rolld's gate puts the operator marker beside
             // an operator's token, narrowed by its rules, so the marker alone would read as all.
             if let Some(g) = who.grant {
-                let resource = roll_auth::scope::Resource { product: "apps".into(), id: Some(target.id.clone()), project: Some(project.to_string()), environment: Some(env.to_string()), ..Default::default() };
+                let resource = roll_auth::scope::Resource { product: "apps".into(), id: Some(target.id.clone()), project: Some(project.to_string()), environment: Some(env.to_string()), protected: env_protected(env), ..Default::default() };
                 if g.allows(&resource, roll_auth::scope::Action::Reveal) != roll_auth::scope::Outcome::Allow {
                     return Err(Error::Forbidden(format!("a reference to {name}'s variables needs reveal on {name}")));
                 }

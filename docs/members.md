@@ -1,6 +1,7 @@
 # Project members and roles (design)
 
-Status: **v1 built** (workspace and secrets; [Phasing](#phasing), and [What v1 leaves out](#what-v1-leaves-out)).
+Status: **v1 built** (workspace and secrets; [Phasing](#phasing), and [What v1 leaves out](#what-v1-leaves-out)),
+and v1.1's member products: previews, search, the MCP gateway's upstreams, Postgres, Redis and roll apps.
 This is roll secrets' long-standing gap R1 (docs/secrets-next.md, "Next"), and it covers every product
 whose resources sit on a workspace project. Before it, a person reached only the projects they
 made, and a team shared only through the operator or through tokens. This document is the plan
@@ -80,7 +81,7 @@ on every rule. "Member products" are the products whose routes are open to membe
 
 | role | workspace (the project itself) | each member product | managing members |
 | --- | --- | --- | --- |
-| `viewer` | read | read: names, metadata, history, never a value | sees the member list (handles and roles) |
+| `viewer` | read | read: names, metadata, history, never a value or a credential | sees the member list (handles and roles) |
 | `developer` | read | viewer's, plus `write` and `reveal`, in its environments (D3); never `delete`, `deploy` or `admin` | as viewer |
 | `admin` | read, write | every action in every environment: `read`, `write`, `delete`, `reveal`, `deploy`, `admin` | invites, changes roles up to `admin`, removes non-owners |
 | `owner` | read, write, delete | as admin | as admin, plus owners: makes, demotes and removes owners, deletes the project |
@@ -107,6 +108,61 @@ and no values a role reveals:
 | call its tools that write | no | yes | yes |
 | call its tools that delete; register, review, curate, limit, remove; who is connected | no | no | yes |
 
+For Postgres and Redis (products `postgres` and `redis`), a database is the resource. It has no
+environments: it's protected or not as a whole, by its own mark (`protected`, set on create or by
+an admin's `PATCH`). Databases made before members reached these products are protected until an
+admin opens them; a new one isn't, unless its create asks; a branch of a Redis database never is.
+A database counts for a project only when it's at home there ([The canvas rule](#the-canvas-rule)):
+one made with `X-Roll-Project` is, at once.
+
+| | viewer | developer | admin and owner |
+| --- | --- | --- | --- |
+| list them, read one (settings, branches, usage, history), read-only SQL, read-only Redis commands | yes | yes | yes |
+| its connection string, password or app role (`reveal`) | no | while it isn't protected | yes |
+| make one in the project (unprotected); write SQL and Redis writes; branches, replicas, suspend and start, settings | no | while it isn't protected | yes |
+| make one protected, or change the mark | no | no | yes |
+| delete it, a branch or an endpoint; restore or reset in place; flush Redis | no | no | yes |
+| SQL that grants or makes roles; Redis's server commands (`CONFIG`, `ACL`, …); a new password | no | no | yes |
+
+A person who isn't roll's admin never holds a project's superuser, whatever their role or token
+(`pg-control`'s `api::superuser`): an admin's write SQL runs as the branch's own role
+(`SqlAs::AppOwner`, as on roll's hosted fleet), and the answers they get carry no superuser login
+or password (`tenant_superuser: false` for them), on a self-hosted rolld too. Read-only SQL runs
+as a role that can only read, and a developer's write SQL as the writer role (never the
+superuser), with drops only where they may `delete` (docs/permissions.md, "Postgres SQL").
+
+For roll apps' services (product `apps`), an environment is the resource's environment, and only
+`production` is protected. A service itself (its settings, its links, a deploy hook: what
+production runs at its next deploy) is protected once it has a production environment. What apps
+keeps per project (notifications, the status page, limits, signing, domains) is its admins'.
+
+| | viewer | developer | admin and owner |
+| --- | --- | --- | --- |
+| services, environments, deploys, logs, metrics, activity | yes | yes | yes |
+| an environment's values, a deploy's source and image (`reveal`) | no | outside production | yes |
+| a shell, exec, files or a tunnel into an instance (`admin`) | no | no | yes |
+| deploy, roll back, change variables and settings of an environment | no | outside production (a deploy there is `write`) | yes |
+| a service's settings and links | no | while it has no production | yes |
+| deploy, roll back or promote to production (`deploy`) | no | no | yes |
+| make a service (it deploys production at once), delete one, move or transfer it | no | no | yes |
+| the project's notifications, status page, limits, signing, domains | read | read | yes |
+
+roll apps' own rules stay on top: what changes production's code or reads its values also asks a
+fresh session and `reveal` on production (docs/apps/README.md, "Permissions and MCP").
+
+**Why this matrix.** It's the secrets one applied to things that run: a viewer looks (a team's
+reviewers, support), a developer builds and ships everywhere but production, and production and
+anything that destroys or hands out power stay with the project's admins. A developer makes a
+database in the project (bots asked to "add Redis" need it) because a new one is unprotected,
+costs nothing idle, and only an admin deletes it; they can't make a service, because a service
+deploys production when it's made. A viewer reads data with read-only SQL as search's viewers
+search an index (looking is the role's job), but never a credential, which would take the data out
+of roll unaudited. A protected database is production's: a developer reads it and gets nothing
+that writes to it, the way secrets keeps production's values from them; an admin opens one that
+isn't, or a developer asks for a time-boxed elevation ([members-v1-1.md](members-v1-1.md)). A
+developer's environments, when their membership names some, narrow apps; a database has none, so
+they reach the unprotected ones as with the default.
+
 A membership has one role, so nothing adds up inside a project. The operator and roll's admin
 accounts (docs/accounts.md, `admin`) stay the operator everywhere, whatever their membership says
 ([D9](#open-decisions)).
@@ -132,6 +188,13 @@ The product's resolver sets `Resource.protected` beside `Resource.environment`:
   `approvals: 0`);
 - apps: `production`;
 - previews: never protected;
+- Postgres and Redis: a database has no environments, and is protected as a whole when it says
+  so (`protected`: set on create or by an admin's `PATCH`; databases made before members are,
+  until an admin opens them; a Redis branch never is), through `Resolvers::protected_whole`. A
+  create whose product makes the resource unprotected (`Row::makes_unprotected`) is one such
+  resource for an `unprotected` rule, so a developer makes a database; one that asks
+  `"protected": true` is `admin`;
+- apps: a service as a whole is protected once it has a `production` environment;
 - search: a cluster has no environments, and is protected as a whole when it says so
   (`protected`: set on create or by an admin's `PATCH`; clusters made before members are, until an
   admin opens them; a new branch never is, and can't be made so), through
@@ -218,11 +281,12 @@ Each product does only what's listed. None of them reads a role.
 | **secrets** | `OwnProjects` is deleted. A person's caller is `GrantGrants(session grant)`. `GrantGrants::sees(project)` answers whether any rule names the project, so a non-member's project stays a 404. `Within(token, own_projects)` becomes `Within(token, session grant)`. `maker_reaches` asks whether the maker can sign in and their session grant **now** allows what the made thing does on the project (an identity's or sync's action), instead of "owns it". Protected environments: `approvers` may name `role:admin` and `role:owner` beside principals, and an empty list stays "anyone with `admin` there". Approvals are counted **as they are when applied**, so an approver who was removed or demoted no longer counts. Reach (`…/reach`) lists the members whose role reveals the folder (`people`, decided by their session grant as their requests are), their OAuth clients (`clients`), and who read it lately and no longer may (`knew`). |
 | **code** | None in v1. Membership doesn't give access to a repo: roll code keeps its owners, orgs and tokens (`Product` routes, its own checks). Only trust changes: a project stands for a repo when `Owners` says the repo is one of the project's **owners'** (their roll code owner, or an org they manage), instead of the project creator's. |
 | **previews** | Member routes (v1.1, built): `/v1/previews` is a person's route, roll-access knows a preview's project (`Resolvers::project_fn`) and that its environment, `preview`, is never protected (`protected_fn`, asked for a row's fixed environment too), so the catalogue's actions decide by role (viewer reads, developer reveals and writes, admin opens shells and manages rules). Previews drops a session's grant before its handlers, which see the person. Previews get project secrets through `counts_for_repo` → `trusts`, which changes only as code's does. |
-| **apps** | Apps' routes become member routes (v1.1). Apps already puts a new service on its project's canvas (`Tgt::Create` with `place: service`); that placement now also sets the service's home. Its resolver says `production` is protected. Production deploys are `deploy` (admin and owner only). Apps still adds no token or scope checks of its own. |
+| **apps** | Member routes (built): `/v1/apps` is a person's route (rolld's `RULES`; its deployment-wide `health`, previews' `views` and the GitHub App's installations stay the operator's). A service is in the project apps keeps it in (`Resolvers::project_fn`, `services.project`), never where a canvas says. Its resolver says `production` is protected, and a service as a whole once it has one (`protected_whole`), so the catalogue's actions decide by role (the table above). Production deploys are `deploy` (admin and owner only). Apps still adds no token or scope checks of its own; its rules for production (a fresh session, `reveal` there) stay on top. |
+| **postgres**, **redis** | Member routes (built): `/v1/projects`, `/v1/endpoints` and `/v1/redis` are a person's routes. A database counts for a project only through `Workspace::trusts` (its home, set when it's made with `X-Roll-Project`, or one of the project's owners'), so a stranger's database dropped on a canvas is a 404 to every member. Each has a `protected` mark (`Resolvers::protected_whole`). A create naming no project is refused to a person (a database is a project's, never a person's). Postgres never gives a person who isn't roll's admin the superuser (above). |
 | **search** | Member routes (v1.1, built): `/v1/search` goes through the evaluator for a person's session and their tokens, so the catalogue's actions decide by role in the cluster's project (viewer reads; developer also writes and makes `read` and `append` keys on a cluster that isn't protected, and only reads one that is (`Resolvers::protected_whole`); admin and owner manage: settings, the console, `data` and `admin` keys, the admin password, remotes, deletes, creates in the project). A cluster counts for a project only through `Workspace::trusts` (`Access::resource_as` drops canvas projects that don't trust it, for every person's grant on a member product), so a stranger's cluster dropped on the canvas is a 404 to every member. A cluster's `owner` stays a source of trust: a person's grant reaches their own clusters with every action (`Resolvers::owned_fn`), and a create naming no project is still their own (`catalog::PERSON_OWN_UNPLACED`). A create with `X-Roll-Project` gets that project as its home and no owner (it's the project's; `made_by` only counts it toward its maker's caps), and a branch takes its parent's home (only that: a create naming another project is a 400, and a branch that can't be homed there isn't made, 503). A developer's keys are `read` and `append` (a `data` key deletes indices: `delete`). search narrows lists with the gate's decision (`roll_auth::Reach`). Linking two clusters takes administering both, and a link works only while its maker still may administer the target (`Access::person_reaches`). A person's token is held within their session on every create but their own (previews' creates as well), and on what a request lends (a branch's parent). A home hands a person's cluster to the project (`Workspace::on_homed`, a restored home too), canvases and homes keep a cluster by its id (`Owners::canonical`), and a project home to live clusters can't be deleted. A search link names a cluster by its id. |
 | **mcp** | Member routes: `/v1/mcp/upstreams` goes through the evaluator for a person's session and their tokens. An upstream registered with `project` is at home in it (kind `mcp_upstream`, set by the gateway, never by a canvas: `Access::resource_as` puts an upstream only in its home), so the catalogue's actions decide by role there (the table above). A registration naming `project` needs `admin` there; one naming none is the operator's. The deployment's upstreams are as they were: a person's session gets its own rule for every deployment-wide `oauth` upstream (`read`, `write`, `delete`; `Access::own_rule`), and a deployment-wide `shared` one is a 404 to a person. One registered in a project never becomes the deployment's while its project is deleted. |
 | **storage** | None in v1. Storage's people are IAM users with console sessions (its own evaluator). A bucket on a project's canvas counts for the project's secrets only through its home. Mapping project roles onto IAM is later. |
-| **Postgres, Redis, streams, NoSQL, queues, tasks** | Later, one product at a time. Each needs its creates placed in a project (a `Create` row with `place`) and its resolver to find the project, and then it joins the member products. This replaces accounts' "Phase 2: per-user separation": a resource belongs to the project it was made in, not to a person. |
+| **streams, NoSQL, queues, tasks** | Later, one product at a time. Each needs its creates placed in a project (a `Create` row with `place`) and its resolver to find the project, and then it joins the member products. This replaces accounts' "Phase 2: per-user separation": a resource belongs to the project it was made in, not to a person. |
 
 ## The canvas rule
 
@@ -467,7 +531,9 @@ Accepting an invite isn't a tool, because it's a person's.
 
 **v1.1: the products that already know their project.** Apps, previews and search become member
 products. Previews is built (#524), and so is search (#808). The MCP gateway's upstreams joined
-too: one registered in a project is its members' (docs/mcp.md, "In a project").
+too: one registered in a project is its members' (docs/mcp.md, "In a project"). Then Postgres,
+Redis and roll apps, so a teammate (and their bots, which act at the least of the bot's access and
+theirs) adds a database or deploys a service without roll's operator.
 
 **v1.1: groups, SCIM groups and time-boxed elevation** (design: [members-v1-1.md](members-v1-1.md)).
 Groups hold roles on projects, and roles add up. A company's provider keeps a group's members over

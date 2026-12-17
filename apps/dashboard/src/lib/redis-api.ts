@@ -92,6 +92,8 @@ export interface RedisDb extends RedisConnection, RedisSettings {
   parent_id: string | null;
   parent_at: number | null;
   created_at: number;
+  /** Changed, and its password read, only by its workspace project's admins (docs/members.md); a developer reaches it while it's false. A branch never is. */
+  protected: boolean;
   status: RedisStatus;
   replicas: RedisReplica[];
 }

@@ -744,6 +744,32 @@ async fn tenants_hold_the_superuser_only_where_they_may() {
     assert!(q.get("ran_as").is_none(), "{q}");
     let (status, q) = h.sql(&db.ep.id, "COPY (SELECT 1) TO PROGRAM 'true'").await;
     assert_eq!(status, 200, "{q}");
+
+    // A person who isn't roll's admin never holds it here either (docs/members.md): a project
+    // admin's SQL, as the gate passes it (their session, a grant that may admin the endpoint),
+    // runs as the branch's own role, and their answers carry no superuser login.
+    let person = roll_auth::SignedIn { user: "usr_a".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_a".into() };
+    let grant = roll_auth::Grant {
+        id: "ses_a".into(),
+        name: "session".into(),
+        kind: roll_auth::GrantKind::Session,
+        scope: Arc::new(roll_auth::scope::Scope(Vec::new())),
+        user: Some("usr_a".into()),
+        ask_otherwise: false,
+        consented: false,
+    };
+    use roll_auth::scope::Action;
+    let as_person = api::router(h.control.clone()).layer(axum::Extension(person)).layer(axum::Extension(grant)).layer(axum::Extension(roll_auth::Capable(vec![Action::Admin, Action::Delete])));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, as_person).await });
+    let r = h.http.post(format!("{at}/v1/endpoints/{}/query", db.ep.id)).json(&json!({ "sql": who })).send().await.unwrap();
+    let (status, q): (u16, Value) = (r.status().as_u16(), r.json().await.unwrap());
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["results"][0]["rows"][0][1], json!("f"), "a project admin's SQL isn't the superuser's: {q}");
+    let p: Value = h.http.get(format!("{at}/v1/projects/{}", db.project.id)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(p["tenant_superuser"], json!(false), "{p}");
+    assert!(!p.to_string().contains(&db.project.password), "{p}");
 }
 
 /// roll's own SQL as the project's superuser (the admin side of read-only and write-only

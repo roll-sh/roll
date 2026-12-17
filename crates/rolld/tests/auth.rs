@@ -1587,6 +1587,105 @@ async fn a_developer_writes_a_search_cluster_only_while_it_isnt_protected() {
     assert_eq!(s, 200, "a branch named into its parent's project: {v}");
 }
 
+/// Postgres', Redis' and roll apps' routes for a project's members (docs/members.md, the role
+/// tables): a developer makes a database in the project (at home there, theirs to write and
+/// reveal) but never deletes one or makes one protected; a viewer reads it and runs read-only
+/// commands, never sees a credential; once an admin protects it a developer only reads it; a
+/// stranger gets 404, and a database is never a person's own. On a service a developer adds an
+/// environment but not production, a viewer neither, and only an admin deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allows() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "redis,apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com", "cy@example.com", "dee@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = |who: usize, method: reqwest::Method, path: String, body: Option<serde_json::Value>, project: Option<&str>| {
+        let (cookie, csrf) = &people[who];
+        let mut req = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf);
+        if let Some(p) = project {
+            req = req.header("x-roll-project", p);
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    use reqwest::Method as M;
+    let (ada, bob, cy, dee) = (0, 1, 2, 3);
+    let (s, p) = does(ada, M::POST, "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "shop" })), None).await;
+    assert_eq!(s, 201, "{p}");
+    let project = p["id"].as_str().unwrap().to_string();
+    for (who, email, role) in [(bob, "bob@example.com", "developer"), (cy, "cy@example.com", "viewer")] {
+        let (s, inv) = does(ada, M::POST, format!("/v1/workspace/projects/{project}/invites"), Some(serde_json::json!({ "email": email, "role": role })), None).await;
+        assert_eq!(s, 201, "{inv}");
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(does(who, M::POST, format!("/v1/workspace/invites/{token}/accept"), None, None).await.0, 200);
+    }
+    // A developer makes a database in the project: unprotected, with its credentials.
+    let (s, db) = does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "cache" })), Some(&project)).await;
+    assert_eq!((s, db["protected"].as_bool(), db["redis_url"].is_string()), (200, Some(false), true), "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/redis/databases/{id}");
+    let command = |who: usize, words: &[&str]| does(who, M::POST, format!("{path}/command"), Some(serde_json::json!({ "command": words })), None);
+    // A viewer reads it and runs what only reads, but holds no credential and writes nothing.
+    let (s, v) = does(cy, M::GET, path.clone(), None, None).await;
+    assert_eq!((s, v["redis_url"].is_string()), (200, false), "{v}");
+    assert_eq!(command(cy, &["DBSIZE"]).await.0, 200);
+    assert_eq!(command(cy, &["SET", "k", "v"]).await.0, 403);
+    assert_eq!(command(bob, &["SET", "k", "v"]).await.0, 200);
+    // A developer never deletes one, nor makes one protected.
+    assert_eq!(does(bob, M::DELETE, path.clone(), None, None).await.0, 403);
+    assert_eq!(does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "locked", "protected": true })), Some(&project)).await.0, 403);
+    // Protected by an admin: the developer reads it, and nothing that writes to it.
+    let (s, v) = does(ada, M::PATCH, path.clone(), Some(serde_json::json!({ "protected": true })), None).await;
+    assert_eq!((s, v["protected"].as_bool()), (200, Some(true)), "{v}");
+    assert_eq!(command(bob, &["SET", "k", "w"]).await.0, 403);
+    let (s, v) = does(bob, M::GET, path.clone(), None, None).await;
+    assert_eq!((s, v["redis_url"].is_string()), (200, false), "{v}");
+    // Outside the project it isn't there; and a database is a project's, never a person's own.
+    assert_eq!(does(dee, M::GET, path.clone(), None, None).await.0, 404);
+    let (s, listed) = does(dee, M::GET, "/v1/redis/databases".into(), None, None).await;
+    assert!(s == 200 && !listed.to_string().contains(&id), "{listed}");
+    assert_eq!(does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "mine" })), None).await.0, 403);
+    // A service: a developer adds an environment, not production; a viewer neither; a stranger
+    // doesn't see it; only an admin deletes.
+    let (s, svc) = does(ada, M::POST, format!("/v1/apps/projects/{project}/services"), Some(serde_json::json!({ "name": "web", "source": { "kind": "upload" } })), None).await;
+    assert_eq!(s, 201, "{svc}");
+    let svc = format!("/v1/apps/services/{}", svc["id"].as_str().unwrap());
+    assert_eq!(does(bob, M::GET, svc.clone(), None, None).await.0, 200);
+    let (s, v) = does(bob, M::PUT, format!("{svc}/environments/staging"), Some(serde_json::json!({})), None).await;
+    assert!(s < 300, "a developer adds staging: {s} {v}");
+    assert_eq!(does(bob, M::PUT, format!("{svc}/environments/production"), Some(serde_json::json!({})), None).await.0, 403);
+    assert_eq!(does(cy, M::PUT, format!("{svc}/environments/review"), Some(serde_json::json!({})), None).await.0, 403);
+    assert_eq!(does(dee, M::GET, svc.clone(), None, None).await.0, 404);
+    assert_eq!(does(bob, M::DELETE, svc.clone(), None, None).await.0, 403);
+    assert_eq!(does(ada, M::DELETE, path, None, None).await.0, 200, "deletes stay with admins");
+}
+
 /// An org through rolld (docs/orgs.md), its roles reaching roll code on each request: Ada's org
 /// `acme` gets a roll code owner of the same name; its private repo is a 404 to Bob until he
 /// accepts her invite, then he reads it (and doesn't administer it); a base permission of `none`

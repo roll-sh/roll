@@ -359,6 +359,38 @@ mod tests {
             assert_eq!(weakest_allowed("mcp", Action::Delete), Some(Role::Admin));
             assert_eq!(weakest_allowed("mcp", Action::Reveal), Some(Role::Admin), "an upstream's recorded calls are its admins' to read");
             assert_eq!(weakest_allowed("storage", Action::Read), None, "not a member product");
+            for db in ["postgres", "redis"] {
+                assert_eq!(weakest_allowed(db, Action::Read), Some(Role::Viewer));
+                assert_eq!(weakest_allowed(db, Action::Reveal), Some(Role::Developer));
+                assert_eq!(weakest_allowed(db, Action::Delete), Some(Role::Admin), "deletes stay with admins");
+            }
+            assert_eq!(weakest_allowed("apps", Action::Write), Some(Role::Developer));
+            assert_eq!(weakest_allowed("apps", Action::Deploy), Some(Role::Admin), "production deploys stay with admins");
+        }
+        {
+            // Postgres and Redis (docs/members.md): a database is protected or not as a whole. A
+            // developer writes, reveals and makes unprotected ones, whatever environments their
+            // membership names; a protected one they only read. roll apps: production is theirs to read.
+            let db = |protected: Option<bool>| Target::One(Resource { project: Some("prj_a".into()), protected, ..Resource::new("redis", "rdb_1") });
+            let made = |unprotected: bool| Target::Create { product: "postgres".into(), project: Some("prj_a".into()), environment: None, unprotected };
+            let (viewer, dev, admin) = (scope(Role::Viewer, None), scope(Role::Developer, Some(vec!["staging".into()])), scope(Role::Admin, None));
+            assert_eq!(viewer.outcome(&db(Some(false)), Action::Read), Outcome::Allow);
+            assert_eq!(viewer.outcome(&db(Some(false)), Action::Reveal), Outcome::Deny, "a viewer holds no credential");
+            assert_eq!(dev.outcome(&db(Some(false)), Action::Reveal), Outcome::Allow, "named environments narrow nothing here");
+            assert_eq!(dev.outcome(&db(Some(true)), Action::Write), Outcome::Deny);
+            assert_eq!(dev.outcome(&db(None), Action::Write), Outcome::Deny, "unknown is protected");
+            assert_eq!(dev.outcome(&db(Some(true)), Action::Read), Outcome::Allow);
+            assert_eq!(dev.outcome(&db(Some(false)), Action::Delete), Outcome::Deny);
+            assert_eq!(dev.outcome(&made(true), Action::Write), Outcome::Allow, "a developer makes an unprotected database");
+            assert_eq!(dev.outcome(&made(false), Action::Write), Outcome::Deny);
+            assert_eq!(viewer.outcome(&made(true), Action::Write), Outcome::Deny);
+            assert_eq!(admin.outcome(&db(Some(true)), Action::Delete), Outcome::Allow);
+            let svc = |env: &str| Target::One(Resource { project: Some("prj_a".into()), environment: Some(env.into()), protected: Some(env == "production"), ..Resource::new("apps", "svc_1") });
+            let default_dev = scope(Role::Developer, None);
+            assert_eq!(default_dev.outcome(&svc("staging"), Action::Write), Outcome::Allow);
+            assert_eq!(default_dev.outcome(&svc("production"), Action::Write), Outcome::Deny);
+            assert_eq!(default_dev.outcome(&svc("production"), Action::Deploy), Outcome::Deny);
+            assert_eq!(admin.outcome(&svc("production"), Action::Deploy), Outcome::Allow);
         }
         {
             // An elevation (docs/members-v1-1.md): the role's product rules, in one environment or
