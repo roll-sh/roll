@@ -50,12 +50,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     r.protected_fn("secrets", move |project, env| slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok().map(|e| e.protected));
     if let Some(pg) = p.postgres {
         // A project by its id; an endpoint is in its project.
-        let p2 = pg.clone();
-        r.by_fn("endpoint", move |id: &str| p2.endpoint_or_404(id).ok().map(|e| e.project_id));
-        // A database has no environments: a developer's default reaches it whole unless it's
-        // protected (its own mark; unreadable counts as protected), and only an admin or owner
-        // changes one that is (docs/members.md).
-        r.protected_whole("postgres", move |id: &str| pg.store.protected_of(id).ok().flatten());
+        r.by_fn("endpoint", move |id: &str| pg.endpoint_or_404(id).ok().map(|e| e.project_id));
     }
     if let Some(redis) = p.redis {
         let r2 = redis.clone();
@@ -63,7 +58,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // A replica is checked as its database.
         let r3 = redis.clone();
         r.by_fn("replica", move |id: &str| r3.store.replica(id).ok().flatten().map(|r| r.db_id));
-        // As Postgres': protected as a whole, by its own mark.
+        // A database has no environments: a developer's default reaches it whole unless it's
+        // protected (its own mark; unreadable counts as protected), and only an admin or owner
+        // changes one that is (docs/members.md).
         r.protected_whole("redis", move |id: &str| redis.store.protected_of(id).ok().flatten());
     }
     if let Some(nosql) = p.nosql {

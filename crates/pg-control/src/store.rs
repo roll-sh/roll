@@ -18,10 +18,6 @@ pub struct Project {
     pub created_at: i64,
     /// Point-in-time restore window.
     pub history_retention_s: i64,
-    /// Changed, and its credentials read, only by its workspace project's admins and owners
-    /// (docs/members.md): a developer's default reaches what isn't protected. Set on create
-    /// (default off) and by an admin's `PATCH`; projects from before the mark are protected.
-    pub protected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -260,11 +256,6 @@ CREATE TABLE compute_answer_claims (image TEXT PRIMARY KEY, holder TEXT NOT NULL
     r#"
 ALTER TABLE endpoints ADD COLUMN pooled_port INTEGER;
 "#,
-    // Projects from before members reached Postgres are protected (fail closed: no member reached
-    // them then); a new one says ([`Project::protected`]).
-    r#"
-ALTER TABLE projects ADD COLUMN protected INTEGER NOT NULL DEFAULT 1;
-"#,
 ];
 
 fn project_row(r: &Row) -> rusqlite::Result<Project> {
@@ -276,7 +267,6 @@ fn project_row(r: &Row) -> rusqlite::Result<Project> {
         password: r.get(4)?,
         created_at: r.get(5)?,
         history_retention_s: r.get(6)?,
-        protected: r.get(7)?,
     })
 }
 
@@ -329,7 +319,7 @@ fn base_row(r: &Row) -> rusqlite::Result<BaseImage> {
     })
 }
 
-const PROJECT_COLS: &str = "id, name, pg_version, region, password, created_at, history_retention_s, protected";
+const PROJECT_COLS: &str = "id, name, pg_version, region, password, created_at, history_retention_s";
 const BRANCH_COLS: &str =
     "id, project_id, name, parent_id, created_at, local_state, pending_recovery, parent_at, data_dir, app_password";
 const ENDPOINT_COLS: &str = "id, project_id, branch_id, kind, state, min_cu, max_cu, cu, suspend_timeout_s, host_port, \
@@ -359,8 +349,8 @@ impl Store {
     pub fn insert_project(&self, p: &Project) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
-                &format!("INSERT INTO projects ({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
-                params![p.id, p.name, p.pg_version, p.region, p.password, p.created_at, p.history_retention_s, p.protected],
+                &format!("INSERT INTO projects ({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
+                params![p.id, p.name, p.pg_version, p.region, p.password, p.created_at, p.history_retention_s],
             )
             .map(drop)
         })
@@ -378,15 +368,6 @@ impl Store {
             c.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"), [id], project_row)
                 .optional()
         })
-    }
-
-    pub fn set_protected(&self, id: &str, protected: bool) -> anyhow::Result<()> {
-        self.with(|c| c.execute("UPDATE projects SET protected = ?2 WHERE id = ?1", params![id, protected]).map(drop))
-    }
-
-    /// Whether project `id` is protected ([`Project::protected`]); `None`: no such project.
-    pub fn protected_of(&self, id: &str) -> anyhow::Result<Option<bool>> {
-        self.with(|c| c.query_row("SELECT protected FROM projects WHERE id = ?1", [id], |r| r.get(0)).optional())
     }
 
     pub fn set_history_retention(&self, id: &str, seconds: i64) -> anyhow::Result<()> {
@@ -897,7 +878,6 @@ mod tests {
             password: "pw".into(),
             created_at: 1,
             history_retention_s: 86_400,
-            protected: false,
         }
     }
 
@@ -932,7 +912,6 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let p = store.project("prj_a").unwrap().unwrap();
         assert_eq!(p.history_retention_s, 604_800);
-        assert!(p.protected, "a project from before the mark is protected");
         let version: i64 = store.conn.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version as usize, MIGRATIONS.len());
         // Re-opening is a no-op.

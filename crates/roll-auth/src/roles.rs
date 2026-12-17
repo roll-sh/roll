@@ -116,13 +116,13 @@ pub enum DeveloperDefault {
 
 /// The products whose routes are open to members (docs/members.md, "Phasing": v1 is workspace and
 /// secrets, v1.1 previews and search, then the MCP gateway's upstreams homed in a project, then
-/// Postgres, Redis and roll apps). Other products' routes keep answering a person as they did.
-pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search", "mcp", "postgres", "redis", "apps"];
+/// Redis and roll apps). Other products' routes keep answering a person as they did.
+pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search", "mcp", "redis", "apps"];
 
 /// Member products whose resources have no environments (a database is protected or not as a
 /// whole, its own mark): a developer's environments, when the membership names some, narrow
 /// nothing there, and their default (what isn't protected) is what they reach.
-const WHOLE: &[&str] = &["postgres", "redis"];
+const WHOLE: &[&str] = &["redis"];
 
 /// The built-in roles (D1: `viewer`, `developer`, `admin`, `owner`), weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -359,20 +359,18 @@ mod tests {
             assert_eq!(weakest_allowed("mcp", Action::Delete), Some(Role::Admin));
             assert_eq!(weakest_allowed("mcp", Action::Reveal), Some(Role::Admin), "an upstream's recorded calls are its admins' to read");
             assert_eq!(weakest_allowed("storage", Action::Read), None, "not a member product");
-            for db in ["postgres", "redis"] {
-                assert_eq!(weakest_allowed(db, Action::Read), Some(Role::Viewer));
-                assert_eq!(weakest_allowed(db, Action::Reveal), Some(Role::Developer));
-                assert_eq!(weakest_allowed(db, Action::Delete), Some(Role::Admin), "deletes stay with admins");
-            }
+            assert_eq!(weakest_allowed("redis", Action::Read), Some(Role::Viewer));
+            assert_eq!(weakest_allowed("redis", Action::Reveal), Some(Role::Developer));
+            assert_eq!(weakest_allowed("redis", Action::Delete), Some(Role::Admin), "deletes stay with admins");
             assert_eq!(weakest_allowed("apps", Action::Write), Some(Role::Developer));
             assert_eq!(weakest_allowed("apps", Action::Deploy), Some(Role::Admin), "production deploys stay with admins");
         }
         {
-            // Postgres and Redis (docs/members.md): a database is protected or not as a whole. A
-            // developer writes, reveals and makes unprotected ones, whatever environments their
-            // membership names; a protected one they only read. roll apps: production is theirs to read.
+            // Redis (docs/members.md): a database is protected or not as a whole. A developer
+            // writes, reveals and makes unprotected ones, whatever environments their membership
+            // names; a protected one they only read. roll apps: production is theirs to read.
             let db = |protected: Option<bool>| Target::One(Resource { project: Some("prj_a".into()), protected, ..Resource::new("redis", "rdb_1") });
-            let made = |unprotected: bool| Target::Create { product: "postgres".into(), project: Some("prj_a".into()), environment: None, unprotected };
+            let made = |unprotected: bool| Target::Create { product: "redis".into(), project: Some("prj_a".into()), environment: None, unprotected };
             let (viewer, dev, admin) = (scope(Role::Viewer, None), scope(Role::Developer, Some(vec!["staging".into()])), scope(Role::Admin, None));
             assert_eq!(viewer.outcome(&db(Some(false)), Action::Read), Outcome::Allow);
             assert_eq!(viewer.outcome(&db(Some(false)), Action::Reveal), Outcome::Deny, "a viewer holds no credential");

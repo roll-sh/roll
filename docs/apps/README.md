@@ -2258,6 +2258,15 @@ feature/roll-mcp), and every route is classifiable from its pattern alone:
 The product name is `apps`; the actions are `read`, `write`, `deploy`, `delete`, `reveal` and
 `admin`. The route table with each route's action is in http-api.md, "Routes and actions".
 
+roll apps is a member product (docs/members.md, "Built-in roles"): `/v1/apps` is a person's route
+at rolld's gate, and a project's members reach its services as their role there allows, decided by
+roll-access's rows like any token (a viewer reads; a developer deploys, writes and reveals in every
+environment but `production`, and changes a service's settings and links only while it has no
+production; an admin or owner does the rest, production's `deploy` included). The deployment's
+`health`, roll previews' `views` and the GitHub App's installations stay the operator's. A second
+check inside apps (`gate_resource`, `env_protected`) says production is protected, as rolld's
+resolver does, so a developer's rules reach the rest there too.
+
 **Step-up** is roll secrets' (docs/secrets.md, "Step-up"): a signed-in person's session, an
 admin's too, must have signed in or confirmed it's them in the last two hours (roll accounts' sudo
 mode, `roll_auth::SignedIn::fresh_until`, resolved by rolld's gate on every request and never

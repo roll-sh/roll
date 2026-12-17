@@ -3817,7 +3817,7 @@ previews and packages are listed once those products are on.
 | `postgres_typescript_types` | TypeScript interfaces for every table (Supabase's generated types). | `POST /v1/endpoints/{id}/query` (read-only) |
 | `postgres_start_endpoint` | Wake an endpoint's compute. | `POST /v1/endpoints/{endpoint}/start` |
 | `postgres_suspend_endpoint` | Suspend an endpoint's compute. | `POST /v1/endpoints/{endpoint}/suspend` |
-| `postgres_update_project` | How long a project keeps history for point-in-time restores and branches, and whether it's protected. | `PATCH /v1/projects/{project}` |
+| `postgres_update_project` | How long a project keeps history for point-in-time restores and branches. | `PATCH /v1/projects/{project}` |
 | `postgres_backup_branch` | Take a base backup of a branch now (restores and new branches start from the newest). | `POST /v1/projects/{project}/branches/{branch}/backup` |
 | `postgres_delete_endpoint` | Delete an endpoint (a read replica, or a branch's compute; its data stays on the branch). | `DELETE /v1/endpoints/{endpoint}` |
 | `postgres_usage` | Compute and storage use of a project, with cost estimates. | `GET /v1/projects/{project}/usage` |

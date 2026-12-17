@@ -62,10 +62,8 @@ export interface Project {
   region: string;
   created_at: number;
   branches: Branch[];
-  /** Whether the project's superuser signs in from outside; false on roll's hosted fleet, where code connects as a branch's own role, and to a member who isn't roll's admin. */
+  /** Whether the project's superuser signs in from outside; false on roll's hosted fleet, where code connects as a branch's own role. */
   tenant_superuser: boolean;
-  /** Changed, and its connection strings read, only by its workspace project's admins (docs/members.md); a developer reaches it while it's false. */
-  protected: boolean;
 }
 
 export interface Usage {
@@ -234,9 +232,8 @@ export const api = {
   info: () => call<Info>("GET", "/v1/info"),
   health: () => call<Health>("GET", "/v1/health"),
   projects: () => call<Project[]>("GET", "/v1/projects"),
-  /** With `projectId`, made in that workspace project (`X-Roll-Project`): a member's role there decides, and it's at home there. */
-  createProject: (name: string, pg_version?: number, projectId?: string) =>
-    call<Project & { password?: string }>("POST", "/v1/projects", { name, pg_version }, projectId ? { "x-roll-project": projectId } : undefined),
+  createProject: (name: string, pg_version?: number) =>
+    call<Project & { password?: string }>("POST", "/v1/projects", { name, pg_version }),
   deleteProject: (id: string) => call<null>("DELETE", `/v1/projects/${id}`),
   createBranch: (project: string, name: string, parent?: string) =>
     call<{ took_ms: number }>("POST", `/v1/projects/${project}/branches`, { name, parent }),

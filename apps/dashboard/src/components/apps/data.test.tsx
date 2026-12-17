@@ -49,7 +49,7 @@ describe("DataTab", () => {
 
   it("points a linked roll Postgres at its console on the environment's branch, and reads it through roll apps on its source, with its saved queries, tables and columns", async () => {
     const branch = (id: string, parent: string | null, ep: string) => ({ id, project_id: "prj_1", name: id === "br_main" ? "main" : "env-staging", parent_id: parent, created_at: 0, endpoint: { id: ep, state: "running" }, connection_uri: null, app_connection_uri: null, storage_bytes: null });
-    pg.project.mockResolvedValue({ id: "prj_1", name: "orders", pg_version: 18, region: "local", created_at: 0, tenant_superuser: true, protected: false, branches: [branch("br_main", null, "ep_main"), branch("br_env", "br_main", "ep_env")] });
+    pg.project.mockResolvedValue({ id: "prj_1", name: "orders", pg_version: 18, region: "local", created_at: 0, tenant_superuser: true, branches: [branch("br_main", null, "ep_main"), branch("br_env", "br_main", "ep_env")] });
     api.savedQueries.mockResolvedValue([]);
     api.templateQuery.mockResolvedValue({ template: "postgres", columns: ["n"], rows: [["3"]], cut: null, limit: 500, took_ms: 2 });
     api.templateTables.mockResolvedValue({ template: "postgres", cut: false, tables: [{ database: "public", name: "users", kind: "table", rows: 3 }, { database: "sales", name: "orders", kind: "view", rows: null }] });

@@ -89,12 +89,10 @@ pub const RULES: &[Rule] = &[
     // owner token, or nobody for public packages. Both decide every request themselves.
     Rule { route: "/v2", access: Access::Product("roll packages' OCI registry: registry tokens, roll and owner tokens as passwords, public packages") },
     Rule { route: "/v1/packages", access: Access::Product("roll packages: sessions, roll and owner tokens, public packages") },
-    // Postgres, Redis and roll apps (docs/members.md): the operator, and every signed-in person in
-    // the projects they're a member of, each route as their role there allows (roll-access's rows
+    // Redis and roll apps (docs/members.md): the operator, and every signed-in person in the
+    // projects they're a member of, each route as their role there allows (roll-access's rows
     // decide it; a database or service in none of their projects answers 404). A database is in
     // the project it's at home in (`Workspace::trusts`), a service in the one apps keeps it in.
-    Rule { route: "/v1/projects", access: Access::User("Postgres: the databases in a person's projects, as their role there allows (docs/members.md)") },
-    Rule { route: "/v1/endpoints", access: Access::User("Postgres: the endpoints of the databases in a person's projects, as their role there allows") },
     Rule { route: "/v1/redis", access: Access::User("Redis: the databases in a person's projects, as their role there allows (docs/members.md)") },
     Rule { route: "/v1/apps", access: Access::User("roll apps: the services in a person's projects, as their role there allows (docs/members.md)") },
     // …except what's about the whole deployment, or roll previews' plumbing, or reaches past one
@@ -455,15 +453,7 @@ mod tests {
             .filter_map(|r| r.route.strip_prefix("/v1/").filter(|p| !p.contains('/')))
             // Orgs and their invites are the workspace product's routes (docs/orgs.md).
             .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites"))
-            // Postgres' routes are `/v1/projects` and `/v1/endpoints`: the product they're served for.
-            .map(|p| match p {
-                "projects" | "endpoints" => "postgres",
-                p => p,
-            })
             .collect();
-        let mut served = served;
-        served.sort_unstable();
-        served.dedup();
         // The gateway's routes for people sit under `/v1/mcp/upstreams` (`/v1/mcp` itself is the
         // MCP server's): the upstreams that take a person's own sign-in.
         assert!(matches!(super::RULES.iter().find(|r| r.route == "/v1/mcp/upstreams").map(|r| r.access), Some(Access::User(_))));

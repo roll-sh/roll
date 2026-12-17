@@ -192,8 +192,8 @@ pub struct Row {
     /// is public (docs/mcp.md, "Flow guard"). roll code's own MCP server finds the same places
     /// (`code_control::mcp_flow`), and roll-mcp marks a tool on an [`Lands::Out`] row open-world.
     pub lands: Option<Lands>,
-    /// A create whose product makes the resource unprotected (a Postgres or Redis database: its
-    /// own `protected` mark starts off, and a body asking for it is `admin`): a rule limited to
+    /// A create whose product makes the resource unprotected (a Redis database: its own
+    /// `protected` mark starts off, and a body asking for it is `admin`): a rule limited to
     /// unprotected resources (a developer's default, docs/members.md) may make it
     /// (`Target::Create`'s `unprotected`).
     pub makes_unprotected: bool,
@@ -1134,9 +1134,9 @@ fn nosql_patch_action(b: &Value) -> Action {
     }
 }
 
-/// A database made protected (`"protected": true`) is `admin`: a developer's default reaches only
-/// unprotected ones (docs/members.md), so they never make one they then can't change. The rest is
-/// `write`.
+/// A Redis database made protected (`"protected": true`) is `admin`: a developer's default reaches
+/// only unprotected ones (docs/members.md), so they never make one they then can't change. The
+/// rest is `write`.
 fn made_protected_action(b: &Value) -> Action {
     if b.get("protected") == Some(&Value::Bool(true)) { Action::Admin } else { Action::Write }
 }
@@ -1728,13 +1728,11 @@ static ROWS: &[Row] = &[
     // ── Postgres ──
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),
-    // A database starts unprotected, so a developer in the project makes one (docs/members.md);
-    // asking for it protected, or changing the mark, is a project admin's.
-    row("POST", "/v1/projects", "postgres", Act::Body(made_protected_action), create("postgres", "id")).reveals(PG_SECRETS).makes_unprotected(),
+    row("POST", "/v1/projects", "postgres", W, create("postgres", "id")).reveals(PG_SECRETS),
     // What a project would cost, before it's made: prices only, nothing made or read.
     row("POST", "/v1/projects/quote", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects/{id}", "postgres", R, one(PG, "postgres-project")).reveals(PG_SECRETS),
-    row("PATCH", "/v1/projects/{id}", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS).admin_if_field(&["protected"]),
+    row("PATCH", "/v1/projects/{id}", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("DELETE", "/v1/projects/{id}", "postgres", D, one(PG, "postgres-project")),
     row("POST", "/v1/projects/{id}/branches", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("DELETE", "/v1/projects/{id}/branches/{branch}", "postgres", D, one(PG, "postgres-project")),
@@ -1775,7 +1773,8 @@ static ROWS: &[Row] = &[
     // ── Redis ──
     row("GET", "/v1/redis", "redis", R, Tgt::AnyGrant),
     row("GET", "/v1/redis/databases", "redis", R, list("id")).reveals(REDIS_SECRETS),
-    // As a Postgres project: made unprotected by a developer, protected only by an admin.
+    // A database starts unprotected, so a developer in the project makes one (docs/members.md);
+    // asking for it protected, or changing the mark, is a project admin's.
     row("POST", "/v1/redis/databases", "redis", Act::Body(made_protected_action), create("redis", "id")).reveals(REDIS_SECRETS).makes_unprotected(),
     row("GET", "/v1/redis/databases/{id}", "redis", R, one(PG, "database")).reveals(REDIS_SECRETS),
     row("PATCH", "/v1/redis/databases/{id}", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS).admin_if_field(&["protected"]),
