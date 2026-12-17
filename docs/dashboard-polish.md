@@ -2915,6 +2915,16 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   nothing and names its files; a host's pull request updates on the host; an agent merges on its
   machine (403 `person_update`).
 
+## Update branch rebases (#REBASE)
+
+- Update branch replays the pull request's own commits onto the default branch (GitHub's "Update
+  with rebase"; `Store::rebase_onto`, the lander's per-file merge), instead of a merge commit: the
+  lander can't rebase a merge, so a merged-in change landed only while main stood still (on a busy
+  repo, or second in a queue batch, it was refused or ejected). Its branch moves non-fast-forward,
+  as GitHub's rebase does (pull with `--rebase`), as a `push` event. A branch of a repo a host keeps
+  updates on the host; a change already on main is a 409; the revision is made before the branch
+  moves (a crash between heals on its next push); only what it can't replay here is a 422.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
