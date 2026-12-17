@@ -13,6 +13,7 @@ import { canChange, useViewer } from "@/lib/viewer";
 import { btn, Connecting, danger, ErrorNote, input, panel, primary } from "@/components/ui";
 import { confirmAction } from "@/components/confirm-dialog";
 import { blobHref, changeHref, editHref, treeHref } from "./paths";
+import { EditorPaint, useEditorTokens } from "./editor-paint";
 
 /** What the page does: edit a file, make one or upload some in a folder, or delete one. */
 export type EditMode = "edit" | "new" | "delete" | "upload";
@@ -115,6 +116,9 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
   }, [preview, mode, ready, text]);
 
   const gutter = useRef<HTMLDivElement>(null);
+  // The text's colours, drawn behind the textarea (its own text then transparent).
+  const paint = useRef<HTMLPreElement>(null);
+  const tokens = useEditorTokens(text, "path" in target ? target.path : path);
   const lineCount = useMemo(() => {
     let n = 1;
     for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) n++;
@@ -303,18 +307,25 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
                     {numbers}
                   </div>
                 </div>
-                <textarea
-                  value={text}
-                  onChange={(e) => setText(e.target.value)}
-                  onKeyDown={onKeyDown}
-                  onScroll={(e) => gutter.current && (gutter.current.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`)}
-                  aria-label={mode === "new" ? "The new file's text" : `The text of ${name}`}
-                  aria-describedby="editor-keys"
-                  spellCheck={false}
-                  wrap="off"
-                  autoFocus={mode === "edit"}
-                  className="h-full min-w-0 flex-1 resize-none bg-transparent p-4 font-mono text-[12.5px] leading-5 outline-none"
-                />
+                <div className="relative h-full min-w-0 flex-1 overflow-hidden">
+                  {tokens && <EditorPaint ref={paint} text={text} tokens={tokens} />}
+                  <textarea
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    onKeyDown={onKeyDown}
+                    onScroll={(e) => {
+                      const { scrollTop, scrollLeft } = e.currentTarget;
+                      if (gutter.current) gutter.current.style.transform = `translateY(${-scrollTop}px)`;
+                      if (paint.current) paint.current.style.transform = `translate(${-scrollLeft}px, ${-scrollTop}px)`;
+                    }}
+                    aria-label={mode === "new" ? "The new file's text" : `The text of ${name}`}
+                    aria-describedby="editor-keys"
+                    spellCheck={false}
+                    wrap="off"
+                    autoFocus={mode === "edit"}
+                    className={`relative block h-full w-full resize-none bg-transparent p-4 font-mono text-[12.5px] leading-5 outline-none ${tokens ? "text-transparent caret-[var(--fg)] selection:bg-accent/25" : ""}`}
+                  />
+                </div>
               </div>
               <p id="editor-keys" className="mt-2 text-[11.5px] text-subtle">
                 Tab indents and Shift+Tab outdents the selected lines; Esc, then Tab, leaves the editor.

@@ -5617,6 +5617,196 @@ async fn a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak
     assert!(review().pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && review().state == VisualState::Changed, "it holds again: {:?}", review());
 }
 
+/// A container [`Workers`] made: its name, the port it publishes and its environment.
+type Made = (String, Option<u16>, Vec<(String, String)>);
+
+/// A fake Docker for a preview with a worker: what each container was made with, which were
+/// started as workers, and which stopped; a web service answers at `at`, and a worker's command
+/// can be made to exit.
+struct Workers {
+    at: std::net::SocketAddr,
+    made: parking_lot::Mutex<Vec<Made>>,
+    /// Containers started with no port to reach, in order.
+    started: parking_lot::Mutex<Vec<String>>,
+    released: parking_lot::Mutex<Vec<String>>,
+    /// Containers whose command exited.
+    exited: parking_lot::Mutex<std::collections::HashSet<String>>,
+}
+
+#[async_trait::async_trait]
+impl code_preview::Isolation for Workers {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    fn can(&self) -> code_preview::Can {
+        code_preview::Can::NOTHING
+    }
+    async fn prepare(&self, job: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
+        self.made.lock().push((job.name.clone(), job.port, job.env.clone()));
+        Ok(())
+    }
+    async fn attach(&self, _: &str, _: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+        anyhow::bail!("no builds here")
+    }
+    async fn start(&self, _: &str, _: u16) -> anyhow::Result<std::net::SocketAddr> {
+        Ok(self.at)
+    }
+    async fn start_worker(&self, name: &str) -> anyhow::Result<()> {
+        self.exited.lock().remove(name);
+        self.started.lock().push(name.to_string());
+        Ok(())
+    }
+    async fn running(&self, name: &str) -> bool {
+        !self.exited.lock().contains(name)
+    }
+    async fn logs_tail(&self, name: &str, _: usize) -> String {
+        if self.exited.lock().contains(name) { "boom: the queue hung up".into() } else { String::new() }
+    }
+    async fn remove(&self, _: &str) {}
+    async fn release(&self, name: &str) {
+        self.released.lock().push(name.to_string());
+    }
+    async fn remove_leftovers(&self, _: code_preview::Kind) {}
+    fn reach(&self, url: &str) -> String {
+        url.to_string()
+    }
+}
+
+/// A worker (`roll.toml` `worker = true`) is one of its preview's services with no URL and no
+/// host a request reaches. A visit that wakes a web service starts it beside it, with the web
+/// services' URLs and no port; when its command exits the activity says so and it's started
+/// again after a wait; and it sleeps with the web services, holding nothing awake: it isn't idle
+/// by itself while they're visited, it stops when the last of them sleeps, and one running alone
+/// doesn't make its preview awake.
+#[tokio::test]
+async fn a_worker_starts_and_sleeps_with_its_previews_web_services() {
+    use roll_previews::ServiceState::{Failed, Running, Sleeping};
+    use roll_previews::ports::Apps;
+    use std::time::Duration;
+    // A worker's first wait before it's started again, and the idle time the test gives its
+    // services: long enough that a stalled machine doesn't cross one between two lines.
+    const WAIT: Duration = Duration::from_millis(1000);
+    let past = WAIT + Duration::from_millis(100);
+    struct Trees;
+    #[async_trait::async_trait]
+    impl roll_previews::runtime::Trees for Trees {
+        async fn prepare(&self, iso: &dyn code_preview::Isolation, job: &code_preview::Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+            iso.prepare(job, std::path::Path::new("/nonexistent")).await
+        }
+        async fn run(&self, _: &Arc<dyn code_preview::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
+            anyhow::bail!("not in this test")
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    *e.code.worker.lock() = true;
+    e.code.open(change("chg_wk", 7));
+    e.engine.pass().await.unwrap();
+    let id = e.engine.store.row_by_change("chg_wk").unwrap().unwrap().id;
+
+    // One of the preview's services, after the ones that answer, with nothing to open.
+    let p = e.engine.store.preview(&id).unwrap();
+    let listed: Vec<(&str, bool, &str)> = p.services.iter().map(|s| (s.name.as_str(), s.worker, s.url.as_str())).collect();
+    assert_eq!(listed, [("api", false, "http://api-pr107-shop.preview.test"), ("web", false, "http://web-pr107-shop.preview.test"), ("jobs", true, "")], "{:?}", p.services);
+    let said = serde_json::to_value(&p).unwrap();
+    assert_eq!((&said["services"][2]["worker"], &said["services"][2]["share_url"], &said["services"][0].get("worker")), (&json!(true), &json!(null), &None), "{}", said["services"]);
+    assert_eq!(p.url.as_deref(), Some("http://api-pr107-shop.preview.test"), "the preview's URL is a web service's");
+
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut s, _)) = l.accept().await {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
+        }
+    });
+    let iso = Arc::new(Workers { at, made: Default::default(), started: Default::default(), released: Default::default(), exited: Default::default() });
+    let config = roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), worker_backoff: WAIT, ..Default::default() };
+    let rt = roll_previews::runtime::Runtime::new(config, iso.clone(), Arc::new(Trees), e.engine.store.clone());
+    rt.attach(&e.engine);
+    // Its host names its container only: no request is routed by it.
+    let host = e.engine.store.service_host(&id, "jobs").unwrap().unwrap();
+    let jobs = roll_previews::runtime::container_name(&host);
+    assert_eq!((rt.service_for_host(&format!("{host}.preview.test")), rt.service_for_host("web-pr107-shop.preview.test")), (None, Some((id.clone(), "web".to_string()))));
+
+    let state = |name: &str| e.engine.store.services(&id).unwrap().into_iter().find(|s| s.name == name).unwrap().state;
+    let said = |words: &str| e.engine.store.activity(&id).unwrap().iter().filter(|a| a.message.contains(words)).count();
+    let starts = || iso.started.lock().len();
+
+    // A visit to a web service wakes the worker beside it.
+    rt.wake(&id, "web").await.unwrap();
+    let up = async |n: usize, what: &'static str| {
+        let by = std::time::Instant::now() + Duration::from_secs(10);
+        while !(starts() == n && state("jobs") == Running) {
+            assert!(std::time::Instant::now() < by, "{what}: {} starts, {:?}", starts(), state("jobs"));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    up(1, "the worker starts with the web service").await;
+    assert_eq!((state("web"), *iso.started.lock() == [jobs.clone()], said("jobs started")), (Running, true, 1));
+    let made = iso.made.lock().clone();
+    let (_, port, env) = made.iter().find(|(name, ..)| *name == jobs).unwrap();
+    let var = |env: &[(String, String)], k: &str| env.iter().find(|(name, _)| name == k).map(|(_, v)| v.clone());
+    assert_eq!(*port, None, "nothing published");
+    assert_eq!((var(env, "ROLL_PREVIEW_URL_WEB").as_deref(), var(env, "ROLL_PREVIEW_URL").as_deref(), var(env, "PORT"), var(env, "ROLL_PREVIEW_URL_JOBS")), (Some("http://web-pr107-shop.preview.test"), Some("http://api-pr107-shop.preview.test"), None, None), "the web services' URLs, the preview's data, and no port or URL of its own");
+    assert!(var(env, "DATABASE_URL").is_some(), "{env:?}");
+    let (_, web_port, web_env) = made.iter().find(|(name, ..)| name.contains("web-pr107")).unwrap();
+    assert_eq!((*web_port, var(web_env, "ROLL_PREVIEW_URL_JOBS")), (Some(3000), None), "a web service is given no URL of a worker's");
+
+    // Its command exits: said, and started again only once its wait is over.
+    iso.exited.lock().insert(jobs.clone());
+    rt.tick().await;
+    assert_eq!((state("jobs"), said("jobs failed: its command exited; starting it again in"), starts()), (Failed, 1, 1), "{:?}", e.engine.store.activity(&id).unwrap());
+    rt.tick().await;
+    // (Time for a start to have happened, had the pass begun one.)
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(starts(), 1, "not before its wait is over");
+    tokio::time::sleep(past).await;
+    rt.tick().await;
+    up(2, "the worker is started again after its wait").await;
+
+    // It isn't idle by itself: with the web service visited, it stays up past the idle time.
+    rt.wake(&id, "api").await.unwrap();
+    rt.idle_after(&id, WAIT);
+    tokio::time::sleep(past).await;
+    rt.hold(&id, "web");
+    rt.tick().await;
+    assert_eq!((state("web"), state("api"), state("jobs"), starts()), (Running, Sleeping, Running, 2), "the idle web service slept; the worker stays with the one still visited");
+    // The last web service goes idle: the worker sleeps with it, and stays asleep.
+    tokio::time::sleep(past).await;
+    rt.tick().await;
+    assert_eq!((state("web"), state("jobs"), e.engine.store.row(&id).unwrap().state), (Sleeping, Sleeping, State::Sleeping));
+    assert!(iso.released.lock().contains(&jobs) && said("jobs went to sleep") == 1, "{:?}", iso.released.lock());
+    rt.tick().await;
+    assert_eq!(starts(), 2, "nothing wakes it but a web service's visit, or a wake of its own");
+    // A web service put to sleep (a person's Sleep, a redeploy) takes the worker with it at
+    // once, without waiting for the timer.
+    rt.wake(&id, "web").await.unwrap();
+    up(3, "the worker starts with the web service again").await;
+    rt.sleep(&id, "web").await;
+    assert_eq!((state("web"), state("jobs"), said("jobs went to sleep")), (Sleeping, Sleeping, 2));
+    // Woken by itself (a wake, a terminal), it runs for the idle time without making its
+    // preview awake, then sleeps.
+    rt.wake(&id, "jobs").await.unwrap();
+    rt.tick().await;
+    assert_eq!((state("jobs"), state("web"), e.engine.store.row(&id).unwrap().state, starts()), (Running, Sleeping, State::Sleeping, 4));
+    // Put to sleep by hand it stays asleep, however lately it was woken.
+    rt.sleep(&id, "jobs").await;
+    rt.tick().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!((state("jobs"), starts()), (Sleeping, 4));
+    rt.wake(&id, "jobs").await.unwrap();
+    rt.idle_after(&id, WAIT);
+    tokio::time::sleep(past).await;
+    rt.tick().await;
+    assert_eq!((state("jobs"), starts()), (Sleeping, 5));
+
+    // A push: an earlier push is a URL to visit, so only the web services keep one.
+    e.code.edit("chg_wk", |c| c.head = "cs_7b".into());
+    e.engine.pass().await.unwrap();
+    let earlier: Vec<String> = e.engine.store.preview(&id).unwrap().earlier.into_iter().map(|x| x.service).collect();
+    assert_eq!(earlier, ["web"], "the change's own repo's web service, never its worker");
+}
+
 /// A start that fails leaves its container's whole output behind, past the container (it's
 /// removed): kept under its head and attempt, masked as its logs are, its end cut to 1 MiB at a
 /// line, and read through the logs route.

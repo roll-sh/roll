@@ -1654,13 +1654,14 @@ fn service_row(r: &code_sql::Row<'_>) -> code_sql::Result<(Service, i64)> {
             error: r.get(7)?,
             memory_mb: r.get(8)?,
             share_url: None,
+            worker: r.get::<_, i64>(11)? != 0,
         },
         // Running time counts for the month it was recorded in.
         if r.get::<_, i64>(10)? == month_start(code_sql::now_ms()) { r.get(9)? } else { 0 },
     ))
 }
 
-const SERVICE_COLUMNS: &str = "name, repo, host, url, revision, deployed, state, error, memory_mb, active_ms, active_month";
+const SERVICE_COLUMNS: &str = "name, repo, host, url, revision, deployed, state, error, memory_mb, active_ms, active_month, worker";
 
 /// Whether `s` holds any preview's egress to listed hosts, so its proxies' refusals are worth
 /// asking for (`settings.egress_watch`): a rule of `roll` for the project's own previews or its
@@ -1706,6 +1707,10 @@ impl Store {
             if !db.has_column("services", col)? {
                 db.add_column("services", col, "TEXT")?;
             }
+        }
+        // A worker (`roll.toml` `worker = true`): a row with no URL, whose host no request reaches.
+        if !db.has_column("services", "worker")? {
+            db.add_column("services", "worker", "INTEGER NOT NULL DEFAULT 0")?;
         }
         // Skew protection (`roll.toml` `skew_protection`), as of its last deploy.
         if !db.has_column("services", "skew")? {
@@ -2893,13 +2898,33 @@ impl Store {
         Ok(self.services_with_time(id)?.into_iter().map(|(s, _)| s).collect())
     }
 
+    /// The services that answer somewhere: every one but its workers. What a page, a link, a
+    /// screenshot or a flow is of.
+    pub fn web_services(&self, id: &str) -> Result<Vec<Service>> {
+        Ok(self.services(id)?.into_iter().filter(|s| !s.worker).collect())
+    }
+
+    /// Web services first (by name), then workers: the first service is one that answers,
+    /// whenever the preview has one.
     fn services_with_time(&self, id: &str) -> Result<Vec<(Service, i64)>> {
-        Ok(self.db.read(|c| c.query(&format!("SELECT {SERVICE_COLUMNS} FROM services WHERE preview_id = ? ORDER BY name"), [id], service_row))?)
+        Ok(self.db.read(|c| c.query(&format!("SELECT {SERVICE_COLUMNS} FROM services WHERE preview_id = ? ORDER BY worker, name"), [id], service_row))?)
     }
 
     /// Make sure `name` has a row with a host of its own (`<name>-<slug>`, the id's end added
     /// on a clash), and set the revision it should run. Returns the service.
     pub fn want_service(&self, id: &str, name: &str, repo: &str, revision: &str, memory_mb: u32, url: &dyn Fn(&str) -> String) -> Result<Service> {
+        self.want(id, name, repo, revision, memory_mb, false, url)
+    }
+
+    /// The same for a worker (`roll.toml` `worker = true`): a row with no URL. Its host is only
+    /// what its container is named after: no request is ever routed by it
+    /// ([`Store::service_for_host`]).
+    pub fn want_worker(&self, id: &str, name: &str, repo: &str, revision: &str, memory_mb: u32) -> Result<Service> {
+        self.want(id, name, repo, revision, memory_mb, true, &|_| String::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn want(&self, id: &str, name: &str, repo: &str, revision: &str, memory_mb: u32, worker: bool, url: &dyn Fn(&str) -> String) -> Result<Service> {
         let now = self.now_ms()?;
         self.db.write(|c| {
             let slug: String = c.query_row("SELECT slug FROM previews WHERE id = ?", [id], |r| r.get(0))?;
@@ -2912,10 +2937,15 @@ impl Store {
                     host = format!("{}-{}", crate::label_part(&host, 58), &id[id.len() - 4..]);
                 }
                 c.execute(
-                    "INSERT INTO services (preview_id, name, repo, host, url, revision, deployed, state, error, memory_mb, active_ms, updated_at) \
-                     VALUES (?, ?, ?, ?, ?, NULL, NULL, 'pending', NULL, ?, 0, ?)",
-                    params![id, name, repo, host, url(&host), memory_mb as i64, now],
+                    "INSERT INTO services (preview_id, name, repo, host, url, revision, deployed, state, error, memory_mb, active_ms, updated_at, worker) \
+                     VALUES (?, ?, ?, ?, ?, NULL, NULL, 'pending', NULL, ?, 0, ?, ?)",
+                    params![id, name, repo, host, url(&host), memory_mb as i64, now, worker as i64],
                 )?;
+            }
+            // A service that became a worker (or stopped being one) at this push: its URL goes
+            // (or is made from the host it has).
+            if let Some((was, _)) = existing.filter(|(s, _)| s.worker != worker) {
+                c.execute("UPDATE services SET worker = ?, url = ? WHERE preview_id = ? AND name = ?", params![worker as i64, url(&was.host), id, name])?;
             }
             c.execute(
                 "UPDATE services SET revision = ?, repo = ?, memory_mb = ?, updated_at = ? WHERE preview_id = ? AND name = ?",
@@ -5147,7 +5177,8 @@ impl Store {
 
     pub fn service_for_host(&self, host: &str) -> Result<Option<(String, String)>> {
         Ok(self.db.read(|c| {
-            if let Some(found) = c.query_row("SELECT preview_id, name FROM services WHERE host = ?", [host], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
+            // Never a worker's: its host names its container, and nothing is served from it.
+            if let Some(found) = c.query_row("SELECT preview_id, name FROM services WHERE host = ? AND worker = 0", [host], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
                 return Ok(Some(found));
             }
             c.query_row("SELECT preview_id, service, revision FROM pinned WHERE host = ?", [host], |r| {
@@ -6675,7 +6706,8 @@ impl Store {
             Some(t) => format!("{}/?roll_access={t}", u.trim_end_matches('/')),
             None => u.to_string(),
         };
-        let url = services.first().map(|(s, _)| s.url.clone());
+        // The first web service's (web services come first): a worker has none.
+        let url = services.first().filter(|(s, _)| !s.worker).map(|(s, _)| s.url.clone());
         let share_url = url.as_deref().map(share);
         let (schema_changes, schema_risks, release) = self.release_facts(&r.id)?;
         // Only at the head it's for: one asked at an earlier head never runs, and an earlier
@@ -6834,7 +6866,7 @@ impl Store {
             services: services
                 .into_iter()
                 .map(|(mut s, _)| {
-                    s.share_url = Some(share(&s.url));
+                    s.share_url = (!s.worker).then(|| share(&s.url));
                     s
                 })
                 .collect(),

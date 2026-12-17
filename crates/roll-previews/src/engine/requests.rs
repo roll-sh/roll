@@ -1160,7 +1160,7 @@ impl Engine {
         if !self.store.access(id)?.is_some_and(|a| a.required()) {
             return Err(Error::Conflict("the preview is public: anyone can open it without a link".into()));
         }
-        let url = self.store.services(id)?.into_iter().next().map(|s| s.url).ok_or_else(|| Error::Conflict("the preview has no service to share yet".into()))?;
+        let url = self.store.web_services(id)?.into_iter().next().map(|s| s.url).ok_or_else(|| Error::Conflict("the preview has no service to share yet".into()))?;
         let (share, token) = self.store.create_share(id, self.store.now_ms()? + hours as i64 * 3_600_000, by, maker, label, notes)?;
         self.store.log(id, &format!("shared for {hours} hours by {by} ({}{}{})", share.id, if label.is_empty() { String::new() } else { format!(", \"{label}\"") }, if notes { ", guests may leave notes" } else { "" }))?;
         Ok((share, format!("{}/?roll_share={token}", url.trim_end_matches('/'))))
@@ -1192,7 +1192,7 @@ impl Engine {
         if !self.store.access(id)?.is_some_and(|a| a.required()) {
             return Err(Error::Conflict("the preview is public: a webhook can use its plain URL".into()));
         }
-        let svc = self.store.services(id)?.into_iter().next().ok_or_else(|| Error::Conflict("the preview has no service yet".into()))?;
+        let svc = self.store.web_services(id)?.into_iter().next().ok_or_else(|| Error::Conflict("the preview has no service yet".into()))?;
         let url = svc.url;
         let (hook, token) = self.store.create_webhook(id, &svc.name, path, by, maker, label)?;
         self.store.log(id, &format!("a webhook URL for {path} made by {by} ({}{})", hook.id, if label.is_empty() { String::new() } else { format!(", \"{label}\"") }))?;

@@ -1,6 +1,6 @@
 import { ArrowDown, Pause, Play, Search, X } from "lucide-react";
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode, useMemo } from "react";
-import { deployStatus, instanceStateLabel, instanceTone, type AccessLine, type DeployAnswer, type DeployStatus, type InstanceState, type LogLine, type Tone, type VariablesMove } from "@/lib/apps-api";
+import { approvalLink, deployStatus, instanceStateLabel, instanceTone, type AccessLine, type DeployAnswer, type DeployStatus, type InstanceState, type LogLine, type Tone, type VariablesMove } from "@/lib/apps-api";
 import { Link } from "@/components/link";
 import { ApiError } from "@/lib/roll-api";
 import { stringifySearch } from "@/lib/search";
@@ -60,6 +60,8 @@ export function useRunner(after: () => unknown) {
   const { play } = useMarkActions();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Where to ask for an approved reveal, when that's why it failed (`reveal_approval_required`).
+  const [ask, setAsk] = useState<string | null>(null);
   // What failed (the action's key: "firewall", "restart:<instance>"), for the toast to name.
   const [failed, setFailed] = useState<string | null>(null);
   // What a deploy the action queued did with the environment's variables, for a toast to say.
@@ -75,6 +77,7 @@ export function useRunner(after: () => unknown) {
       return out;
     } catch (e) {
       setFailed(key.split(":")[0]);
+      setAsk(approvalLink(e));
       setError(message(e));
       play([["error", 1600]]);
       return undefined;
@@ -82,7 +85,7 @@ export function useRunner(after: () => unknown) {
       setBusy(null);
     }
   };
-  return { busy, error, failed, setError, moved, setMoved, run };
+  return { busy, error, failed, ask, setError, moved, setMoved, run };
 }
 export type Runner = ReturnType<typeof useRunner>;
 
@@ -137,6 +140,11 @@ export function RunnerError({ runner, project }: { runner: Runner; project?: str
       <p className="min-w-0 flex-1 text-fg">
         {runner.failed && <span className="text-muted">{runner.failed.replaceAll("-", " ")} didn't work: </span>}
         {runner.error}
+        {runner.ask && (
+          <Link href={runner.ask} className="ml-2 text-accent hover:underline">
+            Ask for approval
+          </Link>
+        )}
       </p>
       <button type="button" className="text-muted hover:text-fg" aria-label="Dismiss" onClick={() => runner.setError(null)}>
         <X className="size-3.5" strokeWidth={1.5} />

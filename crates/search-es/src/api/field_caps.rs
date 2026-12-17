@@ -443,7 +443,12 @@ pub(crate) fn shards_can_match(ctx: &Ctx, st: &crate::meta::ClusterState, filter
     }
     let Ok((q, _)) = crate::query::parse_query(filter, None, &[]) else { return true };
     let Ok(engine) = ctx.cluster.engine.index(ctx.cluster, st, idx) else { return true };
-    let table = engine.table();
+    // On the fields the reader sees: rewritten on a hidden field's values, a range would say
+    // where they end (the index is listed or not by the field's real bounds).
+    let table = match crate::xpack::security::dls::ReadSecurity::of(ctx).and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name)) {
+        Some(f) => std::sync::Arc::new(engine.table().restricted(&f)),
+        None => engine.table(),
+    };
     engine.shards.iter().any(|s| {
         let searcher = s.shard.searcher();
         let qctx = crate::search::query::QueryCtx::new(ctx.cluster, st, idx, &table, &searcher, ctx.now_ms, crate::search::query::Reader::of(crate::xpack::security::dls::ReadSecurity::of(ctx)));
@@ -680,7 +685,9 @@ fn respond(
         let mut all = index_fields(idx, &runtime_request);
         // Under field level security the fields the reader may not see have no capabilities.
         if let Some(f) = security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name)) {
-            all.retain(|(name, _)| f.allows(name));
+            // Nor has an alias of one, whatever its own name.
+            let target_hidden = |name: &str| matches!(idx.mapping.lookup(name), Some(crate::mapping::MapperRef::Alias(a)) if !f.allows(&a.path));
+            all.retain(|(name, _)| f.allows(name) && !target_hidden(name));
         }
         let fields = select(all, &patterns, &filters, &types);
         let with_values = if include_empty { None } else { Some(fields_with_values(ctx, &st, idx)) };

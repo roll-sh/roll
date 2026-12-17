@@ -369,6 +369,18 @@ impl Apps {
         Ok(dep)
     }
 
+    /// What production is never promoted from (review 31, finding 1): a preview (`pv-`, ephemeral)
+    /// or an untrusted environment, whose image may be a fork's code built without the repo's
+    /// data (Heroku's and Vercel's promotions never take a fork's build). A 400 saying so.
+    pub async fn check_promote_source(self: &Arc<Self>, service: &str, from: &str) -> Result<()> {
+        let (sid, f) = (service.to_string(), from.to_string());
+        let (row, access) = self.db(move |s| Ok((s.environment(&sid, &f)?, s.access(&sid, &f)?))).await?;
+        if from.starts_with("pv-") || row.ephemeral || access.is_some_and(|a| a.untrusted) {
+            return Err(Error::BadRequest(format!("production is never promoted from a preview or an untrusted environment ({from}): its image may be code from outside the repo, built without its data. Deploy production from its branch instead")));
+        }
+        Ok(())
+    }
+
     /// `POST …/environments/{env}/promote` `{from}`: deploy what `from` runs (its image, the
     /// revision it was built from) to `env`, without a build, with `env`'s own variables and the
     /// service's current settings (Railway's promotion: staging's tested image to production).

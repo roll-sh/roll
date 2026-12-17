@@ -363,6 +363,24 @@ export type RevealRequest = {
   may_decide: boolean;
 };
 export type NewRevealRequest = { path?: string; keys?: string[]; reason: string } | { kind: "lasting"; lasting: Lasting; reason: string };
+/** One registration that reads an environment as a person (`GET …/environments/{env}/lasting-access`, docs/secrets.md "Reviewing lasting access"): names and hosts, never a value or a credential. */
+export type LastingAccess = {
+  /** Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts); `<project>:<folder>` (export). */
+  id: string;
+  /** What it is, as a lasting request names it. */
+  lasting: Lasting;
+  /** The same in roll's words. */
+  what: string;
+  /** Who made it: `usr_…` or a token of theirs (`token:<id>`). */
+  maker: string;
+  /** The person (`usr_…`) it reads as. */
+  person: string;
+  made_at: number;
+  /** The lasting approval (a reveal request's id) it was made under; absent: made before approved reveals were turned on here, or while they were off. */
+  approval?: string;
+  /** It reads now: a paused sync or a disabled identity doesn't. */
+  active: boolean;
+};
 /** Something that stops working when an environment goes: a value elsewhere in the project that references it (`key`), or a folder here or in another project (`project`) that imports from it. Names only. */
 /** What stops working when an environment goes: a key referencing it, a folder importing it, a roll apps service or agents sandbox reading it, a sync of it, or an identity or token whose scope names it.
  * `name`: the service, sandbox, identity or token's, or a sync's `kind target` (an identity's or token's, and its `id`, only for a project admin). */

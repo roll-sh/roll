@@ -177,6 +177,7 @@ pub const ROUTES: &[(&str, &str, Served)] = &[
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/folders", Local),
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/imports", Local),
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/insights", Local),
+    ("GET", "/v1/secrets/projects/{project}/environments/{env}/lasting-access", Home),
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/reach", Home),
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/requests", Home),
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}", Home),

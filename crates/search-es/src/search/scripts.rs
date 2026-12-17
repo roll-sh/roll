@@ -715,7 +715,15 @@ impl Host for DocHost {
                     }
                     Err(e)
                 }
-                _ => Ok(false),
+                // A field the reader's field level security hides: mapped, with no value.
+                _ => match self.table.hidden(field).map(|f| (kind_of(f.kind), f)) {
+                    Some((_, f)) if matches!(f.kind, Kind::Text | Kind::MatchOnlyText) && f.subfield("fielddata").is_none() => Err(HostError::illegal_argument(crate::search::aggs::fielddata_disabled(&f.name, &self.index))),
+                    Some((Some(kind), _)) => {
+                        out.clear(kind);
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                },
             };
         };
         let Some(kind) = kind_of(f.kind) else {
@@ -931,7 +939,7 @@ impl Host for DocHost {
     }
 
     fn has_field(&mut self, field: &str) -> bool {
-        self.table.get(field).is_some() || self.runtime.as_ref().is_some_and(|r| r.get(field).is_some())
+        self.table.get(field).is_some() || self.table.hidden(field).is_some() || self.runtime.as_ref().is_some_and(|r| r.get(field).is_some())
     }
 
     /// `FielddataOperation.SCRIPT`: a `text` field without fielddata reads its `_source`
@@ -996,7 +1004,8 @@ impl Host for DocHost {
     fn stored_field(&mut self, field: &str) -> Result<Option<Vec<search_painless::Value>>, HostError> {
         use search_codec::stored::OwnedStoredValue as S;
         use search_painless::Value as P;
-        let Some(f) = self.table.get(field) else { return Ok(None) };
+        // A field the reader's field level security hides has no stored value either.
+        let Some(f) = self.table.get(field) else { return Ok(self.table.hidden(field).map(|_| Vec::new())) };
         if !f.store {
             return Ok(Some(Vec::new()));
         }

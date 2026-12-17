@@ -30,7 +30,7 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
       (ps) => {
         if (!live) return;
         const all = new Map<string, Where>();
-        for (const p of ps.filter((p) => p.trusted)) for (const s of p.services) all.set(`${p.repo}\u0000${s.name}`, { repo: p.repo, service: s.name });
+        for (const p of ps.filter((p) => p.trusted)) for (const s of p.services.filter((s) => !s.worker)) all.set(`${p.repo}\u0000${s.name}`, { repo: p.repo, service: s.name });
         const list = [...all.values()].sort((a, b) => a.repo.localeCompare(b.repo) || a.service.localeCompare(b.service));
         setServices(list);
         if (list.length === 1) setWhere(`${list[0].repo}\u0000${list[0].service}`);
