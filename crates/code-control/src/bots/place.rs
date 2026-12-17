@@ -40,9 +40,12 @@ pub(crate) struct Place {
     pub choices: Vec<String>,
 }
 
+/// A turn's principal, whether attended, and its session's subject kind, repo and chosen space.
+type TurnPlaceRow = (String, bool, String, Option<String>, Option<String>);
+
 /// The turn's space (above), read now.
 pub(crate) fn of_turn(code: &Code, bot: &BotRow, turn: &str) -> Result<Place> {
-    let row: Option<(String, bool, String, Option<String>, Option<String>)> = code
+    let row: Option<TurnPlaceRow> = code
         .db
         .sql()
         .query_row(

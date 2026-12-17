@@ -161,7 +161,7 @@ async fn transport_sessions_and_protocol() {
         // A read, or only PUTs and DELETEs: retrying it is safe (a plan's `base_rev` answers the
         // second one `stale_rev`, changing nothing).
         let idempotent = read_only
-            || ["delete_agent_sandbox", "dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan", "delete_bot", "set_bot_access", "set_bot_instructions", "remove_routine"].contains(&t["name"].as_str().unwrap());
+            || ["delete_agent_sandbox", "dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan", "delete_bot", "set_bot_access", "set_bot_instructions", "remove_routine", "forget_from_profile"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["idempotentHint"], idempotent, "{}", t["name"]);
         if open || ["read_file", "land", "comment"].contains(&t["name"].as_str().unwrap()) {
             assert_eq!(t["annotations"]["openWorldHint"], open, "{}", t["name"]);
@@ -1462,6 +1462,11 @@ async fn bot_tools_map_onto_their_routes() {
     assert_eq!((chat["id"].clone(), chat["turns"][0]["id"].clone()), (said["session"].clone(), said["id"].clone()), "{chat}");
     let refused = person.tool_err("report", json!({ "owner": "ada", "bot": "rev", "session": chat["id"], "status": "done", "summary": "x" })).await;
     assert!(refused.contains("Only a bot's turn reports"), "{refused}");
+    let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
+    assert_eq!((kept["repo"].as_str(), kept["private"].as_bool(), kept["source"]["kind"].as_str()), (Some("ada/app"), Some(true), Some("person")), "{kept}");
+    // bot_session marked the token untrusted and private, so making a bot (public unless it says
+    // members) and a delete are then the flow guard's to refuse (its own test): forgotten here.
+    a.code.db.sql().execute("DELETE FROM mcp_flow_marks", ()).unwrap();
     // A person's profile is reached by a bot's own turn for them (bots.rs), never by a token.
     for (tool, args) in [("read_my_profile", json!({})), ("save_to_profile", json!({ "kind": "note", "text": "x" })), ("forget_from_profile", json!({ "id": "ppf_x" }))] {
         let mut args = args;
@@ -1470,11 +1475,6 @@ async fn bot_tools_map_onto_their_routes() {
         let refused = person.tool_err(tool, args).await;
         assert!(refused.contains("own turn reaches the profile"), "{tool}: {refused}");
     }
-    let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
-    assert_eq!((kept["repo"].as_str(), kept["private"].as_bool(), kept["source"]["kind"].as_str()), (Some("ada/app"), Some(true), Some("person")), "{kept}");
-    // bot_session marked the token untrusted and private, so making a bot (public unless it says
-    // members) and a delete are then the flow guard's to refuse (its own test): forgotten here.
-    a.code.db.sql().execute("DELETE FROM mcp_flow_marks", ()).unwrap();
     // Making and changing bots and routines are their routes.
     let made = person.tool("make_bot", json!({ "owner": "ada", "handle": "scribe", "role": "Writes the docs" })).await;
     assert_eq!((made["handle"].as_str(), made["role"].as_str()), (Some("scribe"), Some("Writes the docs")), "{made}");
