@@ -10940,8 +10940,9 @@ async fn the_step_up_floor_covers_every_protected_environment() {
 /// protected environment's protection says `reveal_approval`, a person's reveal there is a 403
 /// `reveal_approval_required` (holding no value) until they open a reveal request and another
 /// person who may approve the environment's changes approves it; never their own approval. The
-/// approval is good for one reveal: the next one asks again. roll's runtimes and the operator's
-/// token never wait. Every step is in the audit log.
+/// approval is good for one reveal, by the session or token that asked: the next one asks again,
+/// and an agent's call through roll MCP never spends it. roll's runtimes and the operator's token
+/// never wait. Every step is in the audit log.
 #[tokio::test]
 async fn a_reveal_where_the_environment_asks_waits_on_another_persons_approval_and_is_used_once() {
     let api = Api::new().await;
@@ -10970,6 +10971,20 @@ async fn a_reveal_where_the_environment_asks_waits_on_another_persons_approval_a
     assert_eq!((s, waiting[0]["id"].as_str(), waiting[0]["may_decide"].as_bool()), (StatusCode::OK, Some(id.as_str()), Some(true)), "{waiting}");
     let (s, v) = api.as_member("bob", Method::POST, &decide(&id, "approve"), Some(json!({ "note": "go ahead" }))).await;
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("approved")), "{v}");
+
+    // Spent only by what opened it: never a token of hers, nor her agent's tool call through roll
+    // MCP on her session, which is told a person asks for it in the dashboard.
+    let hers = api.gate.issue("ada's", roll_secrets::access::rule(&api.project, None, None, &[roll_secrets::Action::Read, roll_secrets::Action::Reveal]), Some("usr_ada"));
+    refused(api.req(Method::GET, value, None, Some(&hers)).await);
+    let mut mcp = Request::builder().method(Method::GET).uri(format!("/v1/secrets/projects/{}{value}", api.project)).body(Body::empty()).unwrap();
+    mcp.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_ada".into() });
+    mcp.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_ada")));
+    mcp.extensions_mut().insert(roll_secrets::ThroughMcp);
+    let resp = api.router.clone().oneshot(mcp).await.unwrap();
+    let s = resp.status();
+    let v: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("reveal_approval_required")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("in the dashboard") && !v.to_string().contains("fake-db-url"), "{v}");
 
     // Once: the approved key, and only it.
     refused(api.as_member("ada", Method::GET, "/environments/production/secrets/OTHER/value", None).await);

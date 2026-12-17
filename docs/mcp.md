@@ -38,7 +38,9 @@ token, through the same gate as any other request. So:
   see `postgres_delete_project`. The list is a convenience: the gate decides every call anyway.
 - **Every call is in the audit log**, with the tool name and its arguments redacted
   ([permissions.md](permissions.md#audit)). The gate writes the row for a grant's calls; the MCP
-  server writes it for the operator's. The log is a hash chain roll signs hourly, as CloudTrail's
+  server writes it for the operator's. roll code's own `/v1/code/mcp`, whose owner tokens aren't
+  grants, writes one row per call in the owner's own audit log instead (`mcp.call`: the tool, the
+  token, the outcome and a refusal's why; docs/code/mcp.md, "Audit"). The log is a hash chain roll signs hourly, as CloudTrail's
   log validation is: `roll access audit verify [--file export.jsonl --jwks keys.json [--allow-unsigned-tail]] [--since TIME]`
   says where it breaks, if it does ([Tamper evidence](permissions.md#tamper-evidence);
   `GET /v1/access/audit/digests` has no tool, see `no-tool.txt`). The same rows add up to how agents use the server
@@ -687,7 +689,8 @@ public repo (`code_list_comments`, `code_my_work`'s inbox excerpt), a fork's cha
 on a preview. So is an answer with something in a field its tool names as anyone's to write
 (`Tool::outside`: a search's queries, a chat profile's answer, a service's activity fields), on the
 condition that marks the grant untrusted. This holds on roll's `/v1/mcp` (roll's own tools and roll
-code's fronted ones) and on roll code's own `/v1/code/mcp`. Lockdown withholds such text from the model; without lockdown, the
+code's fronted ones) and on roll code's own `/v1/code/mcp`, which fences the bot transcripts too
+(once: a call `/v1/mcp` fronts is fenced only here). Lockdown withholds such text from the model; without lockdown, the
 fence keeps it from reading as roll's words.
 
 - The tag's random part (128 bits) is new for every call, so nothing stored can name it. The tag's
@@ -3591,7 +3594,9 @@ project, is theirs to make).
   `invalid_arguments`, saying which, what the tool takes, and the nearest name for a slip:
   "unknown argument \"stauts\" (did you mean \"status\"?)"), so the model can correct them, as
   the spec asks. A value of the wrong type says so rather than that it's missing: "change must be
-  a string (got a number: 1)", on roll code's own server too (`roll_auth::mcp::check_types`). The
+  a string (got a number: 1)", on roll code's own server too (`roll_auth::mcp::check_types`), which
+  refuses an argument its tool doesn't take with the same words (`check_unknown`) rather than
+  dropping it. The
   value is quoted only when it's a number, a boolean or a short string that doesn't look like a
   credential, and never for an argument named like a secret (the audit log's rule): "token must be
   a string (got a number)". roll's own tools take any scalar in a path, a query or a header (`1`
