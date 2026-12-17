@@ -5119,8 +5119,55 @@ impl SortNode {
     }
 }
 
-impl Node for SortNode {
-    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+/// Sorts that held their input's rows as they are stored (`SortNode::sort_stored`; tests).
+pub static STORED_SORTS: crate::counter::Counter = crate::counter::Counter::new();
+
+impl SortNode {
+    /// A full sort of `input`'s rows held as they are stored (`ExtSort::put_stored`): a
+    /// sequential scan's, each row's key packed and its tuple counted from its bytes, no
+    /// value made of it until it is handed up; a row scanned row by row cost 1,100
+    /// instructions before the sort saw it. Some: every row put, the sort to be finished.
+    /// None, nothing read: the sort doesn't hold rows so (`ExtSort::begin_stored`; rows it
+    /// would hold narrowed; a tuple laid out by the node above) or the input doesn't give
+    /// them so (`Node::stored_rows`).
+    /// (Out of line: inlined, `SortNode::next`, which every row handed up goes through,
+    /// ran 75 instructions a call for 64, by an exact count: its frame held a sort more.)
+    #[inline(never)]
+    fn sort_stored(&mut self, input: &mut BoxNode, ctx: &ExecCtx) -> Result<Option<super::extsort::ExtSort>> {
+        // (Asked before a sort is made: a tuple laid out by a target list, a sort of one
+        // column, keys that don't pack and rows held narrowed keep the sort of values.)
+        let held = (0..self.types.len()).filter(|&i| self.mask.as_ref().is_none_or(|m| m.get(i).copied().unwrap_or(false))).count();
+        if self.target.is_some()
+            || held < 2
+            || super::fastsort::Packer::of(&self.keys).is_none()
+            || narrow_sort(self.need.as_deref(), self.types.len(), &self.keys).is_some()
+        {
+            return Ok(None);
+        }
+        let mut s = super::extsort::ExtSort::new(&self.keys, self.types.clone(), self.mask.clone(), None, false, ctx);
+        if !s.begin_stored() || !input.stored_rows(ctx)? {
+            return Ok(None);
+        }
+        STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        while let Some(b) = input.next_stored_batch(ctx)? {
+            for data in b.rows() {
+                if !s.put_stored(data, ctx)? {
+                    s.put_made(crate::storage::row::decode_row(data)?, ctx)?;
+                }
+            }
+        }
+        Ok(Some(s))
+    }
+}
+
+impl SortNode {
+    /// `next` of a Sort that hasn't read its input: the input read and sorted, then the
+    /// first row.
+    /// (Out of `next`, which every row handed up goes through: with the whole sort in it
+    /// a call was 25 instructions before it reached `next_out`, and 28 once the sort had
+    /// one more way to read its input; it is 9 now. An exact count, Intel PT.)
+    #[inline(never)]
+    fn first(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if let Some(mut input) = self.input.take() {
             // tuplesort_begin_heap sets up each key's comparison before any row is read: a
             // key with no collation fails right away.
@@ -5186,28 +5233,39 @@ impl Node for SortNode {
                         // disk merged as they're read; the rows held narrowed to the columns
                         // read (`Narrow`), decided at the first.
                         let mut sort: Option<super::extsort::ExtSort> = None;
-                        read_in_chunks(&mut input, ctx)?;
-                        while let Some(r) = input.next(ctx)? {
-                            ctx.check()?;
-                            let s = match &mut sort {
-                                Some(s) => s,
-                                None => {
-                                    self.narrow = narrow_sort(self.need.as_deref(), r.len(), &self.keys);
-                                    let s = sort.insert(super::extsort::ExtSort::new(
-                                        &self.keys,
-                                        self.types.clone(),
-                                        self.mask.clone(),
-                                        self.narrow.as_ref(),
-                                        false,
-                                        ctx,
-                                    ));
-                                    if let Some(t) = &self.target {
-                                        s.layout(t);
+                        // (A sequential scan's rows held as they are stored, where the sort
+                        // can: `sort_stored`. Else its rows, the scan's chunks read on this
+                        // thread: `read_in_chunks`' two steps.)
+                        input.whole_in_order(ctx);
+                        match self.sort_stored(&mut input, ctx)? {
+                            Some(s) => sort = Some(s),
+                            None => {
+                                input.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?;
+                            }
+                        }
+                        if sort.is_none() {
+                            while let Some(r) = input.next(ctx)? {
+                                ctx.check()?;
+                                let s = match &mut sort {
+                                    Some(s) => s,
+                                    None => {
+                                        self.narrow = narrow_sort(self.need.as_deref(), r.len(), &self.keys);
+                                        let s = sort.insert(super::extsort::ExtSort::new(
+                                            &self.keys,
+                                            self.types.clone(),
+                                            self.mask.clone(),
+                                            self.narrow.as_ref(),
+                                            false,
+                                            ctx,
+                                        ));
+                                        if let Some(t) = &self.target {
+                                            s.layout(t);
+                                        }
+                                        s
                                     }
-                                    s
-                                }
-                            };
-                            s.put(r, self.narrow.as_ref().map(|(n, _)| n), ctx)?;
+                                };
+                                s.put(r, self.narrow.as_ref().map(|(n, _)| n), ctx)?;
+                            }
                         }
                         let sort = sort.unwrap_or_else(|| {
                             super::extsort::ExtSort::new(&self.keys, self.types.clone(), None, None, false, ctx)
@@ -5222,6 +5280,15 @@ impl Node for SortNode {
                 }
             }
             .into_iter());
+        }
+        self.next_out(ctx)
+    }
+}
+
+impl Node for SortNode {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if self.input.is_some() {
+            return self.first(ctx);
         }
         self.next_out(ctx)
     }
@@ -6276,7 +6343,8 @@ impl SortedSetOpNode {
         // (A hashed one: neither input is held, the first grouped and the second counted as
         // they are read.)
         if self.set.order(ctx).is_none() {
-            return self.start_hashed(&first, &second, ctx);
+            self.counted = Some(self.set.hashed_groups(&first, &second, ctx)?.into_iter());
+            return Ok(());
         }
         let held = match analyzed {
             Some(keys) => Err((None, keys)),
@@ -6324,22 +6392,7 @@ impl SortedSetOpNode {
                 // (A sorted one: the second input read a row at a time and counted into the
                 // first's groups, none of its rows held.)
                 if let Some(o) = self.set.order(ctx).cloned() {
-                    let order = super::setop_sorted::Order::new(&o.cols, &self.set.col_types(), plan, ctx);
-                    let norms = self.set.key_norms(ctx);
-                    let (intersect, all) = (self.kind == SetOpKind::Intersect, self.all);
-                    let mut n = 0usize;
-                    let mut out = Vec::new();
-                    super::for_rows(&second, ctx, |node| {
-                        let mut next = || {
-                            let r = node.next(ctx)?;
-                            n += usize::from(r.is_some());
-                            Ok(r)
-                        };
-                        out = super::setop_sorted::nonunion(intersect, all, rows, &mut next, &order, &norms, ctx)?;
-                        Ok(())
-                    })?;
-                    note_sorted_input(&second, n, ctx);
-                    self.counted = Some(out.into_iter());
+                    self.counted = Some(self.set.sorted_groups(rows, &second, &o, plan, ctx)?.into_iter());
                     return Ok(());
                 }
                 let b = collect(&second, ctx, None)?;
@@ -6366,42 +6419,6 @@ impl SortedSetOpNode {
         // (The first input drives the merge, nodeSetOp's outer one: INTERSECT's with fewer
         // groups. Either side's row of a group is the same value.)
         (self.left, self.l, self.right, self.r) = (Some(a), ra, Some(b), rb);
-        Ok(())
-    }
-
-    /// A hashed one (`first` the input read first): its table filled as the inputs are read; an
-    /// empty first input leaves the other unread.
-    #[inline(never)]
-    fn start_hashed(&mut self, first: &Arc<Plan>, second: &Arc<Plan>, ctx: &ExecCtx) -> Result<()> {
-        let colls = self.set.key_norms(ctx);
-        let key = |r: &Row| -> Row { super::agg::group_key(r, &colls) };
-        let est = crate::sql::explain::setop_shape(&self.set.left, &self.set.right, self.kind == SetOpKind::Intersect, ctx).1;
-        let mut table = HashedSetOp::new(est, ctx);
-        let mut n = 0usize;
-        super::for_rows(first, ctx, |node| {
-            while let Some(r) = node.next(ctx)? {
-                ctx.check()?;
-                n += 1;
-                table.first(r, &key, first, ctx);
-            }
-            Ok(())
-        })?;
-        note_sorted_input(first, n, ctx);
-        if n == 0 {
-            self.done = true;
-            return Ok(());
-        }
-        let mut n = 0usize;
-        super::for_rows(second, ctx, |node| {
-            while let Some(r) = node.next(ctx)? {
-                ctx.check()?;
-                n += 1;
-                table.second(&r, &key);
-            }
-            Ok(())
-        })?;
-        note_sorted_input(second, n, ctx);
-        self.counted = Some(table.finish(self.kind, self.all).into_iter());
         Ok(())
     }
 
@@ -6533,6 +6550,16 @@ struct SetOpNode {
     rows: Option<Box<dyn HashedRows>>,
     /// Its sorted form in the plan it runs in (`SetOpNode::order`), once asked.
     order: std::cell::OnceCell<Option<crate::sql::explain::SetOpOrder>>,
+    /// An INTERSECT's or EXCEPT's groups, each with how many times it comes out, and the group
+    /// being given out (its row, its copies left).
+    groups: Option<std::vec::IntoIter<(Row, usize)>>,
+    copies: Option<(Row, usize)>,
+}
+
+/// What `SetOpNode::run` makes: the operation's rows, or its groups with their counts.
+enum SetOut {
+    Rows(Vec<Row>),
+    Groups(Vec<(Row, usize)>),
 }
 
 /// EXPLAIN ANALYZE of a SetOp over sorted inputs run in memory: the Sort EXPLAIN shows over
@@ -6559,6 +6586,8 @@ impl SetOpNode {
             plan: None,
             rows: None,
             order: std::cell::OnceCell::new(),
+            groups: None,
+            copies: None,
         }
     }
 
@@ -6685,7 +6714,71 @@ impl SetOpNode {
         )
     }
 
-    fn run(&self, ctx: &ExecCtx) -> Result<Vec<Row>> {
+    /// A hashed INTERSECT or EXCEPT (`first` the input read first): its table filled as the
+    /// inputs are read, a group's row and how many times it comes out. An empty first input
+    /// leaves the other unread.
+    #[inline(never)]
+    fn hashed_groups(&self, first: &Arc<Plan>, second: &Arc<Plan>, ctx: &ExecCtx) -> Result<Vec<(Row, usize)>> {
+        let colls = self.key_norms(ctx);
+        let key = |r: &Row| -> Row { super::agg::group_key(r, &colls) };
+        let est = crate::sql::explain::setop_shape(&self.left, &self.right, self.kind == SetOpKind::Intersect, ctx).1;
+        let mut table = HashedSetOp::new(est, ctx);
+        let mut n = 0usize;
+        super::for_rows(first, ctx, |node| {
+            while let Some(r) = node.next(ctx)? {
+                ctx.check()?;
+                n += 1;
+                table.first(r, &key, first, ctx);
+            }
+            Ok(())
+        })?;
+        note_sorted_input(first, n, ctx);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut n = 0usize;
+        super::for_rows(second, ctx, |node| {
+            while let Some(r) = node.next(ctx)? {
+                ctx.check()?;
+                n += 1;
+                table.second(&r, &key);
+            }
+            Ok(())
+        })?;
+        note_sorted_input(second, n, ctx);
+        Ok(table.finish(self.kind, self.all))
+    }
+
+    /// A sorted INTERSECT or EXCEPT whose first input's rows (`first`) are held: the second
+    /// input read a row at a time and counted into the first's groups, none of its rows held.
+    #[inline(never)]
+    fn sorted_groups(
+        &self,
+        first: Vec<Row>,
+        second: &Arc<Plan>,
+        o: &crate::sql::explain::SetOpOrder,
+        plan: &Arc<Plan>,
+        ctx: &ExecCtx,
+    ) -> Result<Vec<(Row, usize)>> {
+        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+        let norms = self.key_norms(ctx);
+        let (intersect, all) = (self.kind == SetOpKind::Intersect, self.all);
+        let mut n = 0usize;
+        let mut out = Vec::new();
+        super::for_rows(second, ctx, |node| {
+            let mut next = || {
+                let r = node.next(ctx)?;
+                n += usize::from(r.is_some());
+                Ok(r)
+            };
+            out = super::setop_sorted::nonunion(intersect, all, first, &mut next, &order, &norms, ctx)?;
+            Ok(())
+        })?;
+        note_sorted_input(second, n, ctx);
+        Ok(out)
+    }
+
+    fn run(&self, ctx: &ExecCtx) -> Result<SetOut> {
         let (left, right) = if self.kind == SetOpKind::Union && !self.all {
             let list = self.union_arms();
             let mut rows = Vec::new();
@@ -6700,10 +6793,20 @@ impl SetOpNode {
             let swapped = self.kind == SetOpKind::Intersect
                 && crate::sql::explain::setop_shape(&self.left, &self.right, true, ctx).0;
             let (first, second) = if swapped { (&self.right, &self.left) } else { (&self.left, &self.right) };
+            // (What `SortedSetOpNode` leaves to this node, composites and a SQL function's
+            // statement: a hashed one's inputs are read into its table as they come.)
+            if self.plan.is_some() && self.order(ctx).is_none() {
+                return Ok(SetOut::Groups(self.hashed_groups(first, second, ctx)?));
+            }
             let a = collect(first, ctx, None)?;
             note_sorted_input(first, a.len(), ctx);
             if a.is_empty() {
-                return Ok(Vec::new());
+                return Ok(SetOut::Rows(Vec::new()));
+            }
+            // (A sorted one of rows that can be equal and differ, as composites can: its
+            // second input counted into the first's groups.)
+            if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ()) {
+                return Ok(SetOut::Groups(self.sorted_groups(a, second, o, plan, ctx)?));
             }
             let b = collect(second, ctx, None)?;
             note_sorted_input(second, b.len(), ctx);
@@ -6711,7 +6814,7 @@ impl SetOpNode {
         } else {
             (collect(&self.left, ctx, None)?, collect(&self.right, ctx, None)?)
         };
-        self.combine(left, right, ctx)
+        Ok(SetOut::Rows(self.combine(left, right, ctx)?))
     }
 
     /// Rows compare by their keys: strings under a nondeterministic collation by what it
@@ -6965,8 +7068,32 @@ impl Node for SetOpNode {
                     return rows.next_row(ctx);
                 }
             } else {
-                self.out = Some(self.run(ctx)?.into_iter());
+                match self.run(ctx)? {
+                    SetOut::Rows(rows) => self.out = Some(rows.into_iter()),
+                    SetOut::Groups(groups) => {
+                        self.out = Some(Vec::new().into_iter());
+                        self.groups = Some(groups.into_iter());
+                    }
+                }
             }
+        }
+        // (A group kept more than once: its other copies, the last moved out.)
+        if let Some((row, n)) = self.copies.as_mut() {
+            if *n > 1 {
+                *n -= 1;
+                return Ok(Some(row.clone()));
+            }
+            return Ok(self.copies.take().map(|(r, _)| r));
+        }
+        if let Some(groups) = &mut self.groups {
+            return Ok(match groups.next() {
+                Some((row, 1)) => Some(row),
+                Some((row, n)) => {
+                    self.copies = Some((row.clone(), n - 1));
+                    Some(row)
+                }
+                None => None,
+            });
         }
         Ok(self.out.as_mut().unwrap().next())
     }

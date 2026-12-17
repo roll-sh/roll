@@ -2259,6 +2259,170 @@ fn ordered_after_updates_body() {
     assert!(EST_DISPLACED_SCANS.load(Relaxed) > listed, "{q}: one row in 80 out of place, listed");
 }
 
+/// A full sort over a sequential scan holds the scan's rows as they are stored
+/// (`SortNode::sort_stored`): the same rows in the same order as the sort of rows made one
+/// at a time, in memory and through runs, by one key and two, with NULLs, descending, with
+/// ties between rows that differ; and for the rows that aren't read in place (written before
+/// a column was added, a value out of line, a numeric), which are made and held with the
+/// others.
+#[test]
+fn a_sort_holds_its_scans_rows_as_stored() {
+    on_session_thread(stored_sort_body);
+}
+
+fn stored_sort_body() {
+    use pg_engine::exec::nodes::STORED_SORTS;
+    use pg_engine::exec::parscan::{STORED_MADE, STORED_ROWS, without_serial_inline};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE st (id int, k int, r int8, f float8, d date, ts timestamp, ok bool, t text, sm int2)").unwrap();
+    s.query(
+        "INSERT INTO st SELECT i, CASE WHEN i % 11 = 0 THEN NULL ELSE i * 7919 % 500 END, (i::int8 * 1000003) % 99991 - 50000, \
+         CASE WHEN i % 13 = 0 THEN NULL WHEN i % 17 = 0 THEN 'NaN' ELSE (i % 1000) / 7.0 - 60 END, date '2020-01-01' + i % 3000, \
+         timestamp '2021-03-04 05:06:07' + (i % 5000) * interval '37 minutes', CASE WHEN i % 19 = 0 THEN NULL ELSE i % 3 = 0 END, \
+         CASE WHEN i % 23 = 0 THEN NULL ELSE repeat('x', i % 300) || i END, (i % 7 - 3)::int2 FROM generate_series(1, 25000) i",
+    )
+    .unwrap();
+    // (Loaded by several statements, flushed between two: with storage format 5,
+    // ROLL_COLBLOCKS, rows of column blocks and of row blocks both.)
+    last_level_only(&s);
+    for from in [25001, 30001, 35001] {
+        s.query(&format!(
+            "INSERT INTO st SELECT i, i * 7919 % 500, (i::int8 * 1000003) % 99991 - 50000, (i % 1000) / 7.0 - 60, date '2020-01-01' + i % 3000, \
+             timestamp '2021-03-04 05:06:07' + (i % 5000) * interval '37 minutes', i % 3 = 0, repeat('x', i % 300) || i, (i % 7 - 3)::int2 \
+             FROM generate_series({from}, {}) i",
+            from + 4999
+        ))
+        .unwrap();
+    }
+    s.state.db.store.flush_memtables().unwrap();
+    let sorts = [
+        "SELECT * FROM st ORDER BY r, id",
+        "SELECT * FROM st ORDER BY k, id",
+        "SELECT * FROM st ORDER BY k DESC NULLS LAST, r DESC",
+        "SELECT * FROM st ORDER BY k NULLS FIRST",
+        "SELECT * FROM st ORDER BY f, id",
+        "SELECT * FROM st ORDER BY f DESC, d",
+        "SELECT * FROM st ORDER BY d DESC, ts",
+        "SELECT * FROM st ORDER BY ok, sm DESC, id",
+        "SELECT * FROM st ORDER BY sm, k",
+        "SELECT id, k, r, f, d, ts, ok, t, sm FROM st ORDER BY ts DESC NULLS FIRST, id OFFSET 39990",
+    ];
+    for mem in ["64kB", "1MB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        for q in sorts {
+            let (before, rows) = (STORED_SORTS.load(Relaxed), STORED_ROWS.load(Relaxed));
+            let stored = out(&mut s, q);
+            assert_eq!(STORED_SORTS.load(Relaxed), before + 1, "{q} at {mem}: its rows held as stored");
+            assert!(STORED_ROWS.load(Relaxed) >= rows + 40_000, "{q} at {mem}: every row handed on as stored");
+            let made = without_serial_inline(|| out(&mut s, q));
+            assert_eq!(STORED_SORTS.load(Relaxed), before + 1, "{q}: the serial scan's rows are made");
+            assert_eq!(stored, made, "{q} at {mem}");
+        }
+    }
+    // (Not held so: a key that doesn't pack, keys of over sixteen bytes with their markers,
+    // a computed key, a filter, a bound, an unread column.)
+    let before = STORED_SORTS.load(Relaxed);
+    for q in [
+        "SELECT * FROM st ORDER BY t, id",
+        "SELECT * FROM st ORDER BY f DESC, d, sm",
+        "SELECT * FROM st ORDER BY k + 1, id",
+        "SELECT * FROM st WHERE id > 5 ORDER BY r, id",
+        "SELECT * FROM st ORDER BY r, id LIMIT 10",
+        "SELECT id, r FROM st ORDER BY r, id",
+        // (One column unread, `sm`, by a list that gives the keys out and by one that
+        // doesn't. Neither reaches the scan's own rule for an unread column, `parscan::stores`:
+        // with that rule gone both are sorts of values still. Its unit test holds it.)
+        "SELECT id, k, r, f, d, ts, ok, t FROM st ORDER BY r, id",
+        "SELECT id, k, f, d, ts, ok, t FROM st ORDER BY r, id",
+    ] {
+        assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
+    }
+    assert_eq!(STORED_SORTS.load(Relaxed), before, "sorts that hold rows as values");
+    // (Rows written before a column was added: made with its value and held with the rest.
+    // Rows after it are of the table's columns again.)
+    s.query("ALTER TABLE st ADD COLUMN z int DEFAULT 5").unwrap();
+    s.query("INSERT INTO st SELECT i, i % 500, i, 0.5, date '2024-01-01', NULL, true, 'late', 1, i % 9 FROM generate_series(40001, 41000) i").unwrap();
+    for mem in ["64kB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        for q in ["SELECT * FROM st ORDER BY z, r", "SELECT * FROM st ORDER BY r, id"] {
+            let (before, made) = (STORED_SORTS.load(Relaxed), STORED_MADE.load(Relaxed));
+            let stored = out(&mut s, q);
+            assert_eq!(STORED_SORTS.load(Relaxed), before + 1, "{q}: after a column was added");
+            assert!(STORED_MADE.load(Relaxed) >= made + 40_000, "{q}: the shorter rows made");
+            assert_eq!(stored, without_serial_inline(|| out(&mut s, q)), "{q} at {mem}: after a column was added");
+        }
+    }
+    // (A column dropped: its place stays in the stored rows and in the table's columns.)
+    s.query("ALTER TABLE st DROP COLUMN f").unwrap();
+    for q in ["SELECT * FROM st ORDER BY r, id", "SELECT * FROM st ORDER BY d DESC, z, id"] {
+        assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: after a column was dropped");
+    }
+    // (A numeric is not read in place: its row is made by the sort and held, encoded, with
+    // the others.)
+    s.query("CREATE TABLE sn (id int, k int, n numeric)").unwrap();
+    s.query("INSERT INTO sn SELECT i, i * 31 % 977, CASE WHEN i % 3 = 0 THEN NULL ELSE i / 7.0 END FROM generate_series(1, 20000) i").unwrap();
+    // (A table that may hold values out of line, with a column of strings, is read on the
+    // statement's own thread a row at a time (`sizing::reads_tracked`): its scan hands
+    // nothing on as stored, and its sort holds values as ever.)
+    s.query("CREATE TABLE so (id int, k int, big text, n numeric)").unwrap();
+    s.query("ALTER TABLE so ALTER COLUMN big SET STORAGE EXTERNAL").unwrap();
+    s.query(
+        "INSERT INTO so SELECT i, i * 31 % 977, CASE WHEN i % 50 = 0 THEN repeat(md5(i::text), 200) ELSE 'small' END, \
+         CASE WHEN i % 3 = 0 THEN NULL ELSE i / 7.0 END FROM generate_series(1, 20000) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    for mem in ["64kB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        for (q, held) in [
+            ("SELECT * FROM sn ORDER BY k, id", 1),
+            ("SELECT * FROM sn ORDER BY k DESC, id DESC OFFSET 19900", 1),
+            ("SELECT * FROM so ORDER BY k, id", 0),
+            ("SELECT id, k, length(big), md5(big), n FROM (SELECT * FROM so ORDER BY k, id) x", 0),
+        ] {
+            let before = STORED_SORTS.load(Relaxed);
+            let stored = out(&mut s, q);
+            assert_eq!(STORED_SORTS.load(Relaxed) - before, held, "{q} at {mem}: numerics held as stored, a table with values out of line not");
+            assert_eq!(stored, without_serial_inline(|| out(&mut s, q)), "{q} at {mem}");
+        }
+    }
+    // (A heap whose rows aren't all where their keys are: small rows that went into earlier
+    // pages' room, as `counts_over_displaced_rows_match_serial` makes them. The chunks put
+    // them in their places (`DisplacedFill`) and hand every row on in heap order, the order
+    // the serial scan reads them in: rows of one key, 2,600 a key here, come out as its sort
+    // has them.)
+    use pg_engine::exec::parscan::DISPLACED_ROWS;
+    // (That test's table, column for column: which rows find room in an earlier page follows
+    // from the rows' widths.)
+    s.query("CREATE TABLE sd (id int, g int, x numeric(10, 2), t text, pad text)").unwrap();
+    for k in 0..6 {
+        s.query(&format!(
+            "INSERT INTO sd SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), CASE WHEN i % 460 < 400 THEN repeat('p', 300) ELSE '' END \
+             FROM generate_series({}, {}) i",
+            1 + k * 10000,
+            (k + 1) * 10000
+        ))
+        .unwrap();
+    }
+    s.query("ANALYZE sd").unwrap();
+    assert_eq!(
+        out(&mut s, "SELECT count(*) > 0 FROM (SELECT id, ctid, lag(ctid) OVER (ORDER BY id) p FROM sd) z WHERE ctid < p"),
+        ["[Bool(true)]"]
+    );
+    for mem in ["64kB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        let q = "SELECT * FROM sd ORDER BY g";
+        let (before, put) = (STORED_SORTS.load(Relaxed), DISPLACED_ROWS.load(Relaxed));
+        let stored = out(&mut s, q);
+        assert_eq!(STORED_SORTS.load(Relaxed), before + 1, "{q} at {mem}: held as stored");
+        assert!(DISPLACED_ROWS.load(Relaxed) > put, "{q} at {mem}: displaced rows put in their places for it");
+        assert_eq!(stored, without_serial_inline(|| out(&mut s, q)), "{q} at {mem}");
+    }
+}
+
 fn vector_batches_match_rows_inner() {
     pg_engine::exec::sizing::with_max_versions(10_000, vector_batches_body)
 }

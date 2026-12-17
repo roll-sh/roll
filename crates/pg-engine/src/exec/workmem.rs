@@ -235,7 +235,7 @@ impl FixedLen {
 }
 
 /// `data_len` of values laid out after `off` bytes of the tuple's data: the bytes after them.
-fn data_len_from<'a>(mut off: i64, vals: impl Iterator<Item = (&'a Value, &'a DataType)>, ctx: &super::ExecCtx) -> i64 {
+pub(super) fn data_len_from<'a>(mut off: i64, vals: impl Iterator<Item = (&'a Value, &'a DataType)>, ctx: &super::ExecCtx) -> i64 {
     let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, ctx.fmt());
     for (v, ty) in vals {
         if v.is_null() {

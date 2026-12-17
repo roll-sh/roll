@@ -155,3 +155,12 @@ SELECT count(*), sum(length(n::text)), sum(n) FROM (SELECT n FROM a361s_i2 EXCEP
 SELECT count(*), sum(octet_length(c)) FROM (SELECT c FROM a361s_i1 INTERSECT SELECT c FROM a361s_i2) s;
 SELECT id % 7 AS g FROM a361s_i1 INTERSECT ALL SELECT id % 5 FROM a361s_i2 WHERE id < 40;
 SELECT n FROM a361s_i1 WHERE id < 0 INTERSECT SELECT n / (id - id) FROM a361s_i2;
+-- Composites the same way: hashed, a row a group; sorted, the first input's first row in its Sort's order (the
+-- numeric field's scale shows which).
+CREATE TYPE a361s_pair AS (a int, b numeric);
+SELECT count(*), sum(length(((p).b)::text)) FROM (SELECT ROW(id % 50, n)::a361s_pair AS p FROM a361s_i1 INTERSECT SELECT ROW(id % 50, n)::a361s_pair FROM a361s_i2) s;
+SELECT count(*), sum(length(((p).b)::text)) FROM (SELECT ROW(id % 50, n)::a361s_pair AS p FROM a361s_i2 EXCEPT ALL SELECT ROW(id % 50, n)::a361s_pair FROM a361s_i1) s;
+SET enable_hashagg = off;
+SELECT md5(string_agg(p::text, ',')), count(*) FROM (SELECT ROW(id % 50, n)::a361s_pair AS p FROM a361s_i1 INTERSECT SELECT ROW(id % 50, n)::a361s_pair FROM a361s_i2 ORDER BY 1) s;
+SELECT md5(string_agg(p::text, ',')), count(*) FROM (SELECT ROW(id % 50, n)::a361s_pair AS p FROM a361s_i2 EXCEPT ALL SELECT ROW(id % 50, n)::a361s_pair FROM a361s_i1 ORDER BY 1) s;
+RESET enable_hashagg;

@@ -2033,7 +2033,10 @@ fn update_counts() {
 /// scan (`dense_bitmap_scan`), is counted as it begins, as PostgreSQL 18.6's bitmap index scan
 /// counts at its first fetch (_bt_first): never fetched (a hash join's outer side over an empty
 /// inner side) it counts nothing, fetched once. An SP-GiST bitmap index scan with constant keys
-/// counts as its plan starts (spgrescan, from ExecInitBitmapIndexScan), fetched or not.
+/// counts as its plan starts (spgrescan, from ExecInitBitmapIndexScan), fetched or not. One
+/// whose key runs something (an InitPlan calling nextval()) takes no dense read, whose
+/// decision would evaluate the key as it opens: never fetched, the InitPlan doesn't run (the
+/// sequence not called), as 18.6 evaluates run-time keys at the first fetch; fetched, once.
 #[test]
 fn bitmap_scans_past_the_model_count_as_they_begin() {
     let dir = tempfile::tempdir().unwrap();
@@ -2073,6 +2076,62 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {spg}")).join("\n");
         assert!(plan.contains("Bitmap Index Scan on bd_t"), "{plan}");
         assert_eq!(scans(&mut s, spg), r#"[Text("bd_t=1,bd_v=0")]"#, "SP-GiST, never fetched");
+        run(&mut s, "CREATE SEQUENCE bseq");
+        let seq = |s: &mut Session| rows(s, "SELECT last_value || ',' || is_called FROM bseq").concat();
+        let rk = "SELECT count(*) FROM bd a JOIN be e ON e.k = a.k WHERE a.v < (SELECT nextval('bseq')::int * 100)";
+        let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {rk}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan on bd"), "{plan}");
+        // (The counter is the process's, shared with tests running alongside: the sequence says
+        // whether the key ran.)
+        assert_eq!(rows(&mut s, rk).concat(), "[Int8(0)]");
+        assert_eq!(seq(&mut s), r#"[Text("1,false")]"#, "a never fetched scan's InitPlan ran");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM bd WHERE v < (SELECT nextval('bseq')::int * 100)").concat(), "[Int8(2000)]");
+        assert_eq!(seq(&mut s), r#"[Text("1,true")]"#, "fetched, its InitPlan runs once");
+    });
+}
+
+/// An index scan of a table past the model whose key runs something (an InitPlan:
+/// `deferred_keys`) binds its keys at its first read, before deciding on parallel workers: a
+/// wide range (90% of the rows) reads with workers, a narrow one (20 rows) without, as the
+/// range-size check decides for a scan whose keys were bound as it opened, a constant key's
+/// wide range the control (agent 356's review).
+#[test]
+fn deferred_keys_bind_before_the_parallel_decision() {
+    use pg_engine::exec::scan::PAR_INDEX_WORKERS;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(5000, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(
+            &mut s,
+            "CREATE TABLE pd (id int PRIMARY KEY, v int, t text) WITH (autovacuum_enabled = off);
+             INSERT INTO pd SELECT i, i % 1000, 'w' || i FROM generate_series(1, 20000) i;
+             CREATE INDEX pd_v ON pd (v);
+             CREATE TABLE pz (x int);
+             INSERT INTO pz VALUES (900), (3);
+             ANALYZE pd;
+             ANALYZE pz;
+             SET enable_seqscan = off;
+             SET enable_bitmapscan = off;
+             SET enable_indexonlyscan = off;
+             SET min_parallel_index_scan_size = '8kB'",
+        );
+        // (min_parallel_index_scan_size at a page: the wide range is past it, the narrow one
+        // isn't; at its default this table's ranges all read too little for workers.)
+        let workers = || PAR_INDEX_WORKERS.with(|c| c.get());
+        let before = workers();
+        assert_eq!(rows(&mut s, "SELECT count(*), sum(id) FROM pd WHERE v < 900").concat(), "[Int8(18000), Int8(179111000)]");
+        assert!(workers() > before, "a constant key's wide range reads with workers");
+        let wide = "SELECT count(*), sum(id) FROM pd WHERE v < (SELECT max(x) FROM pz)";
+        let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {wide}")).join("\n");
+        assert!(plan.contains("Index Scan using pd_v on pd"), "{plan}");
+        let before = workers();
+        assert_eq!(rows(&mut s, wide).concat(), "[Int8(18000), Int8(179111000)]");
+        assert!(workers() > before, "a wide range bound at its first read reads with workers");
+        let narrow = "SELECT count(*), sum(id) FROM pd WHERE v = (SELECT min(x) FROM pz)";
+        let before = workers();
+        assert_eq!(rows(&mut s, narrow).concat(), "[Int8(20), Int8(190060)]");
+        assert_eq!(workers(), before, "a narrow range bound at its first read takes no workers");
     });
 }
 

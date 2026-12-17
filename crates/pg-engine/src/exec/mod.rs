@@ -31,6 +31,7 @@ pub mod setspill;
 pub mod sizing;
 pub mod skipcount;
 pub mod spill;
+mod storedrow;
 pub mod replication;
 pub mod rowsize;
 pub mod toast;
@@ -85,6 +86,27 @@ pub struct Computed {
     /// sequential scan reads its chunks on this thread, with workers on or off, where its
     /// serial path makes each row at a higher cost. With `proj`, of those columns alone.
     pub whole: bool,
+}
+
+/// A batch of a scan's rows as they are stored (`Node::next_stored_batch`): each row's encoded
+/// values (`storage::row::encode_row`'s bytes: its header gone, its out-of-line values put
+/// back, every column of the table there) one after another, and where each ends.
+#[derive(Default)]
+pub struct StoredBatch {
+    pub bytes: Vec<u8>,
+    pub ends: Vec<u32>,
+}
+
+impl StoredBatch {
+    /// The rows, in the scan's order.
+    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
+        let mut from = 0;
+        self.ends.iter().map(move |&e| {
+            let r = &self.bytes[from..e as usize];
+            from = e as usize;
+            r
+        })
+    }
 }
 
 /// What a bounded sort wants of the rows below it (`Node::topk_below`): its bound, and its
@@ -316,6 +338,22 @@ pub trait Node {
     /// row from the first: no row of it is made a vector.
     fn next_flat(&mut self, _ctx: &ExecCtx) -> Result<Option<(Vec<Value>, usize)>> {
         Err(crate::error::internal("a node without batches was asked for one"))
+    }
+
+    /// Before this node's first row, asked by a reader of every row in the scan's order that
+    /// holds them as bytes (a Sort, `ExtSort::put_stored`): whether its rows come as they are
+    /// stored, a batch at a time (`next_stored_batch`), no value made of them here. An unfiltered
+    /// sequential scan that reads its chunks on this thread (`Computed::whole`) says yes;
+    /// its rows are then read through `next_stored_batch` alone. False: nothing was changed but
+    /// what `Computed::whole` changes (`nodes::read_in_chunks` need not ask again).
+    fn stored_rows(&mut self, _ctx: &ExecCtx) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// The next batch of this node's rows as stored; None: the end. Asked only of a node
+    /// that said yes to `stored_rows`, and then for every row.
+    fn next_stored_batch(&mut self, _ctx: &ExecCtx) -> Result<Option<StoredBatch>> {
+        Err(crate::error::internal("a node without stored rows was asked for them"))
     }
 
     /// A bounded sort above reads this node's rows (before its first) and wants only those
@@ -866,17 +904,23 @@ pub struct InstrNode {
     /// This loop: rows so far and seconds spent.
     rows: u64,
     spent: f64,
+    /// Whether this loop has called it: a loop is counted at the node's first call in it, as
+    /// PostgreSQL's InstrStartNode / InstrEndLoop count one only for a node called, so a node
+    /// opened and never read (a hash join's outer side over an empty inner side, a Limit 0's
+    /// input, an InitPlan never needed) shows "never executed". (Every rescan here opens the
+    /// node again: `Node::rescan` isn't forwarded, so a wrap is a loop's start.)
+    called: bool,
 }
 
 impl InstrNode {
     pub fn wrap(inner: BoxNode, key: usize, instr: Rc<Instr>) -> BoxNode {
-        instr.update(key, |s| s.loops += 1);
         Box::new(InstrNode {
             inner,
             key,
             instr,
             rows: 0,
             spent: 0.0,
+            called: false,
         })
     }
 }
@@ -924,7 +968,9 @@ impl Node for InstrNode {
             self.rows += 1;
         }
         let (spent, has) = (self.spent, r.is_some());
+        let loop_start = !std::mem::replace(&mut self.called, true);
         self.instr.update(self.key, |s| {
+            s.loops += loop_start as u64;
             s.total += t;
             if first {
                 s.startup += spent;

@@ -265,6 +265,64 @@ impl Packer {
     }
 }
 
+impl Packer {
+    /// `key` of a row as it is stored, its columns found already (`storedrow::measure`'s
+    /// `cols` over `data`): the same number, from each key column's tag and bytes, no value
+    /// made. None where `key` gives None (a value of another class than its column's, or
+    /// wider), and for a tag the walk doesn't take.
+    #[inline]
+    pub(super) fn key_stored(&self, data: &[u8], cols: &[super::storedrow::Col]) -> Option<u128> {
+        use crate::storage::row::tag;
+        let mut acc: u128 = 0;
+        for &(c, cl, w, desc, nulls_first) in &self.fields {
+            let col = cols.get(c)?;
+            if col.tag == tag::NULL {
+                acc = ((acc << 8) | if nulls_first { 0 } else { 2 }) << (8 * w);
+                continue;
+            }
+            let b = data.get(col.at as usize..(col.at + col.len) as usize)?;
+            let mask = if w == 8 { u64::MAX } else { (1u64 << (8 * w)) - 1 };
+            // (A signed number's bits with its sign flipped at the key's width: `fixed_bits`.)
+            let signed = |x: i64| (x as u64).wrapping_add(1 << (8 * w - 1)) & mask;
+            let bits = match (cl, col.tag) {
+                (Class::Int, tag::INT2) => signed(i16::from_le_bytes(b.try_into().ok()?) as i64),
+                (Class::Int, tag::INT4) if w >= 4 => signed(i32::from_le_bytes(b.try_into().ok()?) as i64),
+                (Class::Int, tag::INT8) if w == 8 => signed(i64::from_le_bytes(b.try_into().ok()?)),
+                (Class::Int, tag::OID) if w == 8 => signed(u32::from_le_bytes(b.try_into().ok()?) as i64),
+                (Class::Float, tag::FLOAT4 | tag::FLOAT8) if w == 8 => {
+                    let f = if col.tag == tag::FLOAT4 {
+                        f32::from_le_bytes(b.try_into().ok()?) as f64
+                    } else {
+                        f64::from_le_bytes(b.try_into().ok()?)
+                    };
+                    if f.is_nan() {
+                        u64::MAX
+                    } else {
+                        let b = (if f == 0.0 { 0.0 } else { f }).to_bits();
+                        if b >> 63 == 1 { !b } else { b | (1 << 63) }
+                    }
+                }
+                (Class::Bool, tag::FALSE) => 0,
+                (Class::Bool, tag::TRUE) => 1,
+                (Class::Date, tag::DATE) if w >= 4 => signed(i32::from_le_bytes(b.try_into().ok()?) as i64),
+                (Class::Micros, tag::TIME | tag::TIMESTAMP | tag::TIMESTAMPTZ) if w == 8 => {
+                    (i64::from_le_bytes(b.try_into().ok()?) as u64) ^ (1 << 63)
+                }
+                _ => return None,
+            };
+            acc = (((acc << 8) | 1) << (8 * w)) | (if desc { !bits & mask } else { bits }) as u128;
+        }
+        Some(acc)
+    }
+}
+
+/// The order of items by their packed keys `k` (`Packer::key`'s numbers), as `order_with`
+/// gives it: sorted, items of one key in PostgreSQL's sort's order where they differ
+/// (`same`: two items are the same in every way).
+pub(super) fn order_keys(k: Vec<u128>, same: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    order_packed(k, same, None)
+}
+
 /// `order_with`'s sort and tie check over items' packed keys `k` (numbers ordering as the
 /// items' encoded bytes: `pack`), the item's index beside each: Rust's sort of the pairs,
 /// no bytes reached through an index for a comparison. As the bytes' path below.

@@ -33094,6 +33094,106 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## EXPLAIN ANALYZE shows a node never read as "never executed" (candidate 5) (agent 360)
+
+Handed in as `cand/a360-30`, after candidate 4. Files `exec/mod.rs` (`InstrNode`) and `sql/explain.rs`. Not
+measured: `InstrNode` wraps nodes only under EXPLAIN ANALYZE, so no plain query runs the changed lines.
+
+**What was wrong.** PostgreSQL 18.6 counts a node's loop when a loop first calls it (InstrStartNode, InstrEndLoop): a
+node opened and never read (a hash join's outer side over an empty inner side, a Limit 0's input) shows `(never
+executed)`. roll's `InstrNode::wrap` counted a loop as it wrapped the node, so those showed `(actual rows=0.00
+loops=1)`. 3a, 3b and candidate 4 read such scans' lines through filter functions for it.
+
+**The change.**
+
+- `InstrNode` counts its loop at its first call (`called`), in the update `next` already makes: every pull path under
+  EXPLAIN ANALYZE reaches `next` (the trait's other pulls default to it or to "unsupported"), and a rescan opens the
+  node again (`rescan` isn't forwarded), so a wrap is a loop's start.
+- EXPLAIN shows a node with figures and no loop as never executed (`header_stats(..).filter(loops > 0)`), as 18.6 a
+  node with nloops 0: no division by zero for a node another path counted without calling it.
+
+**Correctness.**
+
+- *Golden* `a360_never_executed`, recorded from PostgreSQL 18.6, the whole EXPLAIN ANALYZE output compared: a hash
+  join's outer Bitmap Heap / Index Scan over an empty inner side, a Limit 0's input, an InitPlan never needed (its
+  Aggregate and Seq Scan), a nested loop's inner scan over 3 outer rows (loops=3) and over none (never executed).
+- Mutant m42-1, a loop counted as the node is wrapped (as before): fails it on the hash join's outer side and the
+  Limit 0's input. (The InitPlan's nodes and the empty nested loop's inner scan were already never executed: roll
+  opens those lazily.)
+- QC_CHECKED=1 on this head: tests 189, checked 189, regress 51148/51150 (0 newly differing, 0 newly matching; the
+  two differing units, `join` and `partition_prune`, are the baseline's, neither a "never executed" line), iso
+  1647/1648, dump 14609. The whole golden suite (824 files) is unchanged.
+
+## An index scan's run-time keys are evaluated at its first read (candidate 4) (agent 360)
+
+BENCH "An index scan's run-time keys are evaluated at its first read" has the tables. Measured on `b144de8c15` (B2
+landed), replayed onto `d34066d91b` unchanged (`git range-diff`: `=`; storage-only commits in between), handed in as
+`cand/a360-29`. Agent 356's file (`exec/scan.rs`); `ext/index_am.rs`'s `is_pending`.
+
+**What was wrong.** PostgreSQL 18.6 evaluates an index scan's run-time keys in ExecIndexScan's first ExecReScan (a
+bitmap index scan's in MultiExecBitmapIndexScan): a scan never fetched (a hash join's outer side over an empty inner
+side) evaluates none. roll evaluated them as the scan opened (`open_ranges`), so a key that runs something ran for
+a scan never read: an InitPlan (its scan counted in pg_stat_user_tables, SIRead-locked; a `nextval()` in it advanced
+the sequence). Candidate 3a had moved only such a key's error to the first read.
+
+**The change** (`exec/scan.rs`).
+
+- `key_runs`: a key whose evaluation can be seen apart from its value and error (a sub-select, a volatile call, a
+  user's function). `deferred_keys`: a btree or hash index scan with such a key (`bounds_run`, skip bounds too).
+  Constant and outer-parameter keys (a nested loop's) keep the path they had.
+- Such a scan opens unbound: no `open_ranges`, no `bind_scan`; `Begin::bind` set (`Phase` stays 32 bytes, `ScanNode`
+  2,272). `ScanNode::begin` binds it first (`bind_keys`, cold, out of line): its ranges evaluated and `bind_scan`'s
+  decisions (kills, an index-only scan's entries, a skip scan, its statistics) made then, the path `rescan_index`
+  binds by. A key's error comes at the first read as before.
+- A bitmap scan with such a key (`bitmap_runs`) takes no dense read (`dense_bitmap_scan` evaluates the keys to decide);
+  its index scans evaluate them as they begin (candidate 1's `BitmapRun`). `bitmap_at_init` (SP-GiST / BRIN under SSI)
+  locks such an index's whole range without evaluating.
+- The point probe stays on for such a scan: it's decided by the plan (`unique_point`) and probes after binding.
+- Agent 356's review: `start_parallel` binds such a scan first (it's the scan's first read), so the parallel
+  decisions read its ranges and `reads_little` keeps a narrow one serial; before, a deferred scan never took workers
+  (no ranges yet: `range_count() != 1`). `deferred_keys` is decided once per open and passed to `open_scan_as`. A cast
+  to a domain whose CHECK runs something counts (`domain_runs`: user code with no call node in the key). Debug builds'
+  re-checks that a row meets the filter its key range applies skip a filter that runs something (`key_runs`): under
+  the checked build the domain's CHECK ran again for each of the 207 rows (208 notices, 1 in 18.6 and in release).
+- Agent 356's review of 3b: the extension AM's begin is out of `next_stored`, in `begin_am` (cold, out of line, the
+  `ssi_fetched_am` pattern): `next_stored` 29,440 -> 25,335 bytes, under its pre-3b 25,559.
+
+**Not here.** GiST, SP-GiST and extension-AM index scans with such a key keep their open-time paths (searched,
+point_ops, KNN, AM ORDER BY arguments are 3b's). A user's STABLE function in a key: 18.6's planner runs it as it
+estimates the condition (estimate_expression_value), roll's doesn't, so the notice counts differ either way (EXPLAIN
+1, never fetched 1, fetched 2 in 18.6); logged as agent 361's planner gap. Candidate 4 defers such a key, which
+matches 18.6's execution-time call.
+
+**Measured.** Point selects by an exact count (Intel PT of 300 pi-bsel selects a side, the whole process,
+`bench/pt41.sh`): about +18 instructions a select (0.04%): `ScanNode::begin` +10 a call, two a select; `open_scan` runs
+3 times in 300 (the prepared point path reuses its scan), so the key walk isn't paid per select; the totals' ±1% is
+the background threads' idle and timing code. Sampled (pi-bsel, 6 x b/n/n/b) 53.22 -> 53.55 K (+0.64%, the spread);
+an InitPlan-keyed range read (pi-brng, 100 rows, 2 x b/n/n/b) 979.5 -> 977.5 K (-0.20%); the 22 65.100 -> 65.120 G
+(+0.03%, hashes equal).
+
+**Correctness.**
+
+- *Golden* `a360_rtkey_begin`, recorded from PostgreSQL 18.6: an index scan keyed by an InitPlan never fetched
+  (`a360_rk_z`'s seq_scan 0) and fetched (1); an InitPlan calling `nextval()` never fetched (the sequence uncalled),
+  fetched (advanced once), and the same for a bitmap scan; EXPLAIN ANALYZE of the never-fetched scan (through
+  `a360_rk_lines`: its lines without the run's figures, as 3a / 3b; candidate 5 makes "never executed" match) and of
+  the scan fetched; a parameterized inner index scan under a nested loop of 40 rows, bound at each rescan (idx_scan
+  40, as before).
+- *big_tables* `bitmap_scans_past_the_model_count_as_they_begin`: a past-model bitmap scan keyed by an InitPlan calling
+  `nextval()` takes no dense read; never fetched the sequence is uncalled, fetched it advances once.
+- *Golden*, agent 356's review: a key cast to a domain whose CHECK calls a user's function (`3::a360_rk_d`): never
+  fetched, no notice; fetched, one (18.6 doesn't fold a CoerceToDomain).
+- *big_tables* `deferred_keys_bind_before_the_parallel_decision` (min_parallel_index_scan_size at a page: at its
+  default, this table's ranges all read too little): a constant key's wide range reads with workers, a deferred wide
+  one too once bound, a deferred narrow one (20 rows) without (`PAR_INDEX_WORKERS`, per thread).
+- Mutants, each built and failing: m41-1, keys evaluated at open (`a360_rk_z` scanned and the sequence called for the
+  never-fetched index scan); m41-2, the dense read taken for such a bitmap scan (big_tables: "a never fetched scan's
+  InitPlan ran"); m41-3, the parallel decision before binding (big_tables: the deferred wide range without workers);
+  m41-4, no domain arm (the never-fetched domain key's notice).
+- The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
+  `QC_CHECKED=1` on this head: see the hand-in.
+
+
 ## An extension AM's index scan begins at its first read (B2, candidate 3b) (agent 360)
 
 BENCH "An extension AM's index scan begins at its first read" has the tables. Measured on `2db995d53a` (3a, since landed),
@@ -33130,7 +33230,7 @@ raises none. The searches themselves (HNSW's `get_scan_items`, IVFFlat's `scan_l
 HNSW nearest-10 under SERIALIZABLE (pi-vser) 1,167.3 -> 1,163.7 K (-0.31%); the 22 65.107 -> 65.096 G (-0.02%, hashes
 equal). In the dist build `ScanNode::next_stored` is 3,881 bytes larger (the begin block inlined into it: 25,559 ->
 29,440) and `ScanNode::emit` is unchanged (15,760); point selects and the 22, which run `next_stored`, are level, so the
-block stays where it is.
+block stayed where it was. (Since moved out by candidate 4: `begin_am`, 356's review.)
 
 **Correctness.**
 
@@ -33203,7 +33303,7 @@ the 22 65.080 -> 65.102 G (+0.03%, hashes equal).
 - The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
   `QC_CHECKED=1` on this head: see the hand-in.
 
-**Open, found on the way.** EXPLAIN ANALYZE of a node that is opened and never read: roll shows `(actual rows=0.00
+**Open, found on the way (since fixed by candidate 5: `InstrNode` counts a loop at its first call).** EXPLAIN ANALYZE of a node that is opened and never read: roll shows `(actual rows=0.00
 loops=1)` where 18.6 shows `(never executed)`. `InstrNode::wrap` counts a loop as it wraps the node, where 18.6 counts
 one when the node is first called in that loop (InstrStartNode / InstrEndLoop). It shows wherever a node isn't read
 (a hash join's outer side over an empty inner side, a Limit 0's input), not only in scans. The golden reads the
@@ -34951,6 +35051,243 @@ build side first: no query was found that makes it so, and no test covers the or
 part's processes each run once were not measured on PostgreSQL and are not counted a process;
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
+
+## Sorts and groupings, round 45: a Sort over a sequential scan holds the scan's rows as they are stored (`cand/a362-40`, agent 362)
+
+`cand/a362-40`: a code commit (a new `exec/storedrow.rs`; `exec/extsort.rs`,
+`exec/fastsort.rs`, `exec/parscan.rs`, `exec/scan.rs`, `exec/nodes.rs`, `exec/mod.rs`, one
+word in `exec/workmem.rs`), its tests and a golden, a second code commit of its own
+(`SortNode::next` split), a commit of comments its readers asked for, a commit of tests
+for the gaps the mutants showed, and this section;
+BENCH "Sorts and groupings, round 45" has the tables. The coordinator's item of 2026-12-14:
+a plain Sort over a stored table read 30% to 50% over PostgreSQL 18.6 at every work_mem,
+in memory too (1M rows by two int keys: 2,683 M instructions against 2,061), under a
+window the same sort 25% under it.
+
+**Where it went.** Not the sort. A Sort asked its scan to read chunks on this thread
+(`nodes::read_in_chunks`) and then took the rows with `next`: each a vector of values,
+1,113 M of the 2,683 before the sort saw a row. On the way to tape each row was encoded
+again from its values (323 M more of a sort through runs).
+
+**What changed.**
+- A stored row's bytes after its header are the encoding the sort writes to its runs
+  (`storage::row::encode_row`). The scan hands them on as they lie: `Node::stored_rows` /
+  `next_stored_batch` (`ScanNode`: after `compute_in_workers(Computed::whole)`, as
+  `read_in_chunks` asks, `ParScan::take_stored` says whether its decode does nothing to a
+  row but make it, `parscan::stores`), in batches of rows' bytes (`StoredBatch`,
+  `run_rows_stored`). A row that isn't of the table's columns (written before one was
+  added) is made with the missing values and encoded, there (`stored_row`).
+- The sort holds the bytes (`ExtSort::begin_stored` / `put_stored`, `extsort::Stored`): a
+  row as a run has it, its key packed into one number from the encoded key columns
+  (`fastsort::Packer::key_stored`: `Packer::key`'s number), its tuple counted in the same
+  walk that finds its columns (`storedrow::measure`: `workmem::minimal_tuple_len_of`'s
+  number; integers, floats, booleans, dates, times, timestamps, oids and texts from their
+  tags and lengths, a numeric from its stored scale and integer, `relsize::scaled_numeric_
+  digits`, a value of any other kind, a bpchar or a bytea, made alone and counted by the
+  values' own function, `workmem::data_len_from`). A run is the bytes written in key order
+  (`dump_held`, `dump_stored`); in memory the rows come out by their order, each made when
+  it is asked for (`Sorted::Stored`). Rows of one key that differ come in PostgreSQL's
+  sort's order, as ever (`fastsort::order_keys`; differ: in their held bytes).
+- A row whose key doesn't pack (a value of another class than its column's) ends it: the
+  rows held are made values and the sort goes on as it did (`put_made`, `unstore`).
+- `SortNode::sort_stored` asks before a sort is made, and only of a full sort (no bound).
+- Its own commit: `SortNode::next` is a test and a call, the sort itself in
+  `SortNode::first` (below).
+
+**Which sorts.** A Sort directly over an unfiltered sequential scan that reads every column
+of its table, by keys that are columns of fixed-width kinds packing into sixteen bytes
+with their markers (integers, floats, booleans, dates, times, timestamps), its tuple the
+table's row. Every other sort is as it was:
+- a bounded sort (LIMIT), an incremental sort, a sort of one column (the datum sort), one
+  whose tuple the node above lays out (a window's, a grouping's);
+- keys that don't pack: a text or numeric key, a computed key, more than sixteen bytes;
+- rows the sort would hold narrowed (four columns or more unread, `Narrow`), and any
+  unread column at all: a row made for its reader has those NULL, a stored one has them;
+- a filtered scan, an index scan, a scan under EXPLAIN ANALYZE (it makes no chunks: the
+  Sort Method and kB it prints are the sort of values', the same numbers);
+- a table that may hold values out of line or compressed and has a column of strings: its
+  reads are made a row at a time on the statement's own thread (`sizing::reads_tracked`),
+  so its scan declines before any of this. **A wide table with long strings doesn't
+  qualify.** `stored_row` puts out-of-line values back all the same, as every reader of a
+  chunk's rows does: no statement reaches it with one today, and a unit test does.
+
+**What had to stay as it was, each found by a cell off this path and placed by an exact
+count** (Intel PT, `bench/ptcell.sh`; BENCH has the numbers). Sampled profiles couldn't
+place any of them (±50 M a symbol against 3 M to 24 M).
+- `Sorted::next`, which hands up each sorted row, must stay inlined: the new variant's work
+  is `StoredOut::next`, out of line (it had cost every sort 48 instructions a row).
+- `Packer::key` keeps the callers it had: the fallback packs a made row's key from its
+  encoded bytes (a second caller changed how a merge's heap had it inlined: +0.3% to
+  +0.4% on sorts through runs).
+- `ExtSort::dump` is origin's, byte for byte, with origin's callers: stored rows reach a
+  run by `dump_held`. With their case in it, or called from it, `dump` was compiled with a
+  call to memchr where it sorts a run of strings, inlined before: 24.8 instructions a row
+  of a one-column text sort through runs. Making `dump` its old size didn't bring the
+  inlining back; giving it back its callers did.
+- `storedrow::measure` is always inline (two callers: 40 instructions a three-column row
+  as a function of its own).
+- `SortNode::next`: every row a sort hands up went through the function the whole sort
+  lives in, about 25 instructions a call before `next_out`, 28 with this round's one more
+  way to read the input. The last commit makes it a test and a call (9), the body,
+  unchanged, `SortNode::first`: 16 instructions off every row of every sort (an int sort
+  of 1M rows -0.72%), which is why the sorts off this path read under level, not at it.
+
+**Reviews.** Agent 352 and agent 356 read the scan's lines (`exec/scan.rs`, `exec/
+parscan.rs`): 352's fix, the skipped rows counted at a chunk's end as `next_flat` counts
+them; 356's, rows taken as stored only when `need` is None or all true and as long as the
+table's columns (a column block's made row has NULL where the mask says), and the final
+diff again. Agent 360 read `SortNode`'s lines, both times. Agent 351 read the sort's
+(`extsort.rs`, `fastsort.rs`, `storedrow.rs`): `put_stored`'s two sizes against `sizes()`
+and `measure` against `minimal_tuple_len_of`, arm by arm.
+
+**Tests.**
+- `storedrow::tests` (unit): `a_stored_rows_length_is_its_values` (`measure` against
+  `minimal_tuple_len_of` over every kind taken, rows of 1 to 21 columns, NULLs, masks,
+  numerics NaN / zero / of 29 digits, bpchars padded, byteas); `a_stored_rows_key_is_its_
+  values` (`key_stored` against `Packer::key`: every key type, both directions, NULLS
+  FIRST and LAST, one key and two); `the_walk_refuses_other_rows`; `a_sort_of_stored_rows_
+  is_the_sort_of_their_values` (the same method, kB and row order as the sort fed values,
+  in memory and through runs, with numerics, and when a row's key doesn't pack half way).
+- `parscan::tests::storedrow_out_of_line_values_are_put_back`: a stored row with a pointer
+  made by hand; the bytes handed on decode to its values, the value fetched once.
+- `parscan::tests::storedrow_scans_hand_on_whole_rows_only`: the scan's own rule
+  (`stores`): a column unread, a mask of fewer columns than the table's, a projection, a
+  filter, a key asked for each turn it away.
+- `parallel_scan::a_sort_holds_its_scans_rows_as_stored`: ten sorts at work_mem 64kB, 1MB
+  and 1GB held so (`STORED_SORTS`, `STORED_ROWS`) and equal to the sort of rows made one at
+  a time; the sorts that aren't held so; a column added (the shorter rows made,
+  `STORED_MADE`) and dropped; numerics; a table with values out of line (not held so).
+  The table is loaded by four statements with flushes between, for storage format 5.
+  And, in a commit after this section's (found writing the hand-in: nothing above sorted
+  such a heap), a table whose small rows went into earlier pages' room, the rows of
+  `counts_over_displaced_rows_match_serial`: held as stored, its displaced rows put in
+  their places for the sort (`DisplacedFill`, `DISPLACED_ROWS`), 2,600 rows a key in the
+  order the sort of rows made one at a time has them, at 64kB and in memory. This is
+  where agent 356's bare count (`start_parallel`'s fills: a key is passed over only when
+  the snapshot sees its row) and this round's batches read the same sources. Green plain
+  and with ROLL_COLBLOCKS; no mutant was run against it.
+- Golden `a362_stored_sort`, from PostgreSQL 18.6: which row of one key comes first, in
+  memory and through runs at 64kB and 1MB, where each run's end follows every tuple's
+  counted length (strings on both sides of a one-byte header's 126 bytes, numerics, NULLs,
+  rows of two widths after ADD COLUMN, a dropped column).
+
+**Gate.** The checked quick-check green on the first four commits on origin `4ac15dc251` (509
+tests in 12 binaries, plain and with overflow checks; clippy with nothing new in the
+changed files; regress 51148/51150 with none newly differing; isolation 1647/1648; pg_dump
+14609). The one before it went red at clippy on six warnings of this round's own (a field
+only the tests read, a counted loop over a slice in `measure`, three `% n == 0` in test
+code, a boxed `self`): fixed in the code commit, which is why the confirming pair below is
+of the tip as it is. The whole `parallel_scan` binary again in a store that writes column
+blocks (ROLL_COLBLOCKS, storage format 5): 29 passed.
+After that gate: the fifth commit (tests only), and the five replayed onto each origin
+since, the last `d34066d91b`, which it is handed in on. What landed between in these
+files: `exec/scan.rs` (a scan's keys at its first read and a dense bitmap scan's review,
+agents 352 and 356; a bare count's displaced rows, agent 356, with `exec/parscan.rs` and
+`tests/parallel_scan.rs`; a bpchar column's end, agent 352; an extension AM's begin in
+`ScanNode::next_stored`, agent 360) and `exec/nodes.rs` (agent 361's sorted UNION, in
+`SetOpNode`). Every replay merged without a conflict, none of it in a line of this round's.
+On the tip as handed in: it compiles; clippy as the quick-check runs it, none new in the
+changed files against the train's record of `d34066d91b`; the six unit tests; the whole
+`parallel_scan` binary, plain and with ROLL_COLBLOCKS (30 passed each); and a short pair
+(below). **Not run again on it:** the quick-check's regress, isolation and pg_dump, the
+golden (it passed on the first replay), TPC-H's 22.
+
+**Mutants.** Twenty-one, each a commit on the gated tip (`mkmutants40.sh`), run against the
+tests that should see it; a kill is a named test failing in the mutant's log, and none
+failed to build.
+- Sixteen killed at once. By `storedrow`'s unit tests: a NaN packed as its bits, the NULL
+  bitmap left out of a tuple's length, an int8 not aligned, a masked column counted, a
+  bpchar counted as text, a numeric's digits counted a byte each, a tape record four bytes
+  short, the memory a row takes not rounded up (the golden fails for that one too), the
+  rows held dropped when the sort goes back to values. By `parscan`'s: a row's out-of-line
+  values not put back. By `parallel_scan::a_sort_holds_its_scans_rows_as_stored`: an int8
+  key packed unsigned, DESC not applied, a NULL key always packed last, a run written in
+  the order its rows came, rows of one key left as they came, a row written before a
+  column was added handed on as it lies.
+- Three passed and showed a gap in a unit test, closed in the fifth commit, and fail it
+  now: an int4 key packed unsigned (the keys were of the values' own width, where a sign
+  extended or not is the same bits: values under a wider key now); a string of 127 bytes
+  given a one-byte header (the strings were of even lengths: 126, 127 and 128 now); a row
+  of another count of columns taken (every such row of the test was refused by its bytes
+  anyway: a row whose count is wrong while its bytes fit now).
+- The scan's rule that it reads every column, removed (`parscan::stores`): passed, because
+  the test's statement with a column unread never reached the rule. A unit test of the
+  rule fails it now (`storedrow_scans_hand_on_whole_rows_only`: "a column unread"). A
+  second statement added for it, sorted by a column it doesn't give out, does not: with
+  the rule gone neither statement is held as stored, so something ahead of the rule turns
+  both away. Not traced (Left, 11).
+- The Sort's own rule for rows it would hold narrowed, removed (`SortNode::sort_stored`):
+  passes, and no test can fail it. It is an early return, not a second guard: a narrowed
+  sort leaves four columns or more unread, so its scan's mask is partial and `stores`
+  turns the scan away; the scans that drop their mask (a row mark, a sample, an index's
+  order, EXPLAIN ANALYZE) read no chunks at all. The early return saves making a sort and
+  asking the scan. What pins the behaviour is the scan's side:
+  `storedrow_scans_hand_on_whole_rows_only`.
+- A tape record four bytes short passes the golden (EXPLAIN's Disk isn't in it, and the
+  rows come back the same): the unit test's kB sees it.
+
+**Measured** (BENCH; b68 = origin `499c690250`, n71 = the change on it; 1M rows, workers
+off, M instructions, each arm twice). Two int keys with an OFFSET: 3,610 -> 2,397 at
+work_mem 4MB (-33.6%), 2,683 -> 2,178 in memory (-18.8%); against 18.6 -0.5% and +5.7%
+(they were +50% and +30%). Every row returned: -27.4% and -14.5%, a fifth under 18.6.
+One int key: -27.9% and -4.1%. Twelve columns read whole: 10,060 -> 7,052 (-29.9%), -40.9%
+at 8MB, -5.3% in memory. Off this path: two of twelve columns read -0.5% to -0.7%, a text
+key -0.3% to -0.5%, the window statement -0.5% to -0.7%; the sort set's int sort -0.72%,
+its text sort through runs -0.49%, `count(DISTINCT b)` -0.09%, groupings and the join
+within 0.03%. Peak memory level (694 and 695 MB, 678 and 711).
+The gated tip against its own origin (`4ac15dc251`; b72, n72), a short pair: the int sort
+-0.72% and the text sort -0.49% again; two int keys 3,614 -> 2,412 at 4MB (-33.3%) and
+2,687 -> 2,191 in memory (-18.5%), a third of a point less than the measured build's (the
+loop in `measure` is an iterator over the types since clippy asked; not traced further);
+TPC-H's 22 65.099 -> 65.103, 65.106 -> 65.101, 65.089 -> 65.092 G (+0.01%, -0.01%,
++0.00%), every hash equal, q13 at its two levels by server start in both arms (3.498 to
+3.521), nothing else past 0.11%.
+The tip as handed in against its origin (`d34066d91b`; b73, n73), the same short pair
+without the 22: the int sort -0.72%, the text sort -0.50%, two int keys -33.25% at 4MB and
+-18.47% in memory. And agent 361's sorted UNION, landed between the two origins, which
+reads its arms' Sorts through `Sorted::next` from a place of its own: one column +0.03% in
+memory and +0.00% at 4MB, two columns +0.02% in memory and +0.07% at 4MB (alone in a fresh
+server, four times an arm; after three other cells in its server that one spread 0.6% to
+0.9% within either arm and read +0.35% between their means).
+
+**Left.**
+1. One int key in memory: 2,102 M against 18.6's 1,404 (+50%) after this round; through
+   runs +9% to +10%. Not profiled.
+2. A text key: 6,906 / 5,336 / 3,760 M at 4MB / 8MB / in memory against 18.6's 4,143 /
+   3,306 / 3,303 (+67%, +61%, +14%), untouched here: text keys don't pack, and the scan's
+   rows come as values. The bytes route would need a key that compares strings in place.
+3. A row skipped by an OFFSET is still made: the last 5% to 6% of the in-memory cells
+   against 18.6. A `skip(n)` from the Limit to the Sort would pass them over undecoded;
+   PostgreSQL fetches each skipped tuple too, so it would be past parity.
+4. The merge passes still make each row to move it (the intermediate pass 1,045 M a
+   million tuples against PostgreSQL's 773 to 784; approved, after the next item): with
+   rows held as bytes and `key_stored`, the pass can copy a run's bytes and pack its key
+   from them. The 40-byte cell at 4MB is +8.3% over 18.6 for it.
+5. Numerics in the sort's row store (the coordinator's next item, 2026-12-15; agent 361's
+   control: a sort of 1M numerics peaks at 191.5 MB against 18.6's 37): a design note
+   first. A sort on this round's path already holds a numeric as its stored bytes; a
+   one-column sort and a numeric key don't take it.
+6. The twelve-column table is still 2.2 times 18.6 in memory (4,553 against 2,095): twelve
+   values made a row at hand-up.
+7. Sorts whose rows are held narrowed, and tables with a column unread: the bytes route
+   keeps whole rows. Where to draw that line wasn't measured.
+8. Tables that may hold values out of line (`reads_tracked`): not this path at all. And a
+   column stored out of line is counted in a sort's tuple at its full length where
+   PostgreSQL holds the 18-byte pointer (agent 351's note; origin's behaviour, not this
+   round's).
+9. Seen in the binaries and left, nothing measuring it: `Packer::of` is a function of its
+   own (two more callers; once a merge), `workmem::OrderLen::track` is 1 kB smaller
+   (something no longer inlined in it; the join cell and the 22 are level).
+10. From round 44's Left: the pass's second read (drafted, agent 352 read it); `key_hash`'s
+   memcpy tail (drafted, agent 351 checked it); an aggregate's constant ORDER BY key in the
+   Sort's tuple. `DisplacedFill`'s counting path is agent 356's (the coordinator,
+   2026-12-14).
+11. No statement in the tests reaches the scan's unread-column rule (`parscan::stores`);
+   its unit test is all that holds it. Both statements of `a_sort_holds_its_scans_rows_as_
+   stored` that leave a column unread stay sorts of values without the rule, turned away
+   before it: by what wasn't traced. A guess, untested: a Sort of a column list reads a
+   projection's rows, and the rule is reached by a Sort whose reader isn't a projection (a
+   merge join's, over a table it reads two of three columns of).
 
 ## Sorts and groupings, round 44: the ranking pass ranks a batch's rows under one hold of the lock (`cand/a362-37`, agent 362)
 

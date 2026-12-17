@@ -559,6 +559,56 @@ fn open_foreign(s: &ScanPlan, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<Bo
     Err(cat.fdw_routine_error(&s.table).unwrap_or_else(|| crate::error::internal("foreign table without a wrapper")))
 }
 
+/// Whether evaluating key `e` can be seen apart from its value and its error: it runs a
+/// sub-select (an InitPlan, whose scans are counted and SIRead-locked), a volatile function or
+/// a user's (a notice). PostgreSQL evaluates run-time keys at the scan's first fetch only
+/// (ExecIndexScan's ExecReScan), so a scan never fetched runs none: `deferred_keys`.
+fn key_runs(e: &Expr) -> bool {
+    let mut v = false;
+    e.walk(&mut |x| match x {
+        Expr::Subquery(_) => v = true,
+        Expr::Call(d, ..) if d.volatility == 'v' || d.oid >= 16384 => v = true,
+        // (A cast to a domain runs its CHECK constraints, which can call a function: user code
+        // without a call node in the key, agent 356's review.)
+        Expr::CoerceToDomain(_, d) if domain_runs(d) => v = true,
+        _ => {}
+    });
+    v
+}
+
+/// Whether casting to domain `d` runs something (`key_runs`): one of its CHECK constraints
+/// (its base domain's too) does.
+fn domain_runs(d: &crate::sql::expr::DomainCoerce) -> bool {
+    d.checks.iter().any(|(_, e)| key_runs(e)) || d.base.as_deref().is_some_and(domain_runs)
+}
+
+/// Whether one of `b`'s keys runs something (`key_runs`).
+fn bounds_run(b: &IndexBounds) -> bool {
+    b.eq.iter()
+        .chain(b.any.iter())
+        .chain(b.lower.iter().map(|(e, _)| e))
+        .chain(b.upper.iter().map(|(e, _)| e))
+        .any(key_runs)
+        || b.skip.as_ref().is_some_and(|sk| bounds_run(&sk.bounds))
+}
+
+/// Whether one of a bitmap's index scans has a key that runs something (`key_runs`).
+fn bitmap_runs(q: &BitmapQual) -> bool {
+    match q {
+        BitmapQual::Index { bounds, .. } => bounds_run(bounds),
+        BitmapQual::And(list) | BitmapQual::Or(list) => list.iter().any(bitmap_runs),
+    }
+}
+
+/// A btree or hash index scan with a key that runs something (`key_runs`): opened unbound,
+/// its keys evaluated and its ranges decided as it begins (`ScanNode::bind_keys`), and none of
+/// the decisions its keys' values feed taken at open (the point probe, `bind_scan`'s).
+fn deferred_keys(s: &ScanPlan) -> bool {
+    s.current_of.is_none()
+        && matches!(s.access, Access::Index { .. })
+        && s.index.as_ref().is_some_and(|(ix, b)| matches!(ix.method.as_str(), "btree" | "hash") && bounds_run(b))
+}
+
 /// The key ranges scan `s` reads, its keys evaluated (WHERE CURRENT OF: its cursor's row).
 fn open_ranges(s: &ScanPlan, ctx: &ExecCtx) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     Ok(match (&s.current_of, &s.index) {
@@ -646,14 +696,16 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
     }
     // (A key that fails to evaluate (a run-time key's sub-select, WHERE CURRENT OF's cursor)
     // fails the scan as it begins: `FailOnRead`.)
-    let ranges = match open_ranges(s, ctx) {
+    // (A key that runs something: not evaluated now, `deferred_keys`.)
+    let deferred = deferred_keys(s);
+    let ranges = match if deferred { Ok(Vec::new()) } else { open_ranges(s, ctx) } {
         Ok(r) => r,
         Err(e) => return Ok(Box::new(FailOnRead(Some(e)))),
     };
     // (EXPLAIN ANALYZE's index searches are counted as the scan begins: `ScanNode::begin`,
     // `Run`.)
     let searches = match (&s.index, &s.current_of) {
-        (Some((ix, b)), None) => super::skipcount::count(&s.table, ix, b, &ranges, ctx),
+        (Some((ix, b)), None) if !deferred => super::skipcount::count(&s.table, ix, b, &ranges, ctx),
         _ => 0,
     };
     // A bitmap heap scan: the rows the bitmap selects, in heap order. A TID scan: the rows
@@ -667,7 +719,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             bitmap_at_init(&s.table, q, ctx)?;
             // (An error deciding (a bound's, a read's, a cancel) is the scan's at its first read,
             // `FailOnRead`, as the bitmap's index scans would raise it as it begins: not run again.)
-            match dense_bitmap_scan(s, q, raw_need, ctx) {
+            // (Not when a key runs something: its index scans evaluate it as they begin.)
+            match if bitmap_runs(q) { Ok(None) } else { dense_bitmap_scan(s, q, raw_need, ctx) } {
                 Ok(Some(node)) => return Ok(node),
                 Ok(None) => {}
                 Err(e) => return Ok(Box::new(FailOnRead(Some(e)))),
@@ -1014,7 +1067,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
         let mut fwd = s.clone();
         fwd.reverse = false;
         fwd.limit = None;
-        let inner = open_scan_as(&fwd, None, s as *const ScanPlan as usize, ranges, None, None, ctx)?;
+        let inner = open_scan_as(&fwd, None, s as *const ScanPlan as usize, ranges, None, None, deferred, ctx)?;
         // A GiST circle or polygon distance is lossy (rechecked on the heap row), which an
         // index-only scan can't do.
         let lossy_ios = matches!(s.access, Access::Index { only: true, .. })
@@ -1045,7 +1098,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
         let mut fwd = s.clone();
         fwd.reverse = false;
         fwd.limit = None;
-        let inner = open_scan_as(&fwd, None, s as *const ScanPlan as usize, ranges, need, None, ctx)?;
+        let inner = open_scan_as(&fwd, None, s as *const ScanPlan as usize, ranges, need, None, deferred, ctx)?;
         return Ok(Box::new(Backward {
             inner: Some(inner),
             rows: Vec::new(),
@@ -1055,7 +1108,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetches: None,
         }));
     }
-    open_scan_as(s, shared, s as *const ScanPlan as usize, ranges, need, above, ctx)
+    open_scan_as(s, shared, s as *const ScanPlan as usize, ranges, need, above, deferred, ctx)
 }
 
 /// A scan over `ranges`, counted (EXPLAIN ANALYZE) as the scan `key`.
@@ -1066,6 +1119,8 @@ fn open_scan_as(
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     need: Option<Rc<[bool]>>,
     above: Option<Rc<[bool]>>,
+    // (`deferred_keys`, decided once by `open_scan`.)
+    deferred: bool,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
     // (A partial index's implied conjuncts left out: the node owns that plan.)
@@ -1096,7 +1151,13 @@ fn open_scan_as(
         .is_some_and(|(ix, _)| !matches!(ix.method.as_str(), "btree" | "hash"));
     let tid_order =
         !clustered && only.is_none() && (s.index.is_none() || secondary || heap_read);
-    let Bound { ranges, kills, ios_entries, skip, stat, mut begin } = bind_scan(s, ranges, only.is_some(), rev, None, ctx)?;
+    // (Keys that run something: bound as it begins, `ScanNode::bind_keys`.)
+    let deferred = deferred && only.is_none();
+    let Bound { ranges, kills, ios_entries, skip, stat, mut begin } = if deferred {
+        Bound { ranges, kills: None, ios_entries: None, skip: None, stat: StatTarget::Off, begin: Begin { only: false, prune: false, ios: false, bind: true } }
+    } else {
+        bind_scan(s, ranges, only.is_some(), rev, None, ctx)?
+    };
     // (Its pages pruned as it begins, as a sequential scan's are.)
     begin.prune = clustered && only.is_none() && s.index.is_none() && s.sample.is_none();
     let ios = matches!(s.access, Access::Index { only: true, .. }) && ctx.instrumented();
@@ -1361,6 +1422,8 @@ struct Begin {
     only: bool,
     prune: bool,
     ios: bool,
+    /// Its keys not evaluated yet (`deferred_keys`): bound as it begins, `ScanNode::bind_keys`.
+    bind: bool,
 }
 
 /// Proof that a scan has begun (`ScanNode::begin`): its ranges' bounds are read with it only.
@@ -1516,7 +1579,7 @@ fn bind_scan(
             None => StatTarget::Seq(s.table.oid),
         }
     };
-    Ok(Bound { ranges, kills, ios_entries, skip, stat, begin: Begin { only, prune: false, ios: ios_begin } })
+    Ok(Bound { ranges, kills, ios_entries, skip, stat, begin: Begin { only, prune: false, ios: ios_begin, bind: false } })
 }
 
 /// An index or bitmap heap scan fetched row `key` (stored as `bytes`): PredicateLockTID on
@@ -1946,10 +2009,12 @@ fn bitmap_at_init(t: &Arc<Table>, q: &BitmapQual, ctx: &ExecCtx) -> Result<()> {
             if index.id != 0 && locked_at_init(index) && predicate_locked(t, ctx) {
                 // (Its keys evaluated at the first fetch: one that fails to here locks the whole
                 // index, as the relation lock does, its error raised as the scan begins.)
-                let ranges = ranges(t, index, bounds, ctx).unwrap_or_else(|_| {
+                // (A key that runs something isn't evaluated now: the whole index, `key_runs`.)
+                let whole = || {
                     let p = index_prefix(t.oid, index.id);
                     vec![(p.clone(), prefix_end(&p))]
-                });
+                };
+                let ranges = if bounds_run(bounds) { whole() } else { ranges(t, index, bounds, ctx).unwrap_or_else(|_| whole()) };
                 ssi_bitmap_index(t, index, bounds, quals, &ranges, ctx)?;
             }
             if counted_at_init(index, quals) && super::pgstat::scan_counts(ctx) {
@@ -2417,6 +2482,12 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
     Ok(Some(Arc::new(set.ready())))
 }
 
+thread_local! {
+    /// Index scans this thread started with parallel workers (`start_parallel_index`), for tests:
+    /// per thread, so tests running alongside don't add to it.
+    pub static PAR_INDEX_WORKERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Bitmap heap scans read as dense scans (`dense_bitmap_scan`), for tests.
 pub static DENSE_BITMAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2607,7 +2678,7 @@ fn dense_bitmap_scan(
         above: None,
         plan: super::planref::PlanRef::Own(Box::new(plan)),
         // (Begun at its first read, its counts then: `only`, nothing else of a scan's.)
-        phase: Phase::Bound { ranges: vec![(p.clone(), prefix_end(&p))], begin: Begin { only: true, prune: false, ios: false } },
+        phase: Phase::Bound { ranges: vec![(p.clone(), prefix_end(&p))], begin: Begin { only: true, prune: false, ios: false, bind: false } },
         cur_range: 0,
         iter: None,
         rb: Default::default(),
@@ -4002,9 +4073,19 @@ impl ScanNode {
             }
         }
         if let Phase::Bound { .. } = self.phase {
-            let Phase::Bound { ranges, begin } = std::mem::replace(&mut self.phase, Phase::Begun(Vec::new())) else {
+            let Phase::Bound { mut ranges, mut begin } = std::mem::replace(&mut self.phase, Phase::Begun(Vec::new())) else {
                 unreachable!()
             };
+            if begin.bind {
+                match self.bind_keys(ctx) {
+                    Ok((r, b)) => (ranges, begin) = (r, b),
+                    // (Failed, it stays unbound: the statement ends with the error anyway.)
+                    Err(e) => {
+                        self.phase = Phase::Bound { ranges, begin };
+                        return Err(e);
+                    }
+                }
+            }
             // (Failed, it stays to begin: the statement ends with the error anyway.)
             if let Err(e) = begin_scan(&self.plan, &ranges, begin, ctx) {
                 self.phase = Phase::Bound { ranges, begin };
@@ -4037,6 +4118,49 @@ impl ScanNode {
             self.phase = Phase::Begun(ranges);
         }
         Ok(Begun(()))
+    }
+
+    /// An extension AM's scan begun at its first fetch, in PostgreSQL's order: ExecIndexScan's
+    /// ExecReScan evaluates its ORDER BY arguments; IndexNext's index_beginscan SIRead-locks
+    /// the index; amrescan; amgettuple's first call counts the scan and its search
+    /// (hnswgettuple, ivfflatgettuple), then checks the query (`AmScan::next`). Cold and out of
+    /// line: `next_stored`, which calls it, is every scan's.
+    #[cold]
+    #[inline(never)]
+    fn begin_am(&mut self, ctx: &ExecCtx) -> Result<()> {
+        let Some(am) = &mut self.am else { return Ok(()) };
+        let Some(p) = am.take_pending() else { return Ok(()) };
+        let orderbys = p.orderbys(ctx)?;
+        if let Some((ix, ranges)) = am.lock.take() {
+            let me = ctx.txn.borrow().id;
+            ctx.txn.borrow_mut().predicate_lock(ix, None);
+            ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+        }
+        let searches = p.searches;
+        am.begin(p, &self.plan.table, &orderbys, ctx)?;
+        if let StatTarget::Index(ix) = self.stat {
+            super::pgstat::count_index_scan(ctx, ix);
+        }
+        ctx.searched(self.key, searches);
+        Ok(())
+    }
+
+    /// A scan whose keys run something (`deferred_keys`), bound as it begins: its keys
+    /// evaluated and what they decide made now (`bind_scan`: its kills, an index-only scan's
+    /// entries, a skip scan, its statistics), as ExecIndexScan's first ExecReScan evaluates
+    /// run-time keys.
+    #[cold]
+    #[inline(never)]
+    fn bind_keys(&mut self, ctx: &ExecCtx) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Begin)> {
+        let s: &ScanPlan = &self.plan;
+        let Some((ix, b)) = &s.index else { return Err(crate::error::internal("a scan bound without its index")) };
+        let r = ranges(&s.table, ix, b, ctx)?;
+        let bound = bind_scan(s, r, false, s.reverse, None, ctx)?;
+        self.kills = bound.kills;
+        self.ios_entries = bound.ios_entries;
+        self.skip = bound.skip;
+        self.stat = bound.stat;
+        Ok((bound.ranges, bound.begin))
     }
 
     /// `Node::rescan` (ExecReScanIndexScan): a btree or hash index scan's ranges bound again
@@ -5019,24 +5143,11 @@ impl ScanNode {
     /// Next (data key, stored row bytes) in storage order.
     fn next_stored(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<u8>, bytes::Bytes)>> {
         if let Some(am) = &mut self.am {
-            // (It begins at its first fetch, in PostgreSQL's order: ExecIndexScan's ExecReScan
-            // evaluates its ORDER BY arguments; IndexNext's index_beginscan SIRead-locks the
-            // index; amrescan; amgettuple's first call counts the scan and its search
-            // (hnswgettuple, ivfflatgettuple), then checks the query, `AmScan::next`.)
-            if let Some(p) = am.take_pending() {
-                let orderbys = p.orderbys(ctx)?;
-                if let Some((ix, ranges)) = am.lock.take() {
-                    let me = ctx.txn.borrow().id;
-                    ctx.txn.borrow_mut().predicate_lock(ix, None);
-                    ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
-                }
-                let searches = p.searches;
-                am.begin(p, &self.plan.table, &orderbys, ctx)?;
-                if let StatTarget::Index(ix) = self.stat {
-                    super::pgstat::count_index_scan(ctx, ix);
-                }
-                ctx.searched(self.key, searches);
+            // (It begins at its first fetch: `begin_am`, out of this hot function.)
+            if am.is_pending() {
+                self.begin_am(ctx)?;
             }
+            let Some(am) = &mut self.am else { unreachable!() };
             loop {
                 while let Some((check, k, row)) = am.pending.pop_front() {
                     let Some(row) = row else { continue };
@@ -6606,6 +6717,11 @@ impl ScanNode {
         if self.plan.with_key {
             return Ok(None);
         }
+        // (A scan whose keys run something binds them now, at its first read, so the decisions
+        // below read its ranges: `deferred_keys`; agent 356's review.)
+        if self.unbound() {
+            self.begin(ctx)?;
+        }
         if self.secondary {
             return self.start_parallel_index(spec, stages, ctx);
         }
@@ -7130,8 +7246,16 @@ impl ScanNode {
         };
         if par.is_some() {
             self.ios_vis = vis.map(|(counts, _)| counts);
+            if !serial {
+                PAR_INDEX_WORKERS.with(|c| c.set(c.get() + 1));
+            }
         }
         Ok(par)
+    }
+
+    /// Whether its keys aren't bound yet (`deferred_keys`, `Begin::bind`).
+    fn unbound(&self) -> bool {
+        matches!(&self.phase, Phase::Bound { begin, .. } if begin.bind)
     }
 }
 
@@ -7858,6 +7982,38 @@ impl Node for ScanNode {
         self.par.as_ref().is_some_and(|p| p.flat()) && self.plan.filter.is_none() && self.plan.limit.is_none()
     }
 
+    /// (A sequential scan that reads its chunks on this thread for a reader of every row,
+    /// `Computed::whole`, hands them on as they are stored: `ParScan::take_stored`.)
+    fn stored_rows(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        if self.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?.is_none() {
+            return Ok(false);
+        }
+        Ok(self.plan.filter.is_none() && self.plan.limit.is_none() && self.par.as_mut().is_some_and(|p| p.take_stored()))
+    }
+
+    /// (A batch counted where `next_par` counts its rows, the scan's end as `next_flat`'s.)
+    fn next_stored_batch(&mut self, ctx: &ExecCtx) -> Result<Option<super::StoredBatch>> {
+        ctx.check()?;
+        let Some(par) = self.par.as_mut() else {
+            return Err(crate::error::internal("a scan without stored rows was asked for them"));
+        };
+        match par.next_stored()? {
+            Some((b, read)) => {
+                self.count_read(read as i64, ctx);
+                self.emitted += b.ends.len();
+                Ok(Some(b))
+            }
+            None => {
+                let n = par.trailing() as i64;
+                self.count_read(n, ctx);
+                self.count_ios_vis(ctx);
+                // (A modelled heap's pages, as the serial scan's end prunes them.)
+                self.prune_to(self.nblocks, ctx);
+                Ok(None)
+            }
+        }
+    }
+
     /// (A parallel scan's batch whole, counted where `next_par` counts its rows: the rows
     /// read once a batch, the scan's end as there.)
     fn next_flat(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<Value>, usize)>> {
@@ -8414,9 +8570,13 @@ impl ScanNode {
         self.count_row(ctx);
         let (_, tid, data) = split_header_tid(bytes)?;
         self.note_fetch(key, tid, ctx);
-        // (A filter the key range applies exactly holds: checked again in debug builds.)
+        // (A filter the key range applies exactly holds: checked again in debug builds, not one
+        // that runs something (`key_runs`: a domain's CHECK calling a function would run again
+        // a row; a debug check must have no effect of its own).)
         #[cfg(debug_assertions)]
-        if let Some(flt) = &self.plan.filter {
+        if let Some(flt) = &self.plan.filter
+            && !key_runs(flt)
+        {
             let whole = self.full_row(key, bytes, ctx)?;
             assert!(eval_bool(flt, &whole, ctx).unwrap_or(true), "a row outside its index range");
         }
@@ -8581,7 +8741,9 @@ impl ScanNode {
         self.note_fetch(key, dir.tid_of(d, row as usize), ctx);
         // (A filter the key range applies exactly holds: checked again in debug builds.)
         #[cfg(debug_assertions)]
-        if let Some(flt) = &self.plan.filter {
+        if let Some(flt) = &self.plan.filter
+            && !key_runs(flt)
+        {
             let mut bytes = Vec::new();
             blk.row_into(row, None, &mut bytes);
             let whole = self.full_row(key, &bytes, ctx)?;
@@ -8894,6 +9056,7 @@ impl ScanNode {
         #[cfg(debug_assertions)]
         if self.implied
             && let Some(f) = &self.plan.filter
+            && !key_runs(f)
         {
             let whole = if self.proj.is_some() { self.filter_row(key, bytes, f, ctx)? } else { row.clone() };
             assert!(eval_bool(f, &whole, ctx).unwrap_or(true), "a row outside its index range");
@@ -8917,7 +9080,7 @@ impl ScanNode {
             && let Some(implied) = implied_conjuncts(&self.plan)
         {
             let whole = self.filter_row(key, bytes, f, ctx)?;
-            for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(_, i)| i) {
+            for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(c, i)| i && !key_runs(c)) {
                 assert!(eval_bool(c, &whole, ctx).unwrap_or(true), "a row outside its index range");
             }
         }

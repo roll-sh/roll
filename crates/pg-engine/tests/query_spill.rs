@@ -1009,23 +1009,35 @@ fn set_operations_read_their_inputs_as_they_come() {
         "INSERT INTO so_b SELECT g, g % 50, (g % 650) + CASE g % 3 WHEN 0 THEN 0.000 WHEN 1 THEN 0.0 ELSE 0.00 END FROM generate_series(1, 6000) g",
         "ANALYZE so_a",
         "ANALYZE so_b",
+        "CREATE TYPE so_pair AS (a int, b int)",
+        "CREATE FUNCTION so_f() RETURNS SETOF int LANGUAGE sql AS 'SELECT k FROM so_b'",
+        "CREATE FUNCTION so_g() RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT k FROM so_b'",
         "SET max_parallel_workers_per_gather = 0",
     ] {
         q(&mut s, sql).unwrap();
     }
-    // (settings, the set operation, its rows.)
-    let cases: [(&[&str], &str, i64); 9] = [
-        (&[], "SELECT k FROM so_a INTERSECT SELECT k FROM so_b", 40),
-        (&[], "SELECT k FROM so_b EXCEPT SELECT k FROM so_a", 10),
-        (&[], "SELECT k FROM so_b EXCEPT ALL SELECT k FROM so_a", 1200),
-        (&[], "SELECT n FROM so_a INTERSECT SELECT n FROM so_b", 650),
-        (&["SET enable_hashagg = off"], "SELECT n FROM so_a INTERSECT SELECT n FROM so_b", 650),
-        (&["SET enable_hashagg = off"], "SELECT n FROM so_a EXCEPT SELECT n FROM so_b", 50),
-        (&["SET enable_hashagg = off", "SET work_mem = '64kB'"], "SELECT n FROM so_a INTERSECT ALL SELECT n FROM so_b", 4650),
-        (&["SET enable_hashagg = off", "SET work_mem = '64kB'"], "SELECT id FROM so_a INTERSECT SELECT id FROM so_b", 5000),
-        (&[], "SELECT n FROM so_a UNION SELECT n FROM so_b ORDER BY 1", 700),
+    // (settings, the set operation, its rows, the rows it may hold whole.)
+    let cases: [(&[&str], &str, i64, usize); 15] = [
+        (&[], "SELECT k FROM so_a INTERSECT SELECT k FROM so_b", 40, 1),
+        (&[], "SELECT k FROM so_b EXCEPT SELECT k FROM so_a", 10, 1),
+        (&[], "SELECT k FROM so_b EXCEPT ALL SELECT k FROM so_a", 1200, 1),
+        (&[], "SELECT n FROM so_a INTERSECT SELECT n FROM so_b", 650, 1),
+        (&["SET enable_hashagg = off"], "SELECT n FROM so_a INTERSECT SELECT n FROM so_b", 650, 1),
+        (&["SET enable_hashagg = off"], "SELECT n FROM so_a EXCEPT SELECT n FROM so_b", 50, 1),
+        (&["SET enable_hashagg = off", "SET work_mem = '64kB'"], "SELECT n FROM so_a INTERSECT ALL SELECT n FROM so_b", 4650, 1),
+        (&["SET enable_hashagg = off", "SET work_mem = '64kB'"], "SELECT id FROM so_a INTERSECT SELECT id FROM so_b", 5000, 1),
+        (&[], "SELECT n FROM so_a UNION SELECT n FROM so_b ORDER BY 1", 700, 1),
+        // (Composites: a hashed one holds neither input; a sorted one its first, the input it
+        // sorts, which `exec::collect` reads here: 5,000 or 6,000 rows, not both inputs' 11,000.)
+        (&[], "SELECT ROW(k, k % 3)::so_pair FROM so_a INTERSECT SELECT ROW(k, k % 3)::so_pair FROM so_b", 40, 1),
+        (&[], "SELECT ROW(k, id % 7)::so_pair FROM so_b EXCEPT ALL SELECT ROW(k, id % 7)::so_pair FROM so_a", 1200, 1),
+        (&["SET enable_hashagg = off"], "SELECT ROW(k, k % 3)::so_pair FROM so_a INTERSECT SELECT ROW(k, k % 3)::so_pair FROM so_b", 40, 6001),
+        (&["SET enable_hashagg = off"], "SELECT ROW(k, id % 7)::so_pair FROM so_b EXCEPT ALL SELECT ROW(k, id % 7)::so_pair FROM so_a", 1200, 6001),
+        // (A SQL function's rows are its call's to hold, 6,000 here; the table's aren't held.)
+        (&[], "SELECT k FROM so_a INTERSECT SELECT * FROM so_f()", 40, 6001),
+        (&[], "SELECT k FROM so_a INTERSECT SELECT * FROM so_g()", 40, 6001),
     ];
-    for (settings, sql, rows) in cases {
+    for (settings, sql, rows, may_hold) in cases {
         for set in settings {
             q(&mut s, set).unwrap();
         }
@@ -1033,8 +1045,8 @@ fn set_operations_read_their_inputs_as_they_come() {
         let got = int(&mut s, &format!("SELECT count(*) FROM ({sql}) s"));
         let held = pg_engine::exec::rows_collected_for_test() - at;
         assert_eq!(got, rows, "{settings:?} {sql}");
-        // (The statement's own row, at most: neither input's 5,000 or 6,000.)
-        assert!(held <= 1, "{held} rows held whole: {settings:?} {sql}");
+        // (The statement's own row, at most, where neither input's 5,000 or 6,000 may be held.)
+        assert!(held <= may_hold, "{held} rows held whole: {settings:?} {sql}");
         q(&mut s, "RESET enable_hashagg").unwrap();
         q(&mut s, "RESET work_mem").unwrap();
     }
