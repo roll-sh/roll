@@ -665,17 +665,71 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize,
     // header's numbers shortest (`shortest_varint`), a fixed-width value of its width
     // (`fixed_into`), a numeric's shortest parts (`num_parts`), a string's length shortest
     // (`str_body`), a NULL or boolean its tag alone (`cols::skip`'s), and a raw column's bytes as
-    // they are; so every row made back from the section is the row it was. Its directory is read
-    // back, and debug builds make every row back too (`made_back`): every test that writes a
+    // they are; so every row made back from the section is the row it was. Release builds check
+    // the section where a layout's mistake would show at its cheapest: its directory read back,
+    // every row's length as the section gives it (`lens_back`: a row's readers take its place in
+    // a block from them) and the rows of a sample made back (`sampled_back`: the first, every
+    // 64th, the last). Debug builds make every row back (`made_back`): every test that writes a
     // column block checks the encoder so. Making every block's rows back in release builds too
     // was about a third of the encoder, 2% of a TPC-H load (HANDOFF "Storage format 5: the
-    // encoder's round-trip check in debug builds").)
+    // encoder's round trip of every row in debug builds").)
     let Some(d) = ColDir::parse(out, vbase, out.len()) else { return false };
+    if !lens_back(&d, out, rows) || !sampled_back(&d, out, rows) {
+        return false;
+    }
     debug_assert!(made_back(&d, out, rows, whole), "a column block's rows made back unlike the rows encoded");
     if kc.is_some() && !d.keys_are(out, keys) {
         return false;
     }
     true
+}
+
+/// Whether section `d` (in `out`) gives every row of `rows` its length, and their sum as its
+/// `vlen`: each row's header and its columns' values' lengths as `rows_into` sizes them, no row
+/// made. `encode_in`'s release check, with `sampled_back`.
+#[cold]
+#[inline(never)]
+fn lens_back(d: &ColDir, out: &[u8], rows: &[&[u8]]) -> bool {
+    let n = rows.len();
+    if d.n as usize != n || d.vlen as usize != rows.iter().map(|r| r.len()).sum::<usize>() {
+        return false;
+    }
+    CHECK.with(|c| {
+        let (all, _, lens) = &mut *c.borrow_mut();
+        if all.len() < n {
+            all.extend(all.len() as u32..n as u32);
+        }
+        let hdr = 1 + varint_len(d.ncols as u64);
+        lens.clear();
+        lens.extend((0..n).map(|r| {
+            let tid = if d.tid { varint_len(d.tb.get(out, r)) + varint_len(d.to.get(out, r)) } else { 0 };
+            hdr + varint_len(d.xmin.get(out, r)) + tid
+        }));
+        for c in 0..d.ncols as usize {
+            d.col_lens(out, c, &all[..n], lens);
+        }
+        lens.iter().zip(rows).all(|(&l, r)| l == r.len())
+    })
+}
+
+/// Whether the rows of a sample of section `d` (in `out`), the first, every 64th and the last,
+/// made back are those rows of `rows`. `encode_in`'s release check, with `lens_back`.
+#[cold]
+#[inline(never)]
+fn sampled_back(d: &ColDir, out: &[u8], rows: &[&[u8]]) -> bool {
+    let n = rows.len();
+    let pick: smallvec::SmallVec<[u32; 8]> = (0..n).step_by(64).chain((n % 64 != 1).then_some(n - 1)).map(|r| r as u32).collect();
+    CHECK.with(|c| {
+        let (_, buf, ends) = &mut *c.borrow_mut();
+        buf.clear();
+        ends.clear();
+        d.rows_into(out, &pick, None, buf, ends);
+        let same = pick.iter().zip(&*ends).scan(0, |a, (&r, &e)| Some((r, std::mem::replace(a, e), e))).all(|(r, a, e)| buf[a..e] == *rows[r as usize]);
+        if buf.capacity() > CHECK_KEEP {
+            *buf = Vec::new();
+        }
+        same
+    })
 }
 
 /// Whether every row made back from the section `d` (in `out`) is the row it was (`rows`, one
@@ -1869,6 +1923,15 @@ mod tests {
                 assert!(!back(&with(make(&longer, &[3], &vals(i)))), "TID offset");
             }
             assert!(!back(&with(make(&hdr(i), &[0x83, 0x00], &vals(i)))), "column count tid {tid}");
+            // (A row of the other header among them, `[FE, 8, 3, 0, 1, int4]`: also the bytes of a
+            // row without a TID of three columns, NULL, false and an int4.)
+            if !tid {
+                let rs: Vec<Vec<u8>> = (0..8u8).map(|j| make(&hdr(j), &[3], &[vec![tag::NULL], vec![tag::FALSE], val(Value::Int4(j as i32))])).collect();
+                assert!(back(&rs));
+                let mut mixed = rs.clone();
+                mixed[3] = [vec![ROW_HEADER_TID, 8, 3, 0, 1], val(Value::Int4(9))].concat();
+                assert!(!back(&mixed), "rows with and without TIDs");
+            }
             // (A string's length in two bytes; a numeric's unscaled value in two.)
             let mut vs = vals(i);
             vs[1] = vec![tag::TEXT, 0x82, 0x00, b't', b'3'];
