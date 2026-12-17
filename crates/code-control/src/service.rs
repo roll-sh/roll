@@ -866,6 +866,8 @@ impl Code {
 
     pub(crate) fn emit_change(&self, c: &Change) {
         self.emit(&c.repo_id, "change", serde_json::to_value(c).unwrap_or_default());
+        // What it waits for may have come (a check, a review, a push): auto-land tries again.
+        self.kick_auto_land(c);
     }
 
     /// [`Code::emit_change`] for a change whose state change promised the event (see
