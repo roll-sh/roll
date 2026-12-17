@@ -3954,10 +3954,13 @@ fn rows_of(vals: Vec<Value>, width: usize, over: u32) -> Vec<Item> {
     out
 }
 
-/// Whether `run_rows_in::<true>` takes a scan's rows: a filter with nothing computed over the
-/// row, its rows filtered in place (`run_rows`' `in_place`, no bounded sort).
+/// Whether `run_rows_in::<true>` takes a scan's rows: a filter, no bounded sort, nothing read
+/// from the stored bytes. The rows the batch filter passed are decoded from the blocks' columns,
+/// filtered in place where nothing is computed over the row (`run_rows`' `in_place`), else
+/// with the computed values made over them as over a made row's (TPC-H q16's part, under its
+/// hash build: rows made whole, then decoded again, +0.36% against format 4).
 fn cols_passed_fit(d: &Decode) -> bool {
-    d.filter.is_some() && d.ios.is_none() && d.extra.is_empty() && d.topk.is_none() && d.need_raw.is_none() && d.raw.is_empty()
+    d.filter.is_some() && d.ios.is_none() && d.topk.is_none() && d.need_raw.is_none() && d.raw.is_empty()
 }
 
 /// `run_rows_in::<true>` (format 5's instance, out of `run_rows`' way).
@@ -4107,6 +4110,22 @@ fn run_rows_in<'d, const C: bool>(
                         match made {
                             Ok(Some(r)) => r,
                             Ok(None) => continue,
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    // (Computed values over a row of a column block the batch filter passed: the row
+                    // decoded from the block, the values made below. A parallel scan's decode
+                    // leaves no column late, so every column a value reads is there.)
+                    _ if C && let Some((blk, row)) = colrow.take() => {
+                        let mut r = Vec::new();
+                        match d.row_cols(key, &blk, row, &mut r, &mut cbuf, d.late.as_deref()) {
+                            Ok(()) => {
+                                PASSED_COL_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                (r, true)
+                            }
                             Err(e) => {
                                 err = Some(e);
                                 break;

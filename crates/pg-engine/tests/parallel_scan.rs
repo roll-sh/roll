@@ -2987,6 +2987,47 @@ fn bitmap_rechecks_over_column_blocks_inner() {
 }
 
 #[test]
+fn passed_rows_with_computed_values_match_serial() {
+    on_session_thread(passed_rows_with_computed_values_inner);
+}
+
+/// TPC-H q16's shape: a filtered scan of a table in its store's last level under a hash build, its
+/// rows carrying a value computed after their columns from the second run on. With the switch on,
+/// the rows the batch filter passed are decoded from their column blocks (`parscan::
+/// cols_passed_fit`, `PASSED_COL_ROWS`), not made whole first: every run the serial path's rows.
+fn passed_rows_with_computed_values_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE pa (id int PRIMARY KEY, brand text, typ text, size int, pad text); \
+         INSERT INTO pa SELECT i, 'B' || (i % 25), 'T' || (i % 150) || ' X', i % 50, repeat('p', 60) FROM generate_series(1, 60000) i; \
+         CREATE TABLE ps (pk int, sk int, pad text); \
+         INSERT INTO ps SELECT (i % 60000) + 1, i % 1000, repeat('q', 30) FROM generate_series(1, 240000) i; \
+         ANALYZE pa; ANALYZE ps",
+    )
+    .unwrap();
+    last_level_only(&s);
+    let q = "SELECT p.brand, p.typ, p.size, count(DISTINCT ps.sk) FROM ps JOIN pa p ON p.id = ps.pk \
+             WHERE p.brand <> 'B5' AND p.typ NOT LIKE 'T1%' AND p.size IN (1, 3, 5, 7, 9) \
+             GROUP BY 1, 2, 3 ORDER BY 4 DESC, 1, 2, 3";
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial = out(&mut s, q);
+    assert!(serial.len() > 100, "{}", serial.len());
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let mut passed = Vec::new();
+    for run in 0..3 {
+        let p0 = pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed);
+        assert_eq!(out(&mut s, q), serial, "run {run}");
+        passed.push(pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed) - p0);
+    }
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        assert!(passed[1] > 0 && passed[2] > 0, "rows the filter passed decoded from the columns on the later runs: {passed:?}");
+    }
+}
+
+#[test]
 fn reordered_heaps_through_batches() {
     on_session_thread(reordered_heaps_through_batches_inner);
 }
