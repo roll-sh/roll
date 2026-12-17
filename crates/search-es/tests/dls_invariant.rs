@@ -1688,6 +1688,147 @@ fn the_cluster_state_is_committed_in_one_place_behind_the_check() {
     assert!(matches!((check, save, publish), (Some(c), Some(s), Some(p)) if c < s && s < p), "Cluster::update checks the invariant, then saves, then publishes: {check:?} {save:?} {publish:?}");
 }
 
+/// Every x-pack family the source names outside its tests, with the file that names it. A
+/// family is a string handed to the store (`store::put`, `family_mut`, `xpack.get` and the
+/// rest): a literal, a `const` (followed through an alias, a `use` and a module path), the
+/// first of a pair of strings, or what a `fn family` answers.
+fn families_in_source() -> (std::collections::BTreeMap<String, String>, Vec<String>) {
+    use regex::Regex;
+    let files: Vec<(String, String)> = sources().into_iter().map(|(p, t)| (p.split("/src/").last().unwrap_or_default().to_string(), t.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default().to_string())).collect();
+    let handed = Regex::new(r"(?:family_mut|store::put|store::remove|store::clear|store::ensure_home)\(\s*[\w.&()]+\s*,\s*([^,)]+)[,)]|xpack\s*\.\s*(?:get|iter|family|family_shared|len)\(\s*([^,)]+)[,)]").unwrap();
+    let constant = Regex::new(r#"const\s+([A-Z][A-Z0-9_]*)\s*:\s*(?:&(?:'static\s+)?str\s*=\s*([^;]+);|\(&str,\s*&str\)\s*=\s*\(\s*([^,]+),)"#).unwrap();
+    let answers = Regex::new(r"fn family\(&?self\)\s*->\s*&'static str\s*\{").unwrap();
+    let literal = Regex::new(r#""([^"]+)""#).unwrap();
+    let shaped = Regex::new(r"^[a-z0-9_]+(\.[a-z0-9_]+)*$").unwrap();
+    // file -> const -> what it is set to (a literal, or another const).
+    let defined: Vec<(&str, std::collections::BTreeMap<String, String>)> = files
+        .iter()
+        .map(|(f, t)| (f.as_str(), constant.captures_iter(t).map(|c| (c[1].to_string(), c.get(2).or(c.get(3)).map_or("", |m| m.as_str()).trim().to_string())).collect()))
+        .collect();
+    let text_of = |file: &str| files.iter().find(|(f, _)| f == file).map_or("", |(_, t)| t.as_str());
+    // The files a module path names: its last module's (`api_keys::KEYS`), the file's own
+    // parents' for `super`, every file for a bare `crate`.
+    let named_in = |file: &str, path: &[&str]| -> Vec<&str> {
+        let modules: Vec<&str> = path.iter().copied().filter(|s| !matches!(*s, "super" | "crate" | "self")).collect();
+        match modules.last() {
+            Some(m) => defined.iter().map(|(f, _)| *f).filter(|f| f.trim_end_matches(".rs").trim_end_matches("/mod").split('/').any(|part| part == *m)).collect(),
+            None if path.contains(&"super") => {
+                let dir: Vec<&str> = file.trim_end_matches(".rs").trim_end_matches("/mod").split('/').collect();
+                let up = path.iter().filter(|s| **s == "super").count().min(dir.len());
+                let parent = dir[..dir.len() - up].join("/");
+                defined.iter().map(|(f, _)| *f).filter(|f| f.trim_end_matches(".rs").trim_end_matches("/mod") == parent || (parent.is_empty() && *f == "lib.rs")).collect()
+            }
+            None => vec![file],
+        }
+    };
+    fn value(
+        expr: &str,
+        file: &str,
+        depth: usize,
+        defined: &[(&str, std::collections::BTreeMap<String, String>)],
+        named_in: &dyn Fn(&str, &[&str]) -> Vec<&'static str>,
+        text_of: &dyn Fn(&str) -> &'static str,
+        out: &mut Vec<(String, String)>,
+        lost: &mut Vec<String>,
+    ) {
+        let expr = expr.trim().trim_start_matches('&').trim_end_matches(".0").trim_end_matches(".clone(").trim();
+        if let Some(l) = expr.strip_prefix('"').and_then(|l| l.strip_suffix('"')) {
+            out.push((l.to_string(), file.to_string()));
+            return;
+        }
+        let path: Vec<&str> = expr.split("::").collect();
+        let Some(name) = path.last().copied().filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') && n.chars().next().is_some_and(|c| c.is_ascii_uppercase())) else { return };
+        if depth > 8 || !expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+            return;
+        }
+        let has = |f: &str| defined.iter().find(|(g, _)| *g == f).and_then(|(_, d)| d.get(name)).cloned();
+        // A bare name is the file's own, or one it `use`s.
+        let mut places: Vec<&str> = if path.len() > 1 {
+            named_in(file, &path[..path.len() - 1])
+        } else if has(file).is_some() {
+            vec![file]
+        } else {
+            let used = regex::Regex::new(&format!(r"use\s+([\w:]+?)::(?:\{{[^}}]*\b{name}\b[^}}]*\}}|{name}\b)")).unwrap();
+            match used.captures(text_of(file)) {
+                Some(c) => named_in(file, &c[1].split("::").collect::<Vec<_>>()),
+                None => Vec::new(),
+            }
+        };
+        places.retain(|f| has(f).is_some());
+        if places.is_empty() {
+            // Not where its path says: anywhere it is defined, rather than nowhere.
+            places = defined.iter().map(|(f, _)| *f).filter(|f| has(f).is_some()).collect();
+        }
+        if places.is_empty() {
+            lost.push(format!("{expr} ({file})"));
+        }
+        for f in places {
+            if let Some(set_to) = has(f) {
+                value(&set_to, f, depth + 1, defined, named_in, text_of, out, lost);
+            }
+        }
+    }
+    // The closures borrow `files` and `defined`, which live to the end of this function.
+    let named_in: &dyn Fn(&str, &[&str]) -> Vec<&str> = &named_in;
+    let text_of: &dyn Fn(&str) -> &str = &text_of;
+    let (named_in, text_of): (&dyn Fn(&str, &[&str]) -> Vec<&'static str>, &dyn Fn(&str) -> &'static str) = unsafe { (std::mem::transmute(named_in), std::mem::transmute(text_of)) };
+    let (mut found, mut lost) = (Vec::new(), Vec::new());
+    for (file, text) in &files {
+        for c in handed.captures_iter(text) {
+            let expr = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+            value(expr, file, 0, &defined, named_in, text_of, &mut found, &mut lost);
+        }
+        for m in answers.find_iter(text) {
+            let (mut depth, mut end) = (1, m.end());
+            for (i, ch) in text[m.end()..].char_indices() {
+                depth += (ch == '{') as i32 - (ch == '}') as i32;
+                if depth == 0 {
+                    end = m.end() + i;
+                    break;
+                }
+            }
+            found.extend(literal.captures_iter(&text[m.end()..end]).map(|l| (l[1].to_string(), file.clone())));
+        }
+    }
+    lost.sort();
+    lost.dedup();
+    (found.into_iter().filter(|(f, _)| shaped.is_match(f)).rev().collect(), lost)
+}
+
+/// A new x-pack family can't slip past the invariant: every family the source names has a
+/// decision by name in `invariant::FAMILIES` (inert, read by what a restriction may run, or
+/// the cluster's own to act by). Without one, a family under an inert prefix (`roll.`,
+/// `security.`) was outside the check with nobody having decided, and any other was refused
+/// to restricted callers with nobody knowing why. The table is checked against what the
+/// check does in `invariant`'s own tests.
+#[test]
+fn every_x_pack_family_the_code_defines_has_a_decision() {
+    use search_es::xpack::security::invariant::{FAMILIES, FamilyClass, family_class, inert_family};
+    let (found, lost) = families_in_source();
+    assert!(lost.is_empty(), "a family is handed to the store by a name this test can't follow to a string: name it by a `const` of its file (or a literal), or teach `families_in_source`: {lost:?}");
+    assert!(found.len() >= 70, "the scan found only {} families: it lost its way", found.len());
+    let undecided: Vec<String> = found
+        .iter()
+        .filter(|(f, _)| family_class(f).is_none())
+        .map(|(f, file)| format!("  [{f}] (src/{file}): today {}", if inert_family(f) { "an inert prefix covers it, so the check doesn't see it" } else { "it is in every index's fingerprint, so a caller under a document restriction is refused any change of it" }))
+        .collect();
+    assert!(
+        undecided.is_empty(),
+        "{} x-pack families have no decision. Add each to FAMILIES in src/xpack/security/invariant.rs (docs/search/dls-invariant.md, \"x-pack records\") as\n  \
+         FamilyClass::Inert: no query, no pipeline's processor and no analyzer reads it, and the cluster acts on no index by it. Also list it in INERT_FAMILIES unless a prefix there covers it.\n  \
+         FamilyClass::Read: a query, a pipeline's processor or an analyzer reads it, so a restriction's query may. Leave it out of INERT_FAMILIES.\n  \
+         FamilyClass::Denied: the cluster acts on indices by it with its own rights (a lifecycle policy, a stream's routing). Leave it out of INERT_FAMILIES.\n{}",
+        undecided.len(),
+        undecided.join("\n")
+    );
+    let gone: Vec<&str> = FAMILIES.iter().map(|(f, _)| *f).filter(|f| !found.contains_key(*f)).collect();
+    assert!(gone.is_empty(), "FAMILIES has rows for families the source no longer names (or names in a way `families_in_source` can't follow): {gone:?}");
+    // What a restriction's query, or the pipeline of a document it reads, looks up.
+    for read in ["inference", "inference_secret", "query_rules", "ingest.geoip_database", "enrich.policy", "ml.trained_model"] {
+        assert_eq!(family_class(read), Some(FamilyClass::Read), "{read}");
+    }
+}
+
 /// A restriction that changed since the last check is the one the next check reads: the
 /// records are read once and kept (`named::Sources`), and a kept one must not outlive its record.
 #[tokio::test]
@@ -1776,6 +1917,7 @@ fn work_a_request_hands_to_another_task_carries_its_callers() {
         ("rest/mod.rs", "spawn_charged itself, and a request moved off the reactor whole"),
         ("xpack/security/mapping.rs", "compiling role mappings on a deeper stack, joined"),
         ("xpack/security/patterns.rs", "its tests: a small stack and racing askers"),
+        ("xpack/security/named.rs", "freeing the restriction sources read before, off the check's path: no state read or changed"),
         ("notify/testing.rs", "a test server"),
         ("xpack/async_results.rs", "a test"),
         ("api/snapshots/elastic.rs", "reading files, off the reactor"),
