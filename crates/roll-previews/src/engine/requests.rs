@@ -2823,12 +2823,7 @@ impl Engine {
             if !self.holds(&r.id).await {
                 continue;
             }
-            let key = (r.project_id.clone(), r.repo.clone());
-            if !bases.contains_key(&key) {
-                let base = self.main_of(&r.project_id, &r.repo).await.ok().flatten();
-                bases.insert(key.clone(), base);
-            }
-            let main = match bases[&key].clone().filter(|b| b.id != r.id) {
+            let main = match self.compared_in(&r, &mut bases).await {
                 Some(b) => {
                     if !mains.contains_key(&b.id) {
                         // Asleep, its logs are still there to read (a frozen or stopped container's).

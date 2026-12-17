@@ -14,7 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
-use code_preview::isolation::{BuildRef, Cache, ImageBuild, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
+use code_preview::isolation::{BROWSE_OUT, Browse, Browser, BuildRef, Cache, ImageBuild, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
 use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -197,7 +197,7 @@ pub const NETWORKS: roll_net::subnets::Pool = code_preview::docker::NETWORKS;
 pub const SCREENSHOT_IMAGE: &str = "mcr.microsoft.com/playwright:v1.64.1-noble";
 /// One load of the page that writes the PNG to `$OUT` and its timings to `$OUT.json`
 /// (`shot.js`, in `$ROLL_SHOT_JS`). A command of an operator's own only needs to write `$OUT`.
-pub const SCREENSHOT_COMMAND: &str = r#"CHROME="$(ls -d /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell | head -1)" node -e "$ROLL_SHOT_JS""#;
+pub const SCREENSHOT_COMMAND: &str = r#"CHROME="$(ls -d /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell | head -1)" node -e "$ROLL_SHOT_JS""#;
 const SHOT_JS: &str = include_str!("shot.js");
 /// Session replay's recorder, which a Chromium flows' run puts into its pages (`$ROLL_RECORDER_JS`).
 const RECORDER_JS: &str = include_str!("recorder.js");
@@ -2092,6 +2092,9 @@ impl Runtime {
     /// link's token lets nobody in (a URL carrying it is sent on without it). Either way a share
     /// link and the CI bypass do; anything else is refused. `None`: let it through.
     async fn gate(&self, preview: &str, service: &str, req: &mut Request) -> Option<Response> {
+        // A browser task's key (below) is roll's and the gate's: taken off the request whatever
+        // the preview's access, so the app never sees it.
+        let browser_keys = take_cookies(req, &self.host_only(browser_cookie(preview)));
         let access = match self.store.access(preview) {
             Ok(Some(a)) => a,
             Ok(None) => return None,
@@ -2122,6 +2125,17 @@ impl Runtime {
             && same(given, &want)
         {
             return None;
+        }
+        // roll's own browser, where it's a task of its own and comes in as a visitor does
+        // (`screenshot_apart`): its run's key, for this preview and its minutes, at every
+        // request. A key that only reads opens nothing but a `GET` or a `HEAD`; nobody is signed
+        // in by it and no toolbar is added.
+        let reads = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+        if browser_keys.iter().any(|k| self.store.browser_key_opens(preview, k, !reads)) {
+            // A cookie's request, checked as a visitor's is (`Origin`, Fetch Metadata): another
+            // site's page loaded in the same browser, another preview's included, makes none of
+            // this preview's requests with the run's key.
+            return self.by_cookie(preview, req);
         }
         // A CORS preflight from one of the preview's own pages (a browser sends it without
         // credentials, so no cookie could come with it): answered here, never by the app. The
@@ -3876,7 +3890,7 @@ impl Runtime {
     /// where no browser runs beside a service ([`code_preview::Can::browser`]: the engine reads
     /// the same answer first and says so) or for a service it doesn't run.
     async fn running_target(&self, preview: &str, service: &str) -> anyhow::Result<Option<(String, u16)>> {
-        if !self.iso.can().browser {
+        if self.iso.can().browser != Browser::Beside {
             return Ok(None);
         }
         let Some(host) = self.store.service_host(preview, service)? else { return Ok(None) };
@@ -4192,6 +4206,9 @@ impl Apps for Runtime {
     }
 
     async fn screenshot(&self, preview: &str, service: &str, opts: &crate::ports::ShotOptions) -> anyhow::Result<Option<crate::ports::Shot>> {
+        if self.iso.can().browser == Browser::Apart {
+            return self.screenshot_apart(preview, service, opts).await;
+        }
         let Some((name, port)) = self.running_target(preview, service).await? else { return Ok(None) };
         self.screenshot_in(&name, port, opts).await.map(Some)
     }
@@ -4213,8 +4230,13 @@ impl Apps for Runtime {
         None
     }
 
+    /// What the isolation says, when it knows: one that hasn't read yet whether a browser runs
+    /// ([`Browser::Unknown`]) is an error, never a "no", so no rule a browser keeps is let go of
+    /// and no head is recorded as tried meanwhile.
     async fn can(&self, _project: &str) -> anyhow::Result<crate::ports::Can> {
-        Ok(crate::ports::Can::of(self.iso.name(), self.iso.can()))
+        let can = self.iso.can();
+        anyhow::ensure!(can.browser != Browser::Unknown, "this server's runtime ({}) hasn't read yet whether a browser runs for a preview", self.iso.name());
+        Ok(crate::ports::Can::of(self.iso.name(), can))
     }
 
     async fn egress_refused(&self, preview: &str) -> Vec<String> {
@@ -4237,6 +4259,90 @@ impl Apps for Runtime {
 }
 
 impl Runtime {
+    /// A screenshot run where roll's browser is a job of its own ([`Browser::Apart`]: a Fargate
+    /// task; docs/previews.md, "Checks on the fleet"). No job's network holds it, so it loads the
+    /// service's pages the way a visitor does: on the preview's public host, through this
+    /// runtime's proxy and its gate, with a key made for this run ([`Store::browser_key`]: this
+    /// preview, the run's minutes, reads only unless the run signs in first). Chromium's run
+    /// only: the first page and its checks, the project's other pages, widths, modes and states,
+    /// and the notes' crops, read back as Docker's run is ([`read_shot`]).
+    ///
+    /// `None` for what a visitor's way in doesn't reach or this run doesn't take: a run on a
+    /// copy of the data (a flows' run: shut in, on a host no visitor reaches), another engine's,
+    /// a roll apps view.
+    async fn screenshot_apart(&self, preview: &str, service: &str, opts: &crate::ports::ShotOptions) -> anyhow::Result<Option<crate::ports::Shot>> {
+        if service.contains('@') || opts.pages_only || opts.engine.is_some() || opts.view.is_some() {
+            return Ok(None);
+        }
+        // The preview's services' hosts that come back to this gate as this preview
+        // ([`Runtime::own_origins`]): where a visitor finds this one, and the only hosts the
+        // run's key is ever sent to.
+        let hosts: Vec<(String, String)> = self.own_origins(preview).into_iter().filter(|(name, _)| !name.contains('@')).collect();
+        let Some(origin) = hosts.iter().find(|(name, _)| name == service).map(|(_, origin)| origin.clone()) else { return Ok(None) };
+        let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
+        match me.ready(preview, service, self.cfg.wait).await {
+            Ok(_) => {}
+            Err(Unavailable::Failed(e)) => anyhow::bail!("the service didn't start: {e}"),
+            Err(_) => anyhow::bail!("the service didn't start in time"),
+        }
+        let ask = chromium_ask(opts)?;
+        // The sign-in is the one thing a run writes: its key reads only without one.
+        let mut login = login_line(opts)?;
+        login.pop();
+        // The key is good for the task's start and the run, which is as long as its process may
+        // go on; reading what it left needs no key. It ends when this returns, however it does.
+        let alive = code_preview::fargate::BROWSER_START + ask.within;
+        let whole = alive + BROWSE_AFTER;
+        let until = self.store.now_ms()? + alive.as_millis() as i64;
+        let Some(key) = self.store.browser_key(preview, until, !login.is_empty())? else {
+            anyhow::bail!("its code is held to roll's products (egress or egress_forks: \"roll\"): this server's runtime ({}) would load its pages in a browser with the internet", self.iso.name());
+        };
+        let key = RunKey { store: self.store.clone(), key };
+        // Every service's host of the preview's: its pages ask each other. Each cookie is its
+        // host's alone, and no page's script reads it.
+        let cookie = self.host_only(browser_cookie(preview));
+        let cookies: Vec<serde_json::Value> = hosts.iter().map(|(_, o)| serde_json::json!({ "name": cookie, "value": key.key, "url": format!("{o}/") })).collect();
+        let dir = JobKind::Preview.workdir();
+        let mut env: Vec<(String, String)> = ask.env.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        env.extend([("URL", format!("{origin}/")), ("OUT", format!("{dir}/{BROWSE_OUT}/s.png")), ("HOME", "/tmp".into()), ("AXE", format!("{dir}/axe.js")), ("LOGIN_FILE", format!("{dir}/login.json")), ("COOKIES_FILE", format!("{dir}/cookies.json"))].map(|(k, v)| (k.to_string(), v)));
+        let files = vec![("shot.js".to_string(), SHOT_JS.as_bytes().to_vec()), ("axe.js".to_string(), AXE_JS.as_bytes().to_vec()), ("login.json".to_string(), login), ("cookies.json".to_string(), serde_json::to_vec(&cookies)?)];
+        // The driver as Docker's container runs it, from the file the bundle brought; what it
+        // was given to get in goes before anything is handed back.
+        let run = format!("mkdir -p {dir}/{BROWSE_OUT} && ROLL_SHOT_JS=\"$(cat {dir}/shot.js)\" && export ROLL_SHOT_JS && {{ {} >/dev/null 2>&1; code=$?; rm -f {dir}/login.json {dir}/cookies.json; exit $code; }}", self.cfg.screenshot_command);
+        let job = Browse { name: format!("roll-browser-{}", &crate::store::new_token()[..12]), image: self.cfg.screenshot_image.clone(), run, env, files, memory_mb: 1024, cpus: 1.0, timeout: ask.within, max_bytes: BROWSE_MAX };
+        // Awake for as long as the run goes: a page that loads while its service sleeps would be
+        // the proxy's "waking" page.
+        let held = async {
+            loop {
+                self.hold(preview, service);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        };
+        let ran = tokio::select! {
+            r = tokio::time::timeout(whole, self.iso.browse(&job)) => r,
+            () = held => unreachable!("the hold never ends"),
+        };
+        // The run is over, whatever came of it: its key opens nothing from here on.
+        drop(key);
+        let done = match ran {
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => {
+                self.iso.remove(&job.name).await;
+                return Err(e);
+            }
+            Err(_) => {
+                self.iso.remove(&job.name).await;
+                anyhow::bail!("the screenshot's browser task took over {} s", whole.as_secs());
+            }
+        };
+        anyhow::ensure!(done.code == 0, "the screenshot's browser exited {}", done.code);
+        // What it cost, in the unit Docker's browser time is counted in.
+        let container_ms = (done.ms as f64 * f64::from(done.memory_mb) / 1024.0 / BROWSER_GIB) as u64;
+        let shot = read_shot(&browsed_lines(&done.files, pages_budget(opts)), opts, &ask, container_ms)?;
+        tracing::info!(preview, service, pages = ask.pages.len(), task_ms = done.ms, "previews: screenshot run in a browser task");
+        Ok(Some(shot))
+    }
+
     /// A service's output over the last `minutes` as `(ms, from stderr, text)`, oldest first, at
     /// most its last `lines` (each cut at 16 KiB, at most 4 MiB a stream, read for at most 10 s):
     /// what its errors are read from. Only Docker stamps its lines: on another backend nothing
@@ -4262,8 +4368,7 @@ impl Runtime {
     /// apps' instances (rolld's `RollApps`, through roll apps' `reachable`). The container must
     /// be running and kept so for the run.
     pub async fn screenshot_in(&self, name: &str, port: u16, opts: &crate::ports::ShotOptions) -> anyhow::Result<crate::ports::Shot> {
-        use base64::Engine as _;
-        anyhow::ensure!(self.iso.can().browser, "this server's runtime ({}) runs no browser beside a preview", self.iso.name());
+        anyhow::ensure!(self.iso.can().browser == Browser::Beside, "this server's runtime ({}) runs no browser beside a preview", self.iso.name());
         // The browser image once, in the background task screenshots run in (a cold pull isn't
         // bounded by the screenshot's 90 s).
         if code_preview::docker::docker(&["image", "inspect", "--format", "{{.Id}}", &self.cfg.screenshot_image]).await.is_err() {
@@ -4276,58 +4381,8 @@ impl Runtime {
         let shot = format!("roll-previews-shot-{}", name.trim_start_matches("roll-previews-"));
         let mut args = shot_args(&shot, name, port);
         args.extend(["--env".into(), "AXE=/tmp/axe.js".into()]);
-        let (pages, cut) = shot_pages(opts);
-        args.extend(["--env".into(), format!("PAGES={}", serde_json::to_string(&pages)?)]);
-        let hide: Vec<&String> = opts.hide.iter().filter(|s| crate::settings::selector_ok(s)).take(crate::settings::MAX_HIDE).collect();
-        args.extend(["--env".into(), format!("HIDE={}", serde_json::to_string(&hide)?)]);
-        if let Some(path) = opts.openapi.as_deref().filter(|p| crate::settings::page_path_ok(p)) {
-            args.extend(["--env".into(), format!("OPENAPI={path}")]);
-        }
-        // Each state's page and steps, by name (`shot.js` reaches them before the capture).
-        let states: std::collections::BTreeMap<&str, serde_json::Value> =
-            opts.states
-                .iter()
-                .filter(|s| crate::settings::state_name_ok(&s.name) && crate::settings::page_path_ok(&s.page) && s.steps.len() <= crate::settings::MAX_STEPS && s.steps.iter().all(crate::settings::step_ok))
-                .map(|s| (s.name.as_str(), serde_json::json!({ "page": s.page, "steps": s.steps })))
-                .collect();
-        if !states.is_empty() {
-            args.extend(["--env".into(), format!("STATES={}", serde_json::to_string(&states)?)]);
-        }
-        // Each flow's page and steps, by name, up to the first it can't replay and why
-        // (`shot.js` replays them to each checkpoint).
-        let flows = flows_env(opts);
-        if !flows.is_empty() {
-            args.extend(["--env".into(), format!("FLOWS={}", serde_json::to_string(&flows)?)]);
-        }
-        // Each mode's emulation, by name (`shot.js` takes the first page in it).
-        let modes: std::collections::BTreeMap<&str, &crate::settings::ModeRule> = opts.modes.iter().map(|m| (m.name.as_str(), m)).collect();
-        if !modes.is_empty() {
-            args.extend(["--env".into(), format!("MODES={}", serde_json::to_string(&modes)?)]);
-        }
-        let endpoints: Vec<&String> = opts.endpoints.iter().filter(|p| crate::settings::page_path_ok(p)).take(crate::settings::MAX_ENDPOINTS).collect();
-        if !endpoints.is_empty() {
-            args.extend(["--env".into(), format!("ENDPOINTS={}", serde_json::to_string(&endpoints)?)]);
-        }
-        let crops = crops_env(&opts.crops);
-        if !crops.is_empty() {
-            args.extend(["--env".into(), format!("CROPS={}", serde_json::to_string(&crops)?)]);
-        }
-        if opts.pages_only {
-            args.extend(["--env".into(), "PAGES_ONLY=1".into()]);
-        }
-        // Main's flows' run: what each flow's page ran, by its scripts' source maps.
-        if opts.coverage && opts.pages_only && !flows.is_empty() {
-            args.extend(["--env".into(), "COVERAGE=1".into()]);
-        }
-        // Every Chromium flows' run records its pages, as a person's page is recorded (main's
-        // too, so both sides' pages run the same); only one that may keep them hands back its
-        // failed flows' recordings.
-        if opts.pages_only && !flows.is_empty() {
-            args.extend(["--env".into(), format!("ROLL_RECORDER_JS={RECORDER_JS}")]);
-            if opts.record {
-                args.extend(["--env".into(), "RECORD=1".into()]);
-            }
-        }
+        let ask = chromium_ask(opts)?;
+        args.extend(ask.env.iter().flat_map(|(k, v)| ["--env".to_string(), format!("{k}={v}")]));
         let mut input = login_line(opts)?;
         input.extend_from_slice(AXE_JS.as_bytes());
         args.extend(["--env".into(), "LOGIN_FILE=/tmp/login.json".into()]);
@@ -4349,14 +4404,7 @@ impl Runtime {
             ),
         ]);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        // Each other page is taken and checked too (accessibility, links up to 20 s, SEO, words).
-        // A page state's steps take up to about 25 s more.
-        // A flow's checkpoint replays its steps, up to 20 s.
-        let state_pages = pages.iter().filter(|p| crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some()).count() as u64;
-        // A crop loads its page again: about 15 s each.
-        let within = Duration::from_secs(90 + 30 * pages.len() as u64 + 25 * state_pages + 15 * crops.len() as u64 + if endpoints.is_empty() { 0 } else { 25 });
-        // A flows' run ends by its screenshot run's flows' time too.
-        let within = opts.within_ms.map_or(within, |ms| within.min(Duration::from_millis(ms)));
+        let within = ask.within;
         let chromium = std::time::Instant::now();
         // The other browsers the project asked for, in a run of their own alongside Chromium's (a
         // container each in the service's network): the slot is held for the longer, not both.
@@ -4414,45 +4462,7 @@ impl Runtime {
                 anyhow::bail!("the screenshot took over {} s", within.as_secs());
             }
         };
-        let mut lines = out.split('\n');
-        // The report lines are the page's to forge: one too long to be ours reads as nothing.
-        fn report(l: Option<&str>) -> &str {
-            l.filter(|l| l.len() <= SHOT_REPORT_MAX).unwrap_or("")
-        }
-        let (b64, speed, phone) = (lines.next().unwrap_or(""), report(lines.next()), lines.next().unwrap_or(""));
-        // What its pages said: a flows' run's every checkpoint may say more.
-        let said = lines.next().filter(|l| l.len() <= said_max(opts)).unwrap_or("");
-        let b64e = base64::engine::general_purpose::STANDARD;
-        let png = b64e.decode(b64.trim()).map_err(|e| anyhow::anyhow!("the screenshot isn't a PNG: {e}"))?;
-        anyhow::ensure!(png.starts_with(b"\x89PNG") && png.len() <= SCREENSHOT_MAX, "the screenshot isn't a PNG of at most {SCREENSHOT_MAX} bytes");
-        let phone = b64e.decode(phone.trim()).ok().filter(|p| p.starts_with(b"\x89PNG") && p.len() <= SCREENSHOT_MAX);
-        // A line for each page it may take, then what the crops said and their PNGs.
-        let page_lines: Vec<&str> = lines.by_ref().take(pages_budget(opts)).collect();
-        let crops_said = report(lines.next());
-        let crop_lines: Vec<&str> = lines.by_ref().take(10).collect();
-        let bodies = served_bodies(lines.next());
-        let asked: Vec<&str> = crops.iter().filter_map(|c| c["note"].as_str()).collect();
-        let coverage = lines.next();
-        let recordings = if opts.record { lines.next().map(crate::recording::flow_takes).unwrap_or_default() } else { Vec::new() };
-        let mut shot = crate::ports::Shot {
-            png,
-            speed: crate::PageSpeed::parse(speed),
-            health: crate::PageHealth::parse(speed),
-            a11y: crate::PageA11y::parse(speed),
-            text: crate::page_text(speed),
-            links: crate::PageLinks::parse(speed),
-            api: crate::openapi::lines(speed),
-            phone,
-            pages: page_shots(&pages, said, page_lines.into_iter()),
-            crops: note_crops(&asked, crops_said, crop_lines.into_iter()),
-            bodies,
-            // What `shot.js` said of the sign-in (its own words, never the page's), one line.
-            login: serde_json::from_str::<serde_json::Value>(speed).ok().and_then(|v| v["login"].as_str().map(|s| s.chars().take(200).collect())),
-            skipped: crate::Skipped { pages: cut, ..Default::default() },
-            container_ms,
-            coverage: if opts.coverage { coverage.map(crate::coverage::from_browser).unwrap_or_default() } else { Vec::new() },
-            recordings,
-        };
+        let mut shot = read_shot(&out, opts, &ask, container_ms)?;
         // The other browsers', best effort: Chromium's screenshot stands.
         match more {
             Some(Ok((more, crops))) => {
@@ -4474,7 +4484,7 @@ impl Runtime {
             None => {}
         }
         // How long it took, and the other browsers' run within it.
-        tracing::info!(container = name, pages = pages.len(), run_ms = chromium.elapsed().as_millis() as u64, browsers_ms, "previews: screenshot run");
+        tracing::info!(container = name, pages = ask.pages.len(), run_ms = chromium.elapsed().as_millis() as u64, browsers_ms, "previews: screenshot run");
         Ok(shot)
     }
 
@@ -5061,6 +5071,172 @@ impl Runtime {
 
 /// The other pages a screenshot run took: what it said about each (`[{path, errors}]`, in order)
 /// and their PNGs, one line each. Only paths that were asked for, each once.
+/// How long a browser task's results may take to come back once its run has ended.
+const BROWSE_AFTER: Duration = Duration::from_secs(300);
+/// The most a browser task hands back, its files as they are: the first page and its phone
+/// width, ten more pages and ten crops at their caps (27 MiB), what the pages said and served
+/// (19 MiB), with room to spare. Docker's bound ([`SHOT_OUTPUT_MAX`]) is for base64 lines and a
+/// flows' run's forty pages, which no browser task takes.
+const BROWSE_MAX: u64 = 64 << 20;
+
+/// A browser task's run's key, ended when the run is ([`crate::store::Store::end_browser_key`]):
+/// on every way out of the run, a caller that gives up on it included.
+struct RunKey {
+    store: Arc<Store>,
+    key: String,
+}
+
+impl Drop for RunKey {
+    fn drop(&mut self) {
+        self.store.end_browser_key(&self.key);
+    }
+}
+
+/// The cookie a browser task's run comes in with ([`crate::store::Store::browser_key`]).
+fn browser_cookie(preview: &str) -> String {
+    format!("roll_browser_{preview}")
+}
+
+/// A browser task's files as the lines Docker's run writes ([`read_shot`]): a PNG as base64, what
+/// the driver said as it is (one line: anything else isn't the driver's), nothing for a file that
+/// isn't there.
+fn browsed_lines(files: &[(String, Vec<u8>)], pages: usize) -> String {
+    use base64::Engine as _;
+    let file = |name: &str| files.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_slice());
+    let png = |name: &str| file(name).map(|d| base64::engine::general_purpose::STANDARD.encode(d)).unwrap_or_default();
+    let said = |name: &str| file(name).and_then(|d| std::str::from_utf8(d).ok()).map(str::trim_end).filter(|t| !t.contains('\n')).unwrap_or_default().to_string();
+    let mut lines = vec![png("s.png"), said("s.png.json"), png("s.png.phone.png"), said("s.png.pages.json")];
+    lines.extend((0..pages).map(|n| png(&format!("s.png.{n}.png"))));
+    lines.push(said("s.png.crops.json"));
+    lines.extend((0..10).map(|n| png(&format!("s.png.crop.{n}.png"))));
+    lines.extend([said("s.png.bodies.json"), said("s.png.coverage.json"), said("s.png.recordings.json")]);
+    lines.join("\n")
+}
+
+/// What Chromium's screenshot run is asked for, as `shot.js` reads it: its variables (but where
+/// its files are, which is its caller's), the pages it takes and those cut, the notes' crops, and
+/// how long it may take.
+struct ChromiumAsk<'a> {
+    env: Vec<(&'static str, String)>,
+    pages: Vec<&'a String>,
+    cut: Vec<String>,
+    crops: Vec<serde_json::Value>,
+    within: Duration,
+}
+
+fn chromium_ask(opts: &crate::ports::ShotOptions) -> anyhow::Result<ChromiumAsk<'_>> {
+    let mut env: Vec<(&'static str, String)> = Vec::new();
+    let (pages, cut) = shot_pages(opts);
+    env.push(("PAGES", serde_json::to_string(&pages)?));
+    let hide: Vec<&String> = opts.hide.iter().filter(|s| crate::settings::selector_ok(s)).take(crate::settings::MAX_HIDE).collect();
+    env.push(("HIDE", serde_json::to_string(&hide)?));
+    if let Some(path) = opts.openapi.as_deref().filter(|p| crate::settings::page_path_ok(p)) {
+        env.push(("OPENAPI", path.to_string()));
+    }
+    // Each state's page and steps, by name (`shot.js` reaches them before the capture).
+    let states: std::collections::BTreeMap<&str, serde_json::Value> =
+        opts.states
+            .iter()
+            .filter(|s| crate::settings::state_name_ok(&s.name) && crate::settings::page_path_ok(&s.page) && s.steps.len() <= crate::settings::MAX_STEPS && s.steps.iter().all(crate::settings::step_ok))
+            .map(|s| (s.name.as_str(), serde_json::json!({ "page": s.page, "steps": s.steps })))
+            .collect();
+    if !states.is_empty() {
+        env.push(("STATES", serde_json::to_string(&states)?));
+    }
+    // Each flow's page and steps, by name, up to the first it can't replay and why
+    // (`shot.js` replays them to each checkpoint).
+    let flows = flows_env(opts);
+    if !flows.is_empty() {
+        env.push(("FLOWS", serde_json::to_string(&flows)?));
+    }
+    // Each mode's emulation, by name (`shot.js` takes the first page in it).
+    let modes: std::collections::BTreeMap<&str, &crate::settings::ModeRule> = opts.modes.iter().map(|m| (m.name.as_str(), m)).collect();
+    if !modes.is_empty() {
+        env.push(("MODES", serde_json::to_string(&modes)?));
+    }
+    let endpoints: Vec<&String> = opts.endpoints.iter().filter(|p| crate::settings::page_path_ok(p)).take(crate::settings::MAX_ENDPOINTS).collect();
+    if !endpoints.is_empty() {
+        env.push(("ENDPOINTS", serde_json::to_string(&endpoints)?));
+    }
+    let crops = crops_env(&opts.crops);
+    if !crops.is_empty() {
+        env.push(("CROPS", serde_json::to_string(&crops)?));
+    }
+    if opts.pages_only {
+        env.push(("PAGES_ONLY", "1".to_string()));
+    }
+    // Main's flows' run: what each flow's page ran, by its scripts' source maps.
+    if opts.coverage && opts.pages_only && !flows.is_empty() {
+        env.push(("COVERAGE", "1".to_string()));
+    }
+    // Every Chromium flows' run records its pages, as a person's page is recorded (main's
+    // too, so both sides' pages run the same); only one that may keep them hands back its
+    // failed flows' recordings.
+    if opts.pages_only && !flows.is_empty() {
+        env.push(("ROLL_RECORDER_JS", RECORDER_JS.to_string()));
+        if opts.record {
+            env.push(("RECORD", "1".to_string()));
+        }
+    }
+    // Each other page is taken and checked too (accessibility, links up to 20 s, SEO, words).
+    // A page state's steps take up to about 25 s more.
+    // A flow's checkpoint replays its steps, up to 20 s.
+    let state_pages = pages.iter().filter(|p| crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some()).count() as u64;
+    // A crop loads its page again: about 15 s each.
+    let within = Duration::from_secs(90 + 30 * pages.len() as u64 + 25 * state_pages + 15 * crops.len() as u64 + if endpoints.is_empty() { 0 } else { 25 });
+    // A flows' run ends by its screenshot run's flows' time too.
+    let within = opts.within_ms.map_or(within, |ms| within.min(Duration::from_millis(ms)));
+    Ok(ChromiumAsk { env, pages, cut, crops, within })
+}
+
+/// What Chromium's screenshot run wrote, read back: its PNG on the first line, the timings (if
+/// the command wrote them) on the second, the phone-width PNG (if it took one) on the third, then
+/// the other pages (what each said, and their PNGs a line each), the notes' crops, what the pages
+/// served, a flows' run's coverage and its recordings. Every line is the preview's code's to
+/// forge: each is bounded and only what was asked for is taken.
+fn read_shot(out: &str, opts: &crate::ports::ShotOptions, ask: &ChromiumAsk<'_>, container_ms: u64) -> anyhow::Result<crate::ports::Shot> {
+    use base64::Engine as _;
+    let mut lines = out.split('\n');
+    // The report lines are the page's to forge: one too long to be ours reads as nothing.
+    fn report(l: Option<&str>) -> &str {
+        l.filter(|l| l.len() <= SHOT_REPORT_MAX).unwrap_or("")
+    }
+    let (b64, speed, phone) = (lines.next().unwrap_or(""), report(lines.next()), lines.next().unwrap_or(""));
+    // What its pages said: a flows' run's every checkpoint may say more.
+    let said = lines.next().filter(|l| l.len() <= said_max(opts)).unwrap_or("");
+    let b64e = base64::engine::general_purpose::STANDARD;
+    let png = b64e.decode(b64.trim()).map_err(|e| anyhow::anyhow!("the screenshot isn't a PNG: {e}"))?;
+    anyhow::ensure!(png.starts_with(b"\x89PNG") && png.len() <= SCREENSHOT_MAX, "the screenshot isn't a PNG of at most {SCREENSHOT_MAX} bytes");
+    let phone = b64e.decode(phone.trim()).ok().filter(|p| p.starts_with(b"\x89PNG") && p.len() <= SCREENSHOT_MAX);
+    // A line for each page it may take, then what the crops said and their PNGs.
+    let page_lines: Vec<&str> = lines.by_ref().take(pages_budget(opts)).collect();
+    let crops_said = report(lines.next());
+    let crop_lines: Vec<&str> = lines.by_ref().take(10).collect();
+    let bodies = served_bodies(lines.next());
+    let asked: Vec<&str> = ask.crops.iter().filter_map(|c| c["note"].as_str()).collect();
+    let coverage = lines.next();
+    let recordings = if opts.record { lines.next().map(crate::recording::flow_takes).unwrap_or_default() } else { Vec::new() };
+    Ok(crate::ports::Shot {
+        png,
+        speed: crate::PageSpeed::parse(speed),
+        health: crate::PageHealth::parse(speed),
+        a11y: crate::PageA11y::parse(speed),
+        text: crate::page_text(speed),
+        links: crate::PageLinks::parse(speed),
+        api: crate::openapi::lines(speed),
+        phone,
+        pages: page_shots(&ask.pages, said, page_lines.into_iter()),
+        crops: note_crops(&asked, crops_said, crop_lines.into_iter()),
+        bodies,
+        // What `shot.js` said of the sign-in (its own words, never the page's), one line.
+        login: serde_json::from_str::<serde_json::Value>(speed).ok().and_then(|v| v["login"].as_str().map(|s| s.chars().take(200).collect())),
+        skipped: crate::Skipped { pages: ask.cut.clone(), ..Default::default() },
+        container_ms,
+        coverage: if opts.coverage { coverage.map(crate::coverage::from_browser).unwrap_or_default() } else { Vec::new() },
+        recordings,
+    })
+}
+
 /// Each flow's page and steps a flows' run replays, by name, up to the first it can't replay and
 /// why: only what roll checks (a name, a page path, bounded steps in roll's grammar).
 fn flows_env(opts: &crate::ports::ShotOptions) -> std::collections::BTreeMap<&str, serde_json::Value> {
@@ -6103,7 +6279,7 @@ mod tests {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let roll = ["x-roll-preview-key", "roll_access", "roll_share", "roll_pass_"].iter().any(|own| head.contains(own));
+                    let roll = ["x-roll-preview-key", "roll_access", "roll_share", "roll_pass_", "roll_browser_"].iter().any(|own| head.contains(own));
                     let body = format!("service saw {path}{}", if roll { " and what is roll's" } else { "" });
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
                 });
@@ -6157,6 +6333,70 @@ mod tests {
         rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
         rt.store.update(&row.id, |r| r.trusted = true).unwrap();
         assert!(raw(worker(&rebuilt)).await.ends_with("service saw /sw.js"));
+
+        // roll's browser, where it's a task of its own, comes in with a run's key as a cookie
+        // (docs/previews.md, "Checks on the fleet"): this preview's pages, for its minutes, reads
+        // only unless the run signs in, and the service never sees it.
+        let now = rt.store.now_ms().unwrap();
+        let cookie = |of: &str, key: &str| format!("Cookie: a=b; roll_browser_{of}={key}\r\n");
+        let browser = |method: &str, host: &str, of: &str, key: &str| ask(method, host, "/hello", &cookie(of, key));
+        let mint = |writes: bool| rt.store.browser_key(&row.id, now + 60_000, writes).unwrap();
+        let reads = mint(false).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.ends_with("service saw /hello"), "a page, and nothing of roll's with it");
+        assert!(raw(browser("POST", "api-pr1-shop", &row.id, &reads)).await.starts_with("HTTP/1.1 401"), "a key that reads writes nothing");
+        let writes = mint(true).unwrap();
+        assert!(raw(browser("POST", "api-pr1-shop", &row.id, &writes)).await.ends_with("service saw /hello"), "a run that signs in may");
+        assert!(raw(browser("GET", "web-pr2-shop", &other.id, &reads)).await.starts_with("HTTP/1.1 401"), "another preview refuses it");
+        // A cookie's request, checked as a visitor's is: another site's page in the same browser
+        // (another preview's) makes none of this one's requests with it; its own pages do.
+        let from = |origin: &str| ask("GET", "api-pr1-shop", "/hello", &format!("{}Origin: {origin}\r\n", cookie(&row.id, &reads)));
+        assert!(raw(from("http://web-pr2-shop.preview.test")).await.starts_with("HTTP/1.1 403"), "another preview's page");
+        assert!(raw(from("http://web-pr1-shop.preview.test")).await.ends_with("service saw /hello"), "the preview's own sibling");
+        // Minutes: one whose time is over opens nothing, and none is made for longer than a run's.
+        let over = rt.store.browser_key(&row.id, now - 1, false).unwrap().unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &over)).await.starts_with("HTTP/1.1 401"), "a key past its time");
+        let long = rt.store.browser_key(&row.id, now + 86_400_000, false).unwrap().unwrap();
+        let until: i64 = long.trim_start_matches("rpb_r").split('_').next().unwrap().parse().unwrap();
+        assert!(until - now <= crate::store::BROWSER_KEY_MS + 1000, "{long}");
+        // Its run over, a key stops at once, with time left: only its nonce's hash was kept.
+        let ended = mint(false).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &ended)).await.ends_with("service saw /hello"));
+        rt.store.end_browser_key(&ended);
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &ended)).await.starts_with("HTTP/1.1 401"), "a finished run's key");
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.ends_with("service saw /hello"), "another run's is its own");
+        // A key from before a rebuild opens nothing after it (its run's nonce still kept).
+        rt.store.add_rebuild(&row.id).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.starts_with("HTTP/1.1 401"), "the key from before a rebuild");
+        // Nor does one made for the repo's own code once the preview is a fork's, or the other
+        // way round (the forks' rule set open here, so it's the key itself that's refused).
+        rt.store.put_settings("prj_1", &crate::Settings { egress_forks: crate::settings::EgressRule::Open, ..Default::default() }).unwrap();
+        let own = mint(false).unwrap();
+        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &own)).await.starts_with("HTTP/1.1 401"), "the repo's own key on a fork's preview");
+        let forks = mint(false).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &forks)).await.ends_with("service saw /hello"), "a fork whose rules let its code out");
+        rt.store.update(&row.id, |r| r.trusted = true).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &forks)).await.starts_with("HTTP/1.1 401"), "a fork's key on the repo's own preview");
+        // Never a preview whose code is held to roll's products: a browser task has the
+        // internet. A fork's under the default, and the repo's own under `egress: "roll"`; a key
+        // made before the rule closed stops with it.
+        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
+        rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
+        assert!(mint(false).is_none());
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &forks)).await.starts_with("HTTP/1.1 401"), "its rules closed again, its key ends");
+        rt.store.update(&row.id, |r| r.trusted = true).unwrap();
+        let open = mint(false).unwrap();
+        rt.store.put_settings("prj_1", &crate::Settings { egress: crate::settings::EgressRule::Roll, ..Default::default() }).unwrap();
+        assert!(mint(false).is_none(), "the repo's own code held to roll's products gets none either");
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &open)).await.starts_with("HTTP/1.1 401"), "and one made before stops");
+        // A public preview needs no key, and its app still never sees one a run was given.
+        rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Public, ..Default::default() }).unwrap();
+        assert!(raw(ask("GET", "api-pr1-shop", "/hello", "")).await.ends_with("service saw /hello"), "public");
+        for key in [mint(false).unwrap(), "junk".to_string()] {
+            let said = raw(browser("GET", "api-pr1-shop", &row.id, &key)).await;
+            assert!(said.ends_with("service saw /hello"), "taken off a public preview's requests too: {said}");
+        }
+        rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
 
         // A page's preflight to a sibling service: roll's answer, for the preview's own origin
         // only, and the service never asked.

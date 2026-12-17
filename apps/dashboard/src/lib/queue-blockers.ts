@@ -44,6 +44,8 @@ export function blockerCopy(b: Blocker): BlockerCopy {
       return { title: "Review pending", detail: b.message, action: null };
     case "review_required":
       return { title: "Review required", detail: b.message, action: null };
+    case "base_branch":
+      return { title: "Merged on its host", detail: b.message, action: null };
     case "visual":
       return { title: "Visual change to accept", detail: b.message, action: "visual" };
     case "secret_leak":

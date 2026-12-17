@@ -1519,6 +1519,23 @@ const tryIt = async (sessionId) => {
   });
   await send("Runtime.enable", {}, sessionId);
   await send("Network.enable", {}, sessionId);
+  // Where this browser isn't in the service's network (a task of its own on the fleet) it comes
+  // in through roll's proxy as a visitor does: the run's key ($COOKIES_FILE: [{name, value,
+  // url}], removed once read) as a cookie of each of the preview's hosts alone, which no page's
+  // script reads. Without the file nothing is set.
+  if (process.env.COOKIES_FILE) {
+    let cookies = [];
+    try {
+      cookies = JSON.parse(fs.readFileSync(process.env.COOKIES_FILE, "utf8"));
+    } catch {}
+    try {
+      fs.unlinkSync(process.env.COOKIES_FILE);
+    } catch {}
+    for (const c of (Array.isArray(cookies) ? cookies : []).slice(0, 50)) {
+      if (!c || typeof c.name !== "string" || typeof c.value !== "string" || typeof c.url !== "string") continue;
+      await send("Network.setCookie", { name: c.name, value: c.value, url: c.url, path: "/", httpOnly: true, secure: c.url.startsWith("https:"), sameSite: "Lax" }, sessionId).catch(() => null);
+    }
+  }
   // What the pages served (documents, the origin's own scripts, fetch and XHR answers), for roll
   // to look for the preview's secret values in (this run is never given them): at most 40
   // bodies, 2 MiB each and 8 MiB in all, to $OUT.bodies.json. Paths only, never a query.

@@ -463,7 +463,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
           const store = storeIn(b);
           return store ? <div className="mt-2">{store}</div> : fixIn(b);
         };
-        const canLand = (c.state === "open" || c.state === "conflict") && !c.draft;
+        // One into another branch than the default one is its host's to merge: roll has no land for it.
+        const canLand = (c.state === "open" || c.state === "conflict") && !c.draft && !c.base_branch;
         const conflict = landed?.status === "conflict" ? landed : c.conflict;
         /** Land (post-merge), queue (merge queue) or bypass: one path, so every outcome reads the same. */
         const land = async (key: string, fn: () => Promise<LandResult>) => {
@@ -549,7 +550,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 <span>
                   <ChangeAuthor change={c} className="font-medium text-fg" />{" "}
                   {c.state === "landed" ? "landed this on" : c.state === "closed" ? "wanted to land this on" : "wants to land this on"}{" "}
-                  <span className="rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11.5px] text-fg">{r.default_branch}</span>
+                  <span className="rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11.5px] text-fg">{c.base_branch ?? r.default_branch}</span>
                   {c.branch && (
                     <>
                       {" "}

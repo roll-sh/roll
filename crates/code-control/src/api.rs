@@ -639,20 +639,14 @@ async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String,
     if at.as_ref().is_some_and(|a| a.len() > 200) {
         return Err(Error::Invalid("at names 200 changesets at most".into()));
     }
-    let within: Option<std::collections::HashSet<String>> = q.within.as_deref().map(|w| {
-        let segs: Vec<&str> = w.split('/').filter(|s| !s.is_empty()).take(256).collect();
-        (1..=segs.len()).flat_map(|k| {
-            let p = segs[..k].join("/");
-            [format!("refs/tags/{p}"), p]
-        }).collect()
-    });
-    let mut all = code.refs_view(&r)?;
-    if let Some(at) = at {
-        all.retain(|v| v["changeset"].as_str().is_some_and(|c| at.contains(c)));
+    // A page's marks or a pasted address's branch: looked up, never every ref read.
+    if at.is_some() || q.within.is_some() {
+        let at: Vec<&str> = at.map(|a| a.into_iter().collect()).unwrap_or_default();
+        let mut found = code.refs_view_matching(&r, &at, q.within.as_deref())?;
+        found.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        return Ok(Json(found));
     }
-    if let Some(within) = within {
-        all.retain(|v| v["name"].as_str().is_some_and(|n| within.contains(n)));
-    }
+    let all = code.refs_view(&r)?;
     Ok(Json(all))
 }
 
@@ -1079,6 +1073,14 @@ struct ChangesQuery {
     q: Option<String>,
     /// 1–200 (default 200).
     limit: Option<usize>,
+    /// By this author (`@me`: the caller), any case.
+    author: Option<String>,
+    /// With this label, any case.
+    label: Option<String>,
+    /// Waiting on this person's review at its head (`@me`: the caller, a bot's token as its bot).
+    review_requested: Option<String>,
+    /// `true`: only drafts; `false`: none.
+    draft: Option<bool>,
 }
 
 /// The open changes waiting on the caller's review, across the repos they read.
@@ -1109,8 +1111,33 @@ async fn list_changes(
     if !(1..=200).contains(&limit) {
         return Err(Error::Invalid("limit is 1–200".into()));
     }
+    fn some(v: &Option<String>) -> Option<&str> {
+        v.as_deref().map(str::trim).filter(|v| !v.is_empty())
+    }
+    if [&q.author, &q.label, &q.review_requested].into_iter().filter_map(some).any(|v| v.len() > 100) {
+        return Err(Error::Invalid("author, label and review_requested are at most 100 bytes".into()));
+    }
+    // `@me` is whoever asks: a person by name, a bot's token as its bot.
+    let me = || match &caller {
+        Caller::Owner { name, .. } => Ok(name.as_str()),
+        _ => Err(Error::Invalid("@me needs a person's or a bot's token".into())),
+    };
+    let is_me = |v: &str| v.eq_ignore_ascii_case("@me");
+    let author = match some(&q.author) {
+        Some(a) if is_me(a) => Some(me()?),
+        a => a,
+    };
+    let review_requested = match some(&q.review_requested) {
+        Some(v) if is_me(v) => Some(match caller.agent() {
+            Some(agent) => (crate::review::ReviewerKind::Agent.as_str(), agent),
+            None => (crate::review::ReviewerKind::User.as_str(), me()?),
+        }),
+        Some(name) => Some((crate::review::ReviewerKind::User.as_str(), name)),
+        None => None,
+    };
+    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label: some(&q.label), review_requested, draft: q.draft };
     code.settings(&r).await;
-    let list = code.db.change_page(&r.id, &states, q.before, q.q.as_deref(), limit)?;
+    let list = code.db.change_page(&r.id, &filter, limit)?;
     for c in &list {
         code.prepare_review(&r, c).await;
     }

@@ -1,7 +1,7 @@
 //! `roll connect`: this computer's coding tools pointed at an owner's model gateway through its
-//! public address (docs/code/gateway.md, "The public address"), with the key the dashboard's
-//! Connect made for it. The key is asked for (not shown) or read from stdin, never an argument, so
-//! it stays out of the shell's history and the process list.
+//! public address (docs/code/gateway.md, "The public address"), with a key from Connect or a guest
+//! link. The prompt hides the key and also accepts stdin. Keeping it out of arguments keeps it
+//! out of the shell's history and the process list.
 //!
 //! - The key's gateway is asked of roll (`GET <ROLL_GATEWAY_URL>/v1/connect`, the key as a bearer
 //!   token): its address and the key's name. Nothing is changed for a key roll doesn't know.
@@ -143,10 +143,10 @@ pub async fn run(json_out: bool, c: Connect) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let key = crate::secrets::read_secret("The gateway key (rgk_…, from New key in the gateway's Connect)", false)?;
+    let key = crate::secrets::read_secret("Your gateway key (rgk_…, from Connect or a guest link)", false)?;
     let key = Zeroizing::new(key.trim().to_string());
     if !roll_auth::credentials::checksum_ok(&key) || !key.starts_with(roll_auth::credentials::GATEWAY_KEY_PREFIX) {
-        bail!("that isn't a roll gateway key (rgk_…, from Connect in the gateway's window): nothing changed");
+        bail!("expected a roll gateway key (rgk_…) from Connect or a guest link. Nothing changed");
     }
     let http = crate::http().timeout(std::time::Duration::from_secs(20)).build()?;
     let base = c.gateway.trim_end_matches('/');

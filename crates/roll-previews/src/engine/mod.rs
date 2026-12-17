@@ -137,6 +137,11 @@ pub struct Config {
     /// roll's dashboard (`https://roll.example`): a kept session's link opens its player there.
     /// `None`: the link is the dashboard's path alone.
     pub web_url: Option<String>,
+    /// How many screenshot runs go at once beside previews (`None`: `ROLL_PREVIEWS_SCREENSHOT_SLOTS`,
+    /// else by this node's cores), and how many where the browser is a task of its own (`None`:
+    /// `ROLL_PREVIEWS_BROWSER_TASKS`, else 4).
+    pub screenshot_slots: Option<usize>,
+    pub browser_tasks: Option<usize>,
 }
 
 impl Default for Config {
@@ -156,6 +161,8 @@ impl Default for Config {
             mask_base_for: Duration::from_secs(24 * 3600),
             api_url: None,
             web_url: None,
+            screenshot_slots: None,
+            browser_tasks: None,
         }
     }
 }
@@ -372,6 +379,10 @@ pub struct Engine {
     jobs_live: Mutex<HashMap<(String, String), Arc<kept::LiveJob>>>,
     /// Screenshots taken at once on this node ([`screenshot_slots`]).
     shooting: Arc<tokio::sync::Semaphore>,
+    /// Screenshot runs where the browser is a task of its own (the fleet): a pool of their own,
+    /// and one run a project at a time ([`Engine::screenshot_once`]).
+    browsing: Arc<tokio::sync::Semaphore>,
+    browsing_projects: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Flows' runs on this node at once, every preview's ([`flow_slots`]).
     flowing: Arc<tokio::sync::Semaphore>,
     /// Services a converge just deployed at a change's new head, woken after the pass (`warm`).
@@ -452,6 +463,7 @@ impl Engine {
         secrets: Arc<dyn Secrets>,
         leader: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Arc<Engine> {
+        let (shooting, browsing) = (cfg.screenshot_slots.unwrap_or_else(screenshot_slots), cfg.browser_tasks.unwrap_or_else(browser_task_slots));
         let engine = Arc::new(Engine {
             cfg,
             store,
@@ -489,7 +501,9 @@ impl Engine {
             shots_running: Mutex::new(HashMap::new()),
             shots_failed: Mutex::new(std::collections::HashSet::new()),
             counters: Counters::default(),
-            shooting: Arc::new(tokio::sync::Semaphore::new(screenshot_slots())),
+            shooting: Arc::new(tokio::sync::Semaphore::new(shooting.max(1))),
+            browsing: Arc::new(tokio::sync::Semaphore::new(browsing.max(1))),
+            browsing_projects: Mutex::new(HashMap::new()),
             flowing: Arc::new(tokio::sync::Semaphore::new(flow_slots())),
             egress_told: Mutex::new(HashMap::new()),
             git_reporting: Mutex::new(HashMap::new()),
@@ -955,10 +969,9 @@ impl Engine {
                 running.insert(id.clone(), false);
             }
             let this = self.clone();
-            let gate = self.shooting.clone();
             tokio::spawn(async move {
                 loop {
-                    this.screenshot_once(&gate, &id).await;
+                    this.screenshot_once(&id).await;
                     let mut running = this.shots_running.lock();
                     match running.get_mut(&id) {
                         Some(again) if *again => *again = false,
@@ -977,8 +990,30 @@ impl Engine {
 impl Engine {
     /// One screenshot run of a preview, in a slot: if it's still wanted (ready, the rules still
     /// ask, not taken at this head meanwhile), then the change and its pull request told at once.
-    async fn screenshot_once(&self, gate: &Arc<tokio::sync::Semaphore>, id: &str) {
-        let Ok(_one) = gate.clone().acquire_owned().await else { return };
+    ///
+    /// Which slot depends on where the browser runs. Beside a preview (Docker) it's this node's
+    /// CPUs and memory: one of the per-core slots. As a task of its own (the fleet) it's minutes
+    /// of waiting on a task elsewhere, so it takes none of those: a small pool of its own, and
+    /// one run a project at a time, waited for before the pool. A project whose page hangs holds
+    /// one place of the pool, and no other project's required visual review waits behind it.
+    async fn screenshot_once(&self, id: &str) {
+        let Ok(r) = self.store.row(id) else { return };
+        let apart = matches!(self.apps.can(&r.project_id).await, Ok(can) if can.browser && !can.browser_beside);
+        let _held = if apart {
+            let mine = {
+                let mut projects = self.browsing_projects.lock();
+                // Nobody runs or waits for these any more.
+                projects.retain(|_, one| Arc::strong_count(one) > 1);
+                projects.entry(r.project_id.clone()).or_default().clone()
+            };
+            let one = mine.lock_owned().await;
+            let Ok(slot) = self.browsing.clone().acquire_owned().await else { return };
+            (Some(one), slot)
+        } else {
+            let Ok(slot) = self.shooting.clone().acquire_owned().await else { return };
+            (None, slot)
+        };
+        // As it is now, after the wait.
         let Ok(r) = self.store.row(id) else { return };
         let Ok(s) = self.store.settings(&r.project_id) else { return };
         if r.state != State::Ready || !s.checks.screenshot || !self.shot_due(&r).await {
@@ -1299,6 +1334,14 @@ fn screenshot_slots() -> usize {
     set.unwrap_or_else(|| (std::thread::available_parallelism().map_or(1, |n| n.get()) / 8).clamp(1, 4))
 }
 
+/// How many browser tasks a node waits on at once where the browser is a task of its own (the
+/// fleet): `ROLL_PREVIEWS_BROWSER_TASKS` (1 to 32), else 4. Each is a Fargate task for a few
+/// minutes that costs this node nothing but the wait, so it isn't sized by its cores; a project
+/// has one at a time.
+fn browser_task_slots() -> usize {
+    std::env::var("ROLL_PREVIEWS_BROWSER_TASKS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=32).contains(n)).unwrap_or(4)
+}
+
 /// How many flows' runs a node has at once, every preview's: `ROLL_PREVIEWS_FLOW_SLOTS` (1 to 32),
 /// else one for every 4 cores, 1 to 12 (a run is two containers of 1 CPU: its `<service>@flows`
 /// and its browser). A preview has [`crate::flows::MAX_FLOW_RUNS`] at most of them; the others
@@ -1530,6 +1573,7 @@ mod tests {
             number: 1,
             title: "t".into(),
             branch: Some("feat/x".into()),
+            base_branch: None,
             head: "cs_1".into(),
             open: true,
             queued: false,

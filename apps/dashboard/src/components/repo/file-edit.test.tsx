@@ -94,3 +94,15 @@ it("previews an empty file's first lines as added, nothing removed, and switches
   expect(await screen.findByText("+1")).toBeTruthy();
   expect(screen.getByText("−0")).toBeTruthy();
 });
+
+it("previews a new Markdown file's lines as added, and as it reads", async () => {
+  vi.spyOn(codeApi, "tree").mockResolvedValue({ rev: "main", changeset: "cs_base", path: "docs", entries: [] });
+  vi.spyOn(codeApi, "refs").mockResolvedValue([{ name: "main", changeset: "cs_base", git: null }]);
+  render(<FileEdit repo={repo({ name: "web", full_name: "acme/web" })} rev="main" path="docs" mode="new" />);
+  await userEvent.type(await screen.findByPlaceholderText("Name your file…"), "guide.md");
+  await userEvent.type(screen.getByRole("textbox", { name: "The new file's text" }), "# Guide{Enter}Read me.");
+  await userEvent.click(screen.getByRole("radio", { name: "Preview changes" }));
+  expect(await screen.findByText("+2")).toBeTruthy();
+  await userEvent.click(screen.getByRole("radio", { name: "Preview" }));
+  expect(screen.getByRole("heading", { name: "Guide" })).toBeTruthy();
+});

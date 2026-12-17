@@ -214,8 +214,12 @@ pub(crate) async fn hook(code: &Code, r: &RepoRow, side: &HostSide) {
 async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -> Result<Option<u64>> {
     // A delivery's partial draft is read in full: a short or missing head sha, or one that doesn't
     // say who opened a merge request roll doesn't have yet (GitLab names the author only when they
-    // are the one acting), so the change is never made without its author.
-    if (d.head_sha.len() != 40 && d.head_sha.len() != 64) || (d.author.is_none() && d.state == MrState::Open && ingest::change_by_number(code, &r.id, d.number)?.is_none()) {
+    // are the one acting), so the change is never made without its author; or one that doesn't say
+    // which branch it's into, which decides whether roll may land it ([`ingest::into_branch`]).
+    if (d.head_sha.len() != 40 && d.head_sha.len() != 64)
+        || d.base_ref.trim().is_empty()
+        || (d.author.is_none() && d.state == MrState::Open && ingest::change_by_number(code, &r.id, d.number)?.is_none())
+    {
         d = side.forge.change(&side.remote.repo_path(), d.number).await.map_err(forge_error)?;
     }
     ingest::upsert_change(code, side, r, &d).await?;
@@ -223,11 +227,9 @@ async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -
 }
 
 /// A listed merge request, when roll has something to do with it: one roll never had and the
-/// host closed, one already in sync, and one into another branch are nothing. Whether it acted.
+/// host closed, and one already in sync, are nothing (one into another branch is a change like
+/// any other, [`ingest::upsert_change`]). Whether it acted.
 async fn listed_change(code: &Code, side: &HostSide, r: &RepoRow, d: ChangeDraft) -> Result<bool> {
-    if d.base_ref != r.default_branch {
-        return Ok(false);
-    }
     let known = ingest::change_by_number(code, &r.id, d.number)?.is_some();
     if (!known && d.state != MrState::Open) || (known && ingest::change_in_sync(code, side, r, &d)?) {
         return Ok(false);

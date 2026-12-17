@@ -882,7 +882,7 @@ fn every_tool() -> Vec<Value> {
             "list_changes",
             "List pull requests (changes)",
             "A repository's pull requests (changes), newest first, 200 at most: page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }) }),
             &["repo"],
             true,
         ),
@@ -2263,7 +2263,15 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "list_changes" => {
             let base = c.repo(args)?;
-            pass(c.get(&format!("{base}/changes{}", query(&[("state", opt(args, "state")), ("before", opt(args, "before")), ("q", opt(args, "q"))]))).await)
+            pass(c.get(&format!("{base}/changes{}", query(&[
+                ("state", opt(args, "state")),
+                ("before", opt(args, "before")),
+                ("q", opt(args, "q")),
+                ("author", opt(args, "author")),
+                ("label", opt(args, "label")),
+                ("review_requested", opt(args, "review_requested")),
+                ("draft", opt(args, "draft")),
+            ]))).await)
         }
         "claim_work" => {
             let base = c.repo(args)?;
