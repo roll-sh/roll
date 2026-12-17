@@ -81,3 +81,16 @@ it("deletes a file, and uploads files to a folder keeping a replaced file's mode
     ref: "main",
   });
 });
+
+it("previews an empty file's first lines as added, nothing removed, and switches views with the arrows", async () => {
+  vi.spyOn(codeApi, "tree").mockResolvedValue({ rev: "main", changeset: "cs_base", path: "", entries: [{ name: "notes.txt", path: "notes.txt", kind: "file", mode: "100644", size: 0, last_change: null }] });
+  vi.spyOn(codeApi, "blob").mockResolvedValue({ bytes: new Uint8Array(), changeset: "cs_base" });
+  vi.spyOn(codeApi, "refs").mockResolvedValue([{ name: "main", changeset: "cs_base", git: null }]);
+  render(<FileEdit repo={repo({ name: "web", full_name: "acme/web" })} rev="main" path="notes.txt" mode="edit" />);
+  await userEvent.type(await screen.findByRole("textbox", { name: "The text of notes.txt" }), "hello");
+  screen.getByRole("radio", { name: "Edit" }).focus();
+  await userEvent.keyboard("{ArrowRight}");
+  expect(screen.getByRole("radio", { name: "Preview changes" })).toHaveFocus();
+  expect(await screen.findByText("+1")).toBeTruthy();
+  expect(screen.getByText("−0")).toBeTruthy();
+});

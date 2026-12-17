@@ -244,7 +244,7 @@ impl apps_control::integrations::Resources for FakeResources {
         if sql.contains("FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace") || sql.contains("FROM pg_catalog.pg_attribute") {
             PG_CATALOG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
             let (columns, rows) = match sql.contains("pg_attribute") {
-                true => (vec!["attname".into()], vec![cells(&[Some("id")]), cells(&[Some("total")])]),
+                true => (vec!["attname".into()], vec![cells(&[Some("id")]), cells(&[Some("total")]), cells(&[Some("it's \"x\"")])]),
                 false => (vec!["nspname".into(), "relname".into(), "case".into(), "reltuples".into()], vec![cells(&[Some("public"), Some("users"), Some("table"), Some("3")]), cells(&[Some("sales"), Some("orders"), Some("view"), None])]),
             };
             return Ok(apps_control::integrations::PgRows { columns, rows, cut: false });
@@ -3500,11 +3500,87 @@ async fn a_linked_postgres_lists_its_tables_and_columns_as_the_caller() {
     assert_eq!(t["tables"], json!([{ "database": "public", "name": "users", "kind": "table", "rows": 3 }, { "database": "sales", "name": "orders", "kind": "view", "rows": null }]));
     assert!(PG_CATALOG_READS.lock().last().is_some_and(|r| r.starts_with("usr_ada main SELECT n.nspname")), "as Ada");
     let (st, c) = as_ada(format!("{base}/it's/columns?source=pg:main&schema=sales")).await;
-    assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["id", "total"])), "{c}");
+    assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["id", "total", "it's \"x\""])), "{c}");
     let read = PG_CATALOG_READS.lock().iter().rfind(|r| r.contains("pg_attribute")).cloned().unwrap();
     assert!(read.starts_with("usr_ada main ") && read.contains("decode('73616c6573', 'hex')") && read.contains("decode('69742773', 'hex')") && !read.contains("it's"), "{read}");
     assert_eq!(as_ada(format!("{base}?source=pg:orders")).await.0, StatusCode::NOT_FOUND, "a Postgres it doesn't link");
     assert_eq!(as_ada(format!("{base}/users/columns?source=pg:main&database=sales")).await.0, StatusCode::BAD_REQUEST, "a Postgres' schema is schema");
+}
+
+/// The Data tab's table browser (README, "Data tab"): `browse` reads one table sorted, filtered
+/// and a page at a time on each source, the statement roll's own: a hostile column quoted and a
+/// hostile value never SQL text (MySQL's hex, Postgres' dollar-quoted, MongoDB's a JSON string),
+/// a column the table hasn't a 400, audited as a query is and kept in no one's history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
+    let w = world().await;
+    let col = "we`ird\"col'\\%_";
+    let value = "x' OR 1=1 -- `\\%_$v$";
+    let hex = |v: &str| v.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let sent = |w: &World| w.fake.commands_env.lock().last().and_then(|(_, _, env)| env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone())).unwrap_or_default();
+    let ok = |o: &str| apps_control::runtime::ExecOutput { code: Some(0), stdout: o.as_bytes().to_vec(), stderr: b"roll-exit 0\n".to_vec(), truncated: false };
+    let filters = json!([{ "column": col, "op": "eq", "value": value }, { "column": "id", "op": "not_null" }]);
+    let browse = |table: &str| json!({ "table": table, "sort": [{ "column": col, "desc": true }], "filters": filters, "offset": 2 });
+    // MySQL: its columns read, then the page, both as roll_read in its instance (the fake answers
+    // both with the same rows: the columns' names).
+    let (_, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    for _ in 0..200 {
+        if w.apps.store.variables(&id, "production").unwrap().get("MYSQL_READ_PASSWORD").is_some_and(|p| !p.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let field = col.replace('"', "&quot;");
+    let xml = format!("<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"name\">id</field>\n  </row>\n  <row>\n\t<field name=\"name\">{field}</field>\n  </row>\n</resultset>\n");
+    *w.fake.exec_answers.lock() = vec![("mysql -uroll_read".to_string(), ok(&xml))];
+    let base = format!("/v1/apps/services/{id}/environments/production/template/query");
+    let mut b = browse("users");
+    b["database"] = json!("app");
+    let (st, a) = call(&w.api, "POST", &base, Some(json!({ "browse": b, "limit": 2 }))).await;
+    assert_eq!((st, &a["cut"]), (StatusCode::OK, &json!(null)), "{a}");
+    let quoted = "`we``ird\"col'\\0134%_`";
+    assert_eq!(sent(&w), format!("SELECT * FROM `app`.`users` WHERE {quoted} = _utf8mb4 X'{}' AND `id` IS NOT NULL ORDER BY {quoted} DESC LIMIT 3 OFFSET 2\\0012", hex(value)));
+    let (st, e) = call(&w.api, "POST", &base, Some(json!({ "browse": { "table": "users", "sort": [{ "column": "nope" }] } }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a column the table hasn't: {e}");
+    let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    assert!(act.as_array().unwrap().iter().any(|e| e["kind"] == "audit.template.queried" && e["data"]["browse"] == true), "{act}");
+    // MongoDB: a find, the value a JSON string (and the number it spells), its sort in order.
+    let (_, mdb) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "docs", "template": "mongodb" }))).await;
+    let mid = mdb["id"].as_str().unwrap().to_string();
+    settled(&w, &mid, "production", mdb["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    for _ in 0..200 {
+        if w.apps.store.variables(&mid, "production").unwrap().get("MONGO_READ_PASSWORD").is_some_and(|p| !p.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    *w.fake.exec_answers.lock() = vec![("$objectToArray".to_string(), ok(&format!("\"id\"\n{}\n", json!(col)))), ("EJSON.parse(e.ROLL_QUERY)".to_string(), ok("{\"id\": 1}\n"))];
+    let (st, a) = call(&w.api, "POST", &format!("/v1/apps/services/{mid}/environments/production/template/query"), Some(json!({ "browse": browse("users") }))).await;
+    assert_eq!((st, &a["rows"]), (StatusCode::OK, &json!([[1]])), "{a}");
+    let q: Value = serde_json::from_str(&sent(&w)).unwrap();
+    assert_eq!(q, json!({ "find": "users", "limit": 101, "skip": 2, "sort": [[col, -1]], "filter": { "$and": [{ col: { "$in": [value] } }, { "id": { "$ne": null } }] } }));
+    // A linked Postgres: read as the person, names double-quoted, the value dollar-quoted with a
+    // tag it doesn't hold; not in their history.
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "api", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "links": [{"kind": "postgres", "ref": "main"}] }))).await;
+    let env = format!("/v1/apps/services/{}/environments/production/template", svc["id"].as_str().unwrap());
+    let as_ada = |method: &str, path: String, body: Option<Value>| {
+        let mut r = Request::builder().method(method).uri(path).header("content-type", "application/json").body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap();
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: i64::MAX, session: "ses_1".into() });
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let pcol = "it's \"x\"";
+    let ask = json!({ "source": "pg:main", "browse": { "table": "users", "schema": "sales", "sort": [{ "column": pcol }], "filters": [{ "column": "total", "op": "contains", "value": value }], "offset": 100 } });
+    let (st, a) = as_ada("POST", format!("{env}/query"), Some(ask)).await;
+    assert_eq!((st, &a["template"]), (StatusCode::OK, &json!("postgres")), "{a}");
+    let read = format!("usr_ada main SELECT * FROM \"sales\".\"users\" WHERE pg_catalog.strpos(\"total\"::pg_catalog.text, $v1${value}$v1$) OPERATOR(pg_catalog.>) 0 ORDER BY \"it's \"\"x\"\"\" LIMIT 101 OFFSET 100");
+    assert!(PG_READS.lock().contains(&read), "{read}");
+    assert_eq!(as_ada("GET", format!("{env}/history?source=pg:main"), None).await.1, json!([]), "a browse is no one's history");
 }
 
 /// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by

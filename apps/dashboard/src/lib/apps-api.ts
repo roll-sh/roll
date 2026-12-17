@@ -1547,7 +1547,31 @@ export interface QueryLink {
 
 /** What `POST …/template/query` runs: a query, or a saved one by its id. */
 /** `source`: where it runs, the template database by default or `pg:<ref>`, a roll Postgres the service links. */
-export type QueryAsk = ({ query: string } | { saved: string }) & { source?: `pg:${string}` };
+/** What a browse filter keeps: `eq`, `ne`, `lt`, `gt` and `contains` compare with `value`. */
+export type BrowseOp = "eq" | "ne" | "lt" | "gt" | "contains" | "is_null" | "not_null";
+export interface BrowseFilter {
+  column: string;
+  op: BrowseOp;
+  value?: string;
+}
+export interface BrowseSort {
+  column: string;
+  desc?: boolean;
+}
+/**
+ * One table read a page at a time (the Data tab's table browser): roll builds the read from this,
+ * every column one the table has. `database` is a template's, `schema` a linked Postgres'; at most
+ * 3 sorts, 10 filters (all must match) and an `offset` of 1,000,000.
+ */
+export interface Browse {
+  table: string;
+  database?: string;
+  schema?: string;
+  sort?: BrowseSort[];
+  filters?: BrowseFilter[];
+  offset?: number;
+}
+export type QueryAsk = ({ query: string } | { saved: string } | { browse: Browse }) & { source?: `pg:${string}` };
 
 /** `reference`: one of its own with `${{ … }}` in it, filled in at the deploy. */
 export type VariableSource = "service" | "secret" | "link" | "roll" | "reference";

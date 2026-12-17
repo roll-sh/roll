@@ -42,6 +42,7 @@ pub mod template;
 pub mod template_previews;
 pub mod template_rotate;
 pub mod template_data;
+pub mod template_browse;
 pub mod template_history;
 pub mod template_saved;
 pub mod template_stream;

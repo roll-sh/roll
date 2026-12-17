@@ -35,6 +35,7 @@ import { MetricsTab } from "./metrics";
 import { PreviewSeedCard } from "./preview-seed";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
+import { type TableView, viewToSearch } from "@/lib/apps-browse";
 import { absent, clock, DeployBadge, deployLabel, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
@@ -483,7 +484,7 @@ const FunctionCode = onDemand(() => import("./function-code").then((m) => m.Func
 const DataTab = onDemand(() => import("./data").then((m) => m.DataTab));
 const TAB_CODE = [FunctionCode, JobsTab, ShellTab, FormsPanel, RuntimeLogs, SettingsTab, UsageTab, EventsTab, DataTab];
 
-export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBack }: { id: string; env?: string; tab?: string; logQuery?: string; logBack?: string }) {
+export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBack, dataView = null }: { id: string; env?: string; tab?: string; logQuery?: string; logBack?: string; dataView?: TableView | null }) {
   const navigate = useNavigate();
   const ws = useWorkspace();
   const tab: ServiceTab = SERVICE_TABS.includes(tabParam as ServiceTab) ? (tabParam as ServiceTab) : "deployments";
@@ -517,6 +518,14 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
     const s = q.toString();
     runner.setError(null);
     void navigate({ href: `/dashboard/apps/${encodeURIComponent(id)}${s ? `?${s}` : ""}`, replace: true });
+  };
+  // The Data tab's open table in the URL (`?tab=data&table=…&sort=…&where=…&page=…`), so a view can be sent.
+  const dataUrl = (v: TableView | null) => {
+    const p = new URLSearchParams();
+    if (envParam && envParam !== PRODUCTION) p.set("env", envParam);
+    p.set("tab", "data");
+    for (const [k, x] of Object.entries(v ? viewToSearch(v) : {})) p.set(k, x);
+    void navigate({ href: `/dashboard/apps/${encodeURIComponent(id)}?${p.toString()}`, replace: true });
   };
   // A Logs search in the URL (`?tab=logs&q=…&back=30`), so a teammate opens the same one.
   const logUrl = (q: string, days: number) => {
@@ -916,7 +925,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
             <Deployments service={service.id} name={service.name} env={env!} deploys={data.deploys} runner={runner} own={service.run.type === "web" && !(service.run.volume && !service.run.volume.shared)} upload={service.source.kind === "upload"} explains={service.source.kind === "repo"} />
           ) : tab === "data" ? (
             hasData ? (
-              <DataTab service={service.id} env={envName} template={service.template} postgres={linkedPostgres(service, env)} />
+              <DataTab service={service.id} env={envName} template={service.template} postgres={linkedPostgres(service, env)} view={dataView} onView={dataUrl} />
             ) : (
               <p className="text-[13px] text-muted">Only a database made from a template, or a service that links a roll Postgres, has a Data tab: an app&apos;s own rows are its own to show.</p>
             )
