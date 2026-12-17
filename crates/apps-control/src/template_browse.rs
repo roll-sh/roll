@@ -411,7 +411,7 @@ mod tests {
         let plain = Browse { table: "t".into(), offset: 100, ..Browse::default() };
         assert_eq!(mysql(&plain, 101, Shape { columns: &pk, unique: true, binary: &[] }), "SELECT * FROM `t` ORDER BY `id` LIMIT 101 OFFSET 100");
         // A sort it asked for first; a key column it sorts by already isn't repeated.
-        assert!(mysql(&browse(Op::IsNull, None), 1, Shape { columns: &all, unique: false, binary: &[] }).ends_with(&format!("ORDER BY `a``b\"c'd\\e%f_g!h$v$i` DESC, `a` LIMIT 1 OFFSET 200")));
+        assert!(mysql(&browse(Op::IsNull, None), 1, Shape { columns: &all, unique: false, binary: &[] }).ends_with("ORDER BY `a``b\"c'd\\e%f_g!h$v$i` DESC, `a` LIMIT 1 OFFSET 200"));
         assert_eq!(postgres(&plain, 101, Shape { columns: &pk, unique: true, binary: &[] }), "SELECT * FROM \"public\".\"t\" ORDER BY \"id\" LIMIT 101 OFFSET 100");
         assert!(postgres(&plain, 1, Shape { columns: &all, unique: false, binary: &[] }).contains("ORDER BY \"a\"::pg_catalog.text, \"a`b\"\"c'd\\e%f_g!h$v$i\"::pg_catalog.text LIMIT"));
         let q: Value = serde_json::from_str(&mongo(&plain, 1).unwrap()).unwrap();
