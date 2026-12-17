@@ -19,7 +19,8 @@
 //! a token made with no person behind it, and the deployment's own operator token, which is how
 //! the deployment's operator turns the protection off anyway. An approval is used only by the
 //! credential that asked for it: one asked from a session by that person's sessions, one asked by a
-//! token by that token alone.
+//! token by that token alone. Never by a call through roll's MCP server, whatever session or token
+//! it rides: an approval lets a person look, not their agent ([`mcp_refusal`]).
 //!
 //! The gate ([`RevealGate`]) rides on the caller ([`Caller::reveal_gate`]): [`Caller::need`] asks
 //! it of every reveal at an environment (a folder, a key, the whole environment), and the resolver
@@ -391,6 +392,15 @@ impl std::fmt::Debug for RevealGate {
     }
 }
 
+/// Why a call through roll's MCP server is refused where `env` asks for approved reveals: it never
+/// uses an approval, whose credential it rides (the person's session, a token of theirs), so the
+/// person does `what` themselves.
+fn mcp_refusal(what: &str, env: &str) -> Error {
+    Error::RevealApprovalRequired(format!(
+        "{what} needs another person's approval ({env}'s protection asks for approved reveals), and a call through roll's MCP server never uses one: tell the user; they ask for it themselves, in the dashboard or with `roll secrets reveal-requests open` from their own terminal, and do it there"
+    ))
+}
+
 /// What a reveal at `path` (`None`: the whole environment) of `key` (`None`: the folder) is, said
 /// in a refusal.
 fn what(path: Option<&str>, key: Option<&str>) -> String {
@@ -483,6 +493,9 @@ impl RevealGate {
     /// any.
     pub(crate) fn pass_at(&self, caller: &Caller, project: &str, env: &str, path: Option<&str>, key: Option<&str>, spend: Spend) -> Result<()> {
         let Some(env_id) = self.gated(project, env)? else { return Ok(()) };
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("revealing {} in {env}", what(path, key)), env));
+        }
         let mut approved = self.approved.lock().unwrap_or_else(|e| e.into_inner());
         if !approved.contains_key(&env_id) {
             let now = self.db.now_ms()?;
@@ -569,6 +582,9 @@ impl RevealGate {
             return Ok(lasted);
         }
         let Some(env_id) = self.gated(project, &l.environment)? else { return Ok(Default::default()) };
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("this registration ({})", l.what()), &l.environment));
+        }
         let digest = l.digest(project);
         let now = self.db.now_ms()?;
         let rows: Vec<(String, String)> = self.db.read(|c| {

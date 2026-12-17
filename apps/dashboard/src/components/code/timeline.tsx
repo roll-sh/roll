@@ -109,7 +109,15 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
       ],
       auto_land: [
         <ListOrdered key="i" className={`${icon} ${h.data.on ? "text-accent" : "text-subtle"}`} strokeWidth={1.5} />,
-        h.data.on ? "turned on auto-land" : h.data.reason === "conflict" ? "auto-land turned off: it conflicts with the default branch" : "turned off auto-land",
+        h.data.on
+          ? "turned on auto-land"
+          : h.data.reason === "conflict"
+            ? "auto-land turned off: it conflicts with the default branch"
+            : h.data.reason === "access"
+              ? "auto-land turned off: who turned it on can't write the repo now"
+              : h.data.reason === "closed"
+                ? "auto-land turned off: it was closed"
+                : "turned off auto-land",
       ],
     };
     const [m, what] = said[h.kind] ?? [null, h.kind];

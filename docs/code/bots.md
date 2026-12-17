@@ -1814,7 +1814,10 @@ text, keys or sign-ins. That includes:
 - each turn's credential (its `decided_by`),
 - refused turns,
 - stops, emergency stops,
-- pool accounts added and removed (by whom), pool settings, owner settings.
+- pool accounts added and removed (by whom), pool settings, owner settings,
+- each tool call through `/v1/code/mcp` by the owner's tokens and its bots' turns (`mcp.call`: the
+  tool, the token, the outcome and a refusal's why, never the arguments; kept 90 days;
+  docs/code/mcp.md, "Audit").
 
 Owner admins read it at Bot → Audit and Settings → Bots → Audit.
 
@@ -1921,7 +1924,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `GET …/bots` | member | → `Bot[]` | 404 | R |
 | `POST …/bots` | admin; a bot's turn for a person who manages the owner (§4.4) | `BotCreate` (with `reports_to`) → `Bot` | 400 `bad_handle`, 409 `handle_taken`, 400 `no_home`, 400 `no_model`, 400 `cycle`, 403 `not_yours_to_change`, 429 `too_many_bots` | ADMIN |
 | `GET …/bots/{handle}` | member | → `Bot` | 404 | R |
-| `PATCH …/bots/{handle}` | admin, person; a bot's turn (§4.4) | `BotPatch` (with `reports_to`) → `Bot`; from a bot, `can_lead` alone → 202 `{approval}` | 400, 400 `cycle`, 409 `handle_taken`, 403 `not_yours_to_change` | ADMIN |
+| `PATCH …/bots/{handle}` | admin, person; a bot's turn (§4.4) | `BotPatch` (with `reports_to`) → `Bot`; from a bot, `can_lead` alone → 202 `{approval}`; `instructions` is a 400 naming `PUT …/instructions` | 400, 400 `cycle`, 409 `handle_taken`, 403 `not_yours_to_change` | ADMIN |
 | `DELETE …/bots/{handle}` | admin, person | → 204. Stops its sessions, deletes its tokens, keeps its audit. | 404 | ADMIN |
 | `PUT …/bots/{handle}/avatar` | admin, person | `image/png` or `image/webp`, at most 512 KiB, square → `Bot` | 400 `bad_image`, 413 | ADMIN |
 | `GET …/bots/{handle}/instructions` | member | → `Instructions` | 404 | R |

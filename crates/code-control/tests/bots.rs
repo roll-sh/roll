@@ -4087,7 +4087,8 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     let at = format!("/v1/code/changes/{change}/auto-land");
     let (s, c) = w.as_person("ana", "PUT", &at, None).await;
     assert_eq!((s, &c["auto_land"]), (StatusCode::OK, &json!({ "by": "ana" })), "{c}");
-    // Its check still running: it waits.
+    // Its check still running: it waits (a while: the finished check itself is what tells it).
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(w.a.req("GET", &format!("/v1/code/changes/{change}"), None, A).await.1["state"], "open");
     w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(check("success")), A).await;
     let mut landed = json!(null);
@@ -4100,6 +4101,9 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     }
     assert_eq!(landed["state"], "landed", "{landed}");
     assert_eq!(landed["ended_by"], "ana", "{landed}");
+    // She hears it landed (her inbox), though nobody's told of what they did themselves.
+    let inbox = w.as_person("ana", "GET", "/v1/code/inbox?reason=auto_land", None).await.1;
+    assert_eq!(inbox.as_array().map(Vec::len), Some(1), "{inbox}");
     let events = w.a.req("GET", &format!("/v1/code/changes/{change}/events"), None, A).await.1;
     assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "auto_land" && e["data"]["on"] == true && e["by"] == "ana"), "{events}");
     // Off again: no auto-land, a line on the timeline.
@@ -4112,4 +4116,45 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     w.a.req("POST", &format!("/v1/code/changes/{other}/checks"), Some(check("success")), A).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(w.a.req("GET", &format!("/v1/code/changes/{other}"), None, A).await.1["state"], "open", "off: it waits for a person");
+    // On, then its person can only read the repo: it doesn't land as them, and goes off.
+    let third = w.change("acme/web").await;
+    w.a.req("POST", &format!("/v1/code/changes/{third}/checks"), Some(check("running")), A).await;
+    w.as_person("ana", "PUT", &format!("/v1/code/changes/{third}/auto-land"), None).await;
+    w.set("ana", RepoPermission::Read);
+    w.a.req("POST", &format!("/v1/code/changes/{third}/checks"), Some(check("success")), A).await;
+    let mut off = false;
+    for _ in 0..100 {
+        let events = w.a.req("GET", &format!("/v1/code/changes/{third}/events"), None, A).await.1;
+        if events.as_array().unwrap().iter().any(|e| e["kind"] == "auto_land" && e["data"]["reason"] == "access") {
+            off = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let c = w.a.req("GET", &format!("/v1/code/changes/{third}"), None, A).await.1;
+    assert!(off && c["state"] == "open" && c.get("auto_land").is_none(), "{c}");
+    w.set("ana", RepoPermission::Write);
+    // Closing turns it off (a reopen waits for a person again).
+    let fourth = w.change("acme/web").await;
+    w.a.req("POST", &format!("/v1/code/changes/{fourth}/checks"), Some(check("running")), A).await;
+    w.as_person("ana", "PUT", &format!("/v1/code/changes/{fourth}/auto-land"), None).await;
+    let closed = w.a.req("POST", &format!("/v1/code/changes/{fourth}/close"), None, A).await.1;
+    assert!(closed.get("auto_land").is_none(), "{closed}");
+    // A check roll.toml declares, not reported yet: it waits for it (a revision starts with none).
+    let (s, v) = w.a.req("POST", "/v1/code/repos/acme/web/land", Some(json!({ "message": "checks", "files": { "roll.toml": { "content": "[checks.test]\nrun = \"true\"\n" } } })), A).await;
+    assert!(s.is_success(), "{s} {v}");
+    let fifth = w.change("acme/web").await;
+    w.as_person("ana", "PUT", &format!("/v1/code/changes/{fifth}/auto-land"), None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(w.a.req("GET", &format!("/v1/code/changes/{fifth}"), None, A).await.1["state"], "open", "test not reported");
+    w.a.req("POST", &format!("/v1/code/changes/{fifth}/checks"), Some(json!({ "name": "test", "status": "success", "source": "external" })), A).await;
+    let mut state = json!(null);
+    for _ in 0..100 {
+        state = w.a.req("GET", &format!("/v1/code/changes/{fifth}"), None, A).await.1["state"].clone();
+        if state == "landed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(state, "landed");
 }

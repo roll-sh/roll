@@ -206,6 +206,13 @@ impl Apps {
     /// Serve SSH on `listener` until it fails (`ROLL_APPS_SSH_LISTEN`). Connections from
     /// `proxy_from` (load balancers, `ROLL_APPS_SSH_PROXY_FROM`) start with a PROXY protocol v2
     /// header naming the client, or are refused.
+    /// How many connections the SSH server holds on this node. Each is given back as its
+    /// connection is dropped, after a failed sign-in is counted: what a test waits on.
+    #[doc(hidden)]
+    pub fn ssh_connections(&self) -> usize {
+        self.ssh_limits.get().map_or(0, |l| l.by_address.lock().values().sum())
+    }
+
     pub async fn serve_ssh(self: Arc<Self>, listener: tokio::net::TcpListener, proxy_from: Vec<ipnet::IpNet>) -> anyhow::Result<()> {
         let key = self.ssh_host_key().await.map_err(|e| anyhow::anyhow!("the SSH host key: {e}"))?;
         let config = Arc::new(russh::server::Config {
@@ -222,7 +229,7 @@ impl Apps {
             preferred: russh::Preferred { key: std::borrow::Cow::Borrowed(KEY_ALGORITHMS), kex: std::borrow::Cow::Borrowed(KEX), ..russh::Preferred::DEFAULT },
             ..Default::default()
         });
-        let limits = Arc::new(Limits::default());
+        let limits = self.ssh_limits.get_or_init(Default::default).clone();
         loop {
             let (socket, peer) = match listener.accept().await {
                 Ok(c) => c,
@@ -394,7 +401,7 @@ struct PreAuth {
 
 /// Connections counted by address, by person and before signing in, on this node.
 #[derive(Default)]
-struct Limits {
+pub(crate) struct Limits {
     by_address: Mutex<HashMap<IpAddr, usize>>,
     by_person: Mutex<HashMap<String, usize>>,
     pre_auth: Mutex<PreAuth>,
