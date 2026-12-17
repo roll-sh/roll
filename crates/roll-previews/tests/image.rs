@@ -89,10 +89,21 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
         let mut wanted = [container.as_str(), proxy_name.as_str()];
         wanted.sort_unstable();
         assert!(on.starts_with("true|") && !on.contains("Gateway") && there == wanted, "{on}");
-        // The proxy is on that network and on Docker's default one, and routes nothing between
+        // The proxy is on that network and on the proxies' way out, and routes nothing between
         // them: forwarding is off in it.
         let sysctls = cli(&["inspect", "-f", "{{json .HostConfig.Sysctls}}", &proxy_name]).await.unwrap();
         assert!(sysctls.contains("\"net.ipv4.ip_forward\":\"0\""), "{sysctls}");
+        // Its way out is never Docker's default network: a bridge where no container reaches
+        // another, so nothing else on the host can use a preview's proxy.
+        let out = docker::WAY_OUT;
+        let nets = cli(&["inspect", "-f", "{{range $n, $c := .NetworkSettings.Networks}}{{$n}} {{end}}", &proxy_name]).await.unwrap();
+        let mut nets: Vec<&str> = nets.split_whitespace().collect();
+        nets.sort_unstable();
+        let mut wanted = [network.as_str(), out];
+        wanted.sort_unstable();
+        assert_eq!(nets, wanted, "the builder's network and the way out, not `bridge`");
+        let icc = cli(&["network", "inspect", "-f", "{{index .Options \"com.docker.network.bridge.enable_icc\"}}", out]).await.unwrap();
+        assert_eq!(icc, "false");
         // This host as a container reaches it: Docker's default bridge's gateway.
         let host = cli(&["network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"]).await.unwrap();
 
@@ -127,6 +138,9 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
         assert!(Docker.has_build(&of("r1")).await);
         let labels = cli(&["image", "inspect", "--format", "{{index .Config.Labels \"sh.roll.code\"}} {{index .Config.Labels \"sh.roll.code.change\"}} {{index .Config.Labels \"sh.roll.code.revision\"}}", &image]).await.unwrap();
         assert_eq!(labels, format!("preview-image test-{id} r1"));
+        // As a preview's containers are: on a network of its own.
+        let preview = format!("roll-test-{id}-own");
+        let net = code_preview::Isolation::network(&Docker, &preview, false).await.unwrap();
         let job = |name: &str, run: &str| code_preview::Job {
             kind: code_preview::Kind::Check,
             name: name.to_string(),
@@ -139,8 +153,9 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
             change: None,
             deadline: Duration::from_secs(60),
             cache: None,
-            network: None,
+            network: net.clone(),
             hardened: false,
+            disk_bytes: None,
             keep: false,
             own_image: true,
         };
@@ -152,6 +167,7 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
             Docker.remove(&name).await;
             assert_eq!((code, out.lock().text()), (0, want), "run {run:?}");
         }
+        code_preview::Isolation::remove_network(&Docker, &preview).await;
         // A closed build's steps have no route at all, not even to the proxy.
         let (ran, said) = build("r2", format!("FROM {BASE}\nRUN nc -w 5 {proxy} </dev/null && exit 9 || true\n"), true, 1 << 30).await;
         assert_eq!(ran.unwrap(), 0, "{said}");
