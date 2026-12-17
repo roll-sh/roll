@@ -2986,7 +2986,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   "Review requested" and "Yours" sit beside it for someone signed in. A search naming `@me`
   loads in the browser as the viewer (the server reads public repos anonymously).
 
-## Issue list filters (#TAG)
+## Issue list filters (#2958)
 
 - `GET …/work` takes `author` and `assignee` (names, any case; `@me` is the caller, `none` is
   nobody), and its `label` matches in any case; `list_work` passes them through. The change list
