@@ -2956,7 +2956,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Update branch skips a changeset main already has (nothing left of it), as git does, and says why
   it can't replay here (a merge, too long) from a typed stop rather than an error's words.
 
-## Small browse fixes (#SMALL)
+## Small browse fixes (#2949)
 
 - A semicolon CSV (a spreadsheet's where a comma is the decimal point) reads as its columns: the
   first line's separator outside quotes decides.
