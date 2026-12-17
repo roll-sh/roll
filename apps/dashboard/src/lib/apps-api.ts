@@ -520,6 +520,8 @@ export interface NewService {
   links?: { kind: LinkKind; ref: string; prefix?: string }[];
   /** A repo source: production follows it (default: the repo's default branch). */
   branch?: string;
+  /** The site whose functions it runs ("Run its functions"): its edge paths go to this service, kept by id. */
+  functions_for?: string;
   x?: number;
   y?: number;
 }
@@ -3037,7 +3039,7 @@ export const FUNCTION_ROUTES: Record<string, string> = { "netlify/functions": "/
  */
 export async function runFunctions(siteId: string, env: string, dirs: string[]): Promise<Service> {
   const site = await appsApi.service(siteId);
-  const fns = await appsApi.create({ project: site.project, name: `${site.name}-fn`.slice(0, 40), source: site.source, build: { ...site.build, builder: "functions" }, run: { port: 8080 } });
+  const fns = await appsApi.create({ project: site.project, name: `${site.name}-fn`.slice(0, 40), source: site.source, build: { ...site.build, builder: "functions" }, run: { port: 8080 }, functions_for: site.id });
   const current = await appsApi.environment(siteId, env);
   const wanted = dirs.map((d) => FUNCTION_ROUTES[d]).filter((p): p is string => !!p);
   const routes = [...(current.routes ?? []).filter((r) => !wanted.includes(r.path)), ...wanted.map((path) => ({ path, service: fns.name }))];

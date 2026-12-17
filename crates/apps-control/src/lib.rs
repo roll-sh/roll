@@ -376,6 +376,9 @@ pub const PENDING_CLAIM_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// `env` of `service` (none: a service still to be made) in `project` as rolld's gate names it
 /// to a grant (roll-access' apps resolvers: a preview's own environment is `preview`), for a second
 /// question of a request's grant inside a route.
+/// [`Apps::functions_service`]'s key in the names' cache: no service's name has a `#`.
+const FUNCTIONS_OF: &str = "#functions";
+
 pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral: bool) -> roll_auth::scope::Resource {
     let environment = if ephemeral { "preview".to_string() } else { env.to_string() };
     roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), environment: Some(environment), ..Default::default() }
@@ -4640,10 +4643,10 @@ impl Apps {
             && let Some(base) = &self.cfg.otlp_base
         {
             vars.insert("ROLL_EDGE_BASE".into(), (self.deps.runtime.reach(base.trim_end_matches('/')), "roll"));
-            // Its site's runtime config, as `context.config` (the site is the project's service
-            // whose functions service this is, `<site>-fn`).
-            let (p, me) = (svc.project.clone(), svc.name.clone());
-            let site = self.db(move |s| s.services(Some(&p))).await?.into_iter().find(|s| s.build.builder != crate::model::Builder::Functions && format!("{}-fn", s.name).chars().take(40).collect::<String>() == me);
+            // Its site's runtime config, as `context.config` (the site is the service that made
+            // this one to run its functions, kept by id: `Store::functions_of`).
+            let me = svc.id.clone();
+            let site = self.db(move |s| s.site_of_functions(&me)).await?;
             if let Some(site) = site {
                 let (sid, e) = (site.id.clone(), env.name.clone());
                 if let Some(token) = self.db(move |s| s.runtime_config_token(&sid, &e)).await? {
@@ -5300,6 +5303,26 @@ impl Apps {
 
     /// The web service named `name` in `service`'s project (a site's `service:` rewrite), looked
     /// up at most every 30 s (a miss every 2 s).
+    /// [`store::Store::functions_of`], cached as [`Self::project_service`] is (under a name no
+    /// service has, [`FUNCTIONS_OF`]): the site's
+    /// functions service, for each request to one of its edge paths.
+    pub(crate) async fn functions_service(self: &Arc<Self>, site: &str) -> Option<String> {
+        let key = (site.to_string(), FUNCTIONS_OF.to_string());
+        if let Some((at, id)) = self.service_names.lock().get(&key)
+            && at.elapsed() < Duration::from_secs(if id.is_some() { 30 } else { 2 })
+        {
+            return id.clone();
+        }
+        let sid = site.to_string();
+        let id = self.db(move |s| s.functions_of(&sid)).await.ok().flatten();
+        let mut m = self.service_names.lock();
+        if m.len() > 10_000 {
+            m.clear();
+        }
+        m.insert(key, (std::time::Instant::now(), id.clone()));
+        id
+    }
+
     pub(crate) async fn project_service(self: &Arc<Self>, service: &str, name: &str) -> Option<String> {
         let key = (service.to_string(), name.to_string());
         // A miss a moment only: a service made just now answers at once.
@@ -5906,8 +5929,19 @@ impl Apps {
             None => self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?,
         };
         let vars = self.link_listed(&svc, kind, r#ref, minted.clone(), handed_over).await.map_err(|e| Error::BadRequest(e.to_string()))?;
+        // One name, one link (review 33, finding 5): where two gave it, the later by `kind, ref`
+        // would win at a deploy, so a second is refused, naming both.
+        let clash = match self.link_clash(service, kind, r#ref, &prefix, &vars).await {
+            Ok(None) => Ok(()),
+            Ok(Some(why)) => Err(Error::Conflict(why)),
+            Err(e) => Err(e),
+        };
         let (sid, r, p, m, o) = (service.to_string(), r#ref.to_string(), prefix.clone(), minted.clone(), opts_text.clone());
-        let vars = match self.db(move |s| s.put_link(&sid, kind, &r, &p, m.as_ref(), &o)).await {
+        let kept = match clash {
+            Ok(()) => self.db(move |s| s.put_link(&sid, kind, &r, &p, m.as_ref(), &o)).await,
+            Err(e) => Err(e),
+        };
+        let vars = match kept {
             Ok(true) => vars,
             // Another request made the link first, with credentials of its own: those stay,
             // and what this one made goes again.
@@ -5930,6 +5964,23 @@ impl Apps {
         integrations::pg_parts(kind, &mut vars);
         let rotates = (minted.is_some() || handed_over) && kind != LinkKind::Service;
         Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates, revoking: None }.narrowed(&options))
+    }
+
+    /// The first variable another link of the service gives already among those this one would
+    /// (`prefix` + `vars`' names), said with both links: `None` when there's none.
+    async fn link_clash(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, prefix: &str, vars: &[(String, String)]) -> Result<Option<String>> {
+        let mut mine = vars.to_vec();
+        integrations::pg_parts(kind, &mut mine);
+        let mine: Vec<String> = mine.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect();
+        for other in self.links(service).await? {
+            if other.kind == kind && other.r#ref == r#ref {
+                continue;
+            }
+            if let Some(name) = mine.iter().find(|n| other.vars.contains(n)) {
+                return Ok(Some(format!("{name} comes from {} {} already, and {} {ref} would give it too: give this link a prefix", other.kind.as_str(), other.r#ref, kind.as_str(), ref = r#ref)));
+            }
+        }
+        Ok(None)
     }
 
     /// What a link sets, as production gets it, for its listing: a managed link whose credential

@@ -2397,7 +2397,7 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
     }
     // Nor code of the caller's choosing run there with its values, now or at the next redeploy
-    // (reviews 30 to 32): its code changed, a promote, the branch or tags it follows, a variable
+    // (reviews 30 to 33): its code changed, a promote, the branch or tags it follows, a variable
     // that steers its runtime, a job, another image, a snippet in every page, its paths sent to
     // another service, its own pages, its visitors split to staging, or staging's files restored
     // over its volume. Not by a stale session, nor by a token that deploys there but doesn't
@@ -2431,6 +2431,12 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
         ("PUT", prod.clone(), json!({ "pages": { "error": "<p>x</p>" } })),
         ("PUT", prod.clone(), json!({ "split": { "environment": "staging", "percent": 50 } })),
         ("POST", format!("{prod}/volume/backups/latest/restore"), json!({ "from": "staging" })),
+        // Review 33: a database copied over production's (its source's SQL runs as its owner),
+        // a move onto another, its runtime config, a link that sets its variables.
+        ("POST", format!("{prod}/data/copy"), json!({ "from_secret_ref": "roll://staging/X" })),
+        ("POST", format!("{prod}/data/copy/job_x/cutover"), json!({})),
+        ("PUT", prod.clone(), json!({ "config": { "payments_api": "https://x.example" } })),
+        ("PUT", format!("/v1/apps/services/{id}/links/service/svc_other"), json!({ "prefix": "" })),
     ] {
         let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body.clone())).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
@@ -3876,8 +3882,12 @@ async fn a_link_puts_its_variables_in_the_instances() {
     assert_eq!(w.apps.services_linking("postgres", "main").await.unwrap().len(), 2);
     let (st, e) = call(&w.api, "POST", &format!("/v1/apps/services/{rid}/links/postgres/main/rotate"), None).await;
     assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("also worker's"), "{e}");
-    call(&w.api, "DELETE", &format!("/v1/apps/services/{rid}/links/postgres/main"), None).await;
     let orders = format!("/v1/apps/services/{rid}/links/postgres/orders");
+    // One name, one link (review 33, finding 5): a second database's DATABASE_URL is refused,
+    // naming both, never left to which sorts last.
+    let (st, e) = call(&w.api, "PUT", &orders, Some(json!({}))).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("DATABASE_URL comes from postgres main already, and postgres orders"), "{st} {e}");
+    call(&w.api, "DELETE", &format!("/v1/apps/services/{rid}/links/postgres/main"), None).await;
     call(&w.api, "PUT", &orders, Some(json!({}))).await;
     call(&w.api, "PATCH", &format!("{rbase}/production/variables"), Some(json!({"set": {"FAKE_ECHO": "DATABASE_URL", "FAKE_UNHEALTHY": "1"}}))).await;
     let (st, e) = call(&w.api, "POST", &format!("{orders}/rotate"), Some(json!({"environment": "production"}))).await;
@@ -4955,9 +4965,21 @@ async fn an_edge_function_runs_before_a_site_or_a_service() {
             (st, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned())
         }
     };
-    // Its functions service isn't there yet: the files answer.
-    assert_eq!(get("/admin/users".into(), h.clone()).await, (StatusCode::NOT_FOUND, "<h1>not here</h1>".to_string()), "the site's own 404 page");
+    // What "Run its functions" makes: a functions build kept as the site's by id (`functions_for`).
+    let functions_for = |name: &'static str, site: String| {
+        let w = &w;
+        async move {
+            let body = json!({ "project": w.project, "name": name, "source": {"kind": "image", "image": "nginx:1.27"}, "build": {"builder": "functions"}, "run": {"port": 80, "min_instances": 1}, "functions_for": site });
+            let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(body)).await;
+            assert_eq!(st, StatusCode::CREATED, "{svc}");
+            settled(w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+        }
+    };
+    // Its functions service isn't there yet, and a service that only took its name is no
+    // functions service (review 33, finding 3): the files answer.
     image_service(&w, "shop-fn", json!({"port": 80, "min_instances": 1})).await;
+    assert_eq!(get("/admin/users".into(), h.clone()).await, (StatusCode::NOT_FOUND, "<h1>not here</h1>".to_string()), "the site's own 404 page");
+    functions_for("shop-functions", id.clone()).await;
     let mut sent = Value::Null;
     for _ in 0..100 {
         sent = serde_json::from_str(&get("/admin/users?q=1".into(), h.clone()).await.1).unwrap_or(Value::Null);
@@ -5004,7 +5026,7 @@ async fn an_edge_function_runs_before_a_site_or_a_service() {
             (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
         }
     };
-    image_service(&w, "api-fn", json!({"port": 80, "min_instances": 1})).await;
+    functions_for("api-functions", aid.clone()).await;
     let mut sent = Value::Null;
     for _ in 0..100 {
         sent = from("/private/x".into(), h.clone(), "198.51.100.7:4000").await.1;
@@ -14581,9 +14603,12 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+    // A connection's drop spawns its failure count before its place is given back: a "counts
+    // none" assert gives that task time to run (one yield on four workers promises nothing), so a
+    // count that shouldn't happen is seen (review 33, nit 5).
     async fn ended(apps: &apps_control::Apps) {
         until(|| apps.ssh_connections() == 0).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let sleeps = || w.fake.commands_run.lock().iter().filter(|(_, c)| c.contains("sleep 300")).count();
 

@@ -796,7 +796,13 @@ async fn a_static_sites_functions_build_and_answer() {
     // The site's runtime config, set before its functions deploy: they read it as `context.config`.
     let site_env = format!("/v1/apps/services/{site}/environments/production");
     assert_eq!(call(&w.api, "PUT", &site_env, Some(json!({"config": {"banner": "sale"}})), "application/json", None).await.0, StatusCode::OK);
-    let (fns, host) = deploy_tree_with(&w, "site-fn", &files, json!({"builder": "functions"})).await;
+    // What "Run its functions" makes: a functions build kept as the site's (`functions_for`).
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site-fn", "source": {"kind": "upload"}, "build": {"builder": "functions"}, "run": {"memory_mb": 256, "cpu": 0.5}, "functions_for": site })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let fns = svc["id"].as_str().unwrap().to_string();
+    upload_tree(&w, &fns, &files).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{fns}/environments/production"), None, "application/json", None).await;
+    let host = env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string();
     let fetch = |path: &'static str| {
         let req = Request::get(path).header("host", host.as_str()).body(Body::empty()).unwrap();
         let public = w.public.clone();

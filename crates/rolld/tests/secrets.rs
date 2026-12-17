@@ -1472,7 +1472,8 @@ async fn apps_shows_a_staging_reference_to_production_only_to_who_may_reveal_pro
 /// (docs/secrets.md, "Approved reveals") only as roll secrets would: an admin account's session
 /// (a person, who waits; roll apps is the admins' for now) gets 403 `reveal_approval_required` from
 /// `…/variables/values` until another person approves her reveal request, then the values once
-/// (the service's folder and the root under one approval), and the refusal again after.
+/// (the service's folder and the root under one approval), and the refusal again after. Her
+/// agent's job through roll MCP on her session never spends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn apps_shows_a_gated_persons_values_only_under_an_approval_used_once() {
     const DASHBOARD: &str = "https://roll.sh";
@@ -1514,6 +1515,12 @@ async fn apps_shows_a_gated_persons_values_only_under_an_approval_used_once() {
     assert_eq!(s, 201, "{asked}");
     let approve = format!("{secrets}/reveal-requests/{}/approve", asked["id"].as_str().unwrap());
     assert_eq!(r.post(&approve, json!({})).await["state"], "approved");
+    // Her agent's tool call through roll MCP, on her session, never spends it (review 33, finding
+    // 1): a job would print every value, and roll apps asks roll secrets with the call's MCP mark.
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "apps_run_job", "arguments": { "service": id, "env": "production", "command": "env" } } });
+    let resp = r.http.post(format!("{}/v1/mcp", r.api)).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf).header("accept", "application/json").json(&call).send().await.unwrap();
+    let (s, v) = (resp.status().as_u16(), resp.json::<Value>().await.unwrap_or_default());
+    assert!(s == 200 && v["result"]["isError"] == true && v.to_string().contains("never uses one") && !v.to_string().contains("fake-"), "{s} {v}");
     let (s, v) = as_ada(reqwest::Method::GET, values.clone(), None).await;
     assert_eq!((s, v["DB_PASSWORD"].as_str(), v["WEB_KEY"].as_str()), (200, Some("fake-production-password"), Some("fake-web-key")), "{v}");
     refused(as_ada(reqwest::Method::GET, values, None).await);

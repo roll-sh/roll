@@ -6544,7 +6544,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let name: String = format!("{}-fn", s(&svc["name"])).chars().take(40).collect();
             let mut build = svc["build"].clone();
             build["builder"] = json!("functions");
-            let fns = api.post("/v1/apps/services", json!({ "project": svc["project"], "name": name, "source": svc["source"], "build": build, "run": { "port": 8080 } })).await?;
+            let fns = api.post("/v1/apps/services", json!({ "project": svc["project"], "name": name, "source": svc["source"], "build": build, "run": { "port": 8080 }, "functions_for": svc["id"] })).await?;
             let wanted: Vec<&str> = dirs.iter().filter_map(|d| match d.as_str() { "netlify/functions" => Some("/.netlify/functions/*"), "api" => Some("/api/*"), _ => None }).collect();
             let mut routes: Vec<Value> = env["routes"].as_array().cloned().unwrap_or_default().into_iter().filter(|r| !wanted.contains(&r["path"].as_str().unwrap_or(""))).collect();
             routes.extend(wanted.iter().map(|p| json!({ "path": p, "service": name })));
