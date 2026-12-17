@@ -731,8 +731,12 @@ impl Engine {
             self.report(row).await;
             return Ok(());
         }
-        // Under its cap again (a reset, a raised cap): what was kept down may wake.
-        if self.store.runtime_fact::<bool>(&r.id, "held_down")?.is_some() {
+        // 2b. The month's budget, spent under `budget_action: "sleep"`: it goes to sleep, once a
+        // hold, and the project's optional runs wait (`budget.rs`).
+        let budget_spent = self.budget_converge(r).await?;
+        // Under its cap again (a reset, a raised cap) and not asleep for the budget: what was
+        // kept down may wake.
+        if self.store.runtime_fact::<bool>(&r.id, "held_down")?.is_some() && !self.budget_asleep(&r.id)? {
             for svc in self.store.services(&r.id)? {
                 self.apps.hold_down(&r.id, &svc.name, false).await.map_err(|e| anyhow::anyhow!("letting {} wake again: {e:#}", svc.name))?;
             }
@@ -936,7 +940,7 @@ impl Engine {
                         },
                         None => String::new(),
                     };
-                    let spec = ServiceSpec { name: c.name.clone(), dir: None, image: String::new(), dockerfile: None, build: None, build_in_tree: false, run: String::new(), port: 0, memory_mb: c.memory_mb, cpus: 0.0, env: Vec::new(), health: None, skew_protection: false, states: Vec::new(), pages: Vec::new(), hide: Vec::new(), watch: Vec::new() };
+                    let spec = ServiceSpec { name: c.name.clone(), dir: None, image: String::new(), dockerfile: None, build: None, build_in_tree: false, run: String::new(), port: 0, worker: false, memory_mb: c.memory_mb, cpus: 0.0, env: Vec::new(), health: None, skew_protection: false, states: Vec::new(), pages: Vec::new(), hide: Vec::new(), watch: Vec::new() };
                     wanted.push((spec, c.repo.unwrap_or_default(), rev, true));
                 }
             }
@@ -986,7 +990,11 @@ impl Engine {
             }
             // What it costs is what it runs with: a backend's preview size when it has one.
             let memory_mb = if on_apps { self.apps.memory_mb(&r.id, &spec.name).await.unwrap_or(spec.memory_mb) } else { spec.memory_mb };
-            let svc = self.store.want_service(&r.id, &spec.name, &repo, &rev, memory_mb, &|h| self.cfg.url_in(domain.as_ref(), h))?;
+            // A worker has a row (its state, its running time) and no URL.
+            let svc = match spec.worker {
+                true => self.store.want_worker(&r.id, &spec.name, &repo, &rev, memory_mb)?,
+                false => self.store.want_service(&r.id, &spec.name, &repo, &rev, memory_mb, &|h| self.cfg.url_in(domain.as_ref(), h))?,
+            };
             // A redeploy when the revision moved, or what it's deployed with did (its variables:
             // a reset's new URLs, changed overrides; on roll apps its access): the runtime
             // restarts it on its next request, roll apps redeploys it.
@@ -1021,8 +1029,10 @@ impl Engine {
             // Moved only by a rebuild (or with one): the same head built again, nothing cached.
             let fresh = rebuilds > 0 && was.as_deref().and_then(|w| w.rsplit_once("#r")).is_none_or(|(_, n)| n != rebuilds.to_string());
             // The head it ran stays reachable at a URL of its own (Vercel's per-push URLs): the
-            // change's own services on the runtime, a trusted change's.
+            // change's own services on the runtime, a trusted change's. Never a worker's: an
+            // earlier push is a URL to visit, and it has none.
             if !on_apps
+                && !spec.worker
                 && repo == r.repo
                 && r.trusted
                 && let Some(old) = svc.deployed.as_deref().filter(|d| *d != rev && !d.is_empty())
@@ -1191,7 +1201,7 @@ impl Engine {
         // (roll search: a page that searches from the browser). Best effort: a branch that
         // couldn't be told is a problem on the preview, the pass goes on.
         let pinned = self.store.pinned(&r.id)?;
-        let urls: Vec<String> = self.store.services(&r.id)?.into_iter().map(|s| s.url).chain(pinned.iter().map(|p| p.url.clone())).collect();
+        let urls: Vec<String> = self.store.web_services(&r.id)?.into_iter().map(|s| s.url).chain(pinned.iter().map(|p| p.url.clone())).collect();
         for res in self.store.resources(&r.id)? {
             let (Some(branch), Ok(b)) = (&res.r#ref, self.brancher(res.kind)) else { continue };
             if let Err(e) = b.serve(&res.parent, branch, res.kept.as_deref(), &urls).await {
@@ -1273,7 +1283,7 @@ impl Engine {
             }
         }
         // 5. Settled.
-        let running = self.store.services(&r.id)?.iter().any(|x| x.state == ServiceState::Running);
+        let running = crate::awake(&self.store.services(&r.id)?);
         let error = (!problems.is_empty()).then(|| problems.join("; "));
         let was = r.state;
         let row = self.store.update(&r.id, |row| {
@@ -1291,13 +1301,13 @@ impl Engine {
         self.report(row).await;
         // 5b. Warm: the change's own services just deployed are woken after the pass, so the first
         // visit after a push doesn't wait for a cold start.
-        if ready && s.warm && r.change_id.is_some() && !r.asleep {
+        if ready && s.warm && r.change_id.is_some() && !r.asleep && !budget_spent {
             self.warm_wanted.lock().extend(deployed.into_iter().map(|svc| (r.id.clone(), svc)));
         }
         // 6. A screenshot of the first service, once per head (best effort; it wakes the service):
         // taken after the pass, never in a converge slot. A default branch's again at its head
         // for the stories the open changes took and it hasn't.
-        if ready && s.checks.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await || self.flows_due(r).await) {
+        if ready && s.checks.screenshot && self.shot_due(r).await {
             self.shots_wanted.lock().insert(r.id.clone());
         }
         Ok(())
@@ -1443,7 +1453,8 @@ impl Engine {
     /// The first service's screenshot at `r`'s head: `true` when one was kept. Not taken (a
     /// backend that can't, a failure) is remembered for the head, and the last one taken stays.
     pub(super) async fn take_screenshot(&self, r: &Row) -> bool {
-        let Ok(Some(first)) = self.store.services(&r.id).map(|v| v.into_iter().next()) else { return false };
+        // The first service that answers: a worker has no page.
+        let Ok(Some(first)) = self.store.web_services(&r.id).map(|v| v.into_iter().next()) else { return false };
         // Where no browser runs beside a preview nothing is asked for: said, then remembered for
         // the head as any run that took nothing is.
         if let Ok(can) = self.apps.can(&r.project_id).await
@@ -1458,6 +1469,11 @@ impl Engine {
             .settings(&r.project_id)
             .map(|s| (s.checks.pages, s.checks.hide, s.checks.widths, s.checks.openapi, s.checks.endpoints, s.checks.states, s.checks.browsers, s.checks.storybook, s.checks.modes))
             .unwrap_or_default();
+        // The month's budget spent under `budget_action: "sleep"`: the other browsers' runs and
+        // the flows' replays wait (the run in Chromium is what its reviews and checks read).
+        let budget_spent = self.budget_spent(&r.project_id);
+        let other_browsers = !browsers.is_empty();
+        let browsers = if budget_spent { Vec::new() } else { browsers };
         // Its Storybook's service and where it serves it (`checks.storybook`).
         let storybook: Option<(String, String)> = storybook.as_deref().and_then(crate::settings::storybook_entry).map(|(s, p)| (s.to_string(), p.to_string()));
         // What the first service's own repo says its screenshots take, at the revision it runs
@@ -1519,6 +1535,16 @@ impl Engine {
             warn!(preview = %r.id, error = %e, "previews: reading the project's flows");
             Vec::new()
         });
+        let flows = if budget_spent {
+            // What this head's run leaves out is taken once the budget holds no longer.
+            if (other_browsers || !flows.is_empty()) && self.store.set_runtime_fact(&r.id, super::budget::SKIPPED, Some(&r.build().to_string())).unwrap_or(false) {
+                let _ = self.store.log(&r.id, "its flows and other browsers' runs wait at this head: the project's preview budget is spent (budget_action sleep)");
+            }
+            Vec::new()
+        } else {
+            let _ = self.store.set_runtime_fact::<String>(&r.id, super::budget::SKIPPED, None);
+            flows
+        };
         // In Chromium, and in each other engine the project asks for (`checks.flow_browsers`).
         let engines = self.flow_engines(r);
         let flow_keys: Vec<String> = flows.iter().flat_map(|f| std::iter::once(None).chain(engines.iter().map(|e| Some(e.as_str()))).flat_map(|e| f.pages_in(e))).collect();
@@ -2612,6 +2638,7 @@ impl Engine {
         self.secrets_told.lock().remove(&r.id);
         self.egress_told.lock().remove(&r.id);
         self.git_reporting.lock().remove(&r.id);
+        self.budget_turns.lock().remove(&r.id);
         self.forget_masks(&r.id);
         info!(preview = %r.id, "previews: deleted");
         Ok(())

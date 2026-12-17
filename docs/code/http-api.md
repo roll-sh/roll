@@ -1865,7 +1865,7 @@ A `release` event is `{action: "published" | "created" /* a draft saved */ | "ed
 promised in the write that made it; a deleted release is as it was, its tag kept. A draft's events
 (saved, edited, deleted) go to webhooks and automations and to its writers' streams, never to a
 reader's.
-A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month},
+A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month, action /* "notify" | "sleep": what the project does at 100% */, lifted? /* "raised" | "notify" | "month": a spent budget holds its previews asleep no longer; percent is then the share spent now */},
 dashboard_url}`: the repo's workspace project's previews passed that share of their monthly budget
 (docs/previews.md). A `masking` event is `{masking: {project, project_name, resources: [{resource,
 columns}]}, dashboard_url}`: how many columns of each of the project's parents its previews masked by

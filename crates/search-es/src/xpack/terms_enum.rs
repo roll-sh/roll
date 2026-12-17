@@ -304,7 +304,13 @@ fn enumerate(
                 continue;
             }
         }
-        let dict = match dict_of(&t.table(), field) {
+        // On the reader's fields: an alias of a hidden field is hidden with it, whatever its
+        // own name.
+        let table = match security.and_then(|s| s.fields(READ, &t.idx.name)) {
+            Some(f) => std::sync::Arc::new(t.table().restricted(&f)),
+            None => t.table(),
+        };
+        let dict = match dict_of(&table, field) {
             Ok(Some(d)) => d,
             Ok(None) => continue,
             Err(()) => {

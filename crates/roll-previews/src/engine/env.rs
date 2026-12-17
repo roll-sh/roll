@@ -122,9 +122,15 @@ impl EnvSource for Engine {
             }
         }
         set(&mut env, "ROLL_PREVIEW", r.id.clone());
-        set(&mut env, "ROLL_PREVIEW_URL", url);
+        // A worker has no URL of its own: the preview's (its first web service's), when it has one.
+        match (spec.worker, services.iter().find(|x| !x.worker)) {
+            (false, _) => set(&mut env, "ROLL_PREVIEW_URL", url),
+            (true, Some(web)) => set(&mut env, "ROLL_PREVIEW_URL", web.url.clone()),
+            (true, None) => {}
+        }
         // A replayed write never reaches a service on the real branches through roll's URLs.
-        for other in services.iter().filter(|_| !replay) {
+        // Each web service's URL, to a worker too; a worker has none to give.
+        for other in services.iter().filter(|x| !replay && !x.worker) {
             set(&mut env, &format!("ROLL_PREVIEW_URL_{}", env_suffix(&other.name)), other.url.clone());
         }
         // The key that opens them to it (`x-roll-preview-key`; the runtime's gate): its own
@@ -134,7 +140,10 @@ impl EnvSource for Engine {
             self.add_masks(preview, vec![key.clone()]);
             set(&mut env, "ROLL_PREVIEW_KEY", key);
         }
-        set(&mut env, "PORT", spec.port.to_string());
+        // A worker listens nowhere.
+        if !spec.worker {
+            set(&mut env, "PORT", spec.port.to_string());
+        }
         set(&mut env, "ROLL_REPO", svc.repo.clone());
         set(&mut env, "ROLL_CHANGESET", rev.clone());
         // What a request names to reach this push again (`x-deployment-id`, `?dpl=`), as roll apps'.
@@ -291,7 +300,7 @@ impl Engine {
             let _ = self.store.add_active(preview, service, active_ms);
         }
         let Ok(services) = self.store.services(preview) else { return };
-        let running = services.iter().any(|s| s.state == ServiceState::Running);
+        let running = crate::awake(&services);
         let Ok(row) = self.store.update(preview, |row| {
             if matches!(row.state, State::Ready | State::Sleeping) {
                 row.state = if running { State::Ready } else { State::Sleeping };

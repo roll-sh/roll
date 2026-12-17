@@ -1392,12 +1392,30 @@ async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app
 pub struct Bound {
     /// Rows kept, across its statements.
     pub rows: usize,
-    /// Bytes of their cells kept.
+    /// Bytes of their cells kept, each counted as JSON holds it ([`cell_bytes`]).
     pub bytes: usize,
     /// Past this, the SQL is cancelled (Postgres's cancel request: a `SET statement_timeout` in
     /// it doesn't outlast it) and it fails.
     pub ms: u64,
 }
+
+/// What a cell of an answer counts against a [`Bound`]'s bytes: [`CELL_BYTES`], plus its text as
+/// JSON escapes it (a quote or a backslash two bytes, another control character up to six). A
+/// null or an empty cell isn't free, so a wide answer of them is bounded too (apps' review 31,
+/// finding 7): every cell is held, then written, then read again by whoever asked.
+fn cell_bytes(cell: Option<&str>) -> usize {
+    CELL_BYTES
+        + cell.map_or(0, |s| {
+            s.bytes().map(|b| match b {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+                b if b < 0x20 => 6,
+                _ => 1,
+            }).sum()
+        })
+}
+
+/// What every cell of an answer costs against a [`Bound`] before its text ([`cell_bytes`]).
+pub const CELL_BYTES: usize = 8;
 
 /// `sql` as a simple query on `client`: every message, or within `bound` the rows that fit it.
 /// Rows past it are read and let go, so its statements finish as sent (a write isn't undone
@@ -1419,7 +1437,7 @@ async fn simple(client: &tokio_postgres::Client, sql: &str, bound: Option<Bound>
                 Some(Err(_)) if late => return Err(ControlError::Invalid(format!("57014: it ran past {} ms, so it was cancelled", b.ms))),
                 Some(Err(e)) => return Err(ControlError::Invalid(pg_error_text(&e))),
                 Some(Ok(SimpleQueryMessage::Row(r))) => {
-                    let size: usize = (0..r.len()).map(|i| r.get(i).map_or(0, str::len)).sum();
+                    let size: usize = (0..r.len()).map(|i| cell_bytes(r.get(i))).sum();
                     if rows < b.rows && bytes + size <= b.bytes {
                         rows += 1;
                         bytes += size;

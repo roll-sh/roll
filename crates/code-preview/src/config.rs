@@ -32,6 +32,12 @@
 //! run = "pnpm start"
 //! port = 3000
 //!
+//! [[preview.services]]   # a worker: no port, no health, no host (it serves nothing)
+//! name = "jobs"
+//! worker = true
+//! image = "node:22"
+//! run = "pnpm jobs"
+//!
 //! [queue]                # the merge queue (code_control::settings)
 //! checks = ["test"]
 //! batch_size = 8
@@ -161,7 +167,12 @@ pub struct PreviewSpec {
     /// the whole filesystem (Docker) doesn't read it.
     pub build_in_tree: bool,
     pub run: String,
+    /// Where its app listens. 0 for a [`PreviewSpec::worker`], which listens nowhere.
     pub port: u16,
+    /// `worker = true`: a background process beside the preview's web services (a queue's
+    /// consumer, a scheduler). It serves nothing, so it has no `port`, no `health` and no host or
+    /// URL; it's started and slept with the web services (docs/previews.md, "Workers").
+    pub worker: bool,
     /// A path the service answers 2xx/3xx on once it works: a preview is ready only then.
     pub health: Option<String>,
     /// A page loaded before a push keeps reaching the push that served it (roll previews' skew
@@ -401,6 +412,10 @@ struct RawPreview {
     build_keeps: Option<String>,
     run: Option<String>,
     port: Option<u16>,
+    worker: Option<bool>,
+    /// Never a key: a service's host is roll's to name. Read only to say so (and why a worker
+    /// has none), rather than as an unknown key.
+    host: Option<toml::Value>,
     health: Option<String>,
     skew_protection: Option<bool>,
     postgres: Option<String>,
@@ -434,6 +449,8 @@ impl RawPreview {
             || self.build_keeps.is_some()
             || self.run.is_some()
             || self.port.is_some()
+            || self.worker.is_some()
+            || self.host.is_some()
             || self.health.is_some()
             || self.skew_protection.is_some()
             || self.memory.is_some()
@@ -577,8 +594,29 @@ impl RollToml {
 
 /// A service's keys (`[preview]`, or one of `[[preview.services]]`, `at`) checked.
 fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
+    let worker = p.worker.unwrap_or(false);
+    if worker {
+        // A worker serves nothing: each key that only means something for what's served says so.
+        let nothing_served = "a worker serves nothing (worker = true: no port, no health, no host or URL)";
+        let set = [
+            ("port", p.port.is_some(), "nothing listens for the preview's visitors"),
+            ("health", p.health.is_some(), "there's no path to ask: it counts as up while its command runs"),
+            ("host", p.host.is_some(), "it gets no host and no URL"),
+            ("skew_protection", p.skew_protection.is_some(), "no page is loaded from it"),
+            ("pages", !p.pages.is_empty(), "it has no pages to screenshot"),
+            ("hide", !p.hide.is_empty(), "it has no pages to screenshot"),
+            ("states", !p.states.is_empty(), "it has no pages to screenshot"),
+        ];
+        if let Some((key, _, why)) = set.iter().find(|(_, is_set, _)| *is_set) {
+            return Err(format!("{FILE} {at}: {key} isn't a worker's key: {nothing_served}, so {why}. Drop {key}, or drop worker = true for a web service"));
+        }
+    } else if p.host.is_some() {
+        return Err(format!("{FILE} {at}: host isn't a key: roll names a service's host (<name>-<preview>.<domain>)"));
+    }
+    // A worker listens nowhere: its port is none, where every other service needs one.
+    let port_or_none = if worker { Some(0) } else { p.port };
     // The repo's own Dockerfile instead of an image to run `build` and `run` in: one or the other.
-    let (img, cmd, port) = match (&p.dockerfile, p.image, p.run, p.port) {
+    let (img, cmd, port) = match (&p.dockerfile, p.image, p.run, port_or_none) {
         (Some(_), Some(_), ..) => {
             return Err(format!("{FILE} {at}: dockerfile and image are one or the other (dockerfile builds the service's image from the repo's own Dockerfile; image names one to run build and run in)"));
         }
@@ -594,9 +632,10 @@ fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
             (String::new(), cmd.map(|c| run(at, c)).transpose()?.unwrap_or_default(), port)
         }
         (None, Some(img), Some(cmd), Some(port)) => (image(at, img)?, run(at, cmd)?, port),
+        (None, ..) if worker => return Err(format!("{FILE} {at}: image and run are required (or dockerfile, for the repo's own Dockerfile)")),
         (None, ..) => return Err(format!("{FILE} {at}: image, run and port are required (or dockerfile and port, for the repo's own Dockerfile)")),
     };
-    if port == 0 {
+    if port == 0 && !worker {
         return Err(format!("{FILE} {at}: port must be 1-65535"));
     }
     if let Some(id) = &p.postgres
@@ -630,6 +669,7 @@ fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
         build: p.build.map(|b| command(at, "build", b)).transpose()?,
         run: cmd,
         port,
+        worker,
         health: match p.health {
             Some(h) if h.starts_with('/') && h.len() <= 200 && !h.contains(|c: char| c.is_control() || c.is_whitespace()) => Some(h),
             Some(_) => return Err(format!("{FILE} {at}: health is a path starting with / (at most 200 characters, no spaces)")),
@@ -859,6 +899,37 @@ mod tests {
         std::os::unix::fs::symlink("docker", tree.path().join("apps/web/linked")).unwrap();
         assert!(dockerfile_in(tree.path(), Some("apps/web"), "Dockerfile").unwrap_err().contains("apps/web/Dockerfile is a link"));
         assert!(dockerfile_in(tree.path(), Some("apps/web"), "linked/web.Dockerfile").unwrap_err().contains("apps/web/linked is a link"));
+    }
+
+    /// `worker = true` is a background process that serves nothing: `port`, `health`, `host` and
+    /// the keys of a served page beside it are each a config error that says why, and a worker
+    /// still needs something to run. Within the rules it reads as a service with no port, beside
+    /// the web services or alone in its repo (the project's other repos may hold the web one).
+    #[test]
+    fn a_worker_with_a_port_a_health_path_or_a_host_is_a_config_error() {
+        let worker = |keys: &str| RollToml::parse(&format!("[[preview.services]]\nname = \"jobs\"\nworker = true\nimage = \"node:22\"\nrun = \"node jobs.js\"\n{keys}")).map(|t| t.services[0].clone());
+        for (keys, key, why) in [
+            ("port = 3000\n", "port", "nothing listens for the preview's visitors"),
+            ("health = \"/healthz\"\n", "health", "it counts as up while its command runs"),
+            ("host = \"jobs.example.com\"\n", "host", "it gets no host and no URL"),
+            ("skew_protection = true\n", "skew_protection", "no page is loaded from it"),
+            ("pages = [\"/pricing\"]\n", "pages", "it has no pages to screenshot"),
+        ] {
+            let e = worker(keys).unwrap_err();
+            assert!(e.contains(&format!("[[preview.services]] \"jobs\": {key} isn't a worker's key: a worker serves nothing")) && e.contains(why) && e.contains(&format!("Drop {key}, or drop worker = true")), "{key}: {e}");
+        }
+        let jobs = worker("build = \"npm ci\"\nbuild_keeps = \"tree\"\nmemory = 256\n").unwrap();
+        assert_eq!((jobs.worker, jobs.port, jobs.health.as_deref(), jobs.run.as_str(), jobs.build.as_deref(), jobs.build_in_tree, jobs.memory_mb), (true, 0, None, "node jobs.js", Some("npm ci"), true, 256), "builds as any service does");
+        // Its own Dockerfile needs no port either; with neither an image nor a Dockerfile there's
+        // nothing to run.
+        let own = RollToml::parse("[preview]\nworker = true\ndockerfile = \"Dockerfile\"\n").unwrap().preview.unwrap();
+        assert_eq!((own.worker, own.port, own.dockerfile.as_deref()), (true, 0, Some("Dockerfile")));
+        assert!(RollToml::parse("[preview]\nworker = true\nimage = \"node:22\"\n").unwrap_err().contains("image and run are required (or dockerfile"));
+        // A web service is unchanged: it still needs its port, and `host` is never a key.
+        assert!(RollToml::parse("[preview]\nworker = false\nimage = \"node:22\"\nrun = \"x\"\n").unwrap_err().contains("image, run and port are required"));
+        assert!(RollToml::parse("[preview]\nimage = \"node:22\"\nrun = \"x\"\nport = 3000\nhost = \"a.example\"\n").unwrap_err().contains("host isn't a key: roll names a service's host"));
+        let both = RollToml::parse("[[preview.services]]\nname = \"web\"\nimage = \"node:22\"\nrun = \"x\"\nport = 3000\n\n[[preview.services]]\nname = \"jobs\"\nworker = true\nimage = \"node:22\"\nrun = \"y\"\n").unwrap();
+        assert_eq!(both.preview_services().iter().map(|p| (p.name.as_deref().unwrap(), p.worker, p.port)).collect::<Vec<_>>(), [("web", false, 3000), ("jobs", true, 0)]);
     }
 
     #[test]

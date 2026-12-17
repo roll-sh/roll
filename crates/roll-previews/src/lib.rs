@@ -748,7 +748,12 @@ pub enum Desired {
 pub struct Service {
     pub name: String,
     pub repo: String,
+    /// Where it answers. Empty for a `worker`, which answers nowhere.
     pub url: String,
+    /// A background process beside the preview's web services (`roll.toml` `worker = true`): no
+    /// URL, never visited, started and slept with them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker: bool,
     #[serde(skip)]
     pub host: String,
     /// The changeset it should run.
@@ -760,6 +765,14 @@ pub struct Service {
     pub memory_mb: i64,
     /// `url` with the access token, when one is needed.
     pub share_url: Option<String>,
+}
+
+/// Whether a preview is awake: one of its web services runs. Its workers run beside them and
+/// say nothing of it by themselves (one still stopping doesn't make a preview awake); only a
+/// preview with no web service at all is awake while a worker runs.
+pub fn awake(services: &[Service]) -> bool {
+    let web = services.iter().any(|s| !s.worker);
+    services.iter().any(|s| s.state == ServiceState::Running && (!web || !s.worker))
 }
 
 /// What went wrong while the page loaded for its screenshot: uncaught exceptions and console

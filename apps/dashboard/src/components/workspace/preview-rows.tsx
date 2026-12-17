@@ -193,7 +193,13 @@ export function PreviewRow({ preview: p, open, onOpen, project }: { preview: Pre
           {p.screenshot_at ? <Thumb id={p.id} at={p.screenshot_at} /> : null}
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-3.5">
-          {p.services.map((s) => (
+          {p.services.map((s) =>
+            s.worker ? (
+              <span key={s.name} className="flex min-h-6 min-w-0 items-center gap-1 font-mono text-[11px] text-muted">
+                {s.name}
+                <span className="text-subtle">worker</span>
+              </span>
+            ) : (
             <a
               key={s.name}
               href={openUrl(s)}
@@ -206,7 +212,8 @@ export function PreviewRow({ preview: p, open, onOpen, project }: { preview: Pre
               <span className="max-w-[300px] truncate">{host(s.url)}</span>
               <ExternalLink className="size-3.5 shrink-0" strokeWidth={1.5} />
             </a>
-          ))}
+            ),
+          )}
           {!p.services.length && <span className="text-[11px] text-subtle">{p.no_services ? `No services: ${p.no_services.why.replace(/^no services: /, "")}` : "No services"}</span>}
           <span className="ml-auto font-mono text-[10.5px] text-subtle tabular-nums">
             {money(p.cost.sleeping_usd_month)}/mo asleep · {money(p.cost.active_usd_hour)}/h active · {money(p.cost.month_to_date_usd)} so far

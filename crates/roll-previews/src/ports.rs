@@ -458,7 +458,12 @@ pub struct ServiceSpec {
     /// what a runtime that keeps only the tree needs to keep it.
     pub build_in_tree: bool,
     pub run: String,
+    /// Where its app listens; 0 for a `worker`.
     pub port: u16,
+    /// A background process beside the preview's web services (`roll.toml` `worker = true`): no
+    /// port, no health path, no host or URL, and it's started and slept with them
+    /// ([`crate::runtime::Runtime`]; docs/previews.md, "Workers").
+    pub worker: bool,
     pub memory_mb: u32,
     pub cpus: f64,
     pub env: Vec<(String, String)>,
@@ -1209,6 +1214,13 @@ pub struct BudgetAlert {
     pub percent: u32,
     pub spent_usd_month: f64,
     pub max_usd_month: f64,
+    /// What the project does at 100% (`budget_action`): `sleep` puts its previews to sleep.
+    pub action: crate::settings::BudgetAction,
+    /// Set when this says a spent budget holds the project's previews asleep no longer: the
+    /// budget was `raised` (or removed), the rule is `notify` again, or a new `month` began.
+    /// `percent` is then the share spent now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifted: Option<String>,
 }
 
 /// The columns of a project's parents masked by default that it's told of: each once, when a
@@ -1792,6 +1804,17 @@ pub trait Apps: Send + Sync {
 /// no. It may read a database: it's called off the async workers.
 pub trait Visitors: Send + Sync {
     fn may_open(&self, user: &str, session: &str, project: &str) -> bool;
+    /// Whether `user` (`usr_…`) can write `project`'s previews now (what `POST …/wake` asks of a
+    /// person): whose visit wakes a preview asleep for a spent budget. A failed lookup is a no.
+    /// It may read a database: called off the async workers.
+    fn writes(&self, _user: &str, _project: &str) -> bool {
+        false
+    }
+    /// `project`'s owners and admins (`usr_…`): who is mailed when a spent budget puts its
+    /// previews to sleep. It may read a database: called off the async workers.
+    fn managers(&self, _project: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// Whether `user` (`usr_…`), who made a share link, may still open `project`'s previews: the
     /// link works only while they do (an account that still signs in, with a role that reveals a
     /// preview). Unlike [`Visitors::may_open`], no session: the link is theirs, not a visit of
