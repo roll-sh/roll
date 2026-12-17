@@ -219,9 +219,10 @@ pub struct Lasting {
     /// Who may log in as it: an identity's, a bootstrap token's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<Trust>,
-    /// SHA-256 (hex) of what the definition holds beyond what's shown: a sync's whole target (it's
-    /// shown by host), a name or destination too long to show whole, a backup's recipient key.
-    /// Bound by the digest like every other field, so the approval is for exactly that.
+    /// A digest (hex) of what the definition holds beyond what's shown: a sync's whole target (it's
+    /// shown by host) and a backup's recipient key, keyed by the deployment ([`Lasting::binding`]),
+    /// and a name or destination too long to show whole. Bound by the digest like every other
+    /// field, so the approval is for exactly that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<String>,
 }
@@ -238,17 +239,23 @@ impl Lasting {
         });
         let (name, to): (String, String) = (name.into(), to.into());
         let mut l = Lasting { registration: registration.into(), name: shortened(&name, LASTING_TEXT_MAX), environment: environment.into(), paths, keys, to: shortened(&to, LASTING_TEXT_MAX), trust: None, bound: None };
-        // Too long to show whole: shown shortened, bound whole.
+        // Too long to show whole: shown shortened, bound whole. A name and a destination are
+        // names and places (never a credential), so a plain digest of them gives nothing away.
         if l.name != name || l.to != to {
-            l = l.binding(&format!("{name}\0{to}"));
+            l.bound = Some(hex_sha256(&[b"roll-lasting-bound-v1", b"", format!("{name}\0{to}").as_bytes()]));
         }
         l
     }
 
-    /// This, also bound to `part` (never shown: [`Lasting::bound`]).
-    pub(crate) fn binding(mut self, part: &str) -> Lasting {
+    /// This, also bound to `part` (never shown: [`Lasting::bound`]), by a digest keyed by the
+    /// deployment ([`crate::Keyring::lasting_mac`]): `part` can hold a credential (a sync's target,
+    /// a webhook's token in its URL), which a plain digest would let anyone holding the definition
+    /// guess offline. A request opened before binding was keyed (or before a deployment key's
+    /// rotation) names another digest, so it pays for nothing: the refusal carries the definition
+    /// to ask again with.
+    pub(crate) fn binding(mut self, keys: &crate::Keyring, part: &str) -> Lasting {
         let before = self.bound.take().unwrap_or_default();
-        self.bound = Some(hex_sha256(&[b"roll-lasting-bound-v1", before.as_bytes(), part.as_bytes()]));
+        self.bound = Some(keys.lasting_mac(&[b"roll-lasting-bound-v2", before.as_bytes(), part.as_bytes()]));
         self
     }
 
@@ -1090,6 +1097,22 @@ impl Deciders {
 #[cfg(test)]
 mod tests {
     use super::covers;
+
+    /// A sync's whole target is bound under the deployment's key: the same under one key (an
+    /// approval matches its registration), another under another, never a plain digest that a
+    /// guessed webhook token could be checked against.
+    #[test]
+    fn a_bound_target_is_keyed_by_the_deployment() {
+        use super::{Lasting, hex_sha256, is_digest};
+        let ring = |k: char| crate::Keyring::new(&k.to_string().repeat(32), None).unwrap();
+        let (a, b) = (ring('a'), ring('b'));
+        let target = r#"{"url":"https://hooks.example/T0K3N"}"#;
+        let bound = |r: &crate::Keyring| Lasting::new("sync", "webhook", "production", ["/".to_string()], None, "hooks.example").binding(r, target).bound.unwrap();
+        assert_eq!(bound(&a), bound(&a));
+        assert_ne!(bound(&a), bound(&b));
+        assert_ne!(bound(&a), hex_sha256(&[&b"roll-lasting-bound-v1"[..], b"", target.as_bytes()]));
+        assert!(is_digest(&bound(&a)));
+    }
 
     #[test]
     fn a_request_covers_its_keys_or_its_folders() {

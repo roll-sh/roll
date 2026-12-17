@@ -416,23 +416,24 @@ CREATE INDEX IF NOT EXISTS sync_tombstones_at ON sync_tombstones (deleted_at);
 /// A sync as lasting access to what it pushes (docs/secrets.md, "Approved reveals"): its kind,
 /// folder, keys and where it pushes them, with no credential in it. Its URLs are shown by host, and
 /// the whole target is bound (a digest), so an approval for one path of a host isn't for another.
-fn sync_lasting(t: &dyn SyncTarget, environment: &str, path: &str, keys: &Option<Vec<String>>, target: &Json) -> crate::reveal_requests::Lasting {
+fn sync_lasting(ring: &crate::Keyring, t: &dyn SyncTarget, environment: &str, path: &str, keys: &Option<Vec<String>>, target: &Json) -> crate::reveal_requests::Lasting {
     let mut shown = target.clone();
     mask_target(&mut shown);
-    crate::reveal_requests::Lasting::new("sync", t.kind(), environment, [path.to_string()], keys.clone(), t.place(&shown)).binding(&json(target))
+    crate::reveal_requests::Lasting::new("sync", t.kind(), environment, [path.to_string()], keys.clone(), t.place(&shown)).binding(ring, &json(target))
 }
 
 impl Secrets {
     /// A stored sync as lasting access (`lasting.rs`), from its target as stored (URLs by host).
-    pub(crate) fn sync_lasting_of(&self, kind: &str, environment: &str, path: &str, keys: &Option<Vec<String>>, target: &Json) -> crate::reveal_requests::Lasting {
-        match self.syncs.get(kind) {
-            Ok(t) => sync_lasting(&**t, environment, path, keys, target),
+    pub(crate) fn sync_lasting_of(&self, kind: &str, environment: &str, path: &str, keys: &Option<Vec<String>>, target: &Json) -> Result<crate::reveal_requests::Lasting> {
+        let ring = self.keys()?;
+        Ok(match self.syncs.get(kind) {
+            Ok(t) => sync_lasting(ring, &**t, environment, path, keys, target),
             Err(_) => {
                 let mut shown = target.clone();
                 mask_target(&mut shown);
-                crate::reveal_requests::Lasting::new("sync", kind, environment, [path.to_string()], keys.clone(), default_place(&shown)).binding(&json(target))
+                crate::reveal_requests::Lasting::new("sync", kind, environment, [path.to_string()], keys.clone(), default_place(&shown)).binding(ring, &json(target))
             }
-        }
+        })
     }
 }
 
@@ -1012,7 +1013,7 @@ impl Secrets {
         if let Some(pair) = folded_pair(&*target, &rendered) {
             return Err(collision(&*target, pair));
         }
-        let lasted = caller.need_lasting(&at, "choosing where a sync pushes values as you", sync_lasting(&*target, &n.environment, &path, &keys, &n.target))?;
+        let lasted = caller.need_lasting(&at, "choosing where a sync pushes values as you", sync_lasting(self.keys()?, &*target, &n.environment, &path, &keys, &n.target))?;
         // A product's own syncs aren't a project's choice: roll secrets' policy covers the rest.
         Ok(Definition { path, keys, prefix, template, stored_cloud_key: target.stored_cloud_key(&n.target), lasted })
     }
@@ -1241,7 +1242,8 @@ impl Secrets {
         }
         let mut lasted = None;
         if !change.paused {
-            let l = self.syncs.get(&r.info.kind).map(|t| sync_lasting(&**t, &r.info.environment, &r.info.path, &r.info.keys, &r.info.target));
+            let ring = self.keys()?;
+            let l = self.syncs.get(&r.info.kind).map(|t| sync_lasting(ring, &**t, &r.info.environment, &r.info.path, &r.info.keys, &r.info.target));
             lasted = Some(match l {
                 Ok(l) => caller.need_lasting(&scope, "resuming a sync that pushes values as its maker", l)?,
                 Err(_) => {
