@@ -1688,98 +1688,104 @@ fn the_cluster_state_is_committed_in_one_place_behind_the_check() {
     assert!(matches!((check, save, publish), (Some(c), Some(s), Some(p)) if c < s && s < p), "Cluster::update checks the invariant, then saves, then publishes: {check:?} {save:?} {publish:?}");
 }
 
-/// Every x-pack family the source names outside its tests, with the file that names it. A
-/// family is a string handed to the store (`store::put`, `family_mut`, `xpack.get` and the
-/// rest): a literal, a `const` (followed through an alias, a `use` and a module path), the
-/// first of a pair of strings, or what a `fn family` answers.
+/// The source outside its tests, for [`families_in_source`]: each file's text and the
+/// `const`s it sets to a string (a literal, or another const).
+struct Scan {
+    files: Vec<(String, String)>,
+    defined: Vec<std::collections::BTreeMap<String, String>>,
+}
+
+impl Scan {
+    fn stem(file: &str) -> &str {
+        file.trim_end_matches(".rs").trim_end_matches("/mod")
+    }
+
+    fn set_to(&self, file: usize, name: &str) -> Option<&str> {
+        self.defined[file].get(name).map(String::as_str)
+    }
+
+    /// The files a module path names: its last module's (`api_keys::KEYS`), the file's own
+    /// parent's for `super`, the file itself for none.
+    fn named_in(&self, file: usize, path: &[&str]) -> Vec<usize> {
+        let modules: Vec<&str> = path.iter().copied().filter(|s| !matches!(*s, "super" | "crate" | "self")).collect();
+        let all = 0..self.files.len();
+        match modules.last() {
+            Some(m) => all.filter(|f| Self::stem(&self.files[*f].0).split('/').any(|part| part == *m)).collect(),
+            None if path.contains(&"super") => {
+                let dir: Vec<&str> = Self::stem(&self.files[file].0).split('/').collect();
+                let up = path.iter().filter(|s| **s == "super").count().min(dir.len());
+                let parent = dir[..dir.len() - up].join("/");
+                all.filter(|f| Self::stem(&self.files[*f].0) == parent).collect()
+            }
+            None => vec![file],
+        }
+    }
+
+    /// The strings `expr` (a store call's family argument, or what a const is set to) stands
+    /// for, as written in `file`: pushed with the file that spells each. An expression that
+    /// is no literal and no const (a parameter, a call) is someone else's to name.
+    fn value(&self, expr: &str, file: usize, depth: usize, out: &mut Vec<(String, String)>, lost: &mut Vec<String>) {
+        let expr = expr.trim().trim_start_matches('&').trim_end_matches(".0").trim_end_matches(".clone(").trim();
+        if let Some(l) = expr.strip_prefix('"').and_then(|l| l.strip_suffix('"')) {
+            out.push((l.to_string(), self.files[file].0.clone()));
+            return;
+        }
+        let path: Vec<&str> = expr.split("::").collect();
+        let name = path.last().copied().unwrap_or_default();
+        let constant = name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !constant || depth > 8 || !expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+            return;
+        }
+        // A bare name is the file's own, or one it `use`s.
+        let mut places: Vec<usize> = if path.len() > 1 {
+            self.named_in(file, &path[..path.len() - 1])
+        } else if self.set_to(file, name).is_some() {
+            vec![file]
+        } else {
+            let used = regex::Regex::new(&format!(r"use\s+([\w:]+?)::(?:\{{[^}}]*\b{name}\b[^}}]*\}}|{name}\b)")).unwrap();
+            match used.captures(&self.files[file].1) {
+                Some(c) => self.named_in(file, &c[1].split("::").collect::<Vec<_>>()),
+                None => Vec::new(),
+            }
+        };
+        places.retain(|f| self.set_to(*f, name).is_some());
+        if places.is_empty() {
+            // Not where its path says: anywhere it is defined, rather than nowhere.
+            places = (0..self.files.len()).filter(|f| self.set_to(*f, name).is_some()).collect();
+        }
+        if places.is_empty() {
+            lost.push(format!("{expr} (src/{})", self.files[file].0));
+        }
+        for f in places {
+            if let Some(set_to) = self.set_to(f, name) {
+                self.value(set_to, f, depth + 1, out, lost);
+            }
+        }
+    }
+}
+
+/// Every x-pack family the source names outside its tests, with the file that spells it,
+/// and the names the scan couldn't follow to a string. A family is a string handed to the
+/// store (`store::put`, `family_mut`, `xpack.get` and the rest): a literal, a `const`
+/// (followed through an alias, a `use` and a module path), the first of a pair of strings,
+/// or what a `fn family` answers.
 fn families_in_source() -> (std::collections::BTreeMap<String, String>, Vec<String>) {
     use regex::Regex;
-    let files: Vec<(String, String)> = sources().into_iter().map(|(p, t)| (p.split("/src/").last().unwrap_or_default().to_string(), t.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default().to_string())).collect();
     let handed = Regex::new(r"(?:family_mut|store::put|store::remove|store::clear|store::ensure_home)\(\s*[\w.&()]+\s*,\s*([^,)]+)[,)]|xpack\s*\.\s*(?:get|iter|family|family_shared|len)\(\s*([^,)]+)[,)]").unwrap();
     let constant = Regex::new(r#"const\s+([A-Z][A-Z0-9_]*)\s*:\s*(?:&(?:'static\s+)?str\s*=\s*([^;]+);|\(&str,\s*&str\)\s*=\s*\(\s*([^,]+),)"#).unwrap();
     let answers = Regex::new(r"fn family\(&?self\)\s*->\s*&'static str\s*\{").unwrap();
     let literal = Regex::new(r#""([^"]+)""#).unwrap();
     let shaped = Regex::new(r"^[a-z0-9_]+(\.[a-z0-9_]+)*$").unwrap();
-    // file -> const -> what it is set to (a literal, or another const).
-    let defined: Vec<(&str, std::collections::BTreeMap<String, String>)> = files
-        .iter()
-        .map(|(f, t)| (f.as_str(), constant.captures_iter(t).map(|c| (c[1].to_string(), c.get(2).or(c.get(3)).map_or("", |m| m.as_str()).trim().to_string())).collect()))
-        .collect();
-    let text_of = |file: &str| files.iter().find(|(f, _)| f == file).map_or("", |(_, t)| t.as_str());
-    // The files a module path names: its last module's (`api_keys::KEYS`), the file's own
-    // parents' for `super`, every file for a bare `crate`.
-    let named_in = |file: &str, path: &[&str]| -> Vec<&str> {
-        let modules: Vec<&str> = path.iter().copied().filter(|s| !matches!(*s, "super" | "crate" | "self")).collect();
-        match modules.last() {
-            Some(m) => defined.iter().map(|(f, _)| *f).filter(|f| f.trim_end_matches(".rs").trim_end_matches("/mod").split('/').any(|part| part == *m)).collect(),
-            None if path.contains(&"super") => {
-                let dir: Vec<&str> = file.trim_end_matches(".rs").trim_end_matches("/mod").split('/').collect();
-                let up = path.iter().filter(|s| **s == "super").count().min(dir.len());
-                let parent = dir[..dir.len() - up].join("/");
-                defined.iter().map(|(f, _)| *f).filter(|f| f.trim_end_matches(".rs").trim_end_matches("/mod") == parent || (parent.is_empty() && *f == "lib.rs")).collect()
-            }
-            None => vec![file],
-        }
-    };
-    fn value(
-        expr: &str,
-        file: &str,
-        depth: usize,
-        defined: &[(&str, std::collections::BTreeMap<String, String>)],
-        named_in: &dyn Fn(&str, &[&str]) -> Vec<&'static str>,
-        text_of: &dyn Fn(&str) -> &'static str,
-        out: &mut Vec<(String, String)>,
-        lost: &mut Vec<String>,
-    ) {
-        let expr = expr.trim().trim_start_matches('&').trim_end_matches(".0").trim_end_matches(".clone(").trim();
-        if let Some(l) = expr.strip_prefix('"').and_then(|l| l.strip_suffix('"')) {
-            out.push((l.to_string(), file.to_string()));
-            return;
-        }
-        let path: Vec<&str> = expr.split("::").collect();
-        let Some(name) = path.last().copied().filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') && n.chars().next().is_some_and(|c| c.is_ascii_uppercase())) else { return };
-        if depth > 8 || !expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
-            return;
-        }
-        let has = |f: &str| defined.iter().find(|(g, _)| *g == f).and_then(|(_, d)| d.get(name)).cloned();
-        // A bare name is the file's own, or one it `use`s.
-        let mut places: Vec<&str> = if path.len() > 1 {
-            named_in(file, &path[..path.len() - 1])
-        } else if has(file).is_some() {
-            vec![file]
-        } else {
-            let used = regex::Regex::new(&format!(r"use\s+([\w:]+?)::(?:\{{[^}}]*\b{name}\b[^}}]*\}}|{name}\b)")).unwrap();
-            match used.captures(text_of(file)) {
-                Some(c) => named_in(file, &c[1].split("::").collect::<Vec<_>>()),
-                None => Vec::new(),
-            }
-        };
-        places.retain(|f| has(f).is_some());
-        if places.is_empty() {
-            // Not where its path says: anywhere it is defined, rather than nowhere.
-            places = defined.iter().map(|(f, _)| *f).filter(|f| has(f).is_some()).collect();
-        }
-        if places.is_empty() {
-            lost.push(format!("{expr} ({file})"));
-        }
-        for f in places {
-            if let Some(set_to) = has(f) {
-                value(&set_to, f, depth + 1, defined, named_in, text_of, out, lost);
-            }
-        }
-    }
-    // The closures borrow `files` and `defined`, which live to the end of this function.
-    let named_in: &dyn Fn(&str, &[&str]) -> Vec<&str> = &named_in;
-    let text_of: &dyn Fn(&str) -> &str = &text_of;
-    let (named_in, text_of): (&dyn Fn(&str, &[&str]) -> Vec<&'static str>, &dyn Fn(&str) -> &'static str) = unsafe { (std::mem::transmute(named_in), std::mem::transmute(text_of)) };
+    let files: Vec<(String, String)> = sources().into_iter().map(|(p, t)| (p.split("/src/").last().unwrap_or_default().to_string(), t.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default().to_string())).collect();
+    let defined = files.iter().map(|(_, t)| constant.captures_iter(t).map(|c| (c[1].to_string(), c.get(2).or(c.get(3)).map_or("", |m| m.as_str()).trim().to_string())).collect()).collect();
+    let scan = Scan { files, defined };
     let (mut found, mut lost) = (Vec::new(), Vec::new());
-    for (file, text) in &files {
+    for (n, (file, text)) in scan.files.iter().enumerate() {
         for c in handed.captures_iter(text) {
-            let expr = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
-            value(expr, file, 0, &defined, named_in, text_of, &mut found, &mut lost);
+            scan.value(c.get(1).or(c.get(2)).map_or("", |m| m.as_str()), n, 0, &mut found, &mut lost);
         }
         for m in answers.find_iter(text) {
-            let (mut depth, mut end) = (1, m.end());
+            let (mut depth, mut end) = (1, text.len());
             for (i, ch) in text[m.end()..].char_indices() {
                 depth += (ch == '{') as i32 - (ch == '}') as i32;
                 if depth == 0 {
@@ -1792,7 +1798,7 @@ fn families_in_source() -> (std::collections::BTreeMap<String, String>, Vec<Stri
     }
     lost.sort();
     lost.dedup();
-    (found.into_iter().filter(|(f, _)| shaped.is_match(f)).rev().collect(), lost)
+    (found.into_iter().filter(|(f, _)| shaped.is_match(f)).collect(), lost)
 }
 
 /// A new x-pack family can't slip past the invariant: every family the source names has a
