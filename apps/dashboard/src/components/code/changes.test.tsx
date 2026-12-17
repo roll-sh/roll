@@ -308,5 +308,9 @@ describe("CodeChange: behind the default branch", () => {
     await openChange();
     expect(await screen.findByText(/has 2 newer changesets; both changed 1 file/)).toBeInTheDocument();
     expect(api.compare).toHaveBeenCalledWith("acme/web", "cs_head000000", "main");
+    // A writer brings it up to date (GitHub's Update branch).
+    api.updateBranch.mockResolvedValue(change());
+    await userEvent.click(screen.getByRole("button", { name: "Update branch" }));
+    expect(api.updateBranch).toHaveBeenCalledWith(change().id);
   });
 });

@@ -2338,6 +2338,8 @@ export function createCodeApi(
     closeChange: (id: string) => call<Change>("POST", `${ch(id)}/close`),
     /** A closed change open again (writers; 409 when its branch has another open change). */
     reopenChange: (id: string) => call<Change>("POST", `${ch(id)}/reopen`),
+    /** GitHub's Update branch: the default branch merged in as the change's next revision (409 on a conflict, naming its files). */
+    updateBranch: (id: string) => call<Change>("POST", `${ch(id)}/update`),
     reportCheck: (id: string, check: { name: string; status: CheckStatus; url?: string; summary?: string }) =>
       call<Change>("POST", `${ch(id)}/checks`, check),
     createPreview: (id: string) => call<Change>("POST", `${ch(id)}/preview`),

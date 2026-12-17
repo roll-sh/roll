@@ -4454,9 +4454,14 @@ pub enum DataCmd {
     },
     /// A MySQL, MongoDB or RabbitMQ template service's tables (collections, queues) and their
     /// sizes, read in its live instance (the dashboard's Data tab): `database.name`, kind and rows.
+    /// With `--pg <ref>`, a roll Postgres' the service links (`schema.name`), read as you.
     Tables {
         #[command(flatten)]
         target: Target,
+        /// A roll Postgres the service links (its ref, `roll apps links`) instead of its template
+        /// database: its tables and views, read through roll Postgres' own query route, as you.
+        #[arg(long, value_name = "REF")]
+        pg: Option<String>,
     },
     /// One read in a MySQL or MongoDB template service's live instance (the dashboard's Data tab),
     /// read-only: MySQL takes one statement that reads; MongoDB JSON, `{"find": "users",
@@ -4661,9 +4666,9 @@ async fn saved_versions(api: &Api, cmd: SavedCmd, json_out: bool) -> anyhow::Res
 
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
     let cmd = match cmd {
-        DataCmd::Tables { target } => {
+        DataCmd::Tables { target, pg } => {
             let svc = service(api, &target).await?;
-            let t = api.get(&format!("{}/template/tables", env_path(&svc, &target.env))).await?;
+            let t = api.get(&format!("{}/template/tables{}", env_path(&svc, &target.env), source_query(&pg))).await?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&t)?);
                 return Ok(());

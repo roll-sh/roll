@@ -717,10 +717,19 @@ export type Ca = {
 };
 /** An ACME External Account Binding on a CA: what an account made with it may order (`names`: each takes every name under it; none: the CA's whole policy). */
 export type AcmeBinding = { id: string; label: string; names: string[] | null; expires_at: number | null; created_at: number; created_by: string; revoked_at: number | null; revoked_by: string | null; used_at: number | null; accounts: number };
-/** The device attestations a CA's ACME server takes for a device's permanent identifier (`device-attest-01`): Apple's Managed Device Attestation, Android's Key Attestation (a TEE's or StrongBox's; `require_strongbox`: StrongBox only). All off by default. */
-export type DeviceAttest = { apple: boolean; android: boolean; require_strongbox: boolean };
+/** The device attestations a CA's ACME server takes for a device's permanent identifier (`device-attest-01`): Apple's Managed Device Attestation, Android's Key Attestation (a TEE's or StrongBox's; `require_strongbox`: StrongBox only). `no_binding`: accounts without an External Account Binding (Apple's MDM ACME payload sends none), which order only devices on the CA's inventory; only with `apple` or `android`. All off by default. */
+export type DeviceAttest = { apple: boolean; android: boolean; require_strongbox: boolean; no_binding: boolean };
 /** A CA's ACME directory, whether its bindings' names are pre-authorized (no challenge), the challenges it validates for names, the device attestations it takes, and its bindings (`GET …/cas/{id}/acme`). */
-export type AcmeSettings = { directory: string; pre_authorize: boolean; challenges: ("http-01" | "dns-01" | "tls-alpn-01")[]; device_attest: DeviceAttest; bindings: AcmeBinding[] };
+export type AcmeSettings = { directory: string; pre_authorize: boolean; challenges: ("http-01" | "dns-01" | "tls-alpn-01")[]; device_attest: DeviceAttest; devices: number; bindings: AcmeBinding[] };
+/** A device on a CA's ACME inventory: its permanent identifier (a serial number, UDID or IMEI, kept upper-case), which an account without a binding may order until `expires_at` (ms; null: until it's removed). */
+export type AcmeDevice = { identifier: string; label: string; expires_at: number | null; added_at: number; added_by: string };
+/** A page of a CA's device inventory, in identifier order (`GET …/acme/devices?after=&limit=&prefix=`); `next` is the next page's `after`. */
+export type AcmeDevicePage = { devices: AcmeDevice[]; next: string | null; total: number };
+/** `POST …/acme/devices`: up to 10,000 a call (100,000 on a CA); one already on it has its label and end replaced. */
+export type NewAcmeDevice = { identifier: string; label?: string; expires_at?: number };
+export type AcmeDevicesAdded = { added: number; updated: number; total: number };
+/** `POST …/acme/devices/remove`: `revoked` counts the unexpired certificates they got through the inventory. */
+export type AcmeDevicesRemoved = { removed: number; revoked: number; total: number };
 /** `PATCH …/cas/{id}/acme`: either or both. */
 export type AcmeChange = { pre_authorize?: boolean; device_attest?: Partial<DeviceAttest> };
 /** A new binding and its HMAC key (base64url), shown this once. */
