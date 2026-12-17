@@ -60,6 +60,8 @@ pub(crate) fn type_layout(ty: &DataType) -> (isize, usize) {
         T::Line | T::Circle => (24, 8),
         T::Array(e) => (-1, if type_layout(e).1 == 8 { 8 } else { 4 }),
         T::Path | T::Polygon => (-1, 8),
+        // (A composite type's typalign is 'd', whatever its fields.)
+        T::Row(_) => (-1, 8),
         // A user-defined base type: its typlen and typalign.
         T::Base(b) if !b.is_shell() => {
             let al = match b.align {
@@ -510,6 +512,17 @@ fn varlena_payload(v: &Value, ty: &DataType, text: &dyn Fn(&Value, &DataType) ->
             }
         }
         Value::Bytea(b) => b.len(),
+        // A composite datum: a heap tuple (heap_form_tuple), its header with a null bitmap when a
+        // field is NULL and its fields laid out as a table row's; its t_len is the varlena's.
+        Value::Record(vals) if let DataType::Row(rt) = ty && rt.fields.len() == vals.len() => {
+            let mut off = tuple_header(vals.len(), vals.iter().any(Value::is_null));
+            for (v, (_, t)) in vals.iter().zip(&rt.fields) {
+                if !v.is_null() {
+                    off += datum_bytes(off, v, t, text);
+                }
+            }
+            off - 4
+        }
         Value::TsVector(t) => t.varsize() - 4,
         Value::TsQuery(q) => q.varsize() - 4,
         // Short numeric: a 2-byte header and the base-10000 digits.
