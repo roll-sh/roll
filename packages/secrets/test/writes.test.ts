@@ -4,13 +4,16 @@ import { createClient, SecretsError } from "../src/index.js";
 
 test("set and delete write one key and drop the cache; approval_required is an error without the value", async () => {
   const stored: Record<string, string> = { A: "1" };
+  // Each request's X-Roll-Min-Seq: a write's X-Roll-Seq is sent back on the reads after it.
+  const minSeqs: (string | null)[] = [];
   let generation = 0;
   let reads = 0;
   let protectedEnv = false;
   const writes: unknown[] = [];
   const fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     const u = new URL(String(url));
-    const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { etag: `"g${generation}"` } });
+    minSeqs.push(new Headers(init?.headers).get("x-roll-min-seq"));
+    const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { etag: `"g${generation}"`, ...(init?.method === "PUT" ? { "x-roll-seq": "41" } : {}) } });
     if (u.pathname.endsWith("/values")) {
       reads++;
       // PW is a dynamic link's: dynamic=false leaves it out and names it.
@@ -42,6 +45,7 @@ test("set and delete write one key and drop the cache; approval_required is an e
   assert.equal(w.secret?.version, 2);
   assert.deepEqual(writes, [{ value: "fake-value-1", link: null, comment: "made up" }]);
   assert.equal((await client.values("production", { dynamic: false })).values.B, "fake-value-1", "a set drops the cache");
+  assert.deepEqual(minSeqs, [null, null, "41"], "the read after the write asks for its seq");
 
   assert.deepEqual(await client.delete("production", "B", { path: "/api" }), { deleted: true, change: { ...w.change!, seq: 2 } });
   assert.equal((await client.values("production", { dynamic: false })).values.B, undefined, "a delete drops the cache");

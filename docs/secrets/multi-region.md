@@ -328,13 +328,23 @@ compared between machines.
 | a read that would issue a dynamic credential | forwarded; 503 `home_unreachable` when the home can't be reached (`dynamic=false` still serves the rest) | n/a |
 | writes, renewals, revocations, one-time share opens (a read that consumes), logins (a workload identity's login makes a grant), OAuth refresh, step-up confirmations | forwarded | n/a |
 
-A request carrying `X-Roll-Min-Seq: N` (4.8) waits up to 2 s for the replica to reach `N`, then
-answers 503 `region_behind`, so a client never gets an answer older than one it already had.
+**A client that sends its token reads its own writes in any region.** A read carrying
+`X-Roll-Min-Seq: N` (4.8) is answered from the replica only once the replica has reached `N`,
+so a client never gets an answer older than one it already had:
+
+- The node waits up to 1 s for it. One waiting read at a time reads the replica's beacon, every
+  50 ms; the others watch what it reads. A node holds at most 256 waiting reads.
+- If the replica doesn't reach `N` in that time, the read goes to the home as it came, as a read
+  the replica can't answer does.
+- A `seq` the home can't have given yet (more than 2^20 past the newest this node has seen) goes
+  to the home at once.
+- Anything but one header of 1 to 20 digits is 400 `bad_min_seq`, in a read region and at the
+  home alike.
 
 **Refused.** Each of these is a 5xx, so clients move to another region (4.8):
 
 - 503 `region_isolated`: the node isn't fresh.
-- 503 `region_behind`: the replica is behind a live home, or behind the caller's `X-Roll-Min-Seq`.
+- 503 `region_behind`: the replica is behind a live home.
 - 503 `home_unreachable`: the forward failed.
 
 Health, the public JWKS and `/v1/info` always answer.
@@ -554,10 +564,26 @@ The spool is roll-region's, so roll-access spools its own grant-use rows the sam
 - **Failing over.** Clients move to the next region on a network error, a 5xx or 503
   `region_*`/`home_unreachable`. The fallback file's rule decides what counts: a 4xx, a redirect
   or an answer that isn't roll's never moves. After a minute they try the preferred region again.
-- **Monotonic reads.** Every answer carries `X-Roll-Seq` (the beacon `seq` it reflects; a write's
-  is the `seq` after it, plus one). Clients send the highest they've seen as `X-Roll-Min-Seq`, so
-  a watch never goes backward after a move, and a write is read back from any region. Digests
-  and delta stamps are computed from rows, so they agree across regions holding the same rows.
+- **Read-your-writes and monotonic reads.** The answers carry `X-Roll-Seq`:
+  - A write's answer at the home: once the write has answered (so it has committed), the home
+    bumps the beacon and answers the new `seq`. Any replica that has that `seq` has the write,
+    and the next read needn't wait for the next beat. The home bumps after every successful
+    request of roll secrets that isn't a read (`roll_secrets::region::writes`: not a `GET`, not a
+    route a region answers itself, and not a `POST` that changes nothing read back, such as
+    transit's operations or a diff). A login is a write: its grant is read back in a region.
+  - A local answer in a read region: the `seq` its replica had reached.
+
+  Clients send the highest they've seen for a project as `X-Roll-Min-Seq` (4.2), so a write is
+  read back from any region, and a watch never goes backward after a move. Digests and delta
+  stamps are computed from rows, so they agree across regions holding the same rows.
+  - `roll` (`roll secrets`, `roll run`, the local agent) keeps the newest per API and project, and
+    a login's outside any project, sent with every one of that project's requests. It keeps them in
+    the process and in `~/.config/roll/seq.json` for 2 minutes (past a minute, any region that
+    answers from its replica has them), so `roll secrets set` then `roll run` in CI reads the new
+    value near any region.
+  - `packages/secrets` keeps the newest per client.
+  - The Go, Python, Java, .NET and Ruby clients don't send it yet (phase 4). Their surfaces don't
+    change: the token is the client's own bookkeeping.
 - **Fallback file.** The fallback file is still the last resort, used after every region has
   failed.
 - **Shared test vectors.** The cases go in `sdk/testdata/region-failover.json`, checked by
@@ -678,7 +704,8 @@ picks exactly where the replica stops.
 
 - **Touches:**
   - `/v1/info`'s `regions`;
-  - `X-Roll-Seq`/`X-Roll-Min-Seq` in rolld;
+  - `X-Roll-Min-Seq` in the Go, Python, Java, .NET and Ruby clients (rolld, `roll` and
+    `packages/secrets` have it already: 4.8);
   - `crates/roll-cli` (the login's list, failover, `roll run --fallback` after every region);
   - `packages/secrets`, `sdk/go/secrets`, `sdk/python/roll_secrets`, `sdk/java/secrets`,
     `sdk/dotnet/secrets` and `sdk/ruby/roll_secrets`;
