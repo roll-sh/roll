@@ -3844,6 +3844,17 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     assert_eq!(s, StatusCode::CREATED);
     let mine = inbox("ana", "").await.1;
     assert_eq!((mine[0]["reason"].as_str(), mine[0]["subject"]["title"].as_str()), (Some("reply"), Some("docs are stale")), "{mine}");
+    // The issue list narrows to the same (its search box's assignee: and author:, `@me` too).
+    let titles = async |who: &str, q: &str| {
+        let (s, v) = w.as_person(who, "GET", &format!("/v1/code/repos/acme/web/work?{q}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{q}: {v}");
+        v.as_array().unwrap().iter().map(|i| i["title"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(titles("bo", "assignee=@me").await, ["flaky test"]);
+    assert_eq!(titles("ana", "author=@me&assignee=none").await, ["docs are stale"]);
+    assert_eq!(titles("bo", "author=ANA").await, ["docs are stale"]);
+    assert!(titles("bo", "assignee=BO&author=ana").await.is_empty());
+    assert!(!titles("bo", "assignee=none").await.contains(&"flaky test".to_string()));
 
     // A page at a time (`before` and `before_id`, the last row's): every row once, none skipped.
     let all = inbox("bo", "?all=true").await.1;
