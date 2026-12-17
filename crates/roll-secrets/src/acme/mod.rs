@@ -368,7 +368,7 @@ impl Live {
     }
 
     /// Who the account is in the audit log and on the certificates it gets.
-    fn principal(&self, account: &str) -> String {
+    fn acting_as(&self, account: &str) -> String {
         if self.device_only() { format!("acme:account:{account}") } else { format!("acme:{}", self.id) }
     }
 
@@ -753,7 +753,7 @@ impl Secrets {
         let id = names::new_id("acct", 16);
         let now = self.db.now_ms()?;
         let ip = req.ip.clone().unwrap_or_default();
-        let caller = Secrets::acme_caller(&live.principal(&id), &req.ip);
+        let caller = Secrets::acme_caller(&live.acting_as(&id), &req.ip);
         let made = self.db.write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM acme_accounts WHERE ca_id = ? AND ip = ? AND created_at > ?", params![req.ca, ip, now - HOUR_MS], |r| r.get(0))?;
             if n >= DEVICE_ACCOUNTS_PER_ADDRESS_HOUR {
@@ -999,7 +999,7 @@ impl Secrets {
             Err(Error::BadRequest(m)) => return Err(Problem::new("badCSR", 400, m)),
             Err(e) => return Err(e.into()),
         }
-        let caller = Secrets::acme_caller(&live.principal(&a.id), &req.ip);
+        let caller = Secrets::acme_caller(&live.acting_as(&a.id), &req.ip);
         let principal = caller.principal.clone();
         // A device's issuance names its attested identifier and the attestation's format, never
         // the attestation.
@@ -1268,7 +1268,7 @@ impl Secrets {
             return Err(unknown());
         }
         let by = match acting {
-            Some((a, live)) if a.id == owner => live.principal(&a.id),
+            Some((a, live)) if a.id == owner => live.acting_as(&a.id),
             Some(_) => return Err(Problem::unauthorized("a certificate is revoked by the account that ordered it, or with its own key")),
             None if key.is_spki_of(&cert) => "acme:certificate-key".to_string(),
             None => return Err(Problem::unauthorized("the request isn't signed with the certificate's key")),
