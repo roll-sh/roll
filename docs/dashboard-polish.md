@@ -2916,8 +2916,7 @@ Ranked by what a person notices first. The top item is in progress.
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): an update from the page (the files both changed are said since #2797; it needs a store
    operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass.
-4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
-   on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
+4. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a
    fork's blame in lockdown.
 5. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
