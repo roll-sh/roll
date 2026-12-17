@@ -2341,6 +2341,21 @@ fn seq_projected_body() {
     }
     assert!(!out(&mut s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT k FROM sp")[0].starts_with("ERROR"));
     assert_eq!(SEQ_PROJECTED.load(Relaxed), before, "scans that make whole rows");
+    // (`next` makes such a scan's rows itself, `ScanNode::plain_rows`: whole rows and system
+    // columns too, the same as `emit` makes them for the scan a filter keeps to it. A filter
+    // that turns rows away is still applied, and a locking scan still locks: another
+    // session's NOWAIT finds the row taken.)
+    for (cols, rest) in [("*", " OFFSET 19990"), ("ctid, k", " OFFSET 19990"), ("xmin = xmin, tableoid::regclass, t", " LIMIT 5 OFFSET 7000")] {
+        check(&mut s, &format!("SELECT {cols} FROM sp{rest}"), &format!("SELECT {cols} FROM sp WHERE id > 0{rest}"), 0);
+    }
+    assert_eq!(out(&mut s, "SELECT id FROM sp WHERE id % 4000 = 7"), ["[Int4(7)]", "[Int4(4007)]", "[Int4(8007)]", "[Int4(12007)]", "[Int4(16007)]"]);
+    let mut other = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    s.query("BEGIN").unwrap();
+    assert_eq!(out(&mut s, "SELECT id FROM sp LIMIT 3 FOR UPDATE").len(), 3);
+    let taken = out(&mut other, "SELECT id FROM sp WHERE id = 2 FOR UPDATE NOWAIT");
+    assert!(taken[0].starts_with("ERROR: could not obtain lock on row"), "a locking scan's rows are locked: {taken:?}");
+    s.query("COMMIT").unwrap();
+    assert_eq!(out(&mut other, "SELECT id FROM sp WHERE id = 2 FOR UPDATE NOWAIT"), ["[Int4(2)]"]);
     // (A cursor read in parts; one a row is updated through, which reads its rows' keys.)
     let fetches = |s: &mut Session, q: &str| {
         s.query("BEGIN").unwrap();

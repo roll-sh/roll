@@ -812,6 +812,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetch_calls: 0,
             dscan: None,
             fmask: None,
+            plain: None,
             #[cfg(debug_assertions)]
             kept_cols: None,
             erow: Vec::new(),
@@ -931,6 +932,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetch_calls: 0,
             dscan: None,
             fmask: None,
+            plain: None,
             #[cfg(debug_assertions)]
             kept_cols: None,
             erow: Vec::new(),
@@ -1038,6 +1040,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetch_calls: 0,
             dscan: None,
             fmask: None,
+            plain: None,
             #[cfg(debug_assertions)]
             kept_cols: None,
             erow: Vec::new(),
@@ -1223,6 +1226,7 @@ fn open_scan_as(
         fetch_calls: 0,
         dscan: None,
         fmask: None,
+        plain: None,
         #[cfg(debug_assertions)]
         kept_cols: None,
         erow: Vec::new(),
@@ -2735,6 +2739,7 @@ fn dense_bitmap_scan(
         fetch_calls: 0,
         dscan: None,
         fmask: None,
+        plain: None,
         #[cfg(debug_assertions)]
         kept_cols: None,
         erow: Vec::new(),
@@ -3346,6 +3351,9 @@ struct ScanNode {
     dscan: Option<Box<TxnScan>>,
     /// `fetch_mask`, once worked out.
     fmask: Option<Option<Arc<[bool]>>>,
+    /// Whether `next` makes this scan's rows itself, without `emit` (`plain_rows`), once
+    /// worked out.
+    plain: Option<bool>,
     /// The columns its bitmap's kept rows were made of at least (`run_bitmap`, `recheck_cols`):
     /// the debug build checks, as it hands the first of them out, that every column the scan
     /// reads then is one of them.
@@ -8300,6 +8308,7 @@ impl Node for ScanNode {
             fetch_calls,
             dscan,
             fmask: _,
+            plain,
             #[cfg(debug_assertions)]
             kept_cols: _,
             erow,
@@ -8362,6 +8371,8 @@ impl Node for ScanNode {
         *probe = Probe::Not;
         // (Asked again by the projection above as it starts over.)
         *proj = None;
+        // (Decided again at the next execution's first row: the plan may be another, `adopt`.)
+        *plain = None;
         erb.clear();
         *spare = None;
         *fscan = None;
@@ -8505,6 +8516,20 @@ impl Node for ScanNode {
                 self.count_kill_reads(ctx);
                 return Ok(None);
             };
+            // (A sequential scan that does nothing to a row but count and make it,
+            // `plain_rows`: made here from the batch where it lies. `emit` has a row's every
+            // other case to pass first, and its caller moves the batch out and back for it:
+            // 400 instructions a row of the 1,569 `SELECT k FROM t` reads, an exact count.)
+            if self.one.is_none() && self.plain_rows() {
+                let (key, bytes) = self.rb.peek().expect("a row handed out");
+                self.count_row(ctx);
+                let row = match &self.proj {
+                    Some(cols) => self.projected_row(key, bytes, cols, ctx)?,
+                    None => self.full_row(key, bytes, ctx)?,
+                };
+                self.emitted += 1;
+                return Ok(Some(row));
+            }
             // (The row borrowed from the batch while its row is made.)
             let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
             let (key, bytes) = match &one {
@@ -8663,6 +8688,34 @@ impl ScanNode {
     fn seq_plan(&self) -> bool {
         let p = &self.plan;
         matches!(p.access, Access::Seq | Access::Unplanned) && p.index.is_none()
+    }
+
+    /// Whether `emit` would do nothing with this scan's row but count it and make it
+    /// (`projected_row`, or `full_row` with its system columns): a sequential scan
+    /// (`seq_plan`) of the table's rows as they come, with no filter (so no `lazy_row`, no
+    /// kernel, nothing to check), no lock, its rows' keys not asked for (`with_key`: an
+    /// UPDATE's or DELETE's target, whose rows `emit` notes for the change), no sample, no
+    /// one row asked for. `note_fetch` does nothing without an index or keys, and a
+    /// predicate lock is the relation's, taken as the scan begins. Decided once an execution.
+    fn plain_rows(&mut self) -> bool {
+        if let Some(p) = self.plain {
+            return p;
+        }
+        let p = &self.plan;
+        let plain = self.seq_plan()
+            && !self.secondary
+            && self.keys.is_none()
+            && self.am.is_none()
+            && self.only.is_none()
+            && self.sample.is_none()
+            && !self.ios
+            && self.ios_cols.is_none()
+            && !self.implied
+            && p.filter.is_none()
+            && p.mark.is_none()
+            && !p.with_key;
+        self.plain = Some(plain);
+        plain
     }
 
     /// Without a projection above (`proj`), whether the scan's rows are its table's rows
@@ -10081,6 +10134,7 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, lock: Option
         fetch_calls: 0,
         dscan: None,
         fmask: None,
+        plain: None,
         #[cfg(debug_assertions)]
         kept_cols: None,
         erow: Vec::new(),
