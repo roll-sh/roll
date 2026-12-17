@@ -2876,6 +2876,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   typing stops, and always of the text as it is (a line its colours aren't of yet is drawn plain).
   A file over 200 KB, or of a language roll doesn't know, stays plain text.
 
+## A submodule links its commit as its host does (#SUBMOD)
+
+- A submodule's link goes to its pinned commit in its host's own form (the tree API's
+  `submodule.at`): GitHub's and roll's `/tree/<sha>`, GitLab's `/-/tree/<sha>`, Bitbucket's
+  `/src/<sha>/`, Gitea's and Forgejo's `/src/commit/<sha>`, Azure DevOps' `?version=GC<sha>`; a
+  host roll can't tell links the repo itself rather than a guess.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
