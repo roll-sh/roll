@@ -6839,7 +6839,7 @@ impl code_preview::Isolation for Tasks {
         }
         self.runs.lock().push(Browsed { image: b.image.clone(), run: b.run.clone(), env: b.env.clone(), files: b.files.iter().map(|(n, _)| n.clone()).collect(), key });
         // Main's page is black and a change's white: something to review.
-        let of_change = self.store.rows(None).unwrap().into_iter().any(|r| r.change_id.is_some() && self.store.services(&r.id).unwrap().iter().any(|s| s.host == host));
+        let of_change = self.store.rows(None).unwrap().into_iter().any(|r| r.change_id.is_some() && self.store.services(&r.id).unwrap().iter().any(|s| s.url == url.trim_end_matches('/')));
         let mut png = Vec::new();
         let v = if of_change { 255 } else { 0 };
         image::RgbaImage::from_pixel(4, 4, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
@@ -6869,7 +6869,7 @@ async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review
     ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
     // Private (a link's token, the default), with pages of its own to take.
-    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "checks": { "screenshot": true, "pages": ["/pricing"] } })).unwrap()).unwrap();
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "checks": { "screenshot": true, "pages": ["/pricing"], "browsers": ["firefox"] } })).unwrap()).unwrap();
     let source = roll_previews::code::CodeSource::new(code.clone());
     // What the services are sent, as their app would read it.
     let seen: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
@@ -6917,9 +6917,10 @@ async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review
 
     // What each task was given: roll's browser image, the driver and its input as files, the
     // pages and where they are as env, and a command that names no way in.
-    let host = store.services(&p.id).unwrap().into_iter().find(|s| s.name == "web").unwrap().host;
+    let url = store.services(&p.id).unwrap().into_iter().find(|s| s.name == "web").unwrap().url;
+    let host = url.trim_start_matches("http://").to_string();
     let runs = iso.runs.lock();
-    let run = runs.iter().find(|r| r.env.iter().any(|(k, v)| k == "URL" && *v == format!("http://{host}/"))).expect("the change's run");
+    let run = runs.iter().find(|r| r.env.iter().any(|(k, v)| k == "URL" && *v == format!("{url}/"))).expect("the change's run");
     let env = |k: &str| run.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or_default();
     assert_eq!(run.image, roll_previews::runtime::SCREENSHOT_IMAGE);
     assert_eq!(run.files, ["shot.js", "axe.js", "login.json", "cookies.json"], "the driver, its checks, its sign-in and its way in travel as files");
@@ -6934,6 +6935,20 @@ async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review
     assert!(!store.browser_key_opens(&store.rows(Some(&shop.id)).unwrap().into_iter().find(|r| r.id != p.id).expect("main's preview").id, &run.key, false), "nor does it open another preview");
     let sent = seen.lock().clone();
     assert!(sent.iter().any(|r| r.contains("theme=dark")) && !sent.iter().any(|r| r.contains("roll_browser_") || r.contains(&run.key)), "the app gets the page's own cookies and never the key");
+
+    drop(runs);
+    // Chromium's pages only: what the project asks for beyond them is said once, and a run on
+    // a copy (a flows') or an agent's `try` isn't the task's to take.
+    let apart: Vec<&String> = activity.iter().filter(|m| m.starts_with("screenshots here come from a browser task of its own")).collect();
+    assert!(apart.len() == 1 && apart[0].ends_with("its first page isn't taken in the other browsers"), "{activity:?}");
+    {
+        use roll_previews::ports::Apps;
+        let taken = iso.runs.lock().len();
+        let flows = roll_previews::ports::ShotOptions { pages_only: true, ..Default::default() };
+        assert!(rt.screenshot(&p.id, "web", &flows).await.unwrap().is_none() && rt.screenshot(&p.id, "web@flows", &Default::default()).await.unwrap().is_none());
+        assert!(rt.try_page(&p.id, "web", "/", &[], None).await.unwrap().is_none());
+        assert_eq!(iso.runs.lock().len(), taken, "no task was run for them");
+    }
 
     // An hour at 2 GiB, in the preview's runs.
     let cost = store.preview(&p.id).unwrap().cost;

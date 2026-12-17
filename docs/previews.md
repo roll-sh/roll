@@ -2200,6 +2200,13 @@ through roll's proxy on the preview's public host, with a key made for that one 
   3. nothing in IAM or the network changes: the node already registers copies of the preview
      template and signs URLs under `code/runs/`, and a task already has a public IP to pull
      images and reach roll's proxy at the edge.
+  Checked against the image itself (2026-12-17, the tag's `linux/arm64` manifest, which the
+  fleet's templates run): its Chromium shell is at
+  `/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux-arm64/chrome-headless-shell`,
+  where amd64's is under `…-linux64`. The screenshot command named `-linux64` only, so on
+  the fleet the driver would have found no browser; it matches both now
+  (`runtime::SCREENSHOT_COMMAND`).
+
   What isn't measured (no AWS account in the tests): how long a task takes to start with
   the Playwright image (about 1 GB compressed, arm64) pulled for every run, and so what a
   push costs. Measure it on the first runs (`previews: screenshot run in a browser task` in

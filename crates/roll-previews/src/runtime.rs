@@ -197,7 +197,7 @@ pub const NETWORKS: roll_net::subnets::Pool = code_preview::docker::NETWORKS;
 pub const SCREENSHOT_IMAGE: &str = "mcr.microsoft.com/playwright:v1.64.1-noble";
 /// One load of the page that writes the PNG to `$OUT` and its timings to `$OUT.json`
 /// (`shot.js`, in `$ROLL_SHOT_JS`). A command of an operator's own only needs to write `$OUT`.
-pub const SCREENSHOT_COMMAND: &str = r#"CHROME="$(ls -d /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell | head -1)" node -e "$ROLL_SHOT_JS""#;
+pub const SCREENSHOT_COMMAND: &str = r#"CHROME="$(ls -d /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell | head -1)" node -e "$ROLL_SHOT_JS""#;
 const SHOT_JS: &str = include_str!("shot.js");
 /// Session replay's recorder, which a Chromium flows' run puts into its pages (`$ROLL_RECORDER_JS`).
 const RECORDER_JS: &str = include_str!("recorder.js");
@@ -4266,7 +4266,8 @@ impl Runtime {
         if service.contains('@') || opts.pages_only || opts.engine.is_some() || opts.view.is_some() {
             return Ok(None);
         }
-        let Some(host) = self.store.service_host(preview, service)? else { return Ok(None) };
+        // Where a visitor finds it: its own public origin.
+        let Some(origin) = self.store.services(preview)?.into_iter().find(|s| s.name == service).and_then(|s| origin_of(&s.url)) else { return Ok(None) };
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
         match me.ready(preview, service, self.cfg.wait).await {
             Ok(_) => {}
@@ -4286,11 +4287,10 @@ impl Runtime {
         // Every host of the preview's that answers: its pages ask each other. Each cookie is its
         // host's alone, and no page's script reads it.
         let cookie = self.host_only(browser_cookie(preview));
-        let origin = |host: &str| format!("{}://{host}/", self.cfg.scheme);
-        let cookies: Vec<serde_json::Value> = self.store.web_services(preview)?.iter().map(|s| serde_json::json!({ "name": cookie, "value": key, "url": origin(&s.host) })).collect();
+        let cookies: Vec<serde_json::Value> = self.service_origins(preview).iter().map(|o| serde_json::json!({ "name": cookie, "value": key, "url": format!("{o}/") })).collect();
         let dir = JobKind::Preview.workdir();
         let mut env: Vec<(String, String)> = ask.env.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        env.extend([("URL", origin(&host)), ("OUT", format!("{dir}/{BROWSE_OUT}/s.png")), ("HOME", "/tmp".into()), ("AXE", format!("{dir}/axe.js")), ("LOGIN_FILE", format!("{dir}/login.json")), ("COOKIES_FILE", format!("{dir}/cookies.json"))].map(|(k, v)| (k.to_string(), v)));
+        env.extend([("URL", format!("{origin}/")), ("OUT", format!("{dir}/{BROWSE_OUT}/s.png")), ("HOME", "/tmp".into()), ("AXE", format!("{dir}/axe.js")), ("LOGIN_FILE", format!("{dir}/login.json")), ("COOKIES_FILE", format!("{dir}/cookies.json"))].map(|(k, v)| (k.to_string(), v)));
         let files = vec![("shot.js".to_string(), SHOT_JS.as_bytes().to_vec()), ("axe.js".to_string(), AXE_JS.as_bytes().to_vec()), ("login.json".to_string(), login), ("cookies.json".to_string(), serde_json::to_vec(&cookies)?)];
         // The driver as Docker's container runs it, from the file the bundle brought; what it
         // was given to get in goes before anything is handed back.
@@ -6250,7 +6250,7 @@ mod tests {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let roll = ["x-roll-preview-key", "roll_access", "roll_share", "roll_pass_"].iter().any(|own| head.contains(own));
+                    let roll = ["x-roll-preview-key", "roll_access", "roll_share", "roll_pass_", "roll_browser_"].iter().any(|own| head.contains(own));
                     let body = format!("service saw {path}{}", if roll { " and what is roll's" } else { "" });
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
                 });
@@ -6304,6 +6304,35 @@ mod tests {
         rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
         rt.store.update(&row.id, |r| r.trusted = true).unwrap();
         assert!(raw(worker(&rebuilt)).await.ends_with("service saw /sw.js"));
+
+        // roll's browser, where it's a task of its own, comes in with a run's key as a cookie
+        // (docs/previews.md, "Checks on the fleet"): this preview's pages, for its minutes, reads
+        // only unless the run signs in, and the service never sees it.
+        let now = rt.store.now_ms().unwrap();
+        let browser = |method: &str, host: &str, of: &str, key: &str| ask(method, host, "/hello", &format!("Cookie: a=b; roll_browser_{of}={key}\r\n"));
+        let reads = rt.store.browser_key(&row.id, now + 60_000, false).unwrap().unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.ends_with("service saw /hello"), "a page, and nothing of roll's with it");
+        assert!(raw(browser("POST", "api-pr1-shop", &row.id, &reads)).await.starts_with("HTTP/1.1 401"), "a key that reads writes nothing");
+        let writes = rt.store.browser_key(&row.id, now + 60_000, true).unwrap().unwrap();
+        assert!(raw(browser("POST", "api-pr1-shop", &row.id, &writes)).await.ends_with("service saw /hello"), "a run that signs in may");
+        assert!(raw(browser("GET", "web-pr2-shop", &other.id, &reads)).await.starts_with("HTTP/1.1 401"), "another preview refuses it");
+        // Minutes: one whose time is over opens nothing, and none is made for longer than a run's.
+        let over = rt.store.browser_key(&row.id, now - 1, false).unwrap().unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &over)).await.starts_with("HTTP/1.1 401"), "a key past its time");
+        let long = rt.store.browser_key(&row.id, now + 86_400_000, false).unwrap().unwrap();
+        let until: i64 = long.trim_start_matches("rpb_r").split('_').next().unwrap().parse().unwrap();
+        assert!(until - now <= crate::store::BROWSER_KEY_MS + 1000, "{long}");
+        // Never a fork's preview whose code is held to roll's products (the default): a browser
+        // task has the internet. One made while it was the repo's own stops too.
+        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
+        assert!(rt.store.browser_key(&row.id, now + 60_000, false).unwrap().is_none());
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &reads)).await.starts_with("HTTP/1.1 401"), "the repo's own key on a fork's preview");
+        rt.store.put_settings("prj_1", &crate::Settings { egress_forks: crate::settings::EgressRule::Open, ..Default::default() }).unwrap();
+        let forks = rt.store.browser_key(&row.id, now + 60_000, false).unwrap().unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &forks)).await.ends_with("service saw /hello"), "a fork whose rules let its code out");
+        rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
+        assert!(raw(browser("GET", "api-pr1-shop", &row.id, &forks)).await.starts_with("HTTP/1.1 401"), "its rules closed again, its key ends");
+        rt.store.update(&row.id, |r| r.trusted = true).unwrap();
 
         // A page's preflight to a sibling service: roll's answer, for the preview's own origin
         // only, and the service never asked.
