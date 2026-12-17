@@ -371,6 +371,7 @@ dependencies = [
  "quick-xml",
  "rcgen",
  "reqwest",
+ "roll-access",
  "roll-auth",
  "roll-cluster",
  "roll-crypto",

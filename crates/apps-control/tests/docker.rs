@@ -1167,6 +1167,19 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
             }
             let (st, q) = data("query", Some(json!({ "query": "SELECT COUNT(*) AS n FROM t" }))).await;
             assert!(st == StatusCode::OK && q["rows"][0][0].as_str().is_some_and(|n| n != "0"), "the table is as it was: {q}");
+            // Text in any language (review 33, finding 6): a name and a value past ASCII come back
+            // as written, and a browse's `eq` on them finds the row.
+            let root = w.apps.store.variables(&id, "production").unwrap().remove("MYSQL_ROOT_PASSWORD").expect("root's password");
+            let made = std::process::Command::new("docker")
+                .args(["exec", "-e", "MYSQL_PWD", &db, "mysql", "-uroot", "--default-character-set=utf8mb4", "-e", "CREATE TABLE u (id INT PRIMARY KEY, prénom VARCHAR(40)) DEFAULT CHARSET utf8mb4; INSERT INTO u VALUES (1, 'café ő 😀')", "app"])
+                .env("MYSQL_PWD", &root)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            let (st, q) = data("query", Some(json!({ "query": "SELECT * FROM u" }))).await;
+            assert_eq!((st, &q["columns"], &q["rows"]), (StatusCode::OK, &json!(["id", "prénom"]), &json!([["1", "café ő 😀"]])), "{q}");
+            let (st, q) = data("query", Some(json!({ "browse": { "table": "u", "filters": [{ "column": "prénom", "op": "eq", "value": "café ő 😀" }] } }))).await;
+            assert_eq!((st, &q["rows"]), (StatusCode::OK, &json!([["1", "café ő 😀"]])), "{q}");
             // A download past 500 rows and the first MiB streams, and says it was cut at 50,000
             // in its last line (README, "Downloads").
             let digits = "(SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
