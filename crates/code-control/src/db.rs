@@ -302,6 +302,24 @@ const ENDED: &str = "ended_at = CASE WHEN ? IN ('landed', 'closed') THEN CASE WH
 /// `ended_by` beside it (three parameters: the new state twice, who): kept with `ended_at`.
 const ENDED_BY: &str = "ended_by = CASE WHEN ? IN ('landed', 'closed') THEN CASE WHEN state = ? AND ended_at IS NOT NULL THEN ended_by ELSE ? END ELSE NULL END";
 
+/// What a repo's change list narrows to (`GET …/changes`); unset fields don't narrow.
+#[derive(Default)]
+pub struct ChangeFilter<'a> {
+    /// Any of these (none: every state).
+    pub states: &'a [ChangeState],
+    /// Numbered below it: the next page.
+    pub before: Option<i64>,
+    /// The title holds it, any case.
+    pub q: Option<&'a str>,
+    /// By this author (roll's, or the account on its host), any case.
+    pub author: Option<&'a str>,
+    /// With this label, any case.
+    pub label: Option<&'a str>,
+    /// Waiting on this reviewer (kind, name) at its head.
+    pub review_requested: Option<(&'a str, &'a str)>,
+    pub draft: Option<bool>,
+}
+
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
@@ -1342,22 +1360,48 @@ impl Db {
 
     /// A page of a repo's changes, newest first: in any of `states` (none: every state), numbered
     /// below `before`, and whose title holds `q` (any case). What the changes list's route answers.
-    pub fn change_page(&self, repo_id: &str, states: &[ChangeState], before: Option<i64>, q: Option<&str>, limit: usize) -> Result<Vec<Change>> {
+    /// A page of a repo's changes, newest first: what the change list's route answers.
+    pub fn change_page(&self, repo_id: &str, f: &ChangeFilter<'_>, limit: usize) -> Result<Vec<Change>> {
         let mut sql = format!("SELECT {CHANGE_COLS} FROM changes WHERE repo_id = ?");
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(repo_id.to_string())];
-        if !states.is_empty() {
-            sql.push_str(&format!(" AND state IN ({})", vec!["?"; states.len()].join(", ")));
-            args.extend(states.iter().map(|s| code_sql::Value::Text(s.as_str().to_string())));
+        let text = |s: &str| code_sql::Value::Text(s.to_string());
+        if !f.states.is_empty() {
+            sql.push_str(&format!(" AND state IN ({})", vec!["?"; f.states.len()].join(", ")));
+            args.extend(f.states.iter().map(|s| text(s.as_str())));
         }
-        if let Some(before) = before {
+        if let Some(before) = f.before {
             sql.push_str(" AND number < ?");
             args.push(code_sql::Value::Int(before));
         }
-        if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
+        if let Some(q) = f.q.map(str::trim).filter(|q| !q.is_empty()) {
             // The words as typed: `%` and `_` match themselves.
             let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
             sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
             args.push(code_sql::Value::Text(format!("%{escaped}%")));
+        }
+        if let Some(author) = f.author {
+            // Whoever the list shows: the author roll recorded, or the account on its host.
+            sql.push_str(" AND (LOWER(author) = LOWER(?) OR LOWER(COALESCE(host_author, '')) = LOWER(?) OR LOWER(COALESCE(github_author, '')) = LOWER(?))");
+            args.extend([text(author), text(author), text(author)]);
+        }
+        if let Some(label) = f.label {
+            sql.push_str(match self.sql.backend() {
+                Backend::Sqlite => " AND EXISTS (SELECT 1 FROM json_each(labels) WHERE LOWER(value) = LOWER(?))",
+                Backend::Postgres => " AND EXISTS (SELECT 1 FROM json_array_elements_text(labels::json) AS l(value) WHERE LOWER(l.value) = LOWER(?))",
+            });
+            args.push(text(label));
+        }
+        if let Some((kind, name)) = f.review_requested {
+            // Waiting on them at the change's head, as the inbox's review requests are.
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM review_requests rr WHERE rr.change_id = changes.id AND rr.reviewer_kind = ? \
+                 AND LOWER(rr.reviewer_name) = LOWER(?) AND rr.reviewer_app = '' AND rr.done_at IS NULL AND rr.head = changes.head)",
+            );
+            args.extend([text(kind), text(name)]);
+        }
+        if let Some(draft) = f.draft {
+            sql.push_str(" AND draft = ?");
+            args.push(code_sql::Value::Int(draft as i64));
         }
         sql.push_str(" ORDER BY number DESC LIMIT ?");
         args.push(code_sql::Value::Int(crate::db::limit(limit)));

@@ -11,6 +11,7 @@ import { ApiError, codeCall } from "./code-call";
 import { ROLL_API } from "./roll-api";
 import type { WorkPerson } from "./bots-api";
 import { streamSse } from "./sse";
+import type { ChangeQuery } from "./change-query";
 
 // ── owners and names ──
 
@@ -2291,8 +2292,12 @@ export function createCodeApi(
 
     /** Newest first, 200 at most. `state`: one or several, comma-separated; `before`: numbered
      *  below it (the next page); `q`: the title holds it, any case. */
-    changes: (repo: string, state?: ChangeState | string, page: { before?: number; q?: string } = {}) =>
-      call<Change[]>("GET", `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined })}`),
+    /** A page of a repo's pull requests: `before` a number, narrowed as `ChangeQuery` says (`@me`: the caller). */
+    changes: (repo: string, state?: ChangeState | string, page: { before?: number } & ChangeQuery = {}) =>
+      call<Change[]>(
+        "GET",
+        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft) })}`,
+      ),
     createChange: (repo: string, body: ChangeInput) => call<Change>("POST", `${rp(repo)}/changes`, body),
     /** By per-repo number, or by `chg_…` id (landed events and work items carry ids). */
     change: (repo: string, ref: string | number) =>

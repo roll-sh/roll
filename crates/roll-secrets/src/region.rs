@@ -73,6 +73,36 @@ pub fn served(method: &Method, path: &str) -> Served {
     best.map_or(Home, |(_, s)| s)
 }
 
+/// Whether the home's answer to a request carries the beacon `seq` after it (`X-Roll-Seq`,
+/// [`roll_region::stamp`]), so the caller's next reads in a read region wait for what it wrote:
+/// every request but a read. A read is a `GET` or `HEAD`, a route a read region answers itself,
+/// or a `POST` that changes nothing a caller reads back ([`POSTED_READS`]).
+pub fn writes(method: &Method, path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || served(method, path) != Home {
+        return false;
+    }
+    !(*method == Method::POST && POSTED_READS.iter().any(|p| matches(p, path).is_some()))
+}
+
+/// `POST` routes that change nothing a caller reads back: no beat after them (transit's are
+/// called often, and each beat is a write at the home).
+const POSTED_READS: &[&str] = &[
+    "/v1/secrets/ocsp/{id}",
+    "/v1/secrets/projects/{project}/backup/verify",
+    "/v1/secrets/projects/{project}/environments/{env}/diff",
+    "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/totp/verify",
+    "/v1/secrets/projects/{project}/syncs/preview",
+    "/v1/secrets/projects/{project}/transit/{name}/datakey",
+    "/v1/secrets/projects/{project}/transit/{name}/decrypt",
+    "/v1/secrets/projects/{project}/transit/{name}/encrypt",
+    "/v1/secrets/projects/{project}/transit/{name}/hmac",
+    "/v1/secrets/projects/{project}/transit/{name}/hmac/verify",
+    "/v1/secrets/projects/{project}/transit/{name}/rewrap",
+    "/v1/secrets/projects/{project}/transit/{name}/sign",
+    "/v1/secrets/projects/{project}/transit/{name}/verify",
+    "/v1/secrets/projects/{project}/validity",
+];
+
 /// How many literal segments of `pattern` matched `path`, if it matches.
 fn matches(pattern: &str, path: &str) -> Option<usize> {
     let mut want = pattern.split('/');
@@ -385,5 +415,14 @@ mod tests {
         assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/secrets/"), Home, "an empty key matches no route");
         assert_eq!(served(&get, "/v1/secrets/nothing/here"), Home);
         assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/digest"), Home, "live links are read at the home");
+        // What the home stamps with the seq after it: writes, not reads.
+        assert!(writes(&Method::PUT, "/v1/secrets/projects/p/environments/production/secrets/DB_URL"));
+        assert!(writes(&Method::POST, "/v1/secrets/login"), "a login's grant is read back in a region");
+        assert!(!writes(&get, "/v1/secrets/projects/p/environments/production/secrets"));
+        assert!(!writes(&Method::POST, "/v1/secrets/projects/p/environments/production/resolve"), "a read by POST");
+        assert!(!writes(&Method::POST, "/v1/secrets/projects/p/transit/k/encrypt"));
+        for p in POSTED_READS {
+            assert!(ROUTES.iter().any(|(m, r, _)| *m == "POST" && r == p), "{p} is a POST route");
+        }
     }
 }
