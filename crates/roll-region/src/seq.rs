@@ -1,0 +1,68 @@
+//! Read-your-writes across regions (docs/secrets/multi-region.md, 4.8): the home's answer to a
+//! write carries the beacon `seq` it bumped after the write committed (`X-Roll-Seq`); a read that
+//! sends it back (`X-Roll-Min-Seq`) is never answered from a replica short of it
+//! ([`crate::Region`] waits a moment, then asks the home).
+
+use crate::SEQ_HEADER;
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use std::sync::Arc;
+
+/// The home's beacon bumped once (a blocking database write): the new `seq`.
+pub type Bump = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
+/// A product's say on whether a request (its method and path) is a write whose answer carries the
+/// `seq` after it.
+pub type Writes = fn(&Method, &str) -> bool;
+
+/// A request's `X-Roll-Min-Seq`: none, or the one beacon `seq` it names. `Err` for anything else:
+/// two of them, anything but 1 to 20 ASCII digits, or past `u64`.
+pub fn min_seq(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    let mut all = headers.get_all(crate::MIN_SEQ_HEADER).iter();
+    let Some(v) = all.next() else { return Ok(None) };
+    if all.next().is_some() {
+        return Err(());
+    }
+    let v = v.as_bytes();
+    if v.is_empty() || v.len() > 20 || !v.iter().all(u8::is_ascii_digit) {
+        return Err(());
+    }
+    std::str::from_utf8(v).ok().and_then(|s| s.parse::<u64>().ok()).map(Some).ok_or(())
+}
+
+/// The answer to a malformed `X-Roll-Min-Seq`, in every region alike.
+pub(crate) fn bad_min_seq() -> Response {
+    let mut r = (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": "X-Roll-Min-Seq is one X-Roll-Seq an answer carried: digits only", "code": "bad_min_seq" }))).into_response();
+    r.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+/// `router` as the home serves it with read regions: each successful write (`writes`) bumps the
+/// beacon once it has answered, and its answer carries the new `seq`; a malformed
+/// `X-Roll-Min-Seq` is a 400 here as in a read region. The home's own reads are always current,
+/// so a well-formed one is otherwise ignored here.
+pub fn stamp(router: Router, bump: Bump, writes: Writes) -> Router {
+    router.layer(axum::middleware::from_fn_with_state((bump, writes), stamped))
+}
+
+async fn stamped(State((bump, writes)): State<(Bump, Writes)>, req: Request, next: Next) -> Response {
+    if min_seq(req.headers()).is_err() {
+        return bad_min_seq();
+    }
+    let write = writes(req.method(), req.uri().path());
+    let mut answer = next.run(req).await;
+    if !write || !answer.status().is_success() {
+        return answer;
+    }
+    // The handler has answered, so its write committed: a beat after it is in every replica that
+    // has the write, and in none that doesn't.
+    match tokio::task::spawn_blocking(move || bump()).await.map_err(|e| e.to_string()).and_then(|r| r) {
+        Ok(seq) => {
+            answer.headers_mut().insert(SEQ_HEADER, HeaderValue::from(seq));
+        }
+        Err(e) => tracing::warn!(error = %e, "bumping the region beacon after a write: its answer carries no X-Roll-Seq"),
+    }
+    answer
+}

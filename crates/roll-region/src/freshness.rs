@@ -85,6 +85,11 @@ impl Freshness {
         }
     }
 
+    /// The newest home `seq` this node has seen.
+    pub fn newest(&self) -> Option<u64> {
+        self.newest.map(|(s, _)| s)
+    }
+
     /// Whether this node serves from its replica at `now`.
     pub fn check(&self, now: Instant) -> Result<Position, Refusal> {
         let confirmed = self.confirmed.ok_or(Refusal::Isolated)?;

@@ -19,11 +19,13 @@
 
 pub mod drain;
 mod freshness;
+mod seq;
 mod serve;
 pub mod sign;
 pub mod spool;
 
 pub use freshness::{Freshness, Position, Refusal};
+pub use seq::{Bump, Writes, min_seq, stamp};
 pub use serve::{Beacon, Classify, ClientOf, Clock, Home, Region, Replica, Served, layer};
 pub use sign::{Keys, SignedBody, Verified, VerifyError, carries};
 
@@ -51,8 +53,26 @@ pub const ANSWER_MAX: usize = 64 << 20;
 /// Where the home answers its beacon's `seq`, to signed asks only.
 pub const BEACON_PATH: &str = "/internal/region/beacon";
 
-/// On a local answer: the beacon `seq` the replica had reached (4.8's `X-Roll-Seq`).
+/// On a local answer: the beacon `seq` the replica had reached. On the home's answer to a write:
+/// the beacon `seq` it bumped once the write committed, so any replica that has it has the write
+/// (4.8's `X-Roll-Seq`).
 pub const SEQ_HEADER: &str = "x-roll-seq";
+/// On a request: the beacon `seq` its answer must reflect at least (4.8's `X-Roll-Min-Seq`), a
+/// `X-Roll-Seq` the client saw. A read region answers from its replica only once the replica has
+/// it, waiting up to [`MIN_SEQ_WAIT`]; otherwise the home answers.
+pub const MIN_SEQ_HEADER: &str = "x-roll-min-seq";
+/// How long a read waits for the replica to reach its `X-Roll-Min-Seq` before it goes home.
+pub const MIN_SEQ_WAIT: Duration = Duration::from_secs(1);
+/// While reads wait on it, how often the replica's position is read: by one of them at a time,
+/// whatever their number.
+pub const CATCH_UP_EVERY: Duration = Duration::from_millis(50);
+/// Reads that wait on the replica at once on a node; past it, a read the replica can't answer yet
+/// goes home at once.
+pub const MIN_SEQ_WAITERS: usize = 256;
+/// How far past the newest home `seq` this node has seen a `X-Roll-Min-Seq` is still waited for:
+/// the home's beats and writes between two asks, generously. Past it, the `seq` isn't one the home
+/// has given yet (a client's mistake, or another deployment's), and the read goes home at once.
+pub const MIN_SEQ_AHEAD: u64 = 1 << 20;
 /// On a local answer: the region that answered from its replica.
 pub const REGION_HEADER: &str = "x-roll-region";
 /// On a local answer: how stale the replica is, in milliseconds: since this node first saw the

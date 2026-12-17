@@ -3,7 +3,7 @@
 
 use crate::freshness::{Freshness, Position, Refusal};
 use crate::spool::{MERGE_MAX_LAG, Mark, Writer};
-use crate::{BODY_MAX, LOCAL_BODY_MAX, POLL_EVERY, READ_ONLY_HEADER, REGION_HEADER, SEQ_HEADER, STALE_HEADER, sign};
+use crate::{BODY_MAX, CATCH_UP_EVERY, LOCAL_BODY_MAX, MIN_SEQ_AHEAD, MIN_SEQ_WAIT, MIN_SEQ_WAITERS, POLL_EVERY, READ_ONLY_HEADER, REGION_HEADER, SEQ_HEADER, STALE_HEADER, sign};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -11,6 +11,7 @@ use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -78,11 +79,47 @@ pub struct Region {
     /// This node's spool writers: their marks go to the home with each beacon ask, and values
     /// wait while the home leaves their batches unmerged.
     spools: Vec<Arc<Writer>>,
+    /// The replica's `seq` as last read, for reads waiting on their `X-Roll-Min-Seq`.
+    applied: tokio::sync::watch::Sender<u64>,
+    /// Held by the one waiting read that reads the replica, with when it last did.
+    reading: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Reads waiting on the replica now ([`MIN_SEQ_WAITERS`] at most).
+    waiting: AtomicUsize,
+}
+
+/// A read counted among [`Region::waiting`] until it's dropped.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Waiting<'_> {
+    fn enter(n: &AtomicUsize) -> Option<Waiting<'_>> {
+        if n.fetch_add(1, Ordering::SeqCst) >= MIN_SEQ_WAITERS {
+            n.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Waiting(n))
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Region {
     pub fn new(name: impl Into<String>, home: Arc<dyn Home>, replica: Replica) -> Region {
-        Region { name: name.into(), home, replica, clock: Arc::new(Instant::now), client: None, fresh: Mutex::new(Freshness::default()), spools: Vec::new() }
+        Region {
+            name: name.into(),
+            home,
+            replica,
+            clock: Arc::new(Instant::now),
+            client: None,
+            fresh: Mutex::new(Freshness::default()),
+            spools: Vec::new(),
+            applied: tokio::sync::watch::channel(0).0,
+            reading: tokio::sync::Mutex::new(None),
+            waiting: AtomicUsize::new(0),
+        }
     }
 
     /// This node's spool writers (its region has a spool).
@@ -128,10 +165,59 @@ impl Region {
             }
             Err(e) => tracing::debug!(region = %self.name, error = %e, "the home's beacon didn't answer"),
         }
+        if let Err(e) = self.read_replica().await {
+            tracing::warn!(region = %self.name, error = %e, "reading the replica's beacon");
+        }
+    }
+
+    /// The replica's own beacon `seq`, read now and kept.
+    async fn read_replica(&self) -> Result<u64, String> {
         let replica = self.replica.clone();
-        match tokio::task::spawn_blocking(move || replica()).await.map_err(|e| e.to_string()).and_then(|r| r) {
-            Ok(seq) => self.fresh().replica(seq),
-            Err(e) => tracing::warn!(region = %self.name, error = %e, "reading the replica's beacon"),
+        let seq = tokio::task::spawn_blocking(move || replica()).await.map_err(|e| e.to_string()).and_then(|r| r)?;
+        self.fresh().replica(seq);
+        self.applied.send_if_modified(|at| {
+            let newer = seq > *at;
+            if newer {
+                *at = seq;
+            }
+            newer
+        });
+        Ok(seq)
+    }
+
+    /// Whether the replica reaches `seq` within [`MIN_SEQ_WAIT`]. Never for a `seq` past what the
+    /// home could have given ([`MIN_SEQ_AHEAD`]), nor past [`MIN_SEQ_WAITERS`] reads waiting: those
+    /// go home at once. One waiting read at a time reads the replica, every [`CATCH_UP_EVERY`];
+    /// the others watch what it reads.
+    async fn catch_up(&self, seq: u64) -> bool {
+        if self.fresh().newest().is_none_or(|n| seq > n.saturating_add(MIN_SEQ_AHEAD)) {
+            return false;
+        }
+        let Some(_waiting) = Waiting::enter(&self.waiting) else { return false };
+        let deadline = tokio::time::Instant::now() + MIN_SEQ_WAIT;
+        let mut applied = self.applied.subscribe();
+        loop {
+            if *applied.borrow_and_update() >= seq {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            match self.reading.try_lock() {
+                Ok(mut last) => {
+                    if let Some(at) = *last {
+                        tokio::time::sleep_until((at + CATCH_UP_EVERY).min(deadline)).await;
+                    }
+                    *last = Some(tokio::time::Instant::now());
+                    if let Err(e) = self.read_replica().await {
+                        tracing::debug!(region = %self.name, error = %e, "reading the replica's beacon for a waiting read");
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::time::timeout_at((now + CATCH_UP_EVERY).min(deadline), applied.changed()).await;
+                }
+            }
         }
     }
 
@@ -220,6 +306,14 @@ async fn serve(State((region, served)): State<(Arc<Region>, Classify)>, req: Req
         None => req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string()),
     };
     let (mut parts, body) = req.into_parts();
+    let min = if class == Served::Home {
+        None
+    } else {
+        match crate::min_seq(&parts.headers) {
+            Ok(min) => min,
+            Err(()) => return crate::seq::bad_min_seq(),
+        }
+    };
     // A hop's headers are this node's to add: a client's own never reach the home, nor roll-cluster's.
     let theirs: Vec<_> = parts.headers.keys().filter(|k| k.as_str().starts_with(sign::PREFIX) || k.as_str().starts_with("x-roll-code-")).cloned().collect();
     for k in theirs {
@@ -233,10 +327,19 @@ async fn serve(State((region, served)): State<(Arc<Region>, Classify)>, req: Req
     if class == Served::Home {
         return region.forward(Request::from_parts(parts, body), client).await;
     }
-    let at = match if class == Served::Values { region.check_values() } else { region.check() } {
+    let check = || if class == Served::Values { region.check_values() } else { region.check() };
+    let mut at = match check() {
         Ok(at) => at,
         Err(refusal) => return refusal.into_response(),
     };
+    // The caller has seen the home at `min` (a write's answer): never an answer older than that.
+    // The replica gets a moment to reach it; else the home answers.
+    if let Some(min) = min.filter(|m| *m > at.seq) {
+        match region.catch_up(min).await.then(check) {
+            Some(Ok(now)) if now.seq >= min => at = now,
+            _ => return region.forward(Request::from_parts(parts, body), client).await,
+        }
+    }
     let mut answer = next.run(Request::from_parts(parts.clone(), Body::from(body.clone()))).await;
     // The replica couldn't answer without a write: the home can.
     if answer.headers().contains_key(READ_ONLY_HEADER) {
