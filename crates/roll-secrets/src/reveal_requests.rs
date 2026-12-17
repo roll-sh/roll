@@ -393,17 +393,20 @@ impl RevealGate {
     /// request of this person's credential for exactly that definition; or refuses it with 403
     /// `lasting_approval_required`, carrying `l` to open one with. A look approval never pays for
     /// it. `l.environment` empty: every environment of the project that asks, each its own.
-    pub(crate) fn lasting(&self, caller: &Caller, project: &str, l: &Lasting) -> Result<()> {
+    /// Answers the approvals it used ([`crate::lasting::Lasted`]), for the registration's own write
+    /// to record.
+    pub(crate) fn lasting(&self, caller: &Caller, project: &str, l: &Lasting) -> Result<crate::lasting::Lasted> {
         if l.environment.is_empty() {
             let slugs: Vec<String> = self.db.read(|c| {
                 c.query("SELECT slug FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1 ORDER BY slug", [project], |r| r.get(0))
             })?;
+            let mut lasted = crate::lasting::Lasted::default();
             for slug in slugs {
-                self.lasting(caller, project, &Lasting { environment: slug, ..l.clone() })?;
+                lasted.extend(self.lasting(caller, project, &Lasting { environment: slug, ..l.clone() })?);
             }
-            return Ok(());
+            return Ok(lasted);
         }
-        let Some(env_id) = self.gated(project, &l.environment)? else { return Ok(()) };
+        let Some(env_id) = self.gated(project, &l.environment)? else { return Ok(Default::default()) };
         let digest = l.digest(project);
         let now = self.db.now_ms()?;
         let rows: Vec<(String, String)> = self.db.read(|c| {
@@ -413,8 +416,8 @@ impl RevealGate {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
         })?;
-        if rows.iter().any(|(id, _)| self.used.lock().unwrap_or_else(|e| e.into_inner()).contains(id)) {
-            return Ok(());
+        if let Some((id, _)) = rows.iter().find(|(id, _)| self.used.lock().unwrap_or_else(|e| e.into_inner()).contains(id)) {
+            return Ok(crate::lasting::Lasted::one(env_id, id.clone()));
         }
         let what = l.what();
         for (id, _) in rows.iter().filter(|(_, state)| state == "approved") {
@@ -428,7 +431,7 @@ impl RevealGate {
             })?;
             if won {
                 self.used.lock().unwrap_or_else(|e| e.into_inner()).push(id.clone());
-                return Ok(());
+                return Ok(crate::lasting::Lasted::one(env_id, id.clone()));
             }
         }
         let env = &l.environment;

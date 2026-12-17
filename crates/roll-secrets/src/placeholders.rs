@@ -402,7 +402,7 @@ impl Secrets {
         // Lasting access where approved reveals are asked: an approval for exactly these hosts.
         let to = hosts.hosts.join(", ");
         let l = crate::reveal_requests::Lasting::new("hosts", key, slug, [path.clone()], Some(vec![key.to_string()]), to);
-        caller.need_lasting(&Scope::at(project, slug, &path), "binding a key to hosts its value is sent to as you", l)?;
+        let lasted = caller.need_lasting(&Scope::at(project, slug, &path), "binding a key to hosts its value is sent to as you", l)?;
         let now = self.db.now_ms()?;
         let held = self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
@@ -424,6 +424,7 @@ impl Secrets {
                 "INSERT INTO key_hosts (secret_id, project_id, binding, set_by, set_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (secret_id) DO UPDATE SET binding = excluded.binding, set_by = excluded.set_by, set_at = excluded.set_at",
                 params![id, project, json(&hosts), caller.made_by().to_string(), now],
             )?;
+            lasted.record(c, project, "hosts", &id, Some(&env.id), now)?;
             holders(c, &id)
         })?;
         self.audit_now(project, caller, "secrets.hosts", Some(slug), Some(&path), &[key.to_string()], &format!("bound {key} to {}", hosts.describe()));

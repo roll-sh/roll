@@ -63,6 +63,8 @@ pub struct Settings {
     pub challenges: Vec<&'static str>,
     /// The device attestations it takes for a device's permanent identifier (device-attest-01).
     pub device_attest: DeviceAttest,
+    /// Devices on its inventory, which accounts without a binding order (`device_attest.no_binding`).
+    pub devices: i64,
     pub bindings: Vec<Binding>,
 }
 
@@ -138,9 +140,9 @@ impl Secrets {
         self.project(project)?;
         let (_, _, _, pre_authorize) = self.ca_of(Some(project), ca)?;
         let bindings = self.db.read(|c| c.query(&format!("SELECT {BINDING_COLUMNS} FROM acme_bindings b WHERE b.ca_id = ? ORDER BY b.created_at DESC"), [ca], binding_row))?;
-        let device: Option<String> = self.db.read(|c| c.query_row("SELECT acme_device_attest FROM cas WHERE id = ?", [ca], |r| r.get(0)))?;
+        let (device, devices): (Option<String>, i64) = self.db.read(|c| c.query_row("SELECT acme_device_attest, (SELECT COUNT(*) FROM acme_devices d WHERE d.ca_id = cas.id) FROM cas WHERE id = ?", [ca], |r| Ok((r.get(0)?, r.get(1)?))))?;
         let challenges = if self.acme.checks.get().is_some() { vec!["http-01", "dns-01", "tls-alpn-01"] } else { vec![] };
-        Ok(Settings { directory: format!("{}/directory", self.acme_base(ca)?), pre_authorize, challenges, device_attest: DeviceAttest::stored(device.as_deref()), bindings })
+        Ok(Settings { directory: format!("{}/directory", self.acme_base(ca)?), pre_authorize, challenges, device_attest: DeviceAttest::stored(device.as_deref()), devices, bindings })
     }
 
     /// Turn pre-authorized names on or off, and choose the device attestations the CA takes
@@ -150,11 +152,14 @@ impl Secrets {
         self.project(project)?;
         let (_, name, _, _) = self.ca_of(Some(project), ca)?;
         if change.pre_authorize.is_none() && change.device_attest.is_none() {
-            return Err(Error::BadRequest("PATCH …/acme takes {pre_authorize?, device_attest?: {apple?, android?, require_strongbox?}}".into()));
+            return Err(Error::BadRequest("PATCH …/acme takes {pre_authorize?, device_attest?: {apple?, android?, require_strongbox?, no_binding?}}".into()));
         }
         if let Some(d) = change.device_attest {
             if d.require_strongbox && !d.android {
                 return Err(Error::BadRequest("require_strongbox is Android's: turn android on with it".into()));
+            }
+            if d.no_binding && !d.on() {
+                return Err(Error::BadRequest("no_binding lets devices make accounts without a binding: turn apple or android on with it".into()));
             }
             // An Android attestation is checked against Google's revocation list, read over the
             // network.
@@ -282,6 +287,12 @@ impl Secrets {
                 c.execute("DELETE FROM acme_authz WHERE id = ?", [z])?;
             }
             c.execute("DELETE FROM acme_certs WHERE not_after < ?", [now])?;
+            // Accounts without a binding cost a client nothing to make: one with no order left
+            // goes after a month.
+            c.execute(
+                "DELETE FROM acme_accounts WHERE binding_id = ? AND created_at < ? AND NOT EXISTS (SELECT 1 FROM acme_orders o WHERE o.account_id = acme_accounts.id)",
+                params![super::NO_BINDING, now - super::DEVICE_ACCOUNT_IDLE_MS],
+            )?;
             Ok(())
         })
     }
@@ -290,7 +301,7 @@ impl Secrets {
 /// ACME's rows for a CA, when the CA goes.
 pub(crate) fn forget_ca(c: &Conn<'_>, ca: &str) -> Result<()> {
     c.execute("DELETE FROM acme_order_authz WHERE order_id IN (SELECT id FROM acme_orders WHERE ca_id = ?)", [ca])?;
-    for t in ["acme_bindings", "acme_accounts", "acme_orders", "acme_authz", "acme_challenges", "acme_certs"] {
+    for t in ["acme_bindings", "acme_accounts", "acme_orders", "acme_authz", "acme_challenges", "acme_certs", "acme_devices"] {
         c.execute(&format!("DELETE FROM {t} WHERE ca_id = ?"), [ca])?;
     }
     Ok(())

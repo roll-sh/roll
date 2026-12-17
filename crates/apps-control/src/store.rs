@@ -2375,7 +2375,34 @@ impl Store {
         store.claim_state("unbound-refs-since", &code_sql::now_ms().to_string())?;
         store.quote_log_patterns()?;
         store.fill_drain_streams()?;
+        store.follow_default_events()?;
         Ok(store)
+    }
+
+    /// Targets still on the default events of when they were made (or last saved) hear the ones
+    /// added since (review 31, finding 8): a target's events are its own list, so a new default
+    /// otherwise reached only targets made after it. Once each time the defaults grow
+    /// (`notify-defaults`: how many there were last time), and then only from the defaults of that
+    /// time on: a target that leaves a newer event out by choice keeps it out. Rewritten only if
+    /// unchanged meanwhile, so a second node's pass, or an edit, wins.
+    fn follow_default_events(&self) -> Result<()> {
+        use crate::notify::{DEFAULT_EVENTS, DEFAULTS_ADDED};
+        let groups: Vec<BTreeSet<&str>> = (1..=DEFAULTS_ADDED.len()).map(|k| DEFAULTS_ADDED[..k].concat().into_iter().collect()).collect();
+        debug_assert_eq!(groups.last(), Some(&DEFAULT_EVENTS.into_iter().collect()), "every default event is in DEFAULTS_ADDED, once");
+        let applied: usize = self.state("notify-defaults")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if applied == DEFAULT_EVENTS.len() {
+            return Ok(());
+        }
+        let earlier: Vec<&BTreeSet<&str>> = groups[..groups.len() - 1].iter().filter(|g| g.len() >= applied).collect();
+        let now = serde_json::to_string(&DEFAULT_EVENTS).expect("JSON");
+        let rows: Vec<(String, String)> = self.db.query("SELECT id, events FROM notify_targets", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for (id, events) in rows {
+            let had: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&events).unwrap_or_default().into_iter().collect();
+            if earlier.iter().any(|g| g.len() == had.len() && g.iter().all(|e| had.contains(*e))) {
+                self.execute("UPDATE notify_targets SET events = ? WHERE id = ? AND events = ?", params![now, id, events])?;
+            }
+        }
+        self.set_state("notify-defaults", &DEFAULT_EVENTS.len().to_string())
     }
 
     /// Search drains made before `logs_stream` get it from their URL (`<endpoint>/<stream>/_bulk`).

@@ -1,4 +1,4 @@
-import { CircleCheck, CircleDashed, CircleX, Eye, MessageSquare, Pencil, RotateCw, Trash2 } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleX, Eye, MessageSquare, Pencil, RotateCw, Trash2, X } from "lucide-react";
 import { forwardRef, Suspense, useCallback, useEffect, useState } from "react";
 import { useDraft } from "@/lib/drafts";
 import { BotChip } from "../bots/bot-chip";
@@ -666,12 +666,16 @@ export const ReviewComposer = forwardRef<
     onVerdict: (v: Verdict) => void;
     onBody: (body: string) => void;
     onJump: (draft: DraftComment) => void;
+    /** Take a draft out (an outdated one, once copied). */
+    onDrop?: (draft: DraftComment) => void;
     onSubmit: () => void;
     onDiscard: () => void;
     busy: string | null;
   }
->(function ReviewComposer({ change, pending, stale, writer, verdict, onVerdict, onBody, onJump, onSubmit, onDiscard, busy }, submitRef) {
-  const n = pending.comments.length;
+>(function ReviewComposer({ change, pending, stale, writer, verdict, onVerdict, onBody, onJump, onDrop, onSubmit, onDiscard, busy }, submitRef) {
+  // Outdated drafts stay listed (to copy) but aren't sent.
+  const n = pending.comments.filter((d) => !d.outdated).length;
+  const all = pending.comments.length;
   const ok = canSubmit(verdict, pending.body, n) && (writer || verdict === "comment");
   const label = verdict === "approve" ? `Approve rev ${change.revision}` : verdict === "request_changes" ? "Request changes" : "Submit review";
   return (
@@ -707,21 +711,28 @@ export const ReviewComposer = forwardRef<
         rows={4}
         onSubmitKey={() => ok && onSubmit()}
       />
-      {n > 0 && (
+      {all > 0 && (
         <div>
           <p className="text-[11px] text-subtle">
             {n} pending comment{n === 1 ? "" : "s"}
-            {stale && <span className="text-accent"> · written on rev {pending.revision}; lines may have moved</span>}
+            {stale && <span className="text-accent"> · written on rev {pending.revision}; moving them to rev {change.revision}…</span>}
+            {all > n && <span> · {all - n} on lines that changed since, not sent</span>}
           </p>
           <ul className="mt-1 space-y-0.5">
             {pending.comments.map((d) => (
-              <li key={d.id}>
-                <button type="button" onClick={() => onJump(d)} className="flex w-full min-w-0 items-center gap-2 text-left text-[12px] text-muted hover:text-fg">
+              <li key={d.id} className="flex min-w-0 items-center gap-1">
+                <button type="button" onClick={() => onJump(d)} className={`flex min-w-0 flex-1 items-center gap-2 text-left text-[12px] hover:text-fg ${d.outdated ? "text-subtle" : "text-muted"}`}>
                   <span className="shrink-0 font-mono text-[11px] text-subtle">
                     {d.path}:{selectionLabel({ start: d.start_line ?? d.line, end: d.line })}
                   </span>
+                  {d.outdated && <span className="shrink-0 rounded-full border border-line px-1.5 py-px text-[10px]">outdated</span>}
                   <span className="truncate">{d.body.split("\n")[0]}</span>
                 </button>
+                {d.outdated && onDrop && (
+                  <button type="button" onClick={() => onDrop(d)} aria-label={`Remove the outdated comment on ${d.path}`} title="Remove it (copy it first)" className="grid size-6 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg">
+                    <X className="size-3.5" strokeWidth={1.5} />
+                  </button>
+                )}
               </li>
             ))}
           </ul>

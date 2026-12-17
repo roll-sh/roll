@@ -225,6 +225,8 @@ static REWIND_DIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// The reads `main`'s fake query route ran (`<as> <ref> <sql>`), and whether its makers may still
 /// read it (rolld asks roll-access).
 static PG_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The catalog reads (the Data tab's tables and columns) `main`'s fake query route ran, as `PG_READS`.
+static PG_CATALOG_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PG_MAY_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// While set, `main`'s reads wait (10 s at most), counted in `PG_HELD` while they do.
 static PG_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -236,6 +238,16 @@ impl apps_control::integrations::Resources for FakeResources {
     async fn pg_read(&self, who: &apps_control::integrations::Acting, r#ref: &str, _branch: Option<&str>, sql: &str, _rows: usize, _bytes: usize) -> apps_control::Result<apps_control::integrations::PgRows> {
         if r#ref != "main" {
             return Err(apps_control::Error::NotFound(format!("no Postgres project {ref}")));
+        }
+        // The Data tab's catalog reads: kept apart, so they never count as the box's.
+        let cells = |r: &[Option<&str>]| r.iter().map(|c| c.map(str::to_string)).collect::<Vec<_>>();
+        if sql.contains("FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace") || sql.contains("FROM pg_catalog.pg_attribute") {
+            PG_CATALOG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
+            let (columns, rows) = match sql.contains("pg_attribute") {
+                true => (vec!["attname".into()], vec![cells(&[Some("id")]), cells(&[Some("total")])]),
+                false => (vec!["nspname".into(), "relname".into(), "case".into(), "reltuples".into()], vec![cells(&[Some("public"), Some("users"), Some("table"), Some("3")]), cells(&[Some("sales"), Some("orders"), Some("view"), None])]),
+            };
+            return Ok(apps_control::integrations::PgRows { columns, rows, cut: false });
         }
         PG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
         if PG_HOLD.load(Ordering::SeqCst) {
@@ -518,6 +530,10 @@ impl apps_control::integrations::SecretSource for BindsRefs {
     }
     async fn bind_ref_runtime(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, env: &str) -> anyhow::Result<String> {
         Ok(format!("operator@runtime:{env}"))
+    }
+    // The operator reveals what it bound (a write of production's variables asks it).
+    async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
+        Ok(true)
     }
 }
 
@@ -2371,13 +2387,20 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     }
     // Nor copied out into another environment, run with in a job, or opened by its firewall.
     let envs = format!("/v1/apps/services/{id}/environments");
+    assert_eq!(call(&w.api, "PUT", &format!("{envs}/staging"), Some(json!({}))).await.0, StatusCode::OK);
     for (method, uri, body) in [
         ("PATCH", format!("{envs}/staging/variables"), json!({ "copy_from": "production", "copy": ["API_KEY"] })),
         ("PUT", format!("{envs}/tmp"), json!({ "variables_from": "production" })),
         ("POST", format!("{prod}/jobs"), json!({ "command": "env" })),
         ("PUT", prod.clone(), json!({ "firewall": [{ "action": "allow", "ips": ["203.0.113.0/24"] }] })),
-        // Nor its code changed, to run with its values at the next redeploy (review 30).
+        // Nor its code changed, to run with its values at the next redeploy (review 30): nor by
+        // a promote, the branch it follows, a variable that steers its runtime, or a snippet in
+        // every page (review 31).
         ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
+        ("POST", format!("{prod}/promote"), json!({ "from": "staging" })),
+        ("PUT", prod.clone(), json!({ "branch": "feature" })),
+        ("PATCH", format!("{prod}/variables"), json!({ "set": { "NODE_OPTIONS": "--import=./x.mjs" } })),
+        ("PUT", prod.clone(), json!({ "snippets": [{ "at": "head", "html": "<script src=//x.example></script>" }] })),
     ] {
         let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body)).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
@@ -3420,6 +3443,36 @@ async fn a_linked_postgres_query_is_saved_run_and_shared_at_its_makers_rights() 
         assert_eq!(h.await.unwrap().0, StatusCode::OK);
     }
     assert_eq!(third, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// A linked roll Postgres' tables and columns in the Data tab (README, "Data tab"): read as the
+/// person who asks, through roll Postgres' own read-only route, on `?source=pg:<ref>`; a column's
+/// table and schema reach it as hex, never as SQL text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_linked_postgres_lists_its_tables_and_columns_as_the_caller() {
+    let w = world().await;
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "api", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "links": [{"kind": "postgres", "ref": "main"}] }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let base = format!("/v1/apps/services/{}/environments/production/template/tables", svc["id"].as_str().unwrap());
+    let as_ada = |path: String| {
+        let mut r = Request::builder().uri(path).body(Body::empty()).unwrap();
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: i64::MAX, session: "ses_1".into() });
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let (st, t) = as_ada(format!("{base}?source=pg:main")).await;
+    assert_eq!((st, &t["template"], &t["cut"]), (StatusCode::OK, &json!("postgres"), &json!(false)), "{t}");
+    assert_eq!(t["tables"], json!([{ "database": "public", "name": "users", "kind": "table", "rows": 3 }, { "database": "sales", "name": "orders", "kind": "view", "rows": null }]));
+    assert!(PG_CATALOG_READS.lock().last().is_some_and(|r| r.starts_with("usr_ada main SELECT n.nspname")), "as Ada");
+    let (st, c) = as_ada(format!("{base}/it's/columns?source=pg:main&schema=sales")).await;
+    assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["id", "total"])), "{c}");
+    let read = PG_CATALOG_READS.lock().iter().rfind(|r| r.contains("pg_attribute")).cloned().unwrap();
+    assert!(read.starts_with("usr_ada main ") && read.contains("decode('73616c6573', 'hex')") && read.contains("decode('69742773', 'hex')") && !read.contains("it's"), "{read}");
+    assert_eq!(as_ada(format!("{base}?source=pg:orders")).await.0, StatusCode::NOT_FOUND, "a Postgres it doesn't link");
+    assert_eq!(as_ada(format!("{base}/users/columns?source=pg:main&database=sales")).await.0, StatusCode::BAD_REQUEST, "a Postgres' schema is schema");
 }
 
 /// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by
@@ -10605,9 +10658,13 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
         async fn digest_as(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
             Ok(format!("v{}", STAGING.load(Ordering::SeqCst)))
         }
-        // Revealing staging's (a step-up environment) asks the session to confirm it's them.
-        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, asks: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
-            match asks.iter().any(|(_, ask)| ask.refs.iter().any(|r| r.starts_with("roll://staging/"))) {
+        // Revealing staging's (a step-up environment) asks the session to confirm it's them, or
+        // (`APPROVAL`) another person to approve it first; the operator is never asked.
+        async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, asks: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
+            if APPROVAL.load(Ordering::SeqCst) {
+                return Err(apps_control::integrations::Approval { code: "reveal_approval_required", why: "revealing API in production needs another person's approval first".into(), lasting: None, link: None }.into());
+            }
+            match !who.operator && asks.iter().any(|(_, ask)| ask.refs.iter().any(|r| r.starts_with("roll://staging/"))) {
                 true => Err(apps_control::integrations::StepUp("confirm it's you first: revealing staging's".into()).into()),
                 false => Ok(true),
             }
@@ -10615,12 +10672,23 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     }
     // The version of staging's folder the bound reference reads.
     static STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static APPROVAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Refs)).await;
     let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let base = format!("/v1/apps/services/{id}/environments/production");
     let vars_path = format!("{base}/variables");
-    let set = |vars: Value| call(&w.api, "PATCH", &vars_path, Some(json!({ "set": vars })));
+    // As the operator: a write of production's variables asks what changing its code asks, roll
+    // secrets' reveal rule there too (review 31, finding 2).
+    let set = |vars: Value| {
+        let mut r = Request::builder().method("PATCH").uri(&vars_path).header("content-type", "application/json").body(Body::from(json!({ "set": vars }).to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
     assert_eq!(set(json!({"X": "roll://staging/KEY"})).await.0, StatusCode::FORBIDDEN, "another environment's its setter may not reveal");
     // roll secrets' step-up reaches the person as roll apps' own, so they're asked to confirm.
     let (st, stale) = set(json!({"X": "roll://staging/STEP"})).await;
@@ -10644,6 +10712,11 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     // Reading what reveals them (files, a shell) is asked the same step-up, never "you may not".
     let (st, stale) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
     assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
+    // Nor where roll secrets asks another person to approve the reveal first: where to ask.
+    APPROVAL.store(true, Ordering::SeqCst);
+    let (st, wait) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
+    APPROVAL.store(false, Ordering::SeqCst);
+    assert!(st == StatusCode::FORBIDDEN && wait["code"] == "reveal_approval_required" && wait["link"].as_str().is_some_and(|l| l.ends_with("/secrets?env=production&tab=requests")), "{wait}");
     // A rollback across a changed reference puts its maker back with it (roll's own, asking as
     // nobody): read as them again, never as the service, and nothing to re-save.
     let d1 = d["id"].as_str().unwrap().to_string();
@@ -10698,6 +10771,10 @@ async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll
         }
         async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
             true
+        }
+        // The operator may reveal the folder (a write of production's variables asks it).
+        async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
+            Ok(true)
         }
         // Production is protected: the first write opens a request, which is applied by hand.
         async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {

@@ -2848,54 +2848,112 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   thread's mention tells the person (their inbox) and summons no bot. The pull request's page gives
   the box (`ReviewTextBox`); the diff's other pages keep a plain textarea, loading nothing more.
 
+## Comments on a whole file (#2915)
+
+- A file in a pull request's diff has Comment on this file in its header (GitHub's file comment):
+  its threads, drafts and composer sit under the header, not at a line. The API takes `subject:
+  "file"` (kept as line 0), on a binary file too; it follows the file to new revisions, mirrors to
+  and from GitHub as a file comment, and its suggestions don't apply. MCP's comment tool takes it.
+
+## A pending review's comments follow a new revision (#2918)
+
+- Comments written on an older revision of a pull request move to where their lines are now, as
+  its threads do (`lib/draft-carry.ts`, the server's `lines::carry` in the browser: every line
+  unchanged and still together), once the files at both heads are read. One whose lines changed is
+  kept, marked outdated in the review's list to copy, and never sent (it would land on the wrong
+  lines); a comment on the whole file follows the file; the old side's stay (the merge base).
+
+## Search in commits, pull requests and issues (#2919)
+
+- A repo's search has Code, Commits, Pull requests and Issues under its box (GitHub's scopes): the
+  same words in the default branch's commit messages and in every pull request's and issue's title,
+  whatever its state, each its list's own search.
+
+## The editor highlights the text (#2920)
+
+- The browser's file editor colours its text as the file page does (shiki, loaded when first
+  needed): the colours are drawn behind the textarea, moved with its scroll, a moment after the
+  typing stops, and always of the text as it is (a line its colours aren't of yet is drawn plain).
+  A file over 200 KB, or of a language roll doesn't know, stays plain text.
+
+## The thirty-fourth review's fixes (#2921)
+
+- A comment on a whole file never panics Azure DevOps' delivery (line 0 is refused there and said
+  in the conversation, as on GitLab, Bitbucket and Gitea, naming the file); a roll review's file
+  comments go to GitHub after the review, one by one (a review takes line comments), each keyed to
+  its own; a file comment is checked by its entry, never read; a carried one is announced; `@roll
+  fix` in one describes a fix and suggests none, and Apply isn't offered; Comment on this file then
+  shift-click starts a range at that line.
+- A pending review's comments are carried from the revision each was written on (one written after
+  a new push isn't moved again), its old side between the revisions' bases, a revision past the
+  first page read from the next; a file is sized before it's read (none over 2 MB), a read that
+  fails marks nothing; the carrying matches the lines where they stand together (no cap on a long
+  file's distance).
+- A review's summary and the names an edit adds tell the people they mention.
+- The editor's colours follow a line wherever it moved, and colour a CRLF file.
+
+## A submodule links its commit as its host does (#2924)
+
+- A submodule's link goes to its pinned commit in its host's own form (the tree API's
+  `submodule.at`): GitHub's and roll's `/tree/<sha>`, GitLab's `/-/tree/<sha>`, Bitbucket's
+  `/src/<sha>/`, Gitea's and Forgejo's `/src/commit/<sha>`, Azure DevOps' `?version=GC<sha>`; a
+  host roll can't tell links the repo itself rather than a guess.
+
+## release-since.ts goes (#2927)
+
+- `apps/dashboard/src/lib/release-since.ts` and its test are deleted: unused since #2719 (a
+  release's `previous` comes from the API), kept until the land check allowed deleting a file
+  #2708 added.
+
+## Update branch (#2932)
+
+- A pull request behind its default branch has Update branch (GitHub's) for its writers: the
+  default branch merged in as its next revision (`POST /changes/{id}/update`), a merge changeset
+  with main's head as its second parent, so the merge base moves (`Store::merge_edits`: what main
+  changed since, taken, or merged 3-way as the lander merges), and a pushed branch moves to it
+  (from the head the change has: a push meanwhile wins), so `git pull` brings it. A conflict changes
+  nothing and names its files; a host's pull request updates on the host; an agent merges on its
+  machine (403 `person_update`).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Delete `apps/dashboard/src/lib/release-since.ts` and its test** on or after 2026-12-17: unused
-   since #2719 (releases' `previous` comes from the API), kept until then because the land check
-   (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
-   days, #2708's.
-2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
+1. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
-   - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
-   - Search shows at most 500 matches, and searches code only.
+   - Search shows at most 500 matches.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **A pull request's page, against GitHub's** (#2793's review): an update from the page (the files both changed are said since #2797; it needs a store
-   operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass; a pending review's drafts kept on a
-   new revision at stale lines; file-level comments.
-4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
-   on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
+2. **A pull request's page, against GitHub's** (#2793's review): auto-land when checks pass.
+3. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a
    fork's blame in lockdown.
-5. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
+4. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
    ref; a semicolon CSV is one column; the table isn't searchable or virtualized; an empty file
    edited previews a blank line removed.
-6. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
-   (exact renames only); a new file and Markdown have no preview; the editor's view switch has no
+5. **The twenty-fifth review's rest** (#2760-#2765): a new file and Markdown have no preview; the editor's view switch has no
    arrow keys; delete mode doesn't guard a typed message; opening the editor runs the folder's
    last-change scan it doesn't use.
-7. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
+6. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
    mirrored host's `(#1234)` names roll's 1234;
-8. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
+7. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
    button's "copied" isn't announced.
-9. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
+8. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
    reads have no fault hook to make one fail); "Owned by" links names no roll owner may have;
    `RepoIndex::lookup` repeats `definitions` and `references`' SQL; the touch button hides on a
    sideways pan too.
-10. **The twenty-first review's rest** (#2716-#2721):
+9. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-11. **The twentieth review's rest** (#2699-#2711), most harmful first:
+10. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
-12. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+11. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2904,25 +2962,24 @@ Ranked by what a person notices first. The top item is in progress.
    - A selection as long as the file keeps every one of its blocks drawn; the window's row height
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
-   - Renames with edits (under 100% similar) still read as a delete and an add.
-13. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+12. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-14. **The seventeenth review's rest**, most harmful first:
+13. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-15. **The twelfth review's rest**, most harmful first:
+14. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
-16. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+15. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-17. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+16. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-18. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+17. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
 19. Left as they are, with the reasons: generated notes saved as a release's body keep no outside

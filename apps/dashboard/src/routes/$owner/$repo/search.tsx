@@ -1,4 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { Link } from "@/components/link";
+import { commitsHref } from "@/components/repo/paths";
 import { SearchForm } from "@/components/code/search";
 import { SearchResults } from "@/components/repo/search-results";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
@@ -36,6 +38,7 @@ function SearchPage() {
   return (
     <div className="space-y-4">
       <SearchForm initial={query} action={`/${full}/search`} autoFocus={!query.q} rev={query.rev || undefined} />
+      {query.q && <Scopes full={full} branch={branch} q={query.q} />}
       {query.rev && (
         <p className="text-[12px] text-subtle">
           Searching at <span className="font-mono text-muted">{query.rev}</span> ·{" "}
@@ -63,5 +66,35 @@ function SearchPage() {
         />
       )}
     </div>
+  );
+}
+
+/**
+ * Where else the words can be looked for (GitHub's search sidebar): this page is the code; the
+ * history's messages, and the pull requests' and issues' titles, in any state, are their lists'
+ * own searches.
+ */
+function Scopes({ full, branch, q }: { full: string; branch: string; q: string }) {
+  const e = encodeURIComponent(q);
+  const scopes = [
+    { label: "Code", href: null },
+    { label: "Commits", href: `${commitsHref(full, branch)}?q=${e}` },
+    { label: "Pull requests", href: `/${full}/changes?state=all&q=${e}` },
+    { label: "Issues", href: `/${full}/work?state=all&q=${e}` },
+  ];
+  return (
+    <nav aria-label="Search in" className="flex flex-wrap items-center gap-1 text-[12.5px]">
+      {scopes.map((s) =>
+        s.href ? (
+          <Link key={s.label} href={s.href} className="inline-flex min-h-6 items-center rounded-md px-2.5 py-1 text-subtle transition hover:bg-fg/[0.06] hover:text-fg">
+            {s.label}
+          </Link>
+        ) : (
+          <span key={s.label} aria-current="page" className="inline-flex min-h-6 items-center rounded-md bg-panel-2 px-2.5 py-1 text-fg">
+            {s.label}
+          </span>
+        ),
+      )}
+    </nav>
   );
 }

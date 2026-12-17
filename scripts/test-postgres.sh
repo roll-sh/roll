@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Postgres test suite: unit tests, clippy and end-to-end tests against real computes in Docker.
+# The end-to-end part also runs roll previews' masking and subset tests on real Postgres
+# (rolld's `previews::data` tests marked `needs Docker`).
 #
 # Only runs when something Postgres-related changed since the last green run (the crates, the
 # workspace manifest/lockfile, this script or the CI workflow). `--force` runs regardless;
@@ -59,6 +61,12 @@ if [[ $unit_only == 0 ]]; then
     trap 'rmdir "$ROLL_E2E_TMP" 2>/dev/null || echo "postgres: test homes left in $ROLL_E2E_TMP"' EXIT
   fi
   ROLL_E2E=1 cargo test -p pg-control --test e2e -- --test-threads="${ROLL_E2E_THREADS:-2}" ${args[@]+"${args[@]}"}
+  # roll previews' masks and subsets on a real Postgres 18 and through a real pg-control compute
+  # (crates/rolld/src/previews/data.rs: every test there marked `needs Docker`, which no other
+  # gate runs). Not on `--e2e-only` or with a test's name: those are pg-control's own.
+  if [[ $e2e_only == 0 && ${#args[@]} == 0 ]]; then
+    cargo test -p rolld --bin rolld -- --ignored previews::data:: --test-threads="${ROLL_E2E_THREADS:-2}"
+  fi
 fi
 
 # Only a full run counts as green.

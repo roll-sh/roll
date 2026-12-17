@@ -314,6 +314,8 @@ async fn execute(f: Fake, arn: String, req: Value) {
                 stop(t, "EssentialContainerExited", "Essential container in task exited");
             });
         }
+        // A worker: its guard is the task's deadline, and it runs until it's stopped.
+        Some("roll-preview") if command(&req, "guard").get(1).map(String::as_str) == Some("deadline") => std::future::pending::<()>().await,
         Some("roll-preview") => {
             let l = f.0.lock().preview.clone().expect("a preview listener");
             serve(l, tree).await;
@@ -934,6 +936,7 @@ async fn a_checks_whole_output_is_read_page_by_page() {
         cache: None,
         network: None,
         hardened: true,
+        disk_bytes: None,
         keep: false,
         own_image: false,
     };
@@ -962,9 +965,37 @@ fn service_job(name: &str, run: &str, port: Option<u16>) -> code_preview::Job {
         cache: None,
         network: None,
         hardened: false,
+        disk_bytes: None,
         keep: port.is_none(),
         own_image: false,
     }
+}
+
+/// A worker on Fargate is a task of its own, as each of a preview's services is, with no port
+/// for a node to reach: its guard is the task's deadline instead of the proxy, its env travels
+/// in its bundle as a service's does, and it runs until it's released.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_is_a_task_of_its_own_that_nothing_reaches() {
+    use code_preview::Isolation;
+    let e = env().await;
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("jobs.js"), "work\n").unwrap();
+    let job = code_preview::Job { keep: false, deadline: Duration::from_secs(6 * 3600), ..service_job("roll-previews-jobs", "node jobs.js", None) };
+    e.fargate.prepare(&job, tree.path()).await.unwrap();
+    e.fargate.start_worker(&job.name).await.unwrap();
+    let runs = e.fake.calls("RunTask");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_isolated(&runs[0], &["sk-s3cr3t"]);
+    assert_eq!((runs[0]["startedBy"].as_str(), runs[0]["group"].as_str()), (Some("roll-previews-jobs"), Some("roll-preview")));
+    assert_eq!(command(&runs[0], "guard"), ["roll-fetch", "deadline", "21600"], "no proxy: there's no port to proxy to");
+    assert_eq!(command(&runs[0], "run")[1], "node jobs.js");
+    assert!(e.fake.0.lock().envs.values().any(|env| env.contains("export SESSION_KEY='sk-s3cr3t'")), "its env came in its bundle");
+    assert!(e.fargate.running(&job.name).await);
+    // The bundle went once the tree was in, and releasing it stops its task.
+    assert_eq!(e.store.keys("code/runs/").await, Vec::<String>::new());
+    e.fargate.release(&job.name).await;
+    until("the worker's task to stop", 10, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
+    assert!(!e.fargate.running(&job.name).await);
 }
 
 /// A preview's `build` on Fargate is kept once, as its files in object storage (never its env),
@@ -982,7 +1013,7 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     // It closes no network: a job that asks for one of its own (a preview held to roll's
     // products) is refused, never made on the open one.
     assert!(!e.fargate.can().closed_egress && !e.fargate.can().browser && !e.fargate.can().images);
-    let closed = code_preview::Job { network: Some(code_preview::isolation::Network { name: "roll-previews-net-1".into(), gateway: "10.253.0.1".into() }), ..service_job("roll-previews-web-closed", "node app.js", Some(3000)) };
+    let closed = code_preview::Job { network: Some(code_preview::isolation::Network { name: "roll-previews-net-1".into(), gateway: "10.253.0.1".into(), closed: true }), ..service_job("roll-previews-web-closed", "node app.js", Some(3000)) };
     let refused = e.fargate.prepare(&closed, tree.path()).await.unwrap_err().to_string();
     assert!(refused.contains("a network with no route out, which a Fargate task can't have"), "{refused}");
     assert!(e.fargate.start(&closed.name, 3000).await.is_err() && e.fake.calls("RunTask").is_empty(), "nothing of it runs");

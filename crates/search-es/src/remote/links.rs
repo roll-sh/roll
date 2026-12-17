@@ -634,7 +634,9 @@ pub async fn search(ctx: &Ctx<'_>, req: &SearchRequest, body: Option<&Value>) ->
     // the request's own window too.
     let window = check_window(from + size)?;
     let has_aggs = has_aggs(req);
-    let remote_body = part_body(body, window);
+    // The documents the queries name are this cluster's, read here as the request's reader.
+    let resolved = super::lookups::resolved(ctx, body)?;
+    let remote_body = part_body(resolved.as_ref().or(body), window);
     let qs = query_string(ctx, PART_DROP, &[]);
     let mut legs = Vec::new();
     for (r, target, exprs) in &split.legs {

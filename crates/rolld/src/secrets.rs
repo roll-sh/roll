@@ -2613,8 +2613,8 @@ fn for_apps(e: Error) -> anyhow::Error {
     match e {
         Error::StepUpRequired(why) => apps_control::integrations::StepUp(why).into(),
         // A person whose reveals wait on another person's approval: told to ask, as roll secrets says.
-        Error::RevealApprovalRequired(why) => apps_control::integrations::Approval { code: "reveal_approval_required", why, lasting: None }.into(),
-        Error::LastingApprovalRequired(why, l) => apps_control::integrations::Approval { code: "lasting_approval_required", why, lasting: serde_json::to_value(&*l).ok() }.into(),
+        Error::RevealApprovalRequired(why) => apps_control::integrations::Approval { code: "reveal_approval_required", why, lasting: None, link: None }.into(),
+        Error::LastingApprovalRequired(why, l) => apps_control::integrations::Approval { code: "lasting_approval_required", why, lasting: serde_json::to_value(&*l).ok(), link: None }.into(),
         e => anyhow::anyhow!("{e}"),
     }
 }

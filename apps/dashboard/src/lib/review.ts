@@ -133,7 +133,7 @@ export function stripSuggestion(body: string): string {
 
 /** Whether the viewer can apply a comment's suggestion, and why not otherwise. */
 export function applyState(opts: {
-  thread: Pick<Thread, "outdated" | "side" | "resolved">;
+  thread: Pick<Thread, "outdated" | "side" | "resolved"> & { line?: number };
   suggestion: string | null;
   writer: boolean;
   open: boolean;
@@ -143,6 +143,7 @@ export function applyState(opts: {
   if (!opts.open) return { can: false, reason: "The pull request isn't open." };
   if (opts.thread.outdated) return { can: false, reason: "Its lines changed since; it can't apply cleanly." };
   if (opts.thread.side === "old") return { can: false, reason: "It's on removed lines." };
+  if (opts.thread.line === 0) return { can: false, reason: "It's on the whole file: no lines to change." };
   return { can: true, reason: null };
 }
 
@@ -219,7 +220,8 @@ export interface LineSelection {
  * side (otherwise it starts over).
  */
 export function selectLine(prev: LineSelection | null, at: { path: string; side: ThreadSide; line: number }, extend: boolean): LineSelection {
-  if (extend && prev && prev.path === at.path && prev.side === at.side) {
+  // A range grows from lines, never from the whole file (line 0).
+  if (extend && prev && prev.path === at.path && prev.side === at.side && prev.end > 0) {
     const anchor = at.line < prev.start ? prev.end : prev.start;
     return { path: at.path, side: at.side, start: Math.min(anchor, at.line), end: Math.max(anchor, at.line) };
   }
@@ -245,11 +247,16 @@ export function endsSelection(sel: LineSelection | null, path: string, l: Line |
 }
 
 /** A selection as `L12` or `L12–L18`. */
-export const selectionLabel = (sel: Pick<LineSelection, "start" | "end">) => (sel.start === sel.end ? `L${sel.start}` : `L${sel.start}–L${sel.end}`);
+/** A selection's lines, or (line 0) the whole file. */
+export const selectionLabel = (sel: Pick<LineSelection, "start" | "end">) => (sel.end === 0 ? "the whole file" : sel.start === sel.end ? `L${sel.start}` : `L${sel.start}–L${sel.end}`);
 
 export interface DraftComment extends NewReviewComment {
   /** Local only. */
   id: string;
+  /** Written on an older revision whose lines changed since: kept to copy, never sent. */
+  outdated?: boolean;
+  /** The change's revision it was written on (its lines are that revision's). */
+  revision?: number;
 }
 
 /** Comments a reviewer has written but not submitted, kept per change in local storage. */
@@ -289,7 +296,7 @@ export function savePending(store: Store, p: PendingReview) {
 }
 
 let draftSeq = 0;
-export function addDraft(p: PendingReview, c: NewReviewComment, id = `draft_${Date.now().toString(36)}_${draftSeq++}`): PendingReview {
+export function addDraft(p: PendingReview, c: NewReviewComment & { revision?: number }, id = `draft_${Date.now().toString(36)}_${draftSeq++}`): PendingReview {
   return { ...p, comments: [...p.comments, { ...c, id }] };
 }
 export function updateDraft(p: PendingReview, id: string, body: string): PendingReview {
@@ -301,6 +308,8 @@ export function removeDraft(p: PendingReview, id: string): PendingReview {
 
 /** A draft for a selection: `line` is the last line, `start_line` only for ranges. */
 export function draftFor(sel: LineSelection, body: string): NewReviewComment {
+  // Line 0: the whole file.
+  if (sel.end === 0) return { path: sel.path, side: sel.side, line: 0, subject: "file", body };
   return { path: sel.path, side: sel.side, line: sel.end, ...(sel.start < sel.end ? { start_line: sel.start } : {}), body };
 }
 
@@ -312,7 +321,7 @@ export function canSubmit(verdict: Verdict, body: string, comments: number) {
 /** The request body for submitting a pending review. */
 export function reviewPayload(p: PendingReview, verdict: Verdict): { verdict: Verdict; body?: string; comments?: NewReviewComment[] } {
   const body = p.body.trim();
-  const comments = p.comments.filter((c) => c.body.trim()).map(({ id: _id, ...c }) => ({ ...c, body: c.body.trim() }));
+  const comments = p.comments.filter((c) => c.body.trim() && !c.outdated).map(({ id: _id, outdated: _o, revision: _r, ...c }) => ({ ...c, body: c.body.trim() }));
   return { verdict, ...(body ? { body } : {}), ...(comments.length ? { comments } : {}) };
 }
 
@@ -321,7 +330,7 @@ export function reviewPayload(p: PendingReview, verdict: Verdict): { verdict: Ve
 export function draftsOnRow(p: PendingReview, path: string, l: Line | null, side?: ThreadSide, oldPath?: string | null) {
   const spots = rowSpots(l).filter((s) => !side || s.side === side);
   const at = (c: NewReviewComment) => ((c.side ?? "new") === "old" && oldPath ? oldPath : path);
-  return p.comments.filter((c) => c.path === at(c) && spots.some((s) => s.side === (c.side ?? "new") && s.line === c.line));
+  return p.comments.filter((c) => !c.outdated && c.path === at(c) && spots.some((s) => s.side === (c.side ?? "new") && s.line === c.line));
 }
 
 // ── keyboard ──

@@ -11,6 +11,7 @@ import { checkRows } from "@/lib/ci";
 import { ChangeChecks } from "./ci-runs";
 import { canWrite, isAdmin, landSummary, landVerb } from "@/lib/queue";
 import { canManageRepo } from "@/lib/code-perms";
+import { CARRY_MAX_BYTES, carryDrafts, type Read, type RevisionAt } from "@/lib/draft-carry";
 import { addDraft, draftFor, emptyPending, removeDraft, reviewHeadline, reviewPayload, updateDraft, type LineSelection } from "@/lib/review";
 import { CodeShell } from "./shell";
 import { MuteToggle } from "./mute-toggle";
@@ -247,6 +248,46 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
   const [pick, setPick, pickWaiting] = usePick(change?.id, change?.revision);
   const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
+  // A pending review written on an older revision: its line comments move to where their lines
+  // are now (or are kept as outdated), as threads do, once both heads' files can be read.
+  const draftsTo = change?.revision;
+  const draftsRepo = repo?.full_name;
+  useEffect(() => {
+    if (!draftsRepo || draftsTo == null) return;
+    if (!pending.comments.some((d) => !d.outdated && (d.revision ?? pending.revision) < draftsTo)) return;
+    let alive = true;
+    const was = pending;
+    const at: RevisionAt = (n) => {
+      const r = revisions.find((x) => x.revision === n);
+      return r ? { head: r.head, base: r.base } : null;
+    };
+    // Sized before it's read (a comment on a huge file never downloads it); an error that isn't
+    // "not there" stops the pass, marking nothing.
+    const read: Read = async (rev, path, text) => {
+      const head = await codeApi.blobHead(draftsRepo, rev, path);
+      if (!head) return null;
+      if (!text) return "";
+      if (head.size > CARRY_MAX_BYTES) return "big";
+      const b = await codeApi.blob(draftsRepo, rev, path);
+      return b ? new TextDecoder().decode(b.bytes) : null;
+    };
+    carryDrafts(was, draftsTo, at, read).then(
+      ({ pending: next, done }) => {
+        if (!alive) return;
+        // Comments written meanwhile wait for the next pass (this one read the drafts as they were).
+        setPending((p) => (p.comments === was.comments ? { ...next, body: p.body } : p));
+        // A revision the list hasn't read yet: its older page, then another pass; none left to
+        // read, the comments it holds can't be placed (outdated, never sent at stale lines).
+        if (!done && more) more();
+        else if (!done)
+          setPending((p) => ({ ...p, revision: draftsTo, comments: p.comments.map((d) => (!d.outdated && (d.revision ?? p.revision) < draftsTo && !at(d.revision ?? p.revision) ? { ...d, outdated: true } : d)) }));
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [draftsRepo, draftsTo, revisions, pending.comments]); // eslint-disable-line react-hooks/exhaustive-deps
   // Another pull request (the same page, a link followed) starts on all its changes.
   const changeKey = change?.id;
   useEffect(() => setSince(false), [changeKey]);
@@ -364,7 +405,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                       hasPending={pending.comments.length > 0}
                       onCancel={() => setSelection(null)}
                       onAdd={(body) => {
-                        setPending((p) => addDraft(p.comments.length || p.body.trim() ? p : emptyPending(c.id, c.revision), draftFor(sel, body)));
+                        setPending((p) => addDraft(p.comments.length || p.body.trim() ? p : emptyPending(c.id, c.revision), { ...draftFor(sel, body), revision: c.revision }));
                         setSelection(null);
                       }}
                       onPostNow={async (body) => {
@@ -546,7 +587,16 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             )}
             {c.state === "open" && c.queue?.state === "ejected" && c.queue.error && <EjectedNote reason={c.queue.error} output={c.queue.output ?? null} />}
             {conflict && c.state !== "landed" && <ConflictNote paths={conflict.paths} head={conflict.head} branch={r.default_branch} />}
-            {!conflict && c.state === "open" && diff && <BehindNote repo={r.full_name} head={c.head} branch={r.default_branch} diff={diff} />}
+            {!conflict && c.state === "open" && diff && (
+              <BehindNote
+                repo={r.full_name}
+                head={c.head}
+                branch={r.default_branch}
+                diff={diff}
+                // A writer brings it up to date here (a host's pull request on the host).
+                update={writer && !c.github_pr && !c.origin ? { run: () => run("update", () => codeApi.updateBranch(c.id)), busy: busy === "update", disabled: busy !== null } : undefined}
+              />
+            )}
             <ChangeAgent repo={r.full_name} number={c.number} conflict={!!conflict && c.state !== "landed" && c.state !== "closed"} />
 
             {/* The diff and the talk about it take the room; everything that decides whether it lands is one rail. */}
@@ -658,6 +708,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           onVerdict={setVerdict}
                           onBody={(body) => setPending((p) => ({ ...p, body }))}
                           onJump={(d) => document.getElementById(`diff-${d.path}`)?.scrollIntoView({ block: "start", behavior: "smooth" })}
+                          onDrop={(d) => setPending((p) => removeDraft(p, d.id))}
                           onSubmit={submitReview}
                           onDiscard={discard}
                           busy={busy}
@@ -868,7 +919,20 @@ function ConflictNote({ paths, head, branch }: { paths: string[]; head: string; 
  * since this pull request left it, and the files both changed, where landing may conflict (roll
  * merges each file three ways: lines apart still merge).
  */
-function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; branch: string; diff: Compare }) {
+function BehindNote({
+  repo,
+  head,
+  branch,
+  diff,
+  update,
+}: {
+  repo: string;
+  head: string;
+  branch: string;
+  diff: Compare;
+  /** Update branch (GitHub's): the default branch merged in as the next revision. */
+  update?: { run: () => void; busy: boolean; disabled: boolean };
+}) {
   const [moved, setMoved] = useState<Compare | null>(null);
   useEffect(() => {
     setMoved(null);
@@ -913,6 +977,14 @@ function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; 
           ))}
           {both.length > 20 && <li className="font-sans text-subtle">and {both.length - 20} more</li>}
         </ul>
+      )}
+      {update && (
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button type="button" onClick={update.run} disabled={update.disabled} className={btn}>
+            {update.busy ? <span className="shimmer">Updating…</span> : "Update branch"}
+          </button>
+          <span className="text-[12px] text-subtle">merges {branch} into it as its next revision</span>
+        </div>
       )}
     </div>
   );

@@ -417,6 +417,13 @@ pub fn unbound_ref_notice(until: i64, now: i64) -> String {
     }
 }
 
+/// Where a person asks for an approved reveal in `env` of `project`: its requests in the
+/// dashboard's secrets (`reveal_approval_required`'s `link`).
+pub fn reveal_request_link(project: &str, env: &str) -> String {
+    let q = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    format!("/dashboard/projects/{}/secrets?env={}&tab=requests", q(project), q(env))
+}
+
 /// The ownership key of a service.
 pub fn lease_key(service: &str) -> String {
     format!("apps:service:{service}")
@@ -5267,7 +5274,16 @@ impl Apps {
         if asks.is_empty() {
             return Ok(true);
         }
-        self.deps.secrets.may_reveal(who, project, env, &asks).await.map_err(asked)
+        // Where to ask, for the dashboard: the environment the approval is asked in (a lasting
+        // one's names its own).
+        self.deps.secrets.may_reveal(who, project, env, &asks).await.map_err(asked).map_err(|e| match e {
+            Error::ApprovalRequired(mut a) => {
+                let at = a.lasting.as_ref().and_then(|l| l["environment"].as_str()).unwrap_or(env).to_string();
+                a.link.get_or_insert_with(|| reveal_request_link(project, &at));
+                Error::ApprovalRequired(a)
+            }
+            e => e,
+        })
     }
 
     /// The web service named `name` in `service`'s project (a site's `service:` rewrite), looked

@@ -83,7 +83,30 @@ struct Live {
     /// How long its last [`WAKES_KEPT`] cold starts on this node took, newest last: the waking
     /// page's usual time.
     wakes: Mutex<std::collections::VecDeque<Duration>>,
+    /// A worker (`roll.toml` `worker = true`): no request reaches it, so the reaper never counts
+    /// it idle. It's started and slept with its preview's web services ([`Runtime::tend_workers`]).
+    worker: std::sync::atomic::AtomicBool,
+    /// When it was last asked for by itself (a wake, a terminal). What keeps a worker up for
+    /// `sleep_after` with none of its preview's web services awake; a web service doesn't read it.
+    asked: Mutex<Option<Instant>>,
+    /// A worker's exits and failed starts in a row, and when it's started again.
+    exits: Mutex<(u32, Option<Instant>)>,
 }
+
+impl Live {
+    fn is_worker(&self) -> bool {
+        self.worker.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Where a running worker "answers": nowhere. Its phase carries an address like any service's,
+/// and nothing ever connects to it (no host names a worker).
+const NOWHERE: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
+
+/// How long a worker's container may live. On Fargate its task ends by itself then (its guard is
+/// a deadline: a worker has no port for the proxy guard to watch, and nothing else would stop
+/// one whose node went away); it's started again as one that exited is. Docker reads no deadline.
+const WORKER_LIFE: Duration = Duration::from_secs(6 * 3600);
 
 /// The build a start runs from ([`Runtime::built`]), and whether this start just built it.
 struct Built {
@@ -156,12 +179,19 @@ pub struct RuntimeConfig {
     pub builder_cpus: f64,
     /// The least free disk an image build starts with.
     pub build_free_disk_min_bytes: u64,
+    /// How long a worker that exited (or didn't start) waits before it's started again, the
+    /// first time: doubled at each exit in a row, up to 30 times this (10 s, 20, 40… 5 minutes).
+    /// A run that lasted six times this starts the count again.
+    pub worker_backoff: Duration,
+    /// The most a running service's container may write to its own disk
+    /// (`ROLL_PREVIEWS_SERVICE_DISK_GB`; zero: no bound): a quota where Docker's storage driver
+    /// has one, else read on the tick, and a service past it is stopped (docs/previews.md, "A
+    /// service's disk").
+    pub service_disk_max_bytes: u64,
 }
 
-/// Previews' range by default: `10.253.0.0/16`, 1,024 previews' networks on a node (Postgres takes
-/// `10.251.0.0/16`, apps `10.252.0.0/16`), clear of Docker's own pools, which every network on
-/// the host shares and which hold about 30.
-pub const NETWORKS: roll_net::subnets::Pool = roll_net::subnets::Pool::of([10, 253, 0, 0], 16);
+/// Previews' range by default ([`code_preview::docker::NETWORKS`]).
+pub const NETWORKS: roll_net::subnets::Pool = code_preview::docker::NETWORKS;
 
 /// Playwright's image has a headless Chromium shell (its path names its version).
 pub const SCREENSHOT_IMAGE: &str = "mcr.microsoft.com/playwright:v1.64.1-noble";
@@ -245,6 +275,8 @@ impl Default for RuntimeConfig {
             builder_memory_mb: 4096,
             builder_cpus: 2.0,
             build_free_disk_min_bytes: 16 << 30,
+            worker_backoff: Duration::from_secs(10),
+            service_disk_max_bytes: 10 << 30,
         }
     }
 }
@@ -277,6 +309,8 @@ pub struct Runtime {
     /// Held while a preview's egress proxy is checked and (re)made: its services start at once,
     /// and two makes under the one name would refuse each other (or one remove the other's).
     egress_making: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held by the pass over running services' disks ([`Runtime::bound_disks`]).
+    disks: Arc<tokio::sync::Mutex<()>>,
     /// What tells a preview's interception (rolld, from roll secrets), set once.
     intercepts: OnceLock<Arc<dyn crate::ports::Intercepts>>,
     /// How `bypass_issuers`' keys are fetched (rolld's guarded client), set once; none: no token
@@ -535,6 +569,7 @@ impl Runtime {
             browsers_failed: Mutex::new(None),
             browsers_building: tokio::sync::Mutex::new(()),
             egress_making: Mutex::new(HashMap::new()),
+            disks: Arc::default(),
             intercepts: OnceLock::new(),
             oidc: OnceLock::new(),
             oidc_keys: Arc::default(),
@@ -568,6 +603,13 @@ impl Runtime {
                 tick.tick().await;
                 let Some(rt) = this.upgrade() else { return };
                 rt.reap().await;
+                // Apart from the reaper (measuring a layer reads its files), one pass at a time.
+                if let Ok(turn) = rt.disks.clone().try_lock_owned() {
+                    tokio::spawn(async move {
+                        rt.bound_disks().await;
+                        drop(turn);
+                    });
+                }
             }
         });
     }
@@ -606,6 +648,8 @@ impl Runtime {
                 if rt.iso.can().builds == Keeps::Image {
                     rt.drop_builds(preview, None).await;
                 }
+                // Its network was this node's: its new holder makes its own.
+                rt.drop_network(preview).await;
             }
         });
     }
@@ -630,6 +674,9 @@ impl Runtime {
                     lifecycle: tokio::sync::Mutex::new(()),
                     waking: Mutex::new(None),
                     wakes: Mutex::new(Default::default()),
+                    worker: Default::default(),
+                    asked: Mutex::new(None),
+                    exits: Mutex::new((0, None)),
                 })
             })
             .clone()
@@ -654,7 +701,20 @@ impl Runtime {
         }
     }
 
+    /// Stop a service. When it was the preview's last web service awake here, its workers stop
+    /// with it ([`Runtime::rest_workers`]).
     async fn stop(&self, preview: &str, service: &str, live: &Live, why: Option<String>) {
+        self.halt(preview, service, live, why).await;
+        if !live.is_worker() {
+            self.rest_workers(preview).await;
+        }
+    }
+
+    /// Stop one service's container, and nothing else.
+    async fn halt(&self, preview: &str, service: &str, live: &Live, why: Option<String>) {
+        // Stopped on purpose: whatever asked for it by itself no longer holds it up (a worker put
+        // to sleep by hand stays asleep, however lately it was woken).
+        live.asked.lock().take();
         live.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _turn = live.lifecycle.lock().await;
         let name = live.container.lock().take();
@@ -695,7 +755,8 @@ impl Runtime {
         for (key, live) in all {
             let phase = live.phase.borrow().clone();
             match phase {
-                Phase::Running { .. } if live.last_request.lock().elapsed() > *live.sleep_after.lock() => idle.push((key, live)),
+                // A worker has no requests to count: it's never idle by itself (below).
+                Phase::Running { .. } if !live.is_worker() && live.last_request.lock().elapsed() > *live.sleep_after.lock() => idle.push((key, live)),
                 Phase::Frozen { since, .. } => frozen.push((since, key, live)),
                 _ => {}
             }
@@ -716,6 +777,179 @@ impl Runtime {
             }
             info!(preview = %p, service = %s, "preview service idle; stopping");
             self.stop(&p, &s, &live, None).await;
+        }
+        self.tend_workers().await;
+    }
+
+    /// What the timer does every 15 s, once: idle services sleep, and workers follow their
+    /// preview's web services (a test's way to make that pass now).
+    #[doc(hidden)]
+    pub async fn tick(&self) {
+        self.reap().await;
+    }
+
+    /// Count the preview's services here idle after `after` without a request, until their next
+    /// start reads the project's `sleep_after` again (a test's: a project's is a minute at least).
+    #[doc(hidden)]
+    pub fn idle_after(&self, preview: &str, after: Duration) {
+        for (_, live) in self.live.lock().iter().filter(|((p, _), _)| p == preview) {
+            *live.sleep_after.lock() = after;
+        }
+    }
+
+    /// Whether one of the preview's web services is awake here (running or starting): what its
+    /// workers run beside. Never a worker, and never a run at a tag (`web@<revision>`, an earlier
+    /// push or a run on a copy of the data: those aren't the preview's services).
+    fn web_awake(&self, preview: &str) -> bool {
+        self.live.lock().iter().any(|((p, s), l)| p == preview && !s.contains('@') && !l.is_worker() && matches!(*l.phase.borrow(), Phase::Running { .. } | Phase::Starting))
+    }
+
+    /// A worker asked for by itself (a wake, a terminal) within its `sleep_after`: it stays up
+    /// that long with no web service awake, as a preview woken by hand does.
+    fn held(live: &Live) -> bool {
+        live.asked.lock().is_some_and(|at| at.elapsed() <= *live.sleep_after.lock())
+    }
+
+    /// Start the preview's workers beside `by`, a service of its that is waking. A worker wakes
+    /// none, and neither does a run at a tag.
+    fn wake_workers(self: &Arc<Self>, preview: &str, by: &str) {
+        if by.contains('@') {
+            return;
+        }
+        let Ok(services) = self.store.services(preview) else { return };
+        if services.iter().any(|s| s.name == by && s.worker) {
+            return;
+        }
+        for w in services.iter().filter(|s| s.worker) {
+            self.start_beside(preview, &w.name);
+        }
+    }
+
+    /// Start a worker that isn't up, unless it exited lately and its wait isn't over. Nothing
+    /// asked for it: neither its own clock nor its preview's is touched, so a worker that keeps
+    /// exiting never reads as someone using the preview.
+    fn start_beside(self: &Arc<Self>, preview: &str, service: &str) {
+        let live = self.live(preview, service);
+        live.worker.store(true, std::sync::atomic::Ordering::Relaxed);
+        if live.exits.lock().1.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        let begins = live.phase.send_if_modified(|p| {
+            let down = matches!(p, Phase::Stopped | Phase::Failed(_));
+            if down {
+                *p = Phase::Starting;
+            }
+            down
+        });
+        if begins {
+            let (this, p, s) = (self.clone(), preview.to_string(), service.to_string());
+            tokio::spawn(async move { this.start(&p, &s, &live).await });
+        }
+    }
+
+    /// The preview's workers stop once none of its web services is awake here: they sleep with
+    /// them. One asked for by itself lately stays for its `sleep_after` ([`Runtime::held`]).
+    /// Stopped, never frozen: a paused worker would hold its queue's connection and its jobs'
+    /// locks for as long as its preview slept.
+    async fn rest_workers(&self, preview: &str) {
+        if self.web_awake(preview) {
+            return;
+        }
+        let workers: Vec<(String, Arc<Live>)> = self.live.lock().iter().filter(|((p, _), l)| p == preview && l.is_worker()).map(|((_, s), l)| (s.clone(), l.clone())).collect();
+        for (s, live) in workers {
+            let up = matches!(*live.phase.borrow(), Phase::Running { .. } | Phase::Starting);
+            if up && !Self::held(&live) {
+                info!(%preview, service = %s, "the preview's web services sleep; stopping its worker");
+                self.halt(preview, &s, &live, None).await;
+            }
+        }
+    }
+
+    /// Each worker here against its preview's web services: one that runs with none awake (and
+    /// wasn't asked for by itself lately) stops; one whose command exited is noted, and started
+    /// again after its wait ([`RuntimeConfig::worker_backoff`]); one that's down while a web
+    /// service is awake (a redeploy, an exit whose wait is over) starts.
+    async fn tend_workers(&self) {
+        let Some(me) = self.me.upgrade() else { return };
+        let workers: Vec<((String, String), Arc<Live>)> = self.live.lock().iter().filter(|(_, l)| l.is_worker()).map(|(k, l)| (k.clone(), l.clone())).collect();
+        for ((p, s), live) in workers {
+            let phase = live.phase.borrow().clone();
+            let wanted = self.web_awake(&p) || Self::held(&live);
+            match phase {
+                Phase::Running { .. } if !wanted => {
+                    info!(preview = %p, service = %s, "nothing of the preview is awake; stopping its worker");
+                    self.halt(&p, &s, &live, None).await;
+                }
+                Phase::Running { .. } => {
+                    let name = live.container.lock().clone();
+                    if let Some(name) = name
+                        && !self.iso.running(&name).await
+                    {
+                        self.worker_exited(&p, &s, &live).await;
+                    }
+                }
+                Phase::Stopped | Phase::Failed(_) if wanted => {
+                    // Still one of the preview's workers (a push may have dropped it, or made it
+                    // a web service): one that isn't is forgotten, never started.
+                    match self.store.services(&p).map(|v| v.iter().any(|x| x.name == s && x.worker)) {
+                        Ok(true) => me.start_beside(&p, &s),
+                        Ok(false) => {
+                            live.worker.store(false, std::sync::atomic::Ordering::Relaxed);
+                            self.forget(&(p, s), live);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// How long a worker that just exited (after running `ran`) or didn't start waits before
+    /// its next start, counted from now.
+    fn again_in(&self, live: &Live, ran: Duration) -> Duration {
+        let base = self.cfg.worker_backoff;
+        let mut exits = live.exits.lock();
+        // A run that lasted is a new start, not the same crash again.
+        if ran >= base * 6 {
+            exits.0 = 0;
+        }
+        exits.0 += 1;
+        let wait = (base * 2u32.pow(exits.0.min(6) - 1)).min(base * 30);
+        exits.1 = Some(Instant::now() + wait);
+        wait
+    }
+
+    /// A running worker's command exited: its output is kept as a failed start's is, its running
+    /// time counted, and the preview's activity says so and when it's started again.
+    async fn worker_exited(&self, preview: &str, service: &str, live: &Live) {
+        let turn = live.lifecycle.lock().await;
+        if !matches!(*live.phase.borrow(), Phase::Running { .. }) {
+            return;
+        }
+        // Looked at again in its turn: a stop and a start may have gone by since.
+        let Some(name) = live.container.lock().clone() else { return };
+        if self.iso.running(&name).await {
+            return;
+        }
+        live.container.lock().take();
+        let (output, tail) = (self.iso.logs_tail(&name, KEEP_LINES).await, self.iso.logs_tail(&name, 30).await);
+        self.iso.release(&name).await;
+        self.keep_output(preview, service, live, false, &output).await;
+        let ran = live.started.lock().take().map(|t| t.elapsed()).unwrap_or_default();
+        let wait = self.again_in(live, ran);
+        let e = format!("its command exited; starting it again in {} s", wait.as_secs().max(1));
+        let error = if tail.trim().is_empty() { e.clone() } else { format!("{e}\n\n{}", tail.trim_end()) };
+        // Its output's tail is its code's words: masked as its logs are, or left out.
+        let error = match self.engine() {
+            Ok(en) => en.mask_text(preview, &error).await.unwrap_or(e),
+            Err(_) => e,
+        };
+        warn!(%preview, %service, "the preview's worker exited");
+        live.phase.send_replace(Phase::Failed(error.clone()));
+        drop(turn);
+        if let Ok(en) = self.engine() {
+            en.observed(preview, service, ServiceState::Failed, Some(error.chars().take(4000).collect()), ran.as_millis() as i64).await;
         }
     }
 
@@ -750,6 +984,8 @@ impl Runtime {
         if let Ok(e) = self.engine() {
             e.observed(preview, service, ServiceState::Sleeping, None, ran).await;
         }
+        // Frozen is asleep: its workers sleep with it (stopped; `rest_workers` says why).
+        self.rest_workers(preview).await;
         true
     }
 
@@ -778,6 +1014,10 @@ impl Runtime {
         if let Ok(e) = self.engine() {
             e.observed(preview, service, ServiceState::Running, None, 0).await;
         }
+        // Its workers were stopped when it froze: they start again beside it.
+        if let Some(me) = self.me.upgrade() {
+            me.wake_workers(preview, service);
+        }
         Some(addr)
     }
 
@@ -799,6 +1039,7 @@ impl Runtime {
     pub fn hold(&self, preview: &str, service: &str) {
         if let Some(live) = self.live.lock().get(&(preview.to_string(), service.to_string())) {
             *live.last_request.lock() = Instant::now();
+            *live.asked.lock() = Some(Instant::now());
         }
         if let Ok(e) = self.engine() {
             e.touched(preview);
@@ -809,6 +1050,7 @@ impl Runtime {
     async fn ready(self: &Arc<Self>, preview: &str, service: &str, wait: Duration) -> Result<SocketAddr, Unavailable> {
         let live = self.live(preview, service);
         *live.last_request.lock() = Instant::now();
+        *live.asked.lock() = Some(Instant::now());
         if let Ok(e) = self.engine() {
             e.touched(preview);
         }
@@ -833,6 +1075,9 @@ impl Runtime {
         if start {
             let (this, p, s, l) = (self.clone(), preview.to_string(), service.to_string(), live.clone());
             tokio::spawn(async move { this.start(&p, &s, &l).await });
+            // A visit that wakes the preview wakes its workers too, beside the service it asked
+            // for, not after it.
+            self.wake_workers(preview, service);
         }
         let waited = tokio::time::timeout(wait, async {
             loop {
@@ -876,8 +1121,24 @@ impl Runtime {
                     e.observed(preview, service, ServiceState::Running, None, 0).await;
                 }
             }
+            // A worker's start a stop overtook (its web services slept, a redeploy): it's down,
+            // which isn't a failure to say or to wait out.
+            Err(e) if live.is_worker() && superseded(&format!("{e:#}")) => {
+                let name = live.container.lock().take();
+                if let Some(name) = name {
+                    self.iso.release(&name).await;
+                }
+                live.started.lock().take();
+                live.head.lock().take();
+                live.phase.send_replace(Phase::Stopped);
+            }
             Err(e) => {
                 let e = format!("{e:#}");
+                // A worker that didn't start is started again, after a wait that grows.
+                let e = match live.is_worker() {
+                    true => format!("{e}; starting it again in {} s", self.again_in(live, Duration::ZERO).as_secs().max(1)),
+                    false => e,
+                };
                 let name = live.container.lock().take();
                 // Its whole output (kept, below) and its last 30 lines (the error).
                 let (output, tail) = match name {
@@ -930,24 +1191,22 @@ impl Runtime {
         tokio::time::timeout_at(by, self.run_container(preview, service, live, &t, job, image, stops)).await.map_err(|_| late())?
     }
 
-    /// The network of `preview`'s own that code held to roll's products (`egress`: `roll`) runs
-    /// on; none for code that reaches anything. Where this runtime closes no network
+    /// The network of `preview`'s own its code runs on ([`Runtime::network`]), with no route out
+    /// when it's held to roll's products (`egress`: `roll`). Where this runtime closes no network
     /// ([`code_preview::Can::closed_egress`]) such code is refused, said once in the preview's
     /// activity (`what`: the service, or a command of its project's): it never runs open
     /// instead. The engine refuses the same rules before it gets here (`Engine::refuse_unkept`);
     /// this is what holds whoever asks.
     async fn closed_network(&self, preview: &str, what: &str, egress: crate::settings::EgressRule) -> anyhow::Result<Option<code_preview::isolation::Network>> {
-        if egress != crate::settings::EgressRule::Roll {
-            return Ok(None);
-        }
-        if !self.iso.can().closed_egress {
+        let closed = egress == crate::settings::EgressRule::Roll;
+        if closed && !self.iso.can().closed_egress {
             let why = format!("its code is held to roll's products (egress: \"roll\"), and this server's runtime ({}) can't close a preview's network", self.iso.name());
             if self.told_rebuilds.lock().insert((preview.to_string(), what.to_string(), why.clone())) {
                 let _ = self.store.log(preview, &format!("{what} doesn't start: {why}"));
             }
             anyhow::bail!("{why}");
         }
-        Ok(Some(preview_network(preview, self.cfg.networks).await?))
+        self.network(preview, closed).await
     }
 
     /// The service's environment, and the job its container is made from (its preview's network
@@ -956,6 +1215,7 @@ impl Runtime {
         let engine = self.engine()?;
         let (t, env) = engine.env(preview, service).await?;
         *live.sleep_after.lock() = t.sleep_after;
+        live.worker.store(t.spec.worker, std::sync::atomic::Ordering::Relaxed);
         let name = container_name(&t.host);
         self.iso.remove(&name).await;
         *live.container.lock() = Some(name.clone());
@@ -974,18 +1234,22 @@ impl Runtime {
             env: env.into_iter().map(|(k, v)| (k, reach(&v))).collect(),
             memory_mb: t.spec.memory_mb,
             cpus: t.spec.cpus,
-            port: Some(t.spec.port),
+            // A worker listens nowhere: nothing is published or proxied.
+            port: (!t.spec.worker).then_some(t.spec.port),
             change: Some(preview.to_string()),
             // A service lives while it's visited: on Fargate it stops by itself a little after
-            // `sleep_after` without a byte, if this node is gone and can't stop it.
-            deadline: t.sleep_after + Duration::from_secs(120),
+            // `sleep_after` without a byte, if this node is gone and can't stop it. A worker has
+            // no bytes to count: its task has [`WORKER_LIFE`].
+            deadline: if t.spec.worker { WORKER_LIFE } else { t.sleep_after + Duration::from_secs(120) },
             // Package caches shared by every preview of the repo's own code: a second preview
             // installs from what the first downloaded. A fork's preview has one of its own.
             cache: Some(job_cache(&t.repo, preview, t.untrusted)),
-            // The project limits what its previews' code reaches: the preview's own network,
-            // or no start at all where this runtime closes none.
+            // The preview's own network, whatever its project's egress: with no route out when
+            // the project limits what its previews' code reaches, or no start at all where this
+            // runtime closes none.
             network: self.closed_network(preview, service, t.egress).await?,
             hardened: false,
+            disk_bytes: Some(self.cfg.service_disk_max_bytes).filter(|b| *b > 0),
             keep: false,
             own_image: t.spec.dockerfile.is_some(),
         };
@@ -993,10 +1257,11 @@ impl Runtime {
         // out of its network (code that ignores the variables still can't get out).
         let mut job = job;
         // No hosts listed (any more): no proxy left on the network with an old list.
-        if job.network.is_some() && t.egress_hosts.is_empty() {
+        let closed = job.network.as_ref().filter(|n| n.closed);
+        if closed.is_some() && t.egress_hosts.is_empty() {
             self.drop_egress_proxy(preview).await;
         }
-        if let Some(n) = job.network.as_ref().filter(|_| !t.egress_hosts.is_empty()) {
+        if let Some(n) = closed.cloned().filter(|_| !t.egress_hosts.is_empty()) {
             self.egress_proxy(preview, &n.name, &t.egress_hosts).await?;
             self.trust_intercept_ca(preview, &mut job);
             let proxy = format!("http://{EGRESS_ALIAS}:3128");
@@ -1025,6 +1290,17 @@ impl Runtime {
                 }
             }
             None => self.trees.prepare(&*self.iso, &job, &t.repo, &t.revision, t.spec.dir.as_deref()).await?,
+        }
+        // A worker answers nowhere: it's up once its container runs, and it counts as up while
+        // its command does (`tend_workers` looks).
+        if t.spec.worker {
+            self.iso.start_worker(&name).await?;
+            if live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
+                self.iso.release(&name).await;
+                anyhow::bail!("stopped while starting");
+            }
+            info!(%preview, %service, "preview worker running");
+            return Ok(NOWHERE);
         }
         let addr = self.iso.start(&name, t.spec.port).await?;
         // Stopped (slept, redeployed, removed) while it was starting: don't leave it running.
@@ -2508,6 +2784,11 @@ impl Runtime {
         if let Some(r) = self.not_running(preview) {
             return r;
         }
+        // Asleep for its project's spent budget: only someone who can write the project starts it.
+        let visitor = req.extensions().get::<SignedIn>().map(|u| u.0.clone());
+        if let Some(r) = self.budget_asleep(preview, service, visitor).await {
+            return r;
+        }
         let signed_in = req.extensions().get::<SignedIn>().is_some();
         let mut retried = false;
         let addr = loop {
@@ -3506,6 +3787,35 @@ impl Runtime {
         }
     }
 
+    /// What a visit that would start `service` gets while the preview is asleep for its project's
+    /// spent budget (`budget_action: "sleep"`): the page that says so, never a start. `None` when
+    /// the service is up or starting already, the preview isn't held, or the visitor is signed in
+    /// to roll and can write the project (their visit wakes it, and it stays awake).
+    async fn budget_asleep(&self, preview: &str, service: &str, user: Option<String>) -> Option<Response> {
+        let up = self.live.lock().get(&(preview.to_string(), service.to_string())).is_some_and(|l| !matches!(*l.phase.borrow(), Phase::Stopped | Phase::Failed(_)));
+        if up {
+            return None;
+        }
+        let signed_in = user.is_some();
+        let (store, engine, id) = (self.store.clone(), self.engine().ok(), preview.to_string());
+        let starts = tokio::task::spawn_blocking(move || crate::engine::budget::visit_starts(&store, &id, |project| matches!((&user, &engine), (Some(u), Some(e)) if e.may_write(u, project))));
+        if starts.await.unwrap_or(true) {
+            return None;
+        }
+        let mut body = String::from(
+            "<p>The project's preview budget for this month is spent, so its previews sleep until the budget is raised or the month ends.</p>\
+             <p>Someone who can write the project can wake this one from roll. Its owners and admins can raise the budget in the project's preview rules.</p>",
+        );
+        let sheet = match (&self.cfg.dashboard, self.store.row(preview)) {
+            (Some(web), Ok(r)) if signed_in => Some(format!("{}/dashboard/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), crate::visit::encode(&r.project_id))),
+            _ => None,
+        };
+        if let Some(u) = sheet {
+            body.push_str(&format!("<p><a href=\"{}\">Open it in roll</a>.</p>", escape(&u)));
+        }
+        Some(roll_page(StatusCode::SERVICE_UNAVAILABLE, "This preview is asleep", &body))
+    }
+
     /// The waking page: the preview's services as they are on this node (the one asked for
     /// first, with how long it has been starting), and its usual time to wake once this node has
     /// timed one. It looks again every [`WAKING_EVERY`] seconds.
@@ -3629,6 +3939,10 @@ impl Apps for Runtime {
         // new one.
         let live = self.live(&t.preview, &t.service);
         *live.sleep_after.lock() = t.sleep_after;
+        // A worker that's stopped here starts again at the timer's next look, while one of its
+        // preview's web services is awake (`tend_workers`); a new deploy starts its wait afresh.
+        live.worker.store(t.spec.worker, std::sync::atomic::Ordering::Relaxed);
+        *live.exits.lock() = (0, None);
         let running = !matches!(*live.phase.borrow(), Phase::Stopped);
         if running {
             self.stop(&t.preview, &t.service, &live, None).await;
@@ -3686,13 +4000,9 @@ impl Apps for Runtime {
         }
         // The preview's own network goes with its last container (refused while one's attached),
         // its egress proxy first when no service of the preview is left.
-        if self.iso.name() == "docker" {
-            let others = self.live.lock().keys().any(|(p, s)| p == preview && s != service);
-            if !others {
-                code_preview::docker::remove(&egress_name(preview)).await;
-                self.egress_making.lock().remove(preview);
-            }
-            let _ = code_preview::docker::docker(&["network", "rm", &network_name(preview)]).await;
+        let others = self.live.lock().keys().any(|(p, s)| p == preview && s != service);
+        if !others {
+            self.drop_network(preview).await;
         }
         if let Ok(services) = self.store.services(preview)
             && let Some(svc) = services.iter().find(|s| s.name == service)
@@ -4452,7 +4762,7 @@ impl Runtime {
         // listed hosts through its egress proxy (a fork's migrations can't post its data out).
         let mut env = env;
         let network = self.closed_network(&job.preview, "its command", job.egress).await?;
-        if let Some(n) = network.as_ref().filter(|_| !job.egress_hosts.is_empty()) {
+        if let Some(n) = network.as_ref().filter(|n| n.closed && !job.egress_hosts.is_empty()) {
             self.egress_proxy(&job.preview, &n.name, &job.egress_hosts).await?;
             let proxy = format!("http://{EGRESS_ALIAS}:3128");
             for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -4515,7 +4825,7 @@ fn note_crops<'a>(asked: &[&str], said: &str, pngs: impl Iterator<Item = &'a str
 pub(crate) const EGRESS_JS: &str = include_str!("egress.js");
 
 /// What an egress proxy's container is made with so it's never a router: it sits on two networks
-/// (the closed one it serves and Docker's default one, its way out), and a container starts with
+/// (the closed one it serves and the proxies' way out, [`code_preview::docker::WAY_OUT`]), and a container starts with
 /// IP forwarding on, so the kernel in it would pass packets from one to the other. Code on the
 /// closed network has `NET_RAW` and can address a packet to the proxy for anywhere: with
 /// forwarding off the proxy only ever answers as itself, on its port. IPv6's is set where this
@@ -4536,7 +4846,8 @@ fn egress_name(preview: &str) -> String {
 
 impl Runtime {
     /// The preview's egress proxy running with `hosts` (made again when they changed): on the
-    /// preview's network as [`EGRESS_ALIAS`] and on Docker's default one, its way out.
+    /// preview's network as [`EGRESS_ALIAS`] and on the proxies' own one, its way out
+    /// ([`code_preview::docker::WAY_OUT`]).
     /// Remove the preview's egress proxy (its project lists no hosts any more), under the same
     /// lock as making it.
     async fn drop_egress_proxy(&self, preview: &str) {
@@ -4652,7 +4963,9 @@ impl Runtime {
         // What it's made with is part of what it is: a proxy made before forwarding was turned
         // off in it is made again.
         let sysctls = no_forwarding();
-        let list = serde_json::to_string(&(&hosts, intercept.as_ref().map(|(_, c, _)| c), &sysctls))?;
+        // Its way out, part of what it is too: one made on Docker's default network is made again.
+        let out = code_preview::docker::way_out(self.cfg.networks).await?;
+        let list = serde_json::to_string(&(&hosts, intercept.as_ref().map(|(_, c, _)| c), &sysctls, out))?;
         let digest = format!("{:016x}", list.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)));
         let name = egress_name(preview);
         let running = code_preview::docker::docker(&["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"sh.roll.egress\"}}", &name]).await.ok();
@@ -4676,8 +4989,8 @@ impl Runtime {
         args.extend(["--env".into(), format!("HOSTS={}", serde_json::to_string(&hosts)?), "--env".into(), format!("ROLL_EGRESS_JS={EGRESS_JS}"), self.cfg.screenshot_image.clone(), "sh".into(), "-c".into(), r#"node -e "$ROLL_EGRESS_JS""#.into()]);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         code_preview::docker::docker(&argv).await?;
-        // Its way out: Docker's default network too.
-        code_preview::docker::docker(&["network", "connect", "bridge", &name]).await?;
+        // Its way out: the proxies' own network too, where no container reaches another.
+        code_preview::docker::docker(&["network", "connect", out, &name]).await?;
         Ok(())
     }
 }
@@ -4685,57 +4998,65 @@ impl Runtime {
 /// What a service's command runs after when its preview is intercepted (`trust_intercept_ca`).
 const TRUST_INTERCEPT_CA: &str = r#"if [ -n "$ROLL_INTERCEPT_CA" ]; then printf '%s\n' "$ROLL_INTERCEPT_CA" > /tmp/roll-intercept-ca.pem; b=/tmp/roll-ca-bundle.pem; : > "$b"; for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do if [ -r "$f" ]; then cat "$f" >> "$b"; break; fi; done; cat /tmp/roll-intercept-ca.pem >> "$b"; export NODE_EXTRA_CA_CERTS=/tmp/roll-intercept-ca.pem SSL_CERT_FILE="$b" REQUESTS_CA_BUNDLE="$b" CURL_CA_BUNDLE="$b"; fi"#;
 
-/// The network a preview whose project limits egress runs on (docs/previews.md, "Egress").
-fn network_name(preview: &str) -> String {
-    format!("roll-previews-net-{}", preview.trim_start_matches("pv_"))
-}
+pub(crate) use code_preview::docker::used_subnets;
 
-/// Every IPv4 subnet a Docker network on this host holds. A network removed since the listing
-/// (another preview's, another product's) is "not found" and holds none: docker still prints the
-/// others' and exits 1, and they count.
-pub(crate) async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
-    let ids = code_preview::docker::docker(&["network", "ls", "-q"]).await?;
-    let ids: Vec<&str> = ids.split_whitespace().collect();
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let out = tokio::process::Command::new("docker").args(["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]).args(&ids).stdin(std::process::Stdio::null()).output().await?;
-    let errors = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && errors.lines().any(|l| !l.trim().is_empty() && !l.contains("not found")) {
-        anyhow::bail!("docker network inspect: {}", errors.trim());
-    }
-    Ok(roll_net::subnets::parse(&String::from_utf8_lossy(&out.stdout)))
-}
-
-/// The preview's own network, made `--internal` (no route out) on a /26 of `pool` if it isn't
-/// there yet, with its gateway (where its containers reach roll's products).
-async fn preview_network(preview: &str, pool: roll_net::subnets::Pool) -> anyhow::Result<code_preview::isolation::Network> {
-    use code_preview::docker::docker;
-    let name = network_name(preview);
-    let gateway = |name: String| async move { docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", &name]).await.ok().and_then(|g| g.split_whitespace().next().map(str::to_string)) };
-    if let Some(g) = gateway(name.clone()).await {
-        return Ok(code_preview::isolation::Network { name, gateway: g });
-    }
-    // Another network (another node's, another product's) can take the subnet between the look
-    // and the create: the next free one then. Two starts at once may both make this one: the
-    // second's "already exists" is fine.
-    for _ in 0..3 {
-        let used = used_subnets().await?;
-        let subnet = pool.free_for(preview, &used).ok_or_else(|| anyhow::anyhow!("no /{} left in previews' range {pool} (ROLL_PREVIEWS_NETWORKS)", roll_net::subnets::PREFIX))?;
-        let mut args: Vec<String> = vec!["network".into(), "create".into(), "--internal".into(), "--subnet".into(), subnet.clone(), "--label".into(), format!("{}=preview", code_preview::docker::LABEL)];
-        if let Some(l) = code_preview::docker::home_label() {
-            args.extend(["--label".into(), l]);
+impl Runtime {
+    /// The preview's own network on this node, made if it isn't there (docs/previews.md, "A
+    /// network of its own"): `closed` with no route out. `None` where the isolation makes none.
+    async fn network(&self, preview: &str, closed: bool) -> anyhow::Result<Option<code_preview::isolation::Network>> {
+        if self.iso.name() != "docker" {
+            return self.iso.network(preview, closed).await;
         }
-        args.push(name.clone());
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        match docker(&argv).await {
-            Err(e) if e.to_string().contains("overlaps") => tracing::debug!(network = %name, %subnet, "subnet taken meanwhile; another"),
-            Err(e) if !e.to_string().contains("already exists") => return Err(e),
-            _ => break,
+        code_preview::docker::preview_network(preview, self.cfg.networks, closed).await.map(Some)
+    }
+
+    /// The preview has no container left on this node (its last service went, or it moved to
+    /// another node): its egress proxy goes, then its network.
+    async fn drop_network(&self, preview: &str) {
+        if self.iso.name() == "docker" {
+            code_preview::docker::remove(&egress_name(preview)).await;
+            self.egress_making.lock().remove(preview);
+        }
+        self.iso.remove_network(preview).await;
+    }
+
+    /// One pass over the running services' own disks (the tick's): one past the bound is
+    /// stopped, and its preview's activity says why. Nothing where a quota holds them
+    /// ([`Isolation::over_disk`]).
+    pub async fn bound_disks(&self) {
+        let max = self.cfg.service_disk_max_bytes;
+        if max == 0 {
+            return;
+        }
+        let running: Vec<((String, String), Arc<Live>)> = self.live.lock().iter().filter(|(_, l)| matches!(*l.phase.borrow(), Phase::Running { .. })).map(|(k, l)| (k.clone(), l.clone())).collect();
+        for ((preview, service), live) in running {
+            let Some(name) = live.container.lock().clone() else { continue };
+            let Some(bytes) = self.iso.over_disk(&name, max).await else { continue };
+            let why = format!("it wrote {} MiB to its container's own disk, more than a preview's service may ({} MiB); roll stopped it", bytes >> 20, max >> 20);
+            self.stop_over_disk(&preview, &service, &live, &name, why).await;
         }
     }
-    let g = gateway(name.clone()).await.ok_or_else(|| anyhow::anyhow!("couldn't make the preview's network {name}"))?;
-    Ok(code_preview::isolation::Network { name, gateway: g })
+
+    /// Stop a running service whose container wrote past its disk's bound: failed, saying why.
+    /// Its next visit starts it again with an empty layer.
+    async fn stop_over_disk(&self, preview: &str, service: &str, live: &Live, name: &str, why: String) {
+        let _turn = live.lifecycle.lock().await;
+        // Another container since it was measured (a redeploy, a wake): not this one's bytes.
+        if live.container.lock().as_deref() != Some(name) {
+            return;
+        }
+        live.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        live.container.lock().take();
+        let out = self.iso.logs_tail(name, KEEP_LINES).await;
+        self.iso.release(name).await;
+        self.keep_output(preview, service, live, false, &out).await;
+        let ran = live.started.lock().take().map(|t| t.elapsed().as_millis() as i64).unwrap_or(0);
+        warn!(%preview, %service, %why, "preview service over its disk's bound; stopped");
+        live.phase.send_replace(Phase::Failed(why.clone()));
+        if let Ok(e) = self.engine() {
+            e.observed(preview, service, ServiceState::Failed, Some(why), ran).await;
+        }
+    }
 }
 
 /// The other pages a screenshot run took: what it said about each (`[{path, errors}]`, in order)
@@ -5279,22 +5600,57 @@ fn with_skew_cookie(mut resp: Response, push: Option<String>, name: &str, secure
 #[cfg(test)]
 mod tests {
     /// A preview's own network takes a /26 of previews' range, never one of Docker's shared pools
-    /// (about 30 networks for the whole host), and it's internal. Needs Docker; skipped without.
+    /// (about 30 networks for the whole host): internal when its project limits egress, with a
+    /// route out otherwise. Needs Docker; skipped without.
     #[tokio::test]
     async fn a_previews_network_takes_a_slash_26_of_its_range() {
         if code_preview::docker::docker(&["version", "-f", "{{.Server.Version}}"]).await.is_err() {
             eprintln!("no Docker here: skipped");
             return;
         }
-        let preview = format!("pv_net{}", &crate::store::new_token()[..10]);
-        let net = super::preview_network(&preview, super::NETWORKS).await.unwrap();
-        let said = code_preview::docker::docker(&["network", "inspect", "-f", "{{.Internal}} {{range .IPAM.Config}}{{.Subnet}}{{end}}", &net.name]).await;
-        let _ = code_preview::docker::docker(&["network", "rm", &net.name]).await;
+        for closed in [true, false] {
+            let preview = format!("pv_roll-test-net{}", &crate::store::new_token()[..10]);
+            let net = code_preview::docker::preview_network(&preview, super::NETWORKS, closed).await.unwrap();
+            let said = code_preview::docker::docker(&["network", "inspect", "-f", "{{.Internal}} {{range .IPAM.Config}}{{.Subnet}}{{end}}", &net.name]).await;
+            code_preview::docker::remove_preview_networks(&preview).await;
+            let said = said.unwrap();
+            let (internal, subnet) = said.split_once(' ').unwrap();
+            assert_eq!(internal, closed.to_string(), "{}", net.name);
+            assert!(subnet.starts_with("10.253.") && subnet.ends_with("/26"), "{subnet}");
+            assert!(net.gateway.starts_with("10.253.") && net.closed == closed, "{}", net.gateway);
+            assert!(code_preview::docker::docker(&["network", "inspect", &net.name]).await.is_err(), "removed with its preview");
+        }
+    }
+
+    /// A closed preview's egress proxy is on its preview's network and on the proxies' way out,
+    /// never Docker's default network (where any container on the host could use it, and the
+    /// keys it swaps in), with forwarding off; it and the network go with the preview. Needs
+    /// Docker and the proxy's image; skipped without.
+    #[tokio::test]
+    async fn an_egress_proxy_takes_its_way_out_off_dockers_default_network() {
+        use code_preview::docker::docker;
+        if docker(&["image", "inspect", "-f", "ok", super::SCREENSHOT_IMAGE]).await.is_err() {
+            eprintln!("no Docker or {} here: skipped", super::SCREENSHOT_IMAGE);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let rt = Runtime::new(RuntimeConfig::default(), Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
+        let preview = format!("pv_roll-test-eg{}", &crate::store::new_token()[..10]);
+        let net = code_preview::docker::preview_network(&preview, super::NETWORKS, true).await.unwrap();
+        let made = rt.egress_proxy(&preview, &net.name, &["example.com".to_string()]).await;
+        let said = docker(&["inspect", "-f", "{{range $n, $c := .NetworkSettings.Networks}}{{$n}} {{end}}|{{json .HostConfig.Sysctls}}", &egress_name(&preview)]).await;
+        rt.drop_network(&preview).await;
+        made.unwrap();
         let said = said.unwrap();
-        let (internal, subnet) = said.split_once(' ').unwrap();
-        assert_eq!(internal, "true");
-        assert!(subnet.starts_with("10.253.") && subnet.ends_with("/26"), "{subnet}");
-        assert!(net.gateway.starts_with("10.253."), "{}", net.gateway);
+        let (nets, sysctls) = said.split_once('|').unwrap();
+        let mut nets: Vec<&str> = nets.split_whitespace().collect();
+        nets.sort_unstable();
+        let mut wanted = [net.name.as_str(), code_preview::docker::WAY_OUT];
+        wanted.sort_unstable();
+        assert_eq!(nets, wanted, "its preview's network and the way out, not `bridge`");
+        assert!(sysctls.contains("\"net.ipv4.ip_forward\":\"0\""), "{sysctls}");
+        assert!(docker(&["inspect", "-f", "{{.Name}}", &egress_name(&preview)]).await.is_err() && docker(&["network", "inspect", "-f", "{{.Name}}", &net.name]).await.is_err(), "gone with the preview");
     }
 
     use super::*;
@@ -5675,6 +6031,33 @@ mod tests {
         rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Public, ..Default::default() }).unwrap();
         let anyone = raw(get("")).await;
         assert!(anyone.starts_with("HTTP/1.1 502") && anyone.contains("<code>web</code> didn't start") && !anyone.contains("roll.test/dashboard"), "{anyone}");
+    }
+
+    /// A preview asleep for its project's spent budget (`budget_action: "sleep"`) says so to a
+    /// visitor, plainly and never as a failure, and starts nothing; once someone who can write
+    /// the project woke it, or the budget holds no longer, a visit starts it as any preview's
+    /// does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preview_asleep_for_a_spent_budget_says_so_and_starts_nothing() {
+        let (rt, row, raw, _dir) = visitor_pages(true, crate::State::Sleeping).await;
+        rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Public, ..Default::default() }).unwrap();
+        let get = || "GET / HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nConnection: close\r\n\r\n".to_string();
+        assert!(rt.store.begin_budget_sleep("prj_1", 0, 10.0).unwrap());
+        let hold = rt.store.budget_sleep("prj_1").unwrap().unwrap();
+        let slept = |woken: bool| serde_json::json!({ "month": hold.month, "at": hold.at, "head": "cs_1", "woken": woken });
+        rt.store.set_runtime_fact(&row.id, "budget_slept", Some(&slept(false))).unwrap();
+        let asleep = raw(get()).await;
+        assert!(asleep.starts_with("HTTP/1.1 503") && asleep.contains("This preview is asleep") && asleep.contains("preview budget for this month is spent"), "{asleep}");
+        assert!(asleep.contains("Its owners and admins can raise the budget") && !asleep.contains("didn't start") && !asleep.contains("roll.test/dashboard"), "who can, and no failure: {asleep}");
+        assert!(rt.live.lock().is_empty(), "nothing of it starts");
+        rt.store.set_runtime_fact(&row.id, "budget_slept", Some(&slept(true))).unwrap();
+        let woken = raw(get()).await;
+        assert!(!woken.contains("This preview is asleep") && !rt.live.lock().is_empty(), "woken by someone who can: a visit starts it: {woken}");
+        // The budget raised before the preview's next converge: its own fact decides nothing.
+        rt.store.set_runtime_fact(&row.id, "budget_slept", Some(&slept(false))).unwrap();
+        assert!(raw(get()).await.contains("This preview is asleep"));
+        assert!(rt.store.lift_budget_sleep("prj_1", 0).unwrap());
+        assert!(!raw(get()).await.contains("This preview is asleep"), "lifted: a visit starts it");
     }
 
     /// A private preview's services reach each other: one calls another through the gate with the

@@ -53,6 +53,9 @@ impl IntoResponse for Error {
                 if let Some(l) = &a.lasting {
                     body["lasting"] = l.clone();
                 }
+                if let Some(l) = &a.link {
+                    body["link"] = json!(l);
+                }
             }
             _ => {}
         }
@@ -803,10 +806,14 @@ async fn rotate_template(State(apps): S, Path((id, env)): Path<(String, String)>
     Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
 }
 
-/// `GET …/template/tables`: a template database's tables (MySQL), collections (MongoDB) or
-/// queues (RabbitMQ), read in its live instance (`template_data.rs`).
-async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
-    ok(apps.template_tables(&id, &env).await?)
+/// `GET …/template/tables?source=`: a template database's tables (MySQL), collections (MongoDB) or
+/// queues (RabbitMQ), read in its live instance (`template_data.rs`), or a linked Postgres'
+/// (`pg:<ref>`), read as the caller through roll Postgres' own read-only route (`data_source.rs`).
+async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, q: Result<Query<DataSourceQuery>, axum::extract::rejection::QueryRejection>) -> R {
+    match source_of(q)? {
+        crate::data_source::Source::Template => ok(apps.template_tables(&id, &env).await?),
+        crate::data_source::Source::Pg(r) => ok(apps.pg_tables(&id, &env, &r, &pg_caller(&apps, &ext)?).await?),
+    }
 }
 
 #[derive(Deserialize)]
@@ -814,12 +821,27 @@ async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>
 struct ColumnsQuery {
     /// The table's database (MySQL's schema), when it isn't the app's.
     database: Option<String>,
+    /// `template` (the default) or `pg:<ref>`.
+    source: Option<String>,
+    /// A linked Postgres' schema (`public` when none).
+    schema: Option<String>,
 }
 
-/// `GET …/template/tables/{table}/columns?database=`: a table's columns (MySQL) or a collection's
-/// fields (MongoDB), the Data tab's editor's completion (`template_data.rs`).
-async fn template_columns(State(apps): S, Path((id, env, table)): Path<(String, String, String)>, Query(q): Query<ColumnsQuery>) -> R {
-    ok(apps.template_columns(&id, &env, &table, q.database.as_deref()).await?)
+/// `GET …/template/tables/{table}/columns?database=` (a template's) or `?source=pg:<ref>&schema=`
+/// (a linked Postgres'): a table's columns (MySQL, Postgres) or a collection's fields (MongoDB),
+/// the Data tab's editor's completion (`template_data.rs`, `data_source.rs`).
+async fn template_columns(State(apps): S, Path((id, env, table)): Path<(String, String, String)>, ext: Extensions, Query(q): Query<ColumnsQuery>) -> R {
+    match crate::data_source::Source::parse(q.source.as_deref())? {
+        crate::data_source::Source::Template if q.schema.is_some() => Err(Error::BadRequest("schema names a linked Postgres' schema (with source pg:<ref>); a template's is database".into())),
+        crate::data_source::Source::Template => ok(apps.template_columns(&id, &env, &table, q.database.as_deref()).await?),
+        crate::data_source::Source::Pg(_) if q.database.is_some() => Err(Error::BadRequest("a linked Postgres' schema is schema, not database".into())),
+        crate::data_source::Source::Pg(r) => ok(apps.pg_columns(&id, &env, &r, q.schema.as_deref().unwrap_or("public"), &table, &pg_caller(&apps, &ext)?).await?),
+    }
+}
+
+/// Who a linked Postgres' read runs as: the caller, or the 403 for one roll can't run it as.
+fn pg_caller(apps: &Apps, ext: &Extensions) -> Result<crate::integrations::Acting, Error> {
+    crate::template_data::pg_asker(acting(apps, ext).ok())
 }
 
 /// `POST …/template/query {query | saved, limit, format?}`: one read run in a MySQL or MongoDB
@@ -1395,6 +1417,12 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     };
     if let Some(what) = lowered_gate(&put, &before) {
         need_fresh_on(&ext, &env, what)?;
+    }
+    if env == crate::model::PRODUCTION
+        && !before.is_null()
+        && let Some(what) = chooses_production_code(&put, &before)
+    {
+        check_production_code(&apps, &ext, &id, what).await?;
     }
     // A new environment starting with another's values reveals them, as `copy_from` does.
     if let Some(from) = put.get("variables_from").and_then(Value::as_str).filter(|f| *f != env && before.is_null()) {
@@ -2081,6 +2109,25 @@ fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     None
 }
 
+/// What in a `PUT` of production chooses the code it runs, or its visitors' browsers run (review
+/// 31, findings 2 and 3), from what it was (`before`, as answered): the branch it follows changed
+/// (its head is what a plain deploy builds), or a snippet added or changed (HTML in every page it
+/// answers; removing one isn't asked). Each asks what changing its code asks.
+fn chooses_production_code(put: &Value, before: &Value) -> Option<&'static str> {
+    if let Some(b) = put.get("branch")
+        && b != before.get("branch").unwrap_or(&Value::Null)
+    {
+        return Some("changing the branch production follows");
+    }
+    if let Some(s) = put.get("snippets") {
+        let old = before.get("snippets").and_then(Value::as_array).cloned().unwrap_or_default();
+        if s.as_array().is_some_and(|new| new.iter().any(|n| !old.contains(n))) {
+            return Some("changing production's snippets");
+        }
+    }
+    None
+}
+
 /// The person who opens a stream (a shell, an exec, a tunnel): a signed-in user, or the person
 /// whose own token it is. What they hold open ends when they're cut off ([`crate::cut_off`]).
 fn opener(ext: &Extensions) -> Option<String> {
@@ -2319,6 +2366,13 @@ async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
             return Err(Error::Forbidden(format!("promoting copies {from}'s image here, and what its build baked in: it needs reveal on {from}")));
         }
         apps.check_secret_reveal(&id, from, asker(&ext)).await?;
+    }
+    // Into production, another environment's image runs with production's values: never a
+    // preview's or an untrusted one's, and otherwise what any change of production's code asks
+    // (review 31, finding 1). Always, landed code too: a build's revision can be an upload's claim.
+    if env == crate::model::PRODUCTION && !from.is_empty() && from != env {
+        apps.check_promote_source(&id, from).await?;
+        check_production_code(&apps, &ext, &id, "promoting another environment's image into production").await?;
     }
     let d = apps.promote(&id, &env, o, actor(&ext)).await?;
     apps.note_deploy_person(&d.id, person(&ext)).await;
@@ -2561,6 +2615,14 @@ async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)
     // Names only: a value never reaches the trail.
     let set: Vec<String> = change["set"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     let entry = Audit::service("variables", &id, &env, actor(&ext), json!({ "set": set, "unset": change["unset"], "seal": change["seal"] }));
+    // Any write of production's variables chooses what its code runs as (`NODE_OPTIONS`,
+    // `LD_PRELOAD`, `JAVA_TOOL_OPTIONS` steer the runtime itself): what changing production's code
+    // asks, from a person or a token (review 31, finding 2; roll secrets asks step-up of a write
+    // into a step-up environment too, #2806). Other environments' are as they were. Asked last, just
+    // before the write: what's wrong with the change itself is said first.
+    if env == crate::model::PRODUCTION {
+        check_production_code(&apps, &ext, &id, "changing production's variables").await?;
+    }
     let deploys = apps.allowed_on(&id, &env, |on| may(&ext, on, roll_auth::scope::Action::Deploy)).await?;
     let v = apps.audit_change(entry, apps.change_variables(&id, &env, change.clone(), Some(asker(&ext)), deploys)).await?;
     apps.settings_changed();

@@ -42,7 +42,7 @@ GET /v1/apps/services/{id}/environments/{env}/files                            i
 PUT /v1/apps/services/{id}/environments/{env}/files                            interactive (a shell, files, a forward): an admin's, live
 DELETE /v1/apps/services/{id}/environments/{env}/hook                          answers or sets a credential (a deploy hook's secret)
 POST /v1/apps/services/{id}/environments/{env}/hook                            answers or sets a credential (a deploy hook's secret)
-GET /v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns  the Data tab editor's completion; an agent reads a table's columns with apps_template_query (DESCRIBE t, or a find's columns)
+GET /v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns  the Data tab editor's completion; an agent reads a table's columns with apps_template_query (DESCRIBE t, a find's columns, or a linked Postgres' information_schema.columns)
 POST /v1/apps/services/{id}/environments/{env}/template/queries/{q}/versions/{v}/restore no tool yet (apps_update_template_query with apps_template_query_version's text changes it the same way)
 GET /v1/apps/services/{id}/environments/{env}/template/history                 a person's call (their own recent Data tab queries, read and cleared only by them)
 DELETE /v1/apps/services/{id}/environments/{env}/template/history              a person's call (their own recent Data tab queries, read and cleared only by them)
@@ -181,6 +181,9 @@ DELETE /v1/secrets/projects/{project}/cas/{id}                                 a
 PATCH /v1/secrets/projects/{project}/cas/{id}/acme                             an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/cas/{id}/acme/eab                          an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/cas/{id}/acme/eab/{eab}                  an outside integration's setup: an admin's, with its credentials
+GET /v1/secrets/projects/{project}/cas/{id}/acme/devices                       an outside integration's setup: an admin's, a CA's device inventory
+POST /v1/secrets/projects/{project}/cas/{id}/acme/devices                      an outside integration's setup: an admin's, a CA's device inventory
+POST /v1/secrets/projects/{project}/cas/{id}/acme/devices/remove               an outside integration's setup: an admin's, a CA's device inventory
 POST /v1/secrets/projects/{project}/cas/{id}/est/bindings                      an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}          an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}           an outside integration's setup: an admin's, with its credentials
@@ -206,6 +209,7 @@ POST /v1/secrets/projects/{project}/environments/{env}/reach/cut-off           a
 POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/review    a person's call (reviewing what someone sent): only their signed-in session, every token gets needs_session
 GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}/values     answers or sets a credential (a request's values)
 POST /v1/secrets/projects/{project}/environments/{env}/resolve                 answers or sets a credential (resolved values)
+GET /v1/secrets/projects/{project}/environments/{env}/lasting-access            a person's call (approvers reviewing what reads an environment as people, beside the reveal requests they decide; they act through each registration's own route)
 GET /v1/secrets/projects/{project}/environments/{env}/reveal-requests           a person's call (asking another person to let them read an environment's values, and who decides; an agent never reveals there, and waits on no one)
 POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests          a person's call (asking another person to let them read an environment's values: a reveal there waits on a person, never an agent's step)
 GET /v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}      a person's call (a reveal request is its person's and its approvers')
