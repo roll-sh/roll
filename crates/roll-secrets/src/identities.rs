@@ -24,6 +24,7 @@
 use crate::access::{Action, Caller, Scope};
 use crate::issuer::Subject;
 use crate::oidc::Jwt;
+use crate::reveal_requests::Trust;
 use crate::{Error, Result, Secrets, audit, from_json, json, names};
 use code_sql::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,14 @@ impl IdentityKind {
             Some("aws") => Some(IdentityKind::Aws),
             Some("machine") => Some(IdentityKind::Machine),
             Some(_) => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            IdentityKind::Oidc => "oidc",
+            IdentityKind::Aws => "aws",
+            IdentityKind::Machine => "machine",
         }
     }
 
@@ -232,6 +241,11 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Who may log in as it (its lasting access names it): `jwks` its pinned keys as stored.
+    pub(crate) fn trust(&self, jwks: Option<&str>) -> Trust {
+        Trust::of(self.kind.as_str(), &self.issuer, &self.audience, &self.subject, &self.claims, jwks, self.allowed_ips.as_deref())
+    }
+
     /// The rules its logins get: a gateway's; or its environments, folders and actions, and
     /// signing under its CAs in those environments (`sign_cas`).
     pub(crate) fn rules(&self, project: &str) -> roll_auth::scope::Scope {
@@ -247,19 +261,20 @@ impl Identity {
 /// An identity's environments, folders and actions, checked as [`crate::caller::scope`] does, and,
 /// with `sign_cas`, `write` where it signs (its maker holds it, as for linking the CA there). A
 /// signer may have no actions of its own, and then no folders.
-fn identity_scope(project: &str, name: &str, environments: Option<Vec<String>>, paths: Option<Vec<String>>, actions: Vec<Action>, signs: bool, caller: &Caller) -> Result<crate::caller::Scoped> {
+#[allow(clippy::too_many_arguments)]
+fn identity_scope(project: &str, name: &str, environments: Option<Vec<String>>, paths: Option<Vec<String>>, actions: Vec<Action>, signs: bool, trust: &Trust, caller: &Caller) -> Result<crate::caller::Scoped> {
     if !signs {
-        return crate::caller::scope(project, name, environments, paths, actions, caller);
+        return crate::caller::scope(project, name, environments, paths, actions, trust, caller);
     }
     // `write` alone reveals nothing: no lasting approval.
-    let (environments, _, _, _) = crate::caller::scope(project, name, environments, None, vec![Action::Write], caller)?;
+    let (environments, _, _, _) = crate::caller::scope(project, name, environments, None, vec![Action::Write], trust, caller)?;
     if actions.is_empty() {
         if paths.is_some() {
             return Err(bad("an identity that only signs (sign_cas, no actions) has no folders"));
         }
         return Ok((environments, None, vec![], Default::default()));
     }
-    crate::caller::scope(project, name, environments, paths, actions, caller)
+    crate::caller::scope(project, name, environments, paths, actions, trust, caller)
 }
 
 #[derive(Debug, Deserialize)]
@@ -388,6 +403,11 @@ fn identity_row(r: &code_sql::Row<'_>) -> code_sql::Result<(Identity, String, Op
     ))
 }
 
+/// `project`'s identities, newest first (at most `limit`), each with its pinned keys.
+pub(crate) fn of_project(c: &code_sql::Conn<'_>, project: &str, limit: i64) -> Result<Vec<(Identity, Option<String>)>> {
+    Ok(c.query(&format!("SELECT {COLUMNS} FROM identities WHERE project_id = ? ORDER BY created_at DESC LIMIT ?"), params![project, limit], identity_row)?.into_iter().map(|(i, _, jwks)| (i, jwks)).collect())
+}
+
 /// An identity's issuer, audience, subject, pinned keys (a JWKS) and how many.
 pub(crate) type Checked = (String, String, String, Option<String>, Option<usize>);
 
@@ -461,16 +481,18 @@ impl Secrets {
         let (issuer, audience, subject, jwks, pinned_keys) = self.admit_identity(project, n.kind, issuer, audience, subject, &n.claims, n.jwks, ttl)?;
         let gateway = self.check_gateway(project, n.gateway)?;
         let sign_cas = self.check_sign_cas(project, n.sign_cas)?;
+        let allowed_ips = crate::caller::allowed(n.allowed_ips)?;
+        let trust = Trust::of(n.kind.as_str(), &issuer, &audience, &subject, &n.claims, jwks.as_deref(), allowed_ips.as_deref());
         let (environments, paths, actions, lasted) = match &gateway {
             // Its rule is the gateway's own (gateways::rule), whatever the identity's scope says.
             Some(_) if n.environments.is_some() || n.paths.is_some() || !n.actions.is_empty() || sign_cas.is_some() => return Err(bad("an identity that logs a gateway in has no environments, paths, actions or sign_cas")),
             Some(_) => (None, None, vec![], Default::default()),
-            None => identity_scope(project, &name, n.environments, n.paths, n.actions, sign_cas.is_some(), caller)?,
+            None => identity_scope(project, &name, n.environments, n.paths, n.actions, sign_cas.is_some(), &trust, caller)?,
         };
         self.project(project)?;
         let now = self.db.now_ms()?;
         let kind = n.kind;
-        let i = Identity { id: names::new_id("idn", 12), name, kind, arn: (kind == IdentityKind::Aws).then(|| subject.clone()), server_id: None, issuer, audience, subject, claims: n.claims, environments, paths, actions, ttl_minutes: ttl, created_at: now, created_by: self.maker_of(caller)?, last_used_at: None, last_subject: None, allowed_ips: crate::caller::allowed(n.allowed_ips)?, pinned_keys, gateway, disabled_at: None, disabled_why: None, sign_cas };
+        let i = Identity { id: names::new_id("idn", 12), name, kind, arn: (kind == IdentityKind::Aws).then(|| subject.clone()), server_id: None, issuer, audience, subject, claims: n.claims, environments, paths, actions, ttl_minutes: ttl, created_at: now, created_by: self.maker_of(caller)?, last_used_at: None, last_subject: None, allowed_ips, pinned_keys, gateway, disabled_at: None, disabled_why: None, sign_cas };
         self.db.write(|c| {
             let count: i64 = c.query_row("SELECT COUNT(*) FROM identities WHERE project_id = ?", [project], |r| r.get(0))?;
             if count >= IDENTITIES_MAX {
@@ -588,6 +610,15 @@ impl Secrets {
         let n = crate::oidc::pinned_keys(jwks).map_err(bad)?;
         self.project(project)?;
         let by = self.maker_of(caller)?;
+        // Its keys say who logs in as it, so a rule that reveals asks again for lasting access, for
+        // exactly it with these keys, wherever that's asked: an approval of who logged in before
+        // doesn't cover who will.
+        let found: Option<(Identity, String, Option<String>)> = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ? AND project_id = ?"), [id, project], identity_row).optional())?;
+        let (before, ..) = found.ok_or_else(|| Error::NotFound(format!("no identity {id}")))?;
+        let lasted = match before.kind {
+            IdentityKind::Oidc if before.gateway.is_none() => crate::caller::identity_lasting(project, &before.name, &before.environments, &before.paths, &before.actions, &before.trust(Some(jwks)), caller)?,
+            _ => Default::default(),
+        };
         let now = self.db.now_ms()?;
         let (identity, live) = self.db.write(|c| {
             let found: Option<(String, Option<String>)> = c.query_row("SELECT name, kind FROM identities WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -599,6 +630,7 @@ impl Secrets {
                 return Err(bad(format!("{name} is a machine identity: its machines log in with bootstrap tokens, it pins no keys")));
             }
             c.execute("UPDATE identities SET jwks = ?, created_by = ? WHERE id = ?", params![jwks, by, id])?;
+            lasted.record(c, project, "identity", id, None, now)?;
             let live: Vec<String> = c.query("SELECT grant_id FROM identity_logins WHERE identity = ? AND expires_at > ?", params![id, now], |r| r.get(0))?;
             let revoked = live.len();
             audit::record(c, self.keys()?, project, caller, "identity.keys", None, None, &[], &format!("identity {name} now pins {n} key{} ({revoked} live token{} revoked)", if n == 1 { "" } else { "s" }, if revoked == 1 { "" } else { "s" }), now)?;
@@ -637,12 +669,13 @@ impl Secrets {
             // maker reaches only what its enabler may grant.
             let found: Option<(Identity, String, Option<String>)> = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ? AND project_id = ?"), [id, project], identity_row).optional())?;
             let (i, _, jwks) = found.ok_or_else(|| Error::NotFound(format!("no identity {id}")))?;
-            self.admit_identity(project, i.kind, i.issuer, i.audience, i.subject, &i.claims, jwks, i.ttl_minutes).map_err(|e| bad(format!("{} can't be enabled: {e}; make it again", i.name)))?;
+            self.admit_identity(project, i.kind, i.issuer.clone(), i.audience.clone(), i.subject.clone(), &i.claims, jwks.clone(), i.ttl_minutes).map_err(|e| bad(format!("{} can't be enabled: {e}; make it again", i.name)))?;
             if i.created_by.is_empty() && i.gateway.is_none() {
-                lasted = Some(identity_scope(project, &i.name, i.environments, i.paths, i.actions, i.sign_cas.is_some(), caller)?.3);
+                let trust = i.trust(jwks.as_deref());
+                lasted = Some(identity_scope(project, &i.name, i.environments, i.paths, i.actions, i.sign_cas.is_some(), &trust, caller)?.3);
             } else if i.gateway.is_none() {
                 // Enabled again, it reveals as its maker once more: lasting access, as making it.
-                lasted = Some(crate::caller::identity_lasting(project, &i.name, &i.environments, &i.paths, &i.actions, caller)?);
+                lasted = Some(crate::caller::identity_lasting(project, &i.name, &i.environments, &i.paths, &i.actions, &i.trust(jwks.as_deref()), caller)?);
             }
         }
         let now = self.db.now_ms()?;
@@ -937,6 +970,16 @@ impl Secrets {
         if i.disabled_at.is_some() {
             return Err(Error::Forbidden(format!("identity {} is disabled: enable it first", i.name)));
         }
+        // One more machine reads as the identity, whoever made it: lasting access of its own where
+        // the identity reveals in an environment that asks (docs/secrets.md, "Approved reveals").
+        let lasted = match i.actions.contains(&Action::Reveal) {
+            true => {
+                let trust = Trust { allowed_ips: allowed.clone(), ..Trust::of("machine", "", "", "", &BTreeMap::new(), None, None) };
+                let l = crate::reveal_requests::Lasting::new("bootstrap", i.name.clone(), "", i.paths.clone().unwrap_or_else(|| vec!["/".into()]), None, format!("a bootstrap token of {minutes} min, credentials of {hours} h")).trusting(trust);
+                crate::caller::lasting_in(project, &i.environments, "making a bootstrap token for a workload identity that reveals", l, caller)?
+            }
+            false => Default::default(),
+        };
         let workloads = self.workloads.clone().ok_or_else(|| bad("machine identities aren't on this server"))?;
         let owner = match self.maker(&i.created_by)? {
             crate::caller::Origin::Person(user) => Some(user),
@@ -966,6 +1009,7 @@ impl Secrets {
             }
             crate::guardrails::read(c)?.machine_hours(hours)?;
             c.execute("INSERT INTO machine_chains (chain, identity, project_id, hours, created_at, created_by, live_until) VALUES (?, ?, ?, ?, ?, ?, ?)", params![made.chain, id, project, hours, now, by, made.expires_at])?;
+            lasted.record(c, project, "bootstrap", &made.chain, None, now)?;
             audit::record(c, self.keys()?, project, caller, "identity.bootstrap", None, None, &[], &format!("made a bootstrap token for identity {} (chain {}, {minutes} min, credentials of {hours} h)", i.name, made.chain), now)?;
             Ok::<_, Error>(true)
         });

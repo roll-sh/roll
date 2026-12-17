@@ -188,6 +188,14 @@ fn problem(e: instant_acme::Error) -> String {
     }
 }
 
+/// A problem document's detail.
+fn detail(e: instant_acme::Error) -> String {
+    match e {
+        instant_acme::Error::Api(p) => p.detail.unwrap_or_default(),
+        e => panic!("not a problem document: {e}"),
+    }
+}
+
 fn dns(name: &str) -> Identifier {
     Identifier::Dns(name.into())
 }
@@ -593,6 +601,17 @@ async fn a_device_on_the_inventory_enrolls_without_a_binding() {
     assert_eq!(problem(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0001")])).await.err().unwrap()), "rejectedIdentifier");
     let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
     assert!(listed.as_array().unwrap().iter().any(|c| c["serial"] == serial.as_str() && c["revoked_at"].is_i64()), "{listed}");
+
+    // A device the inventory doesn't take gets one answer, whatever the reason (never on it, its
+    // place ended): asking can't read the inventory. Why is in the project's audit log.
+    let soon = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 1_500;
+    s.ok(Method::POST, &format!("/cas/{id}/acme/devices"), Some(json!({ "devices": [{ "identifier": "FAKE-SERIAL-0003", "expires_at": soon }] }))).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+    let never = detail(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0009")])).await.err().unwrap());
+    let ended = detail(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0003")])).await.err().unwrap());
+    assert_eq!(never, ended);
+    let audit = s.ok(Method::GET, "/audit", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "ca.acme.device.refused" && e["summary"].as_str().unwrap().contains("has ended")), "{audit}");
 
     // Turned off again: the account stops at once.
     s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "apple": true } }))).await;

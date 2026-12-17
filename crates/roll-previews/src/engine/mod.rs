@@ -38,6 +38,10 @@ pub const IDLE_AFTER_MS: i64 = 3_600_000;
 /// How long before an unused preview goes it says so: a day, or a quarter of a shorter TTL.
 const WARN_BEFORE_MS: i64 = 86_400_000;
 
+/// The runtime fact a page said for a change leaves until its next screenshot run: that run is
+/// due at the head it has (`Engine::set_page`, `Engine::shot_due`).
+pub(crate) const PAGE_RETAKE: &str = "page_retake";
+
 /// When a preview goes, and how long before that it says so: unused since `last_active_at` for
 /// `ttl_hours`, or at `expires_at`, whichever is first, and never before its keep.
 fn goes(last_active_at: i64, expires_at: Option<i64>, kept_until: Option<i64>, ttl_hours: u32) -> (i64, i64) {
@@ -1580,6 +1584,7 @@ mod tests {
             verified_author: None,
             host: None,
             author_from_host: false,
+            description_page: None,
             github_pr: None,
             owner_id: String::new(),
         };

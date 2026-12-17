@@ -1470,6 +1470,8 @@ impl Engine {
     /// The first service's screenshot at `r`'s head: `true` when one was kept. Not taken (a
     /// backend that can't, a failure) is remembered for the head, and the last one taken stays.
     pub(super) async fn take_screenshot(&self, r: &Row) -> bool {
+        // A page said since the last run asked for this one: asked for now, whatever comes of it.
+        let _ = self.store.set_runtime_fact::<String>(&r.id, super::PAGE_RETAKE, None);
         // The first service that answers: a worker has no page.
         let Ok(Some(first)) = self.store.web_services(&r.id).map(|v| v.into_iter().next()) else { return false };
         // Where no browser runs beside a preview nothing is asked for: said, then remembered for
@@ -1554,8 +1556,27 @@ impl Engine {
         let width_keys: Vec<String> = widths.iter().map(|w| format!("@{w}")).chain(modes.iter().map(|m| format!("mode:{}", m.name))).collect();
         // The first service's own pages go in its run; another service's in a run of its own.
         let mine = |svc: Option<&str>| svc.is_none_or(|s| s == first.name);
-        let mut first_paths: Vec<String> = width_keys.clone();
-        first_paths.extend(entries.iter().filter_map(|e| crate::settings::page_entry(e)).filter(|(s, p)| mine(*s) && *p != "/").map(|(_, p)| p.to_string()));
+        // The page the change is about leads them all, listed or not: taken first, so a run's ten
+        // never leave it out.
+        let about = self.store.page(&r.id).ok().and_then(|(page, _)| page);
+        if let Some(page) = &about {
+            let listed = entries.iter().position(|e| crate::page::is(e, page, Some(&first.name)));
+            let entry = listed.map_or_else(|| page.clone(), |i| entries.remove(i));
+            entries.insert(0, entry);
+        }
+        // Main's preview takes the pages its open changes are about too, after its own: what
+        // each of theirs is compared with.
+        let asked_pages = if self.is_main(r).await { self.pages_wanted(r) } else { Vec::new() };
+        if !asked_pages.is_empty() {
+            let _ = self.store.set_runtime_fact(&r.id, "pages_wanted", Some(&StoriesWanted { head: r.build().to_string(), ids: asked_pages.clone() }));
+        }
+        for page in &asked_pages {
+            if !entries.iter().any(|e| crate::page::is(e, page, Some(&first.name))) {
+                entries.push(page.clone());
+            }
+        }
+        let mut first_paths: Vec<String> = about.iter().cloned().chain(width_keys.iter().cloned()).collect();
+        first_paths.extend(entries.iter().filter_map(|e| crate::settings::page_entry(e)).filter(|(s, p)| mine(*s) && *p != "/" && Some(*p) != about.as_deref()).map(|(_, p)| p.to_string()));
         // The project's page states (in the first service's run) and other browsers (a run of
         // their own), each a page of its own.
         let own_keys: Vec<String> = states.iter().map(|s| format!("state:{}", s.name)).chain(browsers.iter().map(|b| format!("browser:{b}"))).collect();
@@ -1803,9 +1824,10 @@ impl Engine {
                 }
                 if kept && r.change_id.is_some() {
                     self.compare_with_default_branch(r).await;
-                    // Stories main's preview hasn't: it takes them (once per set at its head).
+                    // Stories main's preview hasn't, or the page this change is about: it takes
+                    // them (once per set at its head).
                     if let Some(base) = self.default_branch_preview(r).await
-                        && self.stories_due(&base).await
+                        && (self.stories_due(&base).await || self.pages_due(&base).await)
                     {
                         self.shots_wanted.lock().insert(base.id.clone());
                     }
@@ -1984,6 +2006,38 @@ impl Engine {
             }
         }
         want.into_iter().take(crate::settings::MAX_STORIES * self.story_runs(base)).collect()
+    }
+
+    /// The pages the project's open changes are about (`page.rs`), at most
+    /// [`crate::settings::MAX_PAGES`]: what main's preview takes beside its own, so each change's
+    /// page has main's to be compared with. Never the page of a change from outside the repo,
+    /// approved or not: main's preview is signed in (`checks.login`) on the project's own data,
+    /// and which of its pages are pictured isn't a fork's to choose.
+    pub(super) fn pages_wanted(&self, base: &Row) -> Vec<String> {
+        let Ok(rows) = self.store.rows(Some(&base.project_id)) else { return Vec::new() };
+        let mut want = std::collections::BTreeSet::new();
+        for r in rows.iter().filter(|x| x.change_id.is_some() && x.trusted && x.desired == Desired::Active && (x.repo == base.repo || base.is_baseline())) {
+            if let Ok((Some(page), _)) = self.store.page(&r.id) {
+                want.insert(page);
+            }
+        }
+        want.into_iter().take(crate::settings::MAX_PAGES).collect()
+    }
+
+    /// Whether `r`, main's preview, takes its screenshots again at its head: an open change is
+    /// about a page it wasn't asked for there (asked once a head, whatever came of it).
+    pub(super) async fn pages_due(&self, r: &Row) -> bool {
+        if !self.is_main(r).await {
+            return false;
+        }
+        let want = self.pages_wanted(r);
+        if want.is_empty() {
+            return false;
+        }
+        let asked = self.store.runtime_fact::<StoriesWanted>(&r.id, "pages_wanted").ok().flatten().filter(|f| f.head == r.build()).map(|f| f.ids).unwrap_or_default();
+        let has: Vec<String> = self.store.page_checks(&r.id).map(|p| p.into_iter().map(|p| p.path).collect()).unwrap_or_default();
+        let first = self.store.web_services(&r.id).ok().and_then(|v| v.into_iter().next()).map(|s| s.name);
+        want.iter().any(|page| !asked.contains(page) && !has.iter().any(|e| crate::page::is(e, page, first.as_deref())))
     }
 
     /// How many containers take `r`'s stories side by side (`checks.story_runs`).

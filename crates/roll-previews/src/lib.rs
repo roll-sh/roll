@@ -37,6 +37,7 @@ pub mod mask;
 pub mod names;
 pub mod notes;
 pub mod openapi;
+pub mod page;
 pub mod runtime;
 pub mod schema;
 pub mod settings;
@@ -506,6 +507,14 @@ pub struct Preview {
     /// `url` as roll hands it out: with the access token when the project's previews need a
     /// link (`access: "link"`).
     pub share_url: Option<String>,
+    /// The page the change is about (`@roll preview open /checkout`, a `Preview:` line in its
+    /// description, `POST /v1/previews`' `page`): a path of its first service's, checked by
+    /// [`page::check`]. Left out: its first page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// Where Open lands when it has a `page`: `share_url` at that page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_url: Option<String>,
     pub services: Vec<Service>,
     pub resources: Vec<Resource>,
     pub cost: cost::Cost,
