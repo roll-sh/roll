@@ -12,6 +12,7 @@ import { canChange, useViewer } from "@/lib/viewer";
 import { lazy, Suspense } from "react";
 import { input } from "@/components/ui";
 import { Markdown } from "@/components/code/markdown";
+import { namesViewer } from "@/lib/change-query";
 
 // The server filters each tab (`readWork`); these are its names.
 const FILTERS = [
@@ -31,7 +32,8 @@ const stateLabel: Record<WorkItem["state"], string> = {
 
 /** Work items (≈ issues): what agents pull, who holds what, and what it became. */
 export const Route = createFileRoute("/$owner/$repo/work/")({
-  // Each tab asks the server for its own states, a page `before` the last one's number, and `q` searches titles.
+  // Each tab asks the server for its own states, a page `before` the last one's number, and `q`
+  // is GitHub's search box (title words and qualifiers, lib/change-query.ts).
   loaderDeps: ({ search }) => {
     const s = search as { state?: string; before?: string | number; q?: string };
     const before = Number(s.before);
@@ -43,6 +45,8 @@ export const Route = createFileRoute("/$owner/$repo/work/")({
     const data = await import("@/lib/repo-data");
     return data.work(repo, tab, { before, q });
   },
+  // `@me` is the viewer, whom the server (reading anonymously) doesn't know: the browser loads it.
+  ssr: ({ search }) => !(search.status === "success" && namesViewer((search.value as { q?: unknown }).q as string | undefined)),
   head: ({ match }) => repoHead(match, "Issues"),
   component: Work,
   pendingComponent: () => <TableSkeleton rows={8} />,
@@ -96,7 +100,16 @@ function WorkList() {
       </nav>
       <form method="get" role="search" className="flex items-center gap-2">
         {tab !== "active" && <input type="hidden" name="state" value={tab} />}
-        <input name="q" defaultValue={q ?? ""} key={q ?? ""} placeholder="Search titles" aria-label="Search issue titles" spellCheck={false} className={`${input} w-full max-w-sm`} />
+        <input
+          name="q"
+          defaultValue={q ?? ""}
+          key={q ?? ""}
+          placeholder="Search, or author: assignee: label:"
+          aria-label="Search issues"
+          title="Words search titles. Narrow with author:name, assignee:name, no:assignee or label:name (quote one with spaces); @me is you."
+          spellCheck={false}
+          className={`${input} w-full max-w-sm`}
+        />
         {(q || before) && (
           <Link href={q ? (tab === "active" ? "?" : `?state=${tab}`) : at({})} className="text-[12px] text-muted hover:text-fg">
             {q ? "Clear search" : "Newest"}
@@ -104,7 +117,7 @@ function WorkList() {
         )}
       </form>
       {shown.length === 0 ? (
-        <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">Nothing here.</p>
+        <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">{q ? "No issues match." : "Nothing here."}</p>
       ) : (
         <ul className="overflow-hidden rounded-xl border border-line bg-panel">
           {shown.map((w) => {
@@ -124,9 +137,14 @@ function WorkList() {
                           {w.title}
                         </Link>
                         {w.labels.map((l) => (
-                          <span key={l} className="rounded-full border border-line px-2 py-px text-[11px] font-normal text-muted">
+                          <Link
+                            key={l}
+                            href={`?${new URLSearchParams({ ...(tab === "active" ? {} : { state: tab }), q: `label:${/\s/.test(l) ? `"${l}"` : l}` })}`}
+                            title={`Issues labelled ${l}`}
+                            className="rounded-full border border-line px-2 py-px text-[11px] font-normal text-muted transition hover:border-line-2 hover:text-fg"
+                          >
                             {l}
-                          </span>
+                          </Link>
                         ))}
                         {!!w.blocked && w.state !== "done" && w.state !== "closed" && (
                           <span
