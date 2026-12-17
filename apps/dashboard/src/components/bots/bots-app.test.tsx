@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/code-call";
@@ -10,6 +10,9 @@ const bots = vi.hoisted(() => ({ answer: vi.fn(), inbox: vi.fn(), schedules: vi.
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 const confirmAccess = vi.hoisted(() => vi.fn());
 vi.mock("@/components/confirm-dialog", async (orig) => ({ ...(await orig()), confirmAction: confirmAccess }));
+// The owner's stream, as a handler the test calls.
+const stream = vi.hoisted(() => ({ on: null as null | ((ev: import("@/lib/bots-events").BotLiveEvent, owner: string) => void) }));
+vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: (_: string[], on: typeof stream.on) => ((stream.on = on), true) }));
 
 const { InboxCard } = await import("./needs-you");
 const { Composer } = await import("./chat");
@@ -29,7 +32,7 @@ const item = () => ({
 });
 
 it("matches repo access only after confirmation and preserves other grants", async () => {
-  const bot = { ...publicBot(), budget: {}, team: [], credential: "inherit", state: "active" } as unknown as BotRow;
+  const bot = { ...publicBot(), budget: {}, team: [], credential: "inherit", state: "active", platform: { enabled: true, products: null, projects: null, available: [], reaches: [] } } as unknown as BotRow;
   const ctx: OwnerContext = {
     owner: "acme", org: true, settings: { effective_default: "owner_plan" } as OwnerBotSettings, pool: null,
     options: { manage: true, homes: [], endpoints: [], repos: [{ repo: "acme/web", level: "write" }, { repo: "acme/docs", level: "read" }] },
@@ -124,8 +127,8 @@ describe("the composer while a bot works", () => {
 });
 
 describe("a bot's schedules", () => {
-  const rev = { owner: "acme", handle: "rev", estop: false } as import("@/lib/bots-api").BotRow;
-  const made = (over: Partial<import("@/lib/bots-api").ScheduledAsk> = {}) => ({ id: "bsc_1", bot: "bot_rev", message: "List the flaky tests", cron: "0 9 * * 1-5", timezone: "UTC", enabled: true, next_run_at: T0 + 3600, last: null, note: null, created_by: "ada", created_at: T0, updated_at: T0, ...over });
+  const rev = { id: "bot_rev", owner: "acme", handle: "rev", estop: false } as import("@/lib/bots-api").BotRow;
+  const made = (over: Partial<import("@/lib/bots-api").ScheduledAsk> = {}) => ({ id: "bsc_1", bot: "bot_rev", message: "List the flaky tests", cron: "0 9 * * 1-5", timezone: "UTC", enabled: true, next_run_at: T0 + 3600, last: null, note: null, repo: null, standing: [], waiting: null, created_by: "ada", created_at: T0, updated_at: T0, ...over }) as import("@/lib/bots-api").ScheduledAsk;
 
   it("adds one that asks every weekday by default, then pauses it", async () => {
     bots.schedules.mockResolvedValue([]);
@@ -151,5 +154,16 @@ describe("a bot's schedules", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Run now: List the flaky tests" }));
     expect(bots.runSchedule).toHaveBeenCalledWith("acme", "rev", "bsc_1");
     expect(await screen.findByRole("link", { name: "Open the chat" })).toHaveAttribute("href", "/dashboard/bots/acme/rev");
+  });
+
+  it("follows its runs live: a night's run that waits on someone says who and what, and a removed one goes", async () => {
+    bots.schedules.mockResolvedValue([made()]);
+    render(<Schedules bot={rev} manage />);
+    await screen.findByText("List the flaky tests");
+    act(() => stream.on!({ type: "bot_routine", routine: made({ updated_at: T0 + 60, waiting: { on: "ada", request: "brq_9", what: "Deploy web to production" } }) }, "acme"));
+    expect(screen.getByText(/Waits on @ada: Deploy web to production/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Answer" })).toHaveAttribute("href", "/dashboard/bots/acme/rev");
+    act(() => stream.on!({ type: "bot_routine", routine: { id: "bsc_1", bot: "bot_rev", deleted: true } }, "acme"));
+    expect(screen.queryByText("List the flaky tests")).toBeNull();
   });
 });

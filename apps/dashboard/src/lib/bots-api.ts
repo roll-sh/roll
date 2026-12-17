@@ -224,7 +224,7 @@ export interface BotPatch {
  * roll's one line ("Made @ivy") and, while `undoable` and not `undone_at`, an Undo for the person
  * the turn worked for or an admin (`POST …/actions/{id}/undo`; 409 `undone`, `in_use`, `not_undoable`).
  */
-export type BotActionKind = "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created" | "routine.updated" | "routine.removed" | "resource.created";
+export type BotActionKind = "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created" | "routine.updated" | "routine.removed" | "routine.approved" | "resource.created";
 export interface BotAction {
   id: string;
   kind: BotActionKind;

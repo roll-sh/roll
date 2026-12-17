@@ -256,7 +256,7 @@ export class AgentsClient {
       return;
     }
     // Nor are roll bots' (`bots-live.ts` keeps them).
-    if (ev.type === "bot" || ev.type === "bot_session" || ev.type === "bot_request") {
+    if (ev.type === "bot" || ev.type === "bot_session" || ev.type === "bot_request" || ev.type === "bot_routine") {
       for (const l of this.botListeners) l(ev);
       emitBot(ev, this.owner);
       return;
@@ -321,7 +321,7 @@ export class AgentsClient {
 
 export { CommandError };
 
-export type BotStreamEvent = Extract<StreamEvent, { type: "bot" | "bot_session" | "bot_request" }>;
+export type BotStreamEvent = Extract<StreamEvent, { type: "bot" | "bot_session" | "bot_request" | "bot_routine" }>;
 
 
 /** The demo's owner name (`/dashboard/agents?demo`). */

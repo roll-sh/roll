@@ -5,9 +5,14 @@
  * sidebar's count listen (`bots-inbox.ts`). Pages hold the streams through `bots-live.ts`.
  */
 
-import type { BotRow, InboxItem, SessionView } from "./bots-api";
+import type { BotRow, InboxItem, ScheduledAsk, SessionView } from "./bots-api";
 
-export type BotLiveEvent = { type: "bot"; bot: BotRow } | { type: "bot_session"; session: SessionView } | { type: "bot_request"; item: InboxItem };
+export type BotLiveEvent =
+  | { type: "bot"; bot: BotRow }
+  | { type: "bot_session"; session: SessionView }
+  | { type: "bot_request"; item: InboxItem }
+  /** A routine made, changed, run, skipped or parked; `deleted` once it's removed (§5.12). */
+  | { type: "bot_routine"; routine: ScheduledAsk | { id: string; bot: string; deleted: true } };
 
 const listeners = new Set<(ev: BotLiveEvent, owner: string) => void>();
 
