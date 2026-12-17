@@ -5299,8 +5299,11 @@ eab ls NAME`).
     project (`maker_reaches`, as with bindings). **Taking one off** stops its orders at once and, in
     the same write, revokes the unexpired certificates it got through the inventory
     (`affiliationChanged`, on the CRL and OCSP at once; certificates a device got with a binding
-    are left alone). A CA keeps at most 10,000 unrevoked certificates from CSRs and ACME ("The
-    CA's cap"), so a fleet past that needs a second CA.
+    are left alone). **A device keeps two certificates** through the inventory: issuing a third
+    revokes its oldest (`superseded`, in the same write and audit row), as EST's renewal does, so
+    a renewal and the one it renews overlap while the device moves. They count against the
+    inventory (at most 200,000 on a CA), not the CA's cap of 10,000 certificates from CSRs ("The
+    CA's cap"), so one CA serves the whole inventory and its fleet never stops its other signing.
   - **The order** names one `permanent-identifier` and nothing else, the device's identifier
     exactly as the device reports it (no assigner: `ABC/1.2.3` is refused; up to 64 printable
     characters). `hardware-module` isn't taken. Its authorization has one challenge,
@@ -5534,7 +5537,8 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   certificate it renews and revoked.
 - **The CA's cap.** A CA keeps at most 10,000 unrevoked certificates from CSRs (`…/sign`, ACME,
   EST) valid at once; revoked ones don't count, so renewals that revoke can't stop every team's
-  signing on the CA.
+  signing on the CA. Nor do those devices got through the CA's inventory: they count against it,
+  two a device (ACME's "The inventory").
 - **What isn't served.** `csrattrs` is a 404, which RFC 7030 §4.5.2 allows: roll asks for no
   attribute (it reads only the key and names). `serverkeygen` isn't served: a key roll made would
   cross the CDN in the clear, and few devices take one encrypted to a key of their own.
@@ -10216,9 +10220,13 @@ reads any key there alone.
   `trust` is who may log in as an identity: its `kind`, `issuer`, `audience`, `subject`, sorted
   `claims`, `keys` (SHA-256 of the keys it pins) and `allowed_ips`, shown to the approver.
   `bound` is a digest of what the definition holds beyond what's shown: a sync's whole target
-  (shown by host), a name or destination too long to show (shown shortened to 300 characters), a
-  backup's recipient key. Both are in the digest, so an approval for one identity's issuer or one
-  path of a host is for nothing else. The person opens a
+  (shown by host) and a backup's recipient key, as an HMAC-SHA256 under a key derived from the
+  deployment key for this one use (a target can hold a short webhook token, which a plain digest,
+  returned and stored, would let anyone check guesses against), and a name or destination too
+  long to show (shown shortened to 300 characters). Both are in the digest, so an approval for
+  one identity's issuer or one path of a host is for nothing else. A lasting request opened
+  before the deployment key was rotated names another digest, so the registration is refused as
+  if there were none, carrying the definition to ask again with. The person opens a
   **lasting** request with it as it is: `POST …/reveal-requests {"kind": "lasting", "lasting": …,
   reason}` (`roll secrets -e production reveal-requests open --lasting '<it>' --reason …`, or the
   dashboard). The approver sees what it is in roll's words (`what`: "a github sync pushes
@@ -10260,8 +10268,13 @@ reads any key there alone.
   asks, the copy stays where it lands (under that environment's approvers, and after it stops
   asking), so it's lasting access: `lasting: {registration: "promote", name: <from>, environment:
   <from>, paths: [folder], keys?, to: <to>}`, approved for exactly that promote and used by it,
-  once; a look approval doesn't pay for it. Its plan (`dry_run`) shows fingerprints only, so it
-  asks that the approval is there and uses none. Each such promote is listed in what reads the
+  once; a look approval doesn't pay for it. A value a promote copies is asked where it lives: one
+  that reaches the source through an import or its base from another environment that asks is
+  copied under the same rule, as if the promote were out of that environment (403 into an
+  environment that doesn't ask; otherwise an approval there, `environment: <where it lives>`,
+  `paths` its folders there, `keys` those of its keys the promote names, `name` still the
+  source). Each is asked before any is used. Its plan (`dry_run`) shows fingerprints only, so it
+  asks that the approvals are there and uses none. Each such promote is listed in what reads the
   environment as people (below) as what happened (`active: false`, its approval the request
   used). The deployment's operator token still promotes anywhere.
 - **Who waits:** a person, through their session (a member's, or an admin account's), or a token of

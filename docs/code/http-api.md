@@ -610,14 +610,19 @@ POST /v1/code/changes/{id}/update → Change     writers, people (403 `person_up
      branch moves there from the head the change had (a `push` event; a push meanwhile wins). 409 for a landed or closed
      change, a host's pull request or a branch of a repo a host keeps (update it there), one already on the default
      branch or with everything on it, no shared history or too far to find it, or a conflict (naming its files, at most
-     20: rebase on a machine; nothing changes); 422 for a merge in its line or more than 250 changesets to replay
+     20: rebase on a machine; nothing changes); 422 for a merge in its line or more than 250 changesets to replay; a push meanwhile is a 409 (it revises only from the head it rebased)
 PUT    /v1/code/changes/{id}/auto-land → Change     writers, people (403 `person_auto_land` for a bot, an agent's token or a
-     token with no person): GitHub's auto-merge, on a repo that lands directly. It lands as their landing as soon as nothing
-     holds it (the same blockers as Land, none bypassed; their turning it on vouches for an outsider's change, as their
-     Land would) and its checks have passed (every one finished, none failed or cancelled, the required ones satisfied),
-     tried whenever the change is told (a check, a review, a push) on the repo's owner and when the repo resumes there.
-     A conflict turns it off. 409 for a landed or closed change, a merge-queue repo (Land queues it there) or a host's pull
-     request (auto-merge on the host). `Change.auto_land: {by}` while on; `auto_land` events on the timeline
+     token with no person; a scoped token needs `deploy`, as Land does): GitHub's auto-merge, on a repo that lands directly.
+     It lands as their landing as soon as nothing holds it (every blocker of Land, none bypassed, an outsider's change's
+     `untrusted` too) and its checks have passed at its head: every one reported finished and none failed or cancelled,
+     and every one it must have (the repo's required, and each `roll.toml` declares at the default branch's head)
+     reported and satisfied; one not reported yet is waited for (a revision starts with none). Tried whenever the change
+     is told (a check reported or finished, a review, a push, a reopen) on the repo's owner, again after an attempt a
+     tell came during, and when the repo resumes there; it lands only the head it checked, claimed in one write while
+     it's open with auto-land on (a push, a close or Turn off meanwhile wins). Only while that person may write the repo
+     then: no longer, it goes off (`reason: "access"`); a conflict turns it off (`"conflict"`), and so does closing
+     (`"closed"`). 409 for a landed or closed change, a merge-queue repo (Land queues it there) or a host's pull request
+     (auto-merge on the host). `Change.auto_land: {by}` while on; `auto_land` events on the timeline
 DELETE /v1/code/changes/{id}/auto-land → Change  writers: off
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
      /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
