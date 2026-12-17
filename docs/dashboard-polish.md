@@ -3024,7 +3024,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `@me` link shows an empty list, not an error; `[![CI](badge)](link)` is one linked picture; a
   label with a `"` stays a plain chip.
 
-## The pull request page off its budget (#TAG)
+## The pull request page off its budget (#2978)
 
 - `errorText` (one line) lives in `lib/error-text.ts`: the bots' request answer took it from
   `components/bots/app-ui.tsx`, which brought all 9 KiB of that module onto the pull request page.
