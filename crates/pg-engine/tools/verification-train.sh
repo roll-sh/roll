@@ -52,6 +52,8 @@
 #                  cargos build at once: verify, verify-checked and clippy)
 #   TRAIN_THREADS  each test binary's threads (default heavy.sh's cap, else 6: two crate-test
 #                  lanes on 12 CPUs)
+#   TRAIN_CRASH_JOBS  the threads each crash stage runs its 30 seeds on (crash_random's CRASH_JOBS;
+#                  default 1: one seed after another). The stages wait on fsyncs, not on CPUs
 #   TRAIN_POOL     the test binaries tests and checked each run at once (default 1: one after
 #                  another, as cargo test does). More: the longest first (golden, parallel_scan,
 #                  ...), each with TRAIN_THREADS threads, so a lane has up to TRAIN_POOL x
@@ -251,6 +253,7 @@ lane3() {
 lane1() { want tests && crate_tests tests "$D/bins"; }
 SEEDS=$(seq -s, 1 30)
 lane4() {
+  [ -n "${TRAIN_CRASH_JOBS:-}" ] && export CRASH_JOBS="$TRAIN_CRASH_JOBS"
   if want crash; then
     CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random >"$D/crash.log" 2>&1; rc=$?
     st crash "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash.log" crash_random "$D/crash.fails")")"
@@ -270,11 +273,13 @@ lane4() {
 }
 lane5() {
   [ $POWER = 1 ] || return 0
+  [ -n "${TRAIN_CRASH_JOBS:-}" ] && export CRASH_JOBS="$TRAIN_CRASH_JOBS"
   CRASH_POWER=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power.log" 2>&1; rc=$?
   st crash-power "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power.log" crash-power "$D/crash-power.fails")")"
 }
 lane6() {
   [ $POWER = 1 ] || return 0
+  [ -n "${TRAIN_CRASH_JOBS:-}" ] && export CRASH_JOBS="$TRAIN_CRASH_JOBS"
   CRASH_POWER=1 CRASH_ASYNC=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power-async.log" 2>&1; rc=$?
   st crash-power-async "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power-async.log" crash-power-async "$D/crash-power-async.fails")")"
 }
