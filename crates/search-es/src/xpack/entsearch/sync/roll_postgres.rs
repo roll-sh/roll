@@ -148,14 +148,16 @@ pub trait RollPostgres: Send + Sync {
 /// `failed` (its last sync did), `pending` (nothing completed yet), `lagging` (no sync completed in
 /// twice its schedule's period and a minute), else `synced`.
 pub fn state_name(paused: bool, running: bool, synced_before: bool, failed: bool, last_synced: Option<i64>, every_ms: Option<i64>, now_ms: i64) -> &'static str {
-    match () {
-        _ if paused && !running => "paused",
-        _ if running && !synced_before => "copying",
-        _ if running => "syncing",
-        _ if failed => "failed",
-        _ if last_synced.is_none() => "pending",
-        _ if every_ms.is_some_and(|e| last_synced.unwrap_or(0) + 2 * e + 60_000 < now_ms) => "lagging",
-        _ => "synced",
+    if paused && !running {
+        "paused"
+    } else if running {
+        if synced_before { "syncing" } else { "copying" }
+    } else if failed {
+        "failed"
+    } else if let Some(at) = last_synced {
+        if every_ms.is_some_and(|e| at + 2 * e + 60_000 < now_ms) { "lagging" } else { "synced" }
+    } else {
+        "pending"
     }
 }
 
@@ -299,6 +301,18 @@ pub async fn sync(cluster: &crate::cluster::Cluster, cid: &str, values: &super::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_links_state_follows_its_syncs_and_its_schedule() {
+        let min = 60_000;
+        assert_eq!(state_name(false, true, false, false, None, Some(15 * min), 0), "copying");
+        assert_eq!(state_name(false, true, true, false, Some(0), Some(15 * min), 0), "syncing");
+        assert_eq!(state_name(true, false, true, false, Some(0), None, 0), "paused");
+        assert_eq!(state_name(false, false, true, true, Some(0), Some(15 * min), 0), "failed");
+        assert_eq!(state_name(false, false, false, false, None, Some(15 * min), 0), "pending");
+        assert_eq!(state_name(false, false, true, false, Some(0), Some(15 * min), 30 * min), "synced");
+        assert_eq!(state_name(false, false, true, false, Some(0), Some(15 * min), 32 * min), "lagging");
+    }
 
     #[test]
     fn a_link_reads_a_table_or_a_query_never_both() {
