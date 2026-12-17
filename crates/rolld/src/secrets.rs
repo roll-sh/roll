@@ -5003,7 +5003,7 @@ mod tests {
         let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
         let project = ws.create("", "shop", "", None).unwrap().id;
         ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Repo, "acme/api", 0.0, 0.0).unwrap();
-        let secrets = bare_secrets(dir.path(), ws.clone());
+        let secrets = bare_secrets(dir.path(), ws.clone(), None);
         as_operator(&secrets, "PUT", &format!("/v1/secrets/projects/{project}/environments/development/secrets/DB_URL"), json!({ "value": "postgres://dev" })).await;
         let code = super::ForCode::default();
         code.set(secrets.clone(), ws);
@@ -5037,8 +5037,17 @@ mod tests {
         assert!(!reads.iter().any(|(_, s)| s.contains("sbx_1")), "a refused copy read nothing: {reads:?}");
     }
 
-    /// roll secrets with no outside services, on `ws`, in `dir`: people are signed-in admins.
-    fn bare_secrets(dir: &std::path::Path, ws: Arc<roll_workspace::Workspace>) -> Arc<roll_secrets::Secrets> {
+    /// Every `usr_…` is an admin who can sign in.
+    struct Admins;
+
+    impl roll_secrets::People for Admins {
+        fn person(&self, user: &str) -> Result<Option<roll_secrets::Person>, String> {
+            Ok(user.starts_with("usr_").then_some(roll_secrets::Person { admin: true, code_owner: None }))
+        }
+    }
+
+    /// roll secrets with no outside services, on `ws`, in `dir`, knowing `people`.
+    fn bare_secrets(dir: &std::path::Path, ws: Arc<roll_workspace::Workspace>, people: Option<Arc<dyn roll_secrets::People>>) -> Arc<roll_secrets::Secrets> {
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("secrets.db")), "secrets").unwrap();
         let opts = roll_secrets::Options {
             keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
@@ -5050,7 +5059,7 @@ mod tests {
             web_url: None,
             deliver: None,
             grants: None,
-            people: None,
+            people,
             kms: None,
             sts: None,
             outside: None,
@@ -5089,7 +5098,7 @@ mod tests {
         let project = ws.create("", "shop", "", None).unwrap().id;
         ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Repo, "acme/api", 0.0, 0.0).unwrap();
         ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Search, "srch_logs", 0.0, 0.0).unwrap();
-        let secrets = bare_secrets(dir.path(), ws.clone());
+        let secrets = bare_secrets(dir.path(), ws.clone(), Some(Arc::new(Admins)));
         let production = format!("/v1/secrets/projects/{project}/environments/production");
         as_operator(&secrets, "PUT", &format!("{production}/secrets/DB_URL"), json!({ "value": "fake-production-url" })).await;
         as_operator(&secrets, "PUT", &format!("{production}/policy"), json!({ "protected": true, "approvals": 0, "reveal_approval": true })).await;
