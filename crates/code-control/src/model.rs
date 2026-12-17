@@ -509,6 +509,10 @@ pub struct PreviewEnvironment {
     /// `updating`, `failed` or `deleting`.
     pub state: String,
     pub services: Vec<PreviewServiceLink>,
+    /// The page the change is about, a path of the first service's (roll previews checked it;
+    /// still host text to whatever writes it somewhere): where the pull request's link lands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
     pub resources: Vec<PreviewResourceLink>,
     /// A month asleep, and an hour in use, in USD.
     pub sleeping_usd_month: f64,
@@ -719,6 +723,7 @@ impl PreviewHold {
     pub fn after(gone: &PreviewEnvironment) -> PreviewHold {
         let last = PreviewEnvironment {
             services: Vec::new(),
+            page: None,
             resources: Vec::new(),
             screenshot_url: None,
             diff_url: None,

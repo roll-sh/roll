@@ -236,6 +236,7 @@ impl CodeSource {
             }),
             github_pr: c.github_pr.map(|n| n as i64),
             owner_id: repo.owner_id.clone(),
+            description_page: crate::page::in_description(&c.body),
         }
     }
 
@@ -263,6 +264,7 @@ impl CodeSource {
                 slug: p.slug.clone(),
                 state: p.state.as_str().to_string(),
                 // What there is to open: a worker has no URL.
+                page: p.page.clone(),
                 services: p
                     .services
                     .iter()
@@ -986,22 +988,30 @@ impl PreviewBackend for Backend {
         let engine = self.engine.get().and_then(Weak::upgrade).ok_or_else(|| anyhow::anyhow!("previews aren't running"))?;
         let row = engine.store.row_by_change(&change.id)?.ok_or_else(|| anyhow::anyhow!("this change has no preview"))?;
         let id = row.id.clone();
-        let done = match action {
-            Redeploy => engine.refresh(&id).map(|_| "Redeploying the preview at its head.".to_string()),
-            Reset => engine.reset(&id, Vec::new()).map(|_| "Resetting the preview's data: its branches are made again from their parents.".to_string()),
-            Wake => engine.wake(&id).await.map(|_| "Waking the preview.".to_string()),
-            Sleep => engine.sleep(&id).await.map(|_| "The preview is asleep: its next visit wakes it.".to_string()),
-            Keep(hours) => engine.keep(&id, hours).map(|_| if hours == 0 { "The preview follows its rules' TTL again.".to_string() } else { format!("Keeping the preview {hours} more hours past its TTL.") }),
-        }
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        // Who asked, in the preview's activity.
-        let what = match action {
-            Redeploy => "a redeploy".to_string(),
-            Reset => "its data reset".to_string(),
-            Wake => "it woken".to_string(),
-            Sleep => "it asleep".to_string(),
-            Keep(h) => format!("it kept {h} hours"),
+        let (done, what) = match action {
+            Redeploy => (engine.refresh(&id).map(|_| "Redeploying the preview at its head.".to_string()), "a redeploy".to_string()),
+            Reset => (engine.reset(&id, Vec::new()).map(|_| "Resetting the preview's data: its branches are made again from their parents.".to_string()), "its data reset".to_string()),
+            Wake => (engine.wake(&id).await.map(|_| "Waking the preview.".to_string()), "it woken".to_string()),
+            Sleep => (engine.sleep(&id).await.map(|_| "The preview is asleep: its next visit wakes it.".to_string()), "it asleep".to_string()),
+            Keep(hours) => (
+                engine.keep(&id, hours).map(|_| if hours == 0 { "The preview follows its rules' TTL again.".to_string() } else { format!("Keeping the preview {hours} more hours past its TTL.") }),
+                format!("it kept {hours} hours"),
+            ),
+            // The page the change is about: the engine says it in the activity, with who said it.
+            Open(raw) => {
+                if raw.is_empty() {
+                    anyhow::bail!("say which page, outside code: `@roll preview open /checkout` (`/` for none)");
+                }
+                let p = engine.set_page(&id, &raw, by).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                return Ok(match (&p.page, p.services.iter().find(|s| !s.worker)) {
+                    (Some(page), Some(first)) => format!("This change is about `{page}`: its preview's link lands there ({}), and that page is taken first.", crate::page::at(&first.url, page)),
+                    (Some(page), None) => format!("This change is about `{page}`: its preview's link lands there once it has a service, and that page is taken first."),
+                    (None, _) => "This change is about no one page again: its preview's link lands on its first page.".to_string(),
+                });
+            }
         };
+        let done = done.map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Who asked, in the preview's activity.
         let _ = engine.store.log(&id, &format!("{by} asked for {what} from the pull request"));
         Ok(done)
     }

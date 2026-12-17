@@ -174,9 +174,10 @@ export function PreviewSheet({
               href={openUrl(p)}
               target="_blank"
               rel="noreferrer"
+              title={p.page ? `Opens ${p.page}, the page this change is about` : undefined}
               className="flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-2 text-[11px] text-muted inset-shadow-highlight hover:border-line-3 hover:text-fg"
             >
-              Open <ExternalLink className="size-3.5" />
+              Open {p.page && <span className="max-w-[160px] truncate font-mono text-subtle">{p.page}</span>} <ExternalLink className="size-3.5" />
             </a>
           )
         }

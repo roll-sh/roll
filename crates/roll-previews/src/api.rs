@@ -716,6 +716,9 @@ struct CreateBody {
     repo: String,
     branch: Option<String>,
     change: Option<String>,
+    /// The page it's about (`/checkout`; `/` for none): set on the preview made, or on the one
+    /// its branch or change already has. Left out: as it is.
+    page: Option<String>,
 }
 
 async fn create(
@@ -729,6 +732,10 @@ async fn create(
     let b: CreateBody = body(&b)?;
     if b.branch.is_some() == b.change.is_some() {
         return Err(Error::BadRequest("give one of branch or change".into()));
+    }
+    // Refused before anything is made: a preview isn't left behind by a page that isn't one.
+    if let Some(page) = &b.page {
+        crate::page::check(page).map_err(Error::BadRequest)?;
     }
     // roll-access decided a create by its project (the body's, or `X-Roll-Project`: a member's
     // role there, a token's rule): the preview is made in that one, never in another.
@@ -747,6 +754,10 @@ async fn create(
     }
     let by = who.map(|axum::Extension(u)| u.handle).unwrap_or_else(|| "operator".into());
     let (p, made) = e.create(&b.project, &b.repo, b.branch.as_deref(), b.change.as_deref(), &by).await?;
+    let p = match &b.page {
+        Some(page) => e.set_page(&p.id, page, &by).await?,
+        None => p,
+    };
     let status = if made { StatusCode::CREATED } else { StatusCode::OK };
     Ok((status, Json(p)).into_response())
 }

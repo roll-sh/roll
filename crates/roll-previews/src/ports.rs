@@ -422,6 +422,10 @@ pub struct ChangeInfo {
     /// Its repo's roll code owner (`own_…`): who may write to it (roll code's bar for a landing
     /// decision, as accepting regressions is).
     pub owner_id: String,
+    /// The page its description says it's about: the word of its `Preview:` line
+    /// ([`crate::page::in_description`]), as written (its author's text: not checked, and a
+    /// fork's counts only while its head may run).
+    pub description_page: Option<String>,
 }
 
 impl ChangeInfo {

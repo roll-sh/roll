@@ -2287,6 +2287,34 @@ impl Engine {
         Ok(())
     }
 
+    /// `by` says which page the change is about (`raw`: `/checkout`; `/` for none), someone who
+    /// may: a writer's `@roll preview open`, or `POST /v1/previews`' `page`. Refused
+    /// (`BadRequest`, saying why) when it isn't a page of the preview ([`crate::page::check`]).
+    /// The preview's link lands there from now on, its change is told (the comment's link), and
+    /// its screenshots are taken once more at this head with that page first.
+    pub async fn set_page(&self, id: &str, raw: &str, by: &str) -> Result<Preview> {
+        let page = crate::page::check(raw).map_err(Error::BadRequest)?;
+        let r = self.store.row(id)?;
+        if r.desired == Desired::Deleted {
+            return Err(Error::Conflict("the preview is being deleted".into()));
+        }
+        if self.store.page(id)?.0 != page {
+            self.store.set_page(id, page.as_deref())?;
+            self.store.log(id, &match &page {
+                Some(p) => format!("{by} said the page this change is about: {p}"),
+                None => format!("{by} said this change is about no one page: its first page again"),
+            })?;
+            // Taken once more at this head, that page first (a run its budget and state allow).
+            self.store.set_runtime_fact(id, PAGE_RETAKE, page.as_ref())?;
+            if page.is_some() && r.state == State::Ready && self.store.settings(&r.project_id)?.checks.screenshot && self.shot_due(&r).await {
+                self.shots_wanted.lock().insert(r.id.clone());
+                self.kick();
+            }
+            self.report(self.store.row(id)?).await;
+        }
+        self.store.preview(id)
+    }
+
     /// Keep the preview past its TTL for `hours` from now (at most [`KEEP_MAX_HOURS`]); `0` lets
     /// its rules decide again. A landed or closed change, or a deleted project, still ends it.
     pub fn keep(&self, id: &str, hours: u32) -> Result<Preview> {

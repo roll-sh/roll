@@ -637,6 +637,8 @@ pub struct FakeApps {
     /// Each service's last deploy asked for the feedback button.
     pub feedback: Mutex<HashMap<(String, String), bool>>,
     pub shots: Mutex<Vec<String>>,
+    /// The pages each screenshot run was asked for, in order, by preview.
+    pub asked_pages: Mutex<Vec<(String, Vec<String>)>>,
     /// The page states each screenshot was asked to reach, by name.
     pub states: Mutex<Vec<String>>,
     /// The flows each screenshot run was asked to replay, by preview.
@@ -918,6 +920,7 @@ impl Apps for FakeApps {
         let revs: Vec<String> = self.deployed.lock().iter().filter(|((p, _), _)| p == preview).map(|(_, r)| r.clone()).collect();
         let api = opts.openapi.as_ref().and_then(|_| revs.iter().find_map(|r| self.api.lock().get(r).cloned()));
         self.shots.lock().push(preview.to_string());
+        self.asked_pages.lock().push((preview.to_string(), opts.pages.clone()));
         if !opts.stories_first.is_empty() {
             self.stories_first.lock().push((preview.to_string(), opts.stories_first.clone()));
         }
@@ -1220,6 +1223,7 @@ pub fn change(id: &str, n: i64) -> ChangeInfo {
         verified_author: Some("carol".into()),
         host: Some("github".into()),
         author_from_host: false,
+        description_page: None,
         github_pr: Some(100 + n),
         owner_id: "own_acme".into(),
     }
