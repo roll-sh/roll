@@ -37,8 +37,13 @@ The rules are the same for every host. They are described in
   - **Landing rules stay the default branch's.** Its own checks and preview read `roll.toml` at
     its own head, as any change's do. The rules that hold a landing (`roll.toml`'s settings,
     `.roll/review.yaml`, CODEOWNERS) are read from the default branch's head and still shown on
-    it (its review's paths are everything since it left the default branch, so a stack's upper
-    change also counts the paths under it); they decide nothing here, because roll lands nothing.
+    it; they decide nothing here, because roll lands nothing.
+  - **What still counts from the default branch.** Only the change's `base` (the diff its page
+    shows) follows its base branch. Everything that decides or scans reads all it holds since it
+    left the default branch, as for any change: its review's paths and code owners, roll's
+    reviewer, its checks' path filters and the secrets scan. So a stack's upper change also
+    counts what's under it, and a release branch's own commits are never left unread because
+    the change is into that branch.
   - **When its base moves.** The host retargets it (by hand, or to the default branch when the
     branch under it merges and is deleted): the same change follows, its `base_branch` and base
     updated, with a `retargeted` line on its timeline, never a second change. Into the default
