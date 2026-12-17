@@ -11,7 +11,7 @@ import { ApiError, codeCall } from "./code-call";
 import { ROLL_API } from "./roll-api";
 import type { WorkPerson } from "./bots-api";
 import { streamSse } from "./sse";
-import type { ChangeQuery } from "./change-query";
+import type { ChangeQuery, WorkQuery } from "./change-query";
 
 // ── owners and names ──
 
@@ -2487,7 +2487,8 @@ export function createCodeApi(
     usage: (owner: string, month?: string) => call<Usage>("GET", `/v1/code/owners/${enc(owner)}/usage${qs({ month })}`),
 
     /** `state`: one or several, comma-separated (finished ones come newest first); `before`: numbered below it (the next page); `q`: the title holds it. */
-    work: (repo: string, q: { state?: WorkState | string; label?: string; before?: number; q?: string; limit?: number } = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
+    /** A page of a repo's issues, narrowed as `WorkQuery` says (`@me`: the caller; assignee `none`: nobody). */
+    work: (repo: string, q: { state?: WorkState | string; before?: number; limit?: number } & WorkQuery = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
     createWork: (repo: string, body: WorkInput) => call<WorkItem>("POST", `${rp(repo)}/work`, body),
     /** The highest-priority open item, leased to `agent`; null when there's nothing to do. */
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>
