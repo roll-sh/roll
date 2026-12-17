@@ -1688,6 +1688,68 @@ fn the_cluster_state_is_committed_in_one_place_behind_the_check() {
     assert!(matches!((check, save, publish), (Some(c), Some(s), Some(p)) if c < s && s < p), "Cluster::update checks the invariant, then saves, then publishes: {check:?} {save:?} {publish:?}");
 }
 
+/// A restriction that changed since the last check is the one the next check reads: the
+/// records are read once and kept (`named::Sources`), and a kept one must not outlive its record.
+#[tokio::test]
+async fn a_restriction_changed_since_the_last_check_is_the_one_the_next_check_reads() {
+    let c = Cluster::in_memory("inv-again").await;
+    let reader = |fields: &[&str]| {
+        let entries: Vec<String> = fields.iter().map(|f| format!(r#"{{"names":["ag-1"],"privileges":["read"],"query":{{"range":{{"{f}":{{"lte":5}}}}}}}}"#)).collect();
+        format!(r#"{{"indices":[{}]}}"#, entries.join(","))
+    };
+    set_up(&c, &[
+        ("PUT", "/ag-1", "{}"),
+        ("PUT", "/_security/role/agw", r#"{"indices":[{"names":["ag-1"],"privileges":["write","auto_configure"]},{"names":["ag-1"],"privileges":["read"],"query":{"term":{"owner":"a"}}}]}"#),
+        ("PUT", "/_security/user/agw", r#"{"password":"agw-password-1","roles":["agw"]}"#),
+        ("PUT", "/_security/role/agr", &reader(&["role_a"])),
+    ])
+    .await;
+    let (s, key) = call(&c, "POST", "/_security/api_key", r#"{"name":"ag-key","role_descriptors":{"k":{"indices":[{"names":["ag-1"],"privileges":["read"],"query":{"range":{"key_a":{"lte":5}}}}]}}}"#, None).await;
+    assert_eq!(s, 200, "{}", key.to_json());
+    let key = key.get("id").and_then(Value::as_str).unwrap().to_string();
+    let mut n = 0;
+    let mut write = |field: &str| {
+        n += 1;
+        (format!("/ag-1/_doc/{n}"), format!(r#"{{"{field}":"1"}}"#))
+    };
+    // The check has read every record once: a field nobody names is mapped.
+    let (uri, doc) = write("free_0");
+    assert_eq!(call(&c, "PUT", &uri, &doc, Some("agw")).await.0, 201);
+    for field in ["role_a", "key_a"] {
+        let (uri, doc) = write(field);
+        let r = call(&c, "PUT", &uri, &doc, Some("agw")).await;
+        assert!(refused(&r) && r.1.to_json().contains(field), "[{field}], named: {} {}", r.0, r.1.to_json());
+    }
+    // (what changes, the request, the field a restriction names now, the field none names any more)
+    let key_uri = format!("/_security/api_key/{key}");
+    let two = reader(&["role_b", "role_c"]);
+    let descriptor = |field: &str| format!(r#"{{"indices":[{{"names":["ag-1"],"privileges":["read"],"query":{{"range":{{"{field}":{{"lte":5}}}}}}}}]}}"#);
+    let steps: Vec<(&str, &str, &str, String, Option<&str>, Option<&str>)> = vec![
+        ("a role's query names another field", "PUT", "/_security/role/agr", reader(&["role_b"]), Some("role_b"), Some("role_a")),
+        ("a role gains an entry", "PUT", "/_security/role/agr", two, Some("role_c"), None),
+        ("a role loses an entry", "PUT", "/_security/role/agr", reader(&["role_b"]), Some("role_b"), Some("role_c")),
+        ("a key's descriptor names another field", "PUT", key_uri.as_str(), r#"{"role_descriptors":{"k":{"indices":[{"names":["ag-1"],"privileges":["read"],"query":{"range":{"key_b":{"lte":5}}}}]}}}"#.to_string(), Some("key_b"), Some("key_a")),
+        ("a key gains a descriptor", "PUT", key_uri.as_str(), format!(r#"{{"role_descriptors":{{"k":{},"k2":{}}}}}"#, descriptor("key_b"), descriptor("key_c")), Some("key_c"), None),
+        ("a key loses a descriptor", "PUT", key_uri.as_str(), format!(r#"{{"role_descriptors":{{"k":{}}}}}"#, descriptor("key_b")), Some("key_b"), Some("key_c")),
+        ("a role is made", "PUT", "/_security/role/agn", reader(&["role_n"]), Some("role_n"), None),
+        ("a role is deleted", "DELETE", "/_security/role/agn", String::new(), None, Some("role_n")),
+        ("a key is invalidated", "DELETE", "/_security/api_key", format!(r#"{{"ids":["{key}"]}}"#), None, Some("key_b")),
+    ];
+    for (what, method, uri, body, named, freed) in &steps {
+        set_up(&c, &[(*method, *uri, body.as_str())]).await;
+        if let Some(field) = named {
+            let (uri, doc) = write(*field);
+            let r = call(&c, "PUT", &uri, &doc, Some("agw")).await;
+            assert!(refused(&r) && r.1.to_json().contains(*field), "{what}: [{field}] is named now: {} {}", r.0, r.1.to_json());
+        }
+        if let Some(field) = freed {
+            let (uri, doc) = write(*field);
+            let r = call(&c, "PUT", &uri, &doc, Some("agw")).await;
+            assert_eq!(r.0, 201, "{what}: [{field}] is named by nothing now: {}", r.1.to_json());
+        }
+    }
+}
+
 /// A request's changes are its callers' in whatever task makes them: work a request hands to
 /// a task of its own goes through `rest::spawn_charged`, which carries the chain. A bare
 /// spawn is the cluster's own work (a job's loop, a node's maintenance), so each file that

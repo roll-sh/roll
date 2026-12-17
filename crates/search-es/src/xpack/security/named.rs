@@ -279,6 +279,8 @@ type Groups = Arc<BTreeMap<String, Arc<Group>>>;
 struct Patterns {
     list: Vec<(Vec<String>, Raw)>,
     numbers: std::collections::HashMap<(Vec<String>, bool), usize>,
+    /// Numbers whose list no source holds any more: emptied, and given to the next new list.
+    free: Vec<usize>,
 }
 
 /// Every [`Source`] of the cluster's roles and API keys, read once for each state of them:
@@ -296,7 +298,10 @@ pub struct Sources {
     /// The file roles': read again with every new state of a family.
     files: Arc<Group>,
     /// An index is asked once of each list of names, not once of each source. A list keeps
-    /// its number for as long as groups are carried over ([`Source::pattern`]).
+    /// its number for as long as a source holds it ([`Source::pattern`]): carried groups name
+    /// it by that. One no source holds any more is emptied when the sources are read, and
+    /// its number goes to the next new list, so there are never more lists than the records
+    /// hold now, whatever was put and deleted before.
     patterns: Arc<Patterns>,
     /// A record that couldn't be read through: every index's restrictions name every field.
     unread: Option<String>,
@@ -313,10 +318,6 @@ fn unchanged(was: &Value, is: &Value) -> bool {
     }
 }
 
-/// Past this many lists of names that no source holds any more, the next sources are read
-/// from nothing.
-const STALE_PATTERNS: usize = 4096;
-
 impl Sources {
     /// The sources of `st`, from the cluster's cache when the roles and keys are the ones it
     /// was read from.
@@ -332,9 +333,8 @@ impl Sources {
         if let Some(s) = kept.as_ref().filter(|s| s.families.iter().zip(&families).all(|(a, b)| same(a, b))) {
             return s.clone();
         }
-        // What the last sources read is carried over, unless too many of their lists of
-        // names are no longer held.
-        let before = kept.as_ref().filter(|s| s.patterns.list.len() <= s.all().count() + STALE_PATTERNS).cloned();
+        // What the last sources read is carried over.
+        let before = kept.clone();
         let mut patterns = before.as_ref().map(|s| s.patterns.clone()).unwrap_or_default();
         // A family's groups: the last ones when the family is the same; else each record's
         // own again when the record is equal to the one they were read from.
@@ -386,6 +386,23 @@ impl Sources {
             files.collect(role, &None, &mut patterns, 0);
         }
         let mut out = Sources { families, groups: [roles, keys, os], files: Arc::new(files), patterns, unread: None };
+        // The lists no source of these groups holds: emptied (an empty list reaches no index
+        // and costs nothing), and their numbers given to the next new lists. A carried group
+        // never names one: it is a group of these sources. Without this a list outlived its
+        // record: matched at every check and kept in memory, a role's or a key's every update
+        // leaving one more.
+        let mut held = vec![false; out.patterns.list.len()];
+        out.all().for_each(|s| held[s.pattern] = true);
+        if held.iter().zip(&out.patterns.list).any(|(held, (names, _))| !held && !names.is_empty()) {
+            let Patterns { list, numbers, free } = Arc::make_mut(&mut out.patterns);
+            for n in (0..list.len()).filter(|n| !held[*n]) {
+                let names = std::mem::take(&mut list[n].0);
+                if !names.is_empty() {
+                    numbers.remove(&(names, list[n].1 == Raw::Prefix));
+                    free.push(n);
+                }
+            }
+        }
         let unread = out.groups().find_map(|g| g.unread.clone());
         out.unread = unread;
         let out = Arc::new(out);
@@ -438,10 +455,14 @@ impl Group {
                     let pattern = match patterns.numbers.get(&named) {
                         Some(n) => *n,
                         None => {
-                            let Patterns { list, numbers } = Arc::make_mut(patterns);
-                            list.push((named.0.clone(), raw));
-                            numbers.insert(named, list.len() - 1);
-                            list.len() - 1
+                            let Patterns { list, numbers, free } = Arc::make_mut(patterns);
+                            let n = free.pop().unwrap_or_else(|| {
+                                list.push((Vec::new(), raw));
+                                list.len() - 1
+                            });
+                            list[n] = (named.0.clone(), raw);
+                            numbers.insert(named, n);
+                            n
                         }
                     };
                     self.sources.push(Source { pattern, query: query.clone(), named: Default::default(), key: key.clone() });
@@ -613,6 +634,19 @@ mod tests {
         assert_eq!(names, "a2,kh,kz");
         assert!(!s5.groups[1].contains_key(&k2) && !s5.groups[0].contains_key("r2") && same(&s4, &s5, 1, &k3) && same(&s4, &s5, 0, "r1"));
 
+        // A record that only grows or shrinks: an entry more at the end of a role's `indices`
+        // (an array), a descriptor more on a key (an object). Everything that was there
+        // compares equal; the record does not.
+        let grown = role("a2").replace("}]}", r#"},{"names":["i-1"],"privileges":["read"],"query":{"exists":{"field":"a3"}}}]}"#);
+        call(&c, "PUT", "/_security/role/r1", &grown).await;
+        assert_eq!(read(&c).1, "a2,a3,kh,kz", "a role with an entry more");
+        call(&c, "PUT", "/_security/role/r1", &role("a2")).await;
+        assert_eq!(read(&c).1, "a2,kh,kz", "and with it gone again");
+        call(&c, "PUT", &format!("/_security/api_key/{k1}"), &format!(r#"{{"role_descriptors":{{"d":{},"d2":{}}}}}"#, role("kz"), role("ky"))).await;
+        assert_eq!(read(&c).1, "a2,kh,ky,kz", "a key with a descriptor more");
+        call(&c, "PUT", &format!("/_security/api_key/{k1}"), &format!(r#"{{"role_descriptors":{{"d":{}}}}}"#, role("kz"))).await;
+        assert_eq!(read(&c).1, "a2,kh,kz", "and with it gone again");
+
         // Expiry is no change of a record: the clock is asked at every check, of the same sources.
         let k4 = id(&call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"k4","expiration":"1d","role_descriptors":{{"d":{}}}}}"#, role("kx"))).await);
         let (s6, names) = read(&c);
@@ -671,6 +705,67 @@ mod tests {
         let mut n = Named::default();
         n.add_json(&crate::json::parse(q.as_bytes()).unwrap().unwrap());
         n
+    }
+
+    /// The lists of names are as many as the records hold now, whatever was put and deleted
+    /// before: what a check matches an index's names against, and what the cache keeps in
+    /// memory, don't grow with a role's or a key's updates. (They did: a list outlived its
+    /// record, so 60 puts of one role left every later check 20 times slower.)
+    #[tokio::test]
+    async fn the_lists_of_names_are_as_many_as_the_records_hold() {
+        let c = Cluster::in_memory("named-flat").await;
+        async fn call(c: &Cluster, method: &str, uri: &str, body: &str) -> Value {
+            let r = crate::rest::handle(c, crate::rest::EsRequest::json(method, uri, body.to_string())).await;
+            assert!(r.status < 300, "{method} {uri}: {} {}", r.status, String::from_utf8_lossy(&r.body));
+            crate::json::parse(&r.body).ok().flatten().unwrap_or(Value::Null)
+        }
+        // A role or a descriptor of 50 names that no other record has, and that reach `i-1`.
+        let entry = |round: usize| {
+            let names: Vec<String> = (0..50).map(|n| format!(r#""x{round}-{n}-*""#)).chain([r#""i-*""#.to_string()]).collect();
+            format!(r#"{{"indices":[{{"names":[{}],"privileges":["read"],"query":{{"exists":{{"field":"f{round}"}}}}}}]}}"#, names.join(","))
+        };
+        call(&c, "PUT", "/i-1", "{}").await;
+        call(&c, "PUT", "/_security/role/steady", &entry(0)).await;
+        // What a check costs beside the sources themselves: the lists it matches the index's
+        // names against, and the names in them. And the numbers ever given out.
+        let measure = |c: &Cluster| {
+            let st = c.state();
+            let sources = Sources::of(c, &st);
+            let named: Vec<String> = reaching(c, &st, &st.metadata.indices["i-1"], &[]).names.into_keys().collect();
+            let lists = sources.patterns.list.iter().filter(|(names, _)| !names.is_empty()).count();
+            let names: usize = sources.patterns.list.iter().map(|(names, _)| names.len()).sum();
+            assert_eq!(sources.reached(&reach(&st, &st.metadata.indices["i-1"])).len(), sources.patterns.list.len(), "a check matches every numbered list");
+            (lists, names, sources.patterns.list.len(), named.join(","))
+        };
+        let (lists, names, numbers, named) = measure(&c);
+        assert_eq!((lists, names, named.as_str()), (1, 51, "f0"));
+
+        // One role put again and again with other names, a check between: one list more while it lives.
+        for round in 1..=40 {
+            call(&c, "PUT", "/_security/role/churn", &entry(round)).await;
+            let now = measure(&c);
+            assert_eq!((now.0, now.1, now.3.as_str()), (lists + 1, names + 51, format!("f0,f{round}").as_str()), "round {round}");
+            assert!(now.2 <= numbers + 2, "round {round}: numbers are given again, {} of them", now.2);
+        }
+        // The same through one API key's updates.
+        let key = call(&c, "POST", "/_security/api_key", &format!(r#"{{"name":"churn","role_descriptors":{{"d":{}}}}}"#, entry(100))).await;
+        let key = key.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        for round in 101..=140 {
+            call(&c, "PUT", &format!("/_security/api_key/{key}"), &format!(r#"{{"role_descriptors":{{"d":{}}}}}"#, entry(round))).await;
+            let now = measure(&c);
+            assert_eq!((now.0, now.1, now.3.as_str()), (lists + 2, names + 102, format!("f0,f{round},f40").as_str()), "round {round}");
+            assert!(now.2 <= numbers + 3, "round {round}: numbers are given again, {} of them", now.2);
+        }
+        // Deleted and invalidated: as before either was made.
+        call(&c, "DELETE", "/_security/role/churn", "").await;
+        call(&c, "DELETE", "/_security/api_key", &format!(r#"{{"ids":["{key}"]}}"#)).await;
+        let after = measure(&c);
+        assert_eq!((after.0, after.1, after.3.as_str()), (lists, names, "f0"), "after the role and the key are gone");
+        // A list that comes back takes a number again and is matched again.
+        call(&c, "PUT", "/_security/role/churn", &entry(7)).await;
+        let back = measure(&c);
+        assert_eq!((back.0, back.1, back.3.as_str()), (lists + 1, names + 51, "f0,f7"));
+        assert!(back.2 <= numbers + 3);
     }
 
     #[test]
