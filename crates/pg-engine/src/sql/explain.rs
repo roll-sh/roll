@@ -9887,7 +9887,7 @@ impl Builder<'_, '_> {
                     sn.disabled = !g.sort;
                     sn.key = Some(key);
                     if b.o.verbose {
-                        sn.output = c.node.output.clone();
+                        sn.output = b.above_arm(c);
                     }
                     sn.order = names;
                     sn.children.push(c.node.clone().child("Outer"));
@@ -11779,6 +11779,19 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// What a Sort over a set operation's arm returns, VERBOSE: the arm's own list, but a
+    /// converted arm's values as the nodes above its Subquery Scan name them, with their
+    /// conversions (`(("*SELECT* 1".e)::integer)`: the scan's own list hides them).
+    fn above_arm(&self, c: &Built) -> Vec<String> {
+        let converted = c.node.node_type == "Subquery Scan"
+            && c.node.title.starts_with("Subquery Scan on \"*SELECT* ")
+            && c.exported.len() == c.node.output.len();
+        match converted {
+            true => c.exported.iter().map(|k| self.pick(k, Cx::Output)).collect(),
+            false => c.node.output.clone(),
+        }
+    }
+
     /// A UNION under an ORDER BY: hashed then sorted, or (when cheaper) each arm sorted,
     /// merged and made unique (generate_union_paths).
     fn sorted_union(&mut self, input: &Arc<Plan>, keys: &[SortKey]) -> Built {
@@ -11808,6 +11821,9 @@ impl Builder<'_, '_> {
         };
         agg.title = "HashAggregate".into();
         agg.key = Some(addr(input));
+        if self.o.verbose {
+            agg.output = exported.iter().map(|k| self.pick(k, Cx::Output)).collect();
+        }
         let gkeys = exported.iter().map(|k| self.pick(k, Cx::Upper)).collect();
         agg.details.push(Detail::List("Group Key", gkeys));
         agg.details.push(Detail::HashAggInfo(0));
@@ -11911,7 +11927,7 @@ impl Builder<'_, '_> {
                 self.sort_costs(&mut sn, &c.node);
                 sn.key = c.node.key;
                 if self.o.verbose {
-                    sn.output = c.node.output.clone();
+                    sn.output = self.above_arm(c);
                 }
                 sn.order = alist.clone();
                 sn.children.push(c.node.clone().child("Outer"));

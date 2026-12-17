@@ -66,3 +66,5 @@ SELECT md5(string_agg(p::text, ',')), count(*) FROM (SELECT ROW(id % 50, n)::a36
 SELECT md5(string_agg(p::text, ',')), count(*) FROM (SELECT ROW(id % 50, n) AS p FROM a361t_a UNION SELECT ROW(id % 50, n) FROM a361t_b ORDER BY 1) s;
 SELECT md5(string_agg(n::text || e, ',')), count(*) FROM (SELECT n, e FROM a361t_a UNION SELECT n, id FROM a361t_b ORDER BY 1, 2) s;
 RESET enable_hashagg;
+-- (VERBOSE: the hashed form's list under the ORDER BY's Sort, a converted arm's value with its conversion.)
+EXPLAIN (VERBOSE, COSTS OFF) SELECT e, t FROM a361t_a UNION SELECT id, c FROM a361t_b ORDER BY 2, 1;
