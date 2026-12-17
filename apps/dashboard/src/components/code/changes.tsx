@@ -842,6 +842,18 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           Mark as draft
                         </button>
                       )}
+                      {/* GitHub's auto-merge, where Land lands at once (a queue's Land waits already). */}
+                      {writer && !queuePolicy && c.state === "open" && !c.github_pr && !c.origin && (
+                        <button
+                          onClick={() => run("auto-land", () => codeApi.autoLand(c.id, !c.auto_land))}
+                          disabled={busy !== null}
+                          aria-pressed={!!c.auto_land}
+                          title={c.auto_land ? `On (${c.auto_land.by}): it lands once nothing holds it and its checks pass` : "Land it once nothing holds it and its checks pass"}
+                          className={btn}
+                        >
+                          {busy === "auto-land" ? <span className="shimmer">Saving…</span> : c.auto_land ? "Turn off auto-land" : "Auto-land when ready"}
+                        </button>
+                      )}
                       {/* A writer's (the API refuses anyone else), asked first. */}
                       {writer && (
                         <button
@@ -855,6 +867,11 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         </button>
                       )}
                     </div>
+                    {c.auto_land && c.state === "open" && (
+                      <p className="text-[12px] text-muted">
+                        Auto-land is on (<span className="text-fg">{c.auto_land.by}</span>): it lands once nothing holds it and its checks pass.
+                      </p>
+                    )}
                     {queuePolicy && admin && canLand && (
                       <div>
                         {bypassing ? (
