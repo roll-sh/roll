@@ -235,8 +235,14 @@ async fn import(State(code): State<Arc<Code>>, caller: Caller, Path((owner, hand
     }
     let lvl = level_name(asked);
     let target = format!("{}/{name}", into.name);
+    // A bot with Full access reaches every repo of its owner within its person's rights already.
+    let title = if u.bot.full_access {
+        format!("Import {gh_full} as {target} for @{} (it has Full access)", u.bot.handle)
+    } else {
+        format!("Import {gh_full} as {target} and give @{} {lvl}", u.bot.handle)
+    };
     let payload = json!({
-        "title": format!("Import {gh_full} as {target} and give @{} {lvl}", u.bot.handle),
+        "title": title,
         "body": format!("@{} asks to import it with your GitHub sign-in, then work in it. Nothing happens unless you approve.", u.bot.handle),
         "options": [{ "id": "approve", "label": "Import", "primary": true }, { "id": "decline", "label": "Decline" }],
         "data": {
@@ -455,11 +461,17 @@ async fn import_now(code: &Arc<Code>, caller: &Caller, r: &RequestRow, data: &Va
     let asked = data["level"].as_str().and_then(level).unwrap_or(RepoPermission::Write);
     let lvl = level_name(asked.min(Code::permission_on(&u.as_person, &repo).unwrap_or(RepoPermission::Read)));
     let text = format!("Imported {} as {} ({lvl})", data["repo"].as_str().unwrap_or_default(), repo.full_name());
+    // Read now: an admin may have switched it since the card was opened.
+    let full = bot_by_id(code.db.sql(), &bot.id)?.is_some_and(|b| b.full_access);
     code.db.sql().write(|c| -> code_sql::Result<()> {
-        c.execute(
-            "INSERT INTO bot_access (bot_id, repo_id, level, granted_by, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (bot_id, repo_id) DO UPDATE SET level = excluded.level, granted_by = excluded.granted_by",
-            params![bot.id, repo.id, lvl, person, now()],
-        )?;
+        // A bot with Full access reaches it already; a row would come back if it's ever switched
+        // to a selection, so none is written.
+        if !full {
+            c.execute(
+                "INSERT INTO bot_access (bot_id, repo_id, level, granted_by, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (bot_id, repo_id) DO UPDATE SET level = excluded.level, granted_by = excluded.granted_by",
+                params![bot.id, repo.id, lvl, person, now()],
+            )?;
+        }
         let root = super::exchanges::chain_of(c, &u.turn.id)?.0;
         let acting = Acting { bot: bot.clone(), turn: u.turn.clone(), root };
         receipt(c, &acting, "repo.imported", &repo.id, &text, &json!({}))?;

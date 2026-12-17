@@ -22,7 +22,7 @@ type S = State<Arc<Code>>;
 const PAGE: i64 = 50;
 /// The most leads above a bot (its lead, that one's, …; §5.11).
 pub const REPORTS_DEPTH: usize = 8;
-/// Most repos one bot's access names.
+/// Most repos in an explicit selection. Full access has no such limit.
 const MAX_ACCESS: usize = 200;
 
 pub(crate) fn routes() -> Router<Arc<Code>> {
@@ -311,7 +311,7 @@ pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
     Ok(json!({
         "id": b.id, "owner": code.owner_name_of(&b.owner_id), "handle": b.handle, "display_name": b.display_name, "role": super::prompt::current_role(b),
         "avatar": avatar_json(&b.avatar), "visibility": b.visibility, "state": b.state, "estop": b.estop, "can_lead": b.can_lead,
-        "personal": b.personal(), "owner_user": b.owner_user.as_deref().map(|u| code.owner_name_of(u)),
+        "personal": b.personal(), "owner_user": b.owner_user.as_deref().map(|u| code.owner_name_of(u)), "access_mode": b.access_mode(),
         "provider": b.provider, "model": b.model, "effort": b.effort, "credential": b.credential, "endpoint_id": b.endpoint_id,
         "teammates": b.teammates, "home": home, "home_online": home_online, "allow": json_list(&b.allow), "fix_checks": b.fix_checks, "github_signin": b.github_signin,
         "budget": budget_json(&b.budget), "instructions_rev": rev, "busy": busy, "display": display,
@@ -986,7 +986,7 @@ fn allow_input(v: &Value) -> Result<String> {
 /// `BotAccess[]` as rows: each repo read by `caller` at no more than their own rights (403
 /// `beyond_your_rights`), and an org bot's only in its org.
 fn access_input(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Vec<(String, &'static str)>> {
-    let list = v.as_array().ok_or_else(|| bad("access is a list of {repo, level}"))?;
+    let list = v.as_array().ok_or_else(|| bad("access is {mode: \"full\"} or a list of {repo, level}"))?;
     if list.len() > MAX_ACCESS {
         return Err(bad(format!("access names at most {MAX_ACCESS} repos")));
     }
@@ -1009,34 +1009,60 @@ fn access_input(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Ve
     Ok(out)
 }
 
-fn access_json(code: &Code, caller: &Caller, bot_id: &str) -> Result<Vec<Value>> {
-    let rows: Vec<(String, String)> = code.db.sql().query(
-        "SELECT a.repo_id, a.level FROM bot_access a JOIN repos r ON r.id = a.repo_id WHERE a.bot_id = ? ORDER BY r.name",
-        [bot_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let mut access = Vec::new();
-    for (id, lvl) in rows {
-        // A bot sees only the intersection with its own turn's rights. A settings
-        // read by the person still gets the complete configured list.
-        let Some(mut permission) = level(&lvl) else { continue };
-        if let Some(me) = caller.bot() {
-            let Some(cap) = me.repos.get(&id) else { continue };
-            permission = permission.min(*cap);
-        }
-        if let Some(r) = code.db.repo_by_id(&id)? {
-            access.push(json!({ "repo": r.full_name(), "level": level_name(permission) }));
-        }
+fn access_json(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Vec<Value>> {
+    if let Some(me) = caller.bot().filter(|me| me.bot.id == bot.id) {
+        return me.access.json(code, None);
     }
-    Ok(access)
+    if !bot.full_access && Code::manages(caller, &bot.owner_id) {
+        return super::access::Access::selected(code, bot)?.json(code, None);
+    }
+    let mut access = code.bot_caller_with(bot.clone(), None, None)?.access.clone();
+    if caller.bot().is_none() {
+        access.limit_to(Some(caller));
+    }
+    access.json(code, caller.bot())
 }
 
-fn write_access(c: &code_sql::Conn<'_>, bot_id: &str, rows: &[(String, &'static str)], by: &str) -> code_sql::Result<()> {
-    c.execute("DELETE FROM bot_access WHERE bot_id = ?", [bot_id])?;
-    for (repo_id, lvl) in rows {
-        c.execute("INSERT INTO bot_access (bot_id, repo_id, level, granted_by, created_at) VALUES (?, ?, ?, ?, ?)", params![bot_id, repo_id, lvl, by, now()])?;
+enum AccessInput {
+    Full,
+    Selected(Vec<(String, &'static str)>),
+}
+
+impl AccessInput {
+    fn for_creation(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Self> {
+        if !v.is_null() {
+            return Self::parse(code, caller, o, v);
+        }
+        // The gate already checked that a person manages this owner. A bot can pass on
+        // only its current rights for this turn, never a rule covering future repositories.
+        let Some(me) = caller.bot() else { return Ok(Self::Full) };
+        let repos = me.access.repos(code)?;
+        if repos.len() > MAX_ACCESS {
+            return Err(bad(format!("Choose up to {MAX_ACCESS} repositories in access for the new bot, or pass [] for none.")));
+        }
+        Ok(Self::Selected(repos.into_iter().map(|r| (r.id, level_name(r.permission))).collect()))
     }
-    Ok(())
+
+    fn parse(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Self> {
+        if *v == json!({ "mode": "full" }) {
+            if !Code::manages(caller, &o.id) {
+                return Err(Error::Coded(403, "beyond_your_rights", "Only an admin can enable Full access.".into()));
+            }
+            return Ok(Self::Full);
+        }
+        Ok(Self::Selected(access_input(code, caller, o, v)?))
+    }
+
+    fn write(&self, c: &code_sql::Conn<'_>, bot_id: &str, by: &str) -> code_sql::Result<()> {
+        c.execute("UPDATE bots SET full_access = ?, updated_at = ? WHERE id = ?", params![matches!(self, Self::Full) as i64, now(), bot_id])?;
+        c.execute("DELETE FROM bot_access WHERE bot_id = ?", [bot_id])?;
+        if let Self::Selected(rows) = self {
+            for (repo_id, lvl) in rows {
+                c.execute("INSERT INTO bot_access (bot_id, repo_id, level, granted_by, created_at) VALUES (?, ?, ?, ?, ?)", params![bot_id, repo_id, lvl, by, now()])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn handle_taken(o: &Owner, handle: &str) -> Error {
@@ -1053,10 +1079,9 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
 
 /// A new bot's choices nobody said (§10.2's defaults, kept here once): its home the owner's first
 /// online machine with a provider (else a sandbox), that provider and its default model, its look
-/// from its handle, who sees it (an org's everyone, a person's own just them), and what it may
-/// touch: for a person, every repo of the owner's they reach at their own level; for a bot (§4.4),
-/// what it reaches itself within its person's rights.
-fn fill_defaults(code: &Code, caller: &Caller, o: &Owner, mut b: Value) -> Result<Value> {
+/// from its handle and who sees it (an org's everyone, a person's own just them).
+/// Repository defaults are in [`AccessInput::for_creation`].
+fn fill_defaults(code: &Code, o: &Owner, mut b: Value) -> Result<Value> {
     if !b.is_object() {
         return Err(bad("a bot is an object"));
     }
@@ -1092,18 +1117,6 @@ fn fill_defaults(code: &Code, caller: &Caller, o: &Owner, mut b: Value) -> Resul
     if b.get("visibility").is_none_or(Value::is_null) {
         b["visibility"] = json!(if o.kind == OwnerKind::User { "members" } else { "public" });
     }
-    if b.get("access").is_none_or(Value::is_null) {
-        let rows: Vec<Value> = match caller.bot() {
-            Some(me) => me.repos.iter().filter_map(|(id, p)| code.db.repo_by_id(id).ok().flatten().filter(|r| o.kind == OwnerKind::User || r.owner_id == o.id).map(|r| json!({ "repo": r.full_name(), "level": level_name(*p) }))).collect(),
-            None => code
-                .db
-                .repos(Some(&o.id))?
-                .into_iter()
-                .filter_map(|r| Code::permission_on(caller, &r).map(|p| json!({ "repo": r.full_name(), "level": level_name(p) })))
-                .collect(),
-        };
-        b["access"] = json!(rows);
-    }
     Ok(b)
 }
 
@@ -1120,7 +1133,7 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
     if let Some(a) = &acting {
         super::manage::check_create_input(a, &b)?;
     }
-    let b = fill_defaults(&code, &caller, &o, b)?;
+    let b = fill_defaults(&code, &o, b)?;
     let handle = b["handle"].as_str().unwrap_or_default().trim().to_string();
     check_handle(&code, &o, &handle)?;
     let display_name = one_line(b.get("display_name"), "display_name", 64)?.filter(|d| !d.is_empty()).unwrap_or_else(|| name_from_handle(&handle));
@@ -1138,7 +1151,7 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
     check_model(providers.as_deref(), &provider, model.as_deref())?;
     let instructions = instructions_input(b.get("instructions"))?;
     let avatar = avatar_input(b.get("avatar"))?.unwrap_or_else(|| json!({ "kind": "generated" }).to_string());
-    let access = access_input(&code, &caller, &o, b.get("access").unwrap_or(&json!([])))?;
+    let access = AccessInput::for_creation(&code, &caller, &o, &b["access"])?;
     let budget = budget_input("{}", b.get("budget"))?;
     let owner_user = (o.kind == OwnerKind::User).then(|| o.id.clone());
     let actor = code.bot_actor(&caller);
@@ -1168,8 +1181,12 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
             ],
         )?;
         c.execute("INSERT INTO bot_instructions (bot_id, rev, text, edited_by, created_at) VALUES (?, 1, ?, ?, ?)", params![id, instructions, actor, t])?;
-        write_access(c, &id, &access, &actor)?;
-        audit(c, &o.id, Some(&id), &actor, "created", &json!({ "handle": handle, "repos": access.len() }))?;
+        access.write(c, &id, &actor)?;
+        let detail = match &access {
+            AccessInput::Full => json!({ "handle": handle, "mode": "full" }),
+            AccessInput::Selected(rows) => json!({ "handle": handle, "mode": "selected", "repos": rows.len() }),
+        };
+        audit(c, &o.id, Some(&id), &actor, "created", &detail)?;
         Ok(())
     })?;
     let bot = super::bot_by_id(code.db.sql(), &id)?.ok_or_else(|| Error::NotFound(format!("bot {id}")))?;
@@ -1427,10 +1444,21 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
     Ok(())
 }
 
-async fn access(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Vec<Value>>> {
+#[derive(Deserialize)]
+struct AccessQuery {
+    view: Option<String>,
+}
+
+async fn access(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Q(q): Q<AccessQuery>) -> Result<Json<Value>> {
     let o = member_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
-    Ok(Json(access_json(&code, &caller, &b.id)?))
+    let repos = access_json(&code, &caller, &b)?;
+    if q.view.as_deref() == Some("settings") {
+        let manage = Code::manages(&caller, &o.id);
+        let available = if manage && !b.full_access { super::settings::repo_options(&code, &caller, &o)? } else { Vec::new() };
+        return Ok(Json(json!({ "mode": b.access_mode(), "manage": manage, "repos": repos, "available": available, "selection_limit": MAX_ACCESS })));
+    }
+    Ok(Json(Value::Array(repos)))
 }
 
 pub(crate) async fn set_access(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(v): Body) -> Result<(StatusCode, Json<Value>)> {
@@ -1447,15 +1475,19 @@ pub(crate) async fn set_access(State(code): S, caller: Caller, Path((owner, hand
     }
     let o = admin_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
-    let rows = access_input(&code, &caller, &o, &v)?;
+    let access = AccessInput::parse(&code, &caller, &o, &v)?;
     let actor = code.bot_actor(&caller);
     code.db.sql().write(|c| {
-        write_access(c, &b.id, &rows, &actor)?;
-        c.execute("UPDATE bots SET updated_at = ? WHERE id = ?", params![now(), b.id])?;
-        audit(c, &o.id, Some(&b.id), &actor, "access", &json!({ "repos": rows.iter().map(|(r, l)| json!({ "repo": r, "level": l })).collect::<Vec<_>>() }))?;
+        access.write(c, &b.id, &actor)?;
+        let detail = match &access {
+            AccessInput::Full => json!({ "mode": "full" }),
+            AccessInput::Selected(rows) => json!({ "mode": "selected", "repos": rows.iter().map(|(r, l)| json!({ "repo": r, "level": l })).collect::<Vec<_>>() }),
+        };
+        audit(c, &o.id, Some(&b.id), &actor, "access", &detail)?;
         Ok::<_, Error>(())
     })?;
-    Ok((StatusCode::OK, Json(json!(access_json(&code, &caller, &b.id)?))))
+    let saved = super::bot_by_id(code.db.sql(), &b.id)?.ok_or_else(|| Error::NotFound(format!("bot {handle}")))?;
+    Ok((StatusCode::OK, Json(Value::Array(access_json(&code, &caller, &saved)?))))
 }
 
 #[derive(Deserialize)]

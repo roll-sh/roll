@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { comment, review, thread, user } from "@/test/fixtures";
 import { Markdown } from "./markdown";
+import { apiUrl } from "@/lib/roll-api";
 import { DraftCard, LineComposer, ReviewTimeline } from "./review";
 import { ThreadCard } from "./thread";
 
@@ -142,6 +143,18 @@ describe("Markdown in the dashboard: links", () => {
       ["https://auto.dev/x", "https://auto.dev/x", "_blank"],
     ]);
     for (const a of root.querySelectorAll("a")) expect(a).toHaveAttribute("rel", "noreferrer nofollow");
+  });
+
+  it("shows roll's own pictures and leaves any other image a link", () => {
+    const mine = apiUrl("/v1/code/repos/acme/web/attachments/att_1x");
+    const root = render(<Markdown source={`![shot](${mine}) ![tracker](https://evil.dev/p.png) ![odd](${mine}?x=1)`} />).container;
+    const imgs = [...root.querySelectorAll("img")];
+    expect(imgs.map((i) => [i.getAttribute("src"), i.getAttribute("alt")])).toEqual([[mine, "shot"]]);
+    expect([...root.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+      ["", mine],
+      ["tracker", "https://evil.dev/p.png"],
+      ["odd", `${mine}?x=1`],
+    ]);
   });
 });
 

@@ -145,6 +145,7 @@ CREATE TABLE bots (
   teammates     TEXT NOT NULL DEFAULT 'ask_owner', -- personal bots: owner_plan | ask_owner | asker_plan
   home          TEXT NOT NULL,               -- {"kind":"machine","id":"…"} | {"kind":"sandbox","size":"…"} | {"kind":"role","role":"…"}
   owner_user    TEXT,                        -- the person, for a personal bot; NULL for an org bot
+  full_access   INTEGER NOT NULL DEFAULT 0,   -- set at creation or by an admin. Existing selections stay intact.
   allow         TEXT NOT NULL DEFAULT '[]',  -- bots and apps whose text may start its turns
   fix_checks    INTEGER NOT NULL DEFAULT 1,
   github_signin INTEGER NOT NULL DEFAULT 1,   -- it may use its person's GitHub sign-in (§4.5)
@@ -155,7 +156,7 @@ CREATE TABLE bots (
   UNIQUE (owner_id, handle_lower)
 );
 
--- What a bot may do per repo, at most. Absent = none. Checked with the person's rights (§4).
+-- Per-repository limits in selected mode. An empty selection grants nothing (§4).
 CREATE TABLE bot_access (
   bot_id   TEXT NOT NULL,
   repo_id  TEXT NOT NULL,
@@ -663,10 +664,11 @@ pub struct BotCaller {
 }
 ```
 
-`Code::repo_permission` (`service.rs:157`) gets a first branch for a bot caller. It returns the
-least of these, read now:
+`Code::permission_on` checks the bot caller's current rights, using the least of these on each request.
 
-1. `bot_access.level` for the repo (absent: none),
+1. the bot's mode. **Full access** covers its owner's current and future repositories up to
+   write. A personal bot also follows its person's orgs. **Selected repositories** uses
+   `bot_access.level` for that repo, with no grant for an absent repo,
 2. the principal's permission on the repo (`repo_permission` as that person, with their orgs
    from `orgs_of`),
 3. for a personal bot, its person's permission on the repo,
@@ -831,7 +833,9 @@ sign-in; `403 not_your_signin`):
 3. The bot gets `bot_access` on the new repo at the least of what it asked (`write` by default)
    and the person's permission there (a bot never administers). **Decision:** the card's yes is
    the yes §4.4 asks for a change of access, so one card carries both, and the level can't exceed
-   the person's own (`granted_by` is the person).
+   the person's own (`granted_by` is the person). A bot with Full access reaches it already, within
+   the person's rights: no row is written (the card says so), so switching it to a selection later
+   doesn't bring an import back.
 4. A receipt on the turn (`bot_actions`, kind `repo.imported`, not undoable: delete the repo or
    change the bot's access) and an audit row naming the bot (`actor`) and the person
    (`detail.person`).
@@ -871,14 +875,14 @@ Each flow names existing functions with their file, and new ones as **new**.
    - home: one of my online machines, or "a private sandbox",
    - provider and model, from that home's `ProviderInfo.models` (`crates/agent-proto/src/lib.rs:1645-1829`),
    - instructions,
-   - repos and levels.
+   - Full access, on by default. The maker can turn it off to start with no repositories.
 2. `POST /v1/code/agents/{owner}/bots` (**new**) checks, in one `db.write`:
    - the caller `manages` the owner,
    - the handle is free (`UNIQUE (owner_id, handle_lower)`),
    - the handle isn't a reserved owner name (`names.rs`) and isn't the name of a person with
      access to the owner's repos.
 
-   It inserts `bots`, `bot_instructions` rev 1, `bot_access`, the bot's automation (§12) and
+   It inserts `bots`, `bot_instructions` rev 1, any selected `bot_access` rows, the bot's automation (§12) and
    `bot_audit created`.
 3. For a sandbox home, it sends `sandbox.create` through the existing sandbox path
    (docs/code/agents.md, "Sandboxes") for the owner, sized `small`. That happens after the write
@@ -979,7 +983,7 @@ its asker's (§7.1), so it never quotes an outsider's text or a fork's output th
    - Bo has write access,
    - Ana (the bot's person) has write access to `acme/web`,
    - `acme`'s `personal_bots` is on,
-   - @rev's `bot_access` includes `acme/web`.
+   - @rev has Full access or its selection includes `acme/web`.
 2. @rev's `teammates` is `ask_owner`. The ack row says "@rev · asking @ana". A `credential`
    request goes to Ana with "Run on mine", "Run on Bo's plan" (only if Bo has set up a plan for bots)
    and "Decline", with a 4-hour deadline that expires the request.
@@ -1861,9 +1865,17 @@ Only active, attended turns for the same person in the same open chat qualify. A
 a relay, a routine, a teammate and a goal never inherit that flag. Steering requires the same
 source of authority. The dashboard's unchanged original Manager starter adapts to this role
 both in the bot's profile and in the prompt. Custom instructions and archived revisions stay
-as written. In **Access**, an admin can choose **Match my repo access** to apply their current
-levels to the listed repositories in one confirmed change. The bot keeps its other grants.
-Custom instructions remain the person's.
+as written.
+
+**Repository access in chat.** `get_bot_access` shows what this turn can reach. An empty list
+can mean the person lacks access. Public visibility alone allows reading, never writing.
+When a selection blocks work, the bot can link its admin to **… → Repository access**.
+The same controls are in the profile's **Access** group. **Full access** follows current
+permissions on every request (§4.1). Turning it off keeps today's levels as a selection.
+Above the 200-repository selection limit, the admin must confirm starting with none.
+**Off**, **Read** and **Write** then change one repo at a time. Older bots retain their
+selections, including empty lists. Opening the sheet reads the current permissions again.
+If an edit would also reduce other grants after a role change, the admin confirms it first.
 
 When leading a goal or acting outside that chat, `refuse_lead_code` enforces planning only.
 - A lead's session gets no repo checkout, no project with a clone, and no `rlg_` grant.
@@ -2025,8 +2037,8 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `PATCH …/bots/{handle}/memory/{id}` | admin, in their session | `{text}` → `MemoryEntry` | 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `POST …/bots/{handle}/memory/{id}/confirm` | admin, in their session | `{owner_wide?}` → `MemoryEntry` | 400, 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `DELETE …/bots/{handle}/memory/{id}` | admin, person | → 204 | 404 | ADMIN |
-| `GET …/bots/{handle}/access` | member | → `BotAccess[]` | 404 | R |
-| `PUT …/bots/{handle}/access` | admin, person | `BotAccess[]` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access) | ADMIN |
+| `GET …/bots/{handle}/access` | member | → `BotAccess[]`, or `BotAccessSettings` with `?view=settings` | 404 | R |
+| `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access) | ADMIN |
 | `GET …/bots/{handle}/usage?month=2026-12` | member | → `BotUsage` | 404 | R |
 | `GET …/bots/{handle}/audit?before=` | admin, person | → `AuditEntry[]` (50 a page) | 404 | ADMIN |
 | `POST …/bots/{handle}/pause`, `/resume` | admin, person | → `Bot` | | ADMIN |
@@ -2858,7 +2870,7 @@ below Projects; the phone's drawer has it too)
   until it's turned back on." **Turn back on** · "Nothing is set up to run it yet." **Set up a
   computer** · "Its computer, studio, is offline." **Change** · "Claude isn't signed in on
   studio." · on hold: the reason, counting down. A bot that can run says nothing there.
-- **…** (`pop`): Profile, Start fresh (a marker: the next turn starts a new provider
+- **…** (`pop`): Profile, Repository access, Start fresh (a marker: the next turn starts a new provider
   conversation; the transcript keeps everything above a quiet "Started fresh" line), Work, Pause
   or Resume, Open full view (in the panel), then Delete.
 - **The profile** slides one sheet in from the right (240 ms, the drawer curve; over the chat in
@@ -2875,8 +2887,9 @@ below Projects; the phone's drawer has it too)
   owner's managers or nobody; a manager's team as heads with Remove, and Add a bot), **Activity**
   (the audit log), **Advanced** (budget, who sees it, teammates,
   Manager, emergency stop, delete). `?settings=<group>` on the expanded address opens it there
-  (a turn held on its budget links to Advanced). Machinery shows only when it's the person's
-  problem.
+  (a turn held on its budget links to Advanced). `?settings=access` opens just the repository
+  controls. A link to the current bot's access in a reply opens that sheet in place.
+  Machinery shows only when it's the person's problem.
 - The same components as the expanded page, never a second chat or session view.
 - **Needs you** opens it on the requests (the same list as `/dashboard/bots/inbox`); an asking row
   opens straight to its card. Answering anywhere (the panel, a session, a pull request) takes the
@@ -2934,15 +2947,17 @@ over Home)
     directly in chat and leads other bots on bigger goals (`lib/bot-templates.ts`),
   - **Reports to**, only when the role isn't Manager and the owner has managers: a row of chips,
     Nobody (the default) and each manager with its head,
+  - **Full access** starts on for every role. Turn it off to choose repositories after creation,
   - **Create** (Enter).
   "in rollhq ▾" beside the handle only when the person can make a bot in more than one place; it
   starts on the owner of the page the viewer is on, else the org the sidebar is on.
 - Everything else is defaulted (`lib/bot-defaults.ts`, pure): the owner's first online computer
   with a signed-in provider, else any online computer, else a sandbox; that provider's default
   model at medium effort (a preset's own effort when it has one); who pays: Inherit; who sees
-  it: everyone for an org's bot, its members for a member's own bot; access: every repo of the
-  owner's the maker can reach, at the maker's own level (a Reviewer reads). A bot never acts past
-  its asker's rights and its changes wait for a person, so this widens nothing.
+  it: everyone for an org's bot, its members for a member's own bot. **Create** reads current
+  home and model choices and sends the chosen access mode. A failed read
+  leaves the form open with the draft intact for a retry. A bot never acts past its asker's
+  rights and its changes wait for a person.
 - Create closes the dialog, the row arrives in the sidebar, and the panel opens on the new bot
   (from a bot's full view, the new bot's full view), which greets. A bot nothing can run yet is still made: its panel says the one thing to do.
   No second screen, no test chat.
@@ -3121,11 +3136,18 @@ export type AvatarColor = "blue" | "sky" | "teal" | "green" | "lime" | "yellow" 
 
 export interface BotBudget { monthly_usd: number | null; session_usd: number | null; turn_minutes: number; goal_children: number }
 export interface BotAccess { repo: string; level: "read" | "write" } // repo: "owner/name"
+export type BotAccessInput = { mode: "full" } | BotAccess[];
+export interface BotAccessSettings {
+  mode: "full" | "selected"; manage: boolean; repos: BotAccess[];
+  available: BotAccess[]; // choices for an admin editing a selection
+  selection_limit: number;
+}
 
 export interface Bot {
   id: string; owner: string; handle: string; display_name: string; role: string; avatar: Avatar;
   visibility: "public" | "members"; state: "active" | "paused" | "stopped"; estop: boolean;
   can_lead: boolean; personal: boolean; owner_user: string | null;
+  access_mode: "full" | "selected";
   provider: string; model: string | null; effort: string | null;
   credential: BotCredential; endpoint_id: string | null; teammates: Teammates;
   home: Home; home_online: boolean; allow: string[]; fix_checks: boolean; budget: BotBudget;
@@ -3161,7 +3183,7 @@ export interface BotCreate {
   handle: string; display_name: string; role?: string; visibility?: "public" | "members";
   can_lead?: boolean; provider: string; model?: string | null; effort?: string | null;
   credential?: BotCredential; endpoint_id?: string | null; teammates?: Teammates;
-  home: HomeInput; instructions: string; access: BotAccess[]; budget?: Partial<BotBudget>;
+  home: HomeInput; instructions: string; access?: BotAccessInput; budget?: Partial<BotBudget>;
   reports_to?: string | null;
 }
 export interface BotPatch {
@@ -3419,8 +3441,8 @@ tests are in `roll-cli/tests/code.rs` and its rows are in the coverage map.
 | Command | Does |
 | --- | --- |
 | `roll code bot list [--owner acme]` | the owner's bots, with display states |
-| `roll code bot create rev --owner acme --home sandbox --model claude-opus-5-5 --instructions FILE --repo acme/web=write` | `POST …/bots` |
-| `roll code bot show rev` · `edit rev --role "…"` · `delete rev` | |
+| `roll code bot create acme/rev --home sandbox --instructions-file FILE` | Full access by default. Use `--repo acme/web:read` to select or `--no-repos` to start empty. |
+| `roll code bot show acme/rev` · `edit acme/rev --full-access` · `delete acme/rev` | Edit also takes repeated `--repo` or `--no-repos`. |
 | `roll code bot instructions rev [--edit]` | prints, or opens `$EDITOR` and puts a new revision |
 | `roll code bot memory rev [--repo acme/web]` · `memory rev rm bmm_…` | |
 | `roll code bot ask rev "fix the flake" [--change 214 \| --work 12]` | opens or follows a session; streams its states until the turn ends |

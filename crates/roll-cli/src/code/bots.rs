@@ -32,9 +32,12 @@ pub enum BotCmd {
         /// Where it runs: `sandbox`, `sandbox:<small|medium|large>` or `machine:<id>`.
         #[arg(long, default_value = "sandbox")]
         home: String,
-        /// A repo it may work in, `owner/repo` (write) or `owner/repo:read`. Repeat.
+        /// Limit access to `owner/repo` (write) or `owner/repo:read`. Repeat. Defaults to Full access.
         #[arg(long = "repo")]
         repos: Vec<String>,
+        /// Start with no repositories.
+        #[arg(long, conflicts_with = "repos")]
+        no_repos: bool,
         /// Its instructions.
         #[arg(long, conflicts_with = "instructions_file")]
         instructions: Option<String>,
@@ -70,6 +73,12 @@ pub enum BotCmd {
         home: Option<String>,
         #[arg(long = "repo")]
         repos: Vec<String>,
+        /// Follow current and future repositories within each asker's permissions.
+        #[arg(long, conflicts_with_all = ["repos", "no_repos"])]
+        full_access: bool,
+        /// Remove access to all repositories.
+        #[arg(long, conflicts_with = "repos")]
+        no_repos: bool,
         /// A bot that may summon it (`owner/handle`). Repeat; replaces the list.
         #[arg(long = "allow")]
         allow: Vec<String>,
@@ -344,7 +353,11 @@ fn show(b: &Value, access: &Value) {
         println!("  personal bot of {}", s(&b["owner_user"]));
     }
     let repos: Vec<String> = access.as_array().into_iter().flatten().map(|a| format!("{} ({})", s(&a["repo"]), s(&a["level"]))).collect();
-    println!("  access   {}", if repos.is_empty() { "none yet: roll code bot edit --repo owner/repo".into() } else { repos.join(", ") });
+    let mode = if b["access_mode"] == "full" { "Full access" } else { "Selected repositories" };
+    println!("  access   {mode} ({})", repos.len());
+    for repo in repos {
+        println!("           {repo}");
+    }
     let allow: Vec<String> = b["allow"].as_array().into_iter().flatten().map(s).collect();
     if !allow.is_empty() {
         println!("  allow    {}", allow.join(", "));
@@ -424,7 +437,7 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
             }
             bots.iter().for_each(line);
         }
-        BotCmd::Create { bot, name, role, provider, model, home: at, repos, instructions, instructions_file, members_only } => {
+        BotCmd::Create { bot, name, role, provider, model, home: at, repos, no_repos, instructions, instructions_file, members_only } => {
             let (owner, handle) = split(&bot)?;
             let instructions = match (instructions, instructions_file) {
                 (Some(t), _) => t,
@@ -437,9 +450,12 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
                 (None, None) => String::new(),
             };
             let mut b = json!({
-                "handle": handle, "provider": provider, "home": home(&at)?, "instructions": instructions, "access": access(&repos),
+                "handle": handle, "provider": provider, "home": home(&at)?, "instructions": instructions,
                 "visibility": if members_only { "members" } else { "public" },
             });
+            if no_repos || !repos.is_empty() {
+                b["access"] = access(&repos);
+            }
             for (k, v) in [("display_name", name), ("role", role), ("model", model)] {
                 if let Some(v) = v {
                     b[k] = v.into();
@@ -460,7 +476,7 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
             }
             show(&b, &a);
         }
-        BotCmd::Edit { bot, handle, name, role, provider, model, home: at, repos, allow, public, members_only } => {
+        BotCmd::Edit { bot, handle, name, role, provider, model, home: at, repos, full_access, no_repos, allow, public, members_only } => {
             let p = path(&bot)?;
             let mut b = Map::new();
             for (k, v) in [("handle", handle), ("display_name", name), ("role", role), ("provider", provider), ("model", model)] {
@@ -477,16 +493,21 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
             if public || members_only {
                 b.insert("visibility".into(), if public { "public" } else { "members" }.into());
             }
-            if b.is_empty() && repos.is_empty() {
-                bail!("nothing to change: pass --handle, --name, --role, --provider, --model, --home, --repo, --allow, --public or --members-only");
+            let change_access = full_access || no_repos || !repos.is_empty();
+            if b.is_empty() && !change_access {
+                bail!("nothing to change: pass --handle, --name, --role, --provider, --model, --home, --full-access, --no-repos, --repo, --allow, --public or --members-only");
             }
             let mut v = if b.is_empty() { c.get(&p).await? } else { c.patch(&p, Value::Object(b)).await? };
             // A new handle moves the bot's path.
             let p = format!("{}/{}", p.rsplit_once('/').map_or(p.as_str(), |(base, _)| base), enc(&s(&v["handle"])));
-            let a = if repos.is_empty() { c.get(&format!("{p}/access")).await? } else { c.call(Method::PUT, &format!("{p}/access"), Some(access(&repos))).await? };
-            if !repos.is_empty() {
+            let a = if change_access {
+                let body = if full_access { json!({ "mode": "full" }) } else { access(&repos) };
+                let saved = c.call(Method::PUT, &format!("{p}/access"), Some(body)).await?;
                 v = c.get(&p).await?;
-            }
+                saved
+            } else {
+                c.get(&format!("{p}/access")).await?
+            };
             if json_out {
                 return pretty(&json!({ "bot": v, "access": a }));
             }

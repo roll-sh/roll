@@ -1481,6 +1481,7 @@ async fn bot_tools_map_onto_their_routes() {
     a.code.db.sql().execute("DELETE FROM mcp_flow_marks", ()).unwrap();
     // Making and changing bots and routines are their routes.
     let made = person.tool("make_bot", json!({ "owner": "ada", "handle": "scribe", "role": "Writes the docs" })).await;
+    assert_eq!(made["access_mode"], "full");
     assert_eq!((made["handle"].as_str(), made["role"].as_str()), (Some("scribe"), Some("Writes the docs")), "{made}");
     let changed = person.tool("change_bot", json!({ "owner": "ada", "bot": "scribe", "display_name": "Docs" })).await;
     assert_eq!(changed["display_name"].as_str(), Some("Docs"), "{changed}");
@@ -1499,6 +1500,8 @@ async fn bot_tools_map_onto_their_routes() {
     let reach = person.tool("set_bot_access", json!({ "owner": "ada", "bot": "scribe", "access": [{ "repo": "ada/app", "level": "read" }] })).await;
     assert_eq!(person.tool("get_bot_access", json!({ "owner": "ada", "bot": "scribe" })).await["items"], reach["items"]);
     assert_eq!(reach["items"], json!([{ "repo": "ada/app", "level": "read" }]));
+    let full = person.tool("set_bot_access", json!({ "owner": "ada", "bot": "scribe", "access": { "mode": "full" } })).await;
+    assert_eq!(full["items"], json!([{ "repo": "ada/app", "level": "write" }]));
     assert_eq!(person.tool("pause_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("paused"));
     assert_eq!(person.tool("resume_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("active"));
     let routine = person.tool("make_routine", json!({ "owner": "ada", "bot": "rev", "message": "Look at the open changes.", "cron": "0 9 * * 1", "only_if": "open_changes" })).await;
