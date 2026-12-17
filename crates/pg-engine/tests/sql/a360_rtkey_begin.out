@@ -135,6 +135,40 @@ last_value:int8 | is_called:bool
 1 | t
 -- SELECT 1
 
+> CREATE FUNCTION a360_rk_ok(int) RETURNS bool LANGUAGE plpgsql AS $$
+> BEGIN
+>   RAISE NOTICE 'a360_rk_ok(%)', $1;
+>   RETURN true;
+> END $$
+-- CREATE FUNCTION
+
+> CREATE DOMAIN a360_rk_d AS int CHECK (a360_rk_ok(VALUE))
+-- CREATE DOMAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = 3::a360_rk_d
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a.k = e.k)
+        ->  Index Scan using a360_rk_a_v on a360_rk_a a
+              Index Cond: (v = ((3)::a360_rk_d)::integer)
+        ->  Hash
+              ->  Seq Scan on a360_rk_e e
+                    Disabled: true
+-- EXPLAIN
+
+> SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = 3::a360_rk_d
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a360_rk_a a WHERE a.v = 3::a360_rk_d
+NOTICE 00000: a360_rk_ok(3)
+CONTEXT: PL/pgSQL function a360_rk_ok(integer) line 3 at RAISE
+count:int8 | sum:int8
+207 | 2068758
+-- SELECT 1
+
 > SET enable_indexscan = off
 -- SET
 
@@ -289,4 +323,10 @@ a360_rk_a_v | 40
 
 > DROP SEQUENCE a360_rk_seq
 -- DROP SEQUENCE
+
+> DROP DOMAIN a360_rk_d
+-- DROP DOMAIN
+
+> DROP FUNCTION a360_rk_ok(int)
+-- DROP FUNCTION
 
