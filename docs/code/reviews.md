@@ -339,7 +339,7 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
   `@roll review` · `@roll full review` · `@roll pause` · `@roll resume` · `@roll resolve` ·
   `@roll explain` · `@roll fix` (opens a revision with the suggested fix). In any thread of a
   change (roll's own, an inline review comment, a pull request's conversation),
-  `@roll preview redeploy|reset|wake|sleep|keep [hours]|open /path|with owner/repo#n|without owner/repo` acts on the change's
+  `@roll preview redeploy|reset|wake|sleep|keep [hours]|open /path|sign-off [@handle …]|with owner/repo#n|without owner/repo` acts on the change's
   preview through its backend (roll previews: as the commenter, in the preview's activity), and
   answers with what it did; one it doesn't know lists them. On a host, `@roll preview approve`
   approves running a fork's current head (`approve-run`, audited as `<host>:<login>`; on GitHub

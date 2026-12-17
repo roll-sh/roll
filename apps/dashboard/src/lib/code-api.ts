@@ -621,6 +621,7 @@ export interface Blocker {
     | "review_required"
     | "base_branch"
     | "visual"
+    | "sign_off"
     | "secret_leak"
     | "secret_missing"
     | "secret_unstored"
@@ -1042,6 +1043,8 @@ export interface PreviewEnvironment {
   release_checks?: "check" | "required";
   /** The project's `notes` rule (`roll/notes`; required: also a blocker) and the preview's open notes, `outside` of them from outside the team. */
   open_notes?: { required: boolean; open: number; outside: number };
+  /** The project's `sign_off` rule (`roll/sign-off`; required: also a blocker): who signed off on its preview at `head` and who is still asked, by roll handle. */
+  sign_off?: { state: "pending" | "nobody" | "waiting" | "signed"; required: boolean; head: string; signed?: string[]; waiting?: string[] };
   /** Its release rehearsed on today's data at its head (`ok` null while it waits). */
   rehearsal?: { ok: boolean | null; error?: string };
   /** How long the release (migrations) took on the preview's data, and at the run before. */

@@ -17,6 +17,7 @@ import { replyBody, replyOf } from "@/lib/preview-replies";
 import { FlowResults } from "./preview-flows";
 import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "./preview-parts";
 import { MentionText, MentionTextarea } from "./preview-mentions";
+import { SignOff } from "./preview-sign-off";
 import { AskBot } from "./preview-ask-bot";
 import { NoteAssign } from "./preview-note-assign";
 import { NoteReplay } from "./preview-replay";
@@ -242,6 +243,7 @@ export function PreviewSheet({
             )}
             <VerdictStrip p={p} onTab={setTab} />
             <RegressionsAccept p={p} />
+            <SignOff p={p} onChange={onChange} />
             <TimelineLine p={p} />
             {p.intercepted && (
               <p className="mb-3 text-[11.5px] text-muted">

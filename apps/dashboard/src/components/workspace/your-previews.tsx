@@ -19,7 +19,7 @@ const VIEWS = {
   },
   waiting: {
     label: "Waiting on you",
-    about: "Previews where a review is asked of you, a note is assigned to you or one mentions you, in every project you're on.",
+    about: "Previews where a sign-off or a review is asked of you, a note is assigned to you or one mentions you, in every project you're on.",
     none: "Nothing waits on you.",
   },
 } as const;
