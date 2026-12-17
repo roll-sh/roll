@@ -2971,7 +2971,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Deleting a file with a message typed asks before the page is left (its message is what leaving
   loses).
 
-## Refs looked up, not read whole (#REFS)
+## Refs looked up, not read whole (#2953)
 
 - `GET /refs?at=` (a history page's marks) and `?within=` (a pasted address's branch) look the refs
   up by changeset or by name (`Store::refs_matching`, chunked `IN` lists), instead of reading
