@@ -5425,6 +5425,11 @@ impl ScanNode {
     /// heap order those with their TID, the pages pruned up to the last one's when `prune`,
     /// else left to the caller: `run_blocks`), leaving the last one handed out. How many.
     fn pass_run(&mut self, ctx: &ExecCtx, prune: bool) -> usize {
+        self.pass_run_upto(ctx, prune, usize::MAX)
+    }
+
+    /// `pass_run` of `max` rows at most (an OFFSET's: `skip_rows`).
+    fn pass_run_upto(&mut self, ctx: &ExecCtx, prune: bool, max: usize) -> usize {
         self.run_blocks.clear();
         if !self.held || self.one.is_some() || self.only.is_some() || self.sample.is_some() {
             return 0;
@@ -5434,7 +5439,7 @@ impl ScanNode {
             return 0;
         }
         let (mut n, mut block) = (0, None);
-        while self.rb.remaining() > 1 {
+        while self.rb.remaining() > 1 && n < max {
             if in_order {
                 match stored_tid(self.rb.get(self.rb.pos() + 1).1) {
                     Some((b, _)) => block = Some(b),
@@ -8230,8 +8235,8 @@ impl Node for ScanNode {
 
     /// (A scan `next` makes the rows of itself, `plain_rows`, reading them serially: a row
     /// passed over is read from the batch and counted as `next` counts it, its pages pruned
-    /// as the scan passes them (`next_raw_ref`), and never decoded. The first row goes
-    /// through `next`, which decides how the scan reads.)
+    /// as the scan passes them (`next_raw_ref`, `pass_run`), and never decoded: a batch's
+    /// rows at a step. The first row goes through `next`, which decides how the scan reads.)
     fn skip_rows(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
         let mut k = 0;
         if n > 0 && !self.par_tried {
@@ -8262,9 +8267,13 @@ impl Node for ScanNode {
                 continue;
             }
             self.count_row(ctx);
-            self.emitted += 1;
-            k += 1;
-            SEQ_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // (And the rows after it in the batch that it would hand out next, `pass_run`:
+            // their pages pruned as the scan passes them, counted together.)
+            let run = self.pass_run_upto(ctx, true, usize::try_from(n - k - 1).unwrap_or(usize::MAX));
+            self.count_rows(ctx, run as u32);
+            self.emitted += 1 + run;
+            k += 1 + run as u64;
+            SEQ_SKIPPED.fetch_add(1 + run as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(k)
     }
