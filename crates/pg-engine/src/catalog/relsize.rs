@@ -591,11 +591,17 @@ pub(crate) fn datum_bytes(
         return text(v, &DataType::Text).len() + 1;
     }
     let payload = varlena_payload(v, ty, text);
-    if payload < 127 {
+    if payload < 127 && !plain_storage(ty) {
         // A short (1-byte header) varlena isn't aligned.
         return payload + 1;
     }
     align(off, al) - off + payload + 4
+}
+
+/// A varlena type stored plain (typstorage 'p': tsquery, int2vector, oidvector): its 4-byte
+/// header kept, aligned, however short the value (heap_fill_tuple packs only the others).
+pub fn plain_storage(ty: &DataType) -> bool {
+    matches!(ty, DataType::TsQuery | DataType::Int2Vector | DataType::OidVector)
 }
 
 /// The bytes a heap tuple of `row` takes on a page, line pointer included.
@@ -619,7 +625,7 @@ pub fn datum_len_at(off: usize, ty: &DataType, payload: Option<usize>) -> usize 
     let (len, al) = type_layout(ty);
     match payload {
         None => align(off, al) - off + len.max(0) as usize,
-        Some(p) if p < 127 => p + 1,
+        Some(p) if p < 127 && !plain_storage(ty) => p + 1,
         Some(p) => align(off, al) - off + p + 4,
     }
 }
