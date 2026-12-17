@@ -646,6 +646,9 @@ impl PeerSpec {
     pub fn digest(&self) -> String {
         use roll_crypto::sha2::Digest;
         let mut h = roll_crypto::sha2::Sha256::new();
+        // How it's made counts too: a peer made before forwarding was off in it (review 31,
+        // finding 5) is made again.
+        h.update(b"no-forwarding\0");
         for part in [&format!("{:?} {:?}", self.kind, self.login_server), &self.network, &format!("{:?}", self.out_network), &self.config, &self.addresses.join(","), &self.routes.join(","), &format!("{:?}", self.mtu), &format!("{:?}", self.forwards)] {
             h.update(part.as_bytes());
             h.update([0]);

@@ -121,14 +121,14 @@ impl Secrets {
             // projects it adds.
             let added: Vec<&str> = to.iter().filter(|p| !had.contains(*p)).map(String::as_str).collect();
             let l = crate::reveal_requests::Lasting::new("export", path.clone(), slug, [path.clone()], None, added.join(", "));
-            caller.need_lasting(&at, &what, l)?;
+            let lasted = caller.need_lasting(&at, &what, l)?;
             if was_guarded {
                 self.decides_for_others(caller, &at, &format!("/dashboard/projects/{project}/secrets?env={slug}"), &what)?;
             } else if !self.standing_allows(caller, Action::Admin, &at)? {
                 return Err(Error::Forbidden(format!("{what} takes an admin's own role here: a time-boxed elevation does the work, never decides for others")));
             }
             // A person's token's ends with the token (`did`), an admin's session's is their person's.
-            Some(caller.did().to_string())
+            Some((caller.did().to_string(), lasted))
         } else {
             None
         };
@@ -151,12 +151,13 @@ impl Secrets {
             }
             let added: Vec<&String> = to.iter().filter(|p| !have.contains(*p)).collect();
             if !added.is_empty() {
-                let Some(by) = &by else { return Err(Error::Conflict("conflict", format!("{slug}:{path} was shared meanwhile: try again"))) };
+                let Some((by, lasted)) = &by else { return Err(Error::Conflict("conflict", format!("{slug}:{path} was shared meanwhile: try again"))) };
                 if !was_guarded && guarded(c, &env)? {
                     return Err(Error::Conflict("conflict", format!("{slug}:{path} was protected meanwhile: sharing it is a standing admin's, from their session")));
                 }
                 for p in added {
                     c.execute("INSERT INTO exports (env_id, path, to_project, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![env.id, path, p, now, by])?;
+                    lasted.record(c, project, "export", &crate::lasting::export_id(p, &path), Some(&env.id), now)?;
                 }
             }
             let summary = if to.is_empty() { "shared with no project".to_string() } else { format!("shared with {}", to.join(", ")) };

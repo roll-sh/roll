@@ -294,7 +294,9 @@ GET /tree/{rev}/{*path}?fold= → {rev, changeset, path,
                    "main/java" (the first 50 folders) */,
                  submodule?: {commit /* the git commit it pins */, url: string | null /* https://host/path from the root's
                    .gitmodules (an https, ssh or git@host: address; a relative one, ../lib, as the roll repo beside this
-                   one; null for any other) */}}],
+                   one; null for any other) */, at: string | null /* its page at `commit`, as its host writes it: GitHub's
+                   and roll's /tree/<sha>, GitLab's /-/tree/<sha>, Bitbucket's /src/<sha>/, Gitea's and Forgejo's
+                   /src/commit/<sha>, Azure DevOps' ?version=GC<sha>; null for a host roll can't tell (link `url`) */}}],
       last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some
       changed before the newest 5,000 changesets the scan reads: theirs are null */}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
@@ -601,6 +603,14 @@ POST /v1/code/changes/{id}/reopen → Change     writers, people (403 `person_re
      open again at its head, checked in the write that opens it (409 when it isn't closed, landed included; a host's pull
      request, which reopens on the host; its branch gone, or moved on since it closed; another change open for its
      branch, which has its pushes now); its `change` event as a close's. Closing a closed change returns it as it is
+POST /v1/code/changes/{id}/update → Change     writers, people (403 `person_update` for a bot or an agent's token): GitHub's
+     Update branch (with rebase). The change's own changesets (its first-parent line since it left the default branch)
+     replayed onto the default branch's head, each file merged 3-way as the lander merges, authors and messages kept,
+     the caller their committer: linear, so it lands as any change does. It's the change's next revision; its pushed
+     branch moves there from the head the change had (a `push` event; a push meanwhile wins). 409 for a landed or closed
+     change, a host's pull request or a branch of a repo a host keeps (update it there), one already on the default
+     branch or with everything on it, no shared history or too far to find it, or a conflict (naming its files, at most
+     20: rebase on a machine; nothing changes); 422 for a merge in its line or more than 250 changesets to replay
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
      /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
         check of the same name, and its `skipped` passes nothing; source "runner" is refused (400).
@@ -925,7 +935,8 @@ GET   /v1/code/changes/{id}/threads → Thread[]
 POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "old", body, subject?: "line" | "file"} → 201 Thread    signed in
       subject "file": on the whole file (GitHub's file comment), no line: kept as line 0 (`line` and `start_line` 0),
       the file needed on that side (a binary one too), carried to a new revision while the file is there, never a
-      suggestion to apply (422), and mirrored to GitHub as `subject_type: "file"` (and from it)
+      suggestion to apply (422), and mirrored to GitHub as `subject_type: "file"` (and from it; a review's go after
+      it, one by one); on GitLab, Bitbucket, Gitea and Azure DevOps it's said in the conversation, naming the file
 GET   /v1/code/threads/{id} → Thread
 POST  /v1/code/threads/{id}/comments {body} → 201 Thread             signed in
 PATCH  /v1/code/threads/{id}/comments/{cid} {body} → Thread           its author (403 others); 409 for a host's comment or one roll
@@ -1865,7 +1876,7 @@ A `release` event is `{action: "published" | "created" /* a draft saved */ | "ed
 promised in the write that made it; a deleted release is as it was, its tag kept. A draft's events
 (saved, edited, deleted) go to webhooks and automations and to its writers' streams, never to a
 reader's.
-A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month},
+A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month, action /* "notify" | "sleep": what the project does at 100% */, lifted? /* "raised" | "notify" | "month": a spent budget holds its previews asleep no longer; percent is then the share spent now */},
 dashboard_url}`: the repo's workspace project's previews passed that share of their monthly budget
 (docs/previews.md). A `masking` event is `{masking: {project, project_name, resources: [{resource,
 columns}]}, dashboard_url}`: how many columns of each of the project's parents its previews masked by

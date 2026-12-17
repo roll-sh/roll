@@ -29,6 +29,17 @@ pub const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
 /// answer leaves roll; anything that doesn't say so is private.
 pub const PUBLIC_READ: &str = "roll/public_read";
 
+/// A grant's flow guard marks that are live as its request runs (docs/mcp.md, "Flow guard"): when
+/// each was set (unix ms) and by what. rolld's gate puts it on the request of a grant that has
+/// one, and roll code hands it to a bot's turn or routine the request starts, so the turn's token
+/// starts with them for the rest of their hour: a marked token can't hand its words to a fresh,
+/// unmarked one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowMarks {
+    pub untrusted: Option<(i64, String)>,
+    pub private: Option<(i64, String)>,
+}
+
 /// Whether a request's JSON body makes a roll code repo or bot public, for both flow guards
 /// (docs/mcp.md, "Flow guard"): a create (`create`) unless its `visibility` says otherwise (a repo
 /// and an organisation's bot default to public, and an import follows a host roll can't see), a

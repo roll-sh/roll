@@ -85,6 +85,7 @@ pub mod notifications;
 mod purge;
 mod requests;
 pub mod reveal_requests;
+pub mod lasting;
 mod required;
 mod shares;
 pub mod value_requests;
@@ -695,6 +696,8 @@ impl Secrets {
         db.add_column("reveal_requests", "kind", "TEXT")?;
         db.add_column("reveal_requests", "lasting", "TEXT")?;
         db.add_column("reveal_requests", "digest", "TEXT")?;
+        // The lasting approval each registration was made under (lasting.rs).
+        db.ensure_schema(lasting::SCHEMA)?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;
@@ -951,6 +954,13 @@ impl Secrets {
         // (acme/attest.rs).
         db.add_column("cas", "acme_device_attest", "TEXT")?;
         db.add_column("acme_authz", "attested", "TEXT")?;
+        // Accounts without a binding (acme/devices.rs): the client address an account and its
+        // orders came from (counted per hour), and the device a certificate went to through the
+        // CA's inventory (revoked when it's taken off).
+        db.add_column("acme_accounts", "ip", "TEXT")?;
+        db.add_column("acme_orders", "ip", "TEXT")?;
+        db.add_column("acme_certs", "device", "TEXT")?;
+        db.ensure_schema(acme::INDEXES)?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;
         // A leak's revocation held for an admin (public_certs.rs): why; the job doesn't send it.

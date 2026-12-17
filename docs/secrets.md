@@ -5188,7 +5188,8 @@ Each CA is an ACME server (RFC 8555), as Vault's PKI is: cert-manager, certbot, 
 its certificates with no roll client and no roll token. Its directory is
 `<ROLL_CODE_PUBLIC_URL>/v1/secrets/acme/{ca}/directory` (the CA's ACME panel, `roll secrets cas acme
 eab ls NAME`).
-- **External Account Binding, always.** An admin of the CA's project makes a binding (`POST
+- **External Account Binding.** Every account needs one, except a device's on a CA that takes
+  devices without one (below). An admin of the CA's project makes a binding (`POST
   …/cas/{id}/acme/eab {label?, names?, days?}`, audited; `roll secrets cas acme eab add NAME
   [--name D…] [--days N] [--label L]`, the ACME panel's New binding): a key id (`eab_…`) and an
   HMAC key, shown once and kept sealed with the project's data key. A binding is tied to its CA and
@@ -5259,9 +5260,38 @@ eab ls NAME`).
   attestation of the key it carries, per draft-ietf-acme-device-attest-10. Off by default: an admin
   of the CA's project turns formats on (`PATCH …/cas/{id}/acme {device_attest: {apple?, android?,
   require_strongbox?}}`, the ACME panel's Devices checkboxes; audited as `ca.acme`), and only then
-  does the CA take a `permanent-identifier` order. EAB is required as for names; a binding with
-  `names` takes no device (give the MDM a binding of its own, without names). Pre-authorized names
-  never cover a device.
+  does the CA take a `permanent-identifier` order. EAB is required as for names (unless the CA takes
+  devices without a binding, below); a binding with `names` takes no device (give the MDM a binding
+  of its own, without names). Pre-authorized names never cover a device.
+  - **Accounts without a binding** (`device_attest: {…, no_binding: true}`, the Devices row's
+    "Without a binding"; off by default, only with `apple` or `android` on, audited as `ca.acme`):
+    Apple's MDM ACME payload sends no External Account Binding, so a CA can take `new-account`
+    without one, as step-ca does with its device inventory webhook. The directory then says
+    `externalAccountRequired: false`. Such an account is **device-only**: each order names exactly
+    one `permanent-identifier`, which must be on the CA's device inventory (below) at `new-order` and
+    again at finalize (and in the write that issues), and is proven with `device-attest-01` like any
+    device's. Every other identifier is refused (`rejectedIdentifier`), and nothing is
+    pre-authorized. It's looked up on every request: turning `no_binding` (or both formats) off stops
+    every such account at once (`unauthorized`). Accounts with a binding are unchanged and don't
+    read the inventory. Limits, all constants: one client address makes at most 500 such accounts on
+    a CA an hour and 1,000 such orders an hour; one such account makes at most 10 orders an hour
+    (and 300 a day, as any). Its client address is kept on the account and its orders for counting
+    (no other account's is). One that has had no order for 30 days goes in the sweep. Its issuances
+    are `issued_by: "acme:account:<id>"` and audited as made with no binding.
+  - **The inventory** (`…/cas/{id}/acme/devices`, admin-only to read and write; `roll secrets cas
+    devices add|ls|rm NAME`, the ACME panel's Inventory): the permanent identifiers (serial numbers,
+    UDIDs, IMEIs) an account without a binding may order, each with an optional label and end. An
+    identifier is 1–64 printable characters with no space or `/`, matched without regard to case
+    (kept upper-case: every kind a vendor attests is letters and digits). Up to 10,000 are added or
+    removed a call (a request of 4 MiB at most) and 100,000 kept on a CA; adding one that's on it
+    replaces its label and end. Each add and remove is one audit row (`ca.acme.devices.add`,
+    `ca.acme.devices.remove`) with the count and the first 20 identifiers. A device counts while
+    it's on the inventory, before its end, and while whoever added it can still administer the
+    project (`maker_reaches`, as with bindings). **Taking one off** stops its orders at once and, in
+    the same write, revokes the unexpired certificates it got through the inventory
+    (`affiliationChanged`, on the CRL and OCSP at once; certificates a device got with a binding
+    are left alone). A CA keeps at most 10,000 unrevoked certificates from CSRs and ACME ("The
+    CA's cap"), so a fleet past that needs a second CA.
   - **The order** names one `permanent-identifier` and nothing else, the device's identifier
     exactly as the device reports it (no assigner: `ABC/1.2.3` is refused; up to 64 printable
     characters). `hardware-module` isn't taken. Its authorization has one challenge,
@@ -5375,11 +5405,18 @@ attestation, and finalizes with a CSR of its Secure Enclave key.
 
 The payload's `ClientIdentifier` must be the device's serial number (or its UDID), which is what
 the attestation carries. Other identity payloads (Wi-Fi, VPN) then reference the ACME payload's
-UUID. **Apple's payload has no External Account Binding**, and every account on a roll CA needs
-one: a device's own ACME client can't make an account here yet, so today the payload works only
-through a client or proxy that adds the binding. Accounts without a binding that may order only
-devices (with an inventory of the fleet's serials) are the open question in
-`docs/secrets-next.md`.
+UUID. Apple's payload has no External Account Binding, so the CA takes devices' accounts without
+one, for the devices on its inventory, with no proxy in between:
+
+1. Turn on Apple and accounts without a binding (the ACME panel's Devices row, or `PATCH
+   …/cas/{id}/acme {device_attest: {apple: true, no_binding: true}}`).
+2. Export the fleet's serial numbers (or UDIDs, whichever `ClientIdentifier` uses) from the MDM,
+   one a line or CSV `identifier,label,end`, and add them: `roll secrets cas devices add NAME
+   devices.csv` (or paste them in the panel's Inventory).
+3. Push the payload above. Each device makes its own account, orders its serial, attests, and gets
+   its certificate; a device not on the inventory is refused at its order.
+4. When a device leaves the fleet, `roll secrets cas devices rm NAME SERIAL` (or `--file`): it can't
+   order again, and its certificates are revoked.
 
 Android devices have no built-in ACME client: the device owner's app (an EMM's agent) does what
 an Android client of device-attest-01 does:
@@ -10166,8 +10203,27 @@ reads any key there alone.
   once, within the hour. A look approval never stands in for it, nor it for a look. A rule over
   every environment needs one in each environment that asks. Registrations made before the
   protection was turned on **keep running**: turning it on revokes nothing (its audit row counts
-  them: "reveal approval on (3 registrations made before it keep running)"); remove the ones you
-  don't want.
+  them: "reveal approval on (3 registrations made before it keep running)"); review them in
+  what reads the environment as people (below) and stop the ones you don't want.
+- **Reviewing lasting access.** `GET …/environments/{env}/lasting-access` (`roll secrets envs
+  lasting-access production`; the dashboard's environment settings, "Reads as people" under the
+  "Approved reveals" switch) lists every registration that reads the environment later as a
+  person: its maker is a person (`usr_…`) or a token of theirs. That's its syncs, the workload
+  identities whose rule reveals there, its keys bound to hosts, its folders shared with other
+  projects, and the project's gateways. Each row is the registration as a lasting request names
+  it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
+  by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and
+  the person behind them, when it was made, whether it reads now (`active`: a paused sync or a
+  disabled identity doesn't), and **the lasting approval it was made under** (`approval`, the
+  reveal request's id) or none: made before approved reveals were turned on there, or while they
+  were off. Those come first. Each registration records its approval in its own write, and a
+  later edit, resume or enable replaces it. Only the environment's standing admins see it, the
+  people who decide its reveal requests (an elevation doesn't show it), and the operator: 404 to
+  anyone else. It changes nothing. Its approvers act on a row through the registration's own
+  route, audited as always: pause a sync, disable an identity, unbind a key's hosts, unshare a
+  folder, remove a gateway. References a product bound (`roll://`, read as its maker) are that
+  product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
+  maker.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an
   environment that doesn't ask (403): they'd read them there alone. Into another environment that
   asks, the promote uses an approval as any reveal does; its plan (`dry_run`) shows
@@ -10809,6 +10865,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used` or `expired`) ("Approved reveals") |
+| `GET /environments/{env}/lasting-access` | | `LastingAccess[]`: what reads the environment later as a person, made-before-the-protection first, then newest first (at most 500 of each kind); its standing admins and the operator, 404 for anyone else ("Reviewing lasting access") |
 | `POST /environments/{env}/reveal-requests` | `{kind?, path?, keys?, lasting?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `kind` `look` (default: `path`, `keys` 1–100, absent for every key in the folder and under it) or `lasting` (`lasting` as a `lasting_approval_required` answer gave it, in this environment; no `path` or `keys`); `reason` 1–500 characters; its approvers mailed) |
 | `GET /environments/{env}/reveal-requests/{id}` | | `RevealRequest` (its person, or an admin of its folder; 404 to anyone else) |
 | `POST /environments/{env}/reveal-requests/{id}/approve` | `{note?}` | `RevealRequest` (an approver of the environment's changes who's an admin of its folder on their standing role, from their signed-in session or the operator: 403 `needs_session` for a token or a call through roll MCP, 403 for its own person; 409 unless it's `open`) |
@@ -10951,8 +11008,11 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/ocsp/{id}` | an OCSP request (DER) | an OCSP response (`application/ocsp-response`); no token |
 | `GET /v1/secrets/ocsp/{id}/{request}` | | the same, the request base64 and URL-encoded (RFC 6960 A.1); no token |
 | `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?, environment?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write` on the CA, `index: "ca:<id>"`, or as linking it; audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, an environment the CA doesn't list, or a pending CA |
-| `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, device_attest, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks; `device_attest` is `{apple, android, require_strongbox}`, all false by default); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
-| `PATCH /cas/{id}/acme` | `{pre_authorize?, device_attest?: {apple?, android?, require_strongbox?}}` (one or both) | the same (`admin`, audited); 400 for `require_strongbox` without `android`, or `android` on a server that fetches nothing |
+| `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, device_attest, devices, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks; `device_attest` is `{apple, android, require_strongbox, no_binding}`, all false by default; `devices` counts the inventory); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
+| `PATCH /cas/{id}/acme` | `{pre_authorize?, device_attest?: {apple?, android?, require_strongbox?, no_binding?}}` (one or both; `device_attest` replaces the whole setting) | the same (`admin`, audited); 400 for `require_strongbox` without `android`, `no_binding` without `apple` or `android`, or `android` on a server that fetches nothing |
+| `GET /cas/{id}/acme/devices` | `?after=&limit=&prefix=` (`limit` 1–1,000, 100 by default; `prefix` an identifier's start) | `{devices: AcmeDevice[], next, total}` in identifier order; `next` is the next page's `after`, null on the last (`admin`); a device is `{identifier, label, expires_at, added_at, added_by}` |
+| `POST /cas/{id}/acme/devices` | `{devices: [{identifier, label?, expires_at?}]}` (1–10,000; `expires_at` ms, in the future) | `{added, updated, total}`: one on it has its label and end replaced (`admin`, audited once); 409 past 100,000 on the CA |
+| `POST /cas/{id}/acme/devices/remove` | `{identifiers: [...]}` (1–10,000) | `{removed, revoked, total}`: their orders stop, and `revoked` counts their unexpired certificates from the inventory, revoked (`admin`, audited once) |
 | `POST /cas/{id}/acme/eab` | `{label?, names?, days?}` | 201 `AcmeBinding` with `key_id`, `hmac_key` (base64url, this answer only) and `directory` (`admin`, audited) |
 | `DELETE /cas/{id}/acme/eab/{eab}` | | 204: its accounts stop at once (`admin`, audited) |
 | `GET /v1/secrets/acme/{ca}/directory` | | the directory (RFC 8555 §7.1.1), `externalAccountRequired: true`; no token ("ACME") |
@@ -11028,6 +11088,7 @@ type Environment = {
   step_up: boolean; reveal_approval: boolean; // a session's recent sign-in asked ("Step-up"); people's reveals wait on an approval ("Approved reveals")
 };
 type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway"; name: string; environment: string; paths: string[]; keys?: string[]; to: string }; // what a lasting approval is for; never a credential
+type LastingAccess = { id: string /* a sync's, an identity's or a gateway's id; the key's secret id (hosts); <project>:<folder> (export) */; lasting: Lasting; what: string; maker: string /* usr_… or token:<id> */; person: string /* usr_… */; made_at: number; approval?: string /* the lasting reveal request it was made under; absent: made before approved reveals were turned on, or while they were off */; active: boolean };
 type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
 type Branch = { kind: string; parent: string }; // a resource a preview branched: links to it aren't followed
 type Linked = { name: string; kind: string; ref: string }; // a linked key and what it links (Values.links)

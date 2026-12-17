@@ -10401,6 +10401,12 @@
      "null"
     ]
    },
+   "budget_action": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "checks": {
     "properties": {
      "baseline": {
@@ -10706,6 +10712,12 @@
     },
     "type": [
      "array",
+     "null"
+    ]
+   },
+   "budget_action": {
+    "type": [
+     "string",
      "null"
     ]
    },
@@ -11250,6 +11262,18 @@
  "previews_usage": {
   "properties": {
    "active_usd_hour": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "budget_action": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "budget_asleep_since": {
     "type": [
      "number",
      "null"

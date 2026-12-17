@@ -4,6 +4,7 @@ import { ENV_SLUG, KEY_TYPES, LABEL_PART, SECRET_KEY, secretsHealth, type Enviro
 import { Picker, type PickerOption } from "../agents/ui/picker";
 import { actorOptions, usePeople } from "./people";
 import { Streams } from "./audit";
+import { LastingAccessList } from "./lasting-access";
 import { Select } from "../agents/ui/select";
 import { Dialog } from "../agents/ui/dialog";
 import { Switch } from "../agents/ui/switch";
@@ -200,6 +201,7 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
         </button>
       </div>
       {e.protected && <Notify env={e} onError={onError} />}
+      {e.protected && <LastingAccessList env={e} />}
       {e.protected && (
         <div
           className="mt-2 flex flex-wrap items-end gap-2 pl-12"

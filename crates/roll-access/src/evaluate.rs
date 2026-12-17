@@ -1826,6 +1826,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ask_otherwise: ctx.grant.ask_otherwise,
         consented: ctx.grant.consented,
     });
+    // The grant's live flow guard marks (crate::flow): a bot's turn or routine this request starts
+    // starts with them (roll code reads them), so a marked token can't hand what it read to a
+    // fresh, unmarked one.
+    let live = |m: &Option<(i64, String)>| m.clone().filter(|(at, _)| now - at < crate::flow::WINDOW_MS);
+    let marks = roll_auth::mcp::FlowMarks { untrusted: live(&ctx.grant.taint.untrusted), private: live(&ctx.grant.taint.private) };
+    if marks != roll_auth::mcp::FlowMarks::default() {
+        parts.extensions.insert(marks);
+    }
     // The route's own resource in another of its indices: the same decision, the index changed
     // (search's evaluate reads a judgment list's index beside the one it evaluates). Only an
     // allow reaches it: an `ask` asks nobody here, and an agent's request is refused an action

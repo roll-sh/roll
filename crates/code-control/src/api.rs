@@ -193,6 +193,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
         .route("/v1/code/changes/{id}/reopen", post(reopen_change))
+        .route("/v1/code/changes/{id}/update", post(update_branch))
         .route("/v1/code/changes/{id}/checks", post(report_check))
         .route("/v1/code/changes/{id}/preview", post(create_preview).delete(delete_preview))
         .route("/v1/code/changes/{id}/unstored/{fingerprint}", get(unstored_target))
@@ -260,6 +261,9 @@ pub fn router(code: Arc<Code>) -> Router {
         }
     };
     let git = routed(git).layer(axum::middleware::from_fn_with_state(code.clone(), crate::git::serve_read));
+    // A write by a token the flow guard marked hands its marks to the bot turns and routines it
+    // starts (crate::mcp_flow::handing), on the node that serves it.
+    let api = api.layer(axum::middleware::from_fn_with_state(code.clone(), crate::mcp_flow::handing));
     let all = routed(api).merge(git);
     // The agents relay calls the rest of the API on a caller's behalf, like MCP tools. It's a
     // request extension on the outer router, so `all` itself never holds it (no cycle).
@@ -1251,6 +1255,12 @@ async fn reopen_change(State(code): S, caller: Caller, Path(id): Path<String>) -
     Code::refuse_agent_reopen(&caller)?;
     let by = crate::inbox::person(&code, &caller)?;
     Ok(Json(code.reopen_change(&c, by.as_deref())?))
+}
+
+async fn update_branch(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
+    let (r, c) = code.writable_change(&caller, &id)?;
+    Code::refuse_agent_update(&caller)?;
+    Ok(Json(code.update_branch(&r, &caller, &c).await?))
 }
 
 #[derive(Deserialize)]

@@ -421,6 +421,20 @@ fn sync_lasting(t: &dyn SyncTarget, environment: &str, path: &str, keys: &Option
     crate::reveal_requests::Lasting::new("sync", t.kind(), environment, [path.to_string()], keys.clone(), t.place(&shown))
 }
 
+impl Secrets {
+    /// A stored sync as lasting access (`lasting.rs`), from its target as stored (URLs by host).
+    pub(crate) fn sync_lasting_of(&self, kind: &str, environment: &str, path: &str, keys: &Option<Vec<String>>, target: &Json) -> crate::reveal_requests::Lasting {
+        match self.syncs.get(kind) {
+            Ok(t) => sync_lasting(&**t, environment, path, keys, target),
+            Err(_) => {
+                let mut shown = target.clone();
+                mask_target(&mut shown);
+                crate::reveal_requests::Lasting::new("sync", kind, environment, [path.to_string()], keys.clone(), default_place(&shown))
+            }
+        }
+    }
+}
+
 /// A tombstone's place: the kind, the sync's environment and folder, and exactly where its target
 /// writes ([`SyncTarget::place`], from the target with its URLs by host only).
 fn tomb_place(t: &dyn SyncTarget, environment: &str, path: &str, target: &Json) -> String {
@@ -670,6 +684,8 @@ struct Definition {
     prefix: String,
     template: Option<String>,
     stored_cloud_key: Option<&'static str>,
+    /// The lasting approvals it was made under, for its write to record.
+    lasted: crate::lasting::Lasted,
 }
 
 /// A kind the server offers (`GET …/syncs`).
@@ -995,9 +1011,9 @@ impl Secrets {
         if let Some(pair) = folded_pair(&*target, &rendered) {
             return Err(collision(&*target, pair));
         }
-        caller.need_lasting(&at, "choosing where a sync pushes values as you", sync_lasting(&*target, &n.environment, &path, &keys, &n.target))?;
+        let lasted = caller.need_lasting(&at, "choosing where a sync pushes values as you", sync_lasting(&*target, &n.environment, &path, &keys, &n.target))?;
         // A product's own syncs aren't a project's choice: roll secrets' policy covers the rest.
-        Ok(Definition { path, keys, prefix, template, stored_cloud_key: target.stored_cloud_key(&n.target) })
+        Ok(Definition { path, keys, prefix, template, stored_cloud_key: target.stored_cloud_key(&n.target), lasted })
     }
 
     /// The versions of a sync's credential keys in its folder now (its own keys only), pinned as
@@ -1011,7 +1027,7 @@ impl Secrets {
     }
 
     fn make_sync(&self, project: &str, n: NewSync, caller: &Caller, internal: bool) -> Result<SecretSync> {
-        let Definition { path, keys, prefix, template, stored_cloud_key } = self.checked_sync(project, &n, caller, internal)?;
+        let Definition { path, keys, prefix, template, stored_cloud_key, lasted } = self.checked_sync(project, &n, caller, internal)?;
         let target = self.syncs.get(&n.kind)?.clone();
         let dek = self.project(project)?;
         let pins = self.credential_pins(project, &n.environment, &path, &target.credentials(&n.target), caller)?;
@@ -1039,6 +1055,7 @@ impl Secrets {
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?, ?, '[]', ?)",
                 params![id, project, env.id, path, n.kind, json(&stored), keys.as_ref().map(json), prefix, sealed, now, by, urls, template, i64::from(n.keep_removed), json(&pins)],
             )?;
+            lasted.record(c, project, "sync", &id, Some(&env.id), now)?;
             audit::record(c, self.keys()?, project, caller, "sync.create", Some(&n.environment), Some(&path), keys.as_deref().unwrap_or_default(), &format!("created {} sync {id}", n.kind), now)
         })?;
         Ok(self.shown(project, masked(SecretSync {
@@ -1221,12 +1238,16 @@ impl Secrets {
         } else if !caller.allows(Action::Admin, &scope) {
             caller.need_ungated(self.sync_needs(&r.info.kind), &scope)?;
         }
+        let mut lasted = None;
         if !change.paused {
             let l = self.syncs.get(&r.info.kind).map(|t| sync_lasting(&**t, &r.info.environment, &r.info.path, &r.info.keys, &r.info.target));
-            match l {
+            lasted = Some(match l {
                 Ok(l) => caller.need_lasting(&scope, "resuming a sync that pushes values as its maker", l)?,
-                Err(_) => caller.need_registration(&scope, "resuming a sync that pushes values as its maker")?,
-            }
+                Err(_) => {
+                    caller.need_registration(&scope, "resuming a sync that pushes values as its maker")?;
+                    crate::lasting::Lasted::default()
+                }
+            });
         }
         // One restored from a backup has no maker: whoever resumes it (an admin, as it's paused
         // with a reason) becomes it (backup.rs).
@@ -1247,6 +1268,10 @@ impl Secrets {
                         "UPDATE syncs SET paused_at = NULL, paused_why = NULL, checked_at = NULL, retry_at = 0, failures = 0, failing_since = NULL, cred_pins = ?, created_by = CASE WHEN created_by = '' THEN ? ELSE created_by END WHERE id = ?",
                         params![pins.as_ref().map(json), maker, id],
                     )?;
+                    if let Some(lasted) = &lasted {
+                        let env_id: String = c.query_row("SELECT env_id FROM syncs WHERE id = ?", [id], |x| x.get(0))?;
+                        lasted.record(c, project, "sync", id, Some(&env_id), now)?;
+                    }
                     "resumed"
                 }
             };
@@ -1310,7 +1335,7 @@ impl Secrets {
             }
         }
         let n = NewSync { environment: r.info.environment.clone(), path: Some(r.info.path.clone()), kind: r.info.kind.clone(), target: wanted, keys: edit.keys, prefix: edit.prefix, template: edit.template, keep_removed: edit.keep_removed };
-        let Definition { path, keys, prefix, template, stored_cloud_key } = self.checked_sync(project, &n, caller, false)?;
+        let Definition { path, keys, prefix, template, stored_cloud_key, lasted } = self.checked_sync(project, &n, caller, false)?;
         // It pushes what its maker may reveal: the editor, who must be able to.
         if target.values() {
             caller.need_ungated(Action::Reveal, &Scope::at(project, &n.environment, &path))?;
@@ -1360,6 +1385,8 @@ impl Secrets {
                 "UPDATE syncs SET target = ?, keys = ?, prefix = ?, template = ?, keep_removed = ?, urls = ?, cred_pins = ?, created_by = ?, checked_at = NULL, retry_at = 0, failures = 0, failing_since = NULL WHERE id = ?",
                 params![json(&stored), keys.as_ref().map(json), prefix, template, i64::from(n.keep_removed), urls, json(&pins), by, id],
             )?;
+            let env_id: String = c.query_row("SELECT env_id FROM syncs WHERE id = ?", [id], |x| x.get(0))?;
+            lasted.record(c, project, "sync", id, Some(&env_id), now)?;
             let maker = match r.info.created_by == by {
                 true => String::new(),
                 false => format!("; its maker is now {by} (was {})", if r.info.created_by.is_empty() { "nobody" } else { &r.info.created_by }),

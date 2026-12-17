@@ -77,11 +77,24 @@ the same rules and for the same hour:
   (`read_file`, `search_code`, `blame`, `compare`, `get_changeset`, `log`, `search`, `fetch`, and
   the transcripts) as much as its issues, comments, changes and review requests (`get_work`,
   `list_comments`, `get_change`, …). Each request the call made names its repo as cluster routing
-  finds it; a private or internal repo's, or one that can't be shown public (a search or a list
-  across repos, `my_work`, a bot's settings, a chat's or an exchange's transcript), marks, and a
-  public repo's doesn't. A bot session's transcript is its session's repo's. So a bot that reads a
-  stranger's issue and the public repo's files still answers on it. roll's own `/v1/mcp` marks
-  roll code's reads by this same rule (`mcp_flow::Reads`; docs/mcp.md, "Flow guard").
+  finds it; a private or internal repo's, or one that can't be shown public (a bot's settings, a
+  chat's or an exchange's transcript), marks, and a public repo's doesn't. A bot session's
+  transcript is its session's repo's. Tools that answer roll's own figures or settings
+  (`mcp_flow::OWN`: `get_ai_review_pricing`, `get_review_usage`, `get_ci_usage`,
+  `list_ci_runners`, `list_agent_sandboxes`, `get_agent_sandbox_usage`, `list_agent_machines`,
+  `get_agent_automation_catalog`) never mark. A list (`mcp_flow::LISTS`: `list_repos`, `my_work`,
+  `search`, `list_bots`, `get_bot_access`, `list_routines`, `list_agent_threads`,
+  `list_agent_automations`) marks only when a row belongs to a repo that isn't public or names
+  none it can be shown public by (a `members` bot, a routine); an empty list marks nothing. So a
+  bot that reads a stranger's issue, lists its owner's public repos and reads one's files still
+  answers on it. roll's own `/v1/mcp` marks roll code's reads by this same rule (`mcp_flow::Reads`;
+  docs/mcp.md, "Flow guard").
+
+A bot's turn token starts with marks (docs/mcp.md, "Flow guard", "Hand-offs carry the marks"):
+`untrusted` when its turn's prompt holds an outsider's words, and the live marks of the token
+that asked it, messaged it, handed it work or made its routine. So a bot a stranger's issue
+summoned is held once it reads a private repo, and a marked token can't hand what it read to a
+fresh one.
 
 There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
 (`403 flow_guard`, with the same `flow` text). An agent can't change its own connection, so the

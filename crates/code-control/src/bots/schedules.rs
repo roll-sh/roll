@@ -279,6 +279,8 @@ async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
             "INSERT INTO bot_schedules (id, bot_id, message, made_by, created_at, updated_at, once, only_if) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             params![id, bot.id, message, by, t, t, once as i64, only_if],
         )?;
+        // Its turns start with what the token that made it read, for the rest of the hour.
+        crate::mcp_flow::hand(c, &id)?;
         if let Some(a) = &acting {
             super::manage::receipt(c, a, "routine.created", &id, &routine_text(if once { "Made a one-off routine" } else { "Made a routine" }, &message), &json!({}))?;
         }
@@ -322,6 +324,7 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(S
             "UPDATE bot_schedules SET message = ?, made_by = ?, once = ?, only_if = ?, note = CASE WHEN ? THEN NULL ELSE note END, updated_at = ? WHERE id = ?",
             params![message, by, once as i64, only_if, enabled, t, s.id],
         )?;
+        crate::mcp_flow::hand(c, &s.id)?;
         if let Some(a) = &acting {
             let verb = if !enabled && s.enabled { "Paused a routine" } else { "Changed a routine" };
             super::manage::receipt(c, a, "routine.updated", &s.id, &routine_text(verb, &message), &undo)?;
@@ -453,6 +456,8 @@ impl Code {
         };
         let sent = chat_send(self, &ask)?;
         if sent.new {
+            // What the token that made or changed it had read, while it lasts (crate::mcp_flow::hand).
+            self.db.sql().write(|c| crate::mcp_flow::hand_on(c, &s.id, &sent.turn))?;
             self.db.sql().execute("UPDATE bot_schedules SET last_at = ?, last_session = ?, note = NULL WHERE id = ?", params![now(), sent.session, s.id])?;
             // A one-off has run: it turns itself off, saying so (no second scheduler: its cron line
             // names its minute, and this is its only firing).
@@ -543,6 +548,7 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
             "UPDATE bot_schedules SET message = ?, once = ?, only_if = ?, updated_at = ? WHERE id = ?",
             params![undo["message"].as_str().unwrap_or(&s.message), undo["once"].as_bool().unwrap_or(s.once) as i64, undo["only_if"].as_str(), now(), s.id],
         )?;
+        crate::mcp_flow::hand(c, &s.id)?;
         c.wake("roll_automations");
         c.execute(
             "UPDATE automations SET spec = ?, enabled = ?, next_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",

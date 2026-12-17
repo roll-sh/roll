@@ -69,7 +69,8 @@ impl Engine {
         // the change's preview as `<name>@main` (only the change's repo's: the others run main's
         // code in the change's preview already).
         let mut runs = Vec::new();
-        for svc in self.store.services(&main.id)? {
+        // Its web services: main's pages are what's compared, and a worker answers nothing.
+        for svc in self.store.web_services(&main.id)? {
             if let Some(live) = self.apps.live_build(&main.id, &svc.name).await {
                 runs.push((svc, Run::Apps(live.id)));
             } else if svc.repo == r.repo

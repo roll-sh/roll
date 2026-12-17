@@ -94,6 +94,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{E}/requests/{{id}}/reopen"), post(reopen_request))
         // Approved reveals (docs/secrets.md, "Approved reveals").
         .route(&format!("{E}/reveal-requests"), get(reveal_requests).post(open_reveal_request))
+        .route(&format!("{E}/lasting-access"), get(lasting_access))
         .route(&format!("{E}/reveal-requests/{{id}}"), get(reveal_request))
         .route(&format!("{E}/reveal-requests/{{id}}/approve"), post(approve_reveal_request))
         .route(&format!("{E}/reveal-requests/{{id}}/deny"), post(deny_reveal_request))
@@ -178,6 +179,8 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/cas/{{id}}/acme"), get(acme_settings).patch(set_acme))
         .route(&format!("{P}/cas/{{id}}/acme/eab"), post(add_acme_binding))
         .route(&format!("{P}/cas/{{id}}/acme/eab/{{eab}}"), axum::routing::delete(revoke_acme_binding))
+        .route(&format!("{P}/cas/{{id}}/acme/devices"), get(acme_devices).post(add_acme_devices).layer(axum::extract::DefaultBodyLimit::max(crate::acme::devices::BODY_MAX)))
+        .route(&format!("{P}/cas/{{id}}/acme/devices/remove"), post(remove_acme_devices).layer(axum::extract::DefaultBodyLimit::max(crate::acme::devices::BODY_MAX)))
         .route(&format!("{P}/cas/{{id}}/est"), get(est_settings))
         .route(&format!("{P}/cas/{{id}}/est/bindings"), post(add_est_binding))
         .route(&format!("{P}/cas/{{id}}/est/bindings/{{binding}}"), axum::routing::delete(revoke_est_binding).patch(edit_est_binding))
@@ -1347,6 +1350,10 @@ async fn reveal_requests(State(s): S, Who(c): Who, Path((project, env)): Path<(S
     Ok(ok(blocking(s, move |s| s.reveal_requests(&project, &env, q.get("state").map(String::as_str), &c)).await?))
 }
 
+async fn lasting_access(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.lasting_access(&project, &env, &c)).await?))
+}
+
 async fn open_reveal_request(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let n: crate::reveal_requests::NewRevealRequest = body(&b)?;
     Ok(created(blocking(s, move |s| s.open_reveal_request(&project, &env, n, &c)).await?))
@@ -2186,6 +2193,23 @@ async fn add_acme_binding(State(s): S, Who(c): Who, Path((project, id)): Path<(S
 async fn revoke_acme_binding(State(s): S, Who(c): Who, Path((project, id, eab)): Path<(String, String, String)>) -> crate::Result<Response> {
     blocking(s, move |s| s.revoke_acme_binding(&project, &id, &eab, &c)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A page of a CA's device inventory: `?after=&limit=&prefix=`.
+async fn acme_devices(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, Query(q): Query<crate::acme::DeviceQuery>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.acme_devices(&project, &id, q, &c)).await?))
+}
+
+/// `{devices: [{identifier, label?, expires_at?}]}`: added, or their label and end replaced.
+async fn add_acme_devices(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let add: crate::acme::AddDevices = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.add_acme_devices(&project, &id, add, &c)).await?))
+}
+
+/// `{identifiers: [...]}`: taken off the inventory, their unexpired certificates revoked.
+async fn remove_acme_devices(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let rm: crate::acme::RemoveDevices = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.remove_acme_devices(&project, &id, rm, &c)).await?))
 }
 
 /// A CA's EST base and enrolment bindings.

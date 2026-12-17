@@ -642,3 +642,13 @@ fn repository_events_and_others() {
     assert!(matches!(azure::parse(&Headers(&[]), other.to_string().as_bytes()).unwrap(), Event::Ignored(_)));
     assert!(matches!(azure::parse(&Headers(&[]), b"<html>"), Err(ForgeError::Invalid(_))));
 }
+
+/// A comment on a whole file (roll's line 0) isn't a thread on lines: refused, so it's said in the
+/// conversation, never a panic.
+#[tokio::test]
+async fn a_whole_file_comment_is_no_thread_on_lines() {
+    let (_m, c) = pat().await;
+    let at = Position { path: "a.txt".into(), side: Side::New, line: 0, start_line: 0 };
+    let e = c.start_thread(&path(), 1, "abc", &at, &B::new()).await.unwrap_err();
+    assert!(matches!(e, ForgeError::Unsupported { .. }), "{e:?}");
+}
