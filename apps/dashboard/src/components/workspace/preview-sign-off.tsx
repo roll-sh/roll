@@ -59,7 +59,7 @@ export function SignOff({ p, onChange }: { p: Preview; onChange: (p: Preview) =>
       <ul className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5" aria-label="Who signs off">
         {s.people.map((x) => (
           <li key={x.name} className={`flex items-center gap-1 ${x.at ? "text-soft" : "text-subtle"}`}>
-            {x.at ? <Check className="size-3 shrink-0" strokeWidth={1.5} aria-hidden /> : null}
+            {x.at ? <Check className="size-3.5 shrink-0" strokeWidth={1.5} aria-hidden /> : null}
             <span>@{x.name}</span>
             <span>{x.at ? "signed off" : x.not_asked === "author" ? "its author, not asked" : x.not_asked === "gone" ? "can't open its previews, not asked" : s.state === "pending" ? "to be asked" : "asked"}</span>
           </li>
