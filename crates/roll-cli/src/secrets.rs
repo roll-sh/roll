@@ -1367,6 +1367,10 @@ pub enum Envs {
         #[arg(long)]
         folder: Option<String>,
     },
+    /// What reads an environment as people (syncs, identities, hosts, shares, gateways), with the
+    /// lasting approval each was made under, or none: made before approved reveals were turned on
+    /// (its standing admins').
+    LastingAccess { slug: String },
 }
 
 #[derive(Subcommand)]
@@ -2151,6 +2155,10 @@ pub enum CasCmd {
     /// Bindings.
     #[command(subcommand)]
     Acme(AcmeCmd),
+    /// The CA's device inventory: the serial numbers, UDIDs and IMEIs an ACME account without a
+    /// binding (Apple's MDM payload) may get a certificate for, with a hardware attestation.
+    #[command(subcommand)]
+    Devices(DevicesCmd),
     /// EST (RFC 7030) on the CA, for routers, Wi-Fi clients, IoT devices and printers: its base
     /// URL and enrolment bindings (HTTP Basic credentials).
     #[command(subcommand)]
@@ -2279,6 +2287,40 @@ pub enum AcmeCmd {
         ca: String,
         #[arg(value_parser = ["on", "off"])]
         state: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DevicesCmd {
+    /// Add devices from a file (or - for stdin): one identifier a line, or CSV
+    /// `identifier,label,end` (the end YYYY-MM-DD, optional). One already on it gets the new
+    /// label and end.
+    Add {
+        ca: String,
+        file: std::path::PathBuf,
+        /// A label for every device the file doesn't label.
+        #[arg(long)]
+        label: Option<String>,
+        /// Days until every device the file gives no end leaves the inventory by itself.
+        #[arg(long)]
+        days: Option<u32>,
+    },
+    /// The inventory, in identifier order.
+    #[command(alias = "list")]
+    Ls {
+        ca: String,
+        /// Only identifiers that start with this.
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// Take devices off: their orders stop at once, and the certificates they got through the
+    /// inventory are revoked.
+    Rm {
+        ca: String,
+        identifiers: Vec<String>,
+        /// A file of identifiers (one a line or CSV, as add takes), or - for stdin.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
     },
 }
 
@@ -4855,6 +4897,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 println!("Removed {id}");
             }
             CasCmd::Acme(cmd) => acme(&c, cmd, json_out).await?,
+            CasCmd::Devices(cmd) => devices(&c, cmd, json_out).await?,
             CasCmd::Est(cmd) => est(&c, cmd, json_out).await?,
         },
         Secrets::PublicCerts(cmd) => public_certs(&c, cmd, json_out).await?,
@@ -6138,6 +6181,22 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             json!({ "deleted": [folder] })
         }
         Envs::Unprotect { slug, folder: None } => c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(json!({ "protected": false }))).await?,
+        Envs::LastingAccess { slug } => {
+            let v = c.call(Method::GET, &format!("{}/lasting-access", c.env(&slug)), None).await?;
+            if !json_out {
+                let rows = v.as_array().map(Vec::as_slice).unwrap_or_default();
+                if rows.is_empty() {
+                    println!("Nothing reads {slug} as a person");
+                }
+                for r in rows {
+                    let approval = r["approval"].as_str().map_or_else(|| "no approval (made before)".to_string(), |a| format!("approved {a}"));
+                    let stopped = if r["active"] == false { "  (stopped)" } else { "" };
+                    println!("{:<9} {:<22} {:<20} {:>8}  {:<28} {}{stopped}", s(&r["lasting"]["registration"]), s(&r["id"]), s(&r["maker"]), ago(r["made_at"].as_i64().unwrap_or(0)), approval, s(&r["what"]));
+                }
+                return Ok(());
+            }
+            v
+        }
     };
     if json_out {
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -9563,6 +9622,131 @@ async fn acme(c: &Client<'_>, cmd: AcmeCmd, json_out: bool) -> anyhow::Result<()
             let ca_id = ca_id(c, &ca).await?;
             c.call(Method::DELETE, &format!("{}/eab/{}", at(&ca_id), enc(&id)), None).await?;
             println!("Revoked {id}: its accounts stop at once");
+        }
+    }
+    Ok(())
+}
+
+/// The server's limit on devices a call.
+const DEVICES_PER_CALL: usize = 10_000;
+
+/// A line of a device file.
+struct DeviceLine {
+    identifier: String,
+    label: Option<String>,
+    /// Its end (ms).
+    end: Option<i64>,
+}
+
+/// A device file: one identifier a line, or CSV `identifier,label,end` (the end YYYY-MM-DD).
+/// Blank lines, `#` comments and a header line are skipped.
+fn device_lines(text: &str) -> anyhow::Result<Vec<DeviceLine>> {
+    let mut out = vec![];
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || (i == 0 && line.to_ascii_lowercase().starts_with("identifier")) {
+            continue;
+        }
+        let mut fields = line.split(',').map(|f| f.trim().trim_matches('"'));
+        let identifier = fields.next().unwrap_or_default().to_string();
+        let label = fields.next().filter(|l| !l.is_empty()).map(str::to_string);
+        let end = match fields.next().filter(|e| !e.is_empty()) {
+            None => None,
+            Some(e) => {
+                let d = chrono::NaiveDate::parse_from_str(e, "%Y-%m-%d").with_context(|| format!("line {}: {e} isn't a date (YYYY-MM-DD)", i + 1))?;
+                Some(d.and_hms_opt(0, 0, 0).expect("midnight").and_utc().timestamp_millis())
+            }
+        };
+        out.push(DeviceLine { identifier, label, end });
+    }
+    Ok(out)
+}
+
+fn read_device_file(path: &std::path::Path) -> anyhow::Result<String> {
+    if path.as_os_str() == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+        return Ok(s);
+    }
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+async fn devices(c: &Client<'_>, cmd: DevicesCmd, json_out: bool) -> anyhow::Result<()> {
+    let at = |ca: &str| format!("{}/cas/{}/acme/devices", c.base(), enc(ca));
+    match cmd {
+        DevicesCmd::Add { ca, file, label, days } => {
+            let lines = device_lines(&read_device_file(&file)?)?;
+            if lines.is_empty() {
+                bail!("{} names no device: one identifier a line, or CSV identifier,label,end", file.display());
+            }
+            let id = ca_id(c, &ca).await?;
+            let end = days.map(|d| chrono::Utc::now().timestamp_millis() + i64::from(d) * 86_400_000);
+            let (mut added, mut updated, mut total) = (0, 0, 0);
+            for chunk in lines.chunks(DEVICES_PER_CALL) {
+                let list: Vec<Value> = chunk.iter().map(|d| json!({ "identifier": d.identifier, "label": d.label.clone().or_else(|| label.clone()), "expires_at": d.end.or(end) })).collect();
+                let v = c.call(Method::POST, &at(&id), Some(json!({ "devices": list }))).await?;
+                added += v["added"].as_u64().unwrap_or_default();
+                updated += v["updated"].as_u64().unwrap_or_default();
+                total = v["total"].as_i64().unwrap_or_default();
+            }
+            if json_out {
+                println!("{}", json!({ "added": added, "updated": updated, "total": total }));
+            } else {
+                println!("{ca}: {added} added, {updated} updated; {total} on the inventory");
+            }
+        }
+        DevicesCmd::Ls { ca, prefix } => {
+            let id = ca_id(c, &ca).await?;
+            let mut after = String::new();
+            let mut all = vec![];
+            loop {
+                let mut url = format!("{}?limit=1000&after={}", at(&id), enc(&after));
+                if let Some(p) = &prefix {
+                    url.push_str(&format!("&prefix={}", enc(p)));
+                }
+                let v = c.call(Method::GET, &url, None).await?;
+                let page = v["devices"].as_array().cloned().unwrap_or_default();
+                if !json_out {
+                    for d in &page {
+                        let state = d["expires_at"].as_i64().map(|t| format!("until {}", day(t))).unwrap_or_default();
+                        println!("{:<24} {:<24} {state}", s(&d["identifier"]), s(&d["label"]));
+                    }
+                }
+                all.extend(page);
+                match v["next"].as_str() {
+                    Some(n) => after = n.to_string(),
+                    None => {
+                        if !json_out {
+                            eprintln!("{} device(s) on {ca}'s inventory", v["total"]);
+                        }
+                        break;
+                    }
+                }
+            }
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&all)?);
+            }
+        }
+        DevicesCmd::Rm { ca, mut identifiers, file } => {
+            if let Some(f) = &file {
+                identifiers.extend(device_lines(&read_device_file(f)?)?.into_iter().map(|d| d.identifier));
+            }
+            if identifiers.is_empty() {
+                bail!("name the devices to take off, or --file");
+            }
+            let id = ca_id(c, &ca).await?;
+            let (mut removed, mut revoked, mut total) = (0, 0, 0);
+            for chunk in identifiers.chunks(DEVICES_PER_CALL) {
+                let v = c.call(Method::POST, &format!("{}/remove", at(&id)), Some(json!({ "identifiers": chunk }))).await?;
+                removed += v["removed"].as_u64().unwrap_or_default();
+                revoked += v["revoked"].as_u64().unwrap_or_default();
+                total = v["total"].as_i64().unwrap_or_default();
+            }
+            if json_out {
+                println!("{}", json!({ "removed": removed, "revoked": revoked, "total": total }));
+            } else {
+                println!("{ca}: {removed} taken off ({revoked} certificate(s) revoked); {total} on the inventory");
+            }
         }
     }
     Ok(())

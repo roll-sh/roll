@@ -1455,18 +1455,18 @@ export interface TemplateRotation {
   live: boolean;
 }
 
-/** A template database's table, collection or queue (`GET …/template/tables`, docs/apps/http-api.md). */
+/** A template database's or a linked roll Postgres' table, collection or queue (`GET …/template/tables`, docs/apps/http-api.md). */
 export interface TemplateTable {
-  /** MySQL's schema, MongoDB's database, RabbitMQ's vhost. */
+  /** MySQL's schema, MongoDB's database, RabbitMQ's vhost, a Postgres' schema. */
   database: string;
   name: string;
-  kind: "table" | "view" | "collection" | "queue" | (string & {});
+  kind: "table" | "view" | "collection" | "queue" | "materialized_view" | "foreign_table" | (string & {});
   /** An estimate (a queue's messages); none for a view. */
   rows: number | null;
 }
 
 export interface TemplateTables {
-  template: ServiceTemplate;
+  template: ServiceTemplate | "postgres";
   tables: TemplateTable[];
   /** More than 1,000: the first ones. */
   cut: boolean;
@@ -1474,7 +1474,7 @@ export interface TemplateTables {
 
 /** A table's columns, or the fields a collection's first 100 documents have (`GET …/template/tables/{table}/columns`): the Data tab editor's completion. */
 export interface TemplateColumns {
-  template: ServiceTemplate;
+  template: ServiceTemplate | "postgres";
   columns: string[];
   /** More than 1,000: the first ones. */
   cut: boolean;
@@ -2332,6 +2332,15 @@ export function refused(e: unknown, code: AppsErrorCode): boolean {
   return e instanceof ApiError && e.code === code;
 }
 
+/** Where to ask for an approved reveal when `e` is roll secrets' `reveal_approval_required` or
+ *  `lasting_approval_required` (roll apps answers them as secrets does, with the page to ask on as
+ *  `link`), else null. */
+export function approvalLink(e: unknown): string | null {
+  if (!(e instanceof ApiError) || (e.code !== "reveal_approval_required" && e.code !== "lasting_approval_required")) return null;
+  const link = (e.body as { link?: unknown } | undefined)?.link;
+  return typeof link === "string" && link.startsWith("/dashboard/") ? link : null;
+}
+
 /** Whether rolld's gate refused `e` because roll apps is for roll's admins for now (a signed-in
  *  person who isn't one): its `code`, never its words. */
 export function isOperatorOnly(e: unknown): boolean {
@@ -2527,9 +2536,11 @@ export const appsApi = {
   rotateConfig: (id: string, e: string) => call<Environment>("POST", `${env(id, e)}/config/rotate`),
   /** A template's password changed in its server, the services that link it redeployed with it; the old one revoked once nothing that linked it before runs. */
   rotateTemplate: (id: string, e: string) => call<TemplateRotation>("POST", `${env(id, e)}/template/rotate`),
-  templateTables: (id: string, e: string) => call<TemplateTables>("GET", `${env(id, e)}/template/tables`),
-  templateColumns: (id: string, e: string, table: string, database?: string) =>
-    call<TemplateColumns>("GET", `${env(id, e)}/template/tables/${enc(table)}/columns${qs({ database })}`),
+  /** `source`: a linked roll Postgres' (`pg:<ref>`: its tables and views in every schema but its own, read as you), else the template database's. */
+  templateTables: (id: string, e: string, source?: `pg:${string}`) => call<TemplateTables>("GET", `${env(id, e)}/template/tables${qs({ source })}`),
+  /** In `database` (a template's, when it isn't the app's), or a linked roll Postgres' (`source`) `schema` (`public` by default). */
+  templateColumns: (id: string, e: string, table: string, at: { database?: string } | { source: `pg:${string}`; schema?: string } = {}) =>
+    call<TemplateColumns>("GET", `${env(id, e)}/template/tables/${enc(table)}/columns${qs(at)}`),
   templateQuery: (id: string, e: string, ask: QueryAsk, limit?: number) => call<TemplateQuery>("POST", `${env(id, e)}/template/query`, { ...ask, limit }),
   /** `source`: a linked roll Postgres' (`pg:<ref>`), else the template database's. */
   savedQueries: (id: string, e: string, source?: `pg:${string}`) => call<SavedQuery[]>("GET", `${env(id, e)}/template/queries${qs({ source })}`),

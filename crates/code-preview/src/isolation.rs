@@ -53,7 +53,8 @@ pub struct Job {
     pub env: Vec<(String, String)>,
     pub memory_mb: u32,
     pub cpus: f64,
-    /// A preview's app port.
+    /// A preview's app port. None for a worker (and for a build): nothing is published or
+    /// proxied, and it's started with [`Isolation::start_worker`].
     pub port: Option<u16>,
     /// The change a preview is for.
     pub change: Option<String>,
@@ -63,14 +64,20 @@ pub struct Job {
     /// isolation keeps one (Docker: a named volume; Fargate: an object a build's task starts
     /// with and may save).
     pub cache: Option<Cache>,
-    /// A network of its own with no route out (a preview whose project limits egress): the job
-    /// joins it instead of the default one, publishes nothing, and is reached at its address
-    /// there; `host.docker.internal` is the network's gateway (roll's products). Only where the
-    /// isolation closes one ([`Can::closed_egress`]): any other refuses the job.
+    /// Its preview's own network ([`crate::docker::preview_network`]): the job joins it,
+    /// publishes nothing, and is reached at its address there; `host.docker.internal` is the
+    /// network's gateway (roll's products). On Docker only a check of roll CI's has none (it
+    /// joins the checks' network): anything of a preview's without one is refused, never put on
+    /// Docker's default network, where every container reaches every other. One with no route
+    /// out only where the isolation closes one ([`Can::closed_egress`]): any other refuses the job.
     pub network: Option<Network>,
     /// A check of roll CI's: hardened ([`crate::docker::Hardening`]). Others (previews, roll
-    /// previews' seeds) run as they always have.
+    /// previews' seeds) get what a preview's containers get ([`crate::docker::preview_hardening`]).
     pub hardened: bool,
+    /// The most bytes its own writable layer may hold (a preview's service), where the isolation
+    /// bounds it: a quota on Docker where the storage driver has one, else what
+    /// [`Isolation::over_disk`] is asked against.
+    pub disk_bytes: Option<u64>,
     /// A preview's `build`: once it exits 0 its files may be kept ([`Isolation::keep_build`]), so
     /// what it ran in has to last until then.
     pub keep: bool,
@@ -123,6 +130,8 @@ pub struct Network {
     pub name: String,
     /// Its gateway's address on the host.
     pub gateway: String,
+    /// It has no route out (its project limits egress): names outside it resolve nowhere.
+    pub closed: bool,
 }
 
 /// What an isolation can keep of what its callers are asked for ([`Isolation::can`]): one answer,
@@ -322,6 +331,11 @@ pub trait Isolation: Send + Sync {
     }
     /// Start a prepared preview whose app listens on `port`: where this node reaches it.
     async fn start(&self, name: &str, port: u16) -> anyhow::Result<SocketAddr>;
+    /// Start a prepared preview job that listens nowhere (a worker: [`Job::port`] is None). It's
+    /// reached by nothing, so there's no address: it's up while [`Isolation::running`] says so.
+    async fn start_worker(&self, _name: &str) -> anyhow::Result<()> {
+        anyhow::bail!("this runtime starts no workers")
+    }
     async fn running(&self, name: &str) -> bool;
     /// The end of a job's output (why a preview didn't start).
     async fn logs_tail(&self, name: &str, lines: usize) -> String;
@@ -386,6 +400,20 @@ pub trait Isolation: Send + Sync {
     /// Whether a finished job's container was killed for its memory limit.
     async fn oom_killed(&self, _name: &str) -> bool {
         false
+    }
+    /// The network of `of`'s own (a preview, a change) its containers join, made if it isn't
+    /// there, `closed` with no route out. `None` where the isolation makes none (its tasks
+    /// aren't on a network they share).
+    async fn network(&self, _of: &str, _closed: bool) -> anyhow::Result<Option<Network>> {
+        Ok(None)
+    }
+    /// Remove `of`'s networks ([`Isolation::network`]), once none of its containers is left.
+    async fn remove_network(&self, _of: &str) {}
+    /// The bytes a running container's own writable layer holds, when that's more than `max` and
+    /// nothing on the node holds it to it (Docker with no quota for it): the caller stops it.
+    /// `None`: within it, bounded some other way, or unknown.
+    async fn over_disk(&self, _name: &str, _max: u64) -> Option<u64> {
+        None
     }
     /// A running job's output as it comes, after its last `tail` lines: `None` where it can't be
     /// followed (the caller reads [`Isolation::logs_tail`] again instead). Dropping the receiver

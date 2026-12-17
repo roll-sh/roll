@@ -267,6 +267,13 @@ describe("the pending review", () => {
     expect(removeDraft(p2, "d1").comments.map((c) => c.id)).toEqual(["d2"]);
   });
 
+  it("drafts a comment on the whole file at line 0, never a range from it, never a suggestion to apply", () => {
+    expect(draftFor({ path: "a.txt", side: "new", start: 0, end: 0 }, "x")).toEqual({ path: "a.txt", side: "new", line: 0, subject: "file", body: "x" });
+    // Shift-click after Comment on this file: a line, not 0..5.
+    expect(selectLine({ path: "a.txt", side: "new", start: 0, end: 0 }, { path: "a.txt", side: "new", line: 5 }, true)).toEqual({ path: "a.txt", side: "new", start: 5, end: 5 });
+    expect(applyState({ thread: { outdated: false, side: "new", resolved: false, line: 0 }, suggestion: "x", writer: true, open: true }).can).toBe(false);
+  });
+
   it("finds the drafts drawn under a row", () => {
     const p = addDraft(addDraft(emptyPending("c", 1), { path: "a.txt", side: "old", line: 3, body: "o" }, "o"), { path: "a.txt", line: 3, body: "n" }, "n");
     const del3 = lines.find((l) => l.kind === "del")!;

@@ -197,7 +197,7 @@ impl Engine {
                 (json, service, FlowFrom { preview: preview.to_string(), repo: None, service: None, session: None, note: Some(n), spec: None })
             }
         };
-        if !self.store.services(preview)?.iter().any(|s| s.name == service) {
+        if !self.store.web_services(preview)?.iter().any(|s| s.name == service) {
             return Err(Error::BadRequest(format!("the recording's service {service} isn't the preview's any more")));
         }
         // It runs where it was recorded: that repo's previews, on that service.
@@ -244,7 +244,7 @@ impl Engine {
         // one its export reads the address of).
         let mut found: Vec<(String, String, bool)> = Vec::new();
         for r in self.store.rows(Some(project))? {
-            if !r.trusted || f.repo.as_deref().is_some_and(|repo| repo != r.repo) || !self.store.services(&r.id)?.iter().any(|s| s.name == f.service) {
+            if !r.trusted || f.repo.as_deref().is_some_and(|repo| repo != r.repo) || !self.store.web_services(&r.id)?.iter().any(|s| s.name == f.service) {
                 continue;
             }
             found.push((r.repo.clone(), r.id.clone(), self.is_main(&r).await));
@@ -338,7 +338,7 @@ impl Engine {
     pub(super) async fn flows_shot(&self, r: &Row, ran: &[FlowRun], base: &crate::ports::ShotOptions, engines: &[String]) -> anyhow::Result<FlowsTaken> {
         use futures::StreamExt as _;
         let until = std::time::Instant::now() + crate::flows::FLOWS_STAGE;
-        let services = self.store.services(&r.id)?;
+        let services = self.store.web_services(&r.id)?;
         let mut taken = FlowsTaken { shot: None, data: Vec::new(), kept: Vec::new(), inputs: Vec::new(), failed: Vec::new(), failed_ms: 0, not_its_code: Vec::new(), replayed: Vec::new(), missed: Vec::new() };
         let shares = crate::flows::shares(ran);
         let mut units: Vec<FlowsUnit> = Vec::new();
@@ -1017,7 +1017,8 @@ impl Engine {
     /// would `checks.login`'s): each stops before its first.
     pub fn flows_for_run(&self, r: &Row) -> Result<Vec<FlowRun>> {
         let approved = r.trusted || (r.state != State::AwaitingApproval && self.store.ran_head(&r.id)?.as_deref() == Some(r.build()));
-        let services: Vec<String> = self.store.services(&r.id)?.into_iter().map(|s| s.name).collect();
+        // A flow is of a page: never a worker's.
+        let services: Vec<String> = self.store.web_services(&r.id)?.into_iter().map(|s| s.name).collect();
         if !approved || services.is_empty() {
             return Ok(Vec::new());
         }

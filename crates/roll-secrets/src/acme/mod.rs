@@ -4,10 +4,14 @@
 //! - Per CA, under `/v1/secrets/acme/{ca}/…` ([`routes`]). Requests are flattened JWS signed with an
 //!   account key (ES256 or RS256), each with a nonce used once and a `url` that must be the
 //!   request's own.
-//! - An account needs External Account Binding, always: a binding (`acme_bindings`) is a key id
-//!   and an HMAC key an admin of the CA's project made, tied to the CA and optionally to narrower
-//!   names and an end. Every request of an account looks its binding up (never cached): revoking
-//!   it, its end, or its maker no longer reaching the project stops the account at once.
+//! - An account needs External Account Binding: a binding (`acme_bindings`) is a key id and an
+//!   HMAC key an admin of the CA's project made, tied to the CA and optionally to narrower names
+//!   and an end. Every request of an account looks its binding up (never cached): revoking it, its
+//!   end, or its maker no longer reaching the project stops the account at once.
+//! - The one exception is a device's (`device_attest.no_binding`, for Apple's MDM ACME payload,
+//!   which sends no binding): an account made without one orders only a permanent identifier on
+//!   the CA's device inventory ([`devices`]), one an order, proven by hardware attestation. It's
+//!   rate-limited per account and per client address, and stops once the CA turns it off.
 //! - An order's names are within the CA's policy and the binding's names. Each is then proven with
 //!   `http-01`, `dns-01` or `tls-alpn-01` through rolld's [`Checks`] (outside any transaction), or,
 //!   where the CA pre-authorizes, valid at once: the binding's key is then the whole proof. A name
@@ -16,16 +20,23 @@
 //!   changed since the order), then signs the CSR through the same path as `…/cas/{id}/sign`
 //!   (`source: "acme"`): the CA's list, revocation, the CRL and OCSP all have it. `revoke-cert`
 //!   takes the ordering account's signature or the certificate's own key's.
+//! - A device's permanent identifier (draft-ietf-acme-device-attest) is proven with
+//!   `device-attest-01` on CAs whose admin turned device attestation on: an Apple or Android
+//!   hardware attestation of the key its CSR carries ([`attest`]). Never pre-authorized, never reused.
 //! - Nonces, accounts, orders, authorizations and challenges live in the database, so any node of
 //!   a fleet answers any request; each read-then-write (using a nonce, claiming a challenge or an
 //!   order, issuing) is one write. Expired nonces, orders and certificates go in the sweep.
 
+pub(crate) mod attest;
 pub(crate) mod bindings;
+pub(crate) mod devices;
 mod http;
 mod jws;
 
-pub use bindings::{Binding, NewBinding, NewKey, Settings};
+pub use attest::DeviceAttest;
+pub use bindings::{AcmeChange, Binding, NewBinding, NewKey, Settings};
 pub(crate) use bindings::forget_ca;
+pub use devices::{AddDevices, Device, DevicePage, DeviceQuery, DevicesAdded, DevicesRemoved, NewDevice, RemoveDevices};
 use bindings::{binding_allows, eab_aad};
 pub(crate) use http::routes;
 
@@ -36,7 +47,9 @@ use code_sql::{Conn, OptionalExtension, params};
 use jws::{Jwk, Jws, b64, unb64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
-use std::sync::{Arc, OnceLock};
+use attest::{Attested, PERMANENT_IDENTIFIER};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS acme_bindings (
@@ -126,11 +139,31 @@ CREATE TABLE IF NOT EXISTS acme_nonces (
     expires_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS acme_nonces_expiry ON acme_nonces (expires_at);
+CREATE TABLE IF NOT EXISTS acme_devices (
+    ca_id TEXT NOT NULL,
+    identifier TEXT NOT NULL,
+    label TEXT NOT NULL,
+    expires_at INTEGER,
+    added_at INTEGER NOT NULL,
+    added_by TEXT NOT NULL,
+    PRIMARY KEY (ca_id, identifier)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS acme_keys (
     name TEXT PRIMARY KEY,
     secret BLOB NOT NULL
 ) WITHOUT ROWID;
 ";
+
+/// Indexes on columns added after [`SCHEMA`]: accounts' and orders' client address (accounts
+/// without a binding only), and the device a certificate was issued to through the inventory.
+pub(crate) const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS acme_accounts_ip ON acme_accounts (ca_id, ip, created_at);
+CREATE INDEX IF NOT EXISTS acme_orders_ip ON acme_orders (ca_id, ip, created_at);
+CREATE INDEX IF NOT EXISTS acme_certs_device ON acme_certs (ca_id, device);
+";
+
+/// What `acme_accounts.binding_id` holds for an account made without a binding.
+const NO_BINDING: &str = "";
 
 /// The largest request (a JWS; a CSR rides inside one).
 pub(crate) const JWS_MAX: usize = 64 * 1024;
@@ -141,6 +174,14 @@ const BINDING_NAMES_MAX: usize = 50;
 const ORDERS_PER_DAY: i64 = 300;
 const ACCOUNTS_PER_BINDING: i64 = 50;
 const BINDINGS_MAX: i64 = 200;
+/// Accounts without a binding: those one client address makes on a CA in an hour, and the orders
+/// it makes in an hour; the orders one such account makes in an hour; how long one that has no
+/// order is kept.
+const DEVICE_ACCOUNTS_PER_ADDRESS_HOUR: i64 = 500;
+const DEVICE_ORDERS_PER_ADDRESS_HOUR: i64 = 1_000;
+const DEVICE_ORDERS_PER_ACCOUNT_HOUR: i64 = 10;
+const DEVICE_ACCOUNT_IDLE_MS: i64 = 30 * 24 * 60 * 60_000;
+const HOUR_MS: i64 = 60 * 60_000;
 /// How long a nonce, an order and its authorizations last; how long an order's row is kept after.
 const NONCE_MS: i64 = 60 * 60_000;
 const ORDER_MS: i64 = 24 * 60 * 60_000;
@@ -181,11 +222,20 @@ pub enum AlpnFailure {
     Incorrect(String),
 }
 
-/// ACME's state on a node: rolld's checks once it says, and the nonce key once read.
+/// How long Google's revocation list is kept before it's read again, and the longest it's used
+/// while it can't be read; the most of it read.
+const STATUS_FRESH_MS: i64 = 60 * 60_000;
+const STATUS_STALE_MS: i64 = 24 * 60 * 60_000;
+const STATUS_MAX: usize = 4 << 20;
+
+/// ACME's state on a node: rolld's checks once it says, the nonce key once read, the device
+/// attestation roots, and Google's revocation list as last read.
 #[derive(Default)]
 pub(crate) struct State {
     checks: OnceLock<Arc<dyn Checks>>,
     nonce_key: OnceLock<[u8; 32]>,
+    roots: OnceLock<attest::Roots>,
+    revoked: Mutex<Option<(i64, Arc<HashSet<String>>)>>,
 }
 
 /// An RFC 8555 problem document (`urn:ietf:params:acme:error:<kind>`). Never key material.
@@ -297,8 +347,9 @@ struct Account {
     contact: Vec<String>,
 }
 
-/// A live binding: whom an account acts as.
+/// A live binding, or the CA's devices for an account without one: whom an account acts as.
 struct Live {
+    /// The binding's id ([`NO_BINDING`] for an account without one).
     id: String,
     project: String,
     label: String,
@@ -307,12 +358,47 @@ struct Live {
     policy: Policy,
     ca_name: String,
     pre_authorize: bool,
+    device: DeviceAttest,
 }
 
 impl Live {
+    /// An account made without a binding: devices on the CA's inventory only.
+    fn device_only(&self) -> bool {
+        self.id == NO_BINDING
+    }
+
+    /// Who the account is in the audit log and on the certificates it gets.
+    fn acting_as(&self, account: &str) -> String {
+        if self.device_only() { format!("acme:account:{account}") } else { format!("acme:{}", self.id) }
+    }
+
+    /// What an issuance's audit row says the account acted with.
+    fn described(&self) -> String {
+        if self.device_only() {
+            return "no binding: a device on the CA's inventory".into();
+        }
+        let label = if self.label.is_empty() { String::new() } else { format!(" {}", self.label) };
+        format!("binding {}{label}, made by {}", self.id, self.created_by)
+    }
+
+    /// Whether an account with this binding may order a device's permanent identifier: the CA
+    /// takes device attestation, and the binding isn't narrowed to names.
+    fn takes_device(&self) -> std::result::Result<(), String> {
+        if !self.device.on() {
+            return Err(format!("{} takes no device attestation: an admin of its project turns it on (device_attest)", self.ca_name));
+        }
+        if let Some(names) = &self.names {
+            return Err(format!("this account's binding takes only {}: a device orders with a binding that names nothing", names.join(", ")));
+        }
+        Ok(())
+    }
+
     /// Whether an account with this binding may have `value`: within the CA's policy and the
     /// binding's names. Checked at new-order and again at finalize.
     fn takes(&self, value: &str) -> std::result::Result<(), String> {
+        if self.device_only() {
+            return Err(format!("an account made without an external account binding orders only a device on {}'s inventory, by its permanent-identifier", self.ca_name));
+        }
         if !self.policy.allows(value) {
             let ips = if self.policy.allow_ip { " and IP addresses" } else { "" };
             return Err(format!("{} doesn't sign for {value}: it takes names under {}{ips}", self.ca_name, self.policy.domains.join(", ")));
@@ -354,14 +440,34 @@ fn token() -> String {
     b64(&raw)
 }
 
-/// An identifier from an order: `dns` (a name or a wildcard one level down) or `ip`, normalized.
+/// An identifier from an order: `dns` (a name or a wildcard one level down) or `ip`, normalized;
+/// or a device's `permanent-identifier`, exactly as sent.
 fn identifier(v: &Json) -> Acme<(String, String)> {
     let kind = v["type"].as_str().unwrap_or_default();
-    let value = v["value"].as_str().unwrap_or_default().trim();
+    let raw = v["value"].as_str().unwrap_or_default();
+    let value = raw.trim();
     if value.is_empty() || value.len() > 253 {
         return Err(Problem::malformed("an identifier is {type, value}"));
     }
     match kind {
+        PERMANENT_IDENTIFIER => {
+            // draft-ietf-acme-device-attest §3.1: device-identifier-value ["/" assigner-value].
+            let (device, assigner) = match raw.split_once('/') {
+                Some((d, a)) => (d, Some(a)),
+                None => (raw, None),
+            };
+            if device.is_empty() || assigner.is_some_and(|a| !dotted_oid(a)) {
+                return Err(Problem::malformed("a permanent identifier is the device's identifier, then optionally / and its assigner's OID"));
+            }
+            if assigner.is_some() {
+                return Err(Problem::new("rejectedIdentifier", 400, "roll attests no assigner: order the device's identifier alone"));
+            }
+            if device.chars().count() > attest::IDENTIFIER_MAX || device.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(Problem::new("rejectedIdentifier", 400, format!("a device's identifier is up to {} printable characters, no spaces", attest::IDENTIFIER_MAX)));
+            }
+            Ok((kind.into(), device.into()))
+        }
+        "hardware-module" => Err(Problem::new("unsupportedIdentifier", 400, "roll attests a device's permanent-identifier, not hardware-module")),
         "dns" => {
             let name = value.trim_end_matches('.').to_ascii_lowercase();
             if !pki::is_domain(&name) || name.parse::<std::net::IpAddr>().is_ok() {
@@ -370,8 +476,15 @@ fn identifier(v: &Json) -> Acme<(String, String)> {
             Ok(("dns".into(), name))
         }
         "ip" => value.parse::<std::net::IpAddr>().map(|ip| ("ip".into(), ip.to_string())).map_err(|_| Problem::new("rejectedIdentifier", 400, format!("{value} isn't an IP address"))),
-        _ => Err(Problem::new("unsupportedIdentifier", 400, format!("identifiers are dns or ip, not {kind}"))),
+        _ => Err(Problem::new("unsupportedIdentifier", 400, format!("identifiers are dns, ip or permanent-identifier, not {kind}"))),
     }
+}
+
+/// A dotted-decimal OID as the draft's ABNF has it.
+fn dotted_oid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    let component = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (p == "0" || !p.starts_with('0'));
+    parts.len() >= 2 && parts.iter().all(|p| component(p)) && matches!(parts[0], "0" | "1" | "2") && (parts[0] == "2" || parts[1].parse::<u32>().is_ok_and(|n| n < 40))
 }
 
 impl Secrets {
@@ -406,17 +519,19 @@ impl Secrets {
         if fresh { Ok(()) } else { Err(bad("that nonce was used: each is good for one request")) }
     }
 
-    /// The directory (RFC 8555 §7.1.1). External Account Binding is always required.
+    /// The directory (RFC 8555 §7.1.1). External Account Binding is required unless the CA takes
+    /// devices' accounts without one.
     pub(crate) fn acme_directory(&self, ca: &str) -> Acme<Json> {
         self.ca_of(None, ca).map_err(|_| Problem::not_found("CA"))?;
         let b = self.acme_base(ca)?;
+        let required = !self.ca_device_attest(ca)?.without_binding();
         Ok(json!({
             "newNonce": format!("{b}/new-nonce"),
             "newAccount": format!("{b}/new-account"),
             "newOrder": format!("{b}/new-order"),
             "revokeCert": format!("{b}/revoke-cert"),
             "keyChange": format!("{b}/key-change"),
-            "meta": { "externalAccountRequired": true },
+            "meta": { "externalAccountRequired": required },
         }))
     }
 
@@ -435,18 +550,21 @@ impl Secrets {
     /// by someone who can no longer reach the project, or of a deleted project, and the account
     /// stops.
     fn live(&self, ca: &str, binding: &str) -> Acme<Live> {
-        type Row = (String, String, Option<String>, Option<i64>, Option<i64>, String, String, String, Option<i64>, i64);
+        if binding == NO_BINDING {
+            return self.live_device_only(ca);
+        }
+        type Row = (String, String, Option<String>, Option<i64>, Option<i64>, String, String, String, Option<i64>, i64, Option<String>);
         let row: Option<Row> = self.db.read(|c| {
             c.query_row(
                 "SELECT b.project_id, b.label, b.names, b.expires_at, b.revoked_at, b.created_by, a.policy, a.name, a.acme_preauthorize,
-                        (SELECT COUNT(*) FROM projects p WHERE p.project_id = b.project_id AND p.forgotten_at IS NULL)
+                        (SELECT COUNT(*) FROM projects p WHERE p.project_id = b.project_id AND p.forgotten_at IS NULL), a.acme_device_attest
                  FROM acme_bindings b JOIN cas a ON a.id = b.ca_id WHERE b.id = ? AND b.ca_id = ?",
                 [binding, ca],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
             )
             .optional()
         })?;
-        let (project, label, names, expires_at, revoked_at, created_by, policy, ca_name, pre, live) = row.ok_or_else(|| Problem::unauthorized("no such external account binding on this CA"))?;
+        let (project, label, names, expires_at, revoked_at, created_by, policy, ca_name, pre, live, device) = row.ok_or_else(|| Problem::unauthorized("no such external account binding on this CA"))?;
         // A deleted project's CA issues nothing (its CRL is still served); it issues again if the
         // project is recovered.
         if live == 0 {
@@ -463,7 +581,35 @@ impl Secrets {
             return Err(Problem::unauthorized("whoever made the external account binding can no longer reach its project"));
         }
         let policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
-        Ok(Live { id: binding.to_string(), project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name, pre_authorize: pre.unwrap_or(0) != 0 })
+        Ok(Live { id: binding.to_string(), project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name, pre_authorize: pre.unwrap_or(0) != 0, device: DeviceAttest::stored(device.as_deref()) })
+    }
+
+    /// What an account without a binding acts as: the CA's devices, while it takes them that way
+    /// and its project isn't deleted. Looked up on every request.
+    fn live_device_only(&self, ca: &str) -> Acme<Live> {
+        let row: Option<(String, String, String, i64, Option<String>)> = self.db.read(|c| {
+            c.query_row(
+                "SELECT a.project_id, a.policy, a.name, (SELECT COUNT(*) FROM projects p WHERE p.project_id = a.project_id AND p.forgotten_at IS NULL), a.acme_device_attest FROM cas a WHERE a.id = ?",
+                [ca],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+        })?;
+        let (project, policy, ca_name, live, device) = row.ok_or_else(|| Problem::not_found("CA"))?;
+        if live == 0 {
+            return Err(Problem::unauthorized("the CA's project was deleted"));
+        }
+        let device = DeviceAttest::stored(device.as_deref());
+        if !device.without_binding() {
+            return Err(Problem::unauthorized(format!("{ca_name} no longer takes accounts without an external account binding")));
+        }
+        let policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
+        Ok(Live { id: NO_BINDING.into(), project, label: String::new(), names: None, created_by: String::new(), policy, ca_name, pre_authorize: false, device })
+    }
+
+    fn ca_device_attest(&self, ca: &str) -> Result<DeviceAttest> {
+        let device: Option<String> = self.db.read(|c| c.query_row("SELECT acme_device_attest FROM cas WHERE id = ?", [ca], |r| r.get(0)))?;
+        Ok(DeviceAttest::stored(device.as_deref()))
     }
 
     /// Who an ACME request is in the audit log: `principal` and the client's address.
@@ -554,7 +700,9 @@ impl Secrets {
         if p["onlyReturnExisting"] == true {
             return Err(Problem::new("accountDoesNotExist", 400, "no account has this key on this CA"));
         }
-        let eab = p.get("externalAccountBinding").ok_or_else(|| Problem::new("externalAccountRequired", 403, "this CA needs an external account binding: ask an admin of its project for a key id and HMAC key (roll secrets cas acme eab add)"))?;
+        let Some(eab) = p.get("externalAccountBinding") else {
+            return self.new_device_account(req, &p, key, &thumbprint);
+        };
         let inner = Jws::from_json(eab)?;
         let kid = inner.header.kid.as_deref().ok_or_else(|| Problem::malformed("the external account binding names its key id (kid)"))?;
         if inner.header.nonce.is_some() || inner.header.jwk.is_some() || inner.header.url != req.url {
@@ -589,6 +737,39 @@ impl Secrets {
         if !made {
             // Another node made this key's account at the same moment.
             return self.existing_account(req, &thumbprint)?.ok_or_else(|| Problem::new("serverInternal", 500, "try again"));
+        }
+        Ok(Answer { status: 201, body: Body::Json(Secrets::account_json(req, &id, "valid", &contact)), location: Some(req.account_url(&id)), up: None })
+    }
+
+    /// An account without a binding, on a CA that takes devices' accounts that way: it orders only
+    /// devices on the CA's inventory. At most [`DEVICE_ACCOUNTS_PER_ADDRESS_HOUR`] from one client
+    /// address an hour.
+    fn new_device_account(&self, req: &Req<'_>, p: &Json, key: Jwk, thumbprint: &str) -> Acme<Answer> {
+        if !self.ca_device_attest(req.ca)?.without_binding() {
+            return Err(Problem::new("externalAccountRequired", 403, "this CA needs an external account binding: ask an admin of its project for a key id and HMAC key (roll secrets cas acme eab add)"));
+        }
+        let live = self.live_device_only(req.ca)?;
+        let contact = contact_of(p)?;
+        let id = names::new_id("acct", 16);
+        let now = self.db.now_ms()?;
+        let ip = req.ip.clone().unwrap_or_default();
+        let caller = Secrets::acme_caller(&live.acting_as(&id), &req.ip);
+        let made = self.db.write(|c| {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM acme_accounts WHERE ca_id = ? AND ip = ? AND created_at > ?", params![req.ca, ip, now - HOUR_MS], |r| r.get(0))?;
+            if n >= DEVICE_ACCOUNTS_PER_ADDRESS_HOUR {
+                return Err(Error::TooMany(format!("this address made {DEVICE_ACCOUNTS_PER_ADDRESS_HOUR} accounts without a binding on this CA in the last hour: that's the most; try again later")));
+            }
+            let made = c.execute(
+                "INSERT INTO acme_accounts (id, ca_id, binding_id, thumbprint, jwk, contact, status, created_at, ip) VALUES (?, ?, ?, ?, ?, ?, 'valid', ?, ?) ON CONFLICT (ca_id, thumbprint) DO NOTHING",
+                params![id, req.ca, NO_BINDING, thumbprint, key.canonical(), crate::json(&contact), now, ip],
+            )? == 1;
+            if made {
+                audit::record(c, self.keys()?, &live.project, &caller, "ca.acme.account", None, None, &[], &format!("{}: ACME account {id} made without a binding (devices on the inventory only)", live.ca_name), now)?;
+            }
+            Ok(made)
+        })?;
+        if !made {
+            return self.existing_account(req, thumbprint)?.ok_or_else(|| Problem::new("serverInternal", 500, "try again"));
         }
         Ok(Answer { status: 201, body: Body::Json(Secrets::account_json(req, &id, "valid", &contact)), location: Some(req.account_url(&id)), up: None })
     }
@@ -640,15 +821,29 @@ impl Secrets {
     fn new_order(&self, req: &Req<'_>, jws: &Jws, (a, live): &(Account, Live)) -> Acme<Answer> {
         let p = jws.json()?;
         let list = p["identifiers"].as_array().filter(|l| !l.is_empty() && l.len() <= NAMES_MAX).ok_or_else(|| Problem::malformed(format!("an order names 1–{NAMES_MAX} identifiers")))?;
+        if live.device_only() && list.len() != 1 {
+            return Err(Problem::new("rejectedIdentifier", 400, "an account without an external account binding orders one device's permanent-identifier an order"));
+        }
         let mut ids: Vec<(String, String)> = vec![];
         for v in list {
             let (kind, value) = identifier(v)?;
-            live.takes(&value).map_err(|m| Problem::new("rejectedIdentifier", 400, m))?;
-            if !ids.iter().any(|(_, v)| *v == value) {
+            let takes = if kind == PERMANENT_IDENTIFIER { live.takes_device() } else { live.takes(&value) };
+            takes.map_err(|m| Problem::new("rejectedIdentifier", 400, m))?;
+            if !ids.iter().any(|(k, v)| *k == kind && *v == value) {
                 ids.push((kind, value));
             }
         }
-        if !live.pre_authorize && self.acme.checks.get().is_none() {
+        // One device a certificate: its key is the one it attested.
+        let devices = ids.iter().filter(|(k, _)| k == PERMANENT_IDENTIFIER).count();
+        if devices > 0 && ids.len() > 1 {
+            return Err(Problem::new("rejectedIdentifier", 400, "an order for a device names its permanent identifier alone"));
+        }
+        if live.device_only() {
+            self.inventoried(&live.project, req.ca, &live.ca_name, &ids[0].1)?.map_err(|m| Problem::new("rejectedIdentifier", 400, m))?;
+        }
+        // An account without a binding: its orders are counted by account and by client address.
+        let ip = live.device_only().then(|| req.ip.clone().unwrap_or_default());
+        if devices == 0 && !live.pre_authorize && self.acme.checks.get().is_none() {
             return Err(Problem::new("rejectedIdentifier", 400, "this server validates no challenges: an admin of the CA's project can pre-authorize its bindings' names"));
         }
         let now = self.db.now_ms()?;
@@ -658,9 +853,24 @@ impl Secrets {
             if recent >= ORDERS_PER_DAY {
                 return Err(Error::TooMany(format!("this account made {ORDERS_PER_DAY} orders in the last day: that's the most")));
             }
+            if let Some(ip) = &ip {
+                let hour: i64 = c.query_row("SELECT COUNT(*) FROM acme_orders WHERE account_id = ? AND created_at > ?", params![a.id, now - HOUR_MS], |r| r.get(0))?;
+                if hour >= DEVICE_ORDERS_PER_ACCOUNT_HOUR {
+                    return Err(Error::TooMany(format!("this account made {DEVICE_ORDERS_PER_ACCOUNT_HOUR} orders in the last hour: that's the most for an account without a binding")));
+                }
+                let from: i64 = c.query_row("SELECT COUNT(*) FROM acme_orders WHERE ca_id = ? AND ip = ? AND created_at > ?", params![req.ca, ip, now - HOUR_MS], |r| r.get(0))?;
+                if from >= DEVICE_ORDERS_PER_ADDRESS_HOUR {
+                    return Err(Error::TooMany(format!("this address made {DEVICE_ORDERS_PER_ADDRESS_HOUR} orders without a binding on this CA in the last hour: that's the most; try again later")));
+                }
+            }
             let mut expires = now + ORDER_MS;
             let mut reused: Vec<Option<String>> = vec![];
             for (kind, value) in &ids {
+                // A device's attestation is of the key this order's CSR carries: never reused.
+                if kind == PERMANENT_IDENTIFIER {
+                    reused.push(None);
+                    continue;
+                }
                 let bare = value.strip_prefix("*.").unwrap_or(value);
                 let found: Option<(String, i64)> = c
                     .query_row(
@@ -676,8 +886,8 @@ impl Secrets {
             }
             let idents: Vec<Ident> = ids.iter().map(|(k, v)| Ident { r#type: k.clone(), value: v.clone() }).collect();
             c.execute(
-                "INSERT INTO acme_orders (id, ca_id, account_id, identifiers, status, expires_at, created_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)",
-                params![order, req.ca, a.id, crate::json(&idents), expires, now],
+                "INSERT INTO acme_orders (id, ca_id, account_id, identifiers, status, expires_at, created_at, ip) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
+                params![order, req.ca, a.id, crate::json(&idents), expires, now, ip],
             )?;
             for ((kind, value), reuse) in ids.iter().zip(&reused) {
                 if let Some(az) = reuse {
@@ -685,20 +895,24 @@ impl Secrets {
                     continue;
                 }
                 let az = names::new_id("az", 16);
-                let wildcard = value.starts_with("*.");
-                let bare = value.strip_prefix("*.").unwrap_or(value);
-                let status = if live.pre_authorize { "valid" } else { "pending" };
+                let device = kind == PERMANENT_IDENTIFIER;
+                let wildcard = !device && value.starts_with("*.");
+                let bare = if wildcard { &value[2..] } else { value.as_str() };
+                // A binding's word never proves a device.
+                let pre = live.pre_authorize && !device;
+                let status = if pre { "valid" } else { "pending" };
                 c.execute(
                     "INSERT INTO acme_authz (id, order_id, ca_id, account_id, kind, value, wildcard, status, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![az, order, req.ca, a.id, kind, bare, i64::from(wildcard), status, now + ORDER_MS],
                 )?;
                 c.execute("INSERT INTO acme_order_authz (order_id, authz_id) VALUES (?, ?)", params![order, az])?;
-                if live.pre_authorize {
+                if pre {
                     continue;
                 }
                 // http-01 and tls-alpn-01 can't prove a wildcard; dns-01 and tls-alpn-01 (here)
-                // can't prove an IP address.
+                // can't prove an IP address; a device proves itself only by attestation.
                 let types: &[&str] = match (kind.as_str(), wildcard) {
+                    (PERMANENT_IDENTIFIER, _) => &[attest::CHALLENGE],
                     ("dns", true) => &["dns-01"],
                     ("dns", false) => &["http-01", "dns-01", "tls-alpn-01"],
                     _ => &["http-01"],
@@ -720,13 +934,37 @@ impl Secrets {
 
     /// finalize (RFC 8555 §7.4): the CSR names exactly the order's identifiers; it's signed through
     /// the CA's own path (`source: "acme"`), recorded, audited and the order made valid in one write.
+    /// A device's CSR carries the key it attested, and names nothing but its permanent identifier.
     fn finalize(&self, req: &Req<'_>, jws: &Jws, (a, live): &(Account, Live), id: &str) -> Acme<Answer> {
         let p = jws.json()?;
         let der = unb64(p["csr"].as_str().ok_or_else(|| Problem::malformed("finalize takes {csr}: the CSR's DER, base64url"))?, "csr")?;
-        let pem = format!("-----BEGIN CERTIFICATE REQUEST-----\n{}\n-----END CERTIFICATE REQUEST-----\n", base64_lines(&der));
-        let (csr, mut names) = pki::read_csr(&pem).map_err(|e| Problem::new("badCSR", 400, Problem::from(e).detail))?;
-        names.sort();
-        names.dedup();
+        let device = self.device_order(&a.id, id)?;
+        let (subject, names) = match &device {
+            None => {
+                let pem = format!("-----BEGIN CERTIFICATE REQUEST-----\n{}\n-----END CERTIFICATE REQUEST-----\n", base64_lines(&der));
+                let (csr, mut names) = pki::read_csr(&pem).map_err(|e| Problem::new("badCSR", 400, Problem::from(e).detail))?;
+                names.sort();
+                names.dedup();
+                (Csr::Names(Box::new(csr)), names)
+            }
+            Some((identifier, attested)) => {
+                let (public, key) = attest::device_csr(&der, identifier).map_err(|m| Problem::new("badCSR", 400, m))?;
+                match attested {
+                    Some(att) if att.key == key => (Csr::Device(public), vec![]),
+                    Some(_) => return Err(Problem::new("badCSR", 400, "the CSR's key isn't the key the device attested: sign it with the attested key")),
+                    None => return Err(Problem::new("orderNotReady", 403, "the order is pending: finalize it once the device's attestation is valid")),
+                }
+            }
+        };
+        // A device ordered without a binding is still on the inventory (and again as it's issued).
+        let inventoried = match (&device, live.device_only()) {
+            (Some((identifier, _)), true) => {
+                self.inventoried(&live.project, req.ca, &live.ca_name, identifier)?.map_err(Problem::unauthorized)?;
+                Some(identifier.clone())
+            }
+            (None, true) => return Err(Problem::unauthorized("an account without an external account binding orders only devices")),
+            (_, false) => None,
+        };
         let now = self.db.now_ms()?;
         // Claimed in one write: no two nodes sign one order.
         let claimed = self.db.write(|c| {
@@ -736,14 +974,21 @@ impl Secrets {
                 return Ok(Err(o.status));
             }
             // The CA's policy or the binding may have narrowed since the order (or the
-            // authorization it reuses) was made.
-            for i in &o.identifiers {
-                live.takes(&i.value).map_err(Error::Forbidden)?;
-            }
-            let mut wanted: Vec<String> = o.identifiers.iter().map(|i| i.value.clone()).collect();
-            wanted.sort();
-            if wanted != names {
-                return Err(Error::BadRequest(format!("the CSR's names are exactly the order's: {}", wanted.join(", "))));
+            // authorization it reuses) was made; a device's format may be off since it attested.
+            if let Some((_, Some(att))) = &device {
+                live.takes_device().map_err(Error::Forbidden)?;
+                if !live.device.takes(&att.format) {
+                    return Err(Error::Forbidden(format!("{} no longer takes {} attestations", live.ca_name, att.format)));
+                }
+            } else {
+                for i in &o.identifiers {
+                    live.takes(&i.value).map_err(Error::Forbidden)?;
+                }
+                let mut wanted: Vec<String> = o.identifiers.iter().map(|i| i.value.clone()).collect();
+                wanted.sort();
+                if wanted != names {
+                    return Err(Error::BadRequest(format!("the CSR's names are exactly the order's: {}", wanted.join(", "))));
+                }
             }
             c.execute("UPDATE acme_orders SET status = 'processing', claimed_at = ? WHERE id = ?", params![now, id])?;
             Ok(Ok(()))
@@ -754,19 +999,43 @@ impl Secrets {
             Err(Error::BadRequest(m)) => return Err(Problem::new("badCSR", 400, m)),
             Err(e) => return Err(e.into()),
         }
-        let caller = Secrets::acme_caller(&format!("acme:{}", live.id), &req.ip);
+        let caller = Secrets::acme_caller(&live.acting_as(&a.id), &req.ip);
         let principal = caller.principal.clone();
-        let signed = self.sign_read(&live.project, req.ca, csr, names, None, "acme", &principal, |c, s, at| {
+        // A device's issuance names its attested identifier and the attestation's format, never
+        // the attestation.
+        let what = match &device {
+            Some((identifier, Some(att))) => {
+                let security = match att.security.as_deref() {
+                    Some("strongbox") => ", StrongBox",
+                    Some("tee") => ", TEE",
+                    _ => "",
+                };
+                Some(format!("device {identifier} ({} attestation{security})", att.format))
+            }
+            _ => None,
+        };
+        let commit = |c: &Conn<'_>, s: &pki::Signed, at: i64| {
+            if let Some(identifier) = &inventoried
+                && !devices::still_inventoried(c, req.ca, identifier, at)?
+            {
+                return Err(Error::Forbidden(format!("{identifier} was taken off {}'s device inventory", live.ca_name)));
+            }
             let chain = format!("{}{}", s.certificate, s.ca_chain);
+            let device = inventoried.as_deref().map(devices::device_key).transpose().map_err(Error::BadRequest)?;
             c.execute(
-                "INSERT INTO acme_certs (ca_id, serial, account_id, binding_id, order_id, chain, not_after) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![req.ca, s.serial, a.id, live.id, id, chain, s.not_after],
+                "INSERT INTO acme_certs (ca_id, serial, account_id, binding_id, order_id, chain, not_after, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![req.ca, s.serial, a.id, live.id, id, chain, s.not_after, device],
             )?;
             c.execute("UPDATE acme_orders SET status = 'valid', serial = ?, claimed_at = NULL WHERE id = ?", params![s.serial, id])?;
-            let label = if live.label.is_empty() { String::new() } else { format!(" {}", live.label) };
-            let summary = format!("{} issued {} over ACME for {} (binding {}{label}, made by {})", live.ca_name, s.serial, s.names.join(", "), live.id, live.created_by);
+            let what = what.clone().unwrap_or_else(|| s.names.join(", "));
+            let summary = format!("{} issued {} over ACME for {what} ({})", live.ca_name, s.serial, live.described());
             audit::record(c, self.keys()?, &live.project, &caller, "ca.acme.issue", None, None, &[], &summary, at)
-        });
+        };
+        let signed = match (subject, &device) {
+            (Csr::Device(public), Some((identifier, _))) => self.sign_device(&live.project, req.ca, public, identifier, "acme", &principal, commit),
+            (Csr::Names(csr), _) => self.sign_read(&live.project, req.ca, *csr, names, None, "acme", &principal, commit),
+            (Csr::Device(_), None) => Err(Error::Internal("a device's CSR on an order for names".into())),
+        };
         if let Err(e) = signed {
             // Let go of the order: it can be finalized again.
             let _ = self.db.write(|c| c.execute("UPDATE acme_orders SET status = 'pending', claimed_at = NULL WHERE id = ? AND status = 'processing'", [id]));
@@ -776,6 +1045,21 @@ impl Secrets {
             });
         }
         Ok(Answer { status: 200, body: Body::Json(self.order_json(req, a, id)?), location: Some(format!("{}/order/{id}", req.base)), up: None })
+    }
+
+    /// An order for a device: its permanent identifier and, once its challenge is valid, what the
+    /// attestation proved. None for an order for names (or no such order: the claim says so).
+    fn device_order(&self, account: &str, order: &str) -> Acme<Option<(String, Option<Attested>)>> {
+        let row: Option<(String, String, Option<String>)> = self.db.read(|c| {
+            c.query_row(
+                "SELECT z.value, z.status, z.attested FROM acme_order_authz l JOIN acme_authz z ON z.id = l.authz_id JOIN acme_orders o ON o.id = l.order_id
+                 WHERE l.order_id = ? AND o.account_id = ? AND z.kind = ?",
+                params![order, account, PERMANENT_IDENTIFIER],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+        })?;
+        Ok(row.map(|(value, status, attested)| (value, attested.filter(|_| status == "valid").and_then(|a| serde_json::from_str(&a).ok()))))
     }
 
     fn authz(&self, req: &Req<'_>, jws: &Jws, (a, _): &(Account, Live), id: &str) -> Acme<Answer> {
@@ -806,7 +1090,7 @@ impl Secrets {
 
     /// A challenge: POST-as-GET reads it; any JSON object asks roll to validate it now. The claim,
     /// then the check outside any transaction, then the result in one write.
-    fn challenge(&self, req: &Req<'_>, jws: &Jws, (a, _): &(Account, Live), id: &str) -> Acme<Answer> {
+    fn challenge(&self, req: &Req<'_>, jws: &Jws, (a, live): &(Account, Live), id: &str) -> Acme<Answer> {
         let row: Option<(String, String, String, String, String)> = self.db.read(|c| {
             c.query_row(
                 "SELECT h.authz_id, h.type, h.token, z.kind, z.value FROM acme_challenges h JOIN acme_authz z ON z.id = h.authz_id WHERE h.id = ? AND z.account_id = ? AND h.ca_id = ?",
@@ -816,7 +1100,20 @@ impl Secrets {
             .optional()
         })?;
         let (authz, typ, tok, kind, value) = row.ok_or_else(|| Problem::not_found("challenge"))?;
-        if !jws.post_as_get() && jws.json()?.is_object() {
+        let answer = if jws.post_as_get() { None } else { Some(jws.json()?).filter(Json::is_object) };
+        // device-attest-01 is answered with the attestation; anything else asks for nothing, and
+        // a device's challenge isn't claimed without one (the client can still send it).
+        let att_obj = match (&answer, typ.as_str()) {
+            (Some(p), attest::CHALLENGE) => {
+                let att = p["attObj"].as_str().ok_or_else(|| Problem::malformed("device-attest-01 is answered with {attObj}: the attestation object, CBOR, base64url"))?;
+                if att.len() > attest::ATT_OBJ_MAX * 4 / 3 + 4 {
+                    return Err(Problem::new("badAttestationStatement", 400, format!("an attestation object is {} KiB at most", attest::ATT_OBJ_MAX / 1024)));
+                }
+                Some(unb64(att, "attObj")?)
+            }
+            _ => None,
+        };
+        if answer.is_some() {
             let now = self.db.now_ms()?;
             let claimed = self.db.write(|c| {
                 let row: Option<(String, i64, String, Option<i64>)> = c
@@ -831,15 +1128,19 @@ impl Secrets {
                 Ok(true)
             })?;
             if claimed {
-                let outcome = self.validate(&typ, &kind, &value, &tok, &format!("{tok}.{}", a.thumbprint));
+                let key_auth = format!("{tok}.{}", a.thumbprint);
+                let outcome = match &att_obj {
+                    Some(att) => self.attest(&value, &tok, &key_auth, att, live.device).map(Some),
+                    None => self.validate(&typ, &kind, &value, &tok, &key_auth).map(|()| None),
+                };
                 let at = self.db.now_ms()?;
-                let (status, error) = match &outcome {
-                    Ok(()) => ("valid", None),
-                    Err(p) => ("invalid", Some(p.body().to_string())),
+                let (status, error, attested) = match &outcome {
+                    Ok(attested) => ("valid", None, attested.as_ref().map(crate::json)),
+                    Err(p) => ("invalid", Some(p.body().to_string()), None),
                 };
                 self.db.write(|c| {
                     if c.execute("UPDATE acme_challenges SET status = ?, validated_at = ?, error = ? WHERE id = ? AND status = 'processing'", params![status, at, error, id])? == 1 {
-                        c.execute("UPDATE acme_authz SET status = ? WHERE id = ? AND status = 'pending'", params![status, authz])?;
+                        c.execute("UPDATE acme_authz SET status = ?, attested = ? WHERE id = ? AND status = 'pending'", params![status, attested, authz])?;
                     }
                     Ok::<_, Error>(())
                 })?;
@@ -888,6 +1189,54 @@ impl Secrets {
         }
     }
 
+    /// device-attest-01: the attestation verified against the CA's formats and the vendors' roots,
+    /// Google's revocation list read only for an Android one.
+    fn attest(&self, identifier: &str, token: &str, key_auth: &str, att_obj: &[u8], policy: DeviceAttest) -> Acme<Attested> {
+        let evidence = attest::Evidence { att_obj, token, key_auth, identifier };
+        let roots = self.acme.roots.get_or_init(attest::Roots::vendors);
+        let now = code_sql::now_ms().div_euclid(1000);
+        attest::verify(&evidence, policy, roots, now, &mut || self.google_revoked()).map_err(|m| Problem::new("badAttestationStatement", 403, m))
+    }
+
+    /// Google's revocation list of attestation certificates, read through rolld's guarded client
+    /// (public HTTPS, no redirects, bounded) at most hourly. While it can't be read, the last list
+    /// is used for a day; with none, no Android attestation is taken.
+    fn google_revoked(&self) -> std::result::Result<Arc<HashSet<String>>, String> {
+        let now = code_sql::now_ms();
+        let kept = self.acme.revoked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((at, list)) = &kept
+            && now - at < STATUS_FRESH_MS
+        {
+            return Ok(list.clone());
+        }
+        let read = match self.deliver.as_ref() {
+            Some(d) => d.get(attest::GOOGLE_STATUS, STATUS_MAX).map_err(|e| e.to_string()).and_then(|b| attest::status_list(&b)),
+            None => Err("this server fetches nothing".into()),
+        };
+        match read {
+            Ok(list) => {
+                let list = Arc::new(list);
+                *self.acme.revoked.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, list.clone()));
+                Ok(list)
+            }
+            Err(e) => {
+                tracing::warn!("roll secrets ACME: Google's attestation revocation list: {e}");
+                match kept {
+                    Some((at, list)) if now - at < STATUS_STALE_MS => Ok(list),
+                    _ => Err("Google's revocation list of attestation certificates couldn't be read, so no Android attestation is taken now: try again".into()),
+                }
+            }
+        }
+    }
+
+    /// The vendors' roots device attestations chain to, swapped for a test's own before the first
+    /// attestation. Tests only: rolld never calls it, so the pinned roots are the only ones.
+    #[doc(hidden)]
+    pub fn trust_device_attest_roots_for_tests(&self, apple: &[&str], google: &[&str]) -> Result<()> {
+        let roots = attest::Roots::from_pems(apple, google).map_err(Error::BadRequest)?;
+        self.acme.roots.set(roots).map_err(|_| Error::BadRequest("the device attestation roots are already in use".into()))
+    }
+
     /// The certificate and the CA's (`application/pem-certificate-chain`), for the account that
     /// ordered it.
     fn certificate(&self, req: &Req<'_>, (a, _): &(Account, Live), serial: &str) -> Acme<Answer> {
@@ -919,7 +1268,7 @@ impl Secrets {
             return Err(unknown());
         }
         let by = match acting {
-            Some((a, _)) if a.id == owner => format!("acme:{binding}"),
+            Some((a, live)) if a.id == owner => live.acting_as(&a.id),
             Some(_) => return Err(Problem::unauthorized("a certificate is revoked by the account that ordered it, or with its own key")),
             None if key.is_spki_of(&cert) => "acme:certificate-key".to_string(),
             None => return Err(Problem::unauthorized("the request isn't signed with the certificate's key")),
@@ -937,7 +1286,8 @@ impl Secrets {
                 Some(Some(_)) => Ok(Some(false)),
                 Some(None) => {
                     c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ?, reason = ? WHERE ca_id = ? AND serial = ?", params![now, by, reason, req.ca, serial])?;
-                    audit::record(c, self.keys()?, &project, &caller, "ca.revoke", None, None, &[], &format!("{ca_name} revoked {serial} over ACME (binding {binding})"), now)?;
+                    let with = if binding == NO_BINDING { "an account without a binding".to_string() } else { format!("binding {binding}") };
+                    audit::record(c, self.keys()?, &project, &caller, "ca.revoke", None, None, &[], &format!("{ca_name} revoked {serial} over ACME ({with})"), now)?;
                     Ok(Some(true))
                 }
             }
@@ -983,6 +1333,12 @@ impl Secrets {
         }
         Ok(ok(Secrets::account_json(req, &a.id, &a.status, &a.contact)))
     }
+}
+
+/// What finalize signs: a CSR for names, or a device's attested key.
+enum Csr {
+    Names(Box<rcgen::CertificateSigningRequestParams>),
+    Device(rcgen::SubjectPublicKeyInfo),
 }
 
 /// An order's identifier, as stored.

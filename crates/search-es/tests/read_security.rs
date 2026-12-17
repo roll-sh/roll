@@ -1626,6 +1626,312 @@ async fn a_pattern_past_the_bounds_is_refused_and_answered() {
     assert_eq!(call_with(&c, "POST", "/a1/_search", "{}", &link).await.0, 401, "the link's key once its maker is invalidated");
 }
 
+/// Review 6 of #2796, H1 and H3: an aggregation that answers from `_source` reads the source
+/// its reader may see. `significant_text` takes any path of it (`source_fields`), and
+/// `top_hits` under `nested` cuts the nested object out of the root's source: neither hands
+/// a reader a field its role hides. Elasticsearch 9.5.5 answers no buckets and the nested
+/// source without the leaf.
+#[tokio::test]
+async fn an_aggregation_that_reads_the_source_reads_it_as_its_reader_may() {
+    let c = Cluster::in_memory("fls-aggs").await;
+    set_up(&c, &[
+        ("PUT", "/fa", r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"docid":{"type":"keyword"},"title":{"type":"text"},"body":{"type":"text"},"secret":{"type":"keyword"},"secret_n":{"type":"long"},"items":{"type":"nested","properties":{"name":{"type":"keyword"},"price":{"type":"long"}}}}}}"#),
+        ("PUT", "/fa/_doc/1?refresh=true", r#"{"docid":"v1","title":"apple pie","body":"plainone words","secret":"fieldcanary1","secret_n":42424201,"items":[{"name":"vitem","price":31337001}]}"#),
+        ("PUT", "/fa/_doc/2?refresh=true", r#"{"docid":"v2","title":"apple tart","body":"plaintwo words","secret":"fieldcanary2","secret_n":42424202,"items":[{"name":"witem","price":31337002}]}"#),
+        // An exception list, a grant list, and both under a role query.
+        ("PUT", "/_security/role/far", r#"{"indices":[{"names":["fa"],"privileges":["read"],"field_security":{"grant":["*"],"except":["secret*","items.price"]}}]}"#),
+        ("PUT", "/_security/role/fag", r#"{"indices":[{"names":["fa"],"privileges":["read"],"field_security":{"grant":["docid","title","items.name"]}}]}"#),
+        ("PUT", "/_security/role/fad", r#"{"indices":[{"names":["fa"],"privileges":["read"],"query":{"term":{"docid":"v1"}},"field_security":{"grant":["*"],"except":["secret*","items.price"]}}]}"#),
+        ("PUT", "/_security/user/far", r#"{"password":"far-password-1","roles":["far"]}"#),
+        ("PUT", "/_security/user/fag", r#"{"password":"fag-password-1","roles":["fag"]}"#),
+        ("PUT", "/_security/user/fad", r#"{"password":"fad-password-1","roles":["fad"]}"#),
+    ])
+    .await;
+    const HIDDEN: [&str; 3] = ["fieldcanary", "424242", "31337"];
+    let read = |body: &'static str, user: Option<&'static str>| {
+        let c = &c;
+        async move {
+            let (s, v) = call(c, "POST", "/fa/_search", body, user).await;
+            assert_eq!(s, 200, "{user:?} {body}: {}", v.to_json());
+            v.to_json()
+        }
+    };
+    // H1. The paths of `source_fields` are read per document: under a `terms` on a visible
+    // key, each bucket would list its document's hidden values.
+    let significant = r#"{"size":0,"aggs":{"d":{"terms":{"field":"docid"},"aggs":{"x":{"significant_text":{"field":"title","min_doc_count":1,"source_fields":["secret","secret_n","items.price","body"]}}}}}}"#;
+    let whole = read(significant, None).await;
+    assert!(HIDDEN.iter().all(|h| whole.contains(h)) && whole.contains("plainone"), "the operator's answer has every path's values: {whole}");
+    let t = read(significant, Some("far")).await;
+    assert!(!HIDDEN.iter().any(|h| t.contains(h)) && t.contains("plainone"), "under an exception list: the visible path's terms alone: {t}");
+    for user in ["fag", "fad"] {
+        let t = read(significant, Some(user)).await;
+        assert!(!HIDDEN.iter().any(|h| t.contains(h)) && !t.contains("plaintwo"), "{user}: {t}");
+    }
+
+    // H3. A nested hit's source is its slice of the root's, as the reader may see the root.
+    for hits in [
+        r#"{"size":0,"aggs":{"x":{"nested":{"path":"items"},"aggs":{"h":{"top_hits":{"size":3}}}}}}"#,
+        // The request's own source filter names the hidden leaf.
+        r#"{"size":0,"aggs":{"x":{"nested":{"path":"items"},"aggs":{"h":{"top_hits":{"size":3,"_source":["items.name","items.price"]}}}}}}"#,
+    ] {
+        let whole = read(hits, None).await;
+        assert!(whole.contains(r#""price":31337001"#) && whole.contains("witem"), "the operator's nested hits: {whole}");
+        for (user, others) in [("far", true), ("fag", true), ("fad", false)] {
+            let t = read(hits, Some(user)).await;
+            assert!(t.contains(r#""name":"vitem""#) && !t.contains("31337") && !t.contains("price"), "{user}'s nested hits have no hidden leaf: {t}");
+            assert_eq!(t.contains("witem"), others, "{user} reads the other document's items: {t}");
+        }
+    }
+}
+
+/// Review 6 of #2796, M1 to M3, L1 and L2: what a role's field security hides stays hidden
+/// through a `flattened` field's keys, a field alias, an index filter and a mapped runtime
+/// field's script. Each row is what Elasticsearch 9.5.5 answers (the review's runs).
+#[tokio::test]
+async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() {
+    let c = Cluster::in_memory("fls-r6").await;
+    set_up(&c, &[
+        (
+            "PUT",
+            "/fr6",
+            r#"{"settings":{"number_of_shards":1},"mappings":{"runtime":{"rt_pub":{"type":"keyword","script":"if (doc['secret'].size() > 0) { emit(doc['secret'].value) }"}},"properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},"docid":{"type":"keyword"},"tag":{"type":"keyword"},"secret":{"type":"keyword","store":true},"secret_n":{"type":"long"},"flat":{"type":"flattened"},"pub_alias":{"type":"alias","path":"secret"},"pub_n":{"type":"alias","path":"secret_n"}}}}"#,
+        ),
+        ("PUT", "/fr6/_doc/1?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","event":{"category":"process"},"docid":"v1","tag":"t1","secret":"fieldcanary1","secret_n":42424201,"flat":{"k":"fieldcanaryflat","o":"open"}}"#),
+        ("PUT", "/fr6/_doc/2?refresh=true", r#"{"@timestamp":"2026-01-02T00:00:00Z","event":{"category":"process"},"docid":"v2","tag":"t2","secret":"fieldcanary2","secret_n":42424202,"flat":{"k":"other","o":"open"}}"#),
+        // An exception on the hidden fields and on one key; an exception on every key.
+        ("PUT", "/_security/role/r6x", r#"{"indices":[{"names":["fr6"],"privileges":["read"],"field_security":{"grant":["*"],"except":["secret*","flat.k"]}}]}"#),
+        ("PUT", "/_security/role/r6s", r#"{"indices":[{"names":["fr6"],"privileges":["read"],"field_security":{"grant":["*"],"except":["flat.*"]}}]}"#),
+        ("PUT", "/_security/user/r6x", r#"{"password":"r6x-password-1","roles":["r6x"]}"#),
+        ("PUT", "/_security/user/r6s", r#"{"password":"r6s-password-1","roles":["r6s"]}"#),
+    ])
+    .await;
+    const X: Option<&str> = Some("r6x");
+    let total = |v: &Value| v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64);
+    let search = |body: &'static str, user: Option<&'static str>| {
+        let c = &c;
+        async move { call(c, "POST", "/fr6/_search", body, user).await }
+    };
+
+    // M1. A flattened field's key is hidden by an exception on it, by name or by pattern.
+    let term_key = r#"{"query":{"term":{"flat.k":"fieldcanaryflat"}}}"#;
+    let agg_key = r#"{"size":0,"aggs":{"x":{"terms":{"field":"flat.k"}}}}"#;
+    assert_eq!(total(&search(term_key, None).await.1), Some(1), "the operator finds the key's value");
+    assert!(search(agg_key, None).await.1.to_json().contains("fieldcanaryflat"));
+    for user in ["r6x", "r6s"] {
+        let (s, v) = search(term_key, Some(user)).await;
+        assert_eq!((s, total(&v)), (200, Some(0)), "{user}: a term on a hidden key: {}", v.to_json());
+        let (s, v) = search(agg_key, Some(user)).await;
+        assert!(s == 200 && !v.to_json().contains("fieldcanaryflat"), "{user}: an aggregation on a hidden key: {s} {}", v.to_json());
+    }
+    let (s, v) = search(r#"{"query":{"term":{"flat.o":"open"}}}"#, X).await;
+    assert_eq!((s, total(&v)), (200, Some(2)), "a key the exception doesn't name: {}", v.to_json());
+
+    // M3. `_terms_enum` through an alias of a hidden field lists nothing.
+    let enumerate = |body: &'static str, user: Option<&'static str>| {
+        let c = &c;
+        async move {
+            let (s, v) = call(c, "POST", "/fr6/_terms_enum", body, user).await;
+            assert_eq!(s, 200, "{user:?} {body}: {}", v.to_json());
+            v.get("terms").map(Value::to_json).unwrap_or_default()
+        }
+    };
+    assert!(enumerate(r#"{"field":"pub_alias"}"#, None).await.contains("fieldcanary1"), "the operator's terms through the alias");
+    assert_eq!(enumerate(r#"{"field":"pub_alias"}"#, X).await, "[]", "an alias of a hidden field");
+    assert_eq!(enumerate(r#"{"field":"tag"}"#, X).await, r#"["t1","t2"]"#, "a visible field's terms");
+
+    // M2. An index filter on a hidden field answers the same wherever the field's values
+    // end: nothing is rewritten on them. (The operator's answer follows the bounds.)
+    let inside = r#"{"index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#;
+    let past = r#"{"index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#;
+    let listed = |body: &'static str, user: Option<&'static str>| {
+        let c = &c;
+        async move {
+            let (s, v) = call(c, "POST", "/fr6/_field_caps?fields=tag", body, user).await;
+            assert_eq!(s, 200, "{user:?} {body}: {}", v.to_json());
+            v.get("indices").map(Value::to_json).unwrap_or_default()
+        }
+    };
+    assert_eq!((listed(inside, None).await, listed(past, None).await), (r#"["fr6"]"#.to_string(), "[]".to_string()), "the operator's index filter");
+    assert_eq!(listed(inside, X).await, listed(past, X).await, "field caps: the same inside and past a hidden field's values");
+    let enum_inside = r#"{"field":"tag","index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#;
+    let enum_past = r#"{"field":"tag","index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#;
+    assert_ne!(enumerate(enum_inside, None).await, enumerate(enum_past, None).await, "the operator's terms follow the bounds");
+    assert_eq!(enumerate(enum_inside, X).await, enumerate(enum_past, X).await, "_terms_enum: the same inside and past");
+
+    // L2. An alias of a hidden field has no capabilities and is no column.
+    let (s, v) = call(&c, "GET", "/fr6/_field_caps?fields=pub_alias,pub_n,rt_pub,tag", "", X).await;
+    let mut fields: Vec<String> = v.get("fields").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    fields.sort();
+    assert!(s == 200 && fields == ["rt_pub", "tag"], "field caps under an exception: {s} {}", v.to_json());
+    for (what, uri, body) in [
+        ("ES|QL", "/_query", r#"{"query":"FROM fr6 | KEEP pub_alias"}"#),
+        ("SQL", "/_sql", r#"{"query":"SELECT pub_alias FROM fr6"}"#),
+        ("EQL", "/fr6/_eql/search", r#"{"query":"process where pub_alias == \"fieldcanary1\""}"#),
+    ] {
+        let (s, v) = call(&c, "POST", uri, body, X).await;
+        assert!(s == 400 && v.to_json().contains("Unknown column [pub_alias]"), "{what}: {s} {}", v.to_json());
+        assert!(call(&c, "POST", uri, body, None).await.0 == 200, "{what}: the operator's column");
+    }
+
+    // L1. To a script a hidden field is mapped and no document has a value of it: a mapped
+    // runtime field over one has no value, and the rest of the request answers.
+    assert_eq!(total(&search(r#"{"query":{"term":{"rt_pub":"fieldcanary1"}}}"#, None).await.1), Some(1), "the operator's runtime field");
+    for (body, hits) in [
+        (r#"{"query":{"term":{"rt_pub":"fieldcanary1"}}}"#, 0),
+        (r#"{"query":{"exists":{"field":"rt_pub"}}}"#, 0),
+        (r#"{"_source":false,"fields":["*"]}"#, 2),
+        (r#"{"size":0,"aggs":{"x":{"terms":{"field":"rt_pub"}}}}"#, 2),
+        (r#"{"query":{"script":{"script":"doc['secret'].size() > 0"}}}"#, 0),
+        (r#"{"query":{"script":{"script":"doc.containsKey('secret')"}}}"#, 2),
+        (r#"{"_source":false,"script_fields":{"x":{"script":"doc['secret'].size()"}}}"#, 2),
+        (r#"{"_source":false,"script_fields":{"x":{"script":"params._fields['secret'].value"}}}"#, 2),
+    ] {
+        let (s, v) = search(body, X).await;
+        let t = v.to_json();
+        assert!(s == 200 && total(&v) == Some(hits) && !t.contains("fieldcanary"), "{body}: {s} {t}");
+    }
+    for (script, value) in [("doc['secret'].size()", "[0]"), ("params._fields['secret'].value", "[null]"), ("doc.containsKey('secret')", "[true]")] {
+        let (s, v) = call(&c, "POST", "/fr6/_search", &format!(r#"{{"size":1,"_source":false,"script_fields":{{"x":{{"script":"{script}"}}}}}}"#), X).await;
+        assert!(s == 200 && v.to_json().contains(&format!(r#""x":{value}"#)), "{script}: {s} {}", v.to_json());
+    }
+    // Its one value is asked for where there is none: Elasticsearch's 400, never a value.
+    let (s, v) = search(r#"{"_source":false,"script_fields":{"x":{"script":"doc['secret'].value"}}}"#, X).await;
+    assert!(s == 400 && v.to_json().contains("A document doesn't have a value for a field!"), "{s} {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/_query", r#"{"query":"FROM fr6 | KEEP rt_pub, docid | SORT docid"}"#, X).await;
+    assert!(s == 200 && !v.to_json().contains("fieldcanary") && v.to_json().contains(r#"[null,"v1"]"#), "ES|QL over the runtime field: {s} {}", v.to_json());
+
+    // The same in an aggregation's script, and through an alias of the hidden field,
+    // whatever the alias's own name (review 7 of #2796, L2: 9.5.5 answers the empty value).
+    for (body, want) in [
+        (r#"{"size":0,"aggs":{"x":{"terms":{"script":"doc['secret'].size()"}}}}"#, r#""doc_count":2"#),
+        (r#"{"size":0,"aggs":{"x":{"scripted_metric":{"init_script":"state.n = 0","map_script":"state.n += doc['secret'].size()","combine_script":"return state.n","reduce_script":"int t = 0; for (s in states) { t += s } return t"}}}}"#, r#""value":0"#),
+        (r#"{"size":0,"aggs":{"x":{"terms":{"script":"doc['pub_alias'].size()"}}}}"#, r#""doc_count":2"#),
+        (r#"{"size":1,"_source":false,"script_fields":{"x":{"script":"doc['pub_alias'].size()"}}}"#, r#""x":[0]"#),
+        (r#"{"size":1,"_source":false,"script_fields":{"x":{"script":"doc['pub_n'].size()"}}}"#, r#""x":[0]"#),
+        (r#"{"size":1,"_source":false,"script_fields":{"x":{"script":"doc.containsKey('pub_alias')"}}}"#, r#""x":[true]"#),
+    ] {
+        let (s, v) = search(body, X).await;
+        let t = v.to_json();
+        assert!(s == 200 && t.contains(want) && !t.contains("fieldcanary") && !t.contains("424242"), "{body}: {s} {t}");
+    }
+    let (s, v) = search(r#"{"size":1,"_source":false,"script_fields":{"x":{"script":"doc['pub_alias'].size()"}}}"#, None).await;
+    assert!(s == 200 && v.to_json().contains(r#""x":[1]"#), "the operator's script through the alias: {s} {}", v.to_json());
+}
+
+/// A linked cluster for [`a_search_over_a_linked_remote_reads_its_queries_documents_here`]:
+/// its requests go to `far` in process as its operator, and their bodies are kept.
+struct Far {
+    cluster: Cluster,
+    bodies: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl search_es::remote::links::Links for Far {
+    fn target(&self, _address: &str) -> Option<String> {
+        Some("far".into())
+    }
+
+    async fn may_link(&self, _local: &str, _target: &str) -> bool {
+        true
+    }
+
+    async fn has_credentials(&self, _local: &str, _alias: &str) -> bool {
+        true
+    }
+
+    async fn send(&self, _local: &str, _alias: &str, _target: &str, mut req: EsRequest) -> Result<search_es::rest::EsResponse, search_es::error::EsError> {
+        self.bodies.lock().unwrap().push(String::from_utf8_lossy(&req.body).into_owned());
+        req.headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("x-roll-"));
+        Ok(search_es::handle(&self.cluster, req).await)
+    }
+}
+
+/// Review 7 of #2796, L1: the documents a query names (a terms lookup, a `percolate` of a
+/// stored document, an `indexed_shape`) are the coordinating cluster's, read here as the
+/// request's reader before any cluster searches, as on Elasticsearch 9.5.5. A linked remote
+/// is sent the values, never the name: it would resolve it against its own indices.
+#[tokio::test]
+async fn a_search_over_a_linked_remote_reads_its_queries_documents_here() {
+    let far = Cluster::in_memory("far").await;
+    set_up(&far, &[
+        ("PUT", "/rd", r#"{"mappings":{"properties":{"tag":{"type":"keyword"},"loc":{"type":"geo_point"}}}}"#),
+        ("PUT", "/rd/_doc/v1?refresh=true", r#"{"tag":"t1","loc":{"lat":10,"lon":10}}"#),
+        ("PUT", "/rd/_doc/v2?refresh=true", r#"{"tag":"t2","loc":{"lat":50,"lon":50}}"#),
+        // The remote's own document of the same name says otherwise.
+        ("PUT", "/lk/_doc/l1?refresh=true", r#"{"vals":["t2"],"shape":{"type":"point","coordinates":[50,50]}}"#),
+        ("PUT", "/pq", r#"{"mappings":{"properties":{"q":{"type":"percolator"},"msg":{"type":"text"}}}}"#),
+        ("PUT", "/pq/_doc/q1?refresh=true", r#"{"q":{"match":{"msg":"alpha"}}}"#),
+        ("PUT", "/docs/_doc/d1?refresh=true", r#"{"msg":"omega"}"#),
+    ])
+    .await;
+    let link = std::sync::Arc::new(Far { cluster: far, bodies: Default::default() });
+    let mut cfg = search_es::ClusterConfig::new("near");
+    cfg.unsealed_secrets = true;
+    cfg.links = Some(link.clone());
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    set_up(&c, &[
+        ("PUT", "/_cluster/settings", r#"{"persistent":{"cluster.remote.far.seeds":["far"],"cluster.remote.far.skip_unavailable":false}}"#),
+        ("PUT", "/lk", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"vals":{"type":"keyword"},"shape":{"type":"geo_shape"}}}}"#),
+        ("PUT", "/lk/_doc/l1?refresh=true", r#"{"tenant":"a","vals":["t1"],"shape":{"type":"point","coordinates":[10,10]}}"#),
+        ("PUT", "/lk/_doc/l2?refresh=true", r#"{"tenant":"b","vals":["t2"]}"#),
+        ("PUT", "/docs/_doc/d1?refresh=true", r#"{"msg":"alpha"}"#),
+        // A reader under a role query, one under field security, one with no read of the lookup index.
+        ("PUT", "/_security/role/lkd", r#"{"indices":[{"names":["lk"],"privileges":["read"],"query":{"term":{"tenant":"a"}}}],"remote_indices":[{"clusters":["far"],"names":["*"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/role/lkf", r#"{"indices":[{"names":["lk"],"privileges":["read"],"field_security":{"grant":["*"],"except":["vals"]}}],"remote_indices":[{"clusters":["far"],"names":["*"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/role/lkn", r#"{"remote_indices":[{"clusters":["far"],"names":["*"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/user/lkd", r#"{"password":"lkd-password-1","roles":["lkd"]}"#),
+        ("PUT", "/_security/user/lkf", r#"{"password":"lkf-password-1","roles":["lkf"]}"#),
+        ("PUT", "/_security/user/lkn", r#"{"password":"lkn-password-1","roles":["lkn"]}"#),
+    ])
+    .await;
+    let ids = |v: &Value| -> Vec<String> { v.pointer(&["hits", "hits"]).and_then(Value::as_array).map(|h| h.iter().filter_map(|x| x.get("_id").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default() };
+    let sent = || link.bodies.lock().unwrap().last().cloned().unwrap_or_default();
+    let terms = |id: &str| format!(r#"{{"query":{{"terms":{{"tag":{{"index":"lk","id":"{id}","path":"vals"}}}}}}}}"#);
+
+    // A terms lookup: this cluster's `lk/l1` (t1), not the remote's (t2).
+    let (s, v) = call(&c, "POST", "/far:rd/_search", &terms("l1"), None).await;
+    assert_eq!((s, ids(&v)), (200, vec!["v1".to_string()]), "{}", v.to_json());
+    assert!(sent().contains(r#""tag":["t1"]"#) && !sent().contains(r#""index":"lk""#), "what the remote was sent: {}", sent());
+    // A stored document to percolate: this cluster's `docs/d1` (alpha), not the remote's (omega).
+    let (s, v) = call(&c, "POST", "/far:pq/_search", r#"{"query":{"percolate":{"field":"q","index":"docs","id":"d1"}}}"#, None).await;
+    assert_eq!((s, ids(&v)), (200, vec!["q1".to_string()]), "{}", v.to_json());
+    assert!(sent().contains(r#""document":{"msg":"alpha"}"#) && !sent().contains(r#""id":"d1""#), "what the remote was sent: {}", sent());
+    // An indexed shape: this cluster's point (10, 10), not the remote's (50, 50).
+    let (s, v) = call(&c, "POST", "/far:rd/_search", r#"{"query":{"geo_shape":{"loc":{"indexed_shape":{"index":"lk","id":"l1","path":"shape"},"relation":"intersects"}}}}"#, None).await;
+    assert_eq!((s, ids(&v)), (200, vec!["v1".to_string()]), "{}", v.to_json());
+    assert!(!sent().contains("indexed_shape"), "what the remote was sent: {}", sent());
+    // In a scroll's first page too.
+    let (s, v) = call(&c, "POST", "/far:rd/_search?scroll=1m", &terms("l1"), None).await;
+    assert_eq!((s, ids(&v)), (200, vec!["v1".to_string()]), "a scroll: {}", v.to_json());
+    // And in a search of a point in time over the remote.
+    let (s, v) = call(&c, "POST", "/far:rd/_pit?keep_alive=1m", "", None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let pit = v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let (s, v) = call(&c, "POST", "/_search", &format!(r#"{{"pit":{{"id":"{pit}"}},"query":{{"terms":{{"tag":{{"index":"lk","id":"l1","path":"vals"}}}}}}}}"#), None).await;
+    assert_eq!((s, ids(&v)), (200, vec!["v1".to_string()]), "a point in time: {}", v.to_json());
+    assert!(sent().contains(r#""tag":["t1"]"#), "what the remote was sent: {}", sent());
+
+    // What isn't here is Elasticsearch's 404, whatever the remote holds, and nothing is sent.
+    let before = link.bodies.lock().unwrap().len();
+    let (s, v) = call(&c, "POST", "/far:rd/_search", r#"{"query":{"terms":{"tag":{"index":"only-far","id":"l1","path":"vals"}}}}"#, None).await;
+    assert!(s == 404 && v.to_json().contains("no such index [only-far]"), "{s} {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/far:pq/_search", r#"{"query":{"percolate":{"field":"q","index":"docs","id":"zz"}}}"#, None).await;
+    assert!(s == 404 && v.to_json().contains("indexed document [docs/zz] couldn't be found"), "{s} {}", v.to_json());
+    assert_eq!(link.bodies.lock().unwrap().len(), before, "nothing was sent for a lookup that failed here");
+
+    // Read as the request's reader: a document its role query hides gives no value, a path its
+    // field security hides gives none, and a reader with no read of the lookup index is refused.
+    let (s, v) = call(&c, "POST", "/far:rd/_search", &terms("l1"), Some("lkd")).await;
+    assert_eq!((s, ids(&v)), (200, vec!["v1".to_string()]), "a lookup document the reader reads: {}", v.to_json());
+    for (user, id) in [("lkd", "l2"), ("lkf", "l1")] {
+        let (s, v) = call(&c, "POST", "/far:rd/_search", &terms(id), Some(user)).await;
+        assert_eq!((s, ids(&v)), (200, Vec::<String>::new()), "{user}, {id}: {}", v.to_json());
+        assert!(sent().contains(r#""tag":[]"#), "{user}: what the remote was sent: {}", sent());
+    }
+    let (s, v) = call(&c, "POST", "/far:rd/_search", &terms("l1"), Some("lkn")).await;
+    assert_eq!(s, 403, "a reader with no read of the lookup index: {}", v.to_json());
+}
+
 /// A role's index names and its field security's fields are Elasticsearch's patterns (9.5.5,
 /// observed; the whole table is `patterns::tests`): `?` is one character, `/…/` a Lucene
 /// regular expression, so an exception written with either hides what it names. A name
@@ -1649,6 +1955,19 @@ async fn a_roles_names_and_fields_are_elasticsearchs_patterns() {
         let text = v.to_json();
         assert!(s == 200 && !text.contains("hidden-") && !text.contains("a12"), "{m} {u}: {s} {text}");
         assert!(u.contains('*') || text.contains(r#""keep":"k""#) && text.contains("shown"), "{m} {u}: {text}");
+    }
+    // An exception is a field's own path, as on 9.5.5: `except: ["o"]` names no leaf, so
+    // what is under the object stays readable and searchable. (An OpenSearch role's `~o`
+    // hides everything under it: `os_security_dls.json`.)
+    set_up(&c, &[
+        ("PUT", "/_security/role/exact", r#"{"indices":[{"names":["a1"],"privileges":["read"],"field_security":{"grant":["*"],"except":["o"]}}]}"#),
+        ("PUT", "/_security/user/exact", r#"{"password":"exact-password-1","roles":["exact"]}"#),
+    ])
+    .await;
+    for (m, u, b) in [("GET", "/a1/_doc/1", ""), ("POST", "/a1/_search", r#"{"query":{"term":{"o.s1.keyword":"hidden-three"}}}"#)] {
+        let (s, v) = call(&c, m, u, b, Some("exact")).await;
+        let text = v.to_json();
+        assert!(s == 200 && text.contains("hidden-three") && text.contains("shown"), "an exception on an object's name, {m} {u}: {s} {text}");
     }
     let (s, v) = call(&c, "GET", "/a12/_doc/1", "", Some("one")).await;
     assert_eq!(s, 403, "`a?` is one character: {}", v.to_json());

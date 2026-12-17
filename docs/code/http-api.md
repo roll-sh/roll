@@ -294,7 +294,9 @@ GET /tree/{rev}/{*path}?fold= → {rev, changeset, path,
                    "main/java" (the first 50 folders) */,
                  submodule?: {commit /* the git commit it pins */, url: string | null /* https://host/path from the root's
                    .gitmodules (an https, ssh or git@host: address; a relative one, ../lib, as the roll repo beside this
-                   one; null for any other) */}}],
+                   one; null for any other) */, at: string | null /* its page at `commit`, as its host writes it: GitHub's
+                   and roll's /tree/<sha>, GitLab's /-/tree/<sha>, Bitbucket's /src/<sha>/, Gitea's and Forgejo's
+                   /src/commit/<sha>, Azure DevOps' ?version=GC<sha>; null for a host roll can't tell (link `url`) */}}],
       last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some
       changed before the newest 5,000 changesets the scan reads: theirs are null */}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
@@ -577,10 +579,11 @@ GET  /v1/code/changes/{id} → Change (404 when missing)
 GET  /v1/code/changes/{id}/revisions?before= → ChangeRevision[]    newest first, 100 at most; before: numbered below it (the next page). Each push (or revise) is one
 GET  /v1/code/changes/{id}/events?after= → ChangeEvent[]    oldest first, 200 at most; after: a `seq` (the next page). What happened to it
      besides its pushes and comments (the dashboard's timeline): its title, draft and labels as they change (by `PATCH`),
-     the merge queue (`enqueue`, `DELETE …/enqueue`), closing and reopening
+     the merge queue (however it was queued: `enqueue`, `land` on a queue repo, a revert; and taken out: `DELETE
+     …/enqueue`, the queue ejecting it with `data.reason`, marked draft or closed), closing and reopening; 200 a page
 ChangeEvent = {seq, kind /* labeled | unlabeled | renamed | draft | ready | queued | dequeued | closed | reopened */, at,
                by?: string /* who did it by hand, by their name now; absent for an agent, the queue, a host */,
-               data /* {label} | {from, to} | {lane} | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
+               data /* {label} | {from, to} | {lane} | {reason} (the queue took it out) | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
 ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
                   summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */,
                   by?: {name, agent} /* who pushed it: a person by their roll code name, `agent` when their agent did; absent on the first revision, the server's own and older ones */}
@@ -896,7 +899,7 @@ Review   = {id /* rv_… */, change, revision /* the change revision it reviewed
             ai: null | ReviewAi /* roll's reviewer only, see "roll's reviewer" */,
             threads?: Thread[] /* only in the response to POST …/reviews: the threads it opened */}
 Thread   = {id /* th_… */, change, review: string | null, path, side: "new" | "old",
-            line, start_line /* the lines it's on now (start_line..=line, 1-based) */, revision /* … in this revision */,
+            line, start_line /* the lines it's on now (start_line..=line, 1-based; both 0: on the whole file) */, revision /* … in this revision */,
             original_line, original_start_line, original_revision,
             outdated: bool /* its lines changed in a later revision */, resolved: bool, resolved_by: string | null,
             resolved_at: number | null, source: "roll" | "github", created_at, updated_at, comments: Comment[]}
@@ -921,7 +924,11 @@ POST  /v1/code/changes/{id}/reviews/{rid}/dismiss {reason?} → Review   writers
       400 for comment reviews
 GET   /v1/code/changes/{id}/review-status → ReviewStatus
 GET   /v1/code/changes/{id}/threads → Thread[]
-POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "old", body} → 201 Thread    signed in
+POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "old", body, subject?: "line" | "file"} → 201 Thread    signed in
+      subject "file": on the whole file (GitHub's file comment), no line: kept as line 0 (`line` and `start_line` 0),
+      the file needed on that side (a binary one too), carried to a new revision while the file is there, never a
+      suggestion to apply (422), and mirrored to GitHub as `subject_type: "file"` (and from it; a review's go after
+      it, one by one); on GitLab, Bitbucket, Gitea and Azure DevOps it's said in the conversation, naming the file
 GET   /v1/code/threads/{id} → Thread
 POST  /v1/code/threads/{id}/comments {body} → 201 Thread             signed in
 PATCH  /v1/code/threads/{id}/comments/{cid} {body} → Thread           its author (403 others); 409 for a host's comment or one roll
@@ -1861,7 +1868,7 @@ A `release` event is `{action: "published" | "created" /* a draft saved */ | "ed
 promised in the write that made it; a deleted release is as it was, its tag kept. A draft's events
 (saved, edited, deleted) go to webhooks and automations and to its writers' streams, never to a
 reader's.
-A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month},
+A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month, action /* "notify" | "sleep": what the project does at 100% */, lifted? /* "raised" | "notify" | "month": a spent budget holds its previews asleep no longer; percent is then the share spent now */},
 dashboard_url}`: the repo's workspace project's previews passed that share of their monthly budget
 (docs/previews.md). A `masking` event is `{masking: {project, project_name, resources: [{resource,
 columns}]}, dashboard_url}`: how many columns of each of the project's parents its previews masked by

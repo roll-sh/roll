@@ -12,7 +12,7 @@
 
 use crate::integrations::Acting;
 use crate::model::LinkKind;
-use crate::template_data::{Answer, Cut, MAX_QUERY};
+use crate::template_data::{Answer, Columns, Cut, MAX_BYTES, MAX_COLUMNS, MAX_NAME, MAX_QUERY, MAX_TABLES, Table, Tables, name_ok};
 use crate::template_stream::{Download, STREAM_BYTES, STREAM_ROWS};
 use crate::{Apps, Error, Result};
 use serde_json::{Value, json};
@@ -137,6 +137,63 @@ impl Apps {
         rows.truncate(limit);
         self.audit("template.queried", service, env, actor, audited(json!({ "template": POSTGRES, "rows": rows.len(), "cut": cut, "failed": false }))).await;
         Ok(Answer { template: POSTGRES, columns: read.columns, rows, cut, limit, took_ms: began.elapsed().as_millis() as u64 })
+    }
+}
+
+/// A linked Postgres' tables, views, materialized views and foreign tables in every schema but
+/// its own (`pg_catalog`, `information_schema`, `pg_toast*`, other sessions' `pg_temp_*`), with
+/// `reltuples` as the estimate (none for a view, or a table never analyzed), sorted, at most
+/// [`MAX_TABLES`] + 1. One statement, roll's own text, so the route takes it.
+const PG_TABLES: &str = "SELECT n.nspname, c.relname, CASE WHEN c.relkind IN ('r', 'p') THEN 'table' WHEN c.relkind = 'v' THEN 'view' WHEN c.relkind = 'm' THEN 'materialized_view' ELSE 'foreign_table' END, CASE WHEN c.relkind = 'v' OR c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND left(n.nspname, 8) NOT IN ('pg_toast', 'pg_temp_') ORDER BY 1, 2 LIMIT 1001";
+const _: () = assert!(MAX_TABLES == 1000 && MAX_COLUMNS == 1000, "PG_TABLES' and pg_columns' LIMIT 1001");
+
+/// A name as a Postgres text constant that holds nothing but hex digits, whatever the session's
+/// `standard_conforming_strings` (an owner can turn it off for their database): the template's
+/// MySQL names go as hex literals the same way.
+fn pg_text(name: &str) -> String {
+    let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("convert_from(decode('{hex}', 'hex'), 'UTF8')")
+}
+
+impl Apps {
+    /// `GET …/template/tables?source=pg:<ref>`: the linked Postgres' tables, read as `who`
+    /// through [`crate::integrations::Resources::pg_read`] (roll Postgres' gate decides it, `read`
+    /// on the endpoint), as a query on it runs. Not audited, as a template's tables aren't: names
+    /// and estimates, never rows.
+    pub(crate) async fn pg_tables(self: &Arc<Self>, service: &str, env: &str, r: &str, who: &Acting) -> Result<Tables> {
+        let branch = self.pg_branch(service, env, r).await?;
+        let read = self.deps.resources.pg_read(who, r, branch.as_deref(), PG_TABLES, MAX_TABLES + 1, MAX_BYTES).await?;
+        let cell = |row: &[Option<String>], i: usize| row.get(i).cloned().flatten();
+        let mut tables: Vec<Table> = read
+            .rows
+            .iter()
+            .map(|row| Table { database: cell(row, 0).unwrap_or_default(), name: cell(row, 1).unwrap_or_default(), kind: cell(row, 2).unwrap_or_default(), rows: cell(row, 3).and_then(|v| v.parse().ok()) })
+            .collect();
+        let cut = read.cut || tables.len() > MAX_TABLES;
+        tables.truncate(MAX_TABLES);
+        Ok(Tables { template: POSTGRES, tables, cut })
+    }
+
+    /// `GET …/template/tables/{table}/columns?source=pg:<ref>&schema=`: `table`'s columns in
+    /// `schema` in their order (`pg_attribute`: not dropped, no system column), read as
+    /// [`Apps::pg_tables`] reads the tables. The names reach Postgres as hex ([`pg_text`]), checked
+    /// as a template's are. Empty for a table that isn't there.
+    pub(crate) async fn pg_columns(self: &Arc<Self>, service: &str, env: &str, r: &str, schema: &str, table: &str, who: &Acting) -> Result<Columns> {
+        if !name_ok(table) || !name_ok(schema) {
+            return Err(Error::BadRequest(format!("a table's and a schema's names are 1–{MAX_NAME} bytes with no control character")));
+        }
+        let branch = self.pg_branch(service, env, r).await?;
+        let sql = format!(
+            "SELECT a.attname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum LIMIT {}",
+            pg_text(schema),
+            pg_text(table),
+            MAX_COLUMNS + 1
+        );
+        let read = self.deps.resources.pg_read(who, r, branch.as_deref(), &sql, MAX_COLUMNS + 1, MAX_BYTES).await?;
+        let mut columns: Vec<String> = read.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect();
+        let cut = read.cut || columns.len() > MAX_COLUMNS;
+        columns.truncate(MAX_COLUMNS);
+        Ok(Columns { template: POSTGRES, columns, cut })
     }
 }
 

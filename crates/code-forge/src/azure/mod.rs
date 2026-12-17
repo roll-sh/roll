@@ -601,6 +601,11 @@ impl Forge for Client {
     /// An active thread on lines of a file (`rightFile…` in the new version, `leftFile…` in the
     /// old): its id.
     async fn start_thread(&self, repo: &RepoPath, number: u64, _head: &str, at: &Position, body: &crate::body::Body) -> Result<String> {
+        // Line 0 is a comment on the whole file: no lines to start at (the caller says it in the
+        // conversation instead).
+        if at.line == 0 {
+            return Err(ForgeError::Unsupported { what: "comments on a whole file", host: HostKind::Azure });
+        }
         let a = self.at(repo)?;
         let (start, end) = if at.side == Side::Old { ("leftFileStart", "leftFileEnd") } else { ("rightFileStart", "rightFileEnd") };
         let mut context = json!({ "filePath": format!("/{}", at.path.trim_start_matches('/')) });

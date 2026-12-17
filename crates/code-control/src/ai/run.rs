@@ -396,6 +396,7 @@ impl Code {
                                     start_line: Some(f.start_line),
                                     side: Some(f.side.clone()),
                                     body: engine::render_finding(&f, show),
+                                    subject: None,
                                 };
                                 if me.create_thread(&r2, &c2, &Reviewer::roll(), &t, &Origin::ROLL).await.is_ok() {
                                     streamed2.lock().push(f);
@@ -739,7 +740,12 @@ impl Code {
         for cm in &th.comments {
             convo.push_str(&format!("**{}**: {}\n\n", cm.author.display(), cm.body.trim()));
         }
+        // On a whole file (line 0) there are no lines to replace: a fix is described, never suggested.
         let task = match kind.as_str() {
+            "fix" if th.line == 0 => format!(
+                "# Task\n\nDescribe a fix for the problem discussed in this thread, about the whole of {}, in a one-paragraph `reply`; `suggestion` is null.\n\n# Code ({})\n\n```\n{code}```\n\n# Thread\n\n{convo}",
+                th.path, th.path
+            ),
             "fix" => format!(
                 "# Task\n\nWrite a fix for the problem discussed in this thread: the exact replacement text for lines {}..{} of {} \
                  in `suggestion` (only those lines), and a one-paragraph `reply` explaining it.\n\n# Code ({})\n\n```\n{code}```\n\n# Thread\n\n{convo}",
@@ -758,6 +764,7 @@ impl Code {
             code_review::ProviderError::Rejected { .. } | code_review::ProviderError::Config(_) => Error::Unprocessable(e.to_string()),
             e => Error::Internal(anyhow::anyhow!(e.to_string())),
         })?;
+        let suggestion = if th.line == 0 { None } else { suggestion };
         let body = match (&suggestion, kind.as_str()) {
             (Some(s), _) => format!("{}\n\n```suggestion\n{}\n```", reply.trim(), s.trim_end_matches('\n')),
             (None, _) => reply.trim().to_string(),

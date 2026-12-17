@@ -504,7 +504,18 @@ backend roles; inside a string they stay the comma-joined text). The
   rules; over several roles, the restricting roles' union: a role with `dls`, `fls` or
   masked fields restricts whatever the user's other roles grant, as OpenSearch does with
   `plugins.security.dfm_empty_overrides_all` at its default, false, which roll doesn't
-  read) by `os_security_dls.json` (35 steps). Where they restrict an
+  read; the aggregations that answer from `_source`, `significant_text` with `source_fields`
+  and `top_hits` under `nested`, read it as the reader may: no term of an excluded field, a
+  masked field's hashes; an `fls` exclusion reaches everything under what it names: `~addr`
+  hides `addr.street` from `_source`, `fields`, doc values, queries and aggregations, `~t`
+  its sub-field `t.kw`, and an excluded field whose source value is an object, a geo point,
+  a shape, a range or a completion input, is gone from `_source`; an object whose leaves a
+  pattern excludes stays as `{}`, as in `~flat.*` answering `"flat": {}`; and a
+  `flat_object`'s root is hidden from queries by an exclusion of what is under it, since
+  OpenSearch searches the root through `._value`) by `os_security_dls.json` (62 steps). An
+  include list is the stricter side: `fls: ["name", "addr"]` hides `addr.street` on roll,
+  where OpenSearch searches and aggregates it. An Elasticsearch role's exception is a
+  field's own path, as on 9.5.5: `except: ["addr"]` leaves `addr.street`. Where they restrict an
   index, an update is refused (500 `security_exception` "Update is not supported when FLS or
   DLS or Fieldmasking is activated"; in `_bulk`, every item of the shard request holding the
   update), and an update by query writes back only what the user reads, as Elasticsearch's
@@ -2537,6 +2548,23 @@ Checked against Elasticsearch 9.5.5 (captures in
     Elasticsearch does; `rewrite` is refused, with Elasticsearch's message.
   - **Refusals' shape.** `suggest` and `profile` answer Elasticsearch's 400
     `security_exception` (roll answered a validation exception before).
+  - **What field level security hides, by every road** (review 6 of #2796). A `flattened`
+    field's key is hidden by an exception on it, by name or by pattern (`flat.k`,
+    `flat.*`), for queries and aggregations; an exception on the root hides its keys too,
+    where 9.5.5 still finds `flat.k`. An alias of a hidden field is hidden with it whatever
+    its own name: `_terms_enum` lists no term through it, field caps doesn't list it, and
+    ES|QL, SQL and EQL answer `Unknown column`. An `index_filter` (field caps,
+    `_terms_enum`) is rewritten on the fields the reader sees, so a range on a hidden field
+    answers the same wherever the field's values end; for a hidden number roll then lists
+    no index, where 9.5.5 lists it. To a script a hidden field is mapped and no document
+    has a value of it, as on 9.5.5: `doc['hidden'].size()` is 0, `doc.containsKey` is true,
+    `.value` is Elasticsearch's 400, and a mapped runtime field whose script reads one has
+    no value while the rest of the request answers (roll answered every such read with a
+    400, wildcard reads of the index included). An alias of a hidden field is the same to
+    a script, whatever the alias's own name, and an aggregation's script reads as a
+    search's does. On the OpenSearch dialect a hidden or
+    masked field stays unmapped to a script, which fails (400): what OpenSearch Security
+    hands a script there wasn't checked, so that side stays closed.
   - **A bounding alias and field level security.** A restriction is built on the index's
     fields, never on the ones the reader's field level security leaves it, as Elasticsearch
     builds a role query. That holds for the filter of an alias that bounds the reader too: a
@@ -3483,8 +3511,13 @@ the rest are skipped by the tests' own prerequisites.
   Elasticsearch scrolls across clusters without minimizing round trips; the pages hold the same
   hits. A remote that fails a later scroll page while it may not be skipped
   (`skip_unavailable: false`) fails that page, and the hits the clusters after it sent for that
-  page are lost to the scroll (Elasticsearch fails the shards' parts alike). Not across clusters
-  yet: suggesters.
+  page are lost to the scroll (Elasticsearch fails the shards' parts alike). The documents a
+  query names, a terms lookup's, a `percolate`'s stored document and an `indexed_shape`'s,
+  are the coordinating cluster's, read there as the request's reader (its document and
+  field level security) before any cluster searches, as on 9.5.5: a remote is sent the
+  values, and a name that isn't there is a 404 whatever the remote holds (roll sent the
+  remote the name, which it resolved against its own indices). On the OpenSearch dialect a
+  remote is still sent the query as written. Not across clusters yet: suggesters.
 - ES|QL across clusters (README.md, "Cross-cluster search") differs from Elasticsearch 9.5.5
   where roll plans per cluster rather than sending one physical plan: a field mapped with
   different types on different clusters is unsupported (null) in every cluster's part, where

@@ -589,9 +589,10 @@ async fn a_submodule_names_its_commit_and_where_it_lives() {
     a.code.store.land(&repo, "main", cs).await.unwrap();
     let tree = a.ok("GET", "/v1/code/repos/acme/mods/tree/main/vendor", None).await;
     let module = |name: &str| tree["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["submodule"].clone();
-    assert_eq!(module("lib"), json!({ "commit": pinned.hex(), "url": "https://github.com/acme/lib" }));
+    let p = pinned.hex();
+    assert_eq!(module("lib"), json!({ "commit": p, "url": "https://github.com/acme/lib", "at": format!("https://github.com/acme/lib/tree/{p}") }));
     // A relative address names a roll repo beside this one.
-    assert_eq!(module("near"), json!({ "commit": pinned.hex(), "url": "https://roll.sh/acme/near" }));
+    assert_eq!(module("near"), json!({ "commit": p, "url": "https://roll.sh/acme/near", "at": format!("https://roll.sh/acme/near/tree/{p}") }));
 }
 
 #[tokio::test]
@@ -638,6 +639,8 @@ async fn readme_is_rendered_and_sanitized() {
     assert!(html.contains("<math") && html.contains("<msup>"), "{html}");
     assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "{html}");
     assert!(html.contains("src=\"https://api.roll.sh/v1/code/repos/acme/docs/blob/main/nb/q.png\""), "{html}");
+    // The revision as it resolves: ` main` is `main` (one rendering, not one per spelling).
+    assert_eq!(a.ok("GET", &format!("{p}/notebook/%20main?path=nb/fit.ipynb"), None).await, v);
     let (s, _) = a.req("GET", &format!("{p}/notebook/main?path=lib.ts"), None, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 

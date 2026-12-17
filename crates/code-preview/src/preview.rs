@@ -170,6 +170,8 @@ impl Previews {
                 info!(change = %id, "the repo moved to another node; stopping its preview here");
                 self.stop(&l).await;
                 self.live.lock().remove(&id);
+                // Its network was this node's: the repo's new owner makes its own.
+                self.isolation.remove_network(&id).await;
             }
         }
     }
@@ -366,8 +368,11 @@ impl Previews {
             // `idle` without a byte, if this node is gone and can't stop it.
             deadline: self.cfg.idle + Duration::from_secs(120),
             cache: None,
-            network: None,
+            // The change's own network, with its route out: never Docker's default one, where
+            // another repo's preview would reach this one at its address.
+            network: self.isolation.network(change_id, false).await?,
             hardened: false,
+            disk_bytes: None,
             keep: false,
             own_image: false,
         };
@@ -481,6 +486,7 @@ impl Previews {
 
 fn load_spec(dir: &Path) -> Result<PreviewSpec, String> {
     match RollToml::load(dir)? {
+        Some(RollToml { preview: Some(p), .. }) if p.worker => Err("roll.toml's [preview] worker runs beside a project's previews' web services (roll previews); this preview serves one [preview]".into()),
         Some(RollToml { preview: Some(p), .. }) if p.dockerfile.is_some() => Err("roll.toml's [preview] dockerfile is built in a project's previews (roll previews); this preview runs an image".into()),
         Some(RollToml { preview: Some(p), .. }) => Ok(p),
         Some(t) if !t.services.is_empty() => Err("roll.toml's [[preview.services]] run in a project's previews (roll previews); this preview runs one [preview]".into()),
@@ -636,6 +642,7 @@ impl PreviewBackend for Previews {
         }
         // Whichever node started it.
         self.isolation.remove(&container_name(&change.id)).await;
+        self.isolation.remove_network(&change.id).await;
         if let Some(p) = &change.preview
             && let Some(data) = &self.data
         {

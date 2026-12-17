@@ -1170,12 +1170,13 @@ impl Caller {
     /// gateway): a stale session where step-up is asked ([`Caller::need_fresh`], `what` said), and,
     /// where the environment asks for approved reveals, a `lasting` approval of the person's for
     /// exactly `l` (docs/secrets.md, "Approved reveals"), never a look's. `at.env` `None`: every
-    /// environment of the project that asks, each its own approval.
-    pub(crate) fn need_lasting(&self, at: &Scope<'_>, what: &str, l: crate::reveal_requests::Lasting) -> crate::Result<()> {
+    /// environment of the project that asks, each its own approval. Answers the approvals it used,
+    /// which the registration's own write records ([`crate::lasting::Lasted::record`]).
+    pub(crate) fn need_lasting(&self, at: &Scope<'_>, what: &str, l: crate::reveal_requests::Lasting) -> crate::Result<crate::lasting::Lasted> {
         self.need_fresh(at.project, at.env, what)?;
         match &self.reveal_gate {
             Some(g) => g.lasting(self, at.project, &crate::reveal_requests::Lasting { environment: at.env.unwrap_or_default().to_string(), ..l }),
-            None => Ok(()),
+            None => Ok(Default::default()),
         }
     }
 

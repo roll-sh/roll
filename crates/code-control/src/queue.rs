@@ -225,6 +225,12 @@ impl Code {
     /// its reviews and the secrets it adds (from the review config and facts last read;
     /// [`mergeable`](Self::mergeable) reads them first).
     pub fn blockers(&self, r: &RepoRow, c: &Change, settings: &Settings) -> Vec<Blocker> {
+        self.blockers_seen(r, c, settings, &self.unstored_validity(r, c))
+    }
+
+    /// [`blockers`](Self::blockers) with the validity answers already read for this request
+    /// (a change's view reads them once for its blockers and notices).
+    pub(crate) fn blockers_seen(&self, r: &RepoRow, c: &Change, settings: &Settings, validity: &crate::secret_leaks::Validity) -> Vec<Blocker> {
         let mut out = Self::base_blockers(r, c, settings);
         // roll couldn't run the queue's checks lately: said on each change waiting for it.
         if r.land_policy == LandPolicy::Queue
@@ -235,7 +241,7 @@ impl Code {
         out.extend(self.review_blockers(r, c));
         out.extend(self.bot_blocker(r, c));
         out.extend(self.leak_blockers(r, c));
-        out.extend(self.unstored_findings(r, c, settings, true));
+        out.extend(self.unstored_findings(r, c, settings, true, validity));
         out
     }
 
@@ -457,6 +463,12 @@ impl Code {
         }
         let e = self.db.enqueue(&new_id("qe"), &r.id, &c.id, lane, by, credit.map(Credit::stored).as_deref())?;
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Queued, None, None, None)?;
+        // A line on its timeline, however it was queued (the button, Land on a queue repo, a
+        // revert, a bot), by the person when it was one's doing.
+        if c.state != ChangeState::Queued {
+            let person = credit.filter(|k| !k.agent).map(|k| k.owner_id.as_str());
+            self.db.add_change_events(&c.id, &[("queued", json!({ "lane": lane.as_str() }))], person)?;
+        }
         let change = self.change_or_404(&c.id)?;
         self.emit_kept(&mut promised, &r.id, "change", serde_json::to_value(&change).unwrap_or_default());
         self.emit_queue(r);
@@ -494,6 +506,8 @@ impl Code {
             self.kick(&r.id);
         } else {
             self.db.remove_entry(&c.id)?;
+            // Marked draft or closed: out of the queue, said on its timeline.
+            self.db.add_change_events(&c.id, &[("dequeued", json!({}))], None)?;
         }
         self.emit_queue(r);
         Ok(())
@@ -1264,6 +1278,7 @@ impl Code {
         if !self.db.finish_entry_with(&e.id, EntryState::Ejected, Some(why), output, None)? {
             return Ok(());
         }
+        self.db.add_change_events(&c.id, &[("dequeued", json!({ "reason": why }))], None)?;
         let mut promised = webhooks::Promises::default();
         if c.state == ChangeState::Queued {
             promised = match &conflict {

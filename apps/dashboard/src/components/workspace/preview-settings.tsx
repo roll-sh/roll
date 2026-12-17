@@ -499,9 +499,29 @@ function Form({
             <Num value={s.max_previews} onChange={(v) => set("max_previews", v)} />
           </Field>
         </div>
-        <Field label="Monthly budget" note="USD the project's previews may cost in a month; once reached, new previews wait. 0 is no cap.">
-          <Num value={s.max_usd_month ?? 0} step="any" onChange={(v) => set("max_usd_month", v)} />
-        </Field>
+        <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
+          <Field label="Monthly budget" note="USD the project's previews may cost in a month; once reached, new previews wait. 0 is no cap.">
+            <Num value={s.max_usd_month ?? 0} step="any" onChange={(v) => set("max_usd_month", v)} />
+          </Field>
+          <Field
+            label="When it's spent"
+            note={
+              (s.budget_action ?? "notify") === "sleep"
+                ? "Running previews go to sleep, and flows, other browsers' runs and warm-ups wait, until the budget is raised or the month ends. Someone who can write the project can still wake one."
+                : "The project is told at 80% and 100%; running previews carry on."
+            }
+          >
+            <select
+              value={s.budget_action ?? "notify"}
+              disabled={!s.max_usd_month}
+              onChange={(e) => set("budget_action", e.target.value as "notify" | "sleep")}
+              className={`${field} h-8 w-full text-[12px] disabled:opacity-50`}
+            >
+              <option value="notify">Tell the project</option>
+              <option value="sleep">Put previews to sleep</option>
+            </select>
+          </Field>
+        </div>
         <Toggle label="Warm after each push" note="Its services start as soon as a push is deployed, so the pull request's link opens at once." checked={s.warm} onChange={(v) => set("warm", v)} />
         <Toggle label="Run crons on their schedule" note="Off: a preview's crons and scheduled commands are deployed, but their schedule doesn't fire, so a preview nobody looks at runs no jobs and mails no one." checked={!!s.crons} onChange={(v) => set("crons", v)} />
       </Section>

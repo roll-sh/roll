@@ -21,11 +21,14 @@ pub type Attachments = std::collections::HashMap<String, String>;
 /// in the repo; anything ammonia doesn't allow (scripts, event handlers, `javascript:` URLs,
 /// styles) is dropped. Math (`$…$`, `$$…$$`, ```` ```math ````) is MathML, GitHub's syntax.
 pub fn markdown(md: &str, base: &LinkBase) -> String {
-    markdown_with(md, base, &Attachments::new())
+    markdown_with(md, base, &Attachments::new(), &mut 0)
 }
 
 /// [`markdown`], with a notebook cell's attached pictures.
-pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments) -> String {
+/// `budget`: the bytes of attached pictures it may still write (each use is the whole picture
+/// again, so a cell naming one a thousand times would be a thousand pictures); past it, a use
+/// shows nothing.
+pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments, budget: &mut usize) -> String {
     let mut opts = comrak::Options::default();
     opts.extension.strikethrough = true;
     opts.extension.table = true;
@@ -56,7 +59,11 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments) -> St
             }
             NodeValue::Image(l) => {
                 l.url = match l.url.strip_prefix("attachment:").and_then(|name| attachments.get(name)) {
-                    Some(src) => src.clone(),
+                    Some(src) if src.len() <= *budget => {
+                        *budget -= src.len();
+                        src.clone()
+                    }
+                    Some(_) => String::new(),
                     None => rewrite(&l.url, base, true),
                 };
                 None
@@ -119,6 +126,12 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments) -> St
                 let kept: Vec<&str> = value.split_whitespace().filter(|c| c.starts_with("markdown-alert") || (element == "code" && c.starts_with("language-"))).collect();
                 (!kept.is_empty()).then(|| kept.join(" ").into())
             }
+            // A formula's table: how its cells align and where its rules are (pulldown-latex's
+            // classes, styled by globals.css under `.markdown`).
+            ("mtable" | "mtr" | "mtd", "class") => {
+                let kept: Vec<&str> = value.split_whitespace().filter(|c| c.starts_with("menv-") || c.starts_with("cell-")).collect();
+                (!kept.is_empty()).then(|| kept.join(" ").into())
+            }
             // A `data:` address only as a picture's, a checked base64 image (a notebook's attachment).
             _ if value.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) => ((element, attribute) == ("img", "src") && picture(value)).then(|| value.into()),
             _ => Some(relative(element, attribute, value).unwrap_or_else(|| value.to_string()).into()),
@@ -126,6 +139,12 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments) -> St
         .add_url_schemes(["data"])
         .add_tags(MATHML_TAGS)
         .add_tag_attributes("math", ["display"])
+        // A formula's spaces (`\quad`, `\,`) and struts.
+        .add_tag_attributes("mspace", ["width", "height", "depth"])
+        .add_tag_attributes("mpadded", ["width", "height", "depth", "lspace", "voffset"])
+        .add_tag_attributes("mtable", ["class"])
+        .add_tag_attributes("mtr", ["class"])
+        .add_tag_attributes("mtd", ["class"])
         .add_tags(["details", "summary", "picture", "source", "input"])
         .add_tag_attributes("input", ["type", "checked", "disabled"])
         .add_tag_attributes("source", ["srcset", "media", "type"])
@@ -347,6 +366,30 @@ pub fn web_url(url: &str) -> Option<String> {
     let port_ok = host.split_once(':').is_none_or(|(h, p)| ok(h) && !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()));
     let bare = host.split(':').next().unwrap_or("");
     (ok(bare) && port_ok && ok(path) && !path.split('/').any(|p| p == "..")).then(|| format!("https://{host}/{path}"))
+}
+
+/// A repo's web page (`https://host/path`, from [`web_url`] or [`relative_url`]) at commit `sha`,
+/// in its host's own form: GitHub's and roll's `/tree/<sha>`, GitLab's `/-/tree/<sha>`,
+/// Bitbucket's `/src/<sha>/`, Gitea's and Forgejo's `/src/commit/<sha>`, Azure DevOps'
+/// `?version=GC<sha>`; none for a host it can't tell (its page is the repo's own address).
+pub fn at_commit(web: &str, sha: &str, roll_web: &str) -> Option<String> {
+    let host = web.strip_prefix("https://")?.split('/').next()?.to_ascii_lowercase();
+    let host = host.split(':').next().unwrap_or("");
+    let roll = roll_web.trim_end_matches('/');
+    let tail = if host == "github.com" || (!roll.is_empty() && web.starts_with(&format!("{roll}/"))) {
+        format!("/tree/{sha}")
+    } else if host == "gitlab.com" || host.starts_with("gitlab.") {
+        format!("/-/tree/{sha}")
+    } else if host == "bitbucket.org" {
+        format!("/src/{sha}/")
+    } else if ["codeberg.org", "gitea.com"].contains(&host) || host.starts_with("gitea.") || host.starts_with("forgejo.") {
+        format!("/src/commit/{sha}")
+    } else if host == "dev.azure.com" || host.ends_with(".visualstudio.com") {
+        format!("?version=GC{sha}")
+    } else {
+        return None;
+    };
+    Some(format!("{web}{tail}"))
 }
 
 /// A relative submodule address (`../lib`, git's: relative to the repo's own address) as the roll
@@ -589,6 +632,32 @@ mod tests {
     }
 
     #[test]
+    fn math_keeps_its_spaces_and_alignment() {
+        let html = markdown("$a \\quad b$\n\n$$\\begin{aligned} x &= 1 \\\\ y &= 2 \\end{aligned}$$\n\n$$\\begin{array}{l|r} a & b \\end{array}$$", &base());
+        assert!(html.contains("<mspace width=\""), "{html}");
+        assert!(html.contains("class=\"menv-alignlike"), "{html}");
+        assert!(html.contains("cell-left") || html.contains("menv-left-solid"), "{html}");
+        assert!(!html.contains("style="), "{html}");
+        // Hostile TeX of the most a formula may be ends, without running out of stack.
+        for unit in ["\\sqrt{", "x^{", "{", "\\frac{1}{", "\\underbrace{", "\\left(", "\\begin{array}{c}"] {
+            let tex = unit.repeat(4000 / unit.len());
+            let _ = markdown(&format!("${tex}$"), &base());
+        }
+    }
+
+    #[test]
+    fn a_submodule_links_its_commit_as_its_host_does() {
+        let at = |web: &str| at_commit(web, "abc123", "https://roll.sh");
+        assert_eq!(at("https://github.com/o/r").as_deref(), Some("https://github.com/o/r/tree/abc123"));
+        assert_eq!(at("https://roll.sh/o/r").as_deref(), Some("https://roll.sh/o/r/tree/abc123"));
+        assert_eq!(at("https://gitlab.com/g/sub/r").as_deref(), Some("https://gitlab.com/g/sub/r/-/tree/abc123"));
+        assert_eq!(at("https://bitbucket.org/o/r").as_deref(), Some("https://bitbucket.org/o/r/src/abc123/"));
+        assert_eq!(at("https://codeberg.org/o/r").as_deref(), Some("https://codeberg.org/o/r/src/commit/abc123"));
+        assert_eq!(at("https://dev.azure.com/org/p/_git/r").as_deref(), Some("https://dev.azure.com/org/p/_git/r?version=GCabc123"));
+        assert_eq!(at("https://git.example.com/o/r"), None);
+    }
+
+    #[test]
     fn shortcodes_are_emoji() {
         let html = markdown("Ship it :rocket: :+1: :not_one: `:tada:`", &base());
         assert!(html.contains("Ship it 🚀 👍 :not_one: <code>:tada:</code>"), "{html}");
@@ -613,10 +682,14 @@ mod tests {
     fn a_notebook_cells_attachments_are_checked_pictures() {
         let mut att = Attachments::new();
         att.insert("plot.png".into(), "data:image/png;base64,iVBORw0KGgo=".into());
-        let html = markdown_with("![p](attachment:plot.png) ![q](attachment:none.png) <img src=\"data:image/svg+xml;base64,PHN2Zz4=\"> <a href=\"data:text/html;base64,PHNjcmlwdD4=\">x</a> <img src=\"data:image/png;base64,a\"b\">", &base(), &att);
+        let html = markdown_with("![p](attachment:plot.png) ![q](attachment:none.png) <img src=\"data:image/svg+xml;base64,PHN2Zz4=\"> <a href=\"data:text/html;base64,PHNjcmlwdD4=\">x</a> <img src=\"data:image/png;base64,a\"b\">", &base(), &att, &mut 1000);
         assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "{html}");
         assert!(html.contains("/blob/main/attachment%3Anone.png") || !html.contains("attachment:none"), "{html}");
         assert!(!html.contains("svg+xml") && !html.contains("text/html"), "{html}");
+        // A picture used again and again costs its bytes each time: past the budget, none.
+        let mut left = 110; // three of its 34 bytes
+        let again = markdown_with(&"![p](attachment:plot.png) ".repeat(5), &base(), &att, &mut left);
+        assert_eq!(again.matches("iVBORw0KGgo=").count(), 3, "{again}");
         assert!(picture("data:image/webp;base64,UklGRg==") && !picture("data:image/png;base64,") && !picture("data:image/png;base64,a===") && !picture("data:image/png,abc"));
     }
 

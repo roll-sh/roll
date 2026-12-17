@@ -459,7 +459,8 @@ export interface TreeEntry {
   /** A folder holding only a folder (and so on): the path past it (`main/java`), shown folded. */
   fold?: string;
   /** A submodule's commit, and where it lives (from `.gitmodules`; null when it isn't a web address). */
-  submodule?: { commit: string; url: string | null };
+  /** `at`: its page at the commit, in its host's form (null: link `url`). */
+  submodule?: { commit: string; url: string | null; at?: string | null };
 }
 
 export interface Tree {
@@ -1112,7 +1113,8 @@ export interface ChangeHistoryEvent {
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
-  data: { label?: string; from?: string; to?: string; lane?: string };
+  /** `reason`: why the queue took it out (a failed check, a conflict). */
+  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string };
   outside?: boolean;
 }
 
@@ -1487,10 +1489,13 @@ export interface ReviewRequest {
 /** A comment on lines of a file, sent with a review. */
 export interface NewReviewComment {
   path: string;
+  /** 0 with `subject: "file"`: on the whole file. */
   line: number;
   start_line?: number;
   side?: ThreadSide;
   body: string;
+  /** `file`: a comment on the whole file (GitHub's), no line. */
+  subject?: "file";
 }
 
 export interface ReviewSettings {
@@ -2128,7 +2133,7 @@ export interface CodeEvents {
   thread: Thread;
   push: PushEvent;
   /** A workspace project's previews passed a share of their monthly budget (roll previews). */
-  budget: { budget: { project: string; project_name: string; percent: number; spent_usd_month: number; max_usd_month: number }; dashboard_url: string | null };
+  budget: { budget: { project: string; project_name: string; percent: number; spent_usd_month: number; max_usd_month: number; action?: "notify" | "sleep"; lifted?: "raised" | "notify" | "month" }; dashboard_url: string | null };
   /** Columns of a workspace project's parents its previews masked by default, each said once (roll previews). */
   masking: { masking: { project: string; project_name: string; resources: { resource: string; columns: number }[] }; dashboard_url: string | null };
   /** A comment on a change or an issue (roll bots): its subject is `{kind, id, repo}`. */
