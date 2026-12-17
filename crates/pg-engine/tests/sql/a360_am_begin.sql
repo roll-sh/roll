@@ -41,19 +41,10 @@ SELECT id FROM a360_ab_a ORDER BY w <-> '[3,3]' LIMIT 1;
 SELECT pg_stat_force_next_flush();
 SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOIN a360_ab_s s ON s.name = i.indexrelname ORDER BY 1;
 
--- EXPLAIN ANALYZE: a never executed scan's index searches (its lines without the run's figures:
--- roll shows a node opened and never read as "actual rows=0.00 loops=1", where 18.6 shows "never
--- executed"), then the same scan executed
-CREATE FUNCTION a360_ab_searches(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$
-DECLARE ln text;
-BEGIN
-  FOR ln IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
-    CONTINUE WHEN ln !~ 'Index Scan|Index Searches';
-    RETURN NEXT regexp_replace(btrim(ln), ' \((actual [^)]*|never executed)\)$', '');
-  END LOOP;
-END $$;
-SELECT a360_ab_searches('SELECT count(*) FROM (SELECT id, k FROM a360_ab_a ORDER BY v <-> ''[3,3]'' LIMIT 5) x JOIN a360_ab_e e ON e.k = x.k');
-SELECT a360_ab_searches('SELECT id FROM a360_ab_a ORDER BY v <-> ''[3,3]'' LIMIT 3');
+-- EXPLAIN ANALYZE: a never executed scan (its Index Searches: 0), then the same scan executed,
+-- the whole output compared
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM (SELECT id, k FROM a360_ab_a ORDER BY v <-> '[3,3]' LIMIT 5) x JOIN a360_ab_e e ON e.k = x.k;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id FROM a360_ab_a ORDER BY v <-> '[3,3]' LIMIT 3;
 
 -- an ORDER BY argument that fails (an InitPlan dividing by zero): never fetched, no error; fetched,
 -- the error
@@ -77,7 +68,6 @@ SELECT id FROM a360_ab_a ORDER BY v <-> '[1,2,3]' LIMIT 3;
 SELECT pg_stat_force_next_flush();
 SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOIN a360_ab_s s ON s.name = i.indexrelname ORDER BY 1;
 
-DROP FUNCTION a360_ab_searches(text);
 RESET enable_mergejoin;
 RESET enable_nestloop;
 RESET enable_bitmapscan;

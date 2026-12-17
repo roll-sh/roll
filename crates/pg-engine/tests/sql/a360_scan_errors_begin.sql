@@ -35,20 +35,10 @@ EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a
 SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.ctid = (SELECT ('(0,' || 1 / min(x) || ')')::tid FROM a360_se_z);
 SELECT count(*) FROM a360_se_a a WHERE a.ctid = (SELECT ('(0,' || 1 / min(x) || ')')::tid FROM a360_se_z);
 
--- EXPLAIN ANALYZE: a never executed index scan, then the same scan executed. (The never
--- executed one through a360_se_searches: its scan line without the run's figures, and its
--- Index Searches. roll shows a node opened and never read as "actual rows=0.00 loops=1",
--- where 18.6 shows "never executed": InstrNode counts a loop as it wraps the node.)
+-- EXPLAIN ANALYZE: a never executed index scan (its Index Searches: 0), then the same scan
+-- executed, the whole output compared
 SET enable_bitmapscan = off;
-CREATE FUNCTION a360_se_searches(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$
-DECLARE ln text;
-BEGIN
-  FOR ln IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
-    CONTINUE WHEN ln !~ 'Index Scan|Index Searches';
-    RETURN NEXT regexp_replace(btrim(ln), ' \((actual [^)]*|never executed)\)$', '');
-  END LOOP;
-END $$;
-SELECT a360_se_searches('SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.v = 3');
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.v = 3;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_se_a a WHERE a.v = 3;
 
 -- an index scan rescanned in place under a nested loop (40 outer rows): its searches counted at
@@ -68,5 +58,4 @@ RESET enable_bitmapscan;
 RESET enable_nestloop;
 RESET enable_mergejoin;
 RESET max_parallel_workers_per_gather;
-DROP FUNCTION a360_se_searches(text);
 DROP TABLE a360_se_a, a360_se_e, a360_se_z;
