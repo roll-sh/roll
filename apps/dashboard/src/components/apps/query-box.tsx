@@ -28,17 +28,21 @@ function caretAt(ta: HTMLTextAreaElement, pos: number): { top: number; left: num
  * never covers the line. ↑/↓ move, Tab takes one, Enter takes one that starts with what's typed or
  * that ↑/↓ chose (else it's a new line), Esc closes, Ctrl/Cmd+Space opens it; nothing while an
  * IME composes. A table's columns are read once while the tab is open
- * (`…/template/tables/{table}/columns`; a failed read is asked again).
+ * (`…/template/tables/{table}/columns`, on a linked Postgres' `source` when it's one; a failed read
+ * is asked again).
  */
-export function QueryBox({ service, env, dialect, tables, value, onChange, onRun, placeholder }: {
+export function QueryBox({ service, env, source, dialect, tables, value, onChange, onRun, placeholder, label = "Query" }: {
   service: string;
   env: string;
+  /** A linked roll Postgres' (`pg:<ref>`), else the template database's. */
+  source?: `pg:${string}`;
   dialect: Dialect;
   tables: readonly TemplateTable[];
   value: string;
   onChange: (v: string) => void;
   onRun: () => void;
   placeholder: string;
+  label?: string;
 }) {
   const ta = useRef<HTMLTextAreaElement>(null);
   const id = useId();
@@ -56,7 +60,7 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
   useEffect(() => {
     reading.current = new Set();
     setColumns(new Map());
-  }, [service, env]);
+  }, [service, env, source]);
 
   const ctx = asked ? context(dialect, value, caret) : null;
   const items = ctx ? candidates(dialect, ctx, tables, (t) => columns.get(tableKey(t))) : [];
@@ -68,7 +72,7 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
       const k = tableKey(t);
       if (reading.current.has(k)) continue;
       reading.current.add(k);
-      appsApi.templateColumns(service, env, t.name, t.database).then(
+      appsApi.templateColumns(service, env, t.name, source ? { source, schema: t.database } : { database: t.database }).then(
         (c) => setColumns((m) => new Map(m).set(k, c.columns)),
         () => reading.current.delete(k),
       );
@@ -168,7 +172,7 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
         onBlur={() => setAsked(false)}
         placeholder={placeholder}
         spellCheck={false}
-        aria-label="Query"
+        aria-label={label}
         role="combobox"
         aria-expanded={open}
         aria-autocomplete="list"

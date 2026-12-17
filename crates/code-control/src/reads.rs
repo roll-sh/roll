@@ -483,7 +483,9 @@ impl Code {
                 }
                 if e.kind == EntryKind::Submodule {
                     let url = modules.get(&e.path).and_then(|u| render::web_url(u).or_else(|| render::relative_url(u, &self.config.web_url, &r.full_name())));
-                    v["submodule"] = json!({ "commit": e.oid.hex(), "url": url });
+                    // Its page at the pinned commit, as its host writes it (none where roll can't tell).
+                    let at = url.as_deref().and_then(|u| render::at_commit(u, &e.oid.hex(), &self.config.web_url));
+                    v["submodule"] = json!({ "commit": e.oid.hex(), "url": url, "at": at });
                 }
                 v
             })

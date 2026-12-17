@@ -41,20 +41,24 @@ describe("DataTab", () => {
     expect(api.templateColumns).toHaveBeenCalledTimes(1);
   });
 
-  it("points a linked roll Postgres at its console on the environment's branch, and reads it through roll apps on its source, with its saved queries", async () => {
+  it("points a linked roll Postgres at its console on the environment's branch, and reads it through roll apps on its source, with its saved queries, tables and columns", async () => {
     const branch = (id: string, parent: string | null, ep: string) => ({ id, project_id: "prj_1", name: id === "br_main" ? "main" : "env-staging", parent_id: parent, created_at: 0, endpoint: { id: ep, state: "running" }, connection_uri: null, app_connection_uri: null, storage_bytes: null });
     pg.project.mockResolvedValue({ id: "prj_1", name: "orders", pg_version: 18, region: "local", created_at: 0, tenant_superuser: true, branches: [branch("br_main", null, "ep_main"), branch("br_env", "br_main", "ep_env")] });
     api.savedQueries.mockResolvedValue([]);
     api.templateQuery.mockResolvedValue({ template: "postgres", columns: ["n"], rows: [["3"]], cut: null, limit: 500, took_ms: 2 });
+    api.templateTables.mockResolvedValue({ template: "postgres", cut: false, tables: [{ database: "public", name: "users", kind: "table", rows: 3 }, { database: "sales", name: "orders", kind: "view", rows: null }] });
+    api.templateColumns.mockResolvedValue({ template: "postgres", columns: ["id"], cut: false });
     render(<DataTab service="svc_1" env="staging" postgres={[{ ref: "prj_1", branch: "br_env" }]} />);
     expect(await screen.findByRole("link", { name: "Open in Postgres" })).toHaveAttribute("href", "/dashboard/databases?project=prj_1&branch=br_env");
     await userEvent.click(screen.getByRole("button", { name: "Query (read-only)" }));
-    await userEvent.type(screen.getByLabelText("Query orders"), "SELECT count(*) AS n FROM users");
+    await userEvent.type(screen.getByLabelText("Query orders"), "SELECT count(*) AS n FROM users WHERE id > 0");
     await userEvent.click(screen.getByRole("button", { name: "Run" }));
-    await waitFor(() => expect(api.templateQuery).toHaveBeenCalledWith("svc_1", "staging", { query: "SELECT count(*) AS n FROM users", source: "pg:prj_1" }, 500));
+    await waitFor(() => expect(api.templateQuery).toHaveBeenCalledWith("svc_1", "staging", { query: "SELECT count(*) AS n FROM users WHERE id > 0", source: "pg:prj_1" }, 500));
     expect(api.savedQueries).toHaveBeenCalledWith("svc_1", "staging", "pg:prj_1");
     expect((await screen.findAllByRole("cell")).map((c) => c.textContent)).toEqual(["3"]);
-    expect(api.templateTables).not.toHaveBeenCalledWith("svc_1", "staging");
+    expect(api.templateTables).toHaveBeenCalledWith("svc_1", "staging", "pg:prj_1");
+    expect(screen.getByRole("button", { name: /sales\.orders/ })).toBeInTheDocument();
+    expect(api.templateColumns).toHaveBeenCalledWith("svc_1", "staging", "users", { source: "pg:prj_1", schema: "public" });
   });
 
   it("runs a saved query by its id only while the box still holds its text", () => {
