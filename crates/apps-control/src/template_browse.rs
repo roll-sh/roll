@@ -29,7 +29,7 @@ pub const MAX_VALUE: usize = 4096;
 /// `browse`: one table (`database` a template's, `schema` a linked Postgres', `public` by
 /// default), sorted by up to [`MAX_SORTS`] columns, kept to the rows every filter matches, from
 /// row `offset`.
-#[derive(Deserialize, Debug, Clone, Default)]
+#[derive(Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Browse {
     pub table: String,
@@ -43,7 +43,7 @@ pub struct Browse {
     pub offset: u64,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SortBy {
     pub column: String,
@@ -51,7 +51,7 @@ pub struct SortBy {
     pub desc: bool,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Filter {
     pub column: String,

@@ -194,7 +194,7 @@ function AddFilter({ columns, onAdd }: { columns: string[]; onAdd: (f: BrowseFil
   const select = "h-7 rounded-md border border-line bg-panel px-1.5 text-[12px] outline-none focus:border-line-2";
   return (
     <div ref={box} className="relative">
-      <button type="button" className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-muted transition hover:text-fg" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+      <button type="button" className="inline-flex min-h-6 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted transition hover:text-fg" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <ListFilter className="size-3.5" strokeWidth={1.5} /> Filter
       </button>
       {open && (
