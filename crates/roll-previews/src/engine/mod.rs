@@ -360,6 +360,8 @@ pub struct Engine {
     /// Held while a Git URL preview's report is posted: a converge's and a screenshot's at once
     /// would each make the pull request's first comment before either kept its id.
     git_reporting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held while a spent budget puts a preview to sleep, and while a wake wakes it (`budget.rs`).
+    budget_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// What each preview's output mustn't show (`masks.rs`).
     log_masks: Mutex<HashMap<String, masks::Masks>>,
     /// The jobs running on this node, by preview and job, followed and kept (`kept.rs`).
@@ -487,6 +489,7 @@ impl Engine {
             flowing: Arc::new(tokio::sync::Semaphore::new(flow_slots())),
             egress_told: Mutex::new(HashMap::new()),
             git_reporting: Mutex::new(HashMap::new()),
+            budget_turns: Mutex::new(HashMap::new()),
             log_masks: Mutex::new(HashMap::new()),
             jobs_live: Mutex::new(HashMap::new()),
             warm_wanted: Mutex::new(Vec::new()),
@@ -974,7 +977,7 @@ impl Engine {
         let Ok(_one) = gate.clone().acquire_owned().await else { return };
         let Ok(r) = self.store.row(id) else { return };
         let Ok(s) = self.store.settings(&r.project_id) else { return };
-        if r.state != State::Ready || !s.checks.screenshot || (self.store.screenshot_head(&r.id).ok().flatten().as_deref() == Some(r.build()) && !self.stories_due(&r).await && !self.flows_due(&r).await) {
+        if r.state != State::Ready || !s.checks.screenshot || !self.shot_due(&r).await {
             return;
         }
         if self.take_screenshot(&r).await
@@ -1473,6 +1476,7 @@ fn short(rev: &str) -> &str {
 
 
 pub mod ask;
+pub(crate) mod budget;
 mod converge;
 mod discover;
 mod drains;

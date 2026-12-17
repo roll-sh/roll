@@ -326,7 +326,9 @@ impl Code {
     /// unknown and live ones block. The first [`UNSTORED_SHOWN`], then one that counts the rest.
     /// Kind, path and line, never the value. Under `block`, a head whose diff couldn't be read is
     /// a blocker too (an admin may land over it).
-    pub(crate) fn unstored_findings(&self, r: &RepoRow, c: &Change, settings: &crate::settings::Settings, blockers: bool) -> Vec<Blocker> {
+    /// `validity` is one [`Validity`] reading for the request, so its blockers and notices never
+    /// disagree about a check that answered between them.
+    pub(crate) fn unstored_findings(&self, r: &RepoRow, c: &Change, settings: &crate::settings::Settings, blockers: bool, validity: &Validity) -> Vec<Blocker> {
         let block = settings.secrets.unstored_credentials == crate::settings::Unstored::Block;
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) || (blockers && !block) {
             return Vec::new();
@@ -337,12 +339,11 @@ impl Code {
             let why = if facts.too_far { format!("couldn't check this change for credentials: {}", crate::review::PATHS_UNKNOWN) } else { "couldn't check this change for credentials: try again, or an admin can land it over this".to_string() };
             return if blockers { vec![Blocker::new("secret_unstored", why)] } else { Vec::new() };
         }
-        let now = now_ms();
         let mut found: Vec<(&Unstored, Option<crate::model::CredentialValidity>)> = facts
             .unstored
             .iter()
             .filter(|u| !u.allowed(&settings.secrets_allow))
-            .map(|u| (u, self.validity_facts.get(&(r.id.clone(), u.fingerprint.clone())).filter(|v| c.trusted && fresh(v, now))))
+            .map(|u| (u, validity.of(&u.fingerprint).cloned()))
             .filter(|(_, v)| !block || v.as_ref().is_some_and(|v| v.result == "invalid") != blockers)
             .collect();
         // A credential that works ranks first: it's the one to rotate now.
@@ -381,6 +382,24 @@ impl Code {
             out.push(Blocker::new("secret_unstored", format!("and {} more credentials roll secrets doesn't hold", found.len() - UNSTORED_SHOWN)));
         }
         out
+    }
+
+    /// The validity answers `c`'s credentials have now (fresh, and only on a change of the repo's
+    /// own), read once for a request's blockers and notices alike.
+    pub(crate) fn unstored_validity(&self, r: &RepoRow, c: &Change) -> Validity {
+        let mut seen = HashMap::new();
+        if !c.trusted {
+            return Validity(seen);
+        }
+        let Ok(Some(head)) = self.store.resolve(&r.id, &c.head) else { return Validity(seen) };
+        let Some((_, facts)) = self.leak_facts.get(&(r.id.clone(), head)) else { return Validity(seen) };
+        let now = now_ms();
+        for u in &facts.unstored {
+            if let Some(v) = self.validity_facts.get(&(r.id.clone(), u.fingerprint.clone())).filter(|v| fresh(v, now)) {
+                seen.insert(u.fingerprint.clone(), v);
+            }
+        }
+        Validity(seen)
     }
 
     /// One `secret_missing` notice per environment variable `c` starts reading that a roll secrets
@@ -662,6 +681,17 @@ fn credentials_in(path: &str, patch: &str, out: &mut Vec<Added>) {
         }
     }
     flush(&mut run, out);
+}
+
+/// The validity answers of one change's credentials, by fingerprint, as read once for a request
+/// ([`Code::unstored_validity`]).
+#[derive(Default)]
+pub(crate) struct Validity(HashMap<String, crate::model::CredentialValidity>);
+
+impl Validity {
+    fn of(&self, fingerprint: &str) -> Option<&crate::model::CredentialValidity> {
+        self.0.get(fingerprint)
+    }
 }
 
 /// How long a validity answer counts (roll secrets keeps them a day too).

@@ -223,9 +223,12 @@ pub struct ReviewComment {
     pub in_reply_to_id: Option<u64>,
     #[serde(default)]
     pub path: String,
-    /// `None` once the line is outdated on GitHub (see `original_line`).
+    /// `None` once the line is outdated on GitHub (see `original_line`), and on a file comment.
     #[serde(default)]
     pub line: Option<u64>,
+    /// `file`: on the whole file, no line (`line` is null); else `line`.
+    #[serde(default)]
+    pub subject_type: Option<String>,
     #[serde(default)]
     pub start_line: Option<u64>,
     #[serde(default)]
@@ -265,8 +268,13 @@ pub struct ReviewThread {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct DraftReviewComment {
     pub path: String,
-    pub line: u64,
-    pub side: String,
+    /// None on a file comment (`subject_type: "file"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_line: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

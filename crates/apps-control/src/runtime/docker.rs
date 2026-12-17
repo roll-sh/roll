@@ -1541,6 +1541,10 @@ impl Runtime for Docker {
         let labels = [format!("{LABEL}={}", spec.service), format!("{LABEL}.env={}", spec.env), format!("{LABEL}.role=peer"), format!("{LABEL}.peer={digest}"), self.home_label.clone()];
         let (addrs, routes, mtu) = (format!("ADDRS={}", spec.addresses.join(" ")), format!("ROUTES={}", spec.routes.join(" ")), format!("MTU={}", spec.mtu.map(|m| m.to_string()).unwrap_or_default()));
         let mut args: Vec<&str> = vec!["create", "--name", &spec.name, "--network", &spec.network];
+        // On the environment's network and the tunnel (and a closed one's way out): forwarding off,
+        // so the tunnel reaches only the forwarders' ports, never the network behind them.
+        let forwarding = no_forwarding();
+        args.extend(forwarding.iter().map(String::as_str));
         for (alias, _, _) in &spec.forwards {
             args.extend(["--network-alias", alias]);
         }
@@ -2484,7 +2488,7 @@ static BUILD_NETWORKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// rolld's) is made again. Its address on `network`.
 async fn build_relay_on(name: &str, network: &str, alias: &str, port: u16, socket_dir: &std::path::Path, home_label: &str) -> anyhow::Result<std::net::IpAddr> {
     use roll_crypto::sha2::{Digest, Sha256};
-    let forwarding = ["--sysctl", "net.ipv4.ip_forward=0"].map(String::from);
+    let forwarding = no_forwarding();
     let shape = Sha256::digest([&forwarding[..], &super::links::relay_args_as(name, "", alias, port, socket_dir, "egress")].concat().join("\0").as_bytes());
     let shape = shape.iter().take(6).map(|b| format!("{b:02x}")).collect::<String>();
     let mut args = super::links::relay_args_as(name, network, alias, port, socket_dir, "egress");
@@ -2513,6 +2517,21 @@ async fn build_relay_on(name: &str, network: &str, alias: &str, port: u16, socke
         return Err(e);
     }
     ip().await.ok_or_else(|| anyhow::anyhow!("the relay {name} has no address on {network}"))
+}
+
+/// What a container on more than one network is made with so it's never a router between them
+/// (the build relay, an environment's private-network peer; review 31, findings 4 and 5): a
+/// container starts with the host's IPv4 forwarding, and a step or a tunnel that frames a packet to
+/// it for another of its networks would be passed on. Both only ever answer as themselves (a proxy,
+/// `socat`'s forwarders). IPv6's too where this host has IPv6 (the sysctl isn't there without it,
+/// and Docker would refuse the container); roll previews' egress proxy is made the same way
+/// (`roll_previews::runtime::no_forwarding`).
+pub fn no_forwarding() -> Vec<String> {
+    let mut args = vec!["--sysctl".to_string(), "net.ipv4.ip_forward=0".to_string()];
+    if std::path::Path::new("/proc/sys/net/ipv6/conf/all/forwarding").exists() {
+        args.extend(["--sysctl".to_string(), "net.ipv6.conf.all.forwarding=0".to_string()]);
+    }
+    args
 }
 
 /// What the name of that proxy's relay starts with (a test removes its own by it).
@@ -2545,8 +2564,10 @@ async fn other_build_proxies(key: &str) -> Option<std::collections::HashSet<Stri
 }
 
 
-/// The BuildKit that runs a build's builder: the one the daemon's own builds use.
-const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0";
+/// The BuildKit that runs a build's builder: the one the daemon's own builds use, pinned by digest
+/// as roll previews' builder pins it (`roll_previews::image_builder::BUILDKIT_IMAGE`), so a moved
+/// tag never changes what builds a project's code. A builder made with another is made again.
+const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c";
 
 /// The most a builder's cache keeps: BuildKit's garbage collection brings it back under this
 /// (one builder a project, so caches don't grow without bound).
@@ -2568,8 +2589,8 @@ static READY: std::sync::LazyLock<Mutex<HashMap<String, (String, String)>>> = st
 
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
 /// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one on another
-/// network (the retired shared one), for an older proxy address, or made before its cache was
-/// bounded (no `env.ROLL_CACHE`), goes. With the
+/// network (the retired shared one), for an older proxy address, made before its cache was
+/// bounded (no `env.ROLL_CACHE`), or with another BuildKit than [`BUILDKIT_IMAGE`], goes. With the
 /// layer cache (`layers`), its BuildKit reads the session from [`LAYERS_SESSION`] and nothing
 /// else of AWS's (no config file, no metadata endpoint), and dials `direct` (the cache's relay)
 /// itself, not through the proxy; a builder made without those is made again. Whether its
@@ -2579,7 +2600,7 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
     let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     let direct = layers.and_then(|l| l.direct.as_deref());
     let net = format!("network={}", egress.network);
-    let checked = format!("{net}\n{wanted}\n{bounded}\n{direct:?}\n{}", layers.is_some());
+    let checked = format!("{net}\n{wanted}\n{bounded}\n{direct:?}\n{}\n{BUILDKIT_IMAGE}", layers.is_some());
     let container = format!("buildx_buildkit_{}0", egress.builder);
     // Checked before and still the same container, running: a builder removed (`buildx rm`) or
     // made again by anyone has another, or none.
@@ -2595,6 +2616,7 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
         if info.contains(&format!("network=\"{}\"", egress.network))
             && info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy))
             && info.contains(&format!("env.ROLL_CACHE=\"{BUILDER_CACHE}\""))
+            && info.contains(&format!("image=\"{BUILDKIT_IMAGE}\""))
             && direct.is_none_or(|d| info.contains(&format!("env.NO_PROXY=\"{d}\"")))
             && (layers.is_none() || info.contains(&format!("env.AWS_SHARED_CREDENTIALS_FILE=\"{LAYERS_SESSION}\"")))
         {

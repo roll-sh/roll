@@ -808,6 +808,9 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
     let out = h.control.query_bounded(&dev_ep.id, "INSERT INTO public.t VALUES (12, 'y'); SELECT g FROM pg_catalog.generate_series(1, 100000) g", SqlAs::App, "roll-test", bound).await.unwrap();
     assert!(out.cut && out.results[1].rows.len() == 3, "{:?}", out.results.iter().map(|r| r.rows.len()).collect::<Vec<_>>());
     assert_eq!(count(&look, "SELECT count(*) FROM public.t WHERE id = 12").await, 1, "a cut answer undid its write");
+    // A null costs its cell too: a wide answer of nothing is bounded by its bytes.
+    let nulls = h.control.query_bounded(&dev_ep.id, "SELECT NULL::text a, NULL::text b FROM pg_catalog.generate_series(1, 1000)", SqlAs::App, "roll-test", pg_control::control::Bound { rows: 1000, bytes: 1600, ..bound }).await.unwrap();
+    assert!(nulls.cut && nulls.results[0].rows.len() == 1600 / (2 * pg_control::control::CELL_BYTES), "{:?}", nulls.results.iter().map(|r| r.rows.len()).collect::<Vec<_>>());
     let started = Instant::now();
     let late = h.control.query_bounded(&dev_ep.id, "SET statement_timeout = 0; SELECT pg_catalog.pg_sleep(60)", SqlAs::App, "roll-test", bound).await.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(late.contains("ran past 2000 ms") && started.elapsed() < Duration::from_secs(20), "{late} after {:?}", started.elapsed());
