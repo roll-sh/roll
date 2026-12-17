@@ -53,6 +53,8 @@ pub(super) fn data_wanted(project: &roll_workspace::Project, s: &Settings, trust
 const UNKEPT: &str = "unkept";
 /// The runtime fact of a preview no screenshot is taken of, for want of a browser (what it said).
 const NO_BROWSER: &str = "no_browser";
+/// What a browser that's a task of its own leaves out of a preview's run, as said (a runtime fact).
+const BROWSER_APART: &str = "browser_apart";
 
 impl Engine {
     pub(super) async fn converge_one(&self, r: Row) {
@@ -305,6 +307,21 @@ impl Engine {
         let held = if required { "; visual_review: \"required\" holds no change here" } else { "" };
         let said = format!("no screenshots: this server's runtime ({}) runs no browser beside a preview, so its pages aren't compared with main's, its flows aren't replayed and its notes get no crop{held}", can.runtime);
         if self.store.set_runtime_fact(&r.id, NO_BROWSER, Some(&said)).unwrap_or(false) {
+            let _ = self.store.log(&r.id, &said);
+        }
+    }
+
+    /// roll's browser is a task of its own where `r`'s project's code runs (`can`): it takes
+    /// Chromium's run, and the activity says what the project asks for beyond it, once (and
+    /// again when that changes).
+    fn say_browser_apart(&self, r: &Row, can: &crate::ports::Can, flows: bool, browsers: bool, stories: bool) {
+        let left: Vec<&str> = [(flows, "its flows aren't replayed"), (browsers, "its first page isn't taken in the other browsers"), (stories, "its Storybook's stories aren't taken")].into_iter().filter(|(asked, _)| *asked).map(|(_, what)| what).collect();
+        if left.is_empty() {
+            let _ = self.store.set_runtime_fact::<String>(&r.id, BROWSER_APART, None);
+            return;
+        }
+        let said = format!("screenshots here come from a browser task of its own (this server's runtime is {}), which takes Chromium's pages only: {}", can.runtime, left.join(", "));
+        if self.store.set_runtime_fact(&r.id, BROWSER_APART, Some(&said)).unwrap_or(false) {
             let _ = self.store.log(&r.id, &said);
         }
     }
@@ -1457,13 +1474,14 @@ impl Engine {
         let Ok(Some(first)) = self.store.web_services(&r.id).map(|v| v.into_iter().next()) else { return false };
         // Where no browser runs beside a preview nothing is asked for: said, then remembered for
         // the head as any run that took nothing is.
-        if let Ok(can) = self.apps.can(&r.project_id).await
-            && !can.browser
-        {
-            self.say_no_browser(r, &can);
+        let can = self.apps.can(&r.project_id).await.ok();
+        if let Some(can) = can.as_ref().filter(|c| !c.browser) {
+            self.say_no_browser(r, can);
             let _ = self.store.set_screenshot_tried(&r.id, r.build());
             return false;
         }
+        // A browser that's a task of its own takes Chromium's run only (below).
+        let apart = can.as_ref().filter(|c| !c.browser_beside);
         let (mut entries, mut hide, widths, openapi, endpoints, mut states, browsers, storybook, modes) = self
             .store
             .settings(&r.project_id)
@@ -1476,6 +1494,9 @@ impl Engine {
         let browsers = if budget_spent { Vec::new() } else { browsers };
         // Its Storybook's service and where it serves it (`checks.storybook`).
         let storybook: Option<(String, String)> = storybook.as_deref().and_then(crate::settings::storybook_entry).map(|(s, p)| (s.to_string(), p.to_string()));
+        let (asks_browsers, asks_stories) = (other_browsers, storybook.is_some());
+        let (browsers, storybook) = if apart.is_some() { (Vec::new(), None) } else { (browsers, storybook) };
+        let other_browsers = other_browsers && apart.is_none();
         // What the first service's own repo says its screenshots take, at the revision it runs
         // (versioned with the code it names), joined with the project's (a state name the
         // project has wins): a service on roll apps from its `[app.previews.screenshots]` (roll
@@ -1535,6 +1556,13 @@ impl Engine {
             warn!(preview = %r.id, error = %e, "previews: reading the project's flows");
             Vec::new()
         });
+        let flows = match apart {
+            Some(can) => {
+                self.say_browser_apart(r, can, !flows.is_empty(), asks_browsers, asks_stories);
+                Vec::new()
+            }
+            None => flows,
+        };
         let flows = if budget_spent {
             // What this head's run leaves out is taken once the budget holds no longer.
             if (other_browsers || !flows.is_empty()) && self.store.set_runtime_fact(&r.id, super::budget::SKIPPED, Some(&r.build().to_string())).unwrap_or(false) {

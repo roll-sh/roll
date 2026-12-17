@@ -993,6 +993,10 @@ pub fn bypass_hash(secret: &str) -> String {
     hex::encode(roll_crypto::sha2::Sha256::digest(secret.as_bytes()))
 }
 
+/// The longest a browser run's key is good for ([`Store::browser_key`]): a run's own time and
+/// its task's start.
+pub const BROWSER_KEY_MS: i64 = 30 * 60_000;
+
 /// A signed-in visitor's session ([`Store::visit_session`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisitSession {
@@ -4171,6 +4175,58 @@ impl Store {
         // repo's own (nor the other way round).
         m.update(if r.trusted { b":repo" } else { b":fork" });
         Ok(Some(format!("rpk_{}", hex::encode(&m.finalize().into_bytes()[..16]))))
+    }
+
+    /// A browser run's way into preview `id` through roll's proxy, where roll's browser is a
+    /// task of its own and comes in as a visitor does (docs/previews.md, "Checks on the fleet"):
+    /// good until `until` (ms; at most [`BROWSER_KEY_MS`] from now), for this preview only, and
+    /// for reading its pages (`GET`, `HEAD`) unless `writes` (a run that signs in first). Derived
+    /// as [`Store::service_key`] is, so nothing is kept and a rebuild's or a fork-turned-own
+    /// preview's old key opens nothing. None for a preview being deleted, and for a fork's whose
+    /// code is held to roll's products (`egress_forks`): a browser that isn't inside the
+    /// preview's network would run that code's pages with the internet.
+    pub fn browser_key(&self, id: &str, until: i64, writes: bool) -> Result<Option<String>> {
+        let Ok(r) = self.row(id) else { return Ok(None) };
+        if r.desired == crate::Desired::Deleted {
+            return Ok(None);
+        }
+        if !r.trusted && self.settings(&r.project_id)?.egress_for(false) == crate::settings::EgressRule::Roll {
+            return Ok(None);
+        }
+        let until = until.min(self.now_ms()? + BROWSER_KEY_MS);
+        let scope = if writes { 'w' } else { 'r' };
+        Ok(Some(format!("rpb_{scope}{until}_{}", self.browser_key_mac(&r, scope, until)?)))
+    }
+
+    fn browser_key_mac(&self, r: &Row, scope: char, until: i64) -> Result<String> {
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(format!("browser:{}:{}:{scope}:{until}", r.id, self.rebuilds(&r.id)?).as_bytes());
+        m.update(if r.trusted { b":repo" } else { b":fork" });
+        Ok(hex::encode(&m.finalize().into_bytes()[..16]))
+    }
+
+    /// Whether `given` is a browser run's key for preview `id` that's still good ([`Store::browser_key`]),
+    /// and for a request that isn't a read too (`write`). Asked at every request.
+    pub fn browser_key_opens(&self, id: &str, given: &str, write: bool) -> bool {
+        let parsed = given.strip_prefix("rpb_").and_then(|k| k.split_once('_')).and_then(|(head, mac)| {
+            let mut c = head.chars();
+            let scope = c.next().filter(|s| matches!(s, 'r' | 'w'))?;
+            Some((scope, c.as_str().parse::<i64>().ok()?, mac))
+        });
+        let Some((scope, until, mac)) = parsed else { return false };
+        let (Ok(now), Ok(r)) = (self.now_ms(), self.row(id)) else { return false };
+        // Its own time, and never more of it than a run's key is given.
+        if now >= until || until - now > BROWSER_KEY_MS || (write && scope != 'w') || r.desired == crate::Desired::Deleted {
+            return false;
+        }
+        // The rule it was made under, read again: a project that closes its forks' egress
+        // meanwhile ends their runs' keys.
+        if !r.trusted && !self.settings(&r.project_id).is_ok_and(|s| s.egress_for(false) != crate::settings::EgressRule::Roll) {
+            return false;
+        }
+        let Ok(want) = self.browser_key_mac(&r, scope, until) else { return false };
+        mac.len() == want.len() && mac.bytes().zip(want.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
     }
 
     /// A preview's service's address for roll's OIDC issuer (`ROLL_OIDC_URL`), derived from its id

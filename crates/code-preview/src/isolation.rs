@@ -142,9 +142,9 @@ pub struct Can {
     /// A job on a network of its own with no route out ([`Job::network`]: a preview whose
     /// project limits egress). Docker makes one; a Fargate task has the internet.
     pub closed_egress: bool,
-    /// A browser run inside a running job's own network, by roll's runtime on this host:
-    /// screenshots (and so a visual review), flows, an agent's `try` and notes' crops.
-    pub browser: bool,
+    /// Where roll's browser runs for a preview ([`Browser`]): screenshots (and so a visual
+    /// review), and, only beside the job, flows and an agent's `try`.
+    pub browser: Browser,
     /// A repo's own Dockerfile built into a kept build ([`Isolation::build_image`]): Docker does,
     /// on its host; Fargate runs images and can't build one.
     pub images: bool,
@@ -156,10 +156,67 @@ pub struct Can {
 
 impl Can {
     /// Everything, as Docker on this host does.
-    pub const ALL: Can = Can { closed_egress: true, browser: true, images: true, builds: Keeps::Image };
+    pub const ALL: Can = Can { closed_egress: true, browser: Browser::Beside, images: true, builds: Keeps::Image };
     /// Nothing beyond running a job: what an isolation that says no more can be asked for.
-    pub const NOTHING: Can = Can { closed_egress: false, browser: false, images: false, builds: Keeps::Nothing };
+    pub const NOTHING: Can = Can { closed_egress: false, browser: Browser::No, images: false, builds: Keeps::Nothing };
 }
+
+/// Where roll's browser runs for a preview ([`Can::browser`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Browser {
+    /// Nowhere: no screenshot is taken.
+    No,
+    /// Inside a running job's own network, by roll's runtime on this host (Docker): it reaches
+    /// the job at its own address, and only what the job reaches.
+    Beside,
+    /// As a job of its own ([`Isolation::browse`]; a Fargate task), which no job's network
+    /// holds: it reaches a preview the way a visitor does, through roll's proxy, so its caller
+    /// gives it a way in of its own.
+    Apart,
+}
+
+impl Browser {
+    pub fn any(self) -> bool {
+        self != Browser::No
+    }
+}
+
+/// One run of roll's own browser as a job of its own ([`Isolation::browse`]). Its image and its
+/// driver are roll's; the pages it loads are a preview's code. (No `Debug`: `files` and `env`
+/// hold the run's way in.)
+pub struct Browse {
+    /// Unique among the runs going on (`roll-browser-<random>`).
+    pub name: String,
+    pub image: String,
+    /// Run as `sh -c <run>` in the working directory `files` are in.
+    pub run: String,
+    pub env: Vec<(String, String)>,
+    /// Its input, as files of its working directory: plain names, no folders.
+    pub files: Vec<(String, Vec<u8>)>,
+    pub memory_mb: u32,
+    pub cpus: f64,
+    /// The longest its process may run once it has started.
+    pub timeout: Duration,
+    /// The most the files it hands back may hold together: a run that leaves more hands back
+    /// nothing.
+    pub max_bytes: u64,
+}
+
+/// What a browser run left ([`Isolation::browse`]).
+pub struct Browsed {
+    /// Its process's exit code.
+    pub code: i32,
+    /// The regular files it left in [`BROWSE_OUT`], by name, within [`Browse::max_bytes`]: a
+    /// page's code may have written any of them.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// How long what ran it was up, in ms of [`Browsed::memory_mb`]: what it cost.
+    pub ms: u64,
+    /// The memory it was given (an isolation rounds [`Browse::memory_mb`] up to a size it has).
+    pub memory_mb: u32,
+}
+
+/// The folder of a browser run's working directory its results are handed back from.
+pub const BROWSE_OUT: &str = "out";
 
 /// What an isolation keeps of what a preview's `build` left ([`Can::builds`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,6 +471,14 @@ pub trait Isolation: Send + Sync {
     /// `None`: within it, bounded some other way, or unknown.
     async fn over_disk(&self, _name: &str, _max: u64) -> Option<u64> {
         None
+    }
+    /// Run roll's browser as a job of its own, where [`Can::browser`] is [`Browser::Apart`]:
+    /// `b.files` and `b.env` reach it the way a job's tree and env do (never where a request to
+    /// start it is recorded), and what it left in [`BROWSE_OUT`] comes back bounded, read by the
+    /// hostile tree's rules. Everything made for it is removed before this returns; a caller
+    /// that gives up (a timeout) drops this and calls [`Isolation::remove`] with its name.
+    async fn browse(&self, _b: &Browse) -> anyhow::Result<Browsed> {
+        anyhow::bail!("{} runs no browser as a job of its own", self.name())
     }
     /// A running job's output as it comes, after its last `tail` lines: `None` where it can't be
     /// followed (the caller reads [`Isolation::logs_tail`] again instead). Dropping the receiver
