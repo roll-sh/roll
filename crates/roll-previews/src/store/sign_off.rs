@@ -111,22 +111,20 @@ impl Store {
     }
 
     /// Account `account` signs off on preview `id` at its head, read and written in one write: a
-    /// push landing in between can't be signed off. Refused unless the preview is up at that head
-    /// (`Conflict`), `seen` (the head they looked at) is it (`Conflict`), and they were asked
-    /// there (`Forbidden`). The head, and whether this was their sign-off (not one said again).
+    /// push landing in between can't be signed off. Refused unless `seen` (the head they looked
+    /// at) is its head (`Conflict`) and they were asked there (`Forbidden`: nobody is asked at a
+    /// head before the preview was up at it). The head, and whether this was their sign-off (not
+    /// one said again).
     pub fn sign_off(&self, id: &str, account: &str, seen: Option<&str>) -> Result<(String, bool)> {
         let now = self.now_ms()?;
         self.db.write(|c| {
-            let (head, state): (String, String) = c.query_row("SELECT head, state FROM previews WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.ok_or_else(|| Error::NotFound(format!("no preview {id}")))?;
+            let head: String = c.query_row("SELECT head FROM previews WHERE id = ?", [id], |r| r.get(0)).optional()?.ok_or_else(|| Error::NotFound(format!("no preview {id}")))?;
             if seen.is_some_and(|s| s != head) {
                 return Err(Error::Conflict(format!("a newer push came in (at {}): look at its preview first", head.chars().take(12).collect::<String>())));
             }
-            if !matches!(State::parse(&state)?, State::Ready | State::Sleeping) {
-                return Err(Error::Conflict("the preview isn't up at its head yet: there's nothing to sign off".into()));
-            }
             let asked: Option<Option<i64>> = c.query_row("SELECT signed_at FROM sign_offs WHERE preview_id = ? AND account = ? AND head = ? AND state = 'asked'", params![id, account, head], |r| r.get(0)).optional()?;
             match asked {
-                None => Err(Error::Forbidden("a sign-off is given by the people named for it, and you aren't asked for this one".into())),
+                None => Err(Error::Forbidden("a sign-off is given by the people named for it, once its preview is up at this push, and you aren't asked for this one".into())),
                 Some(Some(_)) => Ok((head, false)),
                 Some(None) => {
                     c.execute("UPDATE sign_offs SET signed_at = ? WHERE preview_id = ? AND account = ? AND head = ? AND state = 'asked'", params![now, id, account, head])?;

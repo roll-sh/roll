@@ -3725,6 +3725,8 @@ async fn the_people_named_sign_off_on_a_changes_preview_at_its_head() {
     // Nor a head she didn't look at.
     assert_eq!(sign(Some("ada"), true, "cs_1z").await.0, 409);
     assert_eq!(sign(Some("ada"), true, "cs_1a").await, (200, String::new(), "waiting".into()));
+    // The page's toolbar gets the counts, never who.
+    assert_eq!(e.engine.page_review(&id, "web", "/").await.unwrap()["sign_off"], json!({ "state": "waiting", "signed": 1, "asked": 2, "head": "cs_1a" }));
     // What still waits on bob is his, under "Waiting on you"; nothing waits on ada any more.
     let waits = |who: &'static str| {
         let e = &e;
@@ -3734,9 +3736,12 @@ async fn the_people_named_sign_off_on_a_changes_preview_at_its_head() {
     assert_eq!(sign(Some("bob"), true, "cs_1a").await, (200, String::new(), "signed".into()));
     assert_eq!(people(&e.code.last_report("chg_1")), Some((Signed, "cs_1a".into(), vec![("ada".into(), true, None), ("carol".into(), false, Some("author")), ("bob".into(), true, None)])));
 
-    // A new head: nobody has signed off there, and each is asked, and mailed, again.
+    // A new head: nobody has signed off there, and each is asked, and mailed, again. While its
+    // preview comes up there, what they signed at the head before counts for nothing.
     e.code.edit("chg_1", |c| c.head = "cs_1b".into());
     e.engine.pass().await.unwrap();
+    let coming_up: Vec<_> = e.code.reports.lock().iter().filter(|p| p.head == "cs_1b" && p.state != State::Ready).map(|p| p.sign_off.as_ref().map(|s| s.state)).collect();
+    assert!(!coming_up.is_empty() && coming_up.iter().all(|s| *s == Some(roll_previews::SignOffState::Pending)), "{coming_up:?}");
     assert_eq!(people(&e.code.last_report("chg_1")), Some((Waiting, "cs_1b".into(), vec![("ada".into(), false, None), ("carol".into(), false, Some("author")), ("bob".into(), false, None)])));
     assert_eq!(sent().await.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["usr_ada", "usr_bob"]);
     assert_eq!(sign(Some("ada"), true, "cs_1a").await.0, 409, "the head before");
