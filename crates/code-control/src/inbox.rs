@@ -209,18 +209,35 @@ fn followers(c: &Conn<'_>, kind: &str, subject: &str) -> code_sql::Result<Vec<St
 /// (`mentioned`, from [`mentioned`] before the write), then the thread's other people and whoever
 /// opened the pull request. Its callers pass only roll's own comments: one synced from a host
 /// (GitHub's) told its people there, and a sync of old ones mustn't flood anyone.
-pub(crate) fn review_comment(c: &Conn<'_>, thread: &str, repo: &str, author: &Reviewer, comment: &str, mentioned: &[String]) -> code_sql::Result<()> {
-    let Some(change) = c.query("SELECT change_id FROM review_threads WHERE id = ?", [thread], |r| r.get::<_, String>(0))?.into_iter().next() else { return Ok(()) };
-    // The author as an owner (a person), or by its name for anyone else (an agent, a review app,
-    // roll's reviewer): their comments on your pull request are news too, as GitHub's bots' are.
-    let actor = match author.kind {
+/// A review's author as an owner (a person), or by its name for anyone else (an agent, a review
+/// app, roll's reviewer): their comments on your pull request are news too, as GitHub's bots' are.
+fn review_actor(c: &Conn<'_>, author: &Reviewer) -> code_sql::Result<String> {
+    Ok(match author.kind {
         ReviewerKind::User => c
             .query("SELECT id FROM owners WHERE name = ? AND kind = 'user'", [author.name.to_ascii_lowercase()], |r| r.get::<_, String>(0))?
             .into_iter()
             .next()
             .unwrap_or_else(|| author.name.clone()),
         _ => author.name.clone(),
-    };
+    })
+}
+
+/// The people review text on a change mentions, told (`mention`), its author never: a review's
+/// summary, or the names an edit of a comment added.
+pub(crate) fn review_mentions(c: &Conn<'_>, change: &str, repo: &str, author: &Reviewer, comment: Option<&str>, mentioned: &[String]) -> code_sql::Result<()> {
+    let actor = review_actor(c, author)?;
+    let mut told: HashSet<String> = HashSet::from([actor.clone()]);
+    for to in mentioned {
+        if told.insert(to.clone()) {
+            put(c, to, "mention", "change", change, repo, &actor, comment)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn review_comment(c: &Conn<'_>, thread: &str, repo: &str, author: &Reviewer, comment: &str, mentioned: &[String]) -> code_sql::Result<()> {
+    let Some(change) = c.query("SELECT change_id FROM review_threads WHERE id = ?", [thread], |r| r.get::<_, String>(0))?.into_iter().next() else { return Ok(()) };
+    let actor = review_actor(c, author)?;
     let mut told: HashSet<String> = HashSet::from([actor.clone()]);
     for to in mentioned {
         if told.insert(to.clone()) {

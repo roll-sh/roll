@@ -1175,7 +1175,8 @@ async fn reviews_both_ways() {
     assert!(c["blockers"].as_array().unwrap().iter().all(|b| b["kind"] != "changes_requested"), "{c}");
 
     // A review in roll, with an inline comment, goes to the pull request as one review.
-    let mine = a.ok("POST", &format!("/v1/code/changes/{id}/reviews"), Some(json!({ "verdict": "approve", "body": "Ship it", "comments": [{ "path": "feature.txt", "line": 1, "body": "nice" }] }))).await;
+    // One on the whole file goes after it on its own (a review's comments are on lines).
+    let mine = a.ok("POST", &format!("/v1/code/changes/{id}/reviews"), Some(json!({ "verdict": "approve", "body": "Ship it", "comments": [{ "path": "feature.txt", "line": 1, "body": "nice" }, { "path": "feature.txt", "subject": "file", "body": "whole file" }] }))).await;
     until("review posted", || async { g.mock.calls.lock().iter().any(|(_, p, _)| p.ends_with("/pulls/3/reviews")) }).await;
     let posted = g.mock.calls.lock().iter().find(|(_, p, _)| p.ends_with("/pulls/3/reviews")).unwrap().2.clone();
     assert_eq!(posted["event"], "APPROVE");
@@ -1185,6 +1186,8 @@ async fn reviews_both_ways() {
     assert!(code_forge::body::said_by_roll(body) && body.contains("Ship it"), "{posted}");
     assert_eq!(posted["comments"][0]["path"], "feature.txt");
     assert_eq!(posted["comments"][0]["side"], "RIGHT");
+    assert_eq!(posted["comments"].as_array().unwrap().len(), 1, "{posted}");
+    until("file comment posted", || async { g.mock.calls.lock().iter().any(|(_, p, b)| p.ends_with("/pulls/3/comments") && b["subject_type"] == "file" && b.get("line").is_none()) }).await;
     until("review keyed", || async { reviews(&a).await.as_array().unwrap().iter().any(|r| r["id"] == mine["id"] && r["url"].is_string()) }).await;
     // A reply on GitHub to the comment roll posted lands in roll's thread.
     let my_thread = mine["threads"][0]["id"].as_str().unwrap().to_string();

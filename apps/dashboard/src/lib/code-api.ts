@@ -459,7 +459,8 @@ export interface TreeEntry {
   /** A folder holding only a folder (and so on): the path past it (`main/java`), shown folded. */
   fold?: string;
   /** A submodule's commit, and where it lives (from `.gitmodules`; null when it isn't a web address). */
-  submodule?: { commit: string; url: string | null };
+  /** `at`: its page at the commit, in its host's form (null: link `url`). */
+  submodule?: { commit: string; url: string | null; at?: string | null };
 }
 
 export interface Tree {

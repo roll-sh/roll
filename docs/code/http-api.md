@@ -294,7 +294,9 @@ GET /tree/{rev}/{*path}?fold= → {rev, changeset, path,
                    "main/java" (the first 50 folders) */,
                  submodule?: {commit /* the git commit it pins */, url: string | null /* https://host/path from the root's
                    .gitmodules (an https, ssh or git@host: address; a relative one, ../lib, as the roll repo beside this
-                   one; null for any other) */}}],
+                   one; null for any other) */, at: string | null /* its page at `commit`, as its host writes it: GitHub's
+                   and roll's /tree/<sha>, GitLab's /-/tree/<sha>, Bitbucket's /src/<sha>/, Gitea's and Forgejo's
+                   /src/commit/<sha>, Azure DevOps' ?version=GC<sha>; null for a host roll can't tell (link `url`) */}}],
       last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some
       changed before the newest 5,000 changesets the scan reads: theirs are null */}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
@@ -933,7 +935,8 @@ GET   /v1/code/changes/{id}/threads → Thread[]
 POST  /v1/code/changes/{id}/threads {path, line, start_line?, side?: "new" | "old", body, subject?: "line" | "file"} → 201 Thread    signed in
       subject "file": on the whole file (GitHub's file comment), no line: kept as line 0 (`line` and `start_line` 0),
       the file needed on that side (a binary one too), carried to a new revision while the file is there, never a
-      suggestion to apply (422), and mirrored to GitHub as `subject_type: "file"` (and from it)
+      suggestion to apply (422), and mirrored to GitHub as `subject_type: "file"` (and from it; a review's go after
+      it, one by one); on GitLab, Bitbucket, Gitea and Azure DevOps it's said in the conversation, naming the file
 GET   /v1/code/threads/{id} → Thread
 POST  /v1/code/threads/{id}/comments {body} → 201 Thread             signed in
 PATCH  /v1/code/threads/{id}/comments/{cid} {body} → Thread           its author (403 others); 409 for a host's comment or one roll
