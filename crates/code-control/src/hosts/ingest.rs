@@ -388,7 +388,7 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
             let branch = (same_repo && !taken).then_some(d.head_ref.as_str());
             // A fork's merge request is code from outside the repo: no automatic checks or
             // previews.
-            code.create_change_into(r, &Caller::Admin, &input, branch, same_repo, into).await?.id
+            code.create_change_with(r, &Caller::Admin, &input, branch, crate::service::Made { trusted: same_repo, into, ..Default::default() }).await?.id
         }
         (MrState::Open, Some(c)) => {
             let cs = change_changeset(code, side, r, d).await?;

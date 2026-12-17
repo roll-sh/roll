@@ -937,29 +937,13 @@ impl Code {
     /// [`create_change`](Self::create_change), for a change that may come from someone without
     /// write access (`trusted: false`, a pull request from a fork).
     pub async fn create_change_as(&self, r: &RepoRow, caller: &Caller, input: &Value, branch: Option<&str>, trusted: bool) -> Result<Change> {
-        self.create_change_with(r, caller, input, branch, trusted, true, None).await
+        self.create_change_with(r, caller, input, branch, Made { trusted, ..Made::default() }).await
     }
 
-    /// [`create_change_as`](Self::create_change_as) for a host's merge request `into` another
-    /// branch than the default one ([`Change::base_branch`]): only a host's merge request is,
-    /// never a change made in roll (no API body says it).
-    pub(crate) async fn create_change_into(&self, r: &RepoRow, caller: &Caller, input: &Value, branch: Option<&str>, trusted: bool, into: Option<&str>) -> Result<Change> {
-        self.create_change_with(r, caller, input, branch, trusted, true, into).await
-    }
-
-    /// [`create_change_as`](Self::create_change_as); with `start_work` false, a linked work item
-    /// keeps its state instead of moving to `review` (roll's suggested reverts: the item stays open
-    /// for an agent, and never flickers through `review` on the way).
-    pub(crate) async fn create_change_with(
-        &self,
-        r: &RepoRow,
-        caller: &Caller,
-        input: &Value,
-        branch: Option<&str>,
-        trusted: bool,
-        start_work: bool,
-        into: Option<&str>,
-    ) -> Result<Change> {
+    /// [`create_change_as`](Self::create_change_as) with how it's made besides what its input
+    /// says ([`Made`]).
+    pub(crate) async fn create_change_with(&self, r: &RepoRow, caller: &Caller, input: &Value, branch: Option<&str>, made: Made<'_>) -> Result<Change> {
+        let Made { trusted, start_work, into } = made;
         Code::refuse_lead_code(caller)?;
         let w: WriteFiles = serde_json::from_value(input.clone()).map_err(|e| Error::Invalid(e.to_string()))?;
         let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim);
@@ -1709,4 +1693,25 @@ fn meta_events(was: &Change, now: &Change) -> Vec<(&'static str, Value)> {
         out.push(("unlabeled", json!({ "label": l })));
     }
     out
+}
+
+/// How a change is made, besides what its input says ([`Code::create_change_with`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Made<'a> {
+    /// `false`: it may come from someone without write access (a pull request from a fork).
+    pub trusted: bool,
+    /// `false`: a linked work item keeps its state instead of moving to `review` (roll's
+    /// suggested reverts: the item stays open for an agent, and never flickers through `review`
+    /// on the way).
+    pub start_work: bool,
+    /// The branch a host's merge request is into, when that isn't the default one
+    /// ([`Change::base_branch`]): only a host's merge request is, never a change made in roll
+    /// (no API body says it).
+    pub into: Option<&'a str>,
+}
+
+impl Default for Made<'_> {
+    fn default() -> Self {
+        Made { trusted: true, start_work: true, into: None }
+    }
 }
