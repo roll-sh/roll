@@ -2164,7 +2164,11 @@ through roll's proxy on the preview's public host, with a key made for that one 
   `HttpOnly`, so no page's script reads it; `__Host-` on HTTPS). The proxy takes it off every
   request, whatever the preview's access, so the app never sees it. It signs nobody in: no
   toolbar, no session, no recording. A public preview needs no key and is given one all the
-  same (its access can change while a run is on).
+  same (its access can change while a run is on). Its requests are lines of the preview's
+  request log, as a visitor's are, and its service is kept awake while the run goes.
+- **Not roll apps' services.** A project whose services run on roll apps gets its browser
+  only where one joins an instance's network: roll apps' hosts aren't behind this proxy, so
+  there the answer stays "no browser" (rolld's `Services::can`).
 - **What a run takes.** Chromium's run: the first page with its speed, accessibility (axe),
   links, words and phone width, the project's other pages, widths, modes and states, its
   OpenAPI document and endpoints, and the notes' crops. A page whose own code writes while it

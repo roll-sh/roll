@@ -55,6 +55,9 @@ struct Ecs {
     /// A build's guard packs a cache for whoever says the task's token, told of one or not:
     /// what's left to stop a save then is rolld never asking.
     guard_saves_anyway: bool,
+    /// A browser's guard packs whatever its folder holds, past the bound it was told: what's
+    /// left to hold a run's results then is rolld reading them.
+    guard_ignores_bound: bool,
     next: u32,
 }
 
@@ -327,7 +330,8 @@ async fn execute(f: Fake, arn: String, req: Value) {
                 c["lastStatus"] = json!("STOPPED");
             });
             let l = f.0.lock().preview.clone().expect("a preview listener");
-            let limits = roll_fetch::files_limits(flag(&guard, "--max-bytes").parse().unwrap());
+            let told: u64 = flag(&guard, "--max-bytes").parse().unwrap();
+            let limits = roll_fetch::files_limits(if f.0.lock().guard_ignores_bound { u64::MAX } else { told });
             let by = tokio::time::Instant::now() + Duration::from_secs(flag(&guard, "--deadline").parse().unwrap());
             assert_eq!((guard[1].as_str(), flag(&guard, "--stage").as_str()), ("pack", code_preview::fargate::STAGE_PATH));
             let folder = flag(&guard, "--tree");
@@ -1382,6 +1386,14 @@ async fn a_previews_browser_is_a_task_whose_job_and_results_never_ride_in_run_ta
     // More than a run may hand back is refused by the guard, and nothing of it is read or kept.
     let big = e.fargate.browse(&browse("roll-browser-big", "mkdir out && head -c 2097152 /dev/urandom > out/s.png")).await.err().map(|e| format!("{e:#}")).unwrap_or_default();
     assert!(big.contains("the browser's results") && !big.contains("X-Amz-Signature"), "{big}");
+    // A guard that held nothing to its bound (the task is where the preview's pages ran): the
+    // node reads no more than a run may hand back, by the object's size and again as it unpacks.
+    e.fake.0.lock().guard_ignores_bound = true;
+    let far = e.fargate.browse(&browse("roll-browser-far", "mkdir out && head -c 4194304 /dev/urandom > out/s.png")).await.err().map(|e| format!("{e:#}")).unwrap_or_default();
+    assert!(far.contains("more than a run may hand back"), "{far}");
+    let near = e.fargate.browse(&browse("roll-browser-near", "mkdir out && head -c 1572864 /dev/urandom > out/s.png")).await.err().map(|e| format!("{e:#}")).unwrap_or_default();
+    assert!(!near.is_empty() && !near.contains("more than a run may hand back"), "past the bound once unpacked: {near}");
+    e.fake.0.lock().guard_ignores_bound = false;
     // A file with a path in its name never reaches a task.
     let before = e.fake.calls("RunTask").len();
     let mut named = browse("roll-browser-named", "true");

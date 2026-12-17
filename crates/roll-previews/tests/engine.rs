@@ -6775,6 +6775,7 @@ struct Tasks {
     answered: parking_lot::Mutex<Vec<(String, &'static str, u16)>>,
 }
 
+#[derive(Clone)]
 struct Browsed {
     image: String,
     run: String,
@@ -6919,8 +6920,7 @@ async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review
     // pages and where they are as env, and a command that names no way in.
     let url = store.services(&p.id).unwrap().into_iter().find(|s| s.name == "web").unwrap().url;
     let host = url.trim_start_matches("http://").to_string();
-    let runs = iso.runs.lock();
-    let run = runs.iter().find(|r| r.env.iter().any(|(k, v)| k == "URL" && *v == format!("{url}/"))).expect("the change's run");
+    let run = iso.runs.lock().iter().find(|r| r.env.iter().any(|(k, v)| k == "URL" && *v == format!("{url}/"))).cloned().expect("the change's run");
     let env = |k: &str| run.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or_default();
     assert_eq!(run.image, roll_previews::runtime::SCREENSHOT_IMAGE);
     assert_eq!(run.files, ["shot.js", "axe.js", "login.json", "cookies.json"], "the driver, its checks, its sign-in and its way in travel as files");
@@ -6936,7 +6936,6 @@ async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review
     let sent = seen.lock().clone();
     assert!(sent.iter().any(|r| r.contains("theme=dark")) && !sent.iter().any(|r| r.contains("roll_browser_") || r.contains(&run.key)), "the app gets the page's own cookies and never the key");
 
-    drop(runs);
     // Chromium's pages only: what the project asks for beyond them is said once, and a run on
     // a copy (a flows') or an agent's `try` isn't the task's to take.
     let apart: Vec<&String> = activity.iter().filter(|m| m.starts_with("screenshots here come from a browser task of its own")).collect();
