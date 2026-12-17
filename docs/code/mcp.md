@@ -95,9 +95,15 @@ the same rules and for the same hour:
 
 A bot's turn token starts with marks (docs/mcp.md, "Flow guard", "Hand-offs carry the marks"):
 `untrusted` when its turn's prompt holds an outsider's words, and the live marks of the token
-that asked it, messaged it, handed it work or made its routine. So a bot a stranger's issue
-summoned is held once it reads a private repo, and a marked token can't hand what it read to a
-fresh one.
+that asked it, messaged it or handed it work. So a bot a stranger's issue summoned is held once
+it reads a private repo, and a marked token can't hand what it read to a fresh one.
+
+A routine or an automation made or changed by a token with a live mark keeps which marks for good
+(`mcp_flow_kept`; docs/mcp.md, "Hand-offs carry the marks"): each run starts with them as of its
+own start. A routine's turn token starts marked and its message is fenced as data while it keeps
+`untrusted`; its answer says so (`flow_marks`). An automation's own requests (its steps', and the
+chat answers and steers that act as it) carry them, so the turns and agent grants they start do
+too. A person saving it in their signed-in session clears them.
 
 There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
 (`403 flow_guard`, with the same `flow` text). An agent can't change its own connection, so the
@@ -116,7 +122,10 @@ gives. These calls are refused:
   one (anyone who reads the repo reads the session), `change_bot` setting a public bot's `handle`,
   `display_name`, `role` or `avatar` (anyone reads them at `GET /v1/code/owners/{owner}/bots`), and
   a bot turn's `message_teammate` from a session on a public repo (the answer comes back into that
-  session). Only the targets and their visibility are read, never the text;
+  session), and `save_agent_automation` with a step that sends data out of roll (a `webhook`,
+  `agent.publish`, a Slack, Discord, GitHub, Jira or Linear step: it sends on every run of its own
+  trigger, long after the hour; `roll_auth::mcp::automation_sends_out`). Only the targets, their
+  visibility and the steps' kinds are read, never the text;
 - while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
   (`delete` when left out), and a request that changes what a bot is told (`set_bot_instructions`:
   `mcp_flow::HELD`, the catalogue's `flow_holds` rows), whatever the policy's acts.
