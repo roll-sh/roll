@@ -2858,6 +2858,7 @@ export const gatewayPublicSetD = obj<GatewayPublicSet>({ on: bool });
 export const gatewayKeyNewD = obj<GatewayKeyNew>({ name: str, seal_key: str, limits: optional(keyLimitsD) });
 export const gatewayConnectD = obj<GatewayConnect>({ url: str, name: str });
 export const gatewayKeyMadeD = obj<GatewayKeyMade>({ client: gatewayClientD, sealed: sealedSecretD, url: str });
+export const gatewayClaimD = obj<{ sealed: SealedSecret; url: string; limits: KeyLimits }>({ sealed: sealedSecretD, url: str, limits: keyLimitsD });
 const usageShareD = obj<UsageShare>({ key: str, tokens: int });
 export const gatewayMeD = obj<GatewayMe>({
   owner: str,

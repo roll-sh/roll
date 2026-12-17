@@ -562,6 +562,71 @@ async fn connect_imports_byte_exact_and_merge_requests_become_changes() {
     assert_eq!(a.ok("GET", "/v1/code/repos/acme/app", None).await["remote"]["hook_id"], "hook-1");
 }
 
+/// On a host other than GitHub, a merge request into another branch than the default one is a
+/// change too, listed with the import or delivered later: its base branch kept, its base where
+/// it left that branch, landed by its host and never by roll; a fork's is as untrusted as any;
+/// retargeted on the host, the same change follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_request_into_another_branch_is_a_change_its_host_lands() {
+    let remote = remote().await;
+    // A stack: `upper` on `feature`.
+    remote.git(&["checkout", "-qb", "upper", "feature"]);
+    write(&remote.work(), "upper.txt", "upper\n");
+    remote.git(&["add", "-A"]);
+    remote.git(&["commit", "-qm", "upper work"]);
+    remote.git(&["checkout", "-q", "main"]);
+    remote.git(&["push", "-q", "origin", "upper"]);
+    let upper = remote.git(&["rev-parse", "upper"]);
+    let host = host_for(&remote);
+    let into_feature = |n: u64, branch: &str, sha: &str, fork: Option<&str>| ChangeDraft { base_ref: "feature".into(), ..mr(n, branch, sha, fork) };
+    host.changes.lock().push(into_feature(7, "upper", &upper, None));
+    let a = app(None);
+    hosted(&a, &host);
+    let (_, repo_id) = start(&a, &remote, quick()).await;
+    imported(&a).await;
+    async fn of(a: &App, n: u64) -> Option<Value> {
+        a.ok("GET", "/v1/code/repos/acme/app/changes", None).await.as_array().unwrap().iter().find(|c| c["origin"]["number"] == n).cloned()
+    }
+    let git_of = |cs: &Value| a.code.store.derive_git(&repo_id, &a.code.store.resolve(&repo_id, cs.as_str().unwrap()).unwrap().unwrap()).unwrap().0.hex();
+    let blocker = |c: &Value| c["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "base_branch").map(|b| b["message"].as_str().unwrap().to_string());
+
+    // Listed with the import, beside the ones into main.
+    until("the merge request into feature", || async { of(&a, 7).await.is_some() }).await;
+    let c7 = of(&a, 7).await.unwrap();
+    assert_eq!((c7["base_branch"].as_str(), c7["trusted"].as_bool(), c7["branch"].as_str()), (Some("feature"), Some(true), Some("upper")), "{c7}");
+    assert_eq!(git_of(&c7["base"]), remote.feature, "it left feature, not main");
+    let said = blocker(&c7).unwrap_or_else(|| panic!("{c7}"));
+    assert!(said.contains("into feature, not main") && said.contains("GitLab"), "{said}");
+    until("the one into main", || async { of(&a, 5).await.is_some() }).await;
+    assert!(of(&a, 5).await.unwrap()["base_branch"].is_null());
+    // roll doesn't land it.
+    let (s, b) = a.req("POST", &format!("/v1/code/changes/{}/land", c7["id"].as_str().unwrap()), None, None).await;
+    assert_eq!((s.as_u16(), b["blockers"][0]["kind"].as_str()), (422, Some("base_branch")), "{b}");
+    assert_eq!(a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"], remote.main);
+
+    // Delivered later, a fork's: untrusted, as a fork's into main is.
+    let secret = host.hook_secret.lock().clone().expect("roll made its hook");
+    host.changes.lock().push(into_feature(8, "patch-2", &remote.contrib, Some("eve/app")));
+    assert_eq!(deliver(&a, &repo_id, &secret, "o-1", json!({ "change": 8 })).await, 200);
+    let c8 = of(&a, 8).await.expect("the fork's change");
+    assert_eq!((c8["base_branch"].as_str(), c8["trusted"].as_bool()), (Some("feature"), Some(false)), "{c8}");
+
+    // Retargeted to main on the host: the same change follows, and is roll's to land again.
+    host.changes.lock().iter_mut().find(|d| d.number == 7).unwrap().base_ref = "main".into();
+    assert_eq!(deliver(&a, &repo_id, &secret, "o-2", json!({ "change": 7 })).await, 200);
+    let moved = of(&a, 7).await.unwrap();
+    assert_eq!((moved["id"].as_str(), moved["base_branch"].is_null(), blocker(&moved)), (c7["id"].as_str(), true, None), "{moved}");
+    assert_eq!(git_of(&moved["base"]), remote.main, "it left main now");
+    // A look later finds each as roll has it: nothing to do.
+    let as_roll_has_them = || async {
+        let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+        changes.as_array().unwrap().iter().map(|c| (c["id"].clone(), c["base_branch"].clone(), c["revision"].clone(), c["state"].clone())).collect::<Vec<_>>()
+    };
+    let before = as_roll_has_them().await;
+    a.code.host_reconcile_now(&repo_id).await.expect("a look");
+    assert_eq!(as_roll_has_them().await, before);
+}
+
 async fn deliver(a: &App, repo_id: &str, token: &str, id: &str, body: Value) -> u16 {
     let req = axum::http::Request::post(format!("/v1/code/hosts/hooks/{repo_id}"))
         .header("x-fake-token", token)

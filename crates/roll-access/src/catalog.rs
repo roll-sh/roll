@@ -3162,6 +3162,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/agents/{owner}/gateway", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/gateway", "agents", R, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/gateway/", "agents", ADMIN, one(&["owner"], "owner")),
+    // A guest link is shown once and enough to get a model key. Minting one needs both grants.
+    row("POST", "/v1/code/agents/{owner}/gateway/links", "agents", ADMIN, one(&["owner"], "owner")).reveals(&["token"]).needs_too(mints_credential),
     row("*", "/v1/code/agents/{owner}/integrations/", "agents", ADMIN, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/linear", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/linear", "agents", R, one(&["owner"], "owner")),
@@ -3654,6 +3656,7 @@ mod tests {
         ("POST", "/v1/orgs/{org}/invites/{invite}/resend", "url", Some(INVITE)),
         ("POST", "/v1/secrets/projects/{project}/environments/{env}/value-requests", "token", Some("its holder only puts one value into the folder, which the caller's write already does; it reads nothing")),
         ("POST", "/v1/code/agents/login/poll", "token", Some("no grant calls it: a device's own poll, answered once to the holder of its device or install code")),
+        ("POST", "/v1/code/agents/{owner}/gateway/links", "token", None),
         ("GET", "/v1/code/agents/connect", "-", Some("takes a machine token, answers none")),
         ("POST", "/v1/previews/hooks/{secret}", "-", Some("takes a hook's secret in its path, answers none")),
     ];
@@ -3662,7 +3665,7 @@ mod tests {
     /// needs reveal before it runs, so none is made that its caller can't see.
     #[test]
     fn a_credential_shown_once_needs_reveal_before_it_is_made() {
-        for (m, route) in [("POST", "/v1/code/owners/{owner}/tokens"), ("POST", "/v1/code/owners/{owner}/review-apps"), ("POST", "/v1/code/review-apps/{id}/rotate"), ("POST", "/v1/code/agents/{owner}/machines"), ("POST", "/v1/code/agents/{owner}/install-codes")] {
+        for (m, route) in [("POST", "/v1/code/owners/{owner}/tokens"), ("POST", "/v1/code/owners/{owner}/review-apps"), ("POST", "/v1/code/review-apps/{id}/rotate"), ("POST", "/v1/code/agents/{owner}/machines"), ("POST", "/v1/code/agents/{owner}/install-codes"), ("POST", "/v1/code/agents/{owner}/gateway/links")] {
             let f = find(m, route, route).unwrap_or_else(|| panic!("{m} {route} has no row"));
             let more = f.row.needs_too.map(|n| n(&Value::Null)).unwrap_or_default();
             assert!(more.contains(&Action::Reveal), "{m} {route} mints a credential shown once: `.needs_too(mints_credential)`");

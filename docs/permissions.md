@@ -883,6 +883,10 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   threads `write`; publishing with `land` `deploy`; a shell, writing files, rolling back, raising a
   thread's runtime or interaction mode, answering an agent's approval, endpoints, the gateway,
   projects, the machine's settings, and any type it doesn't know `admin`.
+- Creating a model gateway guest link (`POST /v1/code/agents/{owner}/gateway/links`) requires
+  `admin` and `reveal` on that owner's agents. Its one-time token is enough to claim one gateway
+  key. The recipient needs no roll account. The key only works at the gateway's public address
+  under the limits its manager chose ([Guest links](code/gateway.md#guest-links)).
 
 A public route (`Access::Public` in rolld's `auth.rs`: health, a shared link, OAuth's endpoints)
 stays public for a request carrying a grant: it's served as anyone's, with no grant and no

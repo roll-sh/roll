@@ -873,7 +873,10 @@ impl Regions {
             reader.set_spool(w.clone());
             writers.push(w);
         }
-        let link = Arc::new(LinkToHome { router: roll_secrets::router(home.clone()), secrets: home.clone(), down: Default::default(), forwarded: Default::default(), seen: Default::default() });
+        // The home as rolld serves it with regions: each write's answer carries the seq after it.
+        let h = home.clone();
+        let router = roll_region::stamp(roll_secrets::router(home.clone()), Arc::new(move || h.beacon_beat().map_err(|e| e.to_string())), roll_secrets::region::writes);
+        let link = Arc::new(LinkToHome { router, secrets: home.clone(), down: Default::default(), forwarded: Default::default(), seen: Default::default() });
         let (clock, offset) = test_clock();
         let r = reader.clone();
         let replica: roll_region::Replica = Arc::new(move || r.beacon().map_err(|e| e.to_string()));
@@ -937,20 +940,21 @@ async fn a_read_region_lists_from_its_replica_and_forwards_a_write() {
     let (_, headers, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(serde_json::json!({ "value": "sk_live_1" })), &[("authorization", "Bearer rlt_the-callers-own"), ("x-roll-region-from", "made-up")]).await;
     assert_eq!(r.forwarded(), 1);
     assert_eq!(r.link.seen.lock().unwrap().last().cloned(), Some((Some("Bearer rlt_the-callers-own".to_string()), false)));
-    assert!(headers.get("x-roll-seq").is_none(), "the home's answer, not the region's: {v}");
-    let (status, _, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(serde_json::json!({ "value": "sk_live_1" })), &[]).await;
+    assert!(headers.get("x-roll-region").is_none(), "the home's answer, not the region's: {v}");
+    let (status, headers, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(serde_json::json!({ "value": "sk_live_1" })), &[]).await;
     assert_eq!((status, r.forwarded()), (200, 2), "{v}");
+    assert_eq!(headers["x-roll-seq"].to_str().unwrap(), r.home.beacon().unwrap().to_string(), "the home's seq after the write");
     assert!(r.home.secrets(&r.project, "production", "/", &Caller::operator()).unwrap().iter().any(|s| s.key == "API_KEY"), "written at the home");
     // The replica shows it once it has replayed it, and says so.
     let (_, headers, list) = r.send("GET", LIST, None, &[]).await;
     if r.frozen {
         assert_eq!((keys_in(&list), headers["x-roll-seq"].to_str().unwrap()), (vec!["DB_URL".to_string()], "1"), "a frozen replica");
     }
-    assert_eq!(r.home.beacon_beat().unwrap(), 2);
+    let seq = r.home.beacon_beat().unwrap().to_string();
     replicate(r.dir.path());
     r.region.poll().await;
     let (_, headers, list) = r.send("GET", LIST, None, &[]).await;
-    assert_eq!((keys_in(&list), headers["x-roll-seq"].to_str().unwrap()), (vec!["API_KEY".to_string(), "DB_URL".to_string()], "2"));
+    assert_eq!((keys_in(&list), headers["x-roll-seq"].to_str().unwrap()), (vec!["API_KEY".to_string(), "DB_URL".to_string()], seq.as_str()));
     assert_eq!(r.forwarded(), 2, "listed from the replica");
     // With no spool, no value is served from the replica: a reveal and the values go home (their
     // reads can't be audited here), and so does a digest (a live link's fingerprint is the home's).
@@ -959,6 +963,52 @@ async fn a_read_region_lists_from_its_replica_and_forwards_a_write() {
         let (status, headers, v) = r.send("GET", path, None, &[]).await;
         assert_eq!((status, r.forwarded()), (200, before + 1), "{path}: {v}");
         assert!(headers.get("x-roll-region").is_none(), "{path} answered by the home");
+    }
+}
+
+/// Read-your-writes (docs/secrets/multi-region.md, 4.8): a write's answer carries the home's `seq`
+/// after it, and a read that sends it back as `X-Roll-Min-Seq` is never answered from a replica
+/// short of it: the region waits a moment for its replica, then asks the home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_with_its_writes_seq_never_reads_a_replica_without_the_write() {
+    let r = Regions::new().await;
+    const LIST: &str = "/environments/production/secrets";
+    let both = vec!["API_KEY".to_string(), "DB_URL".to_string()];
+    let (status, headers, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(serde_json::json!({ "value": "sk_live_1" })), &[]).await;
+    assert_eq!(status, 200, "{v}");
+    let seq = headers["x-roll-seq"].to_str().unwrap().to_string();
+    let after = [("x-roll-min-seq", seq.as_str())];
+    let before = r.forwarded();
+    if r.frozen {
+        // Without it, the replica's older list is an answer; with it, the replica doesn't reach it
+        // within the wait, so the home answers.
+        assert_eq!(keys_in(&r.send("GET", LIST, None, &[]).await.2), ["DB_URL"]);
+        let (status, headers, list) = r.send("GET", LIST, None, &after).await;
+        assert_eq!((status, r.forwarded(), keys_in(&list)), (200, before + 1, both.clone()));
+        assert!(headers.get("x-roll-region").is_none(), "the home's answer");
+        // The replica catches up while the read waits: answered here.
+        let dir = r.dir.path().to_path_buf();
+        let catch_up = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::task::spawn_blocking(move || replicate(&dir)).await.unwrap();
+        });
+        let (status, headers, list) = r.send("GET", LIST, None, &after).await;
+        catch_up.await.unwrap();
+        assert_eq!((status, r.forwarded(), keys_in(&list)), (200, before + 1, both.clone()));
+        assert_eq!(headers["x-roll-region"].to_str().unwrap(), "us-west-2");
+        assert!(headers["x-roll-seq"].to_str().unwrap().parse::<u64>().unwrap() >= seq.parse::<u64>().unwrap());
+    } else {
+        let (status, headers, list) = r.send("GET", LIST, None, &after).await;
+        assert_eq!((status, r.forwarded(), keys_in(&list), headers["x-roll-region"].to_str().unwrap()), (200, before, both.clone(), "us-west-2"));
+    }
+    // A seq the home hasn't given goes home at once, without the wait; one that isn't a seq is refused.
+    let (started, before) = (std::time::Instant::now(), r.forwarded());
+    let (status, _, list) = r.send("GET", LIST, None, &[("x-roll-min-seq", "18446744073709551615")]).await;
+    assert_eq!((status, r.forwarded(), keys_in(&list)), (200, before + 1, both));
+    assert!(started.elapsed() < roll_region::MIN_SEQ_WAIT, "no wait for a seq from the future");
+    for bad in ["-1", "0x10", "18446744073709551616", ""] {
+        let (status, _, v) = r.send("GET", LIST, None, &[("x-roll-min-seq", bad)]).await;
+        assert_eq!((status, v["code"].as_str()), (400, Some("bad_min_seq")), "{bad:?}");
     }
 }
 
