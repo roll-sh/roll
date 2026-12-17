@@ -1182,6 +1182,12 @@ async fn skills_are_the_workflows_a_connection_has() {
     let theirs = uris(&rpc(&reader, "skills/list", json!({})).await);
     assert!(theirs.contains(&"skill://roll/using-roll/SKILL.md".to_string()) && !theirs.iter().any(|u| u.contains("slow-query")), "{theirs:?}");
     assert_eq!(rpc(&reader, "skills/get", json!({ "uri": "skill://roll/tune-slow-query/SKILL.md" })).await["error"]["code"], -32602);
+    // A client that loads neither (a bot's provider CLI) reads their names in `initialize`, its own only.
+    let said = |init: Value| init["result"]["instructions"].as_str().unwrap_or_default().to_string();
+    let hello = json!({ "protocolVersion": "2025-06-18" });
+    let (everything, theirs) = (said(rpc(OPERATOR, "initialize", hello.clone()).await), said(rpc(&reader, "initialize", hello).await));
+    assert!(everything.contains("This connection's workflows") && everything.contains("tune_slow_query") && everything.contains("what_needs_me"), "{everything}");
+    assert!(theirs.contains("what_needs_me") && !theirs.contains("tune_slow_query"), "{theirs}");
 
     for skill in all["result"]["skills"].as_array().unwrap() {
         let uri = skill["uri"].as_str().unwrap();

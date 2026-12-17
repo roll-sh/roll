@@ -3727,7 +3727,7 @@ commands:
   (`cacheScope: "private"`).
 - **Safety:** skills come only from roll's binary, never from tenant text. They name no
   `allowed-tools` and nothing to run, and the gate decides every tool call they lead to.
-- **Named up front:** `initialize`'s instructions list this connection's workflows by name, with
+- **Named up front:** `initialize`'s instructions end with this connection's workflows by name (last, so a client that cuts the text cuts the list first), with
   how to get one's steps (`roll_find_tools` with `{"workflow": …}`) and its skill's URI: a provider
   CLI (a roll bot's turn, docs/code/bots.md §7.8, "Playbooks") loads neither prompts nor skills, but
   reads a server's instructions.
