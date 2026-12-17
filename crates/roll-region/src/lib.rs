@@ -25,7 +25,7 @@ pub mod sign;
 pub mod spool;
 
 pub use freshness::{Freshness, Position, Refusal};
-pub use seq::{Bump, Writes, min_seq, stamp};
+pub use seq::{BadMinSeq, Bump, Writes, min_seq, stamp};
 pub use serve::{Beacon, Classify, ClientOf, Clock, Home, Region, Replica, Served, layer};
 pub use sign::{Keys, SignedBody, Verified, VerifyError, carries};
 

@@ -17,19 +17,23 @@ pub type Bump = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
 /// `seq` after it.
 pub type Writes = fn(&Method, &str) -> bool;
 
-/// A request's `X-Roll-Min-Seq`: none, or the one beacon `seq` it names. `Err` for anything else:
-/// two of them, anything but 1 to 20 ASCII digits, or past `u64`.
-pub fn min_seq(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+/// A `X-Roll-Min-Seq` that isn't one beacon `seq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadMinSeq;
+
+/// A request's `X-Roll-Min-Seq`: none, or the one beacon `seq` it names. [`BadMinSeq`] for
+/// anything else: two of them, anything but 1 to 20 ASCII digits, or past `u64`.
+pub fn min_seq(headers: &HeaderMap) -> Result<Option<u64>, BadMinSeq> {
     let mut all = headers.get_all(crate::MIN_SEQ_HEADER).iter();
     let Some(v) = all.next() else { return Ok(None) };
     if all.next().is_some() {
-        return Err(());
+        return Err(BadMinSeq);
     }
     let v = v.as_bytes();
     if v.is_empty() || v.len() > 20 || !v.iter().all(u8::is_ascii_digit) {
-        return Err(());
+        return Err(BadMinSeq);
     }
-    std::str::from_utf8(v).ok().and_then(|s| s.parse::<u64>().ok()).map(Some).ok_or(())
+    std::str::from_utf8(v).ok().and_then(|s| s.parse::<u64>().ok()).map(Some).ok_or(BadMinSeq)
 }
 
 /// The answer to a malformed `X-Roll-Min-Seq`, in every region alike.

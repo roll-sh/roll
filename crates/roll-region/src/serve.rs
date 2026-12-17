@@ -311,7 +311,7 @@ async fn serve(State((region, served)): State<(Arc<Region>, Classify)>, req: Req
     } else {
         match crate::min_seq(&parts.headers) {
             Ok(min) => min,
-            Err(()) => return crate::seq::bad_min_seq(),
+            Err(crate::BadMinSeq) => return crate::seq::bad_min_seq(),
         }
     };
     // A hop's headers are this node's to add: a client's own never reach the home, nor roll-cluster's.
