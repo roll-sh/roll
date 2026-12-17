@@ -7379,6 +7379,18 @@ twice (`open_scan`, `open_scan_as`: one constant's walk each) and `Begin::bind`'
 | c41b | 982.206 / 980.936 / 977.491 / 977.345 | 979.5 |
 | c41n | 978.580 / 976.888 / 976.703 / 977.912 | 977.5 (-0.20%) |
 
+### Point selects by an exact count (Intel PT, `bench/pt41.sh`: 300 pi-bsel selects a side after two warm passes, the server's whole process, c41b / c41n / c41n / c41b; one c41n trace incomplete, dropped)
+
+| | instructions, the 300 | entries |
+|---|---:|---:|
+| `ScanNode::begin` | +6,000 | 600 |
+| `bind_scan` | -1,494 | 300 |
+| `bounds_run`, `key_runs`, `Expr::walk*`, `open_scan_as`, `open_scan` | +943 | 3 opens |
+| net, a select | about +18 of 49.7 K (0.04%) | |
+
+`open_scan` opens 3 times for the 300 (the prepared point path reuses its scan). The run totals (14.92 / 15.05 / 15.20 M)
+differ by the background threads' idle and timing code (`clock_gettime`, `IdleRead`, `recv`), not the selects.
+
 ### Code size (`nm -S`, c41b -> c41n)
 
 `ScanNode::next_stored` 29,440 -> 25,335 (3b's begin block to `begin_am`, 4,103, cold); `ScanNode::emit` 15,760
