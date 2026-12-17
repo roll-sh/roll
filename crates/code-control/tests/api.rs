@@ -1360,8 +1360,11 @@ async fn comment_pictures_are_the_repos_own() {
     assert_eq!((h["content-type"].to_str().unwrap(), h["x-content-type-options"].to_str().unwrap()), ("image/png", "nosniff"));
     assert!(h["content-security-policy"].to_str().unwrap().contains("sandbox"));
     assert_eq!(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec(), png);
-    // Nobody signed in uploads; an SVG (or anything else) isn't a picture; 10 MiB is the most.
+    // Nobody signed in uploads, nor the operator (nobody to post it as); an SVG (or anything
+    // else) isn't a picture; 10 MiB is the most.
     assert_eq!(upload(None, png.clone()).await.0, StatusCode::UNAUTHORIZED);
+    let (s, v) = upload(Some(PROFILE_ADMIN), png.clone()).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_a_person")), "{v}");
     let (s, v) = upload(Some(bob), b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>".to_vec()).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::UNSUPPORTED_MEDIA_TYPE, Some("not_an_image")), "{v}");
     let mut big = png.clone();

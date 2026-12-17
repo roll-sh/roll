@@ -1009,8 +1009,8 @@ GET|PUT|DELETE /v1/code/changes/{id}/viewed → {[path]: print} | 204    a perso
       with roll so they follow them: PUT {path, print /* the fingerprint of the diff it was viewed at, 1-64 letters and digits */},
       DELETE ?path=; theirs alone, at most 5,000 a pull request (400 past it); a token with no person reads {} and gets 403 on a write
 POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 201 {id /* att_… */, name, content_type, size, url, markdown /* ![name](url) */}
-      a picture for a comment (GitHub's paste or drop into a comment box): whoever may comment (anyone signed in who reads
-      the repo; 401 for nobody, 404 for a repo they don't read). PNG, JPEG, GIF or WebP, told by its bytes (415
+      a picture for a comment (GitHub's paste or drop into a comment box): whoever may comment (a person or a bot who reads
+      the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 404 for a repo they don't read). PNG, JPEG, GIF or WebP, told by its bytes (415
       `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB, `attachments_quota` past 200 MiB a
       person a day, `repo_attachments_full` past 2 GiB a repo. `url` is absolute (this API's public address)
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own

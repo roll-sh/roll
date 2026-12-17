@@ -2995,7 +2995,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   links to its filter. The writer's board reads the same qualifiers on the issues it already has
   (`workMatches`). The parser is `lib/change-query.ts`, both lists'.
 
-## Pictures in comments (#TAG)
+## Pictures in comments (#2960)
 
 - `POST /repos/{owner}/{repo}/attachments` takes a picture from anyone who may comment (signed in,
   reads the repo): PNG, JPEG, GIF or WebP by its bytes (never SVG), 10 MiB each, 200 MiB a person a

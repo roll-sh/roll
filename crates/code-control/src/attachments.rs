@@ -77,11 +77,11 @@ struct Named {
 }
 
 /// `POST /repos/{owner}/{repo}/attachments?name=`: a picture, its bytes the request's body.
-/// Whoever may comment on the repo (anyone signed in who reads it). 413 past [`MAX_IMAGE`] or a
+/// Whoever may comment on the repo (a person or a bot that reads it; [`uploader`]). 413 past [`MAX_IMAGE`] or a
 /// quota, 415 for anything but PNG, JPEG, GIF or WebP.
 async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Query(q): Query<Named>, body: axum::body::Body) -> Result<(StatusCode, Json<Value>)> {
     let r = code.readable(&caller, &owner, &repo)?;
-    code.check_comment(&caller, &r)?;
+    uploader(&code, &caller, &r)?;
     let name: String = q.name.as_deref().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
     let name = if name.is_empty() { "image".to_string() } else { name };
     // Read whole, at most one byte past the limit: pictures are small, and nothing is stored
@@ -157,6 +157,18 @@ async fn download(State(code): S, caller: Caller, Path((owner, repo, id)): Path<
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
     h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
     Ok(res)
+}
+
+/// Whoever may comment on `r` may upload there: a person, or a bot that reads it (as a comment's
+/// author). Nobody signed in is a 401; the operator, an org's token or an app is nobody to post a
+/// picture as (`not_a_person`, as rolld's gate answers first).
+fn uploader(code: &Code, caller: &Caller, r: &crate::model::RepoRow) -> Result<()> {
+    code.check_comment(caller, r)?;
+    let person = match caller {
+        Caller::Owner { id, .. } => caller.bot().is_some() || code.db.owner_by_id(id)?.is_some_and(|o| o.kind == crate::model::OwnerKind::User),
+        _ => false,
+    };
+    if person { Ok(()) } else { Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::PICTURES.into())) }
 }
 
 fn too_large() -> Error {
