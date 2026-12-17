@@ -4558,6 +4558,20 @@ fn type_width(t: &DataType) -> u32 {
     costs::type_width(t)
 }
 
+/// A non-ALL set operation's Append returns the set operation's own columns, Vars of no
+/// relation with statistics: each as wide as its type's average (set_pathtarget_cost_width's
+/// get_typavgwidth: numeric and text 32, char(4) 20), not as the arms' columns are. The nodes
+/// above it take that width; the arms and the Sorts over them keep theirs.
+fn setop_widths(app: &mut ExNode, types: &[DataType]) {
+    if types.is_empty() || types.len() != app.cols.len() || types.contains(&DataType::Unknown) {
+        return;
+    }
+    for (c, t) in app.cols.iter_mut().zip(types) {
+        c.width = type_width(t);
+    }
+    app.width = app.cols.iter().map(|c| c.width).sum();
+}
+
 fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
     match e {
         Expr::And(list) => list.iter().for_each(|x| conjuncts(x, out)),
@@ -7327,16 +7341,37 @@ impl Builder<'_, '_> {
                         self.subquery_order(&tmp, &map, &names, barrier_sorted, bneeded.as_ref())
                     });
                     let alt = c.node.alt.take();
+                    // (A set operation's subquery read as it is, every column in its order:
+                    // its scan's target list is the subquery's own, trivial_pathtarget, and
+                    // the scan is charged nothing though it shows; the projection above
+                    // costs what its expressions do. Not judged here: one under a join.)
+                    let free = matches!(subquery_input(input), Plan::SetOp { sub: Some(_), .. }) && {
+                        let mut read: Vec<usize> = Vec::new();
+                        for e in exprs {
+                            e.walk(&mut |x| {
+                                if let Expr::Col(i, _) = x
+                                    && !read.contains(i)
+                                {
+                                    read.push(*i);
+                                }
+                            });
+                        }
+                        read.len() == info.1.len() && read.iter().enumerate().all(|(k, i)| k == *i)
+                    };
+                    let scan_charge = if free { 0.0 } else { costs::CPU_TUPLE_COST };
                     let saved = self.sub_alias.replace(info.clone());
                     c = self.subquery_scan(c, addr(p));
                     self.sub_alias = saved;
+                    if free {
+                        c.node.total_cost -= c.node.rows * costs::CPU_TUPLE_COST;
+                    }
                     // (Its whole row is a Var of its own above: `s.*`.)
                     self.whole_vars.insert(quote_ident(&info.0), info.1.len());
                     c.node.order = order;
                     if let (Some(a), Some(ao)) = (alt, alt_order) {
                         let mut n = c.node.clone();
                         n.startup_cost = a.startup_cost;
-                        n.total_cost = a.total_cost - a.hidden_cost + a.rows * costs::CPU_TUPLE_COST;
+                        n.total_cost = a.total_cost - a.hidden_cost + a.rows * scan_charge;
                         n.order = ao;
                         n.children = vec![a.child("Subquery")];
                         c.node.alt = Some(Box::new(n));
@@ -9562,10 +9597,11 @@ impl Builder<'_, '_> {
             } => {
                 let mut arms = Vec::new();
                 union_arms(p, *all, &mut arms);
-                let app = self.append(&arms);
+                let mut app = self.append(&arms);
                 if *all {
                     return app;
                 }
+                setop_widths(&mut app.node, &crate::sql::paths::analyzejoins::col_types(arms[0]));
                 let mut n = ExNode {
                     strategy: Some("Hashed"),
                     partial_mode: Some("Simple"),
@@ -11712,6 +11748,7 @@ impl Builder<'_, '_> {
             app.children.push(b.node.clone().child("Member"));
         }
         app.total_cost += app.rows * costs::CPU_TUPLE_COST * 0.5;
+        setop_widths(&mut app, &crate::sql::paths::analyzejoins::col_types(arms[0]));
         let mut agg = ExNode {
             strategy: Some("Hashed"),
             partial_mode: Some("Simple"),
@@ -11741,7 +11778,11 @@ impl Builder<'_, '_> {
         hs.details.push(Detail::SortInfo);
         hs.order = list.clone();
         hs.children.push(agg.child("Outer"));
-        let mut best = hs;
+        // (The union's two sorted paths, each bare and as the ORDER BY has it: sorted again
+        // when the union's columns don't lead it.)
+        let mut sorted_whole: Option<(ExNode, ExNode)> = None;
+        let mut merged: Option<(ExNode, ExNode)> = None;
+        let mut led = true;
         // Or a Unique over the Append sorted on the columns (then sorted for the ORDER BY
         // when that isn't its order).
         if types.iter().all(setop_sortable) && ncols > 0 {
@@ -11769,20 +11810,19 @@ impl Builder<'_, '_> {
             u.total_cost = us.total_cost + costs::CPU_OPERATOR_COST * ncols as f64 * us.rows;
             u.order = names.clone();
             u.children.push(us.child("Outer"));
-            let top = if names.len() >= list.len() && names[..list.len()] == list[..] {
-                u
+            led = names.len() >= list.len() && names[..list.len()] == list[..];
+            let top = if led {
+                u.clone()
             } else {
                 let mut ts = ExNode::new("Sort");
                 ts.details.push(Detail::List("Sort Key", list.clone()));
                 ts.details.push(Detail::SortInfo);
                 self.sort_costs(&mut ts, &u);
                 ts.order = list.clone();
-                ts.children.push(u.child("Outer"));
+                ts.children.push(u.clone().child("Outer"));
                 ts
             };
-            if !can_hash || parallel::cheaper(&top, &best) {
-                best = top;
-            }
+            sorted_whole = Some((u, top));
         }
         // Sorted: each arm sorted, merged, made unique, in the columns' order (then sorted
         // for the ORDER BY when they don't lead it). Never in the ORDER BY's own order: the
@@ -11839,7 +11879,7 @@ impl Builder<'_, '_> {
                 ma_startup + run + rows * cmp * logn + costs::CPU_TUPLE_COST * 0.5 * rows;
             let u_total = ma_total + costs::CPU_OPERATOR_COST * ncols as f64 * rows;
             {
-                let width = kids.iter().map(|k| k.width).max().unwrap_or(0);
+                let width = app.width;
                 let mut ma = ExNode::new("Merge Append");
                 ma.key = Some(addr(input) + 1);
                 let names: Vec<String> =
@@ -11863,6 +11903,7 @@ impl Builder<'_, '_> {
                 u.order = names.clone();
                 u.unique_keys = Some((0..ncols).collect());
                 u.children.push(ma.child("Outer"));
+                let bare = u.clone();
                 let u = {
                     let common = list.iter().zip(&names).take_while(|(a, b)| a == b).count();
                     if common == list.len() {
@@ -11894,12 +11935,61 @@ impl Builder<'_, '_> {
                         ts
                     }
                 };
-                // (In the same order: add_path keeps the one that dominates, fuzzily.)
-                if parallel::dominates(&u, &best) {
-                    return Built::passthrough(u, exported);
+                merged = Some((bare, u));
+            }
+        }
+        // The statement's path, and the others as its alternatives (`ExNode::alt`), for a
+        // LIMIT above to weigh: its bounded Sort over the hashed form may start sooner than
+        // the sorted ones (Limit -> Sort -> HashAggregate).
+        let mut others: Vec<ExNode> = Vec::new();
+        let mut best = hs;
+        if led {
+            // (The union's paths are in the ORDER BY's order as they are: the Append sorted
+            // when it costs less than hashing and sorting; the arms merged when that
+            // dominates what was kept, fuzzily, as add_path between paths in one order.)
+            if let Some((_, top)) = sorted_whole {
+                if !can_hash || parallel::cheaper(&top, &best) {
+                    let hashed = std::mem::replace(&mut best, top);
+                    if can_hash {
+                        others.push(hashed);
+                    }
+                } else {
+                    others.push(top);
+                }
+            }
+            if let Some((_, top)) = merged {
+                if parallel::dominates(&top, &best) {
+                    others.insert(0, std::mem::replace(&mut best, top));
+                } else {
+                    others.push(top);
+                }
+            }
+        } else {
+            // (Sorted again above: the union keeps one of its two sorted paths, the one that
+            // dominates fuzzily (the arms merged start sooner), before the ORDER BY's Sort is
+            // put over it; that one against hashing and sorting.)
+            let kept = match (sorted_whole, merged) {
+                (Some((sb, st)), Some((mb, mt))) => Some(if parallel::dominates(&mb, &sb) { mt } else { st }),
+                (Some((_, t)), None) | (None, Some((_, t))) => Some(t),
+                (None, None) => None,
+            };
+            if let Some(top) = kept {
+                if !can_hash || parallel::cheaper(&top, &best) {
+                    let hashed = std::mem::replace(&mut best, top);
+                    if can_hash {
+                        others.push(hashed);
+                    }
+                } else {
+                    others.push(top);
                 }
             }
         }
+        let mut chain: Option<Box<ExNode>> = None;
+        for mut o in others.into_iter().rev() {
+            o.alt = chain;
+            chain = Some(Box::new(o));
+        }
+        best.alt = chain;
         Built::passthrough(best, exported)
     }
 
