@@ -4,6 +4,28 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-17 08:45 CET.** The eighty-sixth review is done (#2892 to #2929, read together), and every finding from it is fixed on main. It found two highs: an attestation chain that took a device's own attested certificate as an issuer, and a workload identity's lasting approval that didn't cover who logs in as it. Since #2900:
+- #2911: ACME `device-attest-01` (draft-10) for Apple's Managed Device Attestation and Android Key Attestation. The vendor roots are pinned in the code, compared with the vendors' published copies; a `*.pem` ignore rule had hidden them, and the PR un-ignores their folder.
+- #2917: a change's blockers and notices read its credentials' validity answers once (a roll code flake the watchdog relayed).
+- #2923: approvers see what reads a protected environment as people (`…/lasting-access`): syncs, identities, hosts, shares, gateways and, since #2940, backup schedules. Each shows the lasting approval it was made under, or none, with a stop action.
+- #2929: a CA's device inventory. Accounts without an External Account Binding may order only inventoried devices, still attested, so stock Apple MDM payloads enroll with no proxy. Removing a device revokes what it got.
+- #2931 (SECURITY, the 86th's H2): an attestation chain's issuers are CAs. A certificate carrying a device's own attestation fields never issues, `cA`/`pathLen`/`keyCertSign` are honoured, and a leaf is never a CA. Before this, one real Android device's attested key could sign a certificate claiming another device's serial.
+- #2940 (SECURITY), the 86th's other findings:
+  - High: an identity's lasting approval carries its trust (issuer, subject, claims, pinned keys, addresses). Re-keying and bootstrap tokens ask for an approval of their own.
+  - Medium: scheduled backups are lasting access (asked, listed, paused when the protection turns on). Inventory misses all answer alike and probes are capped (IPv6 by /64). A gated promote out of a gated environment uses a `promote` approval.
+  - Low: `use_once` keeps the gate; a sync's whole target is bound into its digest; a device's inventory end caps its certificate; Google's revocation list is fetched one at a time with backoff; an optional Android app allowlist.
+- Open, roll MCP's: #2933 (gap review 15) refuses reveals and lasting registrations through MCP in gated environments, so an agent never spends a person's approval. Until it lands, an agent on a person's session can.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. A promote's values that reach its source through imports or a base: checked against their own environment's approvals (pre-existing; found while fixing the 86th's M3) (S).
+3. The lasting digest's whole-target binding as a keyed hash (the deployment's audit key), so a short webhook token can't be guessed from a stored digest (S).
+4. Bound `roll://` references on the lasting-access list: the products that bind them report their bindings' makers (M).
+5. Inventory-issued certificates counted against the inventory, not `CSR_MAX` (S).
+6. Read-your-writes across regions (S–M), and serving through a home outage (L, after phase 3).
+7. EST through a trusted TLS-terminating proxy, then SCEP and CMP for Intune and Jamf fleets (L).
+8. The eighty-seventh review (cold, read only): #2931 onward, and approved reveals end to end once more.
+
 **State, 2026-12-16 20:10 CET.** The eighty-fifth review is done (#2848 to #2864, read together), and every finding from it is fixed on main. It found two highs, both ways around approved reveals: through roll apps, and through registrations that read as their maker. Since #2849:
 - #2857: the local agent keeps certificates on disk (`--cert CA:NAMES=DIR`, renewed before they end, `--once`), and the injector has an init-only mode (`mode: init`, `cert.NAME`).
 - #2864: approved reveals. A protected environment can make each reveal a person makes there wait on another person's approval: one call within an hour. Machines never wait.
