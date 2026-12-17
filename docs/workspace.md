@@ -371,7 +371,7 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | `invite.accepted` | an invite was accepted | `invite`, `user`, `handle`, `role`, `environments` |
 | `invite.revoked` | an invite stopped working unused: `reason` is `revoked`, `replaced` (a new invite to the same address), `declined` (with `user`, `handle`), `inviter_role` (its inviter's role no longer gives it), `inviter_offboarded` or `leaked` | `invite`, `role`, `environments`, `reason` |
 | `project.created` | the project was made (the first event of every project) | `name`, `owner` |
-| `project.updated` | its name, description or icon changed | `name`, `description` (each `null` when unchanged), `icon` (whether it changed: never the picture) |
+| `project.updated` | its name, description or icon changed, or it moved into or out of an org | `name`, `description` (each `null` when unchanged), `icon` (whether it changed: never the picture); a move: `owner` |
 | `project.deleted` | it was deleted (kept to be restored) | `name` |
 | `project.restored` | it came back | `name` |
 | `resource.placed` | a resource was put on its canvas (a person, a bot through the API, a create placed with `X-Roll-Project`), moved on it, or moved here from another project | `kind`, `ref`, `x`, `y`, `added_at`, `from` (the project it left, or `null`), `provisioning` ([Provisioning](#provisioning), or `null`) |
@@ -413,7 +413,7 @@ written, never at the next poll.
   else of a project the caller doesn't reach is skipped, and the cursor passes it.
 - The route is any grant's in the catalogue (`R`, `AnyGrant`): the workspace filters each event.
 
-The dashboard (`lib/workspace-store.ts`, `lib/workspace-live.ts`) reads the feed's head before it
+The dashboard (`lib/workspace-store.ts`, `lib/workspace-live.ts`; `lib/workspace-cards.ts` for a receipt's link, with nothing else imported) reads the feed's head before it
 reads the projects, follows the stream from there and applies each event in place: a card placed,
 moved, taken off or flipping state; a project made, renamed, restored or deleted. A resource it has
 no view of yet has its product's list read first, so a card never shows as missing between its

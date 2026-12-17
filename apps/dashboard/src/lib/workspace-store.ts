@@ -12,6 +12,7 @@ import { operatorHeaders } from "./code-token";
 import { ROLL_API } from "./roll-api";
 import { streamSse } from "./sse";
 import { LIVE_FEED, workspaceApi, type LiveEvent, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
+import { setCards } from "./workspace-cards";
 import { applyLive } from "./workspace-live";
 import {
   createResource,
@@ -109,7 +110,9 @@ async function writing<T>(f: () => Promise<T>, key?: string): Promise<T> {
 
 function set(next: Partial<WorkspaceState>) {
   if (next.staged && next.staged !== state.staged) saveStaged(next.staged);
+  const moved = next.projects && next.projects !== state.projects;
   state = { ...state, ...next };
+  if (moved) setCards(state.projects);
   for (const l of listeners) l();
 }
 
@@ -478,19 +481,6 @@ export const workspace = {
     return unlinked;
   },
 };
-
-/**
- * Where a resource sits on a canvas this person sees: its project and card (`kind:ref`), for a link
- * that opens the card (`/dashboard/projects/{project}?card=…`). `target` is a ref or `kind:ref`.
- */
-export function cardOf(s: WorkspaceState, target: string): { project: string; key: string; href: string } | null {
-  for (const p of s.projects)
-    for (const r of p.resources) {
-      const key = resourceKey(r);
-      if (r.ref === target || key === target) return { project: p.id, key, href: `/dashboard/projects/${encodeURIComponent(p.id)}?card=${encodeURIComponent(key)}` };
-    }
-  return null;
-}
 
 /** The live feed, outside React (a page's own following starts with its first `useWorkspace`). */
 export const liveFeed = { follow, stop: unfollow };

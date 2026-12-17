@@ -7,7 +7,7 @@ import { viewerBots, type BotAction, type Exchange, type LiveAgent } from "@/lib
 import { botAppHref, openTeammate, turnHref } from "@/lib/bots-panel";
 import { teamBot, useTeam } from "@/lib/bots-team";
 import { exchangeEnd, exchangeGoing, exchangeVerb, issueRefs, progressOf } from "@/lib/bot-together";
-import { cardOf, useWorkspace } from "@/lib/workspace-store";
+import { useCardLink } from "@/lib/workspace-cards";
 import { errorText } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
 import { Busy } from "./session-parts";
@@ -160,8 +160,7 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
   const gone = undone ?? a.undone_at;
   const made = a.kind === "bot.created" && !gone ? team.bots.find((b) => b.id === a.target) : undefined;
   // Something it made on a canvas: the receipt opens its card there (it arrives on the live feed).
-  const ws = useWorkspace();
-  const card = !made && !gone ? cardOf(ws, a.target) : null;
+  const card = useCardLink(!made && !gone ? a.target : null);
   const Icon = ACTION_ICON[a.kind] ?? BotIcon;
   const undo = async () => {
     setBusy(true);
