@@ -366,15 +366,47 @@ impl Drop for Conn {
     }
 }
 
-async fn connect(v: &Values, egress: &Egress) -> Result<Conn, String> {
+/// Where a sync connects, and as whom.
+pub struct Target {
+    /// The host as named (TLS's server name, and what messages say).
+    pub host: String,
+    /// The address the connection goes to: one a check passed, or one roll itself gave.
+    pub addr: SocketAddr,
+    pub user: String,
+    pub password: Option<String>,
+    pub database: String,
+    /// Startup options before roll's session settings (roll Postgres' proxy reads its
+    /// `endpoint=<id>` there).
+    pub options: String,
+    /// TLS with these extra roots (PEM), or plaintext (`None`).
+    pub tls: Option<Option<String>>,
+}
+
+/// The configured connection of a `postgresql` connector, its host through the egress check.
+async fn configured(v: &Values, egress: &Egress) -> Result<Target, String> {
     let host = v.need("host")?;
     let port = u16::try_from(v.int("port", 5432)?).map_err(|_| "the connector's [port] is out of range".to_string())?;
+    let addr = resolve(&host, port, egress).await?;
+    Ok(Target {
+        host,
+        addr,
+        user: v.need("username")?,
+        password: v.text("password"),
+        database: v.need("database")?,
+        options: String::new(),
+        tls: v.bool("ssl_enabled", true).then(|| v.text("ssl_ca")),
+    })
+}
+
+async fn connect(t: &Target) -> Result<Conn, String> {
+    let host = t.host.clone();
     let mut cfg = tokio_postgres::Config::new();
-    cfg.host(&host).port(port).user(v.need("username")?).dbname(v.need("database")?).application_name("roll search connector").options(SESSION);
-    if let Some(p) = v.text("password") {
+    let options = if t.options.is_empty() { SESSION.to_string() } else { format!("{} {SESSION}", t.options) };
+    cfg.host(&host).port(t.addr.port()).user(&t.user).dbname(&t.database).application_name("roll search connector").options(&options);
+    if let Some(p) = &t.password {
         cfg.password(p);
     }
-    let addr = resolve(&host, port, egress).await?;
+    let addr = t.addr;
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr))
         .await
         .map_err(|_| format!("connecting to [{host}] timed out"))?
@@ -388,9 +420,9 @@ async fn connect(v: &Values, egress: &Egress) -> Result<Conn, String> {
     let stream = Counted { inner: tcp, window: window.clone() };
     let w = window.clone();
     let handshake = async {
-        let connected = if v.bool("ssl_enabled", true) {
+        let connected = if let Some(ca) = &t.tls {
             cfg.ssl_mode(SslMode::Require);
-            let mut make = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(v.text("ssl_ca").as_deref())?);
+            let mut make = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(ca.as_deref())?);
             let tls = MakeTlsConnect::<Counted>::make_tls_connect(&mut make, &host).map_err(|e| format!("TLS: {e}"))?;
             cfg.connect_raw(stream, FramedTls(tls)).await.map(|(c, conn)| (c, tokio::spawn(drive(conn, w))))
         } else {
@@ -427,12 +459,25 @@ async fn wait<T>(sink: &Sink<'_>, window: &Window, what: &str, fut: impl std::fu
     }
 }
 
-/// A table to read: its name, primary key columns with their types, and the incremental
-/// column's type (when it has it).
+/// A table to read: its name, what a page reads from (the table, or a linked query as a
+/// subquery), its key columns with their types, and the incremental column's type (when it has
+/// it).
 struct Table {
     name: String,
+    from: String,
     key: Vec<(String, String)>,
     incremental: Option<String>,
+}
+
+/// How a row becomes a document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    /// Elastic's PostgreSQL connector's: fields `{schema}_{table}_{column}` next to `database`,
+    /// `schema` and `table`, and `_id` `{database}_{schema}_{table}_{key values joined by _}`.
+    Elastic,
+    /// A linked roll Postgres source's: the columns as they are, and `_id` the key's values
+    /// joined by `_`.
+    Plain,
 }
 
 async fn tables(conn: &Conn, sink: &Sink<'_>, schema: &str, wanted: &[String], incremental: Option<&str>) -> Result<(Vec<Table>, Vec<String>), Stop> {
@@ -500,7 +545,8 @@ async fn tables(conn: &Conn, sink: &Sink<'_>, schema: &str, wanted: &[String], i
             .map(|r| r.get::<_, String>(0)),
             None => None,
         };
-        out.push(Table { name, key, incremental });
+        let from = format!("{}.{}", ident(schema), ident(&name));
+        out.push(Table { name, from, key, incremental });
     }
     Ok((out, skipped))
 }
@@ -511,8 +557,12 @@ pub async fn sync(v: &Values, sink: &mut Sink<'_>, full: bool, cursor: &Value, e
     let schema = v.text("schema").unwrap_or_else(|| "public".into());
     let incremental_col = v.text("incremental_column");
     let fetch = (v.int("fetch_size", 50)?.clamp(1, PAGE_DOCS as i64)) as usize;
+    let target = tokio::select! {
+        t = configured(v, egress) => t?,
+        s = sink.stopped() => return Err(s),
+    };
     let mut conn = tokio::select! {
-        c = connect(v, egress) => c?,
+        c = connect(&target) => c?,
         s = sink.stopped() => return Err(s),
     };
     let (tables, skipped) = tables(&conn, sink, &schema, &v.list("tables"), incremental_col.as_deref()).await?;
@@ -525,7 +575,7 @@ pub async fn sync(v: &Values, sink: &mut Sink<'_>, full: bool, cursor: &Value, e
     for t in &tables {
         let key = format!("{schema}.{}", t.name);
         let since = if full { None } else { next.get(&key).and_then(Value::as_str).map(str::to_string) };
-        let read = Read { database: &database, schema: &schema, table: t, col: incremental_col.as_deref(), since: since.as_deref(), fetch, ts: &ts };
+        let read = Read { database: &database, schema: &schema, table: t, col: incremental_col.as_deref(), since: since.as_deref(), fetch, ts: &ts, naming: Naming::Elastic };
         if let Some(max) = read_table(&mut conn, sink, &read).await? {
             next.insert(key, max.into());
         }
@@ -533,6 +583,120 @@ pub async fn sync(v: &Values, sink: &mut Sink<'_>, full: bool, cursor: &Value, e
     // The commits and anything since the last page.
     conn.window.report(sink);
     Ok(crate::obj! { "tables" => Value::Obj(next) })
+}
+
+/// The most text a linked source's query may be.
+pub const QUERY_MAX: usize = 64 << 10;
+
+/// One source a linked connector reads (`roll_postgres`): a table of a schema, or a query, in key
+/// order.
+pub struct Source {
+    pub schema: String,
+    /// The table; `None`: [`Source::query`].
+    pub table: Option<String>,
+    /// A query (one `SELECT` or `WITH`, read as a subquery) instead of a table.
+    pub query: Option<String>,
+    /// The columns whose values are a row's `_id` and its read order (unique, never NULL); empty:
+    /// the table's primary key.
+    pub key: Vec<String>,
+    /// A timestamp or ever-increasing column: incremental syncs read rows at or after the last
+    /// sync's maximum.
+    pub incremental: Option<String>,
+    pub fetch: usize,
+}
+
+/// A query as a subquery: refused unless it is one statement that reads (`SELECT`, `WITH`,
+/// `VALUES`, `TABLE`), at most [`QUERY_MAX`] bytes. The server checks the rest: it runs in a
+/// read-only transaction as a role that can't write, and a data-changing `WITH` can't be a
+/// subquery.
+pub fn check_query(q: &str) -> Result<String, String> {
+    let q = q.trim().trim_end_matches(';').trim_end();
+    if q.is_empty() || q.len() > QUERY_MAX {
+        return Err(format!("[query] is 1 to {QUERY_MAX} bytes"));
+    }
+    if q.contains(';') {
+        return Err("[query] is one statement".into());
+    }
+    let first: String = q.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase();
+    if !matches!(first.as_str(), "select" | "with" | "values" | "table") {
+        return Err("[query] is a SELECT (or WITH, VALUES, TABLE)".into());
+    }
+    Ok(q.to_string())
+}
+
+/// A type's name as a cast takes it: its schema's when it isn't the catalog's.
+fn type_name(t: &tokio_postgres::types::Type) -> String {
+    match t.schema() {
+        "pg_catalog" | "" => ident(t.name()),
+        schema => format!("{}.{}", ident(schema), ident(t.name())),
+    }
+}
+
+/// The columns `names` of what `from` reads, with their types (asked of the server by preparing
+/// a read of them, which runs nothing).
+async fn column_types(conn: &Conn, sink: &Sink<'_>, from: &str, names: &[String], what: &str) -> Result<Vec<(String, String)>, Stop> {
+    conn.window.open(CATALOG_WINDOW);
+    let cols = names.iter().map(|n| format!("t.{}", ident(n))).collect::<Vec<_>>().join(", ");
+    let stmt = wait(sink, &conn.window, what, conn.client.prepare(&format!("SELECT {cols} FROM {from} t LIMIT 0"))).await?;
+    Ok(names.iter().zip(stmt.columns()).map(|(n, c)| (n.clone(), type_name(c.type_()))).collect())
+}
+
+/// Syncs one linked source (`roll_postgres`) connected as `target`: its rows in key order, each
+/// a document of its columns as they're named, `_id` its key's values joined by `_`. The new
+/// cursor (`{"source": value}`: the incremental column's maximum in the last snapshot).
+pub async fn sync_linked(target: &Target, src: &Source, sink: &mut Sink<'_>, full: bool, cursor: &Value) -> Result<Value, Stop> {
+    let mut conn = tokio::select! {
+        c = connect(target) => c?,
+        s = sink.stopped() => return Err(s),
+    };
+    let (name, from) = match (&src.table, &src.query) {
+        (Some(t), _) => (format!("{}.{t}", src.schema), format!("{}.{}", ident(&src.schema), ident(t))),
+        (None, Some(q)) => ("query".to_string(), format!("({})", check_query(q).map_err(Stop::Failed)?)),
+        (None, None) => return Err(Stop::Failed("the link names no table or query".into())),
+    };
+    let what = format!("reading the columns of [{name}]");
+    let key = if !src.key.is_empty() {
+        column_types(&conn, sink, &from, &src.key, &what).await?
+    } else {
+        let table = src.table.as_deref().unwrap_or_default();
+        conn.window.open(CATALOG_WINDOW);
+        let k: Vec<(String, String)> = wait(
+            sink,
+            &conn.window,
+            &format!("reading the primary key of [{name}]"),
+            conn.client.query(
+                "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
+                 WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2 ORDER BY k.ord",
+                &[&src.schema, &table],
+            ),
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+        if k.is_empty() {
+            return Err(Stop::Failed(format!("[{name}] has no primary key: name its key column")));
+        }
+        k
+    };
+    let incremental = match &src.incremental {
+        Some(c) => column_types(&conn, sink, &from, std::slice::from_ref(c), &what).await?.into_iter().next().map(|(_, t)| t),
+        None => None,
+    };
+    let table = Table { name, from, key, incremental };
+    let since = if full { None } else { cursor.get("source").and_then(Value::as_str).map(str::to_string) };
+    let ts = super::now_nanos_string();
+    let fetch = src.fetch.clamp(1, PAGE_DOCS);
+    let read = Read { database: &target.database, schema: &src.schema, table: &table, col: src.incremental.as_deref(), since: since.as_deref(), fetch, ts: &ts, naming: Naming::Plain };
+    let max = read_table(&mut conn, sink, &read).await?;
+    conn.window.report(sink);
+    // Nothing new read: the cursor stays where it was.
+    let next = max.or(since).or_else(|| cursor.get("source").and_then(Value::as_str).map(str::to_string));
+    Ok(match next {
+        Some(m) => crate::obj! { "source" => m },
+        None => crate::obj! {},
+    })
 }
 
 /// What [`read_table`] reads.
@@ -544,6 +708,7 @@ struct Read<'a> {
     since: Option<&'a str>,
     fetch: usize,
     ts: &'a str,
+    naming: Naming,
 }
 
 /// A page's query: at most `n` rows after `after` (the last key's values as text), cut by the
@@ -552,7 +717,7 @@ struct Read<'a> {
 /// columns as `{schema}_{table}_{column}`, built by the server so the sync never parses it. Then
 /// the document's `_id` (`{database}_{schema}_{table}_{key values joined by _}`) and the key
 /// values as text.
-fn page_sql(r: &Read, qualified: &str, after: Option<&[String]>, n: usize) -> (String, Vec<String>) {
+fn page_sql(r: &Read, after: Option<&[String]>, n: usize) -> (String, Vec<String>) {
     let t = r.table;
     let mut params: Vec<String> = Vec::new();
     // A value as the next parameter: text, cast to `ty` by the server.
@@ -560,8 +725,21 @@ fn page_sql(r: &Read, qualified: &str, after: Option<&[String]>, n: usize) -> (S
         params.push(v.to_string());
         if ty == "text" { format!("${}::text", params.len()) } else { format!("${}::text::{ty}", params.len()) }
     };
-    let (ts, db, schema, table) = (bind(r.ts, "text"), bind(r.database, "text"), bind(r.schema, "text"), bind(&t.name, "text"));
-    let prefix = bind(&format!("{}_{}_", r.schema, t.name), "text");
+    let ts = bind(r.ts, "text");
+    // roll's fields before the columns, and what each column's name starts with.
+    let (fields, prefix, id_head) = match r.naming {
+        Naming::Elastic => {
+            let (db, schema, table) = (bind(r.database, "text"), bind(r.schema, "text"), bind(&t.name, "text"));
+            let prefix = bind(&format!("{}_{}_", r.schema, t.name), "text");
+            let fields = format!(
+                "UNION ALL SELECT 0, 1, 'database', to_json({db}) \
+                 UNION ALL SELECT 0, 2, 'schema', to_json({schema}) \
+                 UNION ALL SELECT 0, 3, 'table', to_json({table}) "
+            );
+            (fields, format!("{prefix} || "), format!("{db}, {schema}, {table}, "))
+        }
+        Naming::Plain => (String::new(), String::new(), String::new()),
+    };
     let mut conds = Vec::new();
     if let Some(vals) = after {
         let cols = t.key.iter().map(|(k, _)| format!("t.{}", ident(k))).collect::<Vec<_>>().join(", ");
@@ -577,16 +755,15 @@ fn page_sql(r: &Read, qualified: &str, after: Option<&[String]>, n: usize) -> (S
     let kcols = (0..t.key.len()).map(|i| format!("k{i}")).collect::<Vec<_>>().join(", ");
     let inner_keys = t.key.iter().enumerate().map(|(i, (k, _))| format!("t.{c} AS o{i}, t.{c}::text AS k{i}", c = ident(k))).collect::<Vec<_>>().join(", ");
     let id_parts = t.key.iter().map(|(k, _)| format!("to_json(t.{}) #>> '{{}}'", ident(k))).collect::<Vec<_>>().join(", ");
-    let id = format!("concat_ws('_', {db}, {schema}, {table}, {id_parts})");
+    let id = format!("concat_ws('_', {id_head}{id_parts})");
     let doc = format!(
         "(SELECT json_object_agg(f.k, f.v ORDER BY f.o, f.n)::text FROM (\
            SELECT 0 AS o, 0::bigint AS n, '_timestamp'::text AS k, to_json({ts}) AS v \
-           UNION ALL SELECT 0, 1, 'database', to_json({db}) \
-           UNION ALL SELECT 0, 2, 'schema', to_json({schema}) \
-           UNION ALL SELECT 0, 3, 'table', to_json({table}) \
-           UNION ALL SELECT 1, e.n, {prefix} || e.key, e.value FROM json_each(row_to_json(t)) WITH ORDINALITY AS e(key, value, n)\
+           {fields}\
+           UNION ALL SELECT 1, e.n, {prefix}e.key, e.value FROM json_each(row_to_json(t)) WITH ORDINALITY AS e(key, value, n)\
          ) f)"
     );
+    let qualified = &t.from;
     let over = DOC_BYTES_MAX + 1;
     let sql = format!(
         "SELECT CASE WHEN len > {DOC_BYTES_MAX} THEN NULL ELSE j END, id, {kcols} FROM (\
@@ -603,13 +780,16 @@ fn page_sql(r: &Read, qualified: &str, after: Option<&[String]>, n: usize) -> (S
 /// Reads one table in one snapshot: the incremental column's maximum there, when it has one.
 async fn read_table(conn: &mut Conn, sink: &mut Sink<'_>, r: &Read<'_>) -> Result<Option<String>, Stop> {
     let t = r.table;
-    let label = format!("reading [{}.{}]", r.schema, t.name);
-    let qualified = format!("{}.{}", ident(r.schema), ident(&t.name));
+    let label = match r.naming {
+        Naming::Elastic => format!("reading [{}.{}]", r.schema, t.name),
+        Naming::Plain => format!("reading [{}]", t.name),
+    };
+    let qualified = t.from.clone();
     let window = conn.window.clone();
     window.open(CATALOG_WINDOW);
     let tx = wait(sink, &window, &label, conn.client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start()).await?;
     let max: Option<String> = match (r.col, &t.incremental) {
-        (Some(c), Some(_)) => wait(sink, &window, &label, tx.query_one(&format!("SELECT max({})::text FROM {qualified}", ident(c)), &[])).await?.get(0),
+        (Some(c), Some(_)) => wait(sink, &window, &label, tx.query_one(&format!("SELECT max(t.{})::text FROM {qualified} t", ident(c)), &[])).await?.get(0),
         _ => None,
     };
     let mut after: Option<Vec<String>> = None;
@@ -619,7 +799,7 @@ async fn read_table(conn: &mut Conn, sink: &mut Sink<'_>, r: &Read<'_>) -> Resul
         let n = (PAGE_BYTES / largest.max(1024)).clamp(1, r.fetch);
         window.open(PAGE_WINDOW);
         let failed = |e: tokio_postgres::Error| Stop::Failed(format!("{label} failed: {}", db_error(e)));
-        let (sql, params) = page_sql(r, &qualified, after.as_deref(), n);
+        let (sql, params) = page_sql(r, after.as_deref(), n);
         let rows = wait(sink, &window, &label, tx.query_raw(&sql, params.iter())).await?;
         let mut rows = std::pin::pin!(rows);
         let mut page = sink.new_page();

@@ -927,3 +927,88 @@ pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::s
     });
     search_control::streams::Routed { routes, resolve, reaches, may_link }
 }
+
+/// roll Postgres for roll search's `roll_postgres` connectors (docs/search/architecture.md, "roll
+/// Postgres"): pg-control in process, its own SQL (`SqlAs::Internal`) for the connector's reader
+/// role, and roll-access for whether the connector's maker may still reveal the database, asked on
+/// every sync (`search_control::roll_postgres::Databases`).
+pub struct PostgresForSearch {
+    pub control: Arc<pg_control::Control>,
+    pub access: Arc<roll_access::Access>,
+}
+
+/// The longest a reader's password works: a sync's longest (`roll.connectors.max_sync_duration`,
+/// 6 hours by default) and some slack.
+const READER_LOGIN_S: i64 = 6 * 3600 + 600;
+
+#[async_trait::async_trait]
+impl search_control::roll_postgres::Databases for PostgresForSearch {
+    async fn resolve(&self, project: &str, branch: &str) -> Result<(String, String), search_control::roll_postgres::Failure> {
+        use search_control::roll_postgres::Failure;
+        let c = &self.control;
+        let p = match c.store.project(project) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                // By name, when exactly one project has it.
+                let all = c.store.projects().map_err(|e| Failure::Unavailable(e.to_string()))?;
+                let mut named = all.into_iter().filter(|p| p.name == project);
+                match (named.next(), named.next()) {
+                    (Some(p), None) => p,
+                    _ => return Err(Failure::Refused(format!("roll Postgres has no project {project}"))),
+                }
+            }
+            Err(e) => return Err(Failure::Unavailable(e.to_string())),
+        };
+        let b = c.branch_in(&p.id, branch).map_err(|_| Failure::Refused(format!("roll Postgres project {project} has no branch {branch}")))?;
+        Ok((p.id, b.name))
+    }
+
+    async fn reaches(&self, maker: &str, project: &str) -> bool {
+        let reveal = roll_auth::scope::Action::Reveal;
+        let (access, maker, project) = (self.access.clone(), maker.to_string(), project.to_string());
+        tokio::task::spawn_blocking(move || match maker.strip_prefix(search_control::alerts::OPERATOR_TOKEN) {
+            _ if maker == search_control::remotes::OPERATOR => true,
+            Some(grant) => access.grant_reaches(grant, "postgres", "postgres-project", &project, reveal),
+            None => access.person_reaches(&maker, "postgres", "postgres-project", &project, reveal),
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn issue(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {
+        if !search_control::roll_postgres::valid_role(role) {
+            return Err("a role roll doesn't make".into());
+        }
+        self.control.make_reader(project, branch, role).await.map_err(|e| format!("making the connector's role failed: {e}"))
+    }
+
+    async fn login(&self, project: &str, branch: &str, role: &str) -> Result<search_control::roll_postgres::Login, String> {
+        if !search_control::roll_postgres::valid_role(role) {
+            return Err("a role roll doesn't make".into());
+        }
+        let uri = self.control.reader_login(project, branch, role, READER_LOGIN_S).await.map_err(|e| format!("signing the connector's role in failed: {e}"))?;
+        // Parsed here, never logged or put in an error: it holds the password.
+        let u = url::Url::parse(&uri).map_err(|_| "roll Postgres' connection string doesn't parse".to_string())?;
+        let host = u.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
+        let port = u.port().unwrap_or(5432);
+        let addr = tokio::net::lookup_host((host.as_str(), port)).await.ok().and_then(|mut a| a.next()).ok_or_else(|| format!("roll Postgres' host {host} doesn't resolve"))?;
+        let query = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+        let password = urlencoding::decode(u.password().unwrap_or_default()).map(|p| p.into_owned()).unwrap_or_default();
+        Ok(search_control::roll_postgres::Login {
+            host,
+            addr,
+            user: u.username().to_string(),
+            password,
+            database: u.path().trim_start_matches('/').to_string(),
+            options: query("options").unwrap_or_default(),
+            tls: query("sslmode").as_deref() == Some("require"),
+        })
+    }
+
+    async fn revoke(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {
+        if !search_control::roll_postgres::valid_role(role) {
+            return Err("a role roll doesn't make".into());
+        }
+        self.control.drop_reader(project, branch, role).await.map_err(|e| format!("dropping the connector's role failed: {e}"))
+    }
+}

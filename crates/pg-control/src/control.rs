@@ -1027,6 +1027,54 @@ impl Control {
         Ok(())
     }
 
+    /// Makes reader `role` on a branch of `project_id` (by id or name), again if it's there, for
+    /// another product's in-process reads (roll search's `roll_postgres` connectors): it reads
+    /// every table, can't write and can't sign in until [`Control::reader_login`]
+    /// ([`crate::roles::reader_sql`]). A role of that name that isn't a reader roll made is
+    /// refused.
+    pub async fn make_reader(self: &Arc<Self>, project_id: &str, branch: &str, role: &str) -> Result<()> {
+        let ep = self.reader_endpoint(project_id, branch, role)?;
+        self.query(&ep.id, &crate::roles::reader_sql(role, None), SqlAs::Internal).await.map(drop)
+    }
+
+    /// A connection string of reader `role` (made if it isn't there) with a new random password
+    /// that stops working after `valid_for_s` seconds; the old one stops at once. Only the caller
+    /// holds it: the server gets its SCRAM verifier, on a session whose statements aren't tracked
+    /// or logged ([`crate::roles::QUIET`]).
+    pub async fn reader_login(self: &Arc<Self>, project_id: &str, branch: &str, role: &str, valid_for_s: i64) -> Result<String> {
+        let ep = self.reader_endpoint(project_id, branch, role)?;
+        let password = crate::ids::new_password();
+        let until = chrono_like_in(valid_for_s.max(60) as u64);
+        let verifier = crate::roles::scram_verifier(&password);
+        self.query_internal_after(&ep.id, crate::roles::QUIET, &crate::roles::reader_sql(role, Some((&verifier, &until)))).await?;
+        let login = format!("{role}:{password}@");
+        Ok(match &self.config.public_domain {
+            Some(domain) => format!("postgres://{login}{}.{domain}:{}/main?sslmode=require", ep.id, self.config.public_port),
+            None => format!("postgres://{login}{}:{}/main?options=endpoint%3D{}&sslmode=disable", self.config.public_host, self.config.public_port, ep.id),
+        })
+    }
+
+    /// Ends reader `role`'s sessions and drops it from a branch of `project_id`; a role, branch or
+    /// project that's gone is done. A role of that name that isn't a reader is refused.
+    pub async fn drop_reader(self: &Arc<Self>, project_id: &str, branch: &str, role: &str) -> Result<()> {
+        let ep = match self.reader_endpoint(project_id, branch, role) {
+            Ok(ep) => ep,
+            Err(ControlError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        self.query(&ep.id, &crate::roles::drop_reader_sql(role), SqlAs::Internal).await.map(drop)
+    }
+
+    /// The primary endpoint of a reader's branch, once its name is one a reader may have.
+    fn reader_endpoint(&self, project_id: &str, branch: &str, role: &str) -> Result<Endpoint> {
+        if !crate::roles::reader_name_ok(role) {
+            return Err(ControlError::Invalid("a reader role's name is 1-63 of [a-z0-9_], not starting with a digit or pg_".into()));
+        }
+        self.project_or_404(project_id)?;
+        let b = self.branch_in(project_id, branch)?;
+        self.store.endpoint_for_branch(&b.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))
+    }
+
     /// Hear of every decoy role's login this node's proxy refuses (called on the login's task:
     /// hand anything slow off).
     pub fn on_decoy_login(&self, f: impl Fn(&DecoyLogin) + Send + Sync + 'static) {

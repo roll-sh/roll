@@ -12,7 +12,7 @@ pub const SECRET_KIND: &str = "connector configuration";
 /// What a sensitive value shows as. Writing it back keeps the stored value.
 pub const REDACTED: &str = "********";
 /// The services roll runs.
-pub const SERVICES: [&str; 4] = ["postgresql", "s3", super::crawler::SERVICE, super::stream::SERVICE];
+pub const SERVICES: [&str; 5] = ["postgresql", "s3", super::crawler::SERVICE, super::stream::SERVICE, super::roll_postgres::SERVICE];
 
 /// Whether roll runs this connector's syncs: an Elastic-managed connector of a service roll
 /// implements. Self-managed connectors are left to the tenant's connector service.
@@ -114,9 +114,26 @@ const ROLL_STREAM: &[FieldDef] = &[
     },
 ];
 
+/// `roll_postgres` (docs/search/architecture.md, "roll Postgres"): what it reads is the link roll's
+/// API made (`super::roll_postgres`), which these show; no credential is ever stored.
+const ROLL_POSTGRES: &[FieldDef] = &[
+    FieldDef { tooltip: Some("The roll Postgres project's id, as linked."), ..f("project", "Project", Ty::Str, empty, true, false) },
+    FieldDef { tooltip: Some("The branch, as linked."), ..f("branch", "Branch", Ty::Str, || Value::from("main"), true, false) },
+    FieldDef { tooltip: Some("The schema of the table, as linked."), ..f("schema", "Schema", Ty::Str, || Value::from("public"), false, false) },
+    FieldDef { tooltip: Some("The table, as linked."), ..f("table", "Table", Ty::Str, empty, false, false) },
+    FieldDef { tooltip: Some("A query read instead of a table, as linked."), ..f("query", "Query", Ty::Str, empty, false, false) },
+    FieldDef { tooltip: Some("The columns whose values are a document's _id, as linked. Empty: the table's primary key."), ..f("key_column", "Key columns", Ty::List, empty, false, false) },
+    FieldDef {
+        tooltip: Some("A timestamp or ever-increasing column: incremental syncs read only rows where it is at or after the last sync's value. Empty: incremental syncs read every row."),
+        ..f("incremental_column", "Incremental sync column", Ty::Str, empty, false, false)
+    },
+    f("fetch_size", "Rows fetched per request", Ty::Int, || Value::from(100), false, false),
+];
+
 fn schema_of(service: &str) -> &'static [FieldDef] {
     match service {
         "postgresql" => POSTGRES,
+        super::roll_postgres::SERVICE => ROLL_POSTGRES,
         super::stream::SERVICE => ROLL_STREAM,
         super::crawler::SERVICE => CRAWLER,
         _ => S3,
@@ -293,6 +310,7 @@ fn target_fields(service: &str) -> &'static [&'static str] {
         "postgresql" => &["host", "port", "username", "database", "ssl_enabled", "ssl_ca"],
         super::crawler::SERVICE => &["auth_origin"],
         super::stream::SERVICE => &["stream", "topic"],
+        super::roll_postgres::SERVICE => &["project", "branch"],
         _ => &["endpoint", "region", "aws_access_key_id", "buckets"],
     }
 }

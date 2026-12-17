@@ -667,6 +667,70 @@ pub fn extension_sql(name: &str) -> String {
     format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA public")
 }
 
+/// What marks a role roll made to read a branch for another product ([`reader_sql`]): its
+/// comment. Only a role with it, and no attribute or membership past reading, is ever given a
+/// password or dropped on a reader's word.
+pub const READER_MARK: &str = "roll:reader";
+
+/// Whether `role` is a name a reader may have: lowercase letters, digits and `_`, not starting
+/// with a digit or `pg_`, so it needs no quoting.
+pub fn reader_name_ok(role: &str) -> bool {
+    let b = role.as_bytes();
+    !b.is_empty() && b.len() <= 63 && !b[0].is_ascii_digit() && !role.starts_with("pg_") && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// The check that the role in `r` is a reader roll made: marked, and nothing more than a reader
+/// (no attribute, no membership but `pg_read_all_data`). Raises otherwise.
+const READER_CHECK: &str = "IF pg_catalog.shobj_description(r.oid, 'pg_authid') IS DISTINCT FROM 'roll:reader' \
+     OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls \
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles g ON g.oid = m.roleid WHERE m.member = r.oid AND g.rolname <> 'pg_read_all_data') THEN \
+       RAISE EXCEPTION 'the role % is not a reader roll made', r.rolname USING ERRCODE = 'insufficient_privilege'; \
+     END IF;";
+
+/// Makes reader `role` (checked with [`reader_name_ok`]), again if it's there: it reads every
+/// table (`pg_read_all_data`), can't write (no write grant, and its sessions' transactions are
+/// read-only), opens at most two sessions, and is marked [`READER_MARK`]. With `login` (a SCRAM
+/// verifier, and when it stops working as a timestamp) it may sign in until then; without, it
+/// can't.
+/// A role of that name that isn't a reader is refused, never changed. Run as roll's own SQL
+/// (`SqlAs::Internal`: catalog names only, no trigger fires).
+pub fn reader_sql(role: &str, login: Option<(&str, &str)>) -> String {
+    let login = match login {
+        Some((verifier, until)) => format!("EXECUTE pg_catalog.format('ALTER ROLE {role} LOGIN PASSWORD %L VALID UNTIL %L', '{}', '{}');", verifier.replace('\'', "''"), until.replace('\'', "''")),
+        None => format!("EXECUTE 'ALTER ROLE {role} NOLOGIN PASSWORD NULL';"),
+    };
+    format!(
+        "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; BEGIN \
+           SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname = '{role}'; \
+           IF NOT FOUND THEN \
+             EXECUTE 'CREATE ROLE {role} NOLOGIN CONNECTION LIMIT 2'; \
+             EXECUTE 'COMMENT ON ROLE {role} IS ''{READER_MARK}'''; \
+             SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname = '{role}'; \
+           END IF; \
+           {READER_CHECK} \
+           EXECUTE 'ALTER ROLE {role} INHERIT CONNECTION LIMIT 2'; \
+           EXECUTE 'GRANT pg_read_all_data TO {role}'; \
+           EXECUTE 'ALTER ROLE {role} SET default_transaction_read_only = on'; \
+           {login} \
+         END $roll_reader$;"
+    )
+}
+
+/// Ends reader `role`'s sessions and drops it; one that isn't there is done. A role of that name
+/// that isn't a reader is refused, never dropped.
+pub fn drop_reader_sql(role: &str) -> String {
+    format!(
+        "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; BEGIN \
+           SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname = '{role}'; \
+           IF NOT FOUND THEN RETURN; END IF; \
+           {READER_CHECK} \
+           PERFORM pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = '{role}'; \
+           EXECUTE 'DROP OWNED BY {role}'; \
+           EXECUTE 'DROP ROLE {role}'; \
+         END $roll_reader$;"
+    )
+}
+
 /// `ROLE_SQL` for `role` with `password`, taking what `others` (the roles of the project's
 /// other branches) own here too. The role gets the password's [`app_verifier`] (`secret`: the
 /// deployment's), never the password itself.
