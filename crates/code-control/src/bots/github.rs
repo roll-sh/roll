@@ -110,6 +110,7 @@ async fn list(State(code): State<Arc<Code>>, caller: Caller, Path((owner, handle
         Signin::Missing => return Ok(Json(connect(&code, &u, "not_connected", None)?)),
         Signin::Expired => return Ok(Json(connect(&code, &u, "expired", None)?)),
     };
+    withdraw_connect(&code, &u)?;
     for r in v["repos"].as_array_mut().into_iter().flatten() {
         let readable = r["connected_repo"].as_str().and_then(|n| n.split_once('/')).and_then(|(o, n)| code.find_repo(o, n).ok()).is_some_and(|repo| Code::can_read(&u.as_person, &repo));
         if !readable {
@@ -142,6 +143,28 @@ fn connect(code: &Code, u: &Using, reason: &str, repo: Option<&str>) -> Result<V
     });
     let request = card(code, u, "github", &payload)?;
     Ok(json!({ "status": status, "reason": reason, "request": request }))
+}
+
+/// The person's sign-in works: a connect card it left open in the turn's session (connected
+/// elsewhere, not through the card) is withdrawn.
+fn withdraw_connect(code: &Code, u: &Using) -> Result<()> {
+    let open: Vec<String> = requests::of_session(code, &u.turn.session)?
+        .into_iter()
+        .filter(|r| r.kind == "github" && r.state == "open" && r.payload["data"]["action"] == "connect" && r.payload["data"]["person"].as_str() == Some(u.person.as_str()))
+        .map(|r| r.id)
+        .collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    code.in_write(|c, p| {
+        let kept = super::events::requests(c, p, &open, "withdrawn")?;
+        for id in &open {
+            c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;
+        }
+        Ok(kept)
+    })?;
+    code.push_bot_session(&u.turn.session);
+    Ok(())
 }
 
 /// The open card of `kind` and `payload.data.for` in the turn's session for its person, or a new
@@ -208,7 +231,7 @@ async fn import(State(code): State<Arc<Code>>, caller: Caller, Path((owner, hand
         Signin::Ready(Reach::ReadOnly) => {
             return Err(refuse("no_push", format!("@{person} can't push to {gh_full} on GitHub: importing it makes roll its landing authority, so it needs write access.")));
         }
-        Signin::Ready(Reach::Pushable) => {}
+        Signin::Ready(Reach::Pushable) => withdraw_connect(&code, &u)?,
     }
     let lvl = level_name(asked);
     let target = format!("{}/{name}", into.name);
