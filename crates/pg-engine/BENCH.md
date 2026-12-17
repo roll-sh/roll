@@ -4279,6 +4279,39 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A UNION under a LIMIT in PostgreSQL's form (2026-12-18, agent 361)
+
+cand/a361-38: the statements whose executed form changed with the plan (HANDOFF "A set operation's plan as
+PostgreSQL makes it"), and one whose form didn't. Plain dist builds of origin 9ab33f5720's sources and of the
+candidate (704fbfa86d), made alike; 1,000,000-row inputs; work_mem 256MB unless said; no batch train active.
+M user instructions a statement (origin, the candidate, the candidate, origin):
+
+| statement | form before -> now (PostgreSQL 18.6's) | origin | the candidate | |
+|---|---|---|---|---|
+| UNION of ints ORDER BY 1 LIMIT 10 | Unique over Merge Append -> bounded Sort over HashAggregate | 5,804.3 5,804.8 | 5,461.5 5,397.4 | -6.5% |
+| the same, work_mem 4MB | the same | 7,609.3 7,609.5 | 7,153.3 7,101.6 | -6.3% |
+| UNION of an int of 40 values ... LIMIT 10 | the same | 4,641.4 4,641.0 | 4,641.4 4,641.4 | level |
+| UNION of text ... LIMIT 10 | the same | 7,697.3 7,701.1 | 5,959.0 6,020.5 | -22% |
+| UNION of numerics ... LIMIT 10 | the same | 8,088.8 8,096.3 | 7,043.4 7,057.2 | -13% |
+| UNION of varchar(40) ORDER BY 1 | Unique over Merge Append -> Unique over one Sort of the Append | 8,818.5 8,818.6 | 8,821.2 8,815.8 | level |
+| the same, enable_hashagg off | the same | 8,818.6 8,818.6 | 8,821.2 8,815.9 | level |
+| UNION of (id, k) ORDER BY 2, enable_hashagg off | Sort over Unique over one Sort -> Sort over Unique over Merge Append | 7,666.1 7,666.3 | 7,665.5 7,677.6 | level |
+| UNION of ints ORDER BY 1 (form unchanged) | Unique over Merge Append | 4,583.5 4,582.6 | 4,599.8 4,601.1 | +0.4% |
+
+Peak anonymous memory over the idle server's, MB, the same builds and statements, one pass:
+
+| statement | origin | the candidate |
+|---|---|---|
+| UNION of ints ORDER BY 1 LIMIT 10 | 175.5 | 164.1 |
+| the same, work_mem 4MB | 74.9 | 56.1 |
+| UNION of an int of 40 values ... LIMIT 10 | 72.4 | 72.4 |
+| UNION of text ... LIMIT 10 | 207.5 | 186.0 |
+| UNION of numerics ... LIMIT 10 | 385.8 | 251.4 |
+| UNION of varchar(40) ORDER BY 1 | 219.8 | 206.4 |
+| the same, enable_hashagg off | 207.7 | 208.3 |
+| UNION of (id, k) ORDER BY 2, enable_hashagg off | 250.8 | 251.4 |
+| UNION of ints ORDER BY 1 (form unchanged) | 74.2 | 74.3 |
+
 ## A set operation over composites: a row a group (2026-12-17, agent 361)
 
 cand/a361-37 (HANDOFF "A set operation over composites or a SQL function reads its inputs as they come").

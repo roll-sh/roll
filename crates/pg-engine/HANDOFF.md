@@ -27971,6 +27971,27 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A set operation's plan as PostgreSQL makes it: widths, a LIMIT's form, unmerged keys (agent 361)
+
+cand/a361-38, `sql/explain.rs` (+ `explain/parallel.rs` `outdone`); the executor reads the form from it.
+- A non-ALL set operation's columns are as wide as their types from the Append up (`setop_widths`).
+- `sorted_union` keeps its other paths as `ExNode::alt` for a LIMIT (`Limit -> Sort -> HashAggregate`), drops
+  the sorted path the other makes redundant (an OFFSET alone), costs the hashed form's spill, and compares its
+  two sorted paths before the ORDER BY's Sort goes on when the columns don't lead it.
+- A set-operation subquery read as it is: its scan free (trivial_pathtarget).
+- A sort key that isn't the plain column (varchar, a named composite, a converted arm, shown
+  `(("*SELECT* 1".e)::integer)`): no Merge Append, a sorted INTERSECT sorted again (`setop_unmerged`). This
+  changes rows: a UNION of named composites keeps PostgreSQL's 1.0 or 1.00.
+Plans differing from 18.6, shape / text, origin 9ab33f5720 -> candidate (`~/.cache/a361/{pd1,mc1,pd3,cv2}.sql`):
+23 small 8/16 -> 0/2; 13 over 1M rows 8/11 -> 1/1; 14 varchar/domain/converted 10/12 -> 2/2; 9 OFFSET-only
+and 64kB LIMIT 0/5 -> 0/0. BENCH "A UNION under a LIMIT in PostgreSQL's form": LIMIT forms -6 to -22%
+instructions, others level, memory no higher; an unchanged sorted UNION of ints +0.4% (not the planner; not
+traced). Golden `a361_setop_plans` (18.6; no other golden moved); four mutants fail it.
+**Left.** Domains in `setop_unmerged`; a converted arm over the other arm's table numbers its aliases the
+other way; `ROW(..)::named` cost and set-operation groups over expressions (next candidate); agent 360's
+`debug_assert!(n > 0)` in `SetOpNode::next`; an OFFSET alone with forms within 1% (the Limit arm takes the
+cheaper exactly); a subquery scan's charge under a join; a composite column's width, 6 for 29 (unowned).
+
 ## A set operation over composites or a SQL function reads its inputs as they come (agent 361)
 
 cand/a361-37. The Left item "a hashed or in-memory set operation over composites, or over a SQL function's
