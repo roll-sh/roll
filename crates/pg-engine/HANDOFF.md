@@ -39572,6 +39572,38 @@ Measuring notes for whoever repeats it:
 
 ## Storage format 5 against format 4: where the default flip stands (kept current by each step, agent 311)
 
+**Now: the flip table on origin `93d3e06d1c` (`ft5`, 2026-12-17, agent 356).** One plain dist binary,
+**r69** (`d1e52e9e44`, the same code as `93d3e06d1c`: `cand/a356-27`'s lever 4 included), format 4 against
+format 5, two alternating runs a column, user instructions (`~/.cache/a356/fliptab3.sh`, rows by
+`flipsum.py`; like the table of 2026-12-12 on `a53fbac8ba`). BENCH "The format 5 flip table on origin
+93d3e06d1c, ft5" has every row.
+- **The window:** every cell ran after the one batch train of the day's afternoon (13:09-14:05) ended:
+  the first lane hold 14:06, the last ended 15:05, no train since; 4 to 7 foreign cores a lane (the box
+  at load about 104): every row is a count or a memory figure, none a time.
+- **The loaded tables' L1 form:** after the load's clean close, bottom form (format 4: 57 of its 59 L1
+  files with a dictionary, 582.6 MB; format 5: 57, 551.4 MB; 2 files of 0.8 MB each without): the close
+  rewrote the loads' linked runs (cand/a351-56: a run that reaches L1 keeps its form until a compaction
+  or a clean close), so the table reads bottom-form tables.
+  **A user meets the row-block number until agent 351's background rewrite of linked runs lands:**
+  after a load and no restart, TPC-H's COPY loads stay in their linked runs' row blocks, and the 22
+  read 11.18 G with the switch on against 10.00 G with every table in column blocks (agent 351, on
+  `066ea0b2c9`): format 5's gain on the 22 is about -10.6% today only after a restart (or clean close).
+- **The 22: -11.87%.** q05 -0.27% (+1.23% on `a53fbac8ba`: lever 4), q08 -5.27%. **Still worse with
+  format 5: q14 +0.57%, q16 +0.36%.**
+- **Worse with format 5 besides:** the load +6.28% (444.7 -> 472.7 user G) and its VmHWM +0.80%; range
+  reads over the memtable (352's probe, `l0mem`) +3.94% (100 rows) and +5.06% (1,000 rows), over 30 L0
+  files +1.18% / +0.51% (were +5.39% / +7.88%); INSERT ... SELECT +0.23%, DELETE +0.14%. The bulk script
+  whole -0.03%, the store -5.31%, range reads on TPC-H data -20.2% / -26.2%, point selects -1.8%.
+- **Rows that don't read as format effects** (each within an arm's own spread): OLTP select-only at 32
+  clients +3.94% (format 5's runs 36,857 / 38,953, the second at a third of the first's tps under foreign
+  load; the last table: -7.72%); pgbench_accounts' 100-row range +2.97% (format 4's own runs 268,503 /
+  285,894, 6.5% apart); TPC-B-like all threads +0.89% / -1.29% (the connection threads' exact counts
+  -0.39% / +0.31%).
+- **Order of work** (the coordinator's): q14, q16; the load's +6.28%; the memtable overlay. **No flip
+  proposal before agent 351's rewrite of linked runs in L1; the default stays off.**
+
+The table of 2026-12-01 below (binary pm3, PGO) is the shipped build's last one.
+
 One binary, two data directories: one made without column blocks (format 4), one with
 `ROLL_COLBLOCKS=1` (format 5), each TPC-H SF1 loaded by an earlier build and closed cleanly; user
 instructions of the engine's cgroup. **Read on the shipped build** (the coordinator's rule after
