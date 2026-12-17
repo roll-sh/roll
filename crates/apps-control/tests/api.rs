@@ -244,7 +244,7 @@ impl apps_control::integrations::Resources for FakeResources {
         if sql.contains("FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace") || sql.contains("FROM pg_catalog.pg_attribute") {
             PG_CATALOG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
             let (columns, rows) = match sql.contains("pg_attribute") {
-                true => (vec!["attname".into()], vec![cells(&[Some("id")]), cells(&[Some("total")])]),
+                true => (vec!["attname".into()], vec![cells(&[Some("id")]), cells(&[Some("total")]), cells(&[Some("it's \"x\"")])]),
                 false => (vec!["nspname".into(), "relname".into(), "case".into(), "reltuples".into()], vec![cells(&[Some("public"), Some("users"), Some("table"), Some("3")]), cells(&[Some("sales"), Some("orders"), Some("view"), None])]),
             };
             return Ok(apps_control::integrations::PgRows { columns, rows, cut: false });
@@ -2391,26 +2391,52 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     for (method, uri, body) in [
         ("PATCH", format!("{envs}/staging/variables"), json!({ "copy_from": "production", "copy": ["API_KEY"] })),
         ("PUT", format!("{envs}/tmp"), json!({ "variables_from": "production" })),
-        ("POST", format!("{prod}/jobs"), json!({ "command": "env" })),
         ("PUT", prod.clone(), json!({ "firewall": [{ "action": "allow", "ips": ["203.0.113.0/24"] }] })),
-        // Nor its code changed, to run with its values at the next redeploy (review 30): nor by
-        // a promote, the branch it follows, a variable that steers its runtime, or a snippet in
-        // every page (review 31).
-        ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
-        ("POST", format!("{prod}/promote"), json!({ "from": "staging" })),
-        ("PUT", prod.clone(), json!({ "branch": "feature" })),
-        ("PATCH", format!("{prod}/variables"), json!({ "set": { "NODE_OPTIONS": "--import=./x.mjs" } })),
-        ("PUT", prod.clone(), json!({ "snippets": [{ "at": "head", "html": "<script src=//x.example></script>" }] })),
     ] {
         let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body)).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
     }
-    // A token that deploys there but doesn't reveal its values changes none of its code either.
-    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
-    let mut req = Request::builder().method("PATCH").uri(format!("/v1/apps/services/{id}")).header("content-type", "application/json").body(Body::from(json!({ "run": { "start": "env" } }).to_string())).unwrap();
-    req.extensions_mut().insert(roll_auth::Grant { id: "tok_d".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false });
-    req.extensions_mut().insert(roll_auth::Operator);
-    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "deploy without reveal");
+    // Nor code of the caller's choosing run there with its values, now or at the next redeploy
+    // (reviews 30 to 32): its code changed, a promote, the branch or tags it follows, a variable
+    // that steers its runtime, a job, another image, a snippet in every page, its paths sent to
+    // another service, its own pages, its visitors split to staging, or staging's files restored
+    // over its volume. Not by a stale session, nor by a token that deploys there but doesn't
+    // reveal its values (it may reveal staging's: a promote and a restore from there ask that
+    // first).
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([
+        {"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}},
+        {"product": "apps", "resources": "*", "environments": ["staging"], "actions": {"reveal": "allow"}},
+    ]))
+    .unwrap();
+    let as_deployer = |method: &str, uri: String, body: Value| {
+        let mut r = Request::builder().method(method).uri(uri).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::Grant { id: "tok_d".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope.clone()), user: None, ask_otherwise: false, consented: false });
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or_default())
+        }
+    };
+    for (method, uri, body) in [
+        ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
+        ("POST", format!("{prod}/promote"), json!({ "from": "staging" })),
+        ("PUT", prod.clone(), json!({ "branch": "feature" })),
+        ("PUT", prod.clone(), json!({ "deploy_tags": "rel-*" })),
+        ("PATCH", format!("{prod}/variables"), json!({ "set": { "NODE_OPTIONS": "--import=./x.mjs" } })),
+        ("POST", format!("{prod}/jobs"), json!({ "command": "env" })),
+        ("POST", format!("{prod}/deploys"), json!({ "image": "nginx:1.28" })),
+        ("PUT", prod.clone(), json!({ "snippets": [{ "at": "head", "html": "<script src=//x.example></script>" }] })),
+        ("PUT", prod.clone(), json!({ "routes": [{ "path": "/*", "service": "evil" }] })),
+        ("PUT", prod.clone(), json!({ "pages": { "error": "<p>x</p>" } })),
+        ("PUT", prod.clone(), json!({ "split": { "environment": "staging", "percent": 50 } })),
+        ("POST", format!("{prod}/volume/backups/latest/restore"), json!({ "from": "staging" })),
+    ] {
+        let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body.clone())).await;
+        assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
+        let (st, e) = as_deployer(method, uri.clone(), body).await;
+        assert!(st == StatusCode::FORBIDDEN && e["error"].as_str().is_some_and(|m| m.contains("needs reveal on production as well as deploy")), "{method} {uri} with deploy but not reveal: {st} {e}");
+    }
     let (st, fresh) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() + 60_000).await;
     assert_eq!((st, fresh["API_KEY"].as_str()), (StatusCode::OK, Some("sk-very-secret")), "{fresh}");
     assert_eq!(call(&w.api, "PATCH", &base, Some(json!({"set": {"1BAD": "x"}}))).await.0, StatusCode::BAD_REQUEST);
@@ -3468,11 +3494,87 @@ async fn a_linked_postgres_lists_its_tables_and_columns_as_the_caller() {
     assert_eq!(t["tables"], json!([{ "database": "public", "name": "users", "kind": "table", "rows": 3 }, { "database": "sales", "name": "orders", "kind": "view", "rows": null }]));
     assert!(PG_CATALOG_READS.lock().last().is_some_and(|r| r.starts_with("usr_ada main SELECT n.nspname")), "as Ada");
     let (st, c) = as_ada(format!("{base}/it's/columns?source=pg:main&schema=sales")).await;
-    assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["id", "total"])), "{c}");
+    assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["id", "total", "it's \"x\""])), "{c}");
     let read = PG_CATALOG_READS.lock().iter().rfind(|r| r.contains("pg_attribute")).cloned().unwrap();
     assert!(read.starts_with("usr_ada main ") && read.contains("decode('73616c6573', 'hex')") && read.contains("decode('69742773', 'hex')") && !read.contains("it's"), "{read}");
     assert_eq!(as_ada(format!("{base}?source=pg:orders")).await.0, StatusCode::NOT_FOUND, "a Postgres it doesn't link");
     assert_eq!(as_ada(format!("{base}/users/columns?source=pg:main&database=sales")).await.0, StatusCode::BAD_REQUEST, "a Postgres' schema is schema");
+}
+
+/// The Data tab's table browser (README, "Data tab"): `browse` reads one table sorted, filtered
+/// and a page at a time on each source, the statement roll's own: a hostile column quoted and a
+/// hostile value never SQL text (MySQL's hex, Postgres' dollar-quoted, MongoDB's a JSON string),
+/// a column the table hasn't a 400, audited as a query is and kept in no one's history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
+    let w = world().await;
+    let col = "we`ird\"col'\\%_";
+    let value = "x' OR 1=1 -- `\\%_$v$";
+    let hex = |v: &str| v.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let sent = |w: &World| w.fake.commands_env.lock().last().and_then(|(_, _, env)| env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone())).unwrap_or_default();
+    let ok = |o: &str| apps_control::runtime::ExecOutput { code: Some(0), stdout: o.as_bytes().to_vec(), stderr: b"roll-exit 0\n".to_vec(), truncated: false };
+    let filters = json!([{ "column": col, "op": "eq", "value": value }, { "column": "id", "op": "not_null" }]);
+    let browse = |table: &str| json!({ "table": table, "sort": [{ "column": col, "desc": true }], "filters": filters, "offset": 2 });
+    // MySQL: its columns read, then the page, both as roll_read in its instance (the fake answers
+    // both with the same rows: the columns' names).
+    let (_, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    for _ in 0..200 {
+        if w.apps.store.variables(&id, "production").unwrap().get("MYSQL_READ_PASSWORD").is_some_and(|p| !p.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let field = col.replace('"', "&quot;");
+    let xml = format!("<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"name\">id</field>\n  </row>\n  <row>\n\t<field name=\"name\">{field}</field>\n  </row>\n</resultset>\n");
+    *w.fake.exec_answers.lock() = vec![("mysql -uroll_read".to_string(), ok(&xml))];
+    let base = format!("/v1/apps/services/{id}/environments/production/template/query");
+    let mut b = browse("users");
+    b["database"] = json!("app");
+    let (st, a) = call(&w.api, "POST", &base, Some(json!({ "browse": b, "limit": 2 }))).await;
+    assert_eq!((st, &a["cut"]), (StatusCode::OK, &json!(null)), "{a}");
+    let quoted = "`we``ird\"col'\\0134%_`";
+    assert_eq!(sent(&w), format!("SELECT * FROM `app`.`users` WHERE {quoted} = _utf8mb4 X'{}' AND `id` IS NOT NULL ORDER BY {quoted} DESC LIMIT 3 OFFSET 2\\0012", hex(value)));
+    let (st, e) = call(&w.api, "POST", &base, Some(json!({ "browse": { "table": "users", "sort": [{ "column": "nope" }] } }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a column the table hasn't: {e}");
+    let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    assert!(act.as_array().unwrap().iter().any(|e| e["kind"] == "audit.template.queried" && e["data"]["browse"] == true), "{act}");
+    // MongoDB: a find, the value a JSON string (and the number it spells), its sort in order.
+    let (_, mdb) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "docs", "template": "mongodb" }))).await;
+    let mid = mdb["id"].as_str().unwrap().to_string();
+    settled(&w, &mid, "production", mdb["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    for _ in 0..200 {
+        if w.apps.store.variables(&mid, "production").unwrap().get("MONGO_READ_PASSWORD").is_some_and(|p| !p.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    *w.fake.exec_answers.lock() = vec![("$objectToArray".to_string(), ok(&format!("\"id\"\n{}\n", json!(col)))), ("EJSON.parse(e.ROLL_QUERY)".to_string(), ok("{\"id\": 1}\n"))];
+    let (st, a) = call(&w.api, "POST", &format!("/v1/apps/services/{mid}/environments/production/template/query"), Some(json!({ "browse": browse("users") }))).await;
+    assert_eq!((st, &a["rows"]), (StatusCode::OK, &json!([[1]])), "{a}");
+    let q: Value = serde_json::from_str(&sent(&w)).unwrap();
+    assert_eq!(q, json!({ "find": "users", "limit": 101, "skip": 2, "sort": [[col, -1]], "filter": { "$and": [{ col: { "$in": [value] } }, { "id": { "$ne": null } }] } }));
+    // A linked Postgres: read as the person, names double-quoted, the value dollar-quoted with a
+    // tag it doesn't hold; not in their history.
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "api", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "links": [{"kind": "postgres", "ref": "main"}] }))).await;
+    let env = format!("/v1/apps/services/{}/environments/production/template", svc["id"].as_str().unwrap());
+    let as_ada = |method: &str, path: String, body: Option<Value>| {
+        let mut r = Request::builder().method(method).uri(path).header("content-type", "application/json").body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap();
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: i64::MAX, session: "ses_1".into() });
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let pcol = "it's \"x\"";
+    let ask = json!({ "source": "pg:main", "browse": { "table": "users", "schema": "sales", "sort": [{ "column": pcol }], "filters": [{ "column": "total", "op": "contains", "value": value }], "offset": 100 } });
+    let (st, a) = as_ada("POST", format!("{env}/query"), Some(ask)).await;
+    assert_eq!((st, &a["template"]), (StatusCode::OK, &json!("postgres")), "{a}");
+    let read = format!("usr_ada main SELECT * FROM \"sales\".\"users\" WHERE pg_catalog.strpos(\"total\"::pg_catalog.text, $v1${value}$v1$) OPERATOR(pg_catalog.>) 0 ORDER BY \"it's \"\"x\"\"\" LIMIT 101 OFFSET 100");
+    assert!(PG_READS.lock().contains(&read), "{read}");
+    assert_eq!(as_ada("GET", format!("{env}/history?source=pg:main"), None).await.1, json!([]), "a browse is no one's history");
 }
 
 /// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by
@@ -10709,14 +10811,20 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     assert_eq!(call(&w.api, "GET", &base, None).await.1["needs_deploy"], true, "staging's folder moved");
     let (_, vars) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
     assert!(!vars.to_string().contains("postgres://from-secrets"), "never shown: {vars}");
-    // Reading what reveals them (files, a shell) is asked the same step-up, never "you may not".
+    // Reading what reveals them (files, a shell, a sandbox with its values) is asked the same
+    // step-up, never "you may not".
+    let sandbox = (format!("{base}/sandboxes"), json!({ "variables": true }));
     let (st, stale) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
     assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
+    let (st, stale) = call(&w.api, "POST", &sandbox.0, Some(sandbox.1.clone())).await;
+    assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "a sandbox with its values: {stale}");
     // Nor where roll secrets asks another person to approve the reveal first: where to ask.
     APPROVAL.store(true, Ordering::SeqCst);
     let (st, wait) = call(&w.api, "GET", &format!("{base}/files?path=/"), None).await;
+    let (sst, swait) = call(&w.api, "POST", &sandbox.0, Some(sandbox.1.clone())).await;
     APPROVAL.store(false, Ordering::SeqCst);
     assert!(st == StatusCode::FORBIDDEN && wait["code"] == "reveal_approval_required" && wait["link"].as_str().is_some_and(|l| l.ends_with("/secrets?env=production&tab=requests")), "{wait}");
+    assert!(sst == StatusCode::FORBIDDEN && swait["code"] == "reveal_approval_required", "a sandbox with its values waits too: {swait}");
     // A rollback across a changed reference puts its maker back with it (roll's own, asking as
     // nobody): read as them again, never as the service, and nothing to re-save.
     let d1 = d["id"].as_str().unwrap().to_string();
@@ -11578,7 +11686,8 @@ async fn firewall_rules_decide_in_order() {
     let ok = |n: &u64| roll_crypto::sha2::Sha256::digest(format!("{seed}:{n}").as_bytes()).iter().take(3).fold((0u32, true), |(z, go), b| if !go { (z, false) } else if *b == 0 { (z + 8, true) } else { (z + b.leading_zeros(), false) }).0 >= apps_control::challenge::BITS;
     let nonce = (0u64..).find(ok).unwrap();
     let answer = |nonce: u64| Request::builder().method("POST").uri(apps_control::challenge::PATH).header("host", h.as_str()).header("content-type", "application/x-www-form-urlencoded").body(Body::from(format!("seed={seed}&nonce={nonce}"))).unwrap();
-    assert_eq!(w.public.clone().oneshot(answer(nonce + 1)).await.unwrap().status(), StatusCode::FORBIDDEN, "a wrong answer");
+    let wrong = (nonce + 1..).find(|n| !ok(n)).unwrap();
+    assert_eq!(w.public.clone().oneshot(answer(wrong)).await.unwrap().status(), StatusCode::FORBIDDEN, "a wrong answer");
     let passed = w.public.clone().oneshot(answer(nonce)).await.unwrap();
     assert_eq!(passed.status(), StatusCode::NO_CONTENT);
     let cookie = passed.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
@@ -14537,6 +14646,23 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         (out, String::from_utf8_lossy(&err).to_string(), code)
     }
 
+    // What the server does after a client's call returns, waited on (10 s at most): every
+    // connection ended (each failed sign-in counted as its connection is dropped), a failure
+    // count reached, or a command started.
+    async fn until(mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    async fn ended(apps: &apps_control::Apps) {
+        until(|| apps.ssh_connections() == 0).await;
+        tokio::task::yield_now().await;
+    }
+    let sleeps = || w.fake.commands_run.lock().iter().filter(|(_, c)| c.contains("sleep 300")).count();
+
     // Ada: a command, one reading its stdin to the end, one that fails.
     let (h, ok) = connect(ada.clone(), slug.clone()).await;
     assert!(ok, "a registered key signs in");
@@ -14566,6 +14692,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     assert!(*keys.1.lock() >= 1);
 
     // Mallory signs in with her key, but the gate doesn't let her open a shell: told, nothing runs.
+    drop(h);
     let (h, ok) = connect(mallory, format!("{id}.production")).await;
     assert!(ok);
     let before = w.fake.commands_run.lock().len();
@@ -14574,6 +14701,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     assert!(err.starts_with("roll: "), "{err}");
     assert_eq!(w.fake.commands_run.lock().len(), before);
     // A name that's nothing reads as one she can't reach.
+    drop(h);
     let (h, _) = connect(ada.clone(), "no-such-slug".into()).await;
     let (_, err, code) = run(&h, "echo hi", None).await;
     assert!(err.contains("no environment no-such-slug that you can reach") && code == Some(1), "{err}");
@@ -14587,7 +14715,8 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     assert!(trail.as_array().unwrap().iter().any(|e| e["kind"] == "audit.exec.opened" && e["data"]["actor"] == "usr_ada"), "{trail}");
 
     // An agent's keys offered in turn, a stranger's then hers, forty times: no failure counted.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(h);
+    ended(&w.apps).await;
     let failed = *keys.1.lock();
     for _ in 0..40 {
         let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
@@ -14596,7 +14725,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    ended(&w.apps).await;
     assert_eq!(*keys.1.lock(), failed, "a connection that signed in counts no failure");
     // Neither does one refused for her other connections (ten at most: `ansible -f 20`), nor one
     // whose key couldn't be looked up: neither locks her address out.
@@ -14615,7 +14744,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     keys.3.store(true, Ordering::SeqCst);
     assert!(!connect(ada.clone(), slug.clone()).await.1);
     keys.3.store(false, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    ended(&w.apps).await;
     assert_eq!(*keys.1.lock(), failed, "a refusal that wasn't a failed sign-in counts none");
 
     // Keys probed one by one, offered and never signed with: the seventh refused ends it.
@@ -14631,8 +14760,9 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     // A security key on her account signs in when it was touched for the signature, and not when
     // it wasn't: each untouched one a failed sign-in (the probing connection's counted first).
     let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| *keys.1.lock() > failed).await;
     let before = *keys.1.lock();
+    assert_eq!(before, failed + 1, "the probing connection counted once");
     let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9; 32]);
     let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(pair.public, "ssh:"));
     keys.0.lock().insert(sk.fingerprint(HashAlg::Sha256).to_string(), "usr_ada".into());
@@ -14645,7 +14775,8 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
         let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| *keys.1.lock() >= before + 2).await;
+    ended(&w.apps).await;
     assert_eq!(*keys.1.lock(), before + 2, "the two untouched signatures counted as failed sign-ins");
 
     // A key removed from her account mid-connection: the next session is refused and the
@@ -14668,9 +14799,10 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     // closed while its command runs hangs it up.
     let (h, _) = connect(ada.clone(), slug.clone()).await;
     let ch = h.channel_open_session().await.unwrap();
+    let started = sleeps();
     ch.exec(true, "sleep 300").await.unwrap();
     let (mut rx, tx) = ch.split();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| sleeps() > started).await;
     tx.signal(russh::Sig::INT).await.unwrap();
     let mut code = None;
     while let Some(m) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await.expect("the session went quiet") {
@@ -14683,8 +14815,9 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     assert_eq!(code, Some(130));
     let hups = || w.fake.signals.lock().iter().filter(|(_, s)| *s == apps_control::runtime::ExecSignal::Hup).count();
     let ch = h.channel_open_session().await.unwrap();
+    let started = sleeps();
     ch.exec(true, "sleep 300").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| sleeps() > started).await;
     let before = hups();
     ch.close().await.unwrap();
     for _ in 0..100 {
@@ -14697,12 +14830,13 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
 
     // Her sessions take at most 4 of the environment's 8 shell places.
     let mut held = Vec::new();
+    let started = sleeps();
     for _ in 0..4 {
         let ch = h.channel_open_session().await.unwrap();
         ch.exec(true, "sleep 300").await.unwrap();
         held.push(ch);
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| sleeps() >= started + 4).await;
     let (_, err, code) = run(&h, "echo a fifth", None).await;
     assert!(code == Some(1) && err.contains("you have 4 sessions open"), "{err}");
     for ch in held {
@@ -14713,9 +14847,10 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     // her connections end at once. One she opens after it works (the gate let her in as she is
     // now), and ends when another node records a cut-off and this one reads it.
     let ch = h.channel_open_session().await.unwrap();
+    let started = sleeps();
     ch.exec(true, "sleep 300").await.unwrap();
     let (mut rx, _tx) = ch.split();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| sleeps() > started).await;
     assert!(w.apps.cut_off("usr_ada").await.unwrap() >= 2, "her connection and her command");
     while let Some(m) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await.expect("her command ran on") {
         if matches!(m, ChannelMsg::Close) {

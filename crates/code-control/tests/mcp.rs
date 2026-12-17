@@ -723,6 +723,8 @@ async fn tools_map_onto_their_routes() {
     same(c.tool("list_repos", json!({ "owner": "acme" })).await, a.ok("GET", "/v1/code/repos?owner=acme", None).await);
     same(c.tool("list_changes", json!({ "repo": repo })).await, a.ok("GET", &format!("{p}/changes"), None).await);
     same(c.tool("list_changes", json!({ "repo": repo, "state": "closed" })).await, a.ok("GET", &format!("{p}/changes?state=closed"), None).await);
+    let filtered = json!({ "repo": repo, "draft": false, "label": "feat", "review_requested": "ana", "author": "ana" });
+    same(c.tool("list_changes", filtered).await, a.ok("GET", &format!("{p}/changes?draft=false&label=feat&review_requested=ana&author=ana"), None).await);
     same(c.tool("list_work", json!({ "repo": repo, "state": "done", "label": "feat" })).await, a.ok("GET", &format!("{p}/work?state=done&label=feat"), None).await);
     assert!(c.tool("list_work", json!({ "repo": repo, "label": "nope" })).await["items"].as_array().unwrap().is_empty());
     same(c.tool("queue_status", json!({ "repo": repo })).await, a.ok("GET", &format!("{p}/queue"), None).await);

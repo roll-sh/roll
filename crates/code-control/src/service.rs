@@ -905,14 +905,48 @@ impl Code {
     /// Where a change's head left the default branch: its merge base, so a branch with several
     /// commits (or a revision stacked on the last one, like an applied suggestion) keeps the base
     /// it diverged from instead of its previous head. With no common history (or a head already
-    /// on the default branch), the head's first parent.
-    fn base_of(&self, r: &RepoRow, cs: &ChangesetId) -> Result<String> {
+    /// on the default branch), the head's first parent. A change `into` another branch (a host's
+    /// merge request there, [`Change::base_branch`]) left that branch instead, as roll has it:
+    /// a stack's upper change is its own commits, not the ones under it. A branch roll doesn't
+    /// have (its push not ingested yet) counts as the default branch until the merge request is
+    /// read again ([`Code::follow_base`]).
+    fn base_of(&self, r: &RepoRow, cs: &ChangesetId, into: Option<&str>) -> Result<String> {
         let m = self.store.meta(&r.id, cs)?.ok_or_else(|| Error::NotFound(format!("changeset {cs:?}")))?;
         let parent = m.cs.parents.first().map(cs_id).unwrap_or_default();
-        Ok(match self.merge_base(r, cs)? {
+        // Always a branch: a host's branch named `refs/…` never reads one of roll's own refs.
+        let left = match into.map(|b| self.store.get_ref(&r.id, &format!("refs/heads/{b}"))).transpose()?.flatten() {
+            Some(tip) => self.merge_base_with(r, &tip, cs)?.id(),
+            None => self.merge_base(r, cs)?,
+        };
+        Ok(match left {
             Some(mb) if mb != *cs => cs_id(&mb),
             _ => parent,
         })
+    }
+
+    /// A change follows its host's merge request to the branch it's into now (`None`: the
+    /// default branch): the same change, its base where its head left that branch, a line on
+    /// its timeline when the branch changed. One that was waiting in the merge queue leaves it
+    /// when it's no longer into the default branch (roll lands there only). Whether anything
+    /// changed. One into the default branch that stays there is left as it is (its base moves
+    /// with its pushes only, as it always did); one into another branch has its base read again,
+    /// so a base branch roll didn't have when the change was made counts once it does. `said`:
+    /// whether a move goes on its timeline (not when a merge request adopts the change a pushed
+    /// branch made, which was never said to be into anything).
+    pub(crate) fn follow_base(&self, r: &RepoRow, c: &Change, into: Option<&str>, said: bool) -> Result<bool> {
+        if c.base_branch.as_deref() == into && (into.is_none() || matches!(c.state, ChangeState::Landed | ChangeState::Closed)) {
+            return Ok(false);
+        }
+        let head = self.store.resolve_or_404(&r.id, &c.head)?;
+        let base = self.base_of(r, &head, into)?;
+        if !self.db.set_change_base(&c.id, into, &base, said.then_some(r.default_branch.as_str()))? {
+            return Ok(false);
+        }
+        if into.is_some() && c.state == ChangeState::Queued {
+            self.queued_change_moved(r, c, false)?;
+            self.db.set_change_state(&c.id, ChangeState::Open, None, None)?;
+        }
+        Ok(true)
     }
 
     pub async fn create_change(&self, r: &RepoRow, caller: &Caller, input: &Value, branch: Option<&str>) -> Result<Change> {
@@ -922,21 +956,13 @@ impl Code {
     /// [`create_change`](Self::create_change), for a change that may come from someone without
     /// write access (`trusted: false`, a pull request from a fork).
     pub async fn create_change_as(&self, r: &RepoRow, caller: &Caller, input: &Value, branch: Option<&str>, trusted: bool) -> Result<Change> {
-        self.create_change_with(r, caller, input, branch, trusted, true).await
+        self.create_change_with(r, caller, input, branch, Made { trusted, ..Made::default() }).await
     }
 
-    /// [`create_change_as`](Self::create_change_as); with `start_work` false, a linked work item
-    /// keeps its state instead of moving to `review` (roll's suggested reverts: the item stays open
-    /// for an agent, and never flickers through `review` on the way).
-    pub(crate) async fn create_change_with(
-        &self,
-        r: &RepoRow,
-        caller: &Caller,
-        input: &Value,
-        branch: Option<&str>,
-        trusted: bool,
-        start_work: bool,
-    ) -> Result<Change> {
+    /// [`create_change_as`](Self::create_change_as) with how it's made besides what its input
+    /// says ([`Made`]).
+    pub(crate) async fn create_change_with(&self, r: &RepoRow, caller: &Caller, input: &Value, branch: Option<&str>, made: Made<'_>) -> Result<Change> {
+        let Made { trusted, start_work, into } = made;
         Code::refuse_lead_code(caller)?;
         let w: WriteFiles = serde_json::from_value(input.clone()).map_err(|e| Error::Invalid(e.to_string()))?;
         let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim);
@@ -959,7 +985,7 @@ impl Code {
             .or_else(|| caller.identity())
             .unwrap_or_else(|| "anonymous".into());
         let id = new_id("chg");
-        let base = self.base_of(r, &cs)?;
+        let base = self.base_of(r, &cs, into)?;
         let draft = match input.get("draft") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(b)) => *b,
@@ -980,6 +1006,7 @@ impl Code {
                 head: &cs_id(&cs),
                 work_item: work.as_ref().map(|w| w.id.as_str()),
                 branch,
+                base_branch: into,
                 trusted,
                 draft,
                 opened_by: crate::inbox::person(self, caller)?.as_deref(),
@@ -1024,7 +1051,7 @@ impl Code {
             self.db.mark_outside(&r.id, &[cs_id(&cs)])?;
         }
         let by = credit.cloned().or_else(|| self.credit(caller)).map(|c| c.stored());
-        if !self.db.revise_change_from(&c.id, from_head.then_some(c.head.as_str()), &self.base_of(r, &cs)?, &cs_id(&cs), by.as_deref())? {
+        if !self.db.revise_change_from(&c.id, from_head.then_some(c.head.as_str()), &self.base_of(r, &cs, c.base_branch.as_deref())?, &cs_id(&cs), by.as_deref())? {
             return Err(Error::Conflict("it moved meanwhile (a push): update it again".into()));
         }
         // A queued change stays queued, but whatever batch it was in tested the old head.
@@ -1147,9 +1174,13 @@ impl Code {
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None, by)?;
         self.db.add_change_events(&c.id, &[("closed", json!({}))], by)?;
         // Closing turns auto-land off (as GitHub's auto-merge): a reopen waits for a person again.
-        if c.auto_land_by.is_some() {
+        if let Some(on_by) = &c.auto_land_by {
             self.db.set_auto_land(&c.id, None)?;
             self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": "closed" }))], None)?;
+            // Someone else closed it: the person waiting on it hears.
+            if by != Some(on_by.as_str()) {
+                self.db.write(|db| crate::inbox::auto_land(db, on_by, &c.id, &c.repo_id))?;
+            }
         }
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
@@ -1212,14 +1243,14 @@ impl Code {
         }
         let rebased = match self.store.rebase_onto(&r.id, &head, &base, &main, &self.signature(caller, None)).await {
             Ok(Ok(cs)) => cs,
-            Ok(Err(paths)) => {
+            Ok(Err(code_store::RebaseStop::Conflict(paths))) => {
                 let shown: Vec<&str> = paths.iter().take(20).map(String::as_str).collect();
                 let more = if paths.len() > shown.len() { format!(" and {} more", paths.len() - shown.len()) } else { String::new() };
                 return Err(Error::Conflict(format!("{} and it both changed {}{more}: rebase on a machine", r.default_branch, shown.join(", "))));
             }
-            // What it can't replay here (a merge in it, a chain past the cap) is said; anything
-            // else (storage) is the server's.
-            Err(e) if e.to_string().contains("update it on a machine") || e.to_string().contains("changesets to replay") => return Err(Error::Unprocessable(e.to_string())),
+            // What it can't replay here is said; anything else (storage) is the server's.
+            Ok(Err(code_store::RebaseStop::Merge(id))) => return Err(Error::Unprocessable(format!("{id} is a merge: update it on a machine"))),
+            Ok(Err(code_store::RebaseStop::TooLong)) => return Err(Error::Unprocessable(format!("more than {} changesets to replay: update it on a machine", code_store::REBASE_MAX))),
             Err(e) => return Err(Error::Internal(e)),
         };
         // The revision first: a crash before the branch moves leaves the change rebased and its
@@ -1246,6 +1277,11 @@ impl Code {
             ChangeState::Landed => return Err(Error::Conflict(format!("change {} already landed", c.number))),
             ChangeState::Closed => return Err(Error::Conflict(format!("change {} is closed", c.number))),
             _ => {}
+        }
+        // Into another branch than the default one: its host's to merge. No bypass lands it on
+        // the default branch, which it was never for.
+        if let Some(b) = c.into_blocker(r) {
+            return Err(Error::Blocked(vec![b]));
         }
         if r.land_policy == LandPolicy::Queue && !bypass {
             return self.enqueue(r, c, lane, caller).await;
@@ -1748,4 +1784,25 @@ fn meta_events(was: &Change, now: &Change) -> Vec<(&'static str, Value)> {
         out.push(("unlabeled", json!({ "label": l })));
     }
     out
+}
+
+/// How a change is made, besides what its input says ([`Code::create_change_with`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Made<'a> {
+    /// `false`: it may come from someone without write access (a pull request from a fork).
+    pub trusted: bool,
+    /// `false`: a linked work item keeps its state instead of moving to `review` (roll's
+    /// suggested reverts: the item stays open for an agent, and never flickers through `review`
+    /// on the way).
+    pub start_work: bool,
+    /// The branch a host's merge request is into, when that isn't the default one
+    /// ([`Change::base_branch`]): only a host's merge request is, never a change made in roll
+    /// (no API body says it).
+    pub into: Option<&'a str>,
+}
+
+impl Default for Made<'_> {
+    fn default() -> Self {
+        Made { trusted: true, start_work: true, into: None }
+    }
 }

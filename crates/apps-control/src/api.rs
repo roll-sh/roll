@@ -714,7 +714,7 @@ async fn patch_service(State(apps): S, Path(id): Path<String>, ext: Extensions, 
     let b = body(&b)?;
     crate::mcp_env::may_make(&ext, b["name"].as_str().unwrap_or_default())?;
     let reveals = |on: &roll_auth::scope::Resource| may(&ext, on, roll_auth::scope::Action::Reveal);
-    let gate = crate::ProductionCode { fresh: need_fresh(&ext, "changing the code production runs"), reveals: &reveals, who: asker(&ext) };
+    let gate = crate::ProductionCode { what: "changing the code production runs", fresh: need_fresh(&ext, "changing the code production runs"), reveals: &reveals, who: asker(&ext) };
     let s = apps.patch_service(&id, b, actor(&ext), gate).await?;
     apps.settings_changed();
     ok(s)
@@ -1506,8 +1506,10 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
             Some(img) => !matches!(apps.service(&id).await?.source, crate::model::Source::Image { image } if image == img),
             None => false,
         };
-    if outside {
-        need_fresh_on(&ext, &env, "deploying code from outside the service's source into production")?;
+    // On production that's choosing the code it runs (review 32, finding 1).
+    if outside && env == crate::model::PRODUCTION {
+        check_production_code(&apps, &ext, &id, "deploying code from outside the service's source into production").await?;
+    } else if outside {
         apps.check_secret_reveal_if_there(&id, &env, asker(&ext)).await?;
     }
     // On production, another revision than the head of its branch (any other branch, tag or
@@ -2035,7 +2037,7 @@ fn need_fresh(ext: &Extensions, what: &str) -> Result<(), Error> {
 async fn check_production_code(apps: &Arc<Apps>, ext: &Extensions, id: &str, what: &str) -> Result<(), Error> {
     let project = apps.service(id).await?.project;
     let reveals = |on: &roll_auth::scope::Resource| may(ext, on, roll_auth::scope::Action::Reveal);
-    apps.check_production_code(&project, id, crate::ProductionCode { fresh: need_fresh(ext, what), reveals: &reveals, who: asker(ext) }).await
+    apps.check_production_code(&project, id, crate::ProductionCode { what, fresh: need_fresh(ext, what), reveals: &reveals, who: asker(ext) }).await
 }
 
 /// [`need_fresh`] where `env` is production: whatever reads its values or opens a way into it (a
@@ -2050,8 +2052,8 @@ fn need_fresh_on(ext: &Extensions, env: &str, what: &str) -> Result<(), Error> {
 /// answered): fewer approvals, a freeze lifted or changed, its visitors' access changed at all (a
 /// new token, password, sign-in or bypass secret is a new way in; `null` none), its address
 /// allowlist widened or its firewall changed but for deny rules added, deploys no longer waiting
-/// for CI, egress opened, or its visitors mirrored or split to another environment (set, moved, or
-/// a larger share). A stale session does none of these on production. (`untrusted` is a
+/// for CI, egress opened, or its visitors mirrored to another environment (set, moved, or a larger
+/// share; a split is [`chooses_production_code`]'s). A stale session does none of these on production. (`untrusted` is a
 /// `pv-` environment's and the operator's only, so never production's.)
 fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
@@ -2099,9 +2101,6 @@ fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     if widened("mirror") {
         return Some("mirroring production's visitors to another environment");
     }
-    if widened("split") {
-        return Some("splitting production's visitors to another environment");
-    }
     let closed = |v: Option<&Value>| v.and_then(|e| e.get("mode")).and_then(Value::as_str) == Some("roll");
     if put.get("egress").is_some() && closed(before.get("egress")) && !closed(put.get("egress")) {
         return Some("opening production's egress");
@@ -2109,20 +2108,43 @@ fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
     None
 }
 
-/// What in a `PUT` of production chooses the code it runs, or its visitors' browsers run (review
-/// 31, findings 2 and 3), from what it was (`before`, as answered): the branch it follows changed
-/// (its head is what a plain deploy builds), or a snippet added or changed (HTML in every page it
-/// answers; removing one isn't asked). Each asks what changing its code asks.
+/// What in a `PUT` of production chooses the code it runs, or the code that answers its visitors
+/// (reviews 31 and 32), from what it was (`before`, as answered): the branch it follows changed
+/// (its head is what a plain deploy builds), or the tags it deploys; a snippet or a route added or
+/// changed (HTML in every page it answers; another service answering its paths, cookies and all);
+/// its own error or maintenance page set or changed; or its visitors split to another environment
+/// (set, moved, or a larger share). Removing one isn't asked. Each asks what changing its code
+/// asks.
 fn chooses_production_code(put: &Value, before: &Value) -> Option<&'static str> {
-    if let Some(b) = put.get("branch")
-        && b != before.get("branch").unwrap_or(&Value::Null)
-    {
+    let changed = |k: &str| put.get(k).is_some_and(|p| p != before.get(k).unwrap_or(&Value::Null));
+    if changed("branch") {
         return Some("changing the branch production follows");
     }
-    if let Some(s) = put.get("snippets") {
-        let old = before.get("snippets").and_then(Value::as_array).cloned().unwrap_or_default();
-        if s.as_array().is_some_and(|new| new.iter().any(|n| !old.contains(n))) {
-            return Some("changing production's snippets");
+    if changed("deploy_tags") && put.get("deploy_tags").is_some_and(|t| !t.is_null()) {
+        return Some("changing the tags production deploys");
+    }
+    // A list's entries that weren't there.
+    let added = |k: &str| {
+        let old = before.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+        put.get(k).and_then(Value::as_array).is_some_and(|new| new.iter().any(|n| !old.contains(n)))
+    };
+    if added("snippets") {
+        return Some("changing production's snippets");
+    }
+    if added("routes") {
+        return Some("sending production's paths to another service");
+    }
+    if let Some(p) = put.get("pages") {
+        let page = |v: Option<&Value>, k: &str| v.and_then(|v| v.get(k)).filter(|h| !h.is_null()).cloned();
+        if ["error", "maintenance"].iter().any(|k| page(Some(p), k).is_some_and(|h| page(before.get("pages"), k) != Some(h))) {
+            return Some("changing production's own pages");
+        }
+    }
+    let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
+    if let Some(p) = put.get("split").filter(|p| !p.is_null()) {
+        let old = before.get("split").filter(|o| !o.is_null());
+        if old.is_none_or(|o| o["environment"] != p["environment"] || n(p.get("percent")) > n(o.get("percent"))) {
+            return Some("splitting production's visitors to another environment");
         }
     }
     None
@@ -2219,6 +2241,14 @@ async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, Stri
     };
     // Production's data, wherever it goes (another environment, or back over production's own).
     need_fresh_on(&ext, from.as_deref().unwrap_or(&env), "restoring production's backup")?;
+    // Another environment's data over production's is choosing what it runs, for an app that runs
+    // files from its volume (review 32, finding 5): never a preview's or an untrusted one's.
+    if env == crate::model::PRODUCTION
+        && let Some(f) = from.as_deref().filter(|f| *f != env)
+    {
+        apps.check_promote_source(&id, f).await?;
+        check_production_code(&apps, &ext, &id, "restoring another environment's volume into production").await?;
+    }
     let b = apps.restore_volume(&id, &env, &bid, from.as_deref()).await?;
     apps.audit("volume.restored", &id, &env, actor(&ext), json!({ "backup": b.id, "from": from })).await;
     ok(b)
@@ -3061,10 +3091,14 @@ async fn jobs(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
 }
 
 /// A job runs a command of the caller's choosing with every value of the environment: asked as
-/// an exec is (a fresh session on production, roll secrets' reveal rule).
+/// an exec is (roll secrets' reveal rule), and on production as changing its code is (review 32,
+/// finding 1: a fresh session and `reveal` there too).
 async fn start_job(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
-    need_fresh_on(&ext, &env, "running a job in production")?;
-    apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
+    if env == crate::model::PRODUCTION {
+        check_production_code(&apps, &ext, &id, "running a job in production").await?;
+    } else {
+        apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
+    }
     let job = apps.start_job(&id, &env, body(&b)?).await?;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
@@ -3217,7 +3251,12 @@ async fn sandboxes(State(apps): S, Path((id, env)): Path<(String, String)>) -> R
 async fn create_sandbox(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     need_fresh_on(&ext, &env, "a sandbox of production")?;
     apps.environment(&id, &env).await?;
-    let sb = apps.create_sandbox(&id, &env, body(&b)?).await?;
+    let b = body(&b)?;
+    // With the environment's values it shows them all, as a shell does (review 32, finding 2).
+    if b.get("variables") == Some(&Value::Bool(true)) {
+        apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
+    }
+    let sb = apps.create_sandbox(&id, &env, b).await?;
     apps.audit("sandbox.created", &id, &env, actor(&ext), json!({ "sandbox": sb.id, "image": sb.image, "variables": sb.variables, "network": sb.network })).await;
     Ok((StatusCode::CREATED, Json(sb)).into_response())
 }

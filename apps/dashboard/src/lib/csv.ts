@@ -17,7 +17,7 @@ export interface Table {
 /** The file as a table, or null when it isn't one: a quote opened and never closed (the rest of
  *  the file would be one cell), so it's read as text. */
 export function parseTable(text: string, path: string): Table | null {
-  const sep = /\.tsv$/i.test(path) ? "\t" : ",";
+  const sep = /\.tsv$/i.test(path) ? "\t" : separator(text);
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
@@ -52,4 +52,21 @@ export function parseTable(text: string, path: string): Table | null {
   if (quoted) return null;
   if (cell !== "" || row.length) endRow();
   return { rows, truncated };
+}
+
+/**
+ * A `.csv`'s separator: a comma, or a semicolon where its first line has more of them outside
+ * quotes (the CSV a spreadsheet writes where a comma is the decimal point).
+ */
+function separator(text: string): "," | ";" {
+  let [commas, semis, quoted] = [0, 0, false];
+  for (let i = 0; i < Math.min(text.length, 65536); i++) {
+    const c = text[i];
+    if (c === '"') quoted = !quoted;
+    else if (quoted) continue;
+    else if (c === "\n" || c === "\r") break;
+    else if (c === ",") commas++;
+    else if (c === ";") semis++;
+  }
+  return semis > commas ? ";" : ",";
 }

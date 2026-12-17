@@ -684,7 +684,7 @@ function Devices({ ca, total, onChange }: { ca: Ca; total: number; onChange: () 
     if (parsed.length === 0) return setError("Paste one identifier a line");
     setBusy(true);
     api.addAcmeDevices(ca.id, parsed).then(
-      (r) => (setBusy(false), setPasting(false), setText(""), showNotice({ text: `${r.added} added, ${r.updated} updated: ${r.total} on the inventory` }), reload()),
+      (r) => (setBusy(false), setPasting(false), setText(""), showNotice({ text: `${r.added} added, ${r.updated} updated: ${r.total} on the inventory${r.revoked ? `; ${r.revoked} certificate${r.revoked === 1 ? "" : "s"} revoked` : ""}` }), reload()),
       (e) => (setBusy(false), setError(errorText(e))),
     );
   };

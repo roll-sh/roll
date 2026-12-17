@@ -388,6 +388,11 @@ pub struct ChangeInfo {
     pub title: String,
     /// The git branch it was pushed as.
     pub branch: Option<String>,
+    /// The branch its host's merge request is into, when that isn't its repo's default branch
+    /// (roll code's `base_branch`: a stack's lower branch, a release branch). Its preview compares
+    /// with that branch's preview when the project has one (docs/previews.md, "Pull requests into
+    /// another branch").
+    pub base_branch: Option<String>,
     pub head: String,
     pub open: bool,
     /// In roll code's merge queue, waiting to land (`queued`).
@@ -810,6 +815,12 @@ pub trait Source: Send + Sync {
     }
     /// Where `head` of `repo` left the default branch (`None`: not known).
     async fn merge_base(&self, _repo: &str, _head: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// Where `head` of `repo` left `branch` (`None`: not known, the branch's no longer there): a
+    /// change into another branch than the default one is compared with that branch's preview
+    /// where it left it.
+    async fn merge_base_on(&self, _repo: &str, _head: &str, _branch: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
     /// `repo`'s default branch (`None`: not known).
@@ -1479,15 +1490,21 @@ pub struct Can {
     /// The same for a command roll runs for it (`seed`, `release`, `teardown`): always roll's
     /// own runtime, whatever runs its services.
     pub closed_jobs: bool,
-    /// A browser beside a running service: screenshots (and so a visual review), flows, an
-    /// agent's `try` and notes' crops.
+    /// roll's browser for a running service: screenshots (and so a visual review), the pages'
+    /// checks and the notes' crops.
     pub browser: bool,
+    /// That browser inside the service's own network (roll's runtime on this host), so also
+    /// what a visitor's way in doesn't give: the project's flows (replayed on a copy that's shut
+    /// in), an agent's `try` (answered within its minute), the other browsers' runs and
+    /// Storybook's stories. False where the browser is a task of its own
+    /// ([`code_preview::Browser::Apart`]: docs/previews.md, "Checks on the fleet").
+    pub browser_beside: bool,
 }
 
 impl Can {
     /// What roll's own runtime keeps, on isolation `runtime`.
     pub fn of(runtime: &str, can: code_preview::Can) -> Can {
-        Can { runtime: runtime.to_string(), closed_egress: can.closed_egress, closed_jobs: can.closed_egress, browser: can.browser }
+        Can { runtime: runtime.to_string(), closed_egress: can.closed_egress, closed_jobs: can.closed_egress, browser: can.browser.any(), browser_beside: can.browser == code_preview::Browser::Beside }
     }
 }
 

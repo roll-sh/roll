@@ -31,6 +31,7 @@ const icons = {
   closed: GitPullRequestClosed,
   failed: CircleX,
   subscribed: GitPullRequestClosed,
+  auto_land: GitMerge,
 } satisfies Record<InboxItem["reason"], LucideIcon>;
 
 function why({ actor, reason, subject }: InboxItem) {
@@ -38,6 +39,7 @@ function why({ actor, reason, subject }: InboxItem) {
   if (reason === "closed") return "Your pull request was closed";
   if (reason === "failed") return "A check failed";
   if (reason === "subscribed") return subject.state === "landed" ? "A pull request you follow landed" : "A pull request you follow was closed";
+  if (reason === "auto_land") return subject.state === "landed" ? "Auto-land landed it" : "Auto-land turned off (its timeline says why)";
   const action = {
     mention: "mentioned you",
     assigned: "assigned it to you",

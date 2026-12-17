@@ -419,12 +419,29 @@ impl Code {
     }
 
     pub fn refs_view(&self, r: &RepoRow) -> Result<Vec<Value>> {
-        Ok(self
-            .store
-            .refs(&r.id)?
-            .into_iter()
-            .map(|i| json!({ "name": short_ref(&i.name), "changeset": cs_id(&i.changeset), "git": i.commit.hex() }))
-            .collect())
+        Ok(self.store.refs(&r.id)?.into_iter().map(|i| ref_json(&i)).collect())
+    }
+
+    /// Only the refs at `at` (`cs_…` ids; ones that aren't one match nothing) or with a name
+    /// `within` a path starts with at a slash, looked up rather than read whole.
+    pub fn refs_view_matching(&self, r: &RepoRow, at: &[&str], within: Option<&str>) -> Result<Vec<Value>> {
+        let ids: Vec<ChangesetId> = at.iter().filter_map(|a| parse_cs_id(a)).collect();
+        let named: Vec<String> = within
+            .map(|w| {
+                let segs: Vec<&str> = w.split('/').filter(|s| !s.is_empty()).take(256).collect();
+                (1..=segs.len()).flat_map(|k| {
+                    let p = segs[..k].join("/");
+                    [format!("refs/heads/{p}"), format!("refs/tags/{p}")]
+                }).collect()
+            })
+            .unwrap_or_default();
+        // Both asked: the refs at those changesets that are named so (each narrows the other).
+        let found = match (at.is_empty(), within.is_none()) {
+            (false, false) => self.store.refs_matching(&r.id, &ids, &[])?.into_iter().filter(|i| named.contains(&i.name)).collect(),
+            (false, true) => self.store.refs_matching(&r.id, &ids, &[])?,
+            _ => self.store.refs_matching(&r.id, &[], &named)?,
+        };
+        Ok(found.iter().map(ref_json).collect())
     }
 
     pub async fn tree_view(&self, r: &RepoRow, rev: &str, path: &str, fold: bool) -> Result<Value> {
@@ -990,6 +1007,20 @@ impl Code {
             "files_truncated": total > MAX_COMPARE_FILES,
         }))
     }
+}
+
+fn ref_json(i: &code_store::RefInfo) -> Value {
+    json!({ "name": short_ref(&i.name), "changeset": cs_id(&i.changeset), "git": i.commit.hex() })
+}
+
+/// A full `cs_…` id (64 hex) as the changeset it names; anything else is none.
+fn parse_cs_id(id: &str) -> Option<ChangesetId> {
+    let hex = id.strip_prefix("cs_")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..32).map(|k| u8::from_str_radix(hex.get(2 * k..2 * k + 2)?, 16).ok()).collect();
+    ChangesetId::from_bytes(&bytes?)
 }
 
 /// Renames with edits a page of a file's history follows at most (it goes on from its cursor).

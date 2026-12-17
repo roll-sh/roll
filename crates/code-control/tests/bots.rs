@@ -4121,6 +4121,9 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     }
     assert_eq!(landed["state"], "landed", "{landed}");
     assert_eq!(landed["ended_by"], "ana", "{landed}");
+    // She hears it landed (her inbox), though nobody's told of what they did themselves.
+    let inbox = w.as_person("ana", "GET", "/v1/code/inbox?reason=auto_land", None).await.1;
+    assert_eq!(inbox.as_array().map(Vec::len), Some(1), "{inbox}");
     let events = w.a.req("GET", &format!("/v1/code/changes/{change}/events"), None, A).await.1;
     assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "auto_land" && e["data"]["on"] == true && e["by"] == "ana"), "{events}");
     // Off again: no auto-land, a line on the timeline.

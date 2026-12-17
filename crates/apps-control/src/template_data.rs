@@ -58,13 +58,15 @@ pub(crate) fn name_ok(n: &str) -> bool {
     !n.is_empty() && n.len() <= MAX_NAME && !n.chars().any(|c| c.is_control())
 }
 
-/// `POST …/template/query`'s body: a query, or a saved one's id ([`crate::template_saved`]), on
-/// `source` (the template database by default, or `pg:<ref>`: [`crate::data_source`]).
+/// `POST …/template/query`'s body: a query, a saved one's id ([`crate::template_saved`]) or a
+/// table to browse ([`crate::template_browse`]), on `source` (the template database by default,
+/// or `pg:<ref>`: [`crate::data_source`]).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryAsk {
     pub query: Option<String>,
     pub saved: Option<String>,
+    pub browse: Option<crate::template_browse::Browse>,
     pub source: Option<String>,
     pub limit: Option<usize>,
     /// A download: the answer as a CSV or JSON file (api.rs), streamed up to
@@ -162,7 +164,7 @@ const d = db.getSiblingDB(q.database || e.MONGO_INITDB_DATABASE || \"app\");
 let c;
 if (q.find !== undefined) {
   c = d.getCollection(q.find).find(q.filter || {}, q.projection || {}).maxTimeMS(15000);
-  if (q.sort) c = c.sort(q.sort);
+  if (q.sort) c = c.sort(Array.isArray(q.sort) ? new Map(q.sort) : q.sort);
   if (q.skip) c = c.skip(q.skip);
   c = c.limit(Math.min(q.limit || n, n));
 } else {
@@ -301,24 +303,23 @@ impl Apps {
     /// answered or failed (`failed`), never with the query or the server's words (they can echo
     /// it); one refused before it runs isn't.
     /// A run of `person`'s (none: a token of no one's) is kept in their history
-    /// ([`crate::template_history`]), failed or not. A linked Postgres' runs as `who`
-    /// ([`crate::data_source`]).
+    /// ([`crate::template_history`]), failed or not; a browse isn't (audited with `browse`). A
+    /// linked Postgres' runs as `who` ([`crate::data_source`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>, person: Option<String>, who: Option<Acting>) -> Result<Answer> {
         let limit = ask.limit.unwrap_or(DEFAULT_ROWS);
-        let (query, saved, source) = self.asked(service, env, ask).await?;
+        if !(1..=MAX_ROWS).contains(&limit) {
+            return Err(Error::BadRequest(format!("limit is 1–{MAX_ROWS}")));
+        }
+        let (query, saved, source, browsed) = self.asked(service, env, ask, limit, who.as_ref()).await?;
+        let more = audit_more(&saved, browsed);
         let began = Instant::now();
         let ran = match &source {
-            Source::Template => self.run_query(service, env, &query, limit, actor, &saved_audit(&saved)).await,
-            Source::Pg(r) => {
-                if !(1..=MAX_ROWS).contains(&limit) {
-                    return Err(Error::BadRequest(format!("limit is 1–{MAX_ROWS}")));
-                }
-                self.pg_query(service, env, r, &query, limit, MAX_BYTES, &pg_asker(who)?, actor, &saved_audit(&saved)).await
-            }
+            Source::Template => self.run_query(service, env, &query, limit, actor, &more).await,
+            Source::Pg(r) => self.pg_query(service, env, r, &query, limit, MAX_BYTES, &pg_asker(who)?, actor, &more).await,
         };
-        // Not for an environment (or a link) that isn't there, or a caller it refused.
-        if let Some(p) = person.filter(|_| !matches!(ran, Err(Error::NotFound(_) | Error::Forbidden(_)))) {
+        // Not for an environment (or a link) that isn't there, or a caller it refused, nor a browse.
+        if let Some(p) = person.filter(|_| !browsed && !matches!(ran, Err(Error::NotFound(_) | Error::Forbidden(_)))) {
             self.keep_query_run(service, env, &source, &p, &query, ran.as_ref().ok().map(|a| a.rows.len()), began.elapsed()).await;
         }
         let a = ran?;
@@ -334,10 +335,14 @@ impl Apps {
     pub async fn template_download(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>, who: Option<Acting>) -> Result<crate::template_stream::Download> {
         use crate::template_stream::{HEAD, STREAM_ROWS};
         let limit = ask.limit.unwrap_or(STREAM_ROWS);
-        let (query, saved, source) = self.asked(service, env, ask).await?;
+        if !(1..=STREAM_ROWS).contains(&limit) {
+            return Err(Error::BadRequest(format!("limit is 1–{STREAM_ROWS} for a download")));
+        }
+        let (query, saved, source, browsed) = self.asked(service, env, ask, limit, who.as_ref()).await?;
+        let more = audit_more(&saved, browsed);
         let d = match &source {
-            Source::Template => self.stream_query(service, env, &query, limit, HEAD, actor, saved_audit(&saved), Box::new(())).await?,
-            Source::Pg(r) => self.pg_download(service, env, r, &query, limit, &pg_asker(who)?, actor, saved_audit(&saved)).await?,
+            Source::Template => self.stream_query(service, env, &query, limit, HEAD, actor, more, Box::new(())).await?,
+            Source::Pg(r) => self.pg_download(service, env, r, &query, limit, &pg_asker(who)?, actor, more).await?,
         };
         if let Some(saved) = &saved {
             // Streamed past its head: too big to stand for its links' results.
@@ -350,23 +355,26 @@ impl Apps {
         Ok(d)
     }
 
-    /// What a run asked for runs: its query on its `source`, or its saved query (its text, id,
-    /// version and source; a `source` beside it must be its own). Running a saved query here is its
-    /// links' refresh ([`Apps::refreshed`]).
-    async fn asked(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk) -> Result<(String, Option<SavedQuery>, Source)> {
+    /// What a run asked for runs: its query on its `source`, its saved query (its text, id,
+    /// version and source; a `source` beside it must be its own), or the read a browse stands for
+    /// (at most `limit` rows: true last). Running a saved query here is its links' refresh
+    /// ([`Apps::refreshed`]).
+    async fn asked(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, limit: usize, who: Option<&Acting>) -> Result<(String, Option<SavedQuery>, Source, bool)> {
         let source = Source::parse(ask.source.as_deref())?;
-        match (ask.query, ask.saved) {
-            (Some(query), None) => Ok((query, None, source)),
-            (None, Some(id)) => {
+        match (ask.query, ask.saved, ask.browse) {
+            (Some(query), None, None) => Ok((query, None, source, false)),
+            // One more row than shown, so a cut says there are more.
+            (None, None, Some(b)) => Ok((self.browse_query(service, env, &source, &b, limit + 1, who).await?, None, source, true)),
+            (None, Some(id), None) => {
                 let (sid, e) = (service.to_string(), env.to_string());
                 let saved = self.db(move |s| s.saved_query(&sid, &e, &id)).await?;
                 let its = Source::parse(Some(&saved.source))?;
                 if ask.source.is_some() && its != source {
                     return Err(Error::BadRequest(format!("saved query {} runs on {}, not {}", saved.id, saved.source, source.key())));
                 }
-                Ok((saved.query.clone(), Some(saved), its))
+                Ok((saved.query.clone(), Some(saved), its, false))
             }
-            _ => Err(Error::BadRequest("query is the read to run, or saved a saved query's id: one of them".into())),
+            _ => Err(Error::BadRequest("query is the read to run, saved a saved query's id, or browse a table to read: one of them".into())),
         }
     }
 
@@ -425,7 +433,7 @@ impl Apps {
     }
 
     /// The service's template, or the 400 for one not made from a template.
-    async fn template_of(self: &Arc<Self>, service: &str) -> Result<Template> {
+    pub(crate) async fn template_of(self: &Arc<Self>, service: &str) -> Result<Template> {
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
         match svc.template.as_deref() {
@@ -469,6 +477,15 @@ impl Apps {
 /// Who a linked Postgres' read runs as: the caller, or the 403 for a caller roll can't run it as.
 pub(crate) fn pg_asker(who: Option<Acting>) -> Result<Acting> {
     who.ok_or_else(|| Error::Forbidden("a read on a linked roll Postgres runs as you, at your rights there: sign in, or use a token".into()))
+}
+
+/// A run's audit beside what it answered: a saved query's id and version, or `browse`.
+fn audit_more(saved: &Option<SavedQuery>, browsed: bool) -> Vec<(&'static str, Value)> {
+    let mut more = saved_audit(saved);
+    if browsed {
+        more.push(("browse", Value::Bool(true)));
+    }
+    more
 }
 
 /// A saved query's run's audit: its id and the version that ran.

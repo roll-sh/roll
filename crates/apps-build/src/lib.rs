@@ -63,6 +63,11 @@ pub use uses::{Datastore, uses};
 /// A plan's start when it serves files from `/site` (busybox httpd): a static site.
 pub const STATIC_START: &str = static_site::START;
 
+/// The BuildKit that builds the Dockerfiles roll writes, and every other build roll runs (roll
+/// apps' builders, roll previews' image builder): one pin by digest, so a bump moves both, and a
+/// tag moved under it never changes what builds a project's code (it runs privileged).
+pub const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c";
+
 /// The port a generated image listens on. The image sets `PORT` to it.
 pub const DEFAULT_PORT: u16 = 8080;
 

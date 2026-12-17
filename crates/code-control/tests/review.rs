@@ -522,8 +522,16 @@ async fn review_requests_and_pending_reviews() {
     let m = ok(&t.a, "GET", "/v1/code/review-requests", None, Some(&t.mallory), &[]).await;
     assert_eq!((m[0]["repo"].as_str(), m[0]["number"].as_i64(), count(m.clone())), (Some("acme/api"), w["number"].as_i64(), 1), "{m}");
     assert_eq!(count(ok(&t.a, "GET", "/v1/code/review-requests", None, Some(&t.acme), &[]).await), 0, "nobody asked acme");
+    // The repo's list narrows to the same (its search box's review-requested:@me, or a name).
+    let numbers = |v: serde_json::Value| v.as_array().unwrap().iter().map(|c| c["number"].as_i64().unwrap()).collect::<Vec<_>>();
+    let waiting = async |who: &str, token: &str| numbers(ok(&t.a, "GET", &format!("/v1/code/repos/acme/api/changes?review_requested={who}"), None, Some(token), &[]).await);
+    let wn = vec![w["number"].as_i64().unwrap()];
+    assert_eq!(waiting("@me", &t.mallory).await, wn);
+    assert_eq!(waiting("MALLORY", &t.acme).await, wn);
+    assert!(waiting("@me", &t.acme).await.is_empty());
     ok(&t.a, "POST", &format!("/v1/code/changes/{wid}/revise"), Some(json!({ "base": "main", "message": "w2", "files": { "src/w.rs": { "content": "w2\n" } } })), Some(ROOT), &[]).await;
     assert_eq!(count(ok(&t.a, "GET", "/v1/code/review-requests", None, Some(&t.mallory), &[]).await), 0, "asked about a head that's gone");
+    assert!(waiting("mallory", &t.acme).await.is_empty(), "asked about a head that's gone");
     ask().await;
     ok(&t.a, "PATCH", "/v1/code/repos/acme/api", Some(json!({ "visibility": "private" })), Some(ROOT), &[]).await;
     assert_eq!(count(ok(&t.a, "GET", "/v1/code/review-requests", None, Some(&t.mallory), &[]).await), 0, "a repo mallory no longer reads");
