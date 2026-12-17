@@ -685,7 +685,14 @@ pub struct Code {
     pub(crate) product_pressers: parking_lot::RwLock<std::collections::HashMap<String, chatops::product::ProductPresser>>,
     /// roll's accounts, for linking chat identities (rolld), once set.
     pub(crate) chat_accounts: std::sync::OnceLock<chatops::product::ChatAccounts>,
+    /// What deploys a repo where anyone reads it (rolld: roll apps), once set ([`DeploysFrom`]).
+    pub(crate) deploys_from: std::sync::OnceLock<DeploysFrom>,
 }
+
+/// Where a repo (`owner/name`) is deployed for anyone to read on each push, in words, when it is
+/// (rolld: roll apps' services following it with no access restriction). The flow guard counts a
+/// write to such a repo as sending data out ([`Code::sends_out`]).
+pub type DeploysFrom = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The databases a [`Code`] runs on: code-store's, code-control's, and the cluster's tables
 /// (code-control's database unless given).
@@ -770,6 +777,7 @@ impl Code {
             leak_handler: Default::default(),
             product_pressers: Default::default(),
             chat_accounts: Default::default(),
+            deploys_from: Default::default(),
             summaries: Default::default(),
             last_changes: Cache::new(4096),
             readmes: Cache::new(1024),

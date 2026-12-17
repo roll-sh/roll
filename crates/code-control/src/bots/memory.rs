@@ -213,7 +213,8 @@ async fn memory(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
 /// is `untrusted` too and one repo's (400 for `repo: null`: confirming it with `owner_wide` makes
 /// it owner-wide); only an admin in their session (or the operator's own token) writes a trusted
 /// or owner-wide one. Private when learned in a private repo or a members-only chat (the turn's),
-/// or when it names a private repo. 429 `memory_full` past [`MEMORY_ENTRIES`].
+/// when it names a private repo, or when its token read private data in the last hour (the flow
+/// guard's `private` mark, crate::mcp_flow::private_at_hand). 429 `memory_full` past [`MEMORY_ENTRIES`].
 async fn remember(
     State(code): S,
     caller: Caller,
@@ -281,6 +282,12 @@ async fn remember(
         }
         None => return Err(Error::Forbidden(format!("Only {}'s admins add to a bot's memory.", o.name))),
     };
+    // A token that read private data in the last hour (the flow guard's mark; a turn's token
+    // starts with what its prompt and the tokens that asked it held) adds a private note, which
+    // never loads in a public repo: else the note carries the data past the hour into every
+    // later turn there, unmarked.
+    let marked = crate::mcp_flow::private_at_hand();
+    let private = private || marked.is_some();
     let id = new_id("bmm");
     let actor = code.bot_actor(&caller);
     code.db.sql().write(|c| {
@@ -294,6 +301,9 @@ async fn remember(
             params![id, bot.id, repo.as_ref().map(|r| r.id.clone()), text, private as i64, source.to_string(), t, t, untrusted as i64],
         )?;
         let mut detail = json!({ "memory": id, "untrusted": untrusted });
+        if let Some(what) = &marked {
+            detail["private_mark"] = json!(what);
+        }
         if !by.is_null() {
             detail["by"] = by.clone();
         }

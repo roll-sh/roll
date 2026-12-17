@@ -97,7 +97,11 @@ A bot's turn token starts with marks (docs/mcp.md, "Flow guard", "Hand-offs carr
 `untrusted` when its turn's prompt holds an outsider's words, and the live marks of the token
 that asked it, messaged it, handed it work or made its routine. So a bot a stranger's issue
 summoned is held once it reads a private repo, and a marked token can't hand what it read to a
-fresh one.
+fresh one. Other products that start a turn in process (roll previews' Ask a bot and a note's
+work item) hand on the grant's marks the same way (`mcp_flow::with_marks`).
+
+A note `remember` adds with a token whose `private` mark is live (a person's, an agent's or a
+turn's) is stored private, so it never loads in a public repo's turns (docs/code/bots.md, §7.8).
 
 There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
 (`403 flow_guard`, with the same `flow` text). An agent can't change its own connection, so the
@@ -108,7 +112,9 @@ gives. These calls are refused:
 
 - while both marks are live, a request that sends data out: a tool that reaches outside roll
   (`openWorldHint` and not read-only), a write (`write`, `deploy`, `admin`) to a public repo (its
-  comments, issues, changes and description), and a request whose body makes a repo or a bot
+  comments, issues, changes and description) or to a private repo whose writes leave roll
+  (`Code::sends_out`: it mirrors to GitHub or another host, or roll apps deploys it for anyone on
+  each push), and a request whose body makes a repo or a bot
   public (`create_repo` and `create_agent_project` unless `visibility` is `private`, `make_bot`
   unless it's `members`, or a change to `public`: only `visibility` is read, never the text), and
   a request whose text lands somewhere anyone reads (`mcp_flow::LANDS`, the catalogue's `lands`

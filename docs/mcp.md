@@ -822,8 +822,16 @@ into the list in the same transaction (on the whole family).
   one: a routine that runs after that hour starts unmarked (it says nothing about what its maker
   read later, and its message is its maker's words).
 
+- **A bot's memory keeps the private mark** (decided 2026-12-17, gap review 16). A note outlives
+  the hour: it loads in every later turn of its bot on its repo. So a note `code_remember` adds
+  with a token whose `private` mark is live (a grant's, from rolld's gate; an owner token's or a
+  turn's, in control.db) is stored private (`mcp_flow::private_at_hand`), and a private note never
+  loads in a public repo's turns. A clean token's notes, and a person's in their session, are as
+  before.
+
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
-are read for it only for whether they make something public (`visibility`), never for their text.
+are read for it only for whether they make something public (`visibility`, a bucket's access
+settings) or where they send (a bucket's notifications and replication), never for their text.
 - A roll tool that reaches outside roll and isn't read-only (`Tool::egress`: `openWorldHint` and
   not `readOnlyHint`): a webhook or a topic's endpoints, a log drain, a notification and its test,
   a task's URL, an alert's test delivery, a domain check (its DNS lookup names what it's given),
@@ -837,13 +845,22 @@ are read for it only for whether they make something public (`visibility`), neve
   where it came from.
 - A write (`write`, `deploy`, `admin`) to a public roll code repo: its comments, work items,
   changes and description are anyone's to read. The gate asks rolld's `public-repo` resolver, only
-  once a grant has both marks.
+  once a grant has both marks. A private repo counts too when what's written to it leaves roll
+  (decided 2026-12-17, gap review 16; `code_control::Code::sends_out`, both servers): it mirrors
+  to GitHub or another host, or roll apps deploys it on each push to an environment (not a
+  preview) that lets anyone in (`apps_control::Store::deploys_publicly`; one roll can't check
+  counts). Reading such a repo is still reading private data.
 - A request whose body makes a roll code repo or bot public (`Row::publishes`,
   `roll_auth::mcp::makes_public`): `code_create_repo` and a machine's new project unless
   `visibility` is `private`, since a repo is public when it's left out; `code_make_bot` unless it's
   `members` (an organisation's bot is public when it's left out); and a repo's or a bot's change to
   `public`. What such a create writes (a description, a bot's name and role) is anyone's to read at
   once. A private create isn't held.
+- A storage bucket made public (decided 2026-12-17, gap review 16): `storage_create_bucket` with
+  `public: true`, and `storage_update_bucket` that sets `public: true`, a website, a policy allowing
+  anyone (`*`), or loosens or removes the bucket's own public access block. Only those fields are
+  read. Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
+  parses it for the guard.
 - A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
   request's targets and their visibility decide, never its text. roll code's own MCP server holds
   the same routes (`code_control::mcp_flow::LANDS`, kept equal by rolld's tests):
@@ -855,6 +872,18 @@ are read for it only for whether they make something public (`visibility`), neve
   - `code_change_bot` on a public bot when it sets `handle`, `display_name`, `role` or `avatar`
     (`roll_auth::mcp::PUBLIC_BOT_FIELDS`), which anyone reads at `GET /v1/code/owners/{owner}/bots`
     (resolver `public-bot`). A members-only bot isn't held, and neither is a change of its model.
+  - A write to a bucket anyone may read now (`Lands::Bucket`, resolver `public-bucket`: its
+    `public` flag, a public policy or a public ACL, a public access block not weighed):
+    `storage_write_object`, `storage_restore_object` and `storage_branch_bucket`. Only the node
+    that holds storage's metadata can check, so on any other node such a write counts (fails
+    closed). A private bucket isn't held.
+  - `storage_update_bucket` with event notifications other than to roll's own queues and
+    streams, or replication rules (`Lands::OutIf`: a rule's roll bucket may be public, and a target
+    outside roll is people outside the grant).
+  - `previews_ask_bot` and `previews_note_to_work`, which comment on a preview's change or make a
+    work item on its repo (`Lands::Preview`: resolvers `preview-repo`, then `public-repo`). The bot
+    they summon starts with the grant's marks (`code_control::mcp_flow::with_marks`), as one
+    `code_ask_bot` summons does.
   - Rows that always land outside the grant (`Lands::Out`): a status page's incidents and their
     updates (`apps_create_incident`, `apps_update_incident`) and the page itself, a notification
     made or changed (`apps_update_notification` can change whom an email one mails, and every
@@ -862,7 +891,8 @@ are read for it only for whether they make something public (`visibility`), neve
     from the row, so each keeps its `approval` argument.
 
   A fronted roll code tool on such a route carries `_meta["roll/lands"]`, so it keeps its
-  `approval` argument too.
+  `approval` argument too, and so does a roll tool whose row has `lands` or `publishes`
+  (`Tool::lands_somewhere`).
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
   API's and isn't guarded.
 
