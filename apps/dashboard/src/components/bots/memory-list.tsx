@@ -6,7 +6,8 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { viewerBots, type MemoryEntry } from "@/lib/bots-api";
 import { ago } from "@/lib/time";
-import { DotLine, errorText, Failed, field, ghost, Rows, sheet, solid, Tag, useLoad } from "./app-ui";
+import { DotLine, Failed, field, ghost, Rows, sheet, solid, Tag, useLoad } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { sessionHref } from "@/lib/bots-panel";
 import { useNow } from "./clock";
 
