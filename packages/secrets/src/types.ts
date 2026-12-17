@@ -335,7 +335,7 @@ export type Lasting = {
   to: string;
   /** Who may log in as it: an identity's, a bootstrap token's. */
   trust?: LastingTrust;
-  /** SHA-256 of what it holds beyond what's shown (a sync's whole target, a long name, a backup's key): bound, never shown. */
+  /** A digest of what it holds beyond what's shown (a sync's whole target and a backup's key, keyed by the deployment; a long name): bound, never shown. */
   bound?: string;
 };
 /** Who may log in as a workload identity, as a lasting approval names it: public parts only. */

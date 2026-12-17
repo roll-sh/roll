@@ -5,7 +5,8 @@
 //! one carries, so the two servers can't disagree about the revision.
 //!
 //! Also the argument errors both servers answer ([`wrong_type`], [`check_types`]): a value of the
-//! wrong type says so rather than "is required".
+//! wrong type says so rather than "is required", and an argument a tool doesn't take is refused
+//! ([`unknown_argument`], [`check_unknown`]) rather than dropped.
 
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
@@ -54,6 +55,16 @@ pub fn makes_public(body: &Value, create: bool) -> bool {
 /// Why a call that makes something public sends data out, in both flow guards' words.
 pub fn makes_public_call(tool: &str, what: &str) -> String {
     format!("{tool}, which makes a {what} public: what it writes there is anyone's to read")
+}
+
+/// What anyone reads of a public roll code bot (`GET /v1/code/owners/{owner}/bots`): a request
+/// that sets one of these on a public bot puts its text on a public page, for both flow guards.
+pub const PUBLIC_BOT_FIELDS: &[&str] = &["handle", "display_name", "role", "avatar"];
+
+/// Why a call whose text lands somewhere anyone reads sends data out (a bot session on a public
+/// repo's issue, a public bot's profile, a status page), in both flow guards' words.
+pub fn lands_public_call(tool: &str, place: &str) -> String {
+    format!("{tool}, whose text lands on {place}, anyone's to read")
 }
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 /// How long a client may keep a list (`ttlMs`): tools follow the caller's rights, which can
@@ -116,6 +127,43 @@ pub fn wrong_type(name: &str, want: &Value, v: &Value, product: &str) -> Option<
     };
     let echo = echo.map(|e| format!(": {e}")).unwrap_or_default();
     Some(format!("{name} must be {} (got {got}{echo})", wanted.join(" or ")))
+}
+
+/// An argument `tool` doesn't take, as both servers refuse it: what it takes, and the nearest name
+/// when it's a slip, so the model fixes it in one go.
+pub fn unknown_argument(tool: &str, given: &str, takes: &[&str]) -> String {
+    let near = nearest(given, takes.iter().copied()).map(|n| format!(" (did you mean {n:?}?)")).unwrap_or_default();
+    format!("{tool}: unknown argument {given:?}{near}; it takes {}", takes.join(", "))
+}
+
+/// The first argument in `args` its tool's closed `inputSchema` doesn't have ([`unknown_argument`]).
+pub fn check_unknown(tool: &str, schema: &Value, args: &Value) -> Option<String> {
+    let props = schema["properties"].as_object()?;
+    let given = args.as_object()?.keys().find(|k| !props.contains_key(*k))?;
+    let takes: Vec<&str> = props.keys().map(String::as_str).collect();
+    Some(unknown_argument(tool, given, &takes))
+}
+
+/// The candidate closest to `word` by edit distance, when it's close enough to be a slip (a third
+/// of the word's length, at least 2): "stauts" finds "status", "lmit" finds "limit".
+pub fn nearest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let w: Vec<char> = word.to_lowercase().chars().collect();
+    let distance = |b: &str| {
+        let b: Vec<char> = b.to_lowercase().chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, a) in w.iter().enumerate() {
+            let mut prev = row[0];
+            row[0] = i + 1;
+            for (j, c) in b.iter().enumerate() {
+                let next = (prev + usize::from(a != c)).min(row[j] + 1).min(row[j + 1] + 1);
+                prev = row[j + 1];
+                row[j + 1] = next;
+            }
+        }
+        row[b.len()]
+    };
+    let most = (w.len() / 3).max(2);
+    candidates.into_iter().map(|c| (distance(c), c)).filter(|(d, _)| *d <= most).min_by_key(|(d, c)| (*d, c.len())).map(|(_, c)| c)
 }
 
 /// The first argument in `args` whose type its tool's `inputSchema` doesn't allow

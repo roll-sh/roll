@@ -144,27 +144,7 @@ fn as_text(v: &Value) -> String {
     }
 }
 
-/// The candidate closest to `word` by edit distance, when it's close enough to be a slip (a third
-/// of the word's length, at least 2): "stauts" finds "status", "lmit" finds "limit".
-pub fn nearest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let w: Vec<char> = word.to_lowercase().chars().collect();
-    let distance = |b: &str| {
-        let b: Vec<char> = b.to_lowercase().chars().collect();
-        let mut row: Vec<usize> = (0..=b.len()).collect();
-        for (i, a) in w.iter().enumerate() {
-            let mut prev = row[0];
-            row[0] = i + 1;
-            for (j, c) in b.iter().enumerate() {
-                let next = (prev + usize::from(a != c)).min(row[j] + 1).min(row[j + 1] + 1);
-                prev = row[j + 1];
-                row[j + 1] = next;
-            }
-        }
-        row[b.len()]
-    };
-    let most = (w.len() / 3).max(2);
-    candidates.into_iter().map(|c| (distance(c), c)).filter(|(d, _)| *d <= most).min_by_key(|(d, c)| (*d, c.len())).map(|(_, c)| c)
-}
+pub use roll_auth::mcp::nearest;
 
 impl Tool {
     /// What a call can narrow a list answer with: a GET's optional query arguments (a filter, a
@@ -296,7 +276,7 @@ impl Tool {
         })
     }
 
-    fn build_definition(&self, actions: &[Action]) -> Value {
+    fn build_definition(&self, actions: &[Action], found: Option<&catalog::Found>) -> Value {
         let mut props = Map::new();
         let mut required = Vec::new();
         for p in self.params {
@@ -333,6 +313,9 @@ impl Tool {
         let read_only = !destructive
             && (self.hint == Hint::ReadOnly || (!actions.is_empty() && (actions.iter().all(|a| *a == Action::Read) || (self.method == "GET" && actions.iter().all(|a| matches!(a, Action::Read | Action::Reveal))))));
         let idempotent = read_only || self.method == "PUT" || self.method == "DELETE";
+        // What it writes always lands on a public page or with people outside roll (a status
+        // page's incident, a notification's recipients: its row's `lands`), as reaching outside does.
+        let open_world = self.open_world || found.is_some_and(|f| matches!(f.row.lands, Some(catalog::Lands::Out(_))));
         let then = self.find_then();
         // What it starts names the tool that follows it to its end, unless it says so already.
         let description = match then {
@@ -351,7 +334,7 @@ impl Tool {
             "title": self.title,
             "description": description,
             "inputSchema": { "type": "object", "properties": props, "required": required, "additionalProperties": false },
-            "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": self.open_world },
+            "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": open_world },
             "_meta": meta,
         })
     }
@@ -362,10 +345,8 @@ impl Tool {
         let clearable = self.params.iter().any(|p| p.at == At::BodyOrNull);
         for k in obj.keys() {
             if k != "approval" && !(k == "clear" && clearable) && !self.params.iter().any(|p| p.name == k) {
-                // What it takes, and the nearest name when it's a slip, so the model fixes it in one go.
                 let names: Vec<&str> = self.params.iter().map(|p| p.name).collect();
-                let near = nearest(k, names.iter().copied()).map(|n| format!(" (did you mean {n:?}?)")).unwrap_or_default();
-                return Err(format!("{}: unknown argument {k:?}{near}; it takes {}", self.name, names.join(", ")));
+                return Err(roll_auth::mcp::unknown_argument(self.name, k, &names));
             }
         }
         if !self.one_of.is_empty() && !self.one_of.iter().any(|n| obj.get(*n).is_some_and(|v| !v.is_null())) {
@@ -2434,7 +2415,7 @@ static PREPARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Pre
             let found = t.route();
             let found = found.as_ref();
             let actions = t.find_actions(found);
-            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), definition: t.build_definition(&actions), actions };
+            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), definition: t.build_definition(&actions, found), actions };
             (t.name, p)
         })
         .collect()
@@ -3236,7 +3217,8 @@ mod tests {
             assert_eq!(def(n)["annotations"]["destructiveHint"], true, "{n}");
         }
         // A tool that has roll reach an address the caller chose says so (MCP's openWorldHint); the rest don't.
-        for n in ["tasks_publish", "apps_add_drain", "apps_deploy", "secrets_rotate"] {
+        // And one whose text always lands on a public page or with people outside roll (its row's `lands`).
+        for n in ["tasks_publish", "apps_add_drain", "apps_deploy", "secrets_rotate", "apps_create_incident", "apps_update_incident", "apps_update_notification"] {
             assert_eq!(def(n)["annotations"]["openWorldHint"], true, "{n}");
         }
         for n in ["storage_list_buckets", "postgres_execute", "apps_delete_drain", "secrets_set"] {

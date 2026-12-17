@@ -59,8 +59,11 @@ Without lockdown, an answer that holds a record marked `outside` anywhere in it 
 or comment, a fork's change, a `my_work` inbox excerpt) has its text block fenced as customer data
 is on roll's `/v1/mcp` (docs/mcp.md, "Customer data is data"): inside an `<untrusted-data-…>`
 boundary random per call (`roll_auth::lockdown::fence`), so a stranger's words never read as
-roll's. `structuredContent` is unchanged, an answer with no outside record isn't fenced, and the
-server's instructions say what the boundary is. Lockdown stays the way to withhold the text.
+roll's. A bot's transcript (`bot_session`, `bot_chat`, `teammate_replies`: `mcp_flow::TRANSCRIPTS`)
+is fenced the same way, lockdown or not, as `/v1/mcp` fences them: anyone may have written what a
+bot was asked, and bots read other bots' turns through these. `structuredContent` is unchanged,
+any other answer isn't fenced, and the server's instructions say what the boundary is. `/v1/mcp`
+fences the tools it fronts itself, once. Lockdown stays the way to withhold the text.
 
 ## Flow guard
 
@@ -107,7 +110,13 @@ gives. These calls are refused:
   (`openWorldHint` and not read-only), a write (`write`, `deploy`, `admin`) to a public repo (its
   comments, issues, changes and description), and a request whose body makes a repo or a bot
   public (`create_repo` and `create_agent_project` unless `visibility` is `private`, `make_bot`
-  unless it's `members`, or a change to `public`: only `visibility` is read, never the text);
+  unless it's `members`, or a change to `public`: only `visibility` is read, never the text), and
+  a request whose text lands somewhere anyone reads (`mcp_flow::LANDS`, the catalogue's `lands`
+  rows): `ask_bot` on a public repo's change or issue, `message_bot` and `report` in a session on
+  one (anyone who reads the repo reads the session), `change_bot` setting a public bot's `handle`,
+  `display_name`, `role` or `avatar` (anyone reads them at `GET /v1/code/owners/{owner}/bots`), and
+  a bot turn's `message_teammate` from a session on a public repo (the answer comes back into that
+  session). Only the targets and their visibility are read, never the text;
 - while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
   (`delete` when left out), and a request that changes what a bot is told (`set_bot_instructions`:
   `mcp_flow::HELD`, the catalogue's `flow_holds` rows), whatever the policy's acts.
@@ -259,6 +268,20 @@ changes return an approval card. A pending card means the action still needs a d
 - API failures come back as tool results with `isError: true`. The text says what happened: "not
   found", "not allowed", or "this needs a token". Protocol problems, such as an unknown method or tool,
   or arguments that aren't an object, are JSON-RPC errors.
+- Arguments are checked against the tool's input schema, which is closed, before anything is sent,
+  with `/v1/mcp`'s words (`roll_auth::mcp`): an argument the tool doesn't take is a tool error
+  naming what it takes and the nearest name ("change_bot: unknown argument \"instructions\"; it
+  takes …"), never dropped, and a value of the wrong type says so rather than "is required".
+
+### Audit
+
+Each tool call is a row of the caller's owner's audit log (`bot_audit`, action `mcp.call`; read at
+`GET /v1/code/agents/{owner}/bots/audit` and on Settings → Bots → Audit), as `/v1/mcp`'s gate writes
+one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok`, `error` or
+`refused`), the HTTP status of a failure, and a refusal's `code` (`flow_guard`, `agents_ask`,
+`credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls are the bot's rows. Never the
+arguments or the answer. The operator's token, an open daemon's callers and callers with no token
+have no owner and aren't logged here. Rows are kept 90 days (roll-access's audit log's default).
 - `claim_work` returns `{work: null}` when nothing matches.
 - Every `/v1/code` route the routers declare is a tool's or has a reason, method by method.
   `ROUTES` in `src/mcp.rs` lists the routes each tool calls; `src/no-tool.txt` lists every other

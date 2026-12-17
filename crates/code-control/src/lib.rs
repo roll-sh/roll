@@ -29,6 +29,7 @@ pub mod inbox;
 pub mod mine;
 pub mod reactions;
 pub mod viewed;
+pub(crate) mod auto_land;
 pub mod releases;
 mod secret_leaks;
 mod unstored;
@@ -583,6 +584,8 @@ pub struct Code {
     /// Notebooks' rendered cells (`Code::notebook`), as `readmes` (their own: a README's key and
     /// a notebook's never meet).
     pub(crate) notebooks: Cache<(String, ChangesetId, String), Option<(String, String)>>,
+    /// Changes an auto-land attempt runs for right now (one at a time each).
+    pub(crate) auto_landing: Mutex<HashMap<String, bool>>,
     pub(crate) blames: Cache<(String, ChangesetId, String), Arc<Value>>,
     /// Where two changesets' histories meet (`Code::merge_base_with`): ids never change, and the
     /// walk's limits are the config's. Review status, the push scan and the secrets check ask
@@ -771,6 +774,7 @@ impl Code {
             last_changes: Cache::new(4096),
             readmes: Cache::new(1024),
             notebooks: Cache::new(64),
+            auto_landing: Mutex::new(Default::default()),
             blames: Cache::new(512),
             merge_bases: Cache::new(4096),
             compare_lines: Cache::new(1024),

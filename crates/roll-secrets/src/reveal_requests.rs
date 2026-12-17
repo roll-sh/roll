@@ -19,7 +19,8 @@
 //! a token made with no person behind it, and the deployment's own operator token, which is how
 //! the deployment's operator turns the protection off anyway. An approval is used only by the
 //! credential that asked for it: one asked from a session by that person's sessions, one asked by a
-//! token by that token alone.
+//! token by that token alone. Never by a call through roll's MCP server, whatever session or token
+//! it rides: an approval lets a person look, not their agent ([`mcp_refusal`]).
 //!
 //! The gate ([`RevealGate`]) rides on the caller ([`Caller::reveal_gate`]): [`Caller::need`] asks
 //! it of every reveal at an environment (a folder, a key, the whole environment), and the resolver
@@ -219,9 +220,10 @@ pub struct Lasting {
     /// Who may log in as it: an identity's, a bootstrap token's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<Trust>,
-    /// SHA-256 (hex) of what the definition holds beyond what's shown: a sync's whole target (it's
-    /// shown by host), a name or destination too long to show whole, a backup's recipient key.
-    /// Bound by the digest like every other field, so the approval is for exactly that.
+    /// A digest (hex) of what the definition holds beyond what's shown: a sync's whole target (it's
+    /// shown by host) and a backup's recipient key, keyed by the deployment ([`Lasting::binding`]),
+    /// and a name or destination too long to show whole. Bound by the digest like every other
+    /// field, so the approval is for exactly that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<String>,
 }
@@ -238,17 +240,23 @@ impl Lasting {
         });
         let (name, to): (String, String) = (name.into(), to.into());
         let mut l = Lasting { registration: registration.into(), name: shortened(&name, LASTING_TEXT_MAX), environment: environment.into(), paths, keys, to: shortened(&to, LASTING_TEXT_MAX), trust: None, bound: None };
-        // Too long to show whole: shown shortened, bound whole.
+        // Too long to show whole: shown shortened, bound whole. A name and a destination are
+        // names and places (never a credential), so a plain digest of them gives nothing away.
         if l.name != name || l.to != to {
-            l = l.binding(&format!("{name}\0{to}"));
+            l.bound = Some(hex_sha256(&[b"roll-lasting-bound-v1", b"", format!("{name}\0{to}").as_bytes()]));
         }
         l
     }
 
-    /// This, also bound to `part` (never shown: [`Lasting::bound`]).
-    pub(crate) fn binding(mut self, part: &str) -> Lasting {
+    /// This, also bound to `part` (never shown: [`Lasting::bound`]), by a digest keyed by the
+    /// deployment ([`crate::Keyring::lasting_mac`]): `part` can hold a credential (a sync's target,
+    /// a webhook's token in its URL), which a plain digest would let anyone holding the definition
+    /// guess offline. A request opened before binding was keyed (or before a deployment key's
+    /// rotation) names another digest, so it pays for nothing: the refusal carries the definition
+    /// to ask again with.
+    pub(crate) fn binding(mut self, keys: &crate::Keyring, part: &str) -> Lasting {
         let before = self.bound.take().unwrap_or_default();
-        self.bound = Some(hex_sha256(&[b"roll-lasting-bound-v1", before.as_bytes(), part.as_bytes()]));
+        self.bound = Some(keys.lasting_mac(&[b"roll-lasting-bound-v2", before.as_bytes(), part.as_bytes()]));
         self
     }
 
@@ -384,6 +392,15 @@ impl std::fmt::Debug for RevealGate {
     }
 }
 
+/// Why a call through roll's MCP server is refused where `env` asks for approved reveals: it never
+/// uses an approval, whose credential it rides (the person's session, a token of theirs), so the
+/// person does `what` themselves.
+fn mcp_refusal(what: &str, env: &str) -> Error {
+    Error::RevealApprovalRequired(format!(
+        "{what} needs another person's approval ({env}'s protection asks for approved reveals), and a call through roll's MCP server never uses one: tell the user; they ask for it themselves, in the dashboard or with `roll secrets reveal-requests open` from their own terminal, and do it there"
+    ))
+}
+
 /// What a reveal at `path` (`None`: the whole environment) of `key` (`None`: the folder) is, said
 /// in a refusal.
 fn what(path: Option<&str>, key: Option<&str>) -> String {
@@ -476,6 +493,9 @@ impl RevealGate {
     /// any.
     pub(crate) fn pass_at(&self, caller: &Caller, project: &str, env: &str, path: Option<&str>, key: Option<&str>, spend: Spend) -> Result<()> {
         let Some(env_id) = self.gated(project, env)? else { return Ok(()) };
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("revealing {} in {env}", what(path, key)), env));
+        }
         let mut approved = self.approved.lock().unwrap_or_else(|e| e.into_inner());
         if !approved.contains_key(&env_id) {
             let now = self.db.now_ms()?;
@@ -562,6 +582,9 @@ impl RevealGate {
             return Ok(lasted);
         }
         let Some(env_id) = self.gated(project, &l.environment)? else { return Ok(Default::default()) };
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("this registration ({})", l.what()), &l.environment));
+        }
         let digest = l.digest(project);
         let now = self.db.now_ms()?;
         let rows: Vec<(String, String)> = self.db.read(|c| {
@@ -1090,6 +1113,22 @@ impl Deciders {
 #[cfg(test)]
 mod tests {
     use super::covers;
+
+    /// A sync's whole target is bound under the deployment's key: the same under one key (an
+    /// approval matches its registration), another under another, never a plain digest that a
+    /// guessed webhook token could be checked against.
+    #[test]
+    fn a_bound_target_is_keyed_by_the_deployment() {
+        use super::{Lasting, hex_sha256, is_digest};
+        let ring = |k: char| crate::Keyring::new(&k.to_string().repeat(32), None).unwrap();
+        let (a, b) = (ring('a'), ring('b'));
+        let target = r#"{"url":"https://hooks.example/T0K3N"}"#;
+        let bound = |r: &crate::Keyring| Lasting::new("sync", "webhook", "production", ["/".to_string()], None, "hooks.example").binding(r, target).bound.unwrap();
+        assert_eq!(bound(&a), bound(&a));
+        assert_ne!(bound(&a), bound(&b));
+        assert_ne!(bound(&a), hex_sha256(&[&b"roll-lasting-bound-v1"[..], b"", target.as_bytes()]));
+        assert!(is_digest(&bound(&a)));
+    }
 
     #[test]
     fn a_request_covers_its_keys_or_its_folders() {

@@ -127,6 +127,21 @@ describe("CodeChange: a pending review", () => {
 
 });
 
+describe("CodeChange: auto-land", () => {
+  it("turns on where Land lands at once, and says it's on", async () => {
+    api.repo.mockResolvedValue(repo({ land_policy: "post_merge" }));
+    api.autoLand.mockResolvedValue(change({ auto_land: { by: "ana" } }));
+    const { u } = await openChange();
+    await u.click(screen.getByRole("button", { name: "Auto-land when ready" }));
+    expect(api.autoLand).toHaveBeenCalledWith("chg_1", true);
+  });
+
+  it("isn't offered where Land queues it (the queue waits already)", async () => {
+    await openChange();
+    expect(screen.queryByRole("button", { name: "Auto-land when ready" })).toBeNull();
+  });
+});
+
 describe("CodeChange: a closed pull request", () => {
   it("says who closed it, and a writer reopens it (GitHub's Reopen)", async () => {
     const comments = vi.spyOn(viewerBots, "comments").mockResolvedValue([]);

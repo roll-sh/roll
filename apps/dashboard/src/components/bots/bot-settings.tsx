@@ -900,6 +900,9 @@ function auditWords(a: AuditEntry): string {
     }
     case "turn.refused":
       return `didn't run a turn: ${REFUSED[s("reason")] ?? s("reason").replaceAll("_", " ")}`;
+    case "mcp.call":
+      if (d.outcome === "refused") return `was refused ${s("tool")} through roll code's MCP server${d.why ? `: ${s("why")}` : ""}`;
+      return `called ${s("tool")} through roll code's MCP server${d.outcome === "error" ? ", which failed" : ""}`;
     case "pool.create":
       return "made the pool";
     case "pool.remove":

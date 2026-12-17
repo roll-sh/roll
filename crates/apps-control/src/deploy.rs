@@ -369,14 +369,15 @@ impl Apps {
         Ok(dep)
     }
 
-    /// What production is never promoted from (review 31, finding 1): a preview (`pv-`, ephemeral)
-    /// or an untrusted environment, whose image may be a fork's code built without the repo's
-    /// data (Heroku's and Vercel's promotions never take a fork's build). A 400 saying so.
+    /// What production never takes an image or a volume's backup from (review 31, finding 1;
+    /// review 32, finding 5): a preview (`pv-`, ephemeral) or an untrusted environment, whose image
+    /// or files may be a fork's code made without the repo's data (Heroku's and Vercel's promotions
+    /// never take a fork's build). A 400 saying so.
     pub async fn check_promote_source(self: &Arc<Self>, service: &str, from: &str) -> Result<()> {
         let (sid, f) = (service.to_string(), from.to_string());
         let (row, access) = self.db(move |s| Ok((s.environment(&sid, &f)?, s.access(&sid, &f)?))).await?;
         if from.starts_with("pv-") || row.ephemeral || access.is_some_and(|a| a.untrusted) {
-            return Err(Error::BadRequest(format!("production is never promoted from a preview or an untrusted environment ({from}): its image may be code from outside the repo, built without its data. Deploy production from its branch instead")));
+            return Err(Error::BadRequest(format!("production never takes an image or a volume from a preview or an untrusted environment ({from}): it may be code from outside the repo, made without its data. Deploy production from its branch instead")));
         }
         Ok(())
     }

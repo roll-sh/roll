@@ -563,7 +563,8 @@ async fn an_android_device_gets_a_certificate_for_the_key_its_tee_attested() {
 }
 
 /// Apple's MDM ACME payload sends no External Account Binding: with `no_binding` on, such an account
-/// orders only a device on the CA's inventory, and taking it off revokes what it got.
+/// orders only a device on the CA's inventory. A device keeps two certificates through it (a third
+/// supersedes the oldest), and taking it off revokes what it got.
 #[tokio::test]
 async fn a_device_on_the_inventory_enrolls_without_a_binding() {
     let s = Setup::new().await;
@@ -585,19 +586,26 @@ async fn a_device_on_the_inventory_enrolls_without_a_binding() {
     let added = s.ok(Method::POST, &format!("/cas/{id}/acme/devices"), Some(json!({ "devices": [{ "identifier": "fake-serial-0001", "label": "test ipad" }, { "identifier": "FAKE-SERIAL-0002" }] }))).await;
     assert_eq!((added["added"].as_u64(), added["total"].as_i64()), (Some(2), Some(2)), "{added}");
     let key = KeyPair::generate().unwrap();
-    let (mut order, outcome) = attested(&account, "FAKE-SERIAL-0001", |token, _| apple(&apple_vendor, &key, token, "FAKE-SERIAL-0001")).await;
-    assert_eq!(outcome, Ok(()));
-    assert_eq!(order.poll_ready(&RetryPolicy::new().initial_delay(FAST)).await.unwrap(), OrderStatus::Ready);
-    order.finalize_csr(&device_csr(&key)).await.unwrap();
-    let chain = order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap();
-    let leaf = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next().unwrap().unwrap();
-    let serial: String = leaf.parse_x509().unwrap().raw_serial().iter().map(|b| format!("{b:02x}")).collect();
+    let (account, apple_vendor, key) = (&account, &apple_vendor, &key);
+    let enroll = || async move {
+        let (mut order, outcome) = attested(account, "FAKE-SERIAL-0001", |token, _| apple(apple_vendor, key, token, "FAKE-SERIAL-0001")).await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(order.poll_ready(&RetryPolicy::new().initial_delay(FAST)).await.unwrap(), OrderStatus::Ready);
+        order.finalize_csr(&device_csr(key)).await.unwrap();
+        let chain = order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap();
+        let leaf = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next().unwrap().unwrap();
+        leaf.parse_x509().unwrap().raw_serial().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let (oldest, renewed, serial) = (enroll().await, enroll().await, enroll().await);
+    let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
+    let revoked = |serial: &str| listed.as_array().unwrap().iter().find(|c| c["serial"] == serial).unwrap()["reason"].as_str().map(String::from);
+    assert_eq!((revoked(&oldest).as_deref(), revoked(&renewed), revoked(&serial)), (Some("superseded"), None, None), "{listed}");
 
     // Taken off: no new order, and its certificate is revoked.
     let page = s.ok(Method::GET, &format!("/cas/{id}/acme/devices?limit=1"), None).await;
     assert_eq!((page["devices"][0]["identifier"].as_str(), page["next"].as_str(), page["total"].as_i64()), (Some("FAKE-SERIAL-0001"), Some("FAKE-SERIAL-0001"), Some(2)), "{page}");
     let removed = s.ok(Method::POST, &format!("/cas/{id}/acme/devices/remove"), Some(json!({ "identifiers": ["FAKE-SERIAL-0001"] }))).await;
-    assert_eq!((removed["removed"].as_u64(), removed["revoked"].as_u64()), (Some(1), Some(1)), "{removed}");
+    assert_eq!((removed["removed"].as_u64(), removed["revoked"].as_u64()), (Some(1), Some(2)), "{removed}");
     assert_eq!(problem(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0001")])).await.err().unwrap()), "rejectedIdentifier");
     let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
     assert!(listed.as_array().unwrap().iter().any(|c| c["serial"] == serial.as_str() && c["revoked_at"].is_i64()), "{listed}");
