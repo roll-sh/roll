@@ -2509,9 +2509,12 @@ async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&De
 /// sent leaves roll, whether the tool reads or writes there; one pinned `read` doesn't count only
 /// when all the grant's private data came from that upstream itself, `from`), a write to a public
 /// roll code repo (its comments, work items, changes and settings are anyone's to read), a
-/// request whose body makes a repo or a bot public ([`Row::publishes`]: its `visibility` only;
-/// the body's text is never read for it), or one whose text lands somewhere public
-/// ([`Row::lands`]: a bot session on a public repo, a public bot's profile, a status page).
+/// request whose body makes a repo, a bot or a bucket public ([`Row::publishes`]: `visibility`
+/// and a bucket's access settings only; the body's text is never read for it), or one whose text
+/// lands somewhere public ([`Row::lands`]: a bot session on a public repo, a public bot's profile,
+/// a status page, a public bucket, a preview's change on a public repo). A repo is public to the
+/// guard when anyone reads it in roll code, or what's written to it leaves roll (resolver
+/// `public-repo`: a GitHub mirror, a site roll apps deploys from it).
 #[allow(clippy::too_many_arguments)]
 async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, body: Option<&Value>, from: &crate::flow::Sources) -> Option<String> {
     let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
@@ -2544,8 +2547,8 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
         && let Some(repo) = r.id.clone()
     {
         let a = access.clone();
-        let public = tokio::task::spawn_blocking(move || a.resolvers.resolve("public-repo", &repo).is_some()).await.unwrap_or(true);
-        return public.then(|| format!("{}, a write to public repo {}", m.tool, r.id.as_deref().unwrap_or_default()));
+        let place = tokio::task::spawn_blocking(move || a.resolvers.resolve("public-repo", &repo).map(|p| p.id)).await.unwrap_or_else(|_| Some(format!("{} (roll couldn't check it)", r.id.as_deref().unwrap_or_default())));
+        return place.map(|p| format!("{}, a write to {p}", m.tool));
     }
     None
 }
@@ -2557,12 +2560,18 @@ async fn lands_public(access: &Arc<Access>, lands: crate::catalog::Lands, params
     use crate::catalog::Lands;
     let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let (a, body) = (access.clone(), body.cloned().unwrap_or(Value::Null));
-    let (session, bot) = (param("id"), format!("{}/{}", param("owner"), param("handle")));
+    let (session, bot, bucket) = (param("id"), format!("{}/{}", param("owner"), param("handle")), param("name"));
     let found = tokio::task::spawn_blocking(move || {
         let r = &a.resolvers;
-        let public_repo = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| format!("a bot session on public repo {}", p.id));
+        // `public-repo` answers the place in words ("public repo acme/site", or a private one's
+        // way out of roll).
+        let place = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| p.id);
+        let public_repo = |repo: Option<crate::Resolved>| place(repo).map(|p| format!("a bot session on {p}"));
         match lands {
             Lands::Out(what) => Some(what.to_string()),
+            Lands::OutIf(what, sends) => sends(&body).then(|| what.to_string()),
+            Lands::Bucket => r.resolve("public-bucket", &bucket).map(|b| b.id),
+            Lands::Preview => place(r.resolve("preview-repo", &session)).map(|p| format!("a preview's change on {p}")),
             Lands::Subject => {
                 let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());
                 public_repo(matches!(kind, "change" | "work").then(|| r.resolve(kind, id)).flatten())
