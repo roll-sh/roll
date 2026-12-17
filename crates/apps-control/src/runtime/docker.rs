@@ -2552,7 +2552,12 @@ async fn daemon_has_ipv6(image: &str) -> Option<bool> {
     let probe = ["run", "--rm", "--network", "none", "--label", &format!("{LABEL}.role=probe"), "--sysctl", "net.ipv6.conf.all.forwarding=0", "--entrypoint", "true", image];
     match docker_within(&probe, Some(Duration::from_secs(300))).await {
         Ok(_) => Some(true),
-        Err(e) if format!("{e:#}").contains("net.ipv6") => Some(false),
+        // Said once (the answer is kept), so a host whose daemon refused the sysctl for another
+        // reason says why its containers go without it (review 33, nit 4).
+        Err(e) if format!("{e:#}").contains("net.ipv6") => {
+            tracing::info!(error = %format!("{e:#}"), "apps: Docker refused net.ipv6.conf.all.forwarding, so containers run without it (no IPv6 here)");
+            Some(false)
+        }
         Err(_) => None,
     }
 }

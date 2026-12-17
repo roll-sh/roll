@@ -307,6 +307,15 @@ pub struct Sources {
     unread: Option<String>,
 }
 
+/// Drops `v` on another thread when there is a runtime to lend one, here otherwise. It
+/// changes no state and reads none.
+fn free_later<T: Send + 'static>(v: T) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(move || drop(v))),
+        Err(_) => drop(v),
+    }
+}
+
 /// Whether a record is the one its sources were read from, compared in order: a record a
 /// state carries over is a copy, with its keys where they were. One whose keys come in
 /// another order reads as changed and is read again, never the other way round.
@@ -407,6 +416,12 @@ impl Sources {
         out.unread = unread;
         let out = Arc::new(out);
         *kept = Some(out.clone());
+        // The sources read before are freed off this path. Once the state has moved on they
+        // are the last holder of the families they were read from (every record of every
+        // key), and freeing those here was most of what the first check after a key's
+        // change cost, under this lock and inside the cluster's update.
+        drop(kept);
+        free_later(before);
         out
     }
 

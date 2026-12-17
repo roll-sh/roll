@@ -14,8 +14,6 @@ export interface BotTemplate {
   blurb: string;
   role: string;
   instructions: string;
-  /** A reviewer only reads; the rest may push their own branches where the maker can. */
-  level: "read" | "write";
   effort: "low" | "medium" | "high";
   /** It plans goals and hands their parts to other bots (`can_lead`). */
   lead?: boolean;
@@ -29,7 +27,6 @@ export const TEMPLATES: BotTemplate[] = [
     label: "Engineer",
     blurb: "Fixes issues and builds what it's asked, on its own branch.",
     role: "Fixes the issues it's handed and builds what it's asked, then opens a pull request.",
-    level: "write",
     effort: "medium",
     instructions: sections(
       "- Reproduce a bug first, with a failing test when you can.\n- Make the smallest change that does it, and keep the test.\n- Push to your own branch and open a pull request that says what changed.",
@@ -42,7 +39,6 @@ export const TEMPLATES: BotTemplate[] = [
     label: "Reviewer",
     blurb: "Reads pull requests and says what would break.",
     role: "Reviews pull requests and says what it found.",
-    level: "read",
     effort: "high",
     instructions: sections(
       "- Read the whole change since its merge base, and the code it touches.\n- Run the tests that cover it when the change is trusted.\n- Lead with what would break; keep style notes short and few.",
@@ -55,7 +51,6 @@ export const TEMPLATES: BotTemplate[] = [
     label: "Writer",
     blurb: "Keeps docs, changelogs and release notes true.",
     role: "Writes and updates docs, changelogs and release notes.",
-    level: "write",
     effort: "medium",
     instructions: sections(
       "- Read the code before you describe it; say what it does, not what it hopes to do.\n- Keep sentences short and plain, with an example where one helps.\n- Push to your own branch and open a pull request.",
@@ -68,7 +63,6 @@ export const TEMPLATES: BotTemplate[] = [
     label: "Manager",
     blurb: "Works with you directly and leads other bots on bigger goals.",
     role: "Works directly in chat, plans goals and hands the pieces to other bots.",
-    level: "write",
     effort: "high",
     lead: true,
     instructions: sections(

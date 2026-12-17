@@ -237,6 +237,115 @@ pub fn inert_family(family: &str) -> bool {
     INERT_FAMILIES.iter().any(|i| if i.ends_with('.') { family.starts_with(i) } else { family == *i })
 }
 
+/// What a change of an x-pack family is to the check ([`FAMILIES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyClass {
+    /// No query and no document's indexing reads it, and the cluster acts on no index by
+    /// it: outside the fingerprint ([`INERT_FAMILIES`]). Anyone its own API lets may change it.
+    Inert,
+    /// A query, a pipeline's processor or an analyzer reads it, so a restriction's query
+    /// may: in the fingerprint of every index. A caller under a restriction changes none.
+    Read,
+    /// The cluster acts on indices by it with nobody's rights but its own (a lifecycle
+    /// policy, a logs stream's routing): in the fingerprint of every index too.
+    Denied,
+}
+
+/// Every x-pack family the code defines, with the decision made for it, by name. A family
+/// is a string, so nothing fails to compile when one is added, and one under an inert prefix
+/// (`roll.`, `security.`) would be inert without anyone deciding. So
+/// `tests/dls_invariant.rs` finds every family the source names and fails on one that isn't
+/// here, and a test below fails when a row here says other than [`inert_family`] does. What
+/// decides at run time stays [`inert_family`]: a family that isn't listed inert is in the
+/// fingerprint, one built at run time too.
+pub const FAMILIES: &[(&str, FamilyClass)] = &[
+    ("alerting.job", FamilyClass::Inert),
+    ("autoscaling.policy", FamilyClass::Inert),
+    ("ccr.follow", FamilyClass::Inert),
+    ("connector", FamilyClass::Inert),
+    ("connector.roll", FamilyClass::Inert),
+    ("connector.roll.existing", FamilyClass::Inert),
+    ("connector.sync_job", FamilyClass::Inert),
+    ("connector_secret", FamilyClass::Inert),
+    ("dsl.checked", FamilyClass::Inert),
+    ("dsl.error", FamilyClass::Inert),
+    ("dsl.merged", FamilyClass::Inert),
+    ("enrich.built_from", FamilyClass::Read),
+    ("enrich.policy", FamilyClass::Read),
+    ("esql.data_source", FamilyClass::Inert),
+    ("esql.dataset", FamilyClass::Inert),
+    ("esql.view", FamilyClass::Inert),
+    ("fleet_secret", FamilyClass::Inert),
+    ("ilm.policy", FamilyClass::Denied),
+    ("ilm.state", FamilyClass::Inert),
+    ("ilm.step", FamilyClass::Inert),
+    ("inference", FamilyClass::Read),
+    ("inference.deleted_default", FamilyClass::Read),
+    ("inference.region_policy", FamilyClass::Read),
+    ("inference_secret", FamilyClass::Read),
+    ("ingest.geoip_database", FamilyClass::Read),
+    ("ism.managed", FamilyClass::Inert),
+    ("ism.meta", FamilyClass::Inert),
+    ("ism.policy", FamilyClass::Denied),
+    ("logstash.pipeline", FamilyClass::Inert),
+    ("migrate.reindex", FamilyClass::Inert),
+    ("ml.calendar", FamilyClass::Inert),
+    ("ml.datafeed", FamilyClass::Inert),
+    ("ml.dfa", FamilyClass::Inert),
+    ("ml.event", FamilyClass::Inert),
+    ("ml.filter", FamilyClass::Inert),
+    ("ml.job", FamilyClass::Inert),
+    ("ml.model_alias", FamilyClass::Read),
+    ("ml.snapshot_upgrade", FamilyClass::Inert),
+    ("ml.trained_model", FamilyClass::Read),
+    ("notification.secure", FamilyClass::Inert),
+    ("notifications.config", FamilyClass::Inert),
+    ("opendistro_security.actiongroups", FamilyClass::Inert),
+    ("opendistro_security.audit", FamilyClass::Inert),
+    ("opendistro_security.internalusers", FamilyClass::Inert),
+    ("opendistro_security.roles", FamilyClass::Inert),
+    ("opendistro_security.rolesmapping", FamilyClass::Inert),
+    ("opendistro_security.tenants", FamilyClass::Inert),
+    ("os_ml.connector", FamilyClass::Read),
+    ("os_ml.connector_secret", FamilyClass::Read),
+    ("os_ml.model", FamilyClass::Read),
+    ("os_ml.model_group", FamilyClass::Read),
+    ("os_ml.seq", FamilyClass::Inert),
+    ("os_ml.task", FamilyClass::Inert),
+    ("query_rules", FamilyClass::Read),
+    ("roll.branch", FamilyClass::Inert),
+    ("roll.dls", FamilyClass::Inert),
+    ("roll.tenant_owner", FamilyClass::Inert),
+    ("roll_chat_profile", FamilyClass::Inert),
+    ("rollup.job", FamilyClass::Inert),
+    ("search_application", FamilyClass::Inert),
+    ("security.api_key", FamilyClass::Inert),
+    ("security.privilege", FamilyClass::Inert),
+    ("security.profile", FamilyClass::Inert),
+    ("security.realm", FamilyClass::Inert),
+    ("security.reserved_user", FamilyClass::Inert),
+    ("security.role", FamilyClass::Inert),
+    ("security.role_mapping", FamilyClass::Inert),
+    ("security.service_token", FamilyClass::Inert),
+    ("security.settings", FamilyClass::Inert),
+    ("security.token", FamilyClass::Inert),
+    ("security.user", FamilyClass::Inert),
+    ("slm.policy", FamilyClass::Inert),
+    ("slm.state", FamilyClass::Inert),
+    ("sm.meta", FamilyClass::Inert),
+    ("sm.policy", FamilyClass::Inert),
+    ("streams", FamilyClass::Denied),
+    ("trained_model_assignment", FamilyClass::Inert),
+    ("transform", FamilyClass::Inert),
+    ("watcher.state", FamilyClass::Inert),
+    ("watcher.watch", FamilyClass::Inert),
+];
+
+/// The decision made for `family` ([`FAMILIES`]); `None`: nobody has decided.
+pub fn family_class(family: &str) -> Option<FamilyClass> {
+    FAMILIES.iter().find(|(f, _)| *f == family).map(|(_, c)| *c)
+}
+
 /// Which ISM policy runs on which index, by index name: an index's own.
 const ISM_MANAGED: &str = "ism.managed";
 
@@ -1292,6 +1401,17 @@ mod tests {
         for inert in ["security.api_key", "security.role", "watcher.watch", "transform", "connector", "connector.sync_job", "ml.job", "ilm.step", "ilm.state", "ism.managed", "os_ml.task", "esql.view"] {
             assert!(inert_family(inert), "{inert}");
         }
+    }
+
+    /// The table of decisions says what the check does: a family listed inert is outside the
+    /// fingerprint, one listed read or denied is in it. And it is sorted, each name once.
+    #[test]
+    fn the_families_table_says_what_the_check_does() {
+        for (family, class) in FAMILIES {
+            assert_eq!(inert_family(family), *class == FamilyClass::Inert, "[{family}] is listed {class:?} in FAMILIES, and INERT_FAMILIES says otherwise: make the two agree");
+        }
+        assert!(FAMILIES.windows(2).all(|w| w[0].0 < w[1].0), "FAMILIES is sorted by name, each name once");
+        assert_eq!(family_class("made.up"), None);
     }
 
     /// The inert settings are operational ones: nothing a query or a document's indexing reads

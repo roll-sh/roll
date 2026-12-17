@@ -109,7 +109,9 @@ and a pass-through leaf whose bare name the restriction names.
   a field. A writer is refused for another reader's restriction as for its own. The roles'
   and keys' records are read once for each state of them, not once a write, and a record
   once for as long as it stays the same (`named::Sources`): a role put or a key made reads
-  that record again, and every other record keeps what was read from it. A record is the
+  that record again, and every other record keeps what was read from it (the sources read
+  before are freed on another thread: they are the last holder of the families they were
+  read from). A record is the
   same when it compares equal to the one its sources were read from, so a put, an update, a
   delete, an invalidation and a restored state each read what they changed; expiry is
   asked of the clock at every check. The lists of index names the records hold are kept
@@ -282,8 +284,17 @@ except what is named as inert, so something added later is read until someone sa
   reads: security objects, jobs and their state (a job that changes an index does so as its
   owner, by the chain below), what only a request's own query reads. Any other family, a new
   one included, is in the fingerprint of every index: a caller with a role query changes
-  none. A family is a string, so nothing fails to compile when one is added; it is refused
-  for such callers until someone lists it.
+  none. A family is a string, so nothing fails to compile when one is added, and one under
+  an inert prefix (`roll.`, `security.`) would be inert with nobody having decided. So
+  every family has a decision by name in `invariant::FAMILIES`: **inert**, **read** (a
+  query, a pipeline's processor or an analyzer reads it, so a restriction's query may:
+  inference endpoints and their secrets, query rulesets, GeoIP databases, enrich policies,
+  trained models, OpenSearch's ML models and connectors) or **denied** (the cluster acts
+  on indices by it with its own rights: ILM and ISM policies, logs streams). A test finds
+  every family the source hands to the store and fails on one without a decision, saying
+  which list it goes in; another fails when the table says other than the check does. At
+  run time a family nobody listed inert, one whose name is built there too, is in the
+  fingerprint.
 
 Which fields a restriction names isn't asked for any of this. A script, a runtime field's
 script, a field pattern and `query_string`'s text reach fields the query's JSON doesn't
@@ -394,7 +405,7 @@ the state unchanged). By what they write:
 | A mapping, by its API | `api/indices.rs` (`put_mapping`) | yes | 12 rows: a new field, a runtime field, a mapped field changed, an analyzer, a multi-field, `copy_to`, a dynamic template, `dynamic`, a field over a pass-through name, a pass-through object, a field alias |
 | A mapping, by a write | `write.rs` (the dynamic update, a vector's dimensions, a `semantic_text` model), reached from `api/document.rs`, `api/update.rs`, `api/bulk.rs`, `api/by_query.rs`, reindex, pipelines, `tsds.rs` | yes; the dynamic update may add fields | a name-taking leaf by a document, `_create`, an id of roll's own, a pipeline, an update, an upsert, a scripted update, a bulk item, an update by query (and in the background), a reindex, a data stream; a `constant_keyword`'s value; allowed: a new field that takes no name |
 | Settings | `api/indices.rs` (`put_settings`) | all but the inert list | 8 rows refused, 4 allowed |
-| A new index | `api/indices.rs` (create), `api/rollover.rs`, `api/resize.rs`, `xpack/migration.rs` (`_create_from`), `api/snapshots*.rs` (restore), `xpack/ccr.rs` (follow), `xpack/downsample`, `xpack/rollup`, `xpack/transform` (a destination), `xpack/enrich.rs`, `branch.rs`, `failure_store.rs` | compared with what its templates alone make | create with mappings, a setting, analysis, an alias; `_create_from`; a clone; a rollover with a body; allowed: a create and a rollover with nothing of their own |
+| A new index | `api/indices.rs` (create), `api/rollover.rs`, `api/resize.rs`, `xpack/migration.rs` (`_create_from`), `api/snapshots*.rs` (restore), `xpack/ccr.rs` (follow), `xpack/downsample`, `xpack/rollup`, `xpack/transform` (a destination), `xpack/enrich.rs`, `branch.rs`, `failure_store.rs` | compared with what its templates alone make | create with mappings, a setting, analysis, an alias; `_create_from`; a clone; a rollover with a body; a restore over a closed index; a shrink, a split, a downsample, a rollup job's index and a transform's destination, each into a name a restriction reaches (refused) and into one none reaches (made); a follow (`search-server/tests/follow.rs`); allowed: a create and a rollover with nothing of their own |
 | Aliases | `api/aliases.rs`, create and rollover bodies | filter, routing, hidden | 2 rows, and the create with an alias |
 | Data streams | `api/data_streams.rs`, `api/data_stream_lifecycle.rs`, `xpack/streams.rs` | own mappings and settings, membership, aliases | the stream's mappings, an index moved in; allowed: creating one, a rollover |
 | Templates | `api/templates.rs` | yes, for every index | index, component, legacy, a delete |
@@ -409,9 +420,8 @@ the state unchanged). By what they write:
 | Security objects | `xpack/security/` (users, roles, keys, tokens, realms), `xpack/security/opensearch/` | no: they are the restrictions and who holds them, which the security privileges decide | none |
 | Other records | `xpack/watcher`, `xpack/transform`, `xpack/ml`, `xpack/entsearch` (connectors, search applications, experiments), `xpack/fleet.rs`, `xpack/logstash.rs`, `xpack/autoscaling.rs`, `xpack/chat`, `xpack/esql` (views, data sources), `opensearch/` (alerting, ML, notifications, search pipelines, relevance), `api/snapshots.rs` (repositories), `api/desired_nodes.rs`, `api/tasks.rs`, `seal.rs`, `query_suggestions.rs` | no | none |
 
-Not driven by a test, though the same check covers them: restore, follow, downsample, rollup,
-transform destinations, shrink and split, inference endpoints, GeoIP databases, a data
-stream alias.
+Not driven by a test, though the same check covers them: inference endpoints (a put asks
+its service), enrich policies and trained models as x-pack records, a data stream alias.
 
 The rest of `tests/dls_invariant.rs`: an alias-bounded caller's rollover; a data stream's
 lifecycle; a role that restricts gets alone; the chain (a job's owner changing the state
@@ -431,9 +441,16 @@ and by a k-NN search); and
 are read once and kept, so each way a role or a key changes between two checks: a query
 naming another field, an entry or a descriptor more and less, a role made and deleted, a
 key invalidated; the next document of a restricted writer is refused for the field named
-now and maps the field named no more).
+now and maps the field named no more); and
+`an_index_made_from_another_is_made_under_the_check` (a shrink, a split, a downsample, a
+rollup job's index, a transform's destination: by a caller that reads the source whole, so
+nothing older than the check refuses first; refused and nothing made where a restriction
+reaches the new name, made where none does, and made by the operator).
 
-Two tests keep the inventory from going stale without anyone reading it:
+Three tests keep the inventory from going stale without anyone reading it:
+
+- `every_x_pack_family_the_code_defines_has_a_decision`: every family the source hands to
+  the store has a row in `invariant::FAMILIES`, and every row is a family the source names.
 
 - `the_cluster_state_is_committed_in_one_place_behind_the_check`: the state has one writer,
   and the check runs in it before the save.
@@ -559,7 +576,10 @@ query changes what the query reads and reads every document.
   such a restriction matches, and writing documents is not a change of metadata. A role
   whose query looks documents up must not give its readers write on the index it reads.
   The same holds for `_user` metadata in a templated role query.
-- **An x-pack family wrongly listed inert.** The list is by hand.
+- **An x-pack family wrongly listed inert.** The decision is a person's, one by name for
+  every family the source names (`invariant::FAMILIES`). A family whose name is built at
+  run time, or handed to the store through a helper the scan doesn't follow, has no row: it
+  is decided by `INERT_FAMILIES`' prefixes alone.
 - **A request made for a caller the chain doesn't know.** The chain is built where requests
   are dispatched. Code that changed the state for a user without going through a request, or
   from a task spawned without the chain, would be the cluster's own to the check.

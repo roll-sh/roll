@@ -1,6 +1,7 @@
 //! A static site's edge functions, run (docs/apps/README.md, "Edge functions"; Netlify Edge
 //! Functions, Vercel's Middleware): a request to a path one names goes to the site's functions
-//! service (`<site>-fn`, Deno beside its Node server) instead of its files, as
+//! service (the one "Run its functions" made for it, kept by id: `functions_for`; Deno beside
+//! its Node server) instead of its files, as
 //! `/.roll/edge/<name>` with the visitor's path in `x-edge-path`. The function's `context.next()`
 //! comes back here at `x-edge-next`, a path on this listener (the service has its address as
 //! `ROLL_EDGE_BASE`, set at its start): [`NEXT`], signed for that deployment and the visitor's
@@ -44,7 +45,9 @@ impl Apps {
     /// site's functions service is there: that service's id, the function, and its `next` base.
     pub(crate) async fn edge_for(self: &Arc<Self>, service: &str, env: &str, tpl: &Template, path: &str, client: Option<&str>) -> Option<(String, String, String)> {
         let f = tpl.edge.iter().find(|f| apps_build::edge::runs_on(f, path))?;
-        let target = self.project_service(service, &tpl.edge_service).await;
+        // The service the site made to run them, by id, never one that took its name (review 33,
+        // finding 3).
+        let target = self.functions_service(service).await;
         // Without an apps address, its functions service has nowhere to call `next()` on.
         let (Some(target), true) = (target, self.cfg.otlp_base.is_some()) else {
             if self.edge_noted.lock().insert(format!("{service}/{env}/{}", f.name)) {
