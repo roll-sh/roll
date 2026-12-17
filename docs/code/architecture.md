@@ -523,8 +523,10 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
     delivery can be redelivered.
   - Pushes to other branches update the branch and open or revise its change. Deleting a
     branch closes its change, unless a PR owns it. Tags follow GitHub's.
-  - PRs into the default branch become changes. A same-repo PR adopts its branch's change.
-    PRs into other branches are ignored, because roll lands on the default branch. Title,
+  - PRs become changes. A same-repo PR adopts its branch's change. A PR into another branch
+    than the default one is a change with its `base_branch` kept, which roll never lands
+    (GitHub merges it) and which follows its PR when it's retargeted ([hosts.md](hosts.md),
+    "Merge requests into another branch"). Title,
     body and draft follow the PR (`edited`, `ready_for_review`, `converted_to_draft`); a PR
     going back to draft takes its change out of the merge queue.
   - A PR from a fork becomes an untrusted change (`trusted: false`). Its author has no write
@@ -590,7 +592,7 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
     when roll is ahead; with no push's `before`, the merge base is the newest of GitHub's first
     parents on roll's mainline), so a mirror stopped because GitHub had commits roll never saw
     resumes. Other branches are ingested when their head is a commit roll doesn't have; pull
-    requests into the default branch unless their change already matches.
+    requests (into any branch) unless their change already matches.
 - **When roll is down** (the client side): `roll land -R` and `roll change create` on a
   connected repo, and an agent thread's publish (`thread.publish`, whose grant names the repo's
   GitHub side), fall back to pushing a branch of their own to GitHub and opening a pull request

@@ -1199,6 +1199,52 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     assert!(matches!(e.engine.replay(&p.id, "ada").await, Err(roll_previews::Error::Conflict(_))));
 }
 
+/// A change into another branch than its repo's default one (a stack's upper pull request, one
+/// into a release branch) is compared with that branch's preview when the project has one, and
+/// with main's when it doesn't, each saying which branch; moved to another branch on its host,
+/// it's compared with that one's from then on.
+#[tokio::test]
+async fn a_change_into_another_branch_is_compared_with_that_branchs_preview() {
+    let e = env(json!({ "enabled": true, "visual_review": "check", "checks": { "screenshot": true } }));
+    let png = |v: u8| {
+        let mut out = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    };
+    *e.apps.shot.lock() = Some(png(0));
+    // The project previews `release/2`; `release/3` it doesn't.
+    e.code.heads.lock().insert("acme/web@release/2".into(), "cs_rel2".into());
+    let (release, _) = e.engine.create(&e.project, "acme/web", Some("release/2"), None, "ada").await.unwrap();
+    e.code.open(ChangeInfo { base_branch: Some("release/2".into()), ..change("chg_1", 1) });
+    e.code.open(ChangeInfo { base_branch: Some("release/3".into()), ..change("chg_2", 2) });
+    e.code.open(change("chg_3", 3));
+    let seen = |change: &str| e.engine.store.preview(&e.engine.store.row_by_change(change).unwrap().unwrap().id).unwrap();
+    let with = |change: &str| e.engine.store.row_by_change(change).unwrap().and_then(|r| e.engine.store.preview(&r.id).unwrap().base_change).map(|b| (b.branch, b.percent));
+    passes_until(&e, "each compared", || ["chg_1", "chg_2", "chg_3"].iter().all(|c| with(c).is_some())).await;
+    // Into `release/2`: that branch's preview. Into `release/3`, which has none: main's, as
+    // one into main is. Each says the branch it's into.
+    assert_eq!((with("chg_1"), with("chg_2"), with("chg_3")), (Some(("release/2".into(), 0.0)), Some(("main".into(), 0.0)), Some(("main".into(), 0.0))));
+    assert_eq!((seen("chg_1").base_branch, seen("chg_2").base_branch, seen("chg_3").base_branch), (Some("release/2".into()), Some("release/3".into()), None));
+    // The pictures are that branch's: `release/2` looks different from main, and the change
+    // into it looks like `release/2` (no run of the passes below takes another over these).
+    *e.apps.shot.lock() = None;
+    let main = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.is_baseline()).expect("main's preview");
+    let chg = e.engine.store.row_by_change("chg_1").unwrap().unwrap();
+    e.engine.store.set_screenshot(&main.id, "cs_main", &png(255), None, None).unwrap();
+    e.engine.store.set_screenshot(&release.id, "cs_rel2", &png(128), None, None).unwrap();
+    e.engine.store.set_screenshot(&chg.id, &chg.head, &png(128), None, None).unwrap();
+    // Moved to main on its host (the branch under it merged): compared with main's, which differs.
+    e.code.edit("chg_1", |c| c.base_branch = None);
+    e.engine.pass().await.unwrap();
+    assert_eq!((with("chg_1"), seen("chg_1").base_branch), (Some(("main".into(), 100.0)), None));
+    // And back into `release/2`: the same as that branch's preview again.
+    e.code.edit("chg_1", |c| c.base_branch = Some("release/2".into()));
+    e.engine.pass().await.unwrap();
+    assert_eq!((with("chg_1"), seen("chg_1").base_branch), (Some(("release/2".into(), 0.0)), Some("release/2".into())));
+    // What roll code hears names the branch, for the pull request's comment.
+    assert_eq!(e.code.last_report("chg_1").base_branch.as_deref(), Some("release/2"));
+}
+
 #[tokio::test]
 async fn a_visual_change_waits_for_someone_to_accept_it_at_each_head() {
     let e = env(json!({ "enabled": true, "visual_review": "check", "checks": { "screenshot": true } }));
