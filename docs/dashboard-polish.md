@@ -2956,6 +2956,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Update branch skips a changeset main already has (nothing left of it), as git does, and says why
   it can't replay here (a merge, too long) from a typed stop rather than an error's words.
 
+## Small browse fixes (#SMALL)
+
+- A semicolon CSV (a spreadsheet's where a comma is the decimal point) reads as its columns: the
+  first line's separator outside quotes decides.
+- Editing an empty file previews its first lines as added, with no blank line removed.
+- The editor's Edit / Preview changes switch is a radio group's: one tab stop, the arrows move.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2971,10 +2978,8 @@ Ranked by what a person notices first. The top item is in progress.
    fork's blame in lockdown.
 3. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
-   ref; a semicolon CSV is one column; the table isn't searchable or virtualized; an empty file
-   edited previews a blank line removed.
-4. **The twenty-fifth review's rest** (#2760-#2765): a new file and Markdown have no preview; the editor's view switch has no
-   arrow keys; delete mode doesn't guard a typed message; opening the editor runs the folder's
+   ref; the table isn't searchable or virtualized.
+4. **The twenty-fifth review's rest** (#2760-#2765): a new file and Markdown have no preview; delete mode doesn't guard a typed message; opening the editor runs the folder's
    last-change scan it doesn't use.
 5. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
