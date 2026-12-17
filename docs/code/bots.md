@@ -2090,6 +2090,9 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `GET`, `POST …/bots/{handle}/exchanges` | the bot's own turn | `{to, mode, message}` → `Exchange` (201, or 200 when already sent); → `Exchange[]` | 403 `not_a_turn`, `cannot_summon`; 409 `turn_ended`, `ancestor`, `too_deep`; 429 `too_many_messages`; 413 | W |
 | `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin; in their session (§4.2) | → `BotAction` | 403 for a bot, `needs_session` for any other token; 404; 409 `undone`, `in_use`, `not_undoable` | W, session only |
 | `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none; in their session (§4.2) | `{option, text}` → `BotRequest` | 403 `needs_session` (a token); 409 `answered`, 410 `expired` | W, session only |
+| `GET …/bots/{handle}/profile` | bot (its turn, for its person only) | → `BotProfileRead` (notes only in the person's own chat) | 403 `not_a_turn` | R |
+| `POST …/bots/{handle}/profile` | bot, in its person's own chat, from a turn that read nothing untrusted | `{kind: "preference" \| "note", text}` → 201 `{status: "saved", entry, action}`; `{kind: "secret", name}` → 202 `{status: "waiting_on_person", approval}` | 400 (a value sent), 403 `not_your_chat`, `untrusted_turn`, `not_a_turn`; 413; 429 `profile_full` | W |
+| `DELETE …/bots/{handle}/profile/{id}` | as above | → `{status: "forgotten", action}` | 403, 404 | W |
 | `GET …/bots/settings` | member | → `OwnerBotSettings` | | R |
 | `PUT …/bots/settings` | admin | `OwnerBotSettings` (without read-only fields) → `OwnerBotSettings` | 400 `no_endpoint`, 400 `no_pool` | ADMIN |
 | `GET …/bots/me` | member (an org) | → `MemberSetup` | | R |
@@ -2158,6 +2161,16 @@ included: rolld passes `/v1/code` to roll code (`Access::Product`), and the cata
 above decide a scoped token.
 | `GET /v1/code/bots/inbox` | a signed-in person | → `InboxItem[]`: their Needs-you across every owner | R |
 | `GET /v1/code/bots/digest?date=2026-12-06` | a signed-in person | → `Digest` for the owners they're in | R |
+| `GET /v1/code/me/profile` | the person (any credential of theirs that isn't a bot's or agent's; the operator 404, an org's token 403) | → `Profile` | R |
+| `POST /v1/code/me/profile` | the person, in their session | `{kind, text}` → 201 `ProfileEntry` | W, session only |
+| `PATCH /v1/code/me/profile/{id}` | the person, in their session | `{text}` → `ProfileEntry` | W, session only |
+| `DELETE /v1/code/me/profile/{id}` | the person | → 204 | W |
+| `PUT /v1/code/me/profile/settings` | the person, in their session | `{other_bots}` → `Profile` | W, session only |
+
+`POST /v1/code/repos` from a bot's turn follows §4.5: no `owner` is the turn's space; the other
+space, or an org bot's chat with no place yet, answers 202 `{approval}` (`place`), made as the
+person on their `space:<owner>` answer. `OwnerBotSettings.personal_work` is §3.1's; a chat's
+`Chat.space` is where its things go once its person chose.
 
 ### 8.5 Idempotency
 
@@ -2645,6 +2658,7 @@ each. A land or a refused turn is a result, not an error.
 | `set_work_blockers` | `PUT /v1/code/work/{id}/blockers` | leads |
 | `update_work_plan` | `PUT /v1/code/work/{id}/plan` | leads |
 | `remember` | `POST …/bots/{handle}/memory` | bots |
+| `save_to_profile`, `read_my_profile`, `forget_from_profile` | `POST`, `GET …/bots/{handle}/profile`, `DELETE …/profile/{id}` | bots, for the person they work for (§7.9) |
 | `bot_chat`, `chat_bot` | `GET`, `POST …/bots/{handle}/chat` | people's agents |
 | `message_teammate`, `teammate_replies` | `POST`, `GET …/bots/{handle}/exchanges` | bots (§5.10) |
 | `make_bot`, `change_bot`, `delete_bot` | `POST …/bots`, `PATCH`, `DELETE …/bots/{handle}` | bots within their person's rights (§4.4), admins' agents |
@@ -2657,7 +2671,7 @@ each. A land or a refused turn is a result, not an error.
 The existing `create_work`, `request_review`, `comment` and `claim_work` stay as they are.
 
 There's no tool for these routes, and each gets a line in `no-tool.txt` saying why:
-- **a person's call**: settings, `bots/me`, the emergency stops, answering a request, approving a
+- **a person's call**: settings, `bots/me`, their own profile (`/v1/code/me/profile…`), the emergency stops, answering a request, approving a
   plan, undoing what a bot did, editing, confirming and forgetting a memory;
 - **a credential's**: the pool's routes;
 - **an admin view**: seats, audit;
@@ -3429,6 +3443,22 @@ export interface Digest {
            needs: { user: string; count: number }[]; usd: number }[];
   sessions: SessionSummary[];
 }
+```
+
+Where things go and the person's profile (§4.5, §7.9), as `bots-api.ts` has them:
+
+```ts
+export interface Space { kind: "personal" | "org"; owner: string }
+export interface PlaceRequest { what: string; ask: boolean }           // BotRequest.place
+// BotRequest.profile_secret: { name } | null; Chat.space: Space | null; Loaded.preferences: number
+// OwnerBotSettings.personal_work: boolean; BotActionKind adds "repo.created", "profile.saved", "profile.forgotten"
+export interface Profile { preferences: ProfileEntry[]; notes: ProfileEntry[]; other_bots: boolean }
+export interface ProfileEntry {
+  id: string; kind: "preference" | "note"; text: string;
+  source: { kind: "person" } | { kind: "bot"; bot: string | null; turn: string };
+  created_at: number; updated_at: number;
+}
+export interface BotProfileRead { person: string; preferences: ProfileEntry[]; preferences_off: boolean; notes: ProfileEntry[] | null }
 ```
 
 ---

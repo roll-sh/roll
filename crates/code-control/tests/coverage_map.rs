@@ -51,6 +51,7 @@ const ROUTERS: [&str; 28] = [
     "crates/code-control/src/bots/goals.rs",
     "crates/code-control/src/bots/memory.rs",
     "crates/code-control/src/bots/pool.rs",
+    "crates/code-control/src/bots/profile.rs",
     "crates/code-control/src/bots/requests.rs",
     "crates/code-control/src/bots/schedules.rs",
     "crates/code-control/src/bots/settings.rs",
@@ -111,7 +112,7 @@ fn every_route_tool_and_event_has_tests_in_the_map() {
         }
     }
     let tools: Vec<String> = code_control::mcp::tools().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(tools.len(), 124);
+    assert_eq!(tools.len(), 127);
     for t in &tools {
         if !has_row(&rows, t) {
             missing.push(format!("MCP tool {t}"));

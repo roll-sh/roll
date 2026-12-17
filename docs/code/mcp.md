@@ -282,6 +282,9 @@ one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok
 `credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls are the bot's rows. Never the
 arguments or the answer. The operator's token, an open daemon's callers and callers with no token
 have no owner and aren't logged here. Rows are kept 90 days (roll-access's audit log's default).
+The one exception: a bot's turn's `save_to_profile` and `forget_from_profile` aren't the owner's
+rows. They write only the turn's own person's profile (docs/code/bots.md §7.9), which is theirs and
+never the org's record; `read_my_profile` is logged, by name, as reading the person's preferences.
 - `claim_work` returns `{work: null}` when nothing matches.
 - Every `/v1/code` route the routers declare is a tool's or has a reason, method by method.
   `ROUTES` in `src/mcp.rs` lists the routes each tool calls; `src/no-tool.txt` lists every other
