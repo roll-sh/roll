@@ -302,6 +302,17 @@ pub struct Sources {
     unread: Option<String>,
 }
 
+/// Whether a record is the one its sources were read from, compared in order: a record a
+/// state carries over is a copy, with its keys where they were. One whose keys come in
+/// another order reads as changed and is read again, never the other way round.
+fn unchanged(was: &Value, is: &Value) -> bool {
+    match (was, is) {
+        (Value::Obj(a), Value::Obj(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|((k, v), (l, w))| k == l && unchanged(v, w)),
+        (Value::Arr(a), Value::Arr(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, w)| unchanged(v, w)),
+        _ => was == is,
+    }
+}
+
 /// Past this many lists of names that no source holds any more, the next sources are read
 /// from nothing.
 const STALE_PATTERNS: usize = 4096;
@@ -334,7 +345,7 @@ impl Sources {
             }
             let again = |id: &str, record: &Value| -> Option<Arc<Group>> {
                 let b = before.as_ref()?;
-                (b.families[n].as_ref()?.get(id)? == record).then(|| b.groups[n].get(id).cloned()).flatten()
+                unchanged(b.families[n].as_ref()?.get(id)?, record).then(|| b.groups[n].get(id).cloned()).flatten()
             };
             let mut out = BTreeMap::new();
             read(&mut patterns, &mut out, &again);
