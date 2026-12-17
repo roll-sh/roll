@@ -2935,7 +2935,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   timeline, as are turning it on and off. A queue repo's Land waits for its checks already; a
   host's pull request auto-merges on the host; an agent can't turn it on (`person_auto_land`).
 
-## The thirty-fifth review's fixes: auto-land and Update branch (#RIGHTS)
+## The thirty-fifth review's fixes: auto-land and Update branch (#2942)
 
 - Auto-land waits for every check it must have, reported at its head (the repo's required and each
   `roll.toml` declares): a revision starts with none, so it no longer landed untested code right
