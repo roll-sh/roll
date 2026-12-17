@@ -934,6 +934,7 @@ async fn a_checks_whole_output_is_read_page_by_page() {
         cache: None,
         network: None,
         hardened: true,
+        disk_bytes: None,
         keep: false,
         own_image: false,
     };
@@ -962,6 +963,7 @@ fn service_job(name: &str, run: &str, port: Option<u16>) -> code_preview::Job {
         cache: None,
         network: None,
         hardened: false,
+        disk_bytes: None,
         keep: port.is_none(),
         own_image: false,
     }
@@ -982,7 +984,7 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     // It closes no network: a job that asks for one of its own (a preview held to roll's
     // products) is refused, never made on the open one.
     assert!(!e.fargate.can().closed_egress && !e.fargate.can().browser && !e.fargate.can().images);
-    let closed = code_preview::Job { network: Some(code_preview::isolation::Network { name: "roll-previews-net-1".into(), gateway: "10.253.0.1".into() }), ..service_job("roll-previews-web-closed", "node app.js", Some(3000)) };
+    let closed = code_preview::Job { network: Some(code_preview::isolation::Network { name: "roll-previews-net-1".into(), gateway: "10.253.0.1".into(), closed: true }), ..service_job("roll-previews-web-closed", "node app.js", Some(3000)) };
     let refused = e.fargate.prepare(&closed, tree.path()).await.unwrap_err().to_string();
     assert!(refused.contains("a network with no route out, which a Fargate task can't have"), "{refused}");
     assert!(e.fargate.start(&closed.name, 3000).await.is_err() && e.fake.calls("RunTask").is_empty(), "nothing of it runs");

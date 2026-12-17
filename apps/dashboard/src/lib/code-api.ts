@@ -1488,10 +1488,13 @@ export interface ReviewRequest {
 /** A comment on lines of a file, sent with a review. */
 export interface NewReviewComment {
   path: string;
+  /** 0 with `subject: "file"`: on the whole file. */
   line: number;
   start_line?: number;
   side?: ThreadSide;
   body: string;
+  /** `file`: a comment on the whole file (GitHub's), no line. */
+  subject?: "file";
 }
 
 export interface ReviewSettings {

@@ -798,9 +798,12 @@ impl Code {
             None => None,
         };
         let settings = self.settings_cached(&r.id);
-        c.blockers = self.blockers(&r, &c, &settings);
+        // One reading of the credentials' validity answers for both, so a check that answers
+        // in between never shows in one and not the other.
+        let validity = self.unstored_validity(&r, &c);
+        c.blockers = self.blockers_seen(&r, &c, &settings, &validity);
         c.notices = self.env_notices(&r, &c);
-        c.notices.extend(self.unstored_findings(&r, &c, &settings, false));
+        c.notices.extend(self.unstored_findings(&r, &c, &settings, false, &validity));
         c.notices.extend(crate::hosts::reviews::notices(self, &c));
         c.review = self.review_summary(&r, &c);
         Ok(c)
