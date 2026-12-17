@@ -67,18 +67,9 @@ SELECT last_value, is_called FROM a360_rk_seq;
 RESET enable_indexscan;
 SET enable_bitmapscan = off;
 
--- EXPLAIN ANALYZE of the never fetched scan (its lines without the run's figures: roll shows a
--- node opened and never read as "actual rows=0.00 loops=1", where 18.6 shows "never executed"),
--- then of the same scan fetched
-CREATE FUNCTION a360_rk_lines(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$
-DECLARE ln text;
-BEGIN
-  FOR ln IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
-    CONTINUE WHEN ln !~ 'Index Scan|Index Cond|Index Searches|InitPlan|Seq Scan on a360_rk_z';
-    RETURN NEXT regexp_replace(btrim(ln), ' \((actual [^)]*|never executed)\)$', '');
-  END LOOP;
-END $$;
-SELECT a360_rk_lines('SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = (SELECT min(x) FROM a360_rk_z)');
+-- EXPLAIN ANALYZE of the never fetched scan, then of the same scan fetched, the whole output
+-- compared
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_rk_a a JOIN a360_rk_e e ON e.k = a.k WHERE a.v = (SELECT min(x) FROM a360_rk_z);
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_rk_a a WHERE a.v = (SELECT min(x) FROM a360_rk_z);
 
 -- a parameterized inner index scan under a nested loop of 40 outer rows: bound again at each
@@ -96,7 +87,6 @@ SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOI
 RESET enable_material;
 RESET enable_hashjoin;
 
-DROP FUNCTION a360_rk_lines(text);
 RESET enable_bitmapscan;
 RESET enable_seqscan;
 RESET enable_mergejoin;
