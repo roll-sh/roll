@@ -134,6 +134,21 @@ pub(super) struct Command<'s> {
     prev: i64,
 }
 
+/// A concurrent build's phase between its builds (PROGRESS_CREATEIDX_PHASE_*: 1 waiting for
+/// writers before build, 3 waiting for writers before validation, 4 index validation:
+/// scanning index, 6 index validation: scanning table, 7 waiting for old snapshots), when the
+/// session reports a CREATE INDEX: its subphase and counts cleared.
+pub(super) fn report_phase(d: &Ddl, phase: i64) {
+    let p = &d.ctx.sess.progress;
+    if p.command.load(Ordering::Acquire) != Progress::CREATE_INDEX {
+        return;
+    }
+    p.set(PHASE, phase);
+    for i in [SUBPHASE, TUPLES_TOTAL, TUPLES_DONE, BLOCKS_TOTAL, BLOCKS_DONE] {
+        p.set(i, 0);
+    }
+}
+
 pub(super) fn command(cell: &std::cell::Cell<i64>, cmd: i64) -> Command<'_> {
     Command { prev: cell.replace(cmd), cell }
 }

@@ -3689,6 +3689,37 @@ impl Ddl<'_, '_> {
         self.delete_index_storage(t, ix, false)
     }
 
+    /// validate_index (a concurrent build's third transaction): every row the transaction's
+    /// snapshot sees gets its entry in index `ix` where it lacks one, a unique index checking
+    /// its key as an insertion does (`dml::validate_entry`). Those are the rows the build's
+    /// snapshot didn't see, written by transactions that began before the index was ready (so
+    /// didn't maintain it) and that `WaitForLockers` has seen end. Reads the table once
+    /// (table_index_validate_scan; pg_stat counts it as the build's scan).
+    pub(super) fn validate_index(&mut self, t: &Table, ix: &Index) -> Result<()> {
+        let ta = Arc::new(t.clone());
+        // (Bound INVALID as it is, from this command's catalog: `build_index`'s way.)
+        let mut b = self.binder();
+        b.cat = Arc::new(self.cat.clone());
+        let Some(bix) = b.bound_indexes_all(&ta)?.into_iter().find(|b| b.index.oid == ix.oid) else {
+            return Err(crate::error::internal("index not found"));
+        };
+        if !crate::exec::scan::stores_entries(&bix) {
+            return Ok(());
+        }
+        crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
+        let scope = IndexScope::enter(&bix, self);
+        for r in self.scan_rows(t) {
+            self.ctx.check()?;
+            let (dkey, row) = r?;
+            crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
+            if let Some(vals) = index_values(&bix, &row, self)? {
+                crate::exec::dml::validate_entry(t, &bix, &vals, &dkey, self.ctx)?;
+            }
+        }
+        drop(scope);
+        Ok(())
+    }
+
     /// Fill a new index from the table's rows, checking uniqueness.
     pub(super) fn build_index(&mut self, t: &Table, ix: &Index) -> Result<()> {
         // (The build reads the table with a sequential scan: pg_stat_*_tables' seq_scan,

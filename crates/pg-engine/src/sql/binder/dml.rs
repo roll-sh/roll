@@ -56,11 +56,12 @@ impl Binder<'_, '_> {
 
     fn bound_indexes_inner(&mut self, t: &Arc<Table>, invalid: bool) -> Result<Vec<BoundIndex>> {
         let mut ixs = self.cat.table_indexes(t);
-        // An index a failed concurrent build left INVALID isn't kept up (indisready). One the
-        // index key format 4 upgrade left INVALID on the keys before is
-        // (`Catalog::bpchar_legacy_keys`).
+        // Writers keep up every index that is ready (indisready), valid or not: a concurrent
+        // build's once it is built and before it is validated. One a failed concurrent build
+        // left INVALID and not ready isn't kept up. One the index key format 4 upgrade left
+        // INVALID on the keys before is (`Catalog::bpchar_legacy_keys`).
         if !invalid && t.partkey.is_none() {
-            ixs.retain(|i| i.valid || self.cat.bpchar_legacy_keys.contains(&i.oid));
+            ixs.retain(|i| i.valid || !i.not_ready || self.cat.bpchar_legacy_keys.contains(&i.oid));
         }
         if let Some(p) = t.pkey_index
             && !ixs.iter().any(|i| i.oid == p)

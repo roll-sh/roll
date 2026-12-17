@@ -1172,7 +1172,7 @@ impl Ddl<'_, '_> {
     }
 
     /// Lock relation `oid` (a lockdefs.h mode) until the transaction ends, by oid.
-    fn lock_relation_oid(&self, oid: u32, mode: i32) -> Result<()> {
+    pub(super) fn lock_relation_oid(&self, oid: u32, mode: i32) -> Result<()> {
         let Some(lm) = crate::txn::locks::LockMode::from_number(mode) else {
             return Ok(());
         };

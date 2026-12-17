@@ -307,16 +307,6 @@ impl Ddl<'_, '_> {
                 super::table::lockmode::SHARE
             },
         )?;
-        // DefineIndex's concurrent build waits for the table's writers (WaitForLockers
-        // with ShareLock) before it builds and validates.
-        // (Each phase is a transaction of its own: a virtual transaction id each.)
-        if s.concurrent {
-            self.ctx.sess.proc.next_transaction();
-            self.ctx
-                .txn
-                .borrow_mut()
-                .wait_for_lockers(t.oid, crate::txn::locks::LockMode::Share)?;
-        }
         // (The build writes the table's statistics: `refresh_after_locks`.)
         if word == "table" {
             self.refresh_after_locks(&[t.oid])?;
@@ -499,47 +489,16 @@ impl Ddl<'_, '_> {
         self.cat.put_storage(t.clone());
         self.cat.put_index(ix.clone());
         if t.partkey.is_none() {
+            // (DefineIndex builds a temporary table's index as a plain CREATE INDEX does.)
+            let concurrent = s.concurrent && !t.temporary;
             let sess = self.ctx.sess;
-            let _progress = super::idxprogress::command(&sess.index_progress, if s.concurrent { 2 } else { 1 });
-            // DefineIndex commits the index before it builds it concurrently: a build
-            // that fails leaves it there, INVALID, and (failing in index_concurrently_build,
-            // before the phase that marks it ready) not ready for inserts.
-            if s.concurrent
-                && !t.temporary
-                && let Some(e) = self.index_build_error(&t, &ix)?
-            {
-                self.cat.put_index(Index {
-                    valid: false,
-                    not_ready: true,
-                    ..ix.clone()
-                });
-                self.save()?;
-                self.ctx.sess.commit_on_error.set(true);
-                return Err(e);
-            }
-            if !s.concurrent {
+            let _progress = super::idxprogress::command(&sess.index_progress, if concurrent { 2 } else { 1 });
+            if !concurrent {
                 self.lock_new_relation(ix.oid)?;
                 self.build_index(&t, &ix)?;
                 self.check_xmin_after_build(&t, ix.oid, None)?;
             } else {
-                // DefineIndex's later phases: after the build, the table's writers again
-                // (WaitForLockers, ShareLock), then the transactions with snapshots older
-                // than the validation's (WaitForOlderSnapshots). A build on plain columns
-                // is one others' builds needn't wait for (PROC_IN_SAFE_IC).
-                let safe = ix.predicate.is_none()
-                    && ix.columns.iter().all(|c| matches!(c.key, crate::catalog::IndexKey::Column(_)));
-                self.ctx.txn.borrow().set_safe_index_build(safe);
-                let r = self.fold_index_predicate(&t, &ix).and_then(|_| self.build_index(&t, &ix)).and_then(|_| {
-                    let mut txn = self.ctx.txn.borrow_mut();
-                    self.ctx.sess.proc.next_transaction();
-                    txn.wait_for_lockers(t.oid, crate::txn::locks::LockMode::Share)?;
-                    txn.wait_for_older_snapshots()?;
-                    // (The last phase marks the index valid.)
-                    self.ctx.sess.proc.next_transaction();
-                    Ok(())
-                });
-                self.ctx.txn.borrow().set_safe_index_build(false);
-                r?;
+                self.create_index_phases(&t, ix)?;
             }
         } else if rv.inh {
             for p in self.cat.partitions(t.oid) {
@@ -552,6 +511,77 @@ impl Ddl<'_, '_> {
         }
         self.save()?;
         Ok("CREATE INDEX".into())
+    }
+
+    /// CREATE INDEX CONCURRENTLY in DefineIndex's transactions (`Ddl::next_phase`), roll's
+    /// own for PostgreSQL 18's:
+    /// 1. the index goes in the catalog INVALID and not ready, and commits: writers don't
+    ///    maintain it, the planner leaves it out, and a failure from here on leaves it so;
+    /// 2. once the table's writers that may not know of it have ended (WaitForLockers,
+    ///    ShareLock), it is built from the rows (`build_index`: the build is the check, a
+    ///    unique one's too) and made ready, and commits: writers from here on maintain it;
+    /// 3. once the writers that began before it was ready have ended, the rows they wrote that
+    ///    the build's snapshot didn't see get their entries (`validate_index`, when any row
+    ///    changed since that snapshot); then every
+    ///    transaction whose snapshot is older than this one's has ended
+    ///    (WaitForOlderSnapshots), so none can plan without the index's entries (they are
+    ///    versions of the build's commit: `IndexSince`); and it is made valid.
+    ///
+    /// Each transaction locks the table and the index again (ShareUpdateExclusiveLock), as
+    /// the session locks PostgreSQL takes hold them; one dropped meanwhile ends the statement.
+    /// A build on plain columns is one others' WaitForOlderSnapshots skip (PROC_IN_SAFE_IC).
+    pub(super) fn create_index_phases(&mut self, t: &Table, ix: Index) -> Result<()> {
+        use super::table::lockmode::SHARE_UPDATE_EXCLUSIVE;
+        use crate::txn::locks::LockMode;
+        let (table, oid) = (t.oid, ix.oid);
+        let relock = [(table, SHARE_UPDATE_EXCLUSIVE), (oid, SHARE_UPDATE_EXCLUSIVE)];
+        let safe = ix.predicate.is_none() && ix.columns.iter().all(|c| matches!(c.key, IndexKey::Column(_)));
+        let _held = self.session_locks(&relock)?;
+        // (pg_stat_progress_create_index for the whole statement: DefineIndex starts it before
+        // its first wait. The build's own report goes into it.)
+        let _report = super::idxprogress::IndexProgress::start(self, t, &ix, None);
+        self.cat.put_index(Index { valid: false, not_ready: true, ..ix });
+        self.next_phase(&relock)?;
+        // (2) The build.
+        let (t, ix) = self.phase_objects(table, oid)?;
+        self.ctx.txn.borrow().set_safe_index_build(safe);
+        super::idxprogress::report_phase(self, 1);
+        self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
+        self.fold_index_predicate(&t, &ix)?;
+        // (No newer than the snapshot the build reads the rows at.)
+        let build_ts = self.ctx.txn.borrow().snapshot_ts();
+        self.build_index(&t, &ix)?;
+        self.cat.put_index(Index { not_ready: false, ..(*self.cat.indexes[&oid]).clone() });
+        self.ctx.txn.borrow().set_safe_index_build(false);
+        self.next_phase(&relock)?;
+        // (3) Validation, the older snapshots, valid.
+        let (t, ix) = self.phase_objects(table, oid)?;
+        self.ctx.txn.borrow().set_safe_index_build(safe);
+        super::idxprogress::report_phase(self, 3);
+        self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
+        super::idxprogress::report_phase(self, 6);
+        // (Only rows committed after the build's snapshot can lack an entry: none when no
+        // version of the table's rows is newer, `Store::changed_since`, which says so for
+        // every such commit, those of the writers just waited for among them.)
+        let rows = crate::storage::keys::index_prefix(table, 0);
+        if self.ctx.sess.db.store.changed_since(&rows, &crate::storage::keys::prefix_end(&rows), build_ts) {
+            self.validate_index(&t, &ix)?;
+        }
+        super::idxprogress::report_phase(self, 7);
+        self.ctx.txn.borrow_mut().wait_for_older_snapshots()?;
+        self.ctx.txn.borrow().set_safe_index_build(false);
+        self.cat.put_index(Index { valid: true, ..ix });
+        Ok(())
+    }
+
+    /// A concurrent build's table and index as its next transaction reads them, or the error
+    /// when one went meanwhile.
+    pub(super) fn phase_objects(&self, table: u32, oid: u32) -> Result<(Table, Index)> {
+        let gone = |what: &str| Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("{what} was removed concurrently"));
+        // (A materialized view's storage too: `index_table`.)
+        let t = self.cat.index_table(table).map(|t| (*t).clone()).ok_or_else(|| gone("table"))?;
+        let ix = self.cat.indexes.get(&oid).map(|i| (**i).clone()).ok_or_else(|| gone("index"))?;
+        Ok((t, ix))
     }
 
     /// RelationGetIndexPredicate as a concurrent build opens its index: the predicate goes

@@ -1502,6 +1502,25 @@ pub fn check_statement_rechecks(ctx: &ExecCtx) -> Result<()> {
     run_deferred(ctx, &|d| d.stmt)
 }
 
+/// validate_index's insertion of row `dkey`'s entry in index `bix` (its key values `vals`),
+/// when the index lacks it (`Ddl::validate_index`): a row the build's snapshot didn't see,
+/// written by a transaction that began before the index was ready. A unique index checks
+/// the key as an insertion does (_bt_check_unique). Whether an entry went in.
+pub(crate) fn validate_entry(t: &Table, bix: &BoundIndex, vals: &[Value], dkey: &[u8], ctx: &ExecCtx) -> Result<bool> {
+    let k = index_entry_key(t, &bix.index, vals, dkey, &bix.colls);
+    if ctx.txn.borrow().get(&k)?.is_some() {
+        return Ok(false);
+    }
+    if bix.index.unique
+        && (bix.index.nulls_not_distinct || !vals.iter().any(Value::is_null))
+        && let Some((_, other)) = index_conflict(t, bix, vals, Some(dkey), None, Dirty::Wait, false, ctx)?
+    {
+        return Err(index_violation(t, bix, vals, other.as_deref(), ctx));
+    }
+    ctx.txn.borrow_mut().put(k, dkey.to_vec())?;
+    Ok(true)
+}
+
 /// Write a row's index entries.
 pub fn put_index_entries(
     t: &Table,
