@@ -510,6 +510,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values */,
                           skipped?: {pages, stories, first_stories} /* what its screenshot run left out: pages past a run's ten, stories it didn't take (ids are its code's) */,
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
+                          sign_off?: {state: 'pending' | 'nobody' | 'waiting' | 'signed', required: boolean, head, signed?: string[], waiting?: string[]} /* the project's sign_off rule (roll previews' "A sign-off from the people you name"): the roll/sign-off status, who signed off on its preview at head and who is still asked, by roll handle */,
                           open_notes?: {required: boolean, open: number, outside: number} /* the project's notes rule: the roll/notes status, pending while open > 0; required also a blocker; outside: of them, from outside the team */,
                           earlier?: [{service, head, url, own_data}] /* earlier pushes still reachable, newest first; own_data: on its own copy of the data, as its head left it (else the preview's) */,
                           visual_change?: {since, percent, phone_percent?} /* how much the first service's page changed since the screenshot at an earlier head */,
@@ -555,6 +556,7 @@ Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* qu
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "base_branch" /* a host's merge request into another branch than the default one: roll lands on the default branch only, so its host merges it; no bypass lands over it */
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
+                   | "sign_off" /* someone its preview asked hasn't signed off on it at its head, or nobody was asked there yet (roll previews' sign_off = "required"); its own author's never counts */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
                    | "secret_missing" /* a notice, on a trusted change in a repo that isn't public: it reads an environment variable some roll secrets environment doesn't set (the key only) */
