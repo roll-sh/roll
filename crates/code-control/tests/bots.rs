@@ -4000,3 +4000,41 @@ async fn the_issue_list_marks_blocked_issues() {
     let list = w.as_person("ana", "GET", "/v1/code/repos/acme/web/work", None).await.1;
     assert_eq!(blocked(list, "Migration"), Some(0), "a done blocker doesn't block");
 }
+
+/// Auto-land (GitHub's auto-merge): a writer turns it on, and the change lands as theirs once its
+/// checks have passed; off, it waits for a person's Land. A bot can't turn it on.
+#[tokio::test]
+async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
+    let w = world().await;
+    let change = w.change("acme/web").await;
+    let check = |status: &str| json!({ "name": "build", "status": status, "source": "external" });
+    w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(check("running")), A).await;
+    let at = format!("/v1/code/changes/{change}/auto-land");
+    let (s, c) = w.as_person("ana", "PUT", &at, None).await;
+    assert_eq!((s, &c["auto_land"]), (StatusCode::OK, &json!({ "by": "ana" })), "{c}");
+    // Its check still running: it waits.
+    assert_eq!(w.a.req("GET", &format!("/v1/code/changes/{change}"), None, A).await.1["state"], "open");
+    w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(check("success")), A).await;
+    let mut landed = json!(null);
+    for _ in 0..100 {
+        landed = w.a.req("GET", &format!("/v1/code/changes/{change}"), None, A).await.1;
+        if landed["state"] == "landed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(landed["state"], "landed", "{landed}");
+    assert_eq!(landed["ended_by"], "ana", "{landed}");
+    let events = w.a.req("GET", &format!("/v1/code/changes/{change}/events"), None, A).await.1;
+    assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "auto_land" && e["data"]["on"] == true && e["by"] == "ana"), "{events}");
+    // Off again: no auto-land, a line on the timeline.
+    let other = w.change("acme/web").await;
+    let at = format!("/v1/code/changes/{other}/auto-land");
+    w.a.req("POST", &format!("/v1/code/changes/{other}/checks"), Some(check("running")), A).await;
+    w.as_person("ana", "PUT", &at, None).await;
+    let (s, c) = w.as_person("ana", "DELETE", &at, None).await;
+    assert_eq!((s, c.get("auto_land")), (StatusCode::OK, None), "{c}");
+    w.a.req("POST", &format!("/v1/code/changes/{other}/checks"), Some(check("success")), A).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(w.a.req("GET", &format!("/v1/code/changes/{other}"), None, A).await.1["state"], "open", "off: it waits for a person");
+}

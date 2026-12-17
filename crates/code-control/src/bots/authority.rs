@@ -77,6 +77,14 @@ impl Code {
         Ok(())
     }
 
+    /// `403 person_auto_land`: auto-land lands as a person's own landing.
+    pub(crate) fn refuse_agent_auto_land(caller: &Caller) -> Result<()> {
+        if caller.bot().is_some() || caller.agent().is_some() {
+            return Err(Error::Coded(403, "person_auto_land", "A person turns on auto-land: an agent lands when it's ready, or asks.".into()));
+        }
+        Ok(())
+    }
+
     /// `403 person_update`: Update branch is a person's (an agent merges on its own machine and
     /// pushes, as it does any change).
     pub(crate) fn refuse_agent_update(caller: &Caller) -> Result<()> {

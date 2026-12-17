@@ -581,9 +581,9 @@ GET  /v1/code/changes/{id}/events?after= → ChangeEvent[]    oldest first, 200 
      besides its pushes and comments (the dashboard's timeline): its title, draft and labels as they change (by `PATCH`),
      the merge queue (however it was queued: `enqueue`, `land` on a queue repo, a revert; and taken out: `DELETE
      …/enqueue`, the queue ejecting it with `data.reason`, marked draft or closed), closing and reopening; 200 a page
-ChangeEvent = {seq, kind /* labeled | unlabeled | renamed | draft | ready | queued | dequeued | closed | reopened */, at,
+ChangeEvent = {seq, kind /* labeled | unlabeled | renamed | draft | ready | queued | dequeued | closed | reopened | auto_land */, at,
                by?: string /* who did it by hand, by their name now; absent for an agent, the queue, a host */,
-               data /* {label} | {from, to} | {lane} | {reason} (the queue took it out) | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
+               data /* {label} | {from, to} | {lane} | {reason} (the queue took it out) | {on, reason?} (auto_land: turned on or off; reason "conflict") | {} */, outside /* a fork's pull request: MCP's lockdown withholds its text */}
 ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
                   summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */,
                   by?: {name, agent} /* who pushed it: a person by their roll code name, `agent` when their agent did; absent on the first revision, the server's own and older ones */}
@@ -610,6 +610,14 @@ POST /v1/code/changes/{id}/update → Change     writers, people (403 `person_up
      head the change has. 409 for a landed or closed change, a host's pull request (update it there), one with
      everything on the default branch already, no shared history or too far to find it, a conflict (naming its files,
      at most 20: merge on a machine; nothing changes), or its branch moved meanwhile; 422 past 10,000 files to merge
+PUT    /v1/code/changes/{id}/auto-land → Change     writers, people (403 `person_auto_land` for a bot, an agent's token or a
+     token with no person): GitHub's auto-merge, on a repo that lands directly. It lands as their landing as soon as nothing
+     holds it (the same blockers as Land, none bypassed; their turning it on vouches for an outsider's change, as their
+     Land would) and its checks have passed (every one finished, none failed or cancelled, the required ones satisfied),
+     tried whenever the change is told (a check, a review, a push) on the repo's owner and when the repo resumes there.
+     A conflict turns it off. 409 for a landed or closed change, a merge-queue repo (Land queues it there) or a host's pull
+     request (auto-merge on the host). `Change.auto_land: {by}` while on; `auto_land` events on the timeline
+DELETE /v1/code/changes/{id}/auto-land → Change  writers: off
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
      /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
         check of the same name, and its `skipped` passes nothing; source "runner" is refused (400).

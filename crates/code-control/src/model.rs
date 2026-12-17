@@ -1391,6 +1391,13 @@ pub struct RevisionBy {
     pub agent: bool,
 }
 
+/// Auto-land on a change: who turned it on (it lands as theirs once nothing holds it and its
+/// checks pass).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoLand {
+    pub by: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Change {
     pub id: String,
@@ -1429,6 +1436,12 @@ pub struct Change {
     /// Who landed or closed it, by name (a person's hand; none for an agent, the queue or the server).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_by: Option<String>,
+    /// Auto-land on (`auto_land.rs`): who turned it on, by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_land: Option<AutoLand>,
+    /// Who turned auto-land on, an owner id (whose landing it is).
+    #[serde(skip)]
+    pub auto_land_by: Option<String>,
     /// Its labels (a GitHub pull request's, or set with `PATCH`); roll previews reads
     /// `preview` and `no-preview`.
     #[serde(default)]
