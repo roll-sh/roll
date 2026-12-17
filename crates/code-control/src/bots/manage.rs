@@ -151,7 +151,7 @@ pub(crate) fn check_creates(c: &Conn<'_>, a: &Acting) -> Result<()> {
 
 /// What a bot can't put in a new bot: settings that are a person's.
 pub(crate) fn check_create_input(a: &Acting, b: &Value) -> Result<()> {
-    for k in ["credential", "endpoint_id", "teammates", "allow", "budget"] {
+    for k in ["credential", "endpoint_id", "teammates", "allow", "budget", "github_signin"] {
         if b.get(k).is_some_and(|v| !v.is_null()) {
             return Err(refuse("not_yours_to_change", format!("@{} makes a bot with the owner's defaults for who pays and what it may spend: {k} is a person's to set.", a.bot.handle)));
         }

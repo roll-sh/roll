@@ -152,7 +152,7 @@ impl Link {
         self.repository_id.zip(self.repository_owner_id)
     }
 
-    fn matches(&self, full_name: &str) -> bool {
+    pub(crate) fn matches(&self, full_name: &str) -> bool {
         self.full_name().eq_ignore_ascii_case(full_name)
     }
 }
@@ -296,6 +296,8 @@ pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Res
     code.db.sql().ensure_schema(SCHEMA)?;
     code.db.sql().ensure_schema(inbox::SCHEMA)?;
     code.db.sql().ensure_schema(people::SCHEMA)?;
+    // A trip a bot's card started (docs/code/bots.md §4.5): newer than the table.
+    code.db.sql().add_column("github_oauth_states", "request_id", "TEXT")?;
     let client = GitHub::with_options(config.clone(), opts.client.clone())?;
     let hub = Arc::new(Hub {
         client,

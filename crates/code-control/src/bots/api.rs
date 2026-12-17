@@ -54,6 +54,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .merge(super::goals::routes())
         .merge(super::memory::routes())
         .merge(super::pool::routes())
+        .merge(super::github::routes())
         .merge(super::requests::routes())
         .merge(super::schedules::routes())
         .merge(super::settings::routes())
@@ -312,7 +313,7 @@ pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
         "avatar": avatar_json(&b.avatar), "visibility": b.visibility, "state": b.state, "estop": b.estop, "can_lead": b.can_lead,
         "personal": b.personal(), "owner_user": b.owner_user.as_deref().map(|u| code.owner_name_of(u)),
         "provider": b.provider, "model": b.model, "effort": b.effort, "credential": b.credential, "endpoint_id": b.endpoint_id,
-        "teammates": b.teammates, "home": home, "home_online": home_online, "allow": json_list(&b.allow), "fix_checks": b.fix_checks,
+        "teammates": b.teammates, "home": home, "home_online": home_online, "allow": json_list(&b.allow), "fix_checks": b.fix_checks, "github_signin": b.github_signin,
         "budget": budget_json(&b.budget), "instructions_rev": rev, "busy": busy, "display": display,
         "created_by": code.owner_name_of(&b.created_by), "created_at": b.created_at, "updated_at": b.updated_at, "as_of": as_of,
         "usd_month": usd_month(code, &b.id)?, "last_activity": last_activity, "waiting": waiting(code, &b.id)?,
@@ -1132,6 +1133,7 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
     let credential = one_of(b.get("credential"), "credential", CREDENTIALS)?.unwrap_or_else(|| "inherit".into());
     let endpoint_id = nullable(b.get("endpoint_id"), "endpoint_id")?.flatten();
     let teammates = one_of(b.get("teammates"), "teammates", TEAMMATES)?.unwrap_or_else(|| "ask_owner".into());
+    let github_signin = flag(b.get("github_signin"), "github_signin")?.unwrap_or(true);
     let (home, providers) = home_input(&code, &o, b.get("home").unwrap_or(&Value::Null))?;
     check_model(providers.as_deref(), &provider, model.as_deref())?;
     let instructions = instructions_input(b.get("instructions"))?;
@@ -1159,10 +1161,10 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
         let t = now();
         c.execute(
             "INSERT INTO bots (id, owner_id, handle, handle_lower, display_name, role, avatar, visibility, can_lead, provider, model, effort, credential, endpoint_id, teammates, home, \
-             owner_user, budget, created_by, created_at, updated_at, reports_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             owner_user, budget, created_by, created_at, updated_at, reports_to, github_signin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 id, o.id, handle, handle, display_name, role, avatar, visibility, can_lead as i64, provider, model, effort, credential, endpoint_id, teammates, home, owner_user,
-                budget, actor, t, t, reports_to
+                budget, actor, t, t, reports_to, github_signin as i64
             ],
         )?;
         c.execute("INSERT INTO bot_instructions (bot_id, rev, text, edited_by, created_at) VALUES (?, 1, ?, ?, ?)", params![id, instructions, actor, t])?;
@@ -1234,6 +1236,10 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
     if let Some(v) = flag(p.get("fix_checks"), "fix_checks")? {
         b.fix_checks = v;
         changed.push("fix_checks");
+    }
+    if let Some(v) = flag(p.get("github_signin"), "github_signin")? {
+        b.github_signin = v;
+        changed.push("github_signin");
     }
     if let Some(v) = one_of(p.get("credential"), "credential", CREDENTIALS)? {
         b.credential = v;
@@ -1314,7 +1320,7 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
         }
         c.execute(
             "UPDATE bots SET handle = ?, handle_lower = ?, display_name = ?, role = ?, avatar = ?, visibility = ?, can_lead = ?, provider = ?, model = ?, effort = ?, credential = ?, \
-             endpoint_id = ?, teammates = ?, home = ?, allow = ?, fix_checks = ?, budget = ?, reports_to = ?, updated_at = ? WHERE id = ?",
+             endpoint_id = ?, teammates = ?, home = ?, allow = ?, fix_checks = ?, budget = ?, reports_to = ?, github_signin = ?, updated_at = ? WHERE id = ?",
             params![
                 handle_now,
                 handle_now,
@@ -1334,6 +1340,7 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
                 b.fix_checks as i64,
                 b.budget,
                 reports_to,
+                b.github_signin as i64,
                 now(),
                 b.id
             ],

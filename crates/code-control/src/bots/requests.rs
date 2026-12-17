@@ -423,6 +423,9 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         if sandbox.is_some() {
             v["sandbox"] = a["sandbox"].clone();
         }
+        if !a["github"].is_null() {
+            v["github"] = a["github"].clone();
+        }
         if r.kind == "question" && thread_request.is_none() {
             v["turn"] = json!(r.answer_turn);
         }
@@ -430,7 +433,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
-        "sandbox": sandbox, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
+        "sandbox": sandbox, "github": super::github::request_github(code, &p["data"]), "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": answer,
         "answered_by": r.answered_by.as_deref().map(|u| code.owner_name_of(u)), "deadline": r.deadline, "on_deadline": r.on_deadline,
@@ -549,6 +552,8 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             _ => return Err(Error::Coded(400, "bad_option", "Choose the sandbox action or decline it.".into())),
         }
     }
+    // A card about a person's GitHub sign-in is theirs alone to answer (§4.5).
+    super::github::check_answer(&code, &caller, &r)?;
     if text.as_ref().is_some_and(|t| t.len() > 16 << 10) {
         return Err(Error::Coded(413, "too_large", "An answer is at most 16 KiB.".into()));
     }
@@ -664,6 +669,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // Apply the exact change after this write on approval. The card records the
             // outcome, so answering it doesn't start another model turn.
             ("approval", "manage" | "sandbox") => {}
+            // Using the person's GitHub sign-in (§4.5): a declined import, or a connect card's
+            // answer, is the bot's next turn now; an approved import's comes once it's done.
+            ("approval", "github_import") | ("github", _) => kept.extend(super::github::answered_on(&code, c, &mut promised, &cur, repo.as_ref(), option.as_deref())?),
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();
@@ -714,7 +722,15 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
         super::manage::approved(&code, &caller, &r.payload["data"]).await?;
     }
-    if !expired && sandbox && option.as_deref() == Some("approve") {
+    if !expired && r.kind == "approval" && r.payload["data"]["for"] == "github_import" && option.as_deref() == Some("approve") {
+        // Like a sandbox's: the outcome is kept on the card even if the person's request goes away.
+        let code2 = code.clone();
+        let (caller2, r2) = (caller.clone(), by_id(&code, &id)?.ok_or_else(not_found)?);
+        let outcome = tokio::spawn(async move { super::github::approved(&code2, &caller2, &r2).await }).await.map_err(|_| Error::Unavailable("Couldn't confirm the import.".into()))?;
+        let answer = json!({ "option": option, "text": text, "github": outcome });
+        code.db.sql().execute("UPDATE bot_requests SET answer = ? WHERE id = ? AND state = 'answered'", params![answer.to_string(), id])?;
+        code.push_bot_session(&r.session);
+    } else if !expired && sandbox && option.as_deref() == Some("approve") {
         // A person can close the panel while the backend is responding. Keep the outcome
         // on the card even if their HTTP request goes away. Never retry a claimed operation.
         let code = code.clone();
