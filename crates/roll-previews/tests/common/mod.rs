@@ -107,6 +107,14 @@ impl Source for FakeCode {
     async fn change(&self, id: &str) -> anyhow::Result<Option<ChangeInfo>> {
         Ok(self.changes.lock().get(id).cloned())
     }
+    async fn change_called(&self, repo: &str, number: i64) -> anyhow::Result<Option<ChangeInfo>> {
+        let all = self.changes.lock();
+        let of = |f: &dyn Fn(&ChangeInfo) -> bool| all.values().find(|c| c.repo == repo && f(c)).cloned();
+        Ok(of(&|c| c.github_pr == Some(number)).or_else(|| of(&|c| c.github_pr.is_none() && c.number == number)))
+    }
+    async fn change_url(&self, id: &str) -> Option<String> {
+        self.changes.lock().get(id).map(|c| format!("https://github.test/{}/pull/{}", c.repo, c.github_pr.unwrap_or(c.number)))
+    }
     async fn head(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Option<String>> {
         Ok(self.heads.lock().get(&format!("{repo}@{}", branch.unwrap_or("main"))).cloned())
     }
@@ -1201,6 +1209,17 @@ impl Env {
             Ok::<_, code_sql::Error>(rows.join("\n"))
         })
         .unwrap()
+    }
+}
+
+/// Whoever wrote an `@roll preview …` command, as roll code vouches for them: someone who can
+/// push to these repos (beyond the change's own).
+pub struct Pushes(pub &'static [&'static str]);
+
+#[async_trait]
+impl code_control::ext::Commenter for Pushes {
+    async fn can_push(&self, repo: &str) -> bool {
+        self.0.contains(&repo)
     }
 }
 

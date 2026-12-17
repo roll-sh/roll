@@ -1051,6 +1051,8 @@ export interface PreviewEnvironment {
   screenshot_url?: string;
   /** When it goes (ms: its TTL, or a keep, running out), once that's a day away. */
   expires_at?: number;
+  /** The changes the project's other repos run at in it (`@roll preview with acme/api#481`): the services, the change as it's called, its head. */
+  with?: { services: string[]; change: string; head: string; url?: string }[];
   /** Earlier pushes still reachable (newest first). */
   earlier?: { service: string; head: string; url: string; own_data?: boolean }[];
   /** Production's browser checks on the preview's head. */

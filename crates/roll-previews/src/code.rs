@@ -1008,7 +1008,7 @@ impl PreviewBackend for Backend {
         engine.accept_visual(&row.id, by, &[], true, None, Some(head), None).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str, asker: &dyn code_control::ext::Asker) -> anyhow::Result<String> {
+    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str, asker: &dyn code_control::ext::Commenter) -> anyhow::Result<String> {
         use code_control::ext::PreviewAction::*;
         let engine = self.engine.get().and_then(Weak::upgrade).ok_or_else(|| anyhow::anyhow!("previews aren't running"))?;
         let row = engine.store.row_by_change(&change.id)?.ok_or_else(|| anyhow::anyhow!("this change has no preview"))?;

@@ -57,14 +57,14 @@ impl Who {
     }
 }
 
-/// [`Who`] as a preview backend asks about them ([`crate::ext::Asker`]).
+/// [`Who`] as a preview backend asks about them ([`crate::ext::Commenter`]).
 struct Vouch<'a> {
     code: &'a Code,
     who: &'a Who,
 }
 
 #[async_trait::async_trait]
-impl crate::ext::Asker for Vouch<'_> {
+impl crate::ext::Commenter for Vouch<'_> {
     async fn can_push(&self, repo: &str) -> bool {
         let Some((owner, name)) = repo.split_once('/') else { return false };
         match self.code.find_repo_following(owner, name) {

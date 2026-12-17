@@ -16,7 +16,7 @@ pub use code_review::commands::PreviewAction;
 /// own repo (which the caller checked): a command that reaches another repo
 /// (`@roll preview with acme/api#481`) asks here before it reads anything of that repo.
 #[async_trait]
-pub trait Asker: Send + Sync {
+pub trait Commenter: Send + Sync {
     /// Whether they can push to `repo` (`owner/name`, a name roll kept: a rename is followed)
     /// too. `false` whenever roll code can't tell: no such repo, a repo on another host than
     /// the one their comment came from, a host that can't say.
@@ -43,7 +43,7 @@ pub trait PreviewBackend: Send + Sync {
     /// `by` (someone who can write to the change's repo: the caller checked) asks `action` of the
     /// change's preview (`@roll preview …`): what was done, said for the answer. `asker` is them
     /// for what the action reaches beyond that repo. Backends without one can't.
-    async fn act(&self, _change: &Change, _action: PreviewAction, _by: &str, _asker: &dyn Asker) -> anyhow::Result<String> {
+    async fn act(&self, _change: &Change, _action: PreviewAction, _by: &str, _asker: &dyn Commenter) -> anyhow::Result<String> {
         anyhow::bail!("this change's previews can't be acted on from a comment")
     }
 }

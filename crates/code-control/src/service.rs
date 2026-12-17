@@ -296,7 +296,7 @@ impl Code {
     /// host's number, never by roll's).
     pub fn change_called(&self, r: &RepoRow, number: u64) -> Result<Option<crate::model::Change>> {
         if let Some(id) = crate::hosts::ingest::change_by_number(self, &r.id, number)? {
-            return self.db.change(&id);
+            return Ok(self.db.change(&id)?);
         }
         Ok(self.db.change_by_number(&r.id, number)?.filter(|c| c.github_pr.is_none()))
     }

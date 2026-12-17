@@ -8,16 +8,17 @@
 //!
 //! - the other repo is one the project stands for (`Workspace::trusts`: a canvas proves nothing
 //!   about who owns what's on it);
-//! - whoever asked can push to it too, as roll code vouches for them (`Asker::can_push`);
+//! - whoever asked can push to it too, as roll code vouches for them (`Commenter::can_push`);
 //! - the change's code is the repo's own: never a fork's head, approved or not (an approval is
 //!   for running it in its own repo's preview, with that project's say; here it would run with
 //!   this project's data on someone else's word).
 //!
-//! The last one is read again every time the head is followed.
+//! The first and the last are read again every time the head is followed (each discovery), and
+//! a pairing that no longer holds is let go of there.
 
 use super::*;
 use crate::With;
-use code_control::ext::Asker;
+use code_control::ext::Commenter;
 
 impl Engine {
     /// The repo on `project`'s canvas that `named` (`owner/name`, as someone wrote it) is, when
@@ -48,7 +49,7 @@ impl Engine {
     /// preview's own repo is the caller's check. Refused, saying why, unless the project stands
     /// for the repo, they can push to it too, and the change is an open one whose code is the
     /// repo's own. One change per repo: asking again for the same repo replaces it.
-    pub async fn pair(&self, id: &str, repo: &str, number: u64, by: &str, asker: &dyn Asker) -> Result<Preview> {
+    pub async fn pair(&self, id: &str, repo: &str, number: u64, by: &str, asker: &dyn Commenter) -> Result<Preview> {
         let r = self.store.row(id)?;
         if r.desired == Desired::Deleted {
             return Err(Error::Conflict("the preview is being deleted".into()));
@@ -103,16 +104,13 @@ impl Engine {
     }
 
     /// The head `repo` (another repo of the project than `r`'s own) runs at in `r`: the head of
-    /// the change it was paired with, while that one is open and its code is its repo's own, else
+    /// the change it was paired with, as it was last followed ([`Engine::follow_with`], the one
+    /// place that reads that change again and lets go of one that may no longer run here), else
     /// its usual one ([`Engine::head_for`]: its branch of the preview's name, else its default
     /// branch's, `default` when the caller read it).
     pub(super) async fn other_head(&self, r: &Row, repo: &str, default: Option<Option<String>>) -> anyhow::Result<Option<String>> {
-        if let Some(w) = self.with(&r.id)?.into_iter().find(|w| w.repo == repo)
-            && let Some(c) = self.source.change(&w.change).await?
-            && c.open
-            && c.trusted
-        {
-            return Ok(Some(c.head));
+        if let Some(w) = self.with(&r.id)?.into_iter().find(|w| w.repo == repo) {
+            return Ok(Some(w.head));
         }
         self.head_for(repo, r.branch.as_deref(), default).await
     }

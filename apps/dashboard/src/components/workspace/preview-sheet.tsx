@@ -7,7 +7,7 @@ import { codeApi, type PreviewRead } from "@/lib/code-api";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
-import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, retryWords, screenshotUrl, resourceId, thanMain, type CaughtMail, type NoteAssignment, type PageCheck, type Preview, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
+import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, runsWith, noteCropUrl, retryWords, screenshotUrl, resourceId, thanMain, type CaughtMail, type NoteAssignment, type PageCheck, type Preview, type PreviewActivity, type PreviewService, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
 import { workFromError } from "@/lib/preview-work";
 import { verdict, type VerdictTarget } from "@/lib/preview-verdict";
 import { formatBytes } from "@/lib/roll-api";
@@ -296,6 +296,7 @@ export function PreviewSheet({
                       </button>
                     </div>
                     )}
+                    <RunsWith p={p} s={s} />
                     {phoneFor === s.name && <PhoneCode id={p.id} service={s.name} />}
                     {s.error && <p className="mt-0.5 text-[11px] break-words whitespace-pre-line text-danger">{s.error}</p>}
                   </div>
@@ -2669,6 +2670,30 @@ function Dotted({ items, className }: { items: ReactNode[]; className?: string }
 
 /** How its head came up: "Up in 9.4 s: data 4.1 s · setup 1.2 s · deploy 3.0 s · checks 0.4 s",
  * or the steps so far while it's on its way. */
+/** Under a service of another repo that runs another change's head (`@roll preview with
+ * acme/api#481`): which change, linked where it's shown, and the head it follows. */
+function RunsWith({ p, s }: { p: Preview; s: PreviewService }) {
+  const w = runsWith(p, s);
+  if (!w) return null;
+  const head = w.head.replace(/^cs_/, "").slice(0, 10);
+  return (
+    <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-subtle">
+      <span className="shrink-0">Runs</span>
+      {w.url && /^https?:\/\//.test(w.url) ? (
+        <a href={w.url} target="_blank" rel="noreferrer" className="truncate text-accent hover:underline">
+          {w.label}
+        </a>
+      ) : (
+        <span className="truncate">{w.label}</span>
+      )}
+      <span className="shrink-0">at</span>
+      <span className="shrink-0 font-mono text-[10.5px]" title={`Asked by ${w.by}. It follows that change until it lands or closes.`}>
+        {head}
+      </span>
+    </p>
+  );
+}
+
 function TimelineLine({ p }: { p: Preview }) {
   const t = p.timeline;
   if (!t || t.steps.length === 0) return null;
