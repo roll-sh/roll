@@ -6209,7 +6209,7 @@ impl code_preview::Isolation for Builder {
         }
         let mut images = self.images.lock();
         let id = format!("{}/{}/{}/{}", of.change, of.shared.as_deref().unwrap_or("own"), of.service, of.revision);
-        let made_ms = images.len() as u128;
+        let made_ms = images.iter().map(|i| i.made_ms + 1).max().unwrap_or(0);
         images.push(code_preview::KeptBuild { id, of: of.clone(), current: true, bytes: 1, made_ms });
         Ok(())
     }
