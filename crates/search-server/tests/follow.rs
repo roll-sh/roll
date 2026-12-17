@@ -321,6 +321,29 @@ async fn refused_follows(n: &Arc<Node>) {
         }
     }
     assert_eq!(call(n, "foll", "GET", "/copy-logs", Value::Null).await.0, 404, "nothing was made");
+    // A follower index is made with its leader's mapping, not what the follower cluster's
+    // templates alone make. So a user who reads the follower's name under a document
+    // restriction makes none (the document level security invariant,
+    // docs/search/dls-invariant.md): a restriction of this cluster would read fields typed
+    // by another cluster. The leader said yes (the role's remote privileges are whole), and
+    // the same role without the query follows, as the cluster's owner does below.
+    let restricted = |query: Value| {
+        let mut local = json!({ "names": ["copy-*"], "privileges": ["manage_follow_index", "read"] });
+        local.as_object_mut().unwrap().extend(query.as_object().unwrap().clone());
+        json!({ "cluster": ["manage_ccr"], "indices": [local], "remote_indices": [{ "clusters": ["leader"], "names": ["logs*"], "privileges": ["cross_cluster_replication", "read"] }] })
+    };
+    ok(n, "foll", "PUT", "/_security/role/copier", restricted(json!({ "query": { "term": { "n": 1 } } }))).await;
+    let (status, v) = call_as(n, "bob@foll", "bobpw123", "PUT", "/copy-logs/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    assert!(status == 403 && v.to_string().contains("document restriction"), "a follow into a name its caller reads under a restriction: {status} {v}");
+    assert_eq!(call(n, "foll", "GET", "/copy-logs", Value::Null).await.0, 404, "nothing was made");
+    ok(n, "foll", "PUT", "/_security/role/copier", restricted(json!({}))).await;
+    let (status, v) = call_as(n, "bob@foll", "bobpw123", "PUT", "/copy-logs/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    assert_eq!(status, 200, "the same role without the query follows: {v}");
+    // Left as it was for the rows below: unfollowed and gone.
+    for (method, uri) in [("POST", "/copy-logs/_ccr/pause_follow"), ("POST", "/copy-logs/_close"), ("POST", "/copy-logs/_ccr/unfollow"), ("DELETE", "/copy-logs")] {
+        let (status, v) = call(n, "foll", method, uri, Value::Null).await;
+        assert!(status < 300, "{method} {uri}: {status} {v}");
+    }
 }
 
 async fn follows_read_only(n: &Arc<Node>) {

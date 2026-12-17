@@ -2536,7 +2536,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/projects/{project}/preview-domain/verify", "apps", W, one(&["project"], "project")),
     // Its services as roll.toml: settings and variables' names, never a value.
     row("POST", "/v1/apps/projects/{project}/export", "apps", R, one(&["project"], "project")),
-    row("POST", "/v1/apps/projects/{project}/drains", "apps", REVEAL, one(&["project"], "project")).lends(Lend::Each(apps_drain_bucket)),
+    row("POST", "/v1/apps/projects/{project}/drains", "apps", REVEAL, one(&["project"], "project")).lends(Lend::Each(apps_drain_bucket)).lands(Lands::Out("a log drain outside roll")),
     row("DELETE", "/v1/apps/projects/{project}/drains/{did}", "apps", W, one(&["project"], "project")),
     // An edit can send more out (another source, every environment): reveal, as making one is.
     row("PATCH", "/v1/apps/projects/{project}/drains/{did}", "apps", REVEAL, one(&["project"], "project")).lands(Lands::Out("a log drain outside roll")),
@@ -3008,6 +3008,7 @@ static ROWS: &[Row] = &[
     // (`refuses_without_person`).
     row("POST", "/v1/code/changes/{id}/comments", "code", M, one(PG, "change")).refuses_without_person(person_only::COMMENTS),
     row("POST", "/v1/code/work/{id}/comments", "code", M, one(PG, "work")).refuses_without_person(person_only::COMMENTS),
+    row("POST", "/v1/code/repos/{owner}/{repo}/attachments", "code", M, one(REPO, "repo")).refuses_without_person(person_only::PICTURES),
     row("PUT", "/v1/code/changes/{id}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
     row("DELETE", "/v1/code/changes/{id}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
     row("PUT", "/v1/code/changes/{id}/comments/{cid}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),

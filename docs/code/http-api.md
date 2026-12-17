@@ -1008,6 +1008,14 @@ GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned t
 GET|PUT|DELETE /v1/code/changes/{id}/viewed → {[path]: print} | 204    a person's Viewed marks on a pull request's files (GitHub's), kept
       with roll so they follow them: PUT {path, print /* the fingerprint of the diff it was viewed at, 1-64 letters and digits */},
       DELETE ?path=; theirs alone, at most 5,000 a pull request (400 past it); a token with no person reads {} and gets 403 on a write
+POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 201 {id /* att_… */, name, content_type, size, url, markdown /* ![name](url) */}
+      a picture for a comment (GitHub's paste or drop into a comment box): whoever may comment (a person or a bot who reads
+      the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 404 for a repo they don't read). PNG, JPEG, GIF or WebP, told by its bytes (415
+      `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB, `attachments_quota` past 200 MiB a
+      person a day, `repo_attachments_full` past 2 GiB a repo. `url` is absolute (this API's public address)
+GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
+      type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
+      for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). They go with the repo
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
       issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`
@@ -1264,7 +1272,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
-GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; before: numbered below it (the next page); q: the title holds it, any case (at most 200 bytes); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
+GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&author=&assignee=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; label: with it, any case; author: opened by that person, assignee: assigned to them (names, any case; `@me` is the caller, 400 for one that's no person or bot; assignee `none`: to nobody); label, author and assignee at most 100 bytes; before: numbered below it (the next page); q: the title holds it, any case (at most 200 bytes); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
 POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, parent_id?, acceptance?} → WorkItem
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
@@ -1302,6 +1310,9 @@ HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "
             A bot made with no home gets {kind: "role", role: "management"} when one of the owner's machines has that role;
             GET …/bots/options lists that home first.
 BotAccess   = {repo /* "owner/name" */, level: "read" | "write"}
+BotAccessInput = {mode: "full"} | BotAccess[] /* up to 200 selected repos. [] grants none. */
+BotAccessSettings = {mode: "full" | "selected", manage: boolean, repos: BotAccess[], selection_limit: number,
+                     available: BotAccess[] /* options for an admin editing a selection. Otherwise empty. */}
 BotBudget   = {monthly_usd: number | null /* on a key, null is $50 a month */, session_usd: number | null, turn_minutes /* 60: a turn past it is interrupted */,
                goal_children /* a lead's cap on one goal's issues (and a plan's), 1 to 200; 30 */}
 DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped" /* its last turn was stopped */
@@ -1312,7 +1323,7 @@ Avatar      = {kind: "generated", seed: string | null /* which face: up to 64 of
                color: "blue" | "sky" | "teal" | "green" | "lime" | "yellow" | "red" | "pink" | "violet" | "slate" | null /* null: drawn from its name */}
 Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        visibility: "public" | "members", state: "active" | "paused" | "stopped", estop /* its own emergency stop */,
-       can_lead, personal, owner_user: string | null /* a personal bot's person */,
+       can_lead, personal, owner_user: string | null /* a personal bot's person */, access_mode: "full" | "selected",
        provider, model: string | null, effort: string | null, credential, endpoint_id: string | null,
        teammates, home: Home, home_online, allow: string[], fix_checks, budget: BotBudget,
        instructions_rev, busy /* open sessions with a turn not yet ended */, display: DisplayState /* its most urgent open session's */,
@@ -1334,7 +1345,7 @@ ChatSummary = {id /* bss_…: the chat */, active: boolean /* has an unfinished 
                unread /* the bot's finished replies (done, failed, refused) and the requests it raised since the person
                          last read the chat (`…/chat/read`, or writing to it) */}
 BotCreate = {handle, display_name? /* left out or empty: the handle in words, capitalised ("doc-writer" → "Doc writer") */, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
-             endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access: BotAccess[], budget?,
+             endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access?: BotAccessInput, budget?,
              reports_to?: string | null /* a lead of the owner; a lead's turn making a bot: that lead unless said */}
 BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
             /* reports_to: 400 when it names no lead of the owner, 400 `cycle` when that lead reports (through its leads) to this
@@ -1373,8 +1384,9 @@ POST   /v1/code/agents/{owner}/bots/{handle}/pause → Bot        admin, a bot's
 POST   /v1/code/agents/{owner}/bots/{handle}/resume → Bot       admin, a bot's turn: `active`; its held turns look again at once
 POST   /v1/code/agents/{owner}/bots/{handle}/estop {on} → Bot   on: a member (403 a bot), off: an admin (403 a member). On stops every open session
        of the bot in one write (as `…/stop` does) and refuses its turns (`estop`) until it's off. 400 without `on`.
-GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member. A bot sees only the repos and levels its current turn can reach.
-PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccess[] → BotAccess[]         admin; 403 `beyond_your_rights`. A bot's turn → 202 {approval}
+GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member. An admin sees the configured selection. Other readers see only the intersection with their rights.
+       ?view=settings → BotAccessSettings                                            Same permissions. Includes the mode even when no repos are available.
+PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccessInput → BotAccess[]      admin. 403 `beyond_your_rights`. A bot's turn can propose a list only → 202 {approval}
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions → Instructions              member
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions/{rev} → InstructionsRevision member; 404 no such revision
 PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → Instructions
@@ -1486,6 +1498,12 @@ GET    /v1/code/repos/{owner}/{repo}/mentionable?q= → Mentionable[]
 A bot's token is an owner token named `agent:<handle>` (Auth, below). Its rights on a repo are the
 least of the bot's own access, the rights now of whoever asked (a turn's principal) and, for a
 personal bot, its person's: worked out on every request, never cached.
+
+An admin creating a bot gets **Full access** by default. It includes the owner's current and
+future repositories. Personal bots also follow their person's organization memberships in
+organizations that allow personal bots. The highest level is write. A bot creating a teammate
+can grant at most its current effective selection and cannot enable Full access. Passing an
+array replaces the selection and disables Full access. Older bots retain their selections.
 
 ```
 Subject        = {kind: "change" | "work" | "chat", id /* a chat's: null */, repo: string | null, number: number | null,

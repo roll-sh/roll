@@ -139,15 +139,40 @@ pub struct Columns {
     pub columns: Vec<String>,
     /// More than [`MAX_COLUMNS`]: the first ones.
     pub cut: bool,
+    /// What a browse's pages end their order with, so none repeats or skips a row (review 33,
+    /// finding 7): the primary key's columns, or with none (a view too) every column. Read with
+    /// the columns, never from a request; a MongoDB collection's is `_id`, always.
+    #[serde(skip)]
+    pub key: Vec<String>,
+    /// `key` is a primary key (or `_id`): unique, and ordered as its type orders.
+    #[serde(skip)]
+    pub key_unique: bool,
+    /// Its binary columns (MySQL's `BINARY`, `VARBINARY` and `BLOB`s, shown as `0x…`).
+    #[serde(skip)]
+    pub binary: Vec<String>,
+}
+
+/// A table's columns from its read (each with whether it's in the primary key), at most
+/// [`MAX_COLUMNS`], and its browse's tiebreak ([`Columns::key`]): `fixed` (MongoDB's `_id`), else
+/// the primary key's columns, else every column.
+pub(crate) fn columns_and_key(template: &'static str, mut read: Vec<(String, bool)>, cut: bool, fixed: Option<&str>, binary: Vec<String>) -> Columns {
+    read.truncate(MAX_COLUMNS);
+    let (key, key_unique): (Vec<String>, bool) = match fixed {
+        Some(k) => (vec![k.to_string()], true),
+        None if read.iter().any(|(_, pk)| *pk) => (read.iter().filter(|(_, pk)| *pk).map(|(n, _)| n.clone()).collect(), true),
+        None => (read.iter().map(|(n, _)| n.clone()).collect(), false),
+    };
+    Columns { template, columns: read.into_iter().map(|(n, _)| n).collect(), cut, key, key_unique, binary }
 }
 
 /// mysql as [`READER`] (its password from the exec's environment), reading its statement from
 /// stdin (`--binary-mode`: none of the client's own commands but `delimiter`, which
 /// [`mysql_statement`] refuses), in a session that only reads and whose statements end at
 /// [`TIMEOUT`] in the server (set again on a reconnect, which is off anyway). XML keeps a NULL
-/// apart from the string `NULL`.
+/// apart from the string `NULL`. Its character set is utf8mb4 whatever the image's locale (none:
+/// latin1 then, every non-ASCII value, name and table mangled; review 33, finding 6).
 pub(crate) const MYSQL: &str = concat!(
-    "r() { MYSQL_PWD=\"$ROLL_READ_PASSWORD\" mysql -uroll_read --xml --quick --binary-mode --binary-as-hex --skip-reconnect ",
+    "r() { MYSQL_PWD=\"$ROLL_READ_PASSWORD\" mysql -uroll_read --default-character-set=utf8mb4 --xml --quick --binary-mode --binary-as-hex --skip-reconnect ",
     "--init-command='SET SESSION transaction_read_only = ON, max_execution_time = 15000' ${MYSQL_DATABASE:+-D\"$MYSQL_DATABASE\"}; }; ",
     "{ printf '%b' \"$ROLL_QUERY\" | r; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"",
 );
@@ -281,7 +306,7 @@ impl Apps {
         let (command, query) = match t {
             Template::Mysql => {
                 let schema = database.map_or_else(|| "DATABASE()".to_string(), hex);
-                (MYSQL, one_line(&format!("SELECT column_name AS `name` FROM information_schema.columns WHERE table_schema = {schema} AND table_name = {} ORDER BY ordinal_position LIMIT {}", hex(table), MAX_COLUMNS + 1)))
+                (MYSQL, one_line(&format!("SELECT column_name AS `name`, column_key = 'PRI' AS `pk`, data_type IN ('binary', 'varbinary', 'tinyblob', 'blob', 'mediumblob', 'longblob') AS `bin` FROM information_schema.columns WHERE table_schema = {schema} AND table_name = {} ORDER BY ordinal_position LIMIT {}", hex(table), MAX_COLUMNS + 1)))
             }
             Template::Mongodb => (MONGO_FIELDS, serde_json::json!({ "collection": table, "database": database }).to_string()),
             Template::Rabbitmq => return Err(Error::BadRequest("RabbitMQ holds messages, not rows: a queue has no columns".into())),
@@ -289,13 +314,14 @@ impl Apps {
         let reader = self.reader(service, env, t).await?;
         let target = self.data_target(service, env).await?;
         let ran = self.run_data(&target.instance, command, &query, MAX_COLUMNS, &reader).await?;
-        let mut columns: Vec<String> = match t {
-            Template::Mysql => mysql_xml(&ran.out, MAX_COLUMNS + 1).1.into_iter().filter_map(|r| r.into_iter().next()).filter_map(|v| v.as_str().map(str::to_string)).collect(),
-            _ => lines(&ran).filter_map(|l| serde_json::from_str::<String>(l).ok()).collect(),
+        // (name, in the primary key, binary)
+        let read: Vec<(String, bool, bool)> = match t {
+            Template::Mysql => mysql_xml(&ran.out, MAX_COLUMNS + 1).1.into_iter().filter_map(|r| Some((r.first()?.as_str()?.to_string(), r.get(1).and_then(Value::as_str) == Some("1"), r.get(2).and_then(Value::as_str) == Some("1")))).collect(),
+            _ => lines(&ran).filter_map(|l| serde_json::from_str::<String>(l).ok()).map(|n| (n, false, false)).collect(),
         };
-        let cut = ran.over || columns.len() > MAX_COLUMNS;
-        columns.truncate(MAX_COLUMNS);
-        Ok(Columns { template: t.name(), columns, cut })
+        let cut = ran.over || read.len() > MAX_COLUMNS;
+        let binary = read.iter().filter(|c| c.2).map(|c| c.0.clone()).collect();
+        Ok(columns_and_key(t.name(), read.into_iter().map(|(n, pk, _)| (n, pk)).collect(), cut, (t == Template::Mongodb).then_some("_id"), binary))
     }
 
     /// `POST …/template/query`: `query`, or the saved query `saved` (audited by its id). Every

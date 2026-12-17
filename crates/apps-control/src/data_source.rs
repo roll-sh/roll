@@ -184,16 +184,16 @@ impl Apps {
         }
         let branch = self.pg_branch(service, env, r).await?;
         let sql = format!(
-            "SELECT a.attname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum LIMIT {}",
+            "SELECT a.attname, CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum OPERATOR(pg_catalog.=) ANY (i.indkey)) THEN 't' ELSE 'f' END FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum LIMIT {}",
             pg_text(schema),
             pg_text(table),
             MAX_COLUMNS + 1
         );
         let read = self.deps.resources.pg_read(who, r, branch.as_deref(), &sql, MAX_COLUMNS + 1, MAX_BYTES).await?;
-        let mut columns: Vec<String> = read.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect();
-        let cut = read.cut || columns.len() > MAX_COLUMNS;
-        columns.truncate(MAX_COLUMNS);
-        Ok(Columns { template: POSTGRES, columns, cut })
+        // (name, in the primary key)
+        let cols: Vec<(String, bool)> = read.rows.into_iter().filter_map(|row| Some((row.first()?.clone()?, row.get(1).cloned().flatten().as_deref() == Some("t")))).collect();
+        let cut = read.cut || cols.len() > MAX_COLUMNS;
+        Ok(crate::template_data::columns_and_key(POSTGRES, cols, cut, None, Vec::new()))
     }
 }
 

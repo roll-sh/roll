@@ -302,6 +302,25 @@ const ENDED: &str = "ended_at = CASE WHEN ? IN ('landed', 'closed') THEN CASE WH
 /// `ended_by` beside it (three parameters: the new state twice, who): kept with `ended_at`.
 const ENDED_BY: &str = "ended_by = CASE WHEN ? IN ('landed', 'closed') THEN CASE WHEN state = ? AND ended_at IS NOT NULL THEN ended_by ELSE ? END ELSE NULL END";
 
+/// What a repo's work list narrows to (`GET …/work`); unset fields don't narrow.
+#[derive(Default)]
+pub struct WorkFilter<'a> {
+    /// Any of these (none: every state).
+    pub states: &'a [WorkState],
+    /// With this label, any case.
+    pub label: Option<&'a str>,
+    /// Opened by this person (a name), any case.
+    pub author: Option<&'a str>,
+    /// Assigned to this person (a name), any case.
+    pub assignee: Option<&'a str>,
+    /// Assigned to nobody.
+    pub unassigned: bool,
+    /// Numbered below it: the next page.
+    pub before: Option<i64>,
+    /// The title holds it, any case.
+    pub q: Option<&'a str>,
+}
+
 /// What a repo's change list narrows to (`GET …/changes`); unset fields don't narrow.
 #[derive(Default)]
 pub struct ChangeFilter<'a> {
@@ -761,6 +780,7 @@ impl Db {
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
             crate::viewed::SCHEMA,
+            crate::attachments::SCHEMA,
             crate::releases::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
@@ -1254,6 +1274,7 @@ impl Db {
             // Its releases and their files' rows (the files' objects go after, `Code::delete_repo`).
             c.execute("DELETE FROM release_assets WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM release_watches WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM attachments WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM releases WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM checks WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM check_reports WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
@@ -2000,35 +2021,45 @@ impl Db {
         rows.into_iter().map(|w| self.with_changes(w)).collect()
     }
 
-    /// A page of a repo's work items: in any of `states` (none: every state), with `label`,
-    /// numbered below `before`, whose title holds `q` (any case). Only finished items (done,
-    /// closed) come newest first; anything else in the board's order (claimed, open, review, the
-    /// rest; then priority and number). What the work list's route answers.
-    pub fn work_page(&self, repo_id: &str, states: &[WorkState], label: Option<&str>, before: Option<i64>, q: Option<&str>, limit: usize) -> Result<Vec<WorkItem>> {
+    /// A page of a repo's work items. Only finished items (done, closed) come newest first;
+    /// anything else in the board's order (claimed, open, review, the rest; then priority and
+    /// number). What the work list's route answers.
+    pub fn work_page(&self, repo_id: &str, f: &WorkFilter<'_>, limit: usize) -> Result<Vec<WorkItem>> {
         self.expire_leases(Some(repo_id))?;
         let mut sql = format!("SELECT {WORK_COLS} FROM work_items WHERE repo_id = ?");
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(repo_id.to_string())];
-        if !states.is_empty() {
-            sql.push_str(&format!(" AND state IN ({})", vec!["?"; states.len()].join(", ")));
-            args.extend(states.iter().map(|s| code_sql::Value::Text(s.as_str().to_string())));
+        let text = |s: &str| code_sql::Value::Text(s.to_string());
+        if !f.states.is_empty() {
+            sql.push_str(&format!(" AND state IN ({})", vec!["?"; f.states.len()].join(", ")));
+            args.extend(f.states.iter().map(|s| text(s.as_str())));
         }
-        if let Some(label) = label {
+        if let Some(label) = f.label {
             sql.push_str(match self.sql.backend() {
-                Backend::Sqlite => " AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)",
-                Backend::Postgres => " AND EXISTS (SELECT 1 FROM json_array_elements_text(labels::json) AS l(value) WHERE l.value = ?)",
+                Backend::Sqlite => " AND EXISTS (SELECT 1 FROM json_each(labels) WHERE LOWER(value) = LOWER(?))",
+                Backend::Postgres => " AND EXISTS (SELECT 1 FROM json_array_elements_text(labels::json) AS l(value) WHERE LOWER(l.value) = LOWER(?))",
             });
-            args.push(code_sql::Value::Text(label.to_string()));
+            args.push(text(label));
         }
-        if let Some(before) = before {
+        // People are kept by owner id: found by their name now.
+        for (column, name) in [("opened_by", f.author), ("assignee", f.assignee)] {
+            if let Some(name) = name {
+                sql.push_str(&format!(" AND {column} IN (SELECT id FROM owners WHERE LOWER(name) = LOWER(?))"));
+                args.push(text(name));
+            }
+        }
+        if f.unassigned {
+            sql.push_str(" AND assignee IS NULL");
+        }
+        if let Some(before) = f.before {
             sql.push_str(" AND number < ?");
             args.push(code_sql::Value::Int(before));
         }
-        if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
+        if let Some(q) = f.q.map(str::trim).filter(|q| !q.is_empty()) {
             let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
             sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
             args.push(code_sql::Value::Text(format!("%{escaped}%")));
         }
-        let finished = !states.is_empty() && states.iter().all(|s| matches!(s, WorkState::Done | WorkState::Closed));
+        let finished = !f.states.is_empty() && f.states.iter().all(|s| matches!(s, WorkState::Done | WorkState::Closed));
         sql.push_str(if finished {
             " ORDER BY number DESC"
         } else {

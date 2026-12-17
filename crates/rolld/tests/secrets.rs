@@ -1472,7 +1472,8 @@ async fn apps_shows_a_staging_reference_to_production_only_to_who_may_reveal_pro
 /// (docs/secrets.md, "Approved reveals") only as roll secrets would: an admin account's session
 /// (a person, who waits; roll apps is the admins' for now) gets 403 `reveal_approval_required` from
 /// `…/variables/values` until another person approves her reveal request, then the values once
-/// (the service's folder and the root under one approval), and the refusal again after.
+/// (the service's folder and the root under one approval), and the refusal again after. Her own
+/// token's approval is never spent by its job through roll MCP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn apps_shows_a_gated_persons_values_only_under_an_approval_used_once() {
     const DASHBOARD: &str = "https://roll.sh";
@@ -1516,7 +1517,36 @@ async fn apps_shows_a_gated_persons_values_only_under_an_approval_used_once() {
     assert_eq!(r.post(&approve, json!({})).await["state"], "approved");
     let (s, v) = as_ada(reqwest::Method::GET, values.clone(), None).await;
     assert_eq!((s, v["DB_PASSWORD"].as_str(), v["WEB_KEY"].as_str()), (200, Some("fake-production-password"), Some("fake-web-key")), "{v}");
-    refused(as_ada(reqwest::Method::GET, values, None).await);
+    refused(as_ada(reqwest::Method::GET, values.clone(), None).await);
+
+    // Her own token (an agent's) opens a request of its own, approved; its tool call through roll
+    // MCP never spends it (review 33, finding 1: a job prints every value, and roll apps asks roll
+    // secrets with the call's MCP mark), and the token's own read still does.
+    let rules = json!([
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow", "reveal": "allow" } },
+        { "product": "secrets", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
+    ]);
+    let (s, made) = as_ada(reqwest::Method::POST, "/v1/access/tokens".into(), Some(json!({ "name": "agent", "rules": rules }))).await;
+    let token = made["token"].as_str().unwrap_or_else(|| panic!("{s} {made}")).to_string();
+    let as_token = |method: reqwest::Method, path: String, body: Option<Value>| {
+        let mut rb = r.http.request(method, format!("{}{path}", r.api)).bearer_auth(&token).header("accept", "application/json");
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        async move {
+            let a = rb.send().await.unwrap();
+            (a.status().as_u16(), a.json::<Value>().await.unwrap_or_default())
+        }
+    };
+    refused(as_token(reqwest::Method::GET, values.clone(), None).await);
+    let (s, asked) = as_token(reqwest::Method::POST, format!("{secrets}/reveal-requests"), Some(json!({ "reason": "the agent checks the web service" }))).await;
+    assert_eq!(s, 201, "{asked}");
+    assert_eq!(r.post(&format!("{secrets}/reveal-requests/{}/approve", asked["id"].as_str().unwrap()), json!({})).await["state"], "approved");
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "apps_run_job", "arguments": { "service": id, "env": "production", "command": "env" } } });
+    let (s, v) = as_token(reqwest::Method::POST, "/v1/mcp".into(), Some(call)).await;
+    assert!(s == 200 && v["result"]["isError"] == true && v.to_string().contains("never uses one") && !v.to_string().contains("fake-"), "{s} {v}");
+    let (s, v) = as_token(reqwest::Method::GET, values, None).await;
+    assert_eq!((s, v["DB_PASSWORD"].as_str()), (200, Some("fake-production-password")), "still the token's to spend: {v}");
 }
 
 /// roll secrets as apps' env store (docs/apps/README.md): each service reads its environment's root

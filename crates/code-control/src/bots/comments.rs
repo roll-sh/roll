@@ -129,7 +129,7 @@ fn outside_now(code: &Code, r: &RepoRow, author: &str) -> bool {
     let writes = || -> Result<bool> {
         if author.starts_with("bot_") {
             let Some(b) = super::bot_by_id(code.db.sql(), author)? else { return Ok(false) };
-            return Ok(code.bot_caller_with(b, None, None)?.repos.get(&r.id).is_some_and(|p| *p >= RepoPermission::Write));
+            return Ok(code.bot_caller_with(b, None, None)?.permission_on(r) >= Some(RepoPermission::Write));
         }
         Ok(code.person_caller(author)?.is_some_and(|c| Code::writes(&c, r)))
     };
@@ -243,12 +243,8 @@ fn summoner(code: &Code, caller: &Caller, author: &Author, bot: &BotRow, r: &Rep
             }
         }
     };
-    // A member's own bot in an org that doesn't take them (§3.1, `personal_bots`): no ack.
-    if bot.personal() && r.owner_id != bot.owner_id && !super::credential::owner_settings(code.db.sql(), &r.owner_id)?.personal_bots {
-        return Ok(None);
-    }
     let rights = code.bot_caller_with(bot.clone(), None, Some(principal.clone()))?;
-    Ok(rights.repos.contains_key(&r.id).then_some((principal, attended)))
+    Ok(rights.permission_on(r).map(|_| (principal, attended)))
 }
 
 /// The bots a comment's mentions summon, each once.

@@ -10,7 +10,7 @@ import { filterQuery, type CommitFilter } from "./commit-filter";
 import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { topRepos } from "./owner-page";
 import type { ReleasesApi } from "./releases-api";
-import { parseChangeQuery } from "./change-query";
+import { parseChangeQuery, parseWorkQuery } from "./change-query";
 
 /** The current time in Unix seconds. */
 export const nowSeconds = () => Date.now() / 1000;
@@ -360,7 +360,7 @@ export const WORK_PAGE = 500;
 /** A tab's issues, a page at a time, from the server by state and title (one ask of every state
  *  held the oldest 500 by state and priority: the newest closed issue wasn't there). */
 export async function readWork(code: CodeApi, repo: string, tab: WorkTab = "active", page: { before?: number; q?: string } = {}) {
-  const items = (await orNull(code.work(repo, { state: WORK_STATES[tab], ...page }))) ?? [];
+  const items = (await orNull(code.work(repo, { state: WORK_STATES[tab], before: page.before, ...parseWorkQuery(page.q) }))) ?? [];
   return { items, capped: items.length >= WORK_PAGE, now: nowSeconds() };
 }
 
