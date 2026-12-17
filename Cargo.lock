@@ -2313,6 +2313,7 @@ dependencies = [
  "roll-crypto",
  "roll-fetch",
  "roll-keyring",
+ "roll-net",
  "serde",
  "serde_json",
  "tar",

@@ -731,8 +731,12 @@ impl Engine {
             self.report(row).await;
             return Ok(());
         }
-        // Under its cap again (a reset, a raised cap): what was kept down may wake.
-        if self.store.runtime_fact::<bool>(&r.id, "held_down")?.is_some() {
+        // 2b. The month's budget, spent under `budget_action: "sleep"`: it goes to sleep, once a
+        // hold, and the project's optional runs wait (`budget.rs`).
+        let budget_spent = self.budget_converge(r).await?;
+        // Under its cap again (a reset, a raised cap) and not asleep for the budget: what was
+        // kept down may wake.
+        if self.store.runtime_fact::<bool>(&r.id, "held_down")?.is_some() && !self.budget_asleep(&r.id)? {
             for svc in self.store.services(&r.id)? {
                 self.apps.hold_down(&r.id, &svc.name, false).await.map_err(|e| anyhow::anyhow!("letting {} wake again: {e:#}", svc.name))?;
             }
@@ -1291,13 +1295,13 @@ impl Engine {
         self.report(row).await;
         // 5b. Warm: the change's own services just deployed are woken after the pass, so the first
         // visit after a push doesn't wait for a cold start.
-        if ready && s.warm && r.change_id.is_some() && !r.asleep {
+        if ready && s.warm && r.change_id.is_some() && !r.asleep && !budget_spent {
             self.warm_wanted.lock().extend(deployed.into_iter().map(|svc| (r.id.clone(), svc)));
         }
         // 6. A screenshot of the first service, once per head (best effort; it wakes the service):
         // taken after the pass, never in a converge slot. A default branch's again at its head
         // for the stories the open changes took and it hasn't.
-        if ready && s.checks.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await || self.flows_due(r).await) {
+        if ready && s.checks.screenshot && self.shot_due(r).await {
             self.shots_wanted.lock().insert(r.id.clone());
         }
         Ok(())
@@ -1458,6 +1462,11 @@ impl Engine {
             .settings(&r.project_id)
             .map(|s| (s.checks.pages, s.checks.hide, s.checks.widths, s.checks.openapi, s.checks.endpoints, s.checks.states, s.checks.browsers, s.checks.storybook, s.checks.modes))
             .unwrap_or_default();
+        // The month's budget spent under `budget_action: "sleep"`: the other browsers' runs and
+        // the flows' replays wait (the run in Chromium is what its reviews and checks read).
+        let budget_spent = self.budget_spent(&r.project_id);
+        let other_browsers = !browsers.is_empty();
+        let browsers = if budget_spent { Vec::new() } else { browsers };
         // Its Storybook's service and where it serves it (`checks.storybook`).
         let storybook: Option<(String, String)> = storybook.as_deref().and_then(crate::settings::storybook_entry).map(|(s, p)| (s.to_string(), p.to_string()));
         // What the first service's own repo says its screenshots take, at the revision it runs
@@ -1519,6 +1528,16 @@ impl Engine {
             warn!(preview = %r.id, error = %e, "previews: reading the project's flows");
             Vec::new()
         });
+        let flows = if budget_spent {
+            // What this head's run leaves out is taken once the budget holds no longer.
+            if (other_browsers || !flows.is_empty()) && self.store.set_runtime_fact(&r.id, super::budget::SKIPPED, Some(&r.build().to_string())).unwrap_or(false) {
+                let _ = self.store.log(&r.id, "its flows and other browsers' runs wait at this head: the project's preview budget is spent (budget_action sleep)");
+            }
+            Vec::new()
+        } else {
+            let _ = self.store.set_runtime_fact::<String>(&r.id, super::budget::SKIPPED, None);
+            flows
+        };
         // In Chromium, and in each other engine the project asks for (`checks.flow_browsers`).
         let engines = self.flow_engines(r);
         let flow_keys: Vec<String> = flows.iter().flat_map(|f| std::iter::once(None).chain(engines.iter().map(|e| Some(e.as_str()))).flat_map(|e| f.pages_in(e))).collect();
@@ -2612,6 +2631,7 @@ impl Engine {
         self.secrets_told.lock().remove(&r.id);
         self.egress_told.lock().remove(&r.id);
         self.git_reporting.lock().remove(&r.id);
+        self.budget_turns.lock().remove(&r.id);
         self.forget_masks(&r.id);
         info!(preview = %r.id, "previews: deleted");
         Ok(())

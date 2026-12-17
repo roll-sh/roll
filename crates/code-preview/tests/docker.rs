@@ -560,6 +560,9 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     let of = code_preview::BuildRef { change: format!("test-{id}"), service: "web".into(), revision: "r1".into() };
     let image = docker::build_image(&of);
     assert_eq!(image, format!("roll-previews-build-test-{id}-web:r1"));
+    // As a preview's containers are: on a network of its own.
+    let preview = format!("roll-test-{id}-kept");
+    let net = docker::Docker.network(&preview, false).await.unwrap();
     let job = |name: &str, run: &str, env: Vec<(String, String)>| code_preview::Job {
         kind: code_preview::Kind::Check,
         name: name.to_string(),
@@ -572,8 +575,9 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
         change: None,
         deadline: Duration::from_secs(60),
         cache: None,
-        network: None,
+        network: net.clone(),
         hardened: false,
+        disk_bytes: None,
         keep: name == build,
         own_image: false,
     };
@@ -600,8 +604,159 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     let out = Arc::new(parking_lot::Mutex::new(docker::Tail::new(4096)));
     let code = docker.attach(&run, out.clone()).await.unwrap();
     docker.remove(&run).await;
+    docker.remove_network(&preview).await;
     assert!(docker.remove_build(&image).await, "nothing uses it any more");
     assert_eq!((code, out.lock().text()), (0, "source\nsaw\n[]".to_string()));
+}
+
+/// A job as a preview's service is made: on its preview's network, with its port.
+fn service_job(name: &str, preview: &str, network: Option<code_preview::isolation::Network>, run: &str) -> code_preview::Job {
+    code_preview::Job {
+        kind: code_preview::Kind::Preview,
+        name: name.to_string(),
+        image: IMAGE.to_string(),
+        run: run.to_string(),
+        env: Vec::new(),
+        memory_mb: 64,
+        cpus: 0.5,
+        port: Some(8080),
+        change: Some(preview.to_string()),
+        deadline: Duration::from_secs(120),
+        cache: None,
+        network,
+        hardened: false,
+        disk_bytes: None,
+        keep: false,
+        own_image: false,
+    }
+}
+
+/// What `from` gets of `url` (busybox's wget, three seconds), or why it got nothing.
+async fn fetched(from: &str, url: &str) -> anyhow::Result<String> {
+    docker::docker(&["exec", from, "wget", "-q", "-T", "3", "-O", "-", url]).await
+}
+
+/// Two previews on one node: each on a network of its own, never Docker's default one, so a
+/// service reaches its own preview's other service by name and nothing of the other preview's at
+/// its bridge address (around roll's gate: its link, its sign-in). Made as a check's containers
+/// are: no new privileges, capabilities dropped. And a preview's container with no network of
+/// its own is refused rather than put on the default one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_previews_containers_reach_their_own_and_no_other_previews() {
+    use code_preview::Isolation;
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let d = docker::Docker;
+    let id = docker::random_suffix();
+    let tree = tempfile::tempdir().unwrap();
+    let (a, b) = (format!("roll-test-{id}-a"), format!("roll-test-{id}-b"));
+    let (a_web, a_api, b_web) = (format!("{a}-web"), format!("{a}-api"), format!("{b}-web"));
+    let serve = |who: &str| format!("mkdir -p /www && echo {who} > /www/index.html && exec httpd -f -p 8080 -h /www");
+    let checked = async {
+        let none = d.prepare(&service_job(&a_web, &a, None, "true"), tree.path()).await.unwrap_err().to_string();
+        assert!(none.contains("never made on Docker's default network"), "{none}");
+        assert!(docker::docker(&["inspect", "-f", "{{.Name}}", &a_web]).await.is_err(), "nothing was made of it");
+        let (net_a, net_b) = (d.network(&a, false).await.unwrap().unwrap(), d.network(&b, false).await.unwrap().unwrap());
+        let mut at = std::collections::HashMap::new();
+        for (name, preview, net) in [(&a_web, &a, &net_a), (&a_api, &a, &net_a), (&b_web, &b, &net_b)] {
+            d.prepare(&service_job(name, preview, Some(net.clone()), &serve(name)), tree.path()).await.unwrap();
+            at.insert(name.clone(), d.start(name, 8080).await.unwrap());
+        }
+        // Each answers where it runs (so a refusal below is the network's, not a server not up).
+        for name in [&a_web, &a_api, &b_web] {
+            let mut said = String::new();
+            for _ in 0..40 {
+                said = fetched(name, "http://127.0.0.1:8080/").await.unwrap_or_default();
+                if said == **name {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            assert_eq!(said, **name, "{}", docker::logs_tail(name, 20).await);
+        }
+        // Its own preview's other service: by name, and at its address on their network.
+        assert_eq!(fetched(&a_web, &format!("http://{a_api}:8080/")).await.unwrap(), a_api);
+        assert_eq!(fetched(&a_web, &format!("http://{}/", at[&a_api])).await.unwrap(), a_api);
+        // The other preview's: not at its bridge address, either way, nor by its name.
+        for (from, to) in [(&a_web, &b_web), (&a_api, &b_web), (&b_web, &a_web), (&b_web, &a_api)] {
+            let got = fetched(from, &format!("http://{}/", at[to])).await;
+            assert!(got.is_err(), "{from} read {to} at {}: {got:?}", at[to]);
+            assert!(fetched(from, &format!("http://{to}:8080/")).await.is_err(), "{from} resolved {to}");
+        }
+        // On its preview's network only, nothing published, and hardened.
+        for (name, net) in [(&a_web, &net_a), (&b_web, &net_b)] {
+            let said = docker::docker(&["inspect", "-f", "{{range $n, $c := .NetworkSettings.Networks}}{{$n}} {{end}}|{{len .HostConfig.PortBindings}}|{{json .HostConfig.CapDrop}}|{{json .HostConfig.SecurityOpt}}|{{json .HostConfig.CapAdd}}", name]).await.unwrap();
+            let parts: Vec<&str> = said.split('|').collect();
+            assert_eq!((parts[0].trim(), parts[1], parts[2]), (net.name.as_str(), "0", "[\"ALL\"]"), "{said}");
+            assert!(parts[3].contains("no-new-privileges") && !parts[4].contains("NET_RAW") && parts[4].contains("NET_BIND_SERVICE"), "{said}");
+        }
+        assert!(at.values().all(|addr| addr.ip().to_string().starts_with("10.253.")), "{at:?}");
+    };
+    // Whatever the checks say, nothing of the test's stays.
+    let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(checked)).await;
+    for name in [&a_web, &a_api, &b_web] {
+        d.remove(name).await;
+    }
+    for preview in [&a, &b] {
+        d.remove_network(preview).await;
+        assert!(docker::docker(&["network", "inspect", "-f", "{{.Name}}", &docker::network_name(preview, false)]).await.is_err(), "its network goes with the preview");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A service's container writing past its disk's bound: held to it by the storage driver's quota
+/// where this node has one (the write fails in the container), else measured over it, which is
+/// what the runtime stops it for. A container within its bound is neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_services_own_disk_is_bounded() {
+    use code_preview::Isolation;
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let d = docker::Docker;
+    let id = docker::random_suffix();
+    let tree = tempfile::tempdir().unwrap();
+    let (preview, name) = (format!("roll-test-{id}-disk"), format!("roll-test-{id}-disk-web"));
+    const BOUND: u64 = 32 << 20;
+    let checked = async {
+        let net = d.network(&preview, false).await.unwrap().unwrap();
+        // Room for what it writes in its page cache: its memory limit isn't what's measured.
+        let job = code_preview::Job { disk_bytes: Some(BOUND), memory_mb: 256, ..service_job(&name, &preview, Some(net), "dd if=/dev/zero of=/big bs=1M count=64 2>/dev/null; echo wrote=$?; exec sleep 60") };
+        d.prepare(&job, tree.path()).await.unwrap();
+        d.start(&name, 8080).await.unwrap();
+        let mut said = String::new();
+        for _ in 0..40 {
+            said = docker::logs_tail(&name, 5).await;
+            if said.contains("wrote=") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        match docker::disk_bound() {
+            Some(docker::DiskBound::Quota) => {
+                assert!(said.contains("wrote=1"), "a write past the quota fails: {said}");
+                assert_eq!(d.over_disk(&name, BOUND).await, None, "the quota holds it: nothing to watch");
+            }
+            bound => {
+                assert_eq!(bound, Some(docker::DiskBound::Watched), "known once a container was made");
+                assert!(said.contains("wrote=0"), "{said}");
+                let over = d.over_disk(&name, BOUND).await;
+                assert!(over.is_some_and(|bytes| bytes >= 64 << 20), "64 MiB written under a 32 MiB bound: {over:?}");
+                assert_eq!(d.over_disk(&name, 1 << 30).await, None, "within a larger bound");
+            }
+        }
+    };
+    let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(checked)).await;
+    d.remove(&name).await;
+    d.remove_network(&preview).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// A check printing as fast as it can: everything it printed is kept, and past the cap the log is

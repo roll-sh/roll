@@ -274,7 +274,7 @@ export function ThreadCard({
   const replyRef = useRef<HTMLTextAreaElement>(null);
   const ref = useRef<HTMLDivElement>(null);
   const first = thread.comments[0];
-  const where = thread.start_line < thread.line ? `L${thread.start_line}–L${thread.line}` : `L${thread.line}`;
+  const where = thread.line === 0 ? "the file" : thread.start_line < thread.line ? `L${thread.start_line}–L${thread.line}` : `L${thread.line}`;
 
   useEffect(() => {
     if (focused) {
