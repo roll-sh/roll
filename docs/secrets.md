@@ -10260,8 +10260,13 @@ reads any key there alone.
   asks, the copy stays where it lands (under that environment's approvers, and after it stops
   asking), so it's lasting access: `lasting: {registration: "promote", name: <from>, environment:
   <from>, paths: [folder], keys?, to: <to>}`, approved for exactly that promote and used by it,
-  once; a look approval doesn't pay for it. Its plan (`dry_run`) shows fingerprints only, so it
-  asks that the approval is there and uses none. Each such promote is listed in what reads the
+  once; a look approval doesn't pay for it. A value a promote copies is asked where it lives: one
+  that reaches the source through an import or its base from another environment that asks is
+  copied under the same rule, as if the promote were out of that environment (403 into an
+  environment that doesn't ask; otherwise an approval there, `environment: <where it lives>`,
+  `paths` its folders there, `keys` those of its keys the promote names, `name` still the
+  source). Each is asked before any is used. Its plan (`dry_run`) shows fingerprints only, so it
+  asks that the approvals are there and uses none. Each such promote is listed in what reads the
   environment as people (below) as what happened (`active: false`, its approval the request
   used). The deployment's operator token still promotes anywhere.
 - **Who waits:** a person, through their session (a member's, or an admin account's), or a token of
