@@ -2899,7 +2899,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `/src/<sha>/`, Gitea's and Forgejo's `/src/commit/<sha>`, Azure DevOps' `?version=GC<sha>`; a
   host roll can't tell links the repo itself rather than a guess.
 
-## release-since.ts goes (#DROP)
+## release-since.ts goes (#2927)
 
 - `apps/dashboard/src/lib/release-since.ts` and its test are deleted: unused since #2719 (a
   release's `previous` comes from the API), kept until the land check allowed deleting a file
