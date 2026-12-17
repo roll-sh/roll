@@ -510,6 +510,16 @@ fn tool(name: &str, title: &str, description: &str, props: Value, required: &[&s
     })
 }
 
+fn bot_access_schema() -> Value {
+    json!({
+        "description": "An admin can choose {mode: 'full'} for current and future repositories. A list limits access to the named repositories. An empty list grants none.",
+        "anyOf": [
+            { "type": "object", "properties": { "mode": { "type": "string", "enum": ["full"] } }, "required": ["mode"], "additionalProperties": false },
+            { "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }
+        ]
+    })
+}
+
 fn files_schema() -> Value {
     json!({
         "type": "object",
@@ -901,7 +911,7 @@ fn every_tool() -> Vec<Value> {
             "list_work",
             "List issues (work items)",
             "A repository's issues (work items), 500 at most (finished ones newest first): page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)") }),
             &["repo"],
             true,
         ),
@@ -1118,9 +1128,10 @@ fn every_tool() -> Vec<Value> {
         tool(
             "make_bot",
             "Make a bot",
-            "Make a bot for the owner, as its admins do, or (a bot, with its turn's token) for the person waiting on you when they manage the owner's bots: within their rights, at most 5 a turn. Only handle is required; roll fills in the rest (a home, a provider, a face and colour, what it may reach). A bot never chooses how a bot pays, a budget, an allow-list or a lead. Each one is a receipt on your turn the person can undo.",
+            "Make a bot for the owner. An admin's new bot defaults to Full access within each asker's rights. A bot can make up to 5 bots a turn for a waiting admin, limited to its own current repositories and levels. It cannot grant Full access, choose how a bot pays, set a budget or an allow-list, or make a lead. Each bot it makes has a receipt the person can undo.",
             json!({
                 "owner": s("Owner of the new bot"), "handle": s("Its handle (lowercase)"), "display_name": s("Its name"), "role": s("What it's for, in a line"),
+                "access": bot_access_schema(),
                 "instructions": s("What it's told on every turn (markdown)"), "reports_to": json!({ "type": ["string", "null"], "description": "The lead it reports to (its handle); a lead making a bot is its lead unless this says otherwise" }),
                 "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }),
             }),
@@ -1151,8 +1162,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "set_bot_access",
             "Set what a bot may reach",
-            "Replace the full list of repos a bot may reach and at what level (within the setter's own rights). From a bot this asks the person waiting on it and nothing happens until they say yes.",
-            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": json!({ "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }) }),
+            "Enable Full access or replace the entire list of selected repositories within the admin's rights. A bot can only propose an explicit list for the waiting person to approve. Never build that list from a bot's filtered view.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": bot_access_schema() }),
             &["owner", "bot", "access"],
             false,
         ),
@@ -2291,7 +2302,14 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "list_work" => {
             let base = c.repo(args)?;
-            pass(c.get(&format!("{base}/work{}", query(&[("state", opt(args, "state")), ("label", opt(args, "label")), ("before", opt(args, "before")), ("q", opt(args, "q"))]))).await)
+            pass(c.get(&format!("{base}/work{}", query(&[
+                ("state", opt(args, "state")),
+                ("label", opt(args, "label")),
+                ("before", opt(args, "before")),
+                ("q", opt(args, "q")),
+                ("author", opt(args, "author")),
+                ("assignee", opt(args, "assignee")),
+            ]))).await)
         }
         "create_work" => {
             let base = c.repo(args)?;

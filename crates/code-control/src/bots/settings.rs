@@ -517,20 +517,18 @@ async fn options(State(code): S, caller: Caller, Path(owner): Path<String>) -> R
             json!({ "id": p.spec.id, "name": p.spec.name, "kind": kind, "keys_only": keys_only })
         })
         .collect();
-    // The owner's repos, and for a person the repos of the orgs they reach, at the caller's level.
-    let mut owners = vec![o.id.clone()];
-    if o.kind == OwnerKind::User
-        && let Caller::Owner { orgs, .. } = &caller
-    {
-        owners.extend(orgs.0.keys().cloned());
-    }
-    let mut repos = Vec::new();
-    for owner_id in owners {
-        for r in code.db.repos(Some(&owner_id))? {
-            if let Some(p) = Code::permission_on(&caller, &r) {
-                repos.push(json!({ "repo": r.full_name(), "level": super::level_name(p) }));
-            }
-        }
-    }
+    let repos = repo_options(&code, &caller, &o)?;
     Ok(Json(json!({ "homes": homes, "endpoints": endpoints, "repos": repos, "manage": Code::manages(&caller, &o.id) })))
+}
+
+/// Repositories available for selection follow the same rules as Full access.
+pub(super) fn repo_options(code: &Code, caller: &Caller, o: &Owner) -> Result<Vec<Value>> {
+    use super::access::Access;
+    if let Some(me) = caller.bot() {
+        return me.access.json(code, None);
+    }
+    let person = (o.kind == OwnerKind::User).then_some(caller);
+    let mut access = Access::Full(Access::owners(code, &o.id, person)?);
+    access.limit_to(Some(caller));
+    access.json(code, None)
 }
