@@ -4558,6 +4558,38 @@ fn type_width(t: &DataType) -> u32 {
     costs::type_width(t)
 }
 
+/// A set operation's column types: the arms', a type's modifier kept only where every arm has
+/// it (`numeric(10,2)` beside `numeric(12,2)` is `numeric`: select_common_typmod).
+fn setop_types(arms: &[&Arc<Plan>]) -> Vec<DataType> {
+    let Some((first, rest)) = arms.split_first() else { return Vec::new() };
+    let mut types = crate::sql::paths::analyzejoins::col_types(first);
+    for a in rest {
+        let other = crate::sql::paths::analyzejoins::col_types(a);
+        for (t, o) in types.iter_mut().zip(&other) {
+            if t != o {
+                *t = t.without_typmod();
+            }
+        }
+    }
+    types
+}
+
+/// Whether a set operation's sorted inputs can't be taken for ordered by its own columns, so
+/// that its arms aren't merged (no Merge Append under the Unique: one Sort of the Append) and
+/// a sorted INTERSECT's or EXCEPT's rows are sorted again for an ORDER BY on them. PostgreSQL
+/// 18.6 does so in two cases, both where the sort key isn't the plain column: a column whose
+/// type sorts by another type's operator class (varchar by text's, a named composite by
+/// record's: make_pathkey_from_sortinfo relabels the key), and an arm whose target list had to
+/// be converted to the set operation's types (generate_setop_tlist's trivial_tlist: its
+/// Subquery Scan computes the columns). Domains, which sort by their base type's, aren't
+/// told apart here.
+fn setop_unmerged(types: &[DataType], arms: &[&Arc<Plan>], built: &[&ExNode]) -> bool {
+    types.iter().any(|t| matches!(t, DataType::Varchar(_)) || matches!(t, DataType::Row(rt) if rt.oid != 0))
+        // (An INTERSECT's inputs may come the other way round in `built`: not told by pairs.)
+        || (built.iter().any(|b| b.node_type == "Subquery Scan")
+            && arms.iter().any(|a| matches!(&***a, Plan::Barrier { alias, .. } if alias.starts_with("*SELECT* "))))
+}
+
 /// A non-ALL set operation's Append returns the set operation's own columns, Vars of no
 /// relation with statistics: each as wide as its type's average (set_pathtarget_cost_width's
 /// get_typavgwidth: numeric and text 32, char(4) 20), not as the arms' columns are. The nodes
@@ -9601,7 +9633,7 @@ impl Builder<'_, '_> {
                 if *all {
                     return app;
                 }
-                setop_widths(&mut app.node, &crate::sql::paths::analyzejoins::col_types(arms[0]));
+                setop_widths(&mut app.node, &setop_types(&arms));
                 let mut n = ExNode {
                     strategy: Some("Hashed"),
                     partial_mode: Some("Simple"),
@@ -9678,7 +9710,8 @@ impl Builder<'_, '_> {
                     best = Some(u);
                     // The Merge Append: each arm in the keys' order already, or sorted.
                     let kids_in: Vec<ExNode> = app.node.children.to_vec();
-                    if kids_in.len() > 1 && app.node.node_type == "Append" && !names.is_empty() {
+                    let unmerged = kids_in.len() == arms.len() && setop_unmerged(&types, &arms, &kids_in.iter().collect::<Vec<_>>());
+                    if kids_in.len() > 1 && app.node.node_type == "Append" && !names.is_empty() && !unmerged {
                         let mut kids = Vec::new();
                         let (mut startup, mut total, mut rows) = (0.0, 0.0, 0.0);
                         for k in kids_in {
@@ -9857,7 +9890,12 @@ impl Builder<'_, '_> {
                     + sr.total_cost
                     + costs::CPU_OPERATOR_COST * (sl.rows + sr.rows) * ncols
                     + costs::CPU_OPERATOR_COST * n.rows;
-                so.order = sl.order.clone();
+                // (Its rows come in its inputs' order; an ORDER BY on its columns reads that
+                // order where the sort keys are the plain columns: `setop_unmerged`.)
+                so.order = match setop_unmerged(&types, &[left, right], &[&l.node, &r.node]) {
+                    true => Vec::new(),
+                    false => sl.order.clone(),
+                };
                 so.unique_keys = Some((0..l.exported.len()).collect());
                 so.children.push(sl.child("Outer"));
                 so.children.push(sr.child("Inner"));
@@ -11748,7 +11786,7 @@ impl Builder<'_, '_> {
             app.children.push(b.node.clone().child("Member"));
         }
         app.total_cost += app.rows * costs::CPU_TUPLE_COST * 0.5;
-        setop_widths(&mut app, &crate::sql::paths::analyzejoins::col_types(arms[0]));
+        setop_widths(&mut app, &setop_types(&arms));
         let mut agg = ExNode {
             strategy: Some("Hashed"),
             partial_mode: Some("Simple"),
@@ -11829,7 +11867,8 @@ impl Builder<'_, '_> {
         // union's pathkeys are its columns ascending, in the select list's order
         // (generate_union_paths: make_pathkeys_for_sortclauses of its group list), so
         // `ORDER BY 2, 1` and `ORDER BY 1 DESC` sort above the hashed form.
-        if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 {
+        let unmerged = setop_unmerged(&types, &arms, &built.iter().map(|b| &b.node).collect::<Vec<_>>());
+        if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 && !unmerged {
             let mut kids = Vec::new();
             let (mut startup, mut run, mut rows) = (0.0, 0.0, 0.0);
             let mut arm_list = Vec::new();
