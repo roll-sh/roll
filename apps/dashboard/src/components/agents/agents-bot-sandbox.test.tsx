@@ -44,10 +44,10 @@ it("opens the right bot from its sandbox and follows its activity without drawin
   act(() => h.client.show(h.client.data)); // The harness doesn't open a real event stream.
   const rev: BotRow = {
     ...publicBot(),
-    state: "active", visibility: "members", estop: false, owner_user: null, effort: null,
+    state: "active", visibility: "members", estop: false, owner_user: null, effort: null, access_mode: "full",
     credential: "inherit", endpoint_id: null, teammates: "owner_plan", home_online: true,
     home: { kind: "sandbox", id: M1, size: "small", label: "Private" },
-    allow: [], fix_checks: false, budget: { monthly_usd: null, session_usd: null, turn_minutes: 60, goal_children: 30 },
+    allow: [], fix_checks: false, github_signin: true, budget: { monthly_usd: null, session_usd: null, turn_minutes: 60, goal_children: 30 },
     busy: 1, display: "working", instructions_rev: 1, created_by: "ada", updated_at: T0,
     usd_month: 0, last_activity: T0, waiting: null, reports_to: null, team: [],
     platform: { enabled: true, products: null, projects: null, available: [], reaches: [] },

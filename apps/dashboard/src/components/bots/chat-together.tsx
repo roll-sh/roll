@@ -1,4 +1,4 @@
-import { ArrowUpRight, Bot as BotIcon, Box, CalendarCheck, CalendarClock, Check, ChevronDown, FolderGit2, Palette, Pause, Pencil, Play, Square, Target, UserRound, Workflow, X } from "lucide-react";
+import { ArrowUpRight, Bot as BotIcon, Box, CalendarCheck, CalendarClock, Check, ChevronDown, FolderGit2, GitBranchPlus, Palette, Pause, Pencil, Play, Square, Target, UserRound, Workflow, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
@@ -140,6 +140,7 @@ const ACTION_ICON: Record<BotAction["kind"], typeof BotIcon> = {
   "repo.created": FolderGit2,
   "profile.saved": UserRound,
   "profile.forgotten": UserRound,
+  "repo.imported": GitBranchPlus,
 };
 
 /**

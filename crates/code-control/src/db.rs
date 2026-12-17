@@ -780,6 +780,7 @@ impl Db {
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
             crate::viewed::SCHEMA,
+            crate::attachments::SCHEMA,
             crate::releases::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
@@ -1275,6 +1276,7 @@ impl Db {
             // Its releases and their files' rows (the files' objects go after, `Code::delete_repo`).
             c.execute("DELETE FROM release_assets WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM release_watches WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM attachments WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM releases WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM checks WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM check_reports WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;

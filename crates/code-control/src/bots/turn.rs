@@ -113,6 +113,7 @@ pub(crate) fn step_info(kind: &str, title: &str, description: &str, output: &[&s
 // ── the turn's records ──
 
 /// A turn's row, as the steps read it.
+#[derive(Clone)]
 pub(crate) struct TurnRow {
     pub id: String,
     pub session: String,
@@ -1070,17 +1071,29 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // routine's turn in its routine's repo, when it names one (§5.12).
     let chat = s.subject_kind == "chat";
     if chat {
-        let routine_repo: Option<String> = code
-            .db
-            .sql()
-            .query_row("SELECT s.repo_id FROM bot_turns t JOIN bot_schedules s ON s.id = t.routine WHERE t.id = ?", [t.id.as_str()], |r| r.get(0))
-            .optional()
-            .map_err(retry)?
-            .flatten();
-        let r = match code.routine_repo(&bot, &(routine_repo, t.principal.clone())) {
-            Ok(r) => r.map(|r| r.id),
-            Err(Error::Forbidden(why) | Error::NotFound(why)) => return refused(code, &t, "no_access", why),
-            Err(e) => return Err(retry(e)),
+        // A turn roll queued for one repo (an import's next turn, §4.5) works there while the bot
+        // reaches it; else the best one.
+        let wanted: Option<String> = code.db.sql().query_row("SELECT repo_id FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().map_err(retry)?.flatten();
+        let reaches = |id: &str| {
+            let repo = code.db.repo_by_id(id).ok().flatten();
+            repo.is_some_and(|r| code.bot_caller_with(bot.clone(), None, Some(t.principal.clone())).is_ok_and(|b| b.permission_on(&r).is_some()))
+        };
+        let r = match wanted.filter(|w| reaches(w)) {
+            Some(w) => Some(w),
+            None => {
+                let routine_repo: Option<String> = code
+                    .db
+                    .sql()
+                    .query_row("SELECT s.repo_id FROM bot_turns t JOIN bot_schedules s ON s.id = t.routine WHERE t.id = ?", [t.id.as_str()], |r| r.get(0))
+                    .optional()
+                    .map_err(retry)?
+                    .flatten();
+                match code.routine_repo(&bot, &(routine_repo, t.principal.clone())) {
+                    Ok(r) => r.map(|r| r.id),
+                    Err(Error::Forbidden(why) | Error::NotFound(why)) => return refused(code, &t, "no_access", why),
+                    Err(e) => return Err(retry(e)),
+                }
+            }
         };
         if s.repo_id != r {
             code.db.sql().execute("UPDATE bot_sessions SET repo_id = ? WHERE id = ?", params![r, s.id]).map_err(retry)?;
@@ -1094,13 +1107,16 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     }
     let (rights, caller) = code.turn_caller(&bot, &t).map_err(retry)?;
     if let Some(repo) = &repo
-        && !rights.repos.contains_key(&repo.id)
+        && rights.permission_on(repo).is_none()
     {
         let who = code.owner_name_of(&t.principal);
-        let granted = code.db.sql().query_row("SELECT 1 FROM bot_access WHERE bot_id = ? AND repo_id = ?", params![bot.id, repo.id], |_| Ok(())).optional().map_err(retry)?.is_some();
-        let fix = match granted {
-            true => format!("@{who} needs access to it first: an admin of {} can give it", repo.owner),
-            false => format!("{} can give @{} access to it in its settings", code.fixer(&bot.owner_id, true), bot.handle),
+        let granted = code.bot_caller_with(bot.clone(), None, None).map_err(retry)?.permission_on(repo).is_some();
+        let fix = if granted {
+            format!("@{who} needs access to it first: an admin of {} can give it", repo.owner)
+        } else if bot.full_access {
+            format!("Full access covers only repositories available to {} and open to its bots", code.owner_name_of(&bot.owner_id))
+        } else {
+            format!("{} can give @{} access to it in its settings", code.fixer(&bot.owner_id, true), bot.handle)
         };
         return refused(code, &t, "no_access", format!("@{} can't reach {} within @{who}'s rights. {fix}.", bot.handle, repo.full_name()));
     }

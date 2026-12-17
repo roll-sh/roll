@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 127] = [
+const TOOLS: [&str; 129] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -29,12 +29,12 @@ const TOOLS: [&str; 127] = [
     "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "save_to_profile", "read_my_profile", "forget_from_profile", "make_bot", "change_bot",
     "delete_bot", "get_bot_access", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners", "list_releases", "create_release", "update_release", "generate_release_notes",
-    "list_comments", "my_work",
+    "list_comments", "my_work", "list_github_repos", "import_github_repo",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 55;
+const AGENT_TOOLS: usize = 57;
 /// The ones that only read (`readOnlyHint`).
 const READ_ONLY: [&str; 51] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
@@ -43,6 +43,7 @@ const READ_ONLY: [&str; 51] = [
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
     "list_bots", "bot_session", "bot_chat", "mentionable", "teammate_replies", "read_my_profile", "list_routines",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "get_ci_usage", "list_ci_runners", "list_releases", "list_comments", "my_work",
+    "list_github_repos",
 ];
 
 struct Client<'a> {
@@ -1462,6 +1463,17 @@ async fn bot_tools_map_onto_their_routes() {
     assert_eq!((chat["id"].clone(), chat["turns"][0]["id"].clone()), (said["session"].clone(), said["id"].clone()), "{chat}");
     let refused = person.tool_err("report", json!({ "owner": "ada", "bot": "rev", "session": chat["id"], "status": "done", "summary": "x" })).await;
     assert!(refused.contains("Only a bot's turn reports"), "{refused}");
+    // A bot's turn uses its person's GitHub sign-in (docs/code/bots.md §4.5): a person's token is
+    // refused, and the bot's turn reaches the routes (a 404 here: no GitHub App).
+    let refused = person.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev" })).await;
+    assert!(refused.contains("These are a bot's"), "{refused}");
+    let turn_token = a.code.mint_turn_token(said["id"].as_str().unwrap(), i64::MAX).unwrap();
+    let mut rev = Client::new(&a, Some(turn_token.as_str()));
+    rev.initialize("2025-11-25").await;
+    let listed = rev.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev", "query": "app" })).await;
+    assert!(listed.contains("not found: GitHub authorization"), "{listed}");
+    let asked = rev.tool_err("import_github_repo", json!({ "owner": "ada", "bot": "rev", "repo": "octo/hello", "installation_id": 7 })).await;
+    assert!(asked.contains("not found: GitHub authorization"), "{asked}");
     let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
     assert_eq!((kept["repo"].as_str(), kept["private"].as_bool(), kept["source"]["kind"].as_str()), (Some("ada/app"), Some(true), Some("person")), "{kept}");
     // bot_session marked the token untrusted and private, so making a bot (public unless it says
@@ -1477,6 +1489,7 @@ async fn bot_tools_map_onto_their_routes() {
     }
     // Making and changing bots and routines are their routes.
     let made = person.tool("make_bot", json!({ "owner": "ada", "handle": "scribe", "role": "Writes the docs" })).await;
+    assert_eq!(made["access_mode"], "full");
     assert_eq!((made["handle"].as_str(), made["role"].as_str()), (Some("scribe"), Some("Writes the docs")), "{made}");
     let changed = person.tool("change_bot", json!({ "owner": "ada", "bot": "scribe", "display_name": "Docs" })).await;
     assert_eq!(changed["display_name"].as_str(), Some("Docs"), "{changed}");
@@ -1495,6 +1508,8 @@ async fn bot_tools_map_onto_their_routes() {
     let reach = person.tool("set_bot_access", json!({ "owner": "ada", "bot": "scribe", "access": [{ "repo": "ada/app", "level": "read" }] })).await;
     assert_eq!(person.tool("get_bot_access", json!({ "owner": "ada", "bot": "scribe" })).await["items"], reach["items"]);
     assert_eq!(reach["items"], json!([{ "repo": "ada/app", "level": "read" }]));
+    let full = person.tool("set_bot_access", json!({ "owner": "ada", "bot": "scribe", "access": { "mode": "full" } })).await;
+    assert_eq!(full["items"], json!([{ "repo": "ada/app", "level": "write" }]));
     assert_eq!(person.tool("pause_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("paused"));
     assert_eq!(person.tool("resume_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("active"));
     let routine = person.tool("make_routine", json!({ "owner": "ada", "bot": "rev", "message": "Look at the open changes.", "cron": "0 9 * * 1", "only_if": "open_changes" })).await;
@@ -2283,6 +2298,8 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("make_routine", "the routine as made"),
         ("change_routine", "the routine as changed"),
         ("remove_routine", "nothing"),
+        ("list_github_repos", "names GitHub gives the person's own repositories (owner/name, branches: no free text), or roll's card"),
+        ("import_github_repo", "a status and the person's card, as roll words it"),
         ("find_symbol", "names, paths and line numbers from the default branch's index, where code from outside is only what a writer landed"),
         ("file_owners", "CODEOWNERS at the default branch's head, which only a writer's landing changes"),
     ];

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/code-call";
@@ -17,9 +17,10 @@ vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: (
 const { InboxCard } = await import("./needs-you");
 const { Composer } = await import("./chat");
 const { Schedules } = await import("./schedules");
-const { ProfileBody } = await import("./bot-settings");
+const { ProfileBody, RepositoryAccess } = await import("./bot-settings");
 
 beforeEach(() => {
+  for (const f of [bots.access, bots.setAccess, confirmAccess]) f.mockReset();
   bots.answer.mockReset();
   bots.inbox.mockReset().mockResolvedValue([]);
 });
@@ -31,24 +32,92 @@ const item = () => ({
   subject: { kind: "change" as const, id: "chg_1", repo: "acme/web", number: 12, title: "Retry flaky uploads" },
 });
 
-it("matches repo access only after confirmation and preserves other grants", async () => {
-  const bot = { ...publicBot(), budget: {}, team: [], credential: "inherit", state: "active", platform: { enabled: true, products: null, projects: null, available: [], reaches: [] } } as unknown as BotRow;
+const bot = { ...publicBot(), budget: {}, team: [], credential: "inherit", state: "active", platform: { enabled: true, products: null, projects: null, available: [], reaches: [] } } as unknown as BotRow;
+
+it("grants and revokes a newly available repo, then rechecks who can edit on reopening", async () => {
+  const web = { repo: "acme/web", level: "write" };
+  const docs = { repo: "acme/docs", level: "read" };
+  const selected = { mode: "selected", manage: true, repos: [], available: [web, docs], selection_limit: 200 };
+  bots.access.mockResolvedValueOnce({ ...selected, available: [] }).mockResolvedValueOnce(selected).mockResolvedValue({ ...selected, manage: false, available: [] });
+  bots.setAccess.mockRejectedValueOnce(new Error("Access changed")).mockImplementation(async (_owner, _handle, rows) => rows);
+  const view = render(<RepositoryAccess bot={bot} visible />);
+  expect(await screen.findByRole("link", { name: "Add a repository to roll" })).toHaveAttribute("href", "/dashboard/code");
+  await userEvent.click(screen.getByRole("button", { name: "Refresh repositories" }));
+  const row = within(await screen.findByRole("radiogroup", { name: "Access to acme/web" }));
+  expect(within(screen.getByRole("radiogroup", { name: "Access to acme/docs" })).getByRole("radio", { name: "Write" })).toBeDisabled();
+  expect(bots.setAccess).not.toHaveBeenCalled();
+
+  const write = row.getByRole("radio", { name: "Write" });
+  await userEvent.click(write);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Access changed");
+  expect(row.getByRole("radio", { name: "Off" })).toBeChecked();
+  await userEvent.click(write);
+  expect(bots.setAccess).toHaveBeenLastCalledWith("acme", "rev", [web]);
+  await waitFor(() => expect(write).toBeChecked());
+  await userEvent.click(row.getByRole("radio", { name: "Off" }));
+  expect(bots.setAccess).toHaveBeenLastCalledWith("acme", "rev", []);
+
+  view.rerender(<RepositoryAccess bot={bot} visible={false} />);
+  view.rerender(<RepositoryAccess bot={bot} visible />);
+  expect(await screen.findByRole("switch", { name: "Full access" })).toBeDisabled();
+  expect(screen.queryByRole("radio")).toBeNull();
+  expect(bots.setAccess).toHaveBeenCalledTimes(3);
+});
+
+it("switches a limited bot to Full access and keeps today's levels when restricting it again", async () => {
   const ctx: OwnerContext = {
     owner: "acme", org: true, settings: { effective_default: "owner_plan" } as OwnerBotSettings, pool: null,
-    options: { manage: true, homes: [], endpoints: [], repos: [{ repo: "acme/web", level: "write" }, { repo: "acme/docs", level: "read" }] },
+    options: { manage: true, homes: [], endpoints: [], repos: [] },
   };
-  const other = { repo: "acme/app", level: "read" };
+  const repos = [{ repo: "acme/web", level: "write" }, { repo: "acme/docs", level: "read" }];
   bots.schedules.mockResolvedValue([]);
-  bots.access.mockResolvedValue([{ repo: "acme/web", level: "read" }, other]);
+  bots.access.mockResolvedValue({ mode: "selected", manage: true, repos: [], available: repos, selection_limit: 200 });
+  bots.setAccess.mockResolvedValue(repos);
+  render(<ProfileBody bot={bot} ctx={ctx} viewer="ada" onChanged={vi.fn()} open="access" />);
+  const full = await screen.findByRole("switch", { name: "Full access" });
+  expect(full).not.toBeChecked();
+  await userEvent.click(full);
+  expect(bots.setAccess).toHaveBeenCalledExactlyOnceWith("acme", "rev", { mode: "full" });
+  await waitFor(() => expect(full).toBeChecked());
+  expect(screen.queryByRole("radiogroup", { name: "Access to acme/web" })).toBeNull();
+  await userEvent.click(full);
+  expect(bots.setAccess).toHaveBeenLastCalledWith("acme", "rev", repos);
+  const docs = within(await screen.findByRole("radiogroup", { name: "Access to acme/docs" }));
+  expect(docs.getByRole("radio", { name: "Read" })).toBeChecked();
+  expect(docs.getByRole("radio", { name: "Write" })).toBeDisabled();
+});
+
+it("never silently drops repositories when the list is too large for a selection", async () => {
+  const repos = [{ repo: "acme/web", level: "write" }, { repo: "acme/docs", level: "read" }];
+  bots.access.mockResolvedValue({ mode: "full", manage: true, repos, available: [], selection_limit: 1 });
+  bots.setAccess.mockResolvedValue([]);
+  confirmAccess.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  render(<RepositoryAccess bot={bot} visible />);
+  const full = await screen.findByRole("switch", { name: "Full access" });
+  await userEvent.click(full);
+  expect(bots.setAccess).not.toHaveBeenCalled();
+  expect(full).toBeChecked();
+  await userEvent.click(full);
+  expect(bots.setAccess).toHaveBeenCalledExactlyOnceWith("acme", "rev", []);
+  expect(await screen.findByRole("radiogroup", { name: "Access to acme/web" })).toBeInTheDocument();
+});
+
+it("asks before reducing other saved grants after a role change", async () => {
+  const web = { repo: "acme/web", level: "write" };
+  const docs = { repo: "acme/docs", level: "read" };
+  const old = { repo: "other/old", level: "read" };
+  const repos = [web, { ...docs, level: "write" }, old];
+  bots.access.mockResolvedValue({ mode: "selected", manage: true, repos, available: [web, docs], selection_limit: 200 });
   bots.setAccess.mockImplementation(async (_owner, _handle, rows) => rows);
   confirmAccess.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-  render(<ProfileBody bot={bot} ctx={ctx} viewer="ada" onChanged={vi.fn()} open="access" />);
-  const match = await screen.findByRole("button", { name: "Match my repo access" });
-  await userEvent.click(match);
+  render(<RepositoryAccess bot={bot} visible />);
+  const row = within(await screen.findByRole("radiogroup", { name: "Access to acme/web" }));
+  await userEvent.click(row.getByRole("radio", { name: "Off" }));
   expect(bots.setAccess).not.toHaveBeenCalled();
-  await userEvent.click(match);
-  expect(bots.setAccess).toHaveBeenCalledExactlyOnceWith("acme", "rev", [{ repo: "acme/web", level: "write" }, other, { repo: "acme/docs", level: "read" }]);
-  await waitFor(() => expect(match).not.toBeInTheDocument());
+  expect(row.getByRole("radio", { name: "Write" })).toBeChecked();
+  await userEvent.click(row.getByRole("radio", { name: "Off" }));
+  expect(bots.setAccess).toHaveBeenCalledExactlyOnceWith("acme", "rev", [docs]);
+  expect(screen.queryByRole("radiogroup", { name: "Access to other/old" })).toBeNull();
 });
 
 describe("Needs you", () => {

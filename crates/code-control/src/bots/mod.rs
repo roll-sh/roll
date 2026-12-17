@@ -8,6 +8,7 @@
 //! People are named by their roll code owner (`own_…`) in these tables, as everywhere in roll
 //! code, and by that owner's name in the API.
 
+mod access;
 pub(crate) mod api;
 pub(crate) mod authority;
 pub(crate) mod comments;
@@ -15,6 +16,7 @@ pub(crate) mod credential;
 pub mod events;
 pub(crate) mod exchanges;
 pub(crate) mod gateway;
+pub(crate) mod github;
 pub(crate) mod goals;
 pub(crate) mod inbox;
 pub(crate) mod limits;
@@ -58,7 +60,6 @@ use crate::model::{OwnerKind, RepoRow};
 use crate::{Caller, Code, Error, RepoPermission, Result, new_id};
 use code_sql::{Conn, OptionalExtension, Row, params};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) const SCHEMA: &str = r#"
@@ -91,7 +92,7 @@ CREATE TABLE IF NOT EXISTS bots (
     updated_at INTEGER NOT NULL,
     UNIQUE (owner_id, handle_lower)
 );
--- What a bot may do per repo, at most (absent: nothing). Checked with the person's rights.
+-- Selected repositories only. Full access follows the owner's current repositories and roles.
 CREATE TABLE IF NOT EXISTS bot_access (
     bot_id TEXT NOT NULL,
     repo_id TEXT NOT NULL,
@@ -369,6 +370,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "seen_head", "TEXT"),
     // The lead a bot reports to (§5.11): a bot of the same owner that leads, or none.
     ("bots", "reports_to", "TEXT"),
+    // Older bots used explicit grants, including deliberately empty lists. Keep them selected.
+    ("bots", "full_access", "INTEGER NOT NULL DEFAULT 0"),
     // What a goal's person was last told of each issue (§5.11): `{work_id: "done" | "stuck"}`.
     ("bot_goals", "told", "TEXT NOT NULL DEFAULT '{}'"),
     // The agents a turn's run started, as they were when it ended (§5.13): `[{thread, title, state}]`.
@@ -386,6 +389,10 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     // The standing approvals' rules a turn's platform grant was given as it started (§5.12): a
     // grant narrowed later (it read outside text) keeps exactly these.
     ("bot_platform_grants", "standing", "TEXT"),
+    // Whether it may use its person's GitHub sign-in to find and import repositories (§4.5).
+    ("bots", "github_signin", "INTEGER NOT NULL DEFAULT 1"),
+    // The repo a chat turn works in, when roll queued it for one (an import's next turn, §4.5).
+    ("bot_turns", "repo_id", "TEXT"),
 ];
 
 /// The longest instructions are (16 KiB).
@@ -428,10 +435,14 @@ pub struct BotRow {
     pub estop: bool,
     /// The lead it reports to (§5.11), a bot id.
     pub reports_to: Option<String>,
+    /// Full access follows current rights, including on repositories added later.
+    pub full_access: bool,
+    /// It may use its person's GitHub sign-in (§4.5): list what it reaches, import from it.
+    pub github_signin: bool,
 }
 
 pub(crate) const BOT_COLS: &str = "id, owner_id, handle, display_name, role, avatar, visibility, state, can_lead, provider, model, effort, credential, \
-     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at, estop, reports_to";
+     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at, estop, reports_to, full_access, github_signin";
 
 pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
     Ok(BotRow {
@@ -460,6 +471,8 @@ pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
         updated_at: r.get(22)?,
         estop: r.get::<_, i64>(23)? != 0,
         reports_to: r.get(24)?,
+        full_access: r.get::<_, i64>(25)? == 1,
+        github_signin: r.get::<_, i64>(26)? != 0,
     })
 }
 
@@ -472,6 +485,10 @@ pub(crate) fn reports_to(bot: &BotRow, lead: &BotRow) -> bool {
 impl BotRow {
     pub fn personal(&self) -> bool {
         self.owner_user.is_some()
+    }
+
+    fn access_mode(&self) -> &'static str {
+        if self.full_access { "full" } else { "selected" }
     }
 }
 
@@ -489,8 +506,8 @@ pub struct BotCaller {
     pub principal: Option<String>,
     /// A personal bot's person (`own_…`).
     pub owner_user: Option<String>,
-    /// What it may do in each repo (by id), worked out from the above on this request.
-    pub repos: BTreeMap<String, RepoPermission>,
+    /// The bot's grants within these people's rights on this request.
+    access: access::Access,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -578,11 +595,6 @@ impl Code {
                 (Some(person), chat.filter(|_| !bot.estop && bot.state == "active"))
             }
         };
-        let access: Vec<(String, String, String)> = self.db.sql().query(
-            "SELECT a.repo_id, a.level, r.owner_id FROM bot_access a JOIN repos r ON r.id = a.repo_id WHERE a.bot_id = ?",
-            [bot.id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
         let owner_user = bot.owner_user.clone();
         let principal_caller = principal.as_deref().map(|p| self.person_caller(p)).transpose()?.flatten();
         let person_caller = match (&owner_user, &principal) {
@@ -592,18 +604,9 @@ impl Code {
         };
         // The operator (`roll`, an open daemon's caller) has every right: nothing to cap by.
         let capped = principal.as_deref().is_some_and(|p| p != OPERATOR);
-        let mut repos = BTreeMap::new();
-        for (repo_id, lvl, repo_owner) in access {
-            let mut p = level(&lvl);
-            if capped {
-                p = p.min(principal_caller.as_ref().and_then(|c| Code::repo_permission(c, &repo_owner)));
-            }
-            if let Some(c) = &person_caller {
-                p = p.min(Code::repo_permission(c, &repo_owner));
-            }
-            if let Some(p) = p {
-                repos.insert(repo_id, p);
-            }
+        let mut access = access::Access::load(self, &bot, person_caller.as_ref())?;
+        if capped {
+            access.limit_to(principal_caller.as_ref());
         }
         let chat = direct.map(|session| {
             let manages = |c: &Caller| Code::manages(c, &bot.owner_id);
@@ -612,7 +615,7 @@ impl Code {
                 manages: (!capped || principal_caller.as_ref().is_some_and(manages)) && person_caller.as_ref().is_none_or(manages),
             }
         });
-        Ok(Arc::new(BotCaller { bot, turn, chat, principal, owner_user, repos }))
+        Ok(Arc::new(BotCaller { bot, turn, chat, principal, owner_user, access }))
     }
 
     /// Who can fix a bot's settings, as server texts say it to whoever reads them (the session is
@@ -641,7 +644,7 @@ impl Code {
     /// [`Code::repo_permission`] on its owner.
     pub fn permission_on(caller: &Caller, r: &RepoRow) -> Option<RepoPermission> {
         match caller.bot() {
-            Some(b) => b.repos.get(&r.id).copied(),
+            Some(b) => b.permission_on(r),
             None => Self::repo_permission(caller, &r.owner_id),
         }
     }

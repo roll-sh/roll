@@ -529,6 +529,16 @@ fn tool(name: &str, title: &str, description: &str, props: Value, required: &[&s
     })
 }
 
+fn bot_access_schema() -> Value {
+    json!({
+        "description": "An admin can choose {mode: 'full'} for current and future repositories. A list limits access to the named repositories. An empty list grants none.",
+        "anyOf": [
+            { "type": "object", "properties": { "mode": { "type": "string", "enum": ["full"] } }, "required": ["mode"], "additionalProperties": false },
+            { "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }
+        ]
+    })
+}
+
 fn files_schema() -> Value {
     json!({
         "type": "object",
@@ -550,7 +560,19 @@ fn files_schema() -> Value {
 /// agent's turns and automations) or a branch's remote (publishing an agent's work).
 /// Tools whose effect can't be undone: clients ask a person first.
 const DESTRUCTIVE: [&str; 7] = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot", "stop_agent_sandbox", "update_agent_sandbox", "delete_agent_sandbox"];
-const OPEN_WORLD: [&str; 9] = ["request_ai_review", "create_agent_thread", "send_agent_message", "respond_agent_request", "claim_agent_work", "run_agent_automation", "retry_agent_automation_run", "enable_agent_automation", "publish_agent_thread"];
+const OPEN_WORLD: [&str; 11] = [
+    "request_ai_review",
+    "create_agent_thread",
+    "send_agent_message",
+    "respond_agent_request",
+    "claim_agent_work",
+    "run_agent_automation",
+    "retry_agent_automation_run",
+    "enable_agent_automation",
+    "publish_agent_thread",
+    "list_github_repos",
+    "import_github_repo",
+];
 
 /// The routes each tool calls, as `(tool, method, route)` in the router's pattern: a lookup it
 /// makes on the way (a repo's default branch, `owner/repo#N`, a machine's or automation's name) is
@@ -615,6 +637,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("make_routine", "POST", "/v1/code/agents/{owner}/bots/{handle}/schedules"),
     ("change_routine", "PATCH", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
     ("remove_routine", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
+    ("list_github_repos", "GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos"),
+    ("import_github_repo", "POST", "/v1/code/agents/{owner}/bots/{handle}/github/import"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -1160,9 +1184,10 @@ fn every_tool() -> Vec<Value> {
         tool(
             "make_bot",
             "Make a bot",
-            "Make a bot for the owner, as its admins do, or (a bot, with its turn's token) for the person waiting on you when they manage the owner's bots: within their rights, at most 5 a turn. Only handle is required; roll fills in the rest (a home, a provider, a face and colour, what it may reach). A bot never chooses how a bot pays, a budget, an allow-list or a lead. Each one is a receipt on your turn the person can undo.",
+            "Make a bot for the owner. An admin's new bot defaults to Full access within each asker's rights. A bot can make up to 5 bots a turn for a waiting admin, limited to its own current repositories and levels. It cannot grant Full access, choose how a bot pays, set a budget or an allow-list, or make a lead. Each bot it makes has a receipt the person can undo.",
             json!({
                 "owner": s("Owner of the new bot"), "handle": s("Its handle (lowercase)"), "display_name": s("Its name"), "role": s("What it's for, in a line"),
+                "access": bot_access_schema(),
                 "instructions": s("What it's told on every turn (markdown)"), "reports_to": json!({ "type": ["string", "null"], "description": "The lead it reports to (its handle); a lead making a bot is its lead unless this says otherwise" }),
                 "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }),
             }),
@@ -1189,12 +1214,36 @@ fn every_tool() -> Vec<Value> {
             &["owner", "bot"],
             false,
         ),
+        tool(
+            "list_github_repos",
+            "List your person's GitHub repositories",
+            "A bot's turn: the GitHub repositories the turn's person can reach through their own sign-in to roll's GitHub app (each with installation_id, can_import and connected_repo), newest push first. Their sign-in is used for this call only and never given to you. status \"connect_github\" means they haven't connected GitHub (or it expired): a card asks them in your chat, and you're woken once they have; say so in your report.",
+            json!({ "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"), "query": s("Only repositories whose owner/name contains this") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "import_github_repo",
+            "Import a GitHub repository",
+            "A bot's turn: ask your person to import one of their GitHub repositories into a roll code owner they manage, with their own GitHub sign-in, and give you access to it. Their card does both on one yes (status \"awaiting_approval\"); then you're woken in the new repo. status \"connect_github\" or \"install_app\": a card asks them to connect GitHub or install roll's app there first. \"already_imported\": it's in roll already (ask for access with set_bot_access).",
+            json!({
+                "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"),
+                "repo": s("The GitHub repository, \"owner/name\""),
+                "installation_id": int("Its installation_id, from list_github_repos"),
+                "into": s("The roll code owner to import into (default: yours)"),
+                "name": s("Its name in roll (default: its name on GitHub)"),
+                "level": json!({ "type": "string", "enum": ["write", "read"], "description": "Your access to it (default write; at most your person's)" }),
+                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "Default: as on GitHub" }),
+            }),
+            &["owner", "bot", "repo", "installation_id"],
+            false,
+        ),
         tool("get_bot_access", "Get a bot's repository access", "The repositories and levels granted to this bot. A calling bot sees the intersection with its own current rights and those of the person who asked.", json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }), &["owner", "bot"], true),
         tool(
             "set_bot_access",
             "Set what a bot may reach",
-            "Replace the full list of repos a bot may reach and at what level (within the setter's own rights). From a bot this asks the person waiting on it and nothing happens until they say yes.",
-            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": json!({ "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }) }),
+            "Enable Full access or replace the entire list of selected repositories within the admin's rights. A bot can only propose an explicit list for the waiting person to approve. Never build that list from a bot's filtered view.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": bot_access_schema() }),
             &["owner", "bot", "access"],
             false,
         ),
@@ -2475,6 +2524,16 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 "resume_bot" => c.post(&format!("{base}/resume"), json!({})).await,
                 "list_routines" => c.get(&format!("{base}/schedules")).await,
                 _ => c.post(&format!("{base}/schedules"), body).await,
+            })
+        }
+        "list_github_repos" | "import_github_repo" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            let base = format!("/v1/code/agents/{}/bots/{}/github", seg(owner), seg(bot));
+            pass(if name == "list_github_repos" {
+                c.get(&format!("{base}/repos{}", query(&[("q", opt(args, "query"))]))).await
+            } else {
+                c.post(&format!("{base}/import"), body_of(args, &["owner", "bot"])).await
             })
         }
         "change_routine" | "remove_routine" => {

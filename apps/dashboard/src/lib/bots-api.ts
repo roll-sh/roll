@@ -63,6 +63,17 @@ export interface BotAccess {
   level: "read" | "write";
 }
 
+/** An explicit list, including [], always switches off automatic access to new repositories. */
+export type BotAccessInput = { mode: "full" } | BotAccess[];
+export interface BotAccessSettings {
+  mode: "full" | "selected";
+  manage: boolean;
+  repos: BotAccess[];
+  /** Choices for an admin editing a selection. With Full access the list above covers them. */
+  available: BotAccess[];
+  selection_limit: number;
+}
+
 export interface Bot {
   id: string;
   owner: string;
@@ -76,6 +87,7 @@ export interface Bot {
   can_lead: boolean;
   personal: boolean;
   owner_user: string | null;
+  access_mode: BotAccessSettings["mode"];
   provider: string;
   model: string | null;
   effort: string | null;
@@ -87,6 +99,8 @@ export interface Bot {
   allow: string[];
   fix_checks: boolean;
   budget: BotBudget;
+  /** It may use its person's GitHub sign-in to find and import repositories (§4.5; default on). */
+  github_signin: boolean;
   instructions_rev: number;
   busy: number;
   display: DisplayState;
@@ -192,10 +206,12 @@ export interface BotCreate {
   teammates?: Teammates;
   home: HomeInput;
   instructions: string;
-  access: BotAccess[];
+  access?: BotAccessInput;
   budget?: Partial<BotBudget>;
   /** A lead of the owner it reports to. */
   reports_to?: string | null;
+  /** Default on (§4.5). */
+  github_signin?: boolean;
 }
 export interface BotPatch {
   handle?: string;
@@ -214,6 +230,8 @@ export interface BotPatch {
   allow?: string[];
   fix_checks?: boolean;
   budget?: Partial<BotBudget>;
+  /** The person's or an admin's switch, never a bot's (§4.5). */
+  github_signin?: boolean;
   /** A lead of the owner; 400 when it names no lead, `cycle` when that lead reports (through its leads) to this bot, `too_deep` past 8 leads up. */
   reports_to?: string | null;
   platform?: BotPlatformInput;
@@ -231,7 +249,9 @@ export type BotActionKind =
   /** A repo the turn made in its space (§4.5): not undoable here. */
   | "repo.created"
   /** The turn's person's own profile (§7.9): only that person undoes these, never an admin. */
-  | "profile.saved" | "profile.forgotten";
+  | "profile.saved" | "profile.forgotten"
+  /** A GitHub repository imported on the person's yes (§4.5): `target` is the new repo (`repo_…`); not undoable. */
+  | "repo.imported";
 export interface BotAction {
   id: string;
   kind: BotActionKind;
@@ -244,6 +264,15 @@ export interface BotAction {
   undoable: boolean;
   /** `resource.created`: its card on its project's canvas (`/dashboard/projects/{id}?resource={kind}:{id}`); null when it's in none. */
   link?: string | null;
+  /** `repo.imported`: the repo's import, live over the agents stream (§4.5). */
+  import?: RepoImport | null;
+}
+/** A repo's import as a bot's card and receipt show it, live: importing, then done or error (with why). */
+export interface RepoImport {
+  state: "importing" | "done" | "error";
+  commits: number;
+  total: number | null;
+  error: string | null;
 }
 
 /**
@@ -480,7 +509,27 @@ export interface PlatformAsk {
   /** The environment it's about (a deploy's). */
   environment?: string | null;
 }
-export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
+export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked" | "github";
+/**
+ * What a card about the person's GitHub sign-in asks (docs/code/bots.md §4.5). `connect` and
+ * `install` (kind `github`): the button is `codeApi.githubAuthorize(owner, returnTo, request.id)`
+ * (`githubInstall` for `install`) from the person's browser, `returnTo` the bot's chat; coming back
+ * answers the card and wakes the bot. Its options ("done", "decline") answer it from the chat for a
+ * sign-in made elsewhere. `import` (kind `approval`): Import / Decline imports and gives the bot
+ * access on one yes; `answer.github` is what happened.
+ */
+export interface GithubCard {
+  action: "connect" | "install" | "import";
+  reason: "not_connected" | "expired" | "install" | null;
+  /** Whose sign-in: the person's own owner, the authorize call's `owner`. */
+  owner: string;
+  /** The GitHub repository, "owner/name". */
+  repo: string | null;
+  install_url?: string | null;
+  into?: string;
+  name?: string;
+  level?: "read" | "write";
+}
 export interface BotRequest {
   id: string;
   session: string;
@@ -506,6 +555,8 @@ export interface BotRequest {
   /** A secret for the person's own profile (§7.9): the card collects its value straight into their
    * roll secrets project (`profile`) in their session, then answers `saved`; roll code never sees it. */
   profile_secret?: { name: string } | null;
+  /** A card about the person's GitHub sign-in (§4.5); null for every other request. */
+  github: GithubCard | null;
   title: string;
   body: string;
   /** None: the answer is words. */
@@ -518,6 +569,8 @@ export interface BotRequest {
     text: string | null;
     turn?: string | null;
     sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
+    /** An import's outcome (§4.5). */
+    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string };
   } | null;
   answered_by: string | null;
   deadline: number | null;
@@ -1193,8 +1246,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     editMemory: (owner: string, handle: string, id: string, text: string) => send<MemoryEntry>("PATCH", `${botBase(owner, handle)}/memory/${e(id)}`, { text }),
     forget: (owner: string, handle: string, id: string) => send<null>("DELETE", `${botBase(owner, handle)}/memory/${e(id)}`),
     confirmMemory: (owner: string, handle: string, id: string, ownerWide: boolean) => send<MemoryEntry>("POST", `${botBase(owner, handle)}/memory/${e(id)}/confirm`, { owner_wide: ownerWide }),
-    access: (owner: string, handle: string) => get<BotAccess[]>(`${botBase(owner, handle)}/access`),
-    setAccess: (owner: string, handle: string, access: BotAccess[]) => send<BotAccess[]>("PUT", `${botBase(owner, handle)}/access`, access),
+    access: (owner: string, handle: string) => get<BotAccessSettings>(`${botBase(owner, handle)}/access?view=settings`),
+    setAccess: (owner: string, handle: string, access: BotAccessInput) => send<BotAccess[]>("PUT", `${botBase(owner, handle)}/access`, access),
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     /** Its work: sessions on changes and issues, newest first (a chat is never here). */

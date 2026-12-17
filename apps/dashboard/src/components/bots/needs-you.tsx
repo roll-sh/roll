@@ -28,6 +28,7 @@ const KIND: Record<RequestKind, string> = {
   credential: "Whose plan",
   review_ready: "Ready for review",
   blocked: "Blocked",
+  github: "GitHub",
 };
 
 /** What happens at the deadline (`on_deadline`: `expire`, or an option's id, with or without `default:`). */

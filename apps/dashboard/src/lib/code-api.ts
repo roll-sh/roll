@@ -621,6 +621,7 @@ export interface Blocker {
     | "review_required"
     | "base_branch"
     | "visual"
+    | "sign_off"
     | "secret_leak"
     | "secret_missing"
     | "secret_unstored"
@@ -1042,6 +1043,8 @@ export interface PreviewEnvironment {
   release_checks?: "check" | "required";
   /** The project's `notes` rule (`roll/notes`; required: also a blocker) and the preview's open notes, `outside` of them from outside the team. */
   open_notes?: { required: boolean; open: number; outside: number };
+  /** The project's `sign_off` rule (`roll/sign-off`; required: also a blocker): who signed off on its preview at `head` and who is still asked, by roll handle. */
+  sign_off?: { state: "pending" | "nobody" | "waiting" | "signed"; required: boolean; head: string; signed?: string[]; waiting?: string[] };
   /** Its release rehearsed on today's data at its head (`ok` null while it waits). */
   rehearsal?: { ok: boolean | null; error?: string };
   /** How long the release (migrations) took on the preview's data, and at the run before. */
@@ -2544,17 +2547,19 @@ export function createCodeApi(
     /**
      * Where to send the browser to authorize the App; the answer also sets the cookie the
      * callback checks (sent with credentials). GitHub comes back to `returnTo` (a dashboard path)
-     * with `github=connected`, or `github=error&reason=state|denied|github|sealing`.
+     * with `github=connected`, or `github=error&reason=state|denied|github|sealing`. `request`: a
+     * bot's `github` card the trip answers (docs/code/bots.md §4.5): coming back wakes the bot.
      */
-    githubAuthorize: (owner: string, returnTo: string) =>
-      call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo }),
+    githubAuthorize: (owner: string, returnTo: string, request?: string) =>
+      call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo, ...(request ? { request } : {}) }),
     /**
      * Where to send the browser to install the App, or change what an installation reaches (the
      * same cookie as `githubAuthorize`). GitHub's setup redirect comes back to `returnTo` with
      * `github=installed`, or `github=requested` when an organisation's owners must approve it.
+     * `request`: a bot's card the trip answers (docs/code/bots.md §4.5), as for `githubAuthorize`.
      */
-    githubInstall: (owner: string, returnTo: string) =>
-      call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo }),
+    githubInstall: (owner: string, returnTo: string, request?: string) =>
+      call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo, ...(request ? { request } : {}) }),
     githubDisconnect: async (owner: string): Promise<void> => {
       await call<null>("DELETE", `/v1/code/github/me${qs({ owner })}`);
     },

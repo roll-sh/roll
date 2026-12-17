@@ -985,8 +985,8 @@ export function PreviewMail() {
         <label className="mt-4 flex items-start gap-2.5 border-t border-line pt-4">
           <Switch checked={mail?.preview_mail ?? false} disabled={busy || mail === null} onChange={(on) => void change({ preview_mail: on })} />
           <span>
-            <span className="block text-[12.5px] font-medium">Failed previews and assigned notes</span>
-            <span className="block text-[12px] text-muted">Mail when a preview of your push fails (once a push, with its error and a link to it) and when a note is assigned to you. Its unsubscribe link turns this off.</span>
+            <span className="block text-[12.5px] font-medium">Failed previews, assigned notes and sign-offs</span>
+            <span className="block text-[12px] text-muted">Mail when a preview of your push fails (once a push, with its error and a link to it), when a note is assigned to you and when a preview asks for your sign-off. Its unsubscribe link turns this off.</span>
           </span>
         </label>
         {error && <p className="mt-2 text-[12px] text-danger">{error}</p>}

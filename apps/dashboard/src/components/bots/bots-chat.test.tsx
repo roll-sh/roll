@@ -32,9 +32,10 @@ const chat = (): Chat =>
   }) as unknown as Chat;
 
 const changed = vi.fn();
+const openAccess = vi.fn();
 function Open({ composer }: { composer: boolean }) {
   const c = useChat(rev, "ada");
-  if (composer) return <Conversation bot={rev} c={c} ctx={null} form="dock" />;
+  if (composer) return <Conversation bot={rev} c={c} ctx={null} form="dock" onAccess={openAccess} />;
   if (!c.chat) return <p>Loading</p>;
   return <ChatTranscript ctx={{ owner: "acme", handle: "rev", chat: c.chat, plan: { turn: null, items: [] }, routine: () => null, onChanged: changed }} fresh={c.chat.fresh} empty={<p>Say hi</p>} start={null} />;
 }
@@ -54,6 +55,7 @@ beforeEach(() => {
   bots.readChat.mockReset().mockResolvedValue(null);
   bots.undoAction.mockReset();
   changed.mockReset();
+  openAccess.mockReset();
   visibility("visible");
 });
 afterEach(() => {
@@ -62,6 +64,18 @@ afterEach(() => {
 });
 
 describe("a bot's one chat", () => {
+  it("opens the bot's repository access from its answer without leaving the chat", async () => {
+    const reply = "I need write access to acme/web. [Repository access](/dashboard/bots/acme/rev?settings=access)";
+    bots.chat.mockResolvedValue({ ...chat(), turns: [turn({ origin: "chat", state: "done", reply })] });
+    show(true);
+    const conversation = await screen.findByRole("region", { name: "Conversation with Rev" });
+    const link = await within(conversation).findByRole("link", { name: "Repository access" });
+    link.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(openAccess).toHaveBeenCalledOnce();
+    expect(bots.say).not.toHaveBeenCalled();
+  });
+
   it("applies a sandbox decision on its card and keeps the result through a late read without sending another message", async () => {
     const r = request({
       session: "bss_c", turn: "btn_43", kind: "approval", sandbox: "create", title: "Create sandbox docs?", body: "acme · 2 vCPU · $0.04/hour running",

@@ -2917,6 +2917,11 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
     row("POST", "/v1/previews/{id}/visual/refuse", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
+    // Signing off on a change's preview is asked of the people the project names, each one of
+    // its members whose own role opens its previews (reveal: what opening one is; previews then
+    // asks whether they're named, and never its author): their standing role and their own
+    // signed-in session, never a token's (an elevation does the work, it doesn't decide for others).
+    row("POST", "/v1/previews/{id}/sign-off", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing().session_only("signing off on a preview", "/dashboard/previews?view=waiting"),
     // Letting a fork's pull request run with the project's data (a Git URL service's preview,
     // roll code's `approve-run`): a person's call, as accepting a visual change is.
     row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
@@ -3021,6 +3026,7 @@ static ROWS: &[Row] = &[
     // (`refuses_without_person`).
     row("POST", "/v1/code/changes/{id}/comments", "code", M, one(PG, "change")).refuses_without_person(person_only::COMMENTS),
     row("POST", "/v1/code/work/{id}/comments", "code", M, one(PG, "work")).refuses_without_person(person_only::COMMENTS),
+    row("POST", "/v1/code/repos/{owner}/{repo}/attachments", "code", M, one(REPO, "repo")).refuses_without_person(person_only::PICTURES),
     row("PUT", "/v1/code/changes/{id}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
     row("DELETE", "/v1/code/changes/{id}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
     row("PUT", "/v1/code/changes/{id}/comments/{cid}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
@@ -3156,6 +3162,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
     // What a bot used this month: its members read it (no message, no transcript).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/usage", "agents", R, one(&["owner"], "owner")),
+    // A bot's turn using its person's GitHub sign-in (docs/code/bots.md §4.5): roll code answers
+    // only the bot's own turn token. Importing opens the person's card (their yes imports).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/github/import", "agents", W, one(&["owner"], "owner")),
     // An owner's bot settings (§3): reading them is read; which credential its bots use is its
     // admins'. A member's own plan for bots is theirs to set, in their signed-in session. Seats and
     // the audit log are the admins'. Answering a request a bot made (a credential choice, a
@@ -3567,6 +3577,8 @@ mod tests {
         assert_eq!(action("GET", "/v1/previews/{id}/env", "/v1/previews/pv_1/env"), Some(Action::Reveal), "a preview's variables have their values");
         assert_eq!(action("GET", "/v1/previews/{id}/qr.png", "/v1/previews/pv_1/qr.png"), Some(Action::Reveal), "a QR code is the share link's token");
         assert_eq!(action("POST", "/v1/previews/{id}/visual/accept", "/v1/previews/pv_1/visual/accept"), Some(Action::Admin));
+        // A sign-off is a named member's (reveal: whoever opens the project's previews), never an admin's alone.
+        assert_eq!(action("POST", "/v1/previews/{id}/sign-off", "/v1/previews/pv_1/sign-off"), Some(Action::Reveal));
         // An apps shell runs any command with the environment's variables: admin, outside production
         // too, all of a session (closing one included). Waking an environment starts compute: write.
         for (m, p) in [("POST", "/v1/apps/services/{s}/environments/{e}/shell/sessions/{sh}/resize"), ("DELETE", "/v1/apps/services/{s}/environments/{e}/shell/sessions/{sh}")] {
