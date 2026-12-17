@@ -115,9 +115,14 @@ pub enum DeveloperDefault {
 }
 
 /// The products whose routes are open to members (docs/members.md, "Phasing": v1 is workspace and
-/// secrets, v1.1 previews and search, then the MCP gateway's upstreams homed in a project). Other
-/// products' routes keep answering a person as they did.
-pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search", "mcp"];
+/// secrets, v1.1 previews and search, then the MCP gateway's upstreams homed in a project, then
+/// Postgres, Redis and roll apps). Other products' routes keep answering a person as they did.
+pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search", "mcp", "postgres", "redis", "apps"];
+
+/// Member products whose resources have no environments (a database is protected or not as a
+/// whole, its own mark): a developer's environments, when the membership names some, narrow
+/// nothing there, and their default (what isn't protected) is what they reach.
+const WHOLE: &[&str] = &["postgres", "redis"];
 
 /// The built-in roles (D1: `viewer`, `developer`, `admin`, `owner`), weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -208,6 +213,7 @@ pub fn rules(m: &Membership) -> Vec<Rule> {
                 out.push(on(product, p, viewer));
                 let full = on(product, p, &[Action::Read, Action::Write, Action::Reveal]);
                 match (&m.environments, decisions::DEVELOPER_DEFAULT) {
+                    (_, DeveloperDefault::Unprotected | DeveloperDefault::All) if WHOLE.contains(product) => out.push(Rule { unprotected: true, ..full }),
                     (Some(envs), _) => out.push(Rule { environments: Some(envs.clone()), ..full }),
                     (None, DeveloperDefault::Unprotected) => out.push(Rule { unprotected: true, ..full }),
                     (None, DeveloperDefault::All) => out.push(full),

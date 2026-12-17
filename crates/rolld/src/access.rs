@@ -50,13 +50,21 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     r.protected_fn("secrets", move |project, env| slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok().map(|e| e.protected));
     if let Some(pg) = p.postgres {
         // A project by its id; an endpoint is in its project.
-        r.by_fn("endpoint", move |id: &str| pg.endpoint_or_404(id).ok().map(|e| e.project_id));
+        let p2 = pg.clone();
+        r.by_fn("endpoint", move |id: &str| p2.endpoint_or_404(id).ok().map(|e| e.project_id));
+        // A database has no environments: a developer's default reaches it whole unless it's
+        // protected (its own mark; unreadable counts as protected), and only an admin or owner
+        // changes one that is (docs/members.md).
+        r.protected_whole("postgres", move |id: &str| pg.store.protected_of(id).ok().flatten());
     }
     if let Some(redis) = p.redis {
         let r2 = redis.clone();
         r.by_fn("database", move |id: &str| r2.get(id).ok().map(|d| d.id));
         // A replica is checked as its database.
-        r.by_fn("replica", move |id: &str| redis.store.replica(id).ok().flatten().map(|r| r.db_id));
+        let r3 = redis.clone();
+        r.by_fn("replica", move |id: &str| r3.store.replica(id).ok().flatten().map(|r| r.db_id));
+        // As Postgres': protected as a whole, by its own mark.
+        r.protected_whole("redis", move |id: &str| redis.store.protected_of(id).ok().flatten());
     }
     if let Some(nosql) = p.nosql {
         // NoSQL's `{id}` is "database" too, under its own product: one resolver per product kind.
@@ -118,6 +126,21 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // the write that moves it. A deleted one stays its project's, for its restore.
         let a = apps.clone();
         r.project_fn("apps", move |id: &str| a.store.service_any(id).ok().map(|(s, _)| s.project));
+        // Production is protected, and no other environment is (docs/members.md): a developer's
+        // default deploys, writes and reveals everywhere else. A service itself (its settings, its
+        // links: what production runs at its next deploy) is protected once it has a production;
+        // anything else apps keeps per project (its notifications, status page, limits) isn't
+        // known here, and so is its admins'.
+        r.protected_fn("apps", |_, env: &str| Some(env == roll_auth::scope::PRODUCTION));
+        let a = apps.clone();
+        r.protected_whole("apps", move |id: &str| {
+            a.store.service_any(id).ok()?;
+            match a.store.environment(id, roll_auth::scope::PRODUCTION) {
+                Ok(_) => Some(true),
+                Err(apps_control::Error::NotFound(_)) => Some(false),
+                Err(_) => None,
+            }
+        });
         // A transfer's accept is about the project it's offered to (admin there); its cancel
         // about the service, in the projects on both sides (either side's admin).
         let a = apps.clone();

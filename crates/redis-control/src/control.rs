@@ -136,6 +136,8 @@ pub struct DbOptions {
     pub durability: Option<String>,
     pub idle_timeout_s: Option<i64>,
     pub history_retention_s: Option<i64>,
+    /// [`RedisDb::protected`]: the gate asks `admin` to set it (a branch never is).
+    pub protected: Option<bool>,
 }
 
 const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
@@ -376,6 +378,9 @@ impl Control {
         if let Some(v) = o.history_retention_s {
             d.history_retention_s = v;
         }
+        if let Some(v) = o.protected {
+            d.protected = v;
+        }
         d
     }
 
@@ -404,6 +409,7 @@ impl Control {
                 parent_id: None,
                 parent_at: None,
                 created_at: now(),
+                protected: false,
             },
             DbOptions { name: None, ..o },
         );
@@ -414,6 +420,9 @@ impl Control {
     /// Change settings; loaded databases pick them up immediately (no restart).
     pub fn update(&self, id: &str, o: DbOptions) -> Result<RedisDb> {
         let old = self.get(id)?;
+        if o.protected == Some(true) && old.parent_id.is_some() {
+            return Err(ControlError::Invalid(format!("protected: {} is a branch, and a branch is never protected", old.name)));
+        }
         let new_name = o.name.clone();
         let d = Self::apply(old.clone(), o);
         self.check(&d)?;
@@ -484,6 +493,8 @@ impl Control {
             parent_id: Some(p.id.clone()),
             parent_at: Some(at.unwrap_or_else(now)),
             created_at: now(),
+            // A copy for a preview or a developer's work: never protected, whatever its parent is.
+            protected: false,
             ..p.clone()
         };
         self.check(&d)?;

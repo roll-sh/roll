@@ -177,7 +177,13 @@ impl Control {
     /// password), since the proxy refuses the superuser's logins: a branch's own role signs in
     /// with its `app_connection_uri`.
     pub fn connection_uri(&self, project: &Project, endpoint_id: &str) -> String {
-        let login = if self.config.tenant_superuser { format!("{SUPERUSER}:{}@", project.password) } else { String::new() };
+        self.connection_uri_as(project, endpoint_id, self.config.tenant_superuser)
+    }
+
+    /// [`Control::connection_uri`], with the superuser's login only when `superuser` (a person
+    /// who isn't roll's admin never holds it: `api::superuser`).
+    pub fn connection_uri_as(&self, project: &Project, endpoint_id: &str, superuser: bool) -> String {
+        let login = if superuser && self.config.tenant_superuser { format!("{SUPERUSER}:{}@", project.password) } else { String::new() };
         match &self.config.public_domain {
             Some(domain) => format!("postgres://{login}{endpoint_id}.{domain}:{}/main?sslmode=require", self.config.public_port),
             None => format!("postgres://{login}{}:{}/main?options=endpoint%3D{endpoint_id}&sslmode=disable", self.config.public_host, self.config.public_port),
@@ -541,6 +547,11 @@ impl Control {
     // ── projects & branches ──
 
     pub async fn create_project(self: &Arc<Self>, name: &str, pg_version: Option<u32>) -> Result<Project> {
+        self.create_project_marked(name, pg_version, false).await
+    }
+
+    /// [`Control::create_project`], made `protected` ([`Project::protected`]) when asked.
+    pub async fn create_project_marked(self: &Arc<Self>, name: &str, pg_version: Option<u32>, protected: bool) -> Result<Project> {
         let name = name.trim();
         if name.is_empty() || name.len() > 64 {
             return Err(ControlError::Invalid("name must be 1-64 characters".into()));
@@ -557,6 +568,7 @@ impl Control {
             password: new_password(),
             created_at: now(),
             history_retention_s: self.config.defaults.history_retention_s,
+            protected,
         };
         self.store.insert_project(&project)?;
         let branch = Branch {
@@ -580,6 +592,13 @@ impl Control {
             let _ = this.ensure_running(&ep.id).await;
         });
         Ok(project)
+    }
+
+    /// Mark project `project_id` protected or not ([`Project::protected`]): the gate asks `admin`.
+    pub async fn set_protected(&self, project_id: &str, protected: bool) -> Result<Project> {
+        self.project_or_404(project_id)?;
+        self.store.set_protected(project_id, protected)?;
+        self.project_or_404(project_id)
     }
 
     pub async fn set_history_retention(&self, project_id: &str, seconds: i64) -> Result<Project> {
