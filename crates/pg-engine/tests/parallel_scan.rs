@@ -2383,6 +2383,29 @@ fn seq_projected_body() {
         assert_eq!(got, out(&mut s, &made), "{q}");
     }
     assert!(out(&mut s, "SELECT 1 / (id - 5) FROM sp OFFSET 100")[0].starts_with("ERROR: division by zero"));
+    // (An OFFSET over a Sort: the sort's rows passed over in what it holds, `SortNode::skip_rows`,
+    // counted by `SORT_SKIPPED`; the rows after them are the sorted rows' tail, in memory and
+    // through runs.)
+    use pg_engine::exec::nodes::SORT_SKIPPED;
+    for mem in ["64kB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        for (q, off, counted) in [
+            ("SELECT * FROM sp ORDER BY id DESC", 19990, true),
+            ("SELECT k, id FROM sp ORDER BY k, id", 15000, true),
+            ("SELECT id, t FROM sp ORDER BY k NULLS FIRST, id", 19000, true),
+            ("SELECT t FROM sp ORDER BY id", 19995, false),
+            ("SELECT id FROM sp ORDER BY id", 25000, false),
+        ] {
+            let all = out(&mut s, q);
+            let before = SORT_SKIPPED.load(Relaxed);
+            let got = out(&mut s, &format!("{q} OFFSET {off}"));
+            if counted {
+                assert_eq!(SORT_SKIPPED.load(Relaxed) - before, off - 1, "{q} OFFSET {off} at {mem}: rows passed over in the sort");
+            }
+            assert_eq!(got, all[(off as usize).min(all.len())..], "{q} OFFSET {off} at {mem}");
+        }
+    }
+    s.query("RESET work_mem").unwrap();
     // (Under EXPLAIN ANALYZE the scan returns the skipped rows, each counted: none passed
     // over unmade. And a locking statement's OFFSET: the rows it skips are locked with the
     // ones it gives, as PostgreSQL's LockRows under its Limit locks them; the rows it never
