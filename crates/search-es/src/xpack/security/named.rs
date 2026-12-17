@@ -375,7 +375,8 @@ impl Sources {
             files.collect(role, &None, &mut patterns, 0);
         }
         let mut out = Sources { families, groups: [roles, keys, os], files: Arc::new(files), patterns, unread: None };
-        out.unread = out.groups().find_map(|g| g.unread.clone());
+        let unread = out.groups().find_map(|g| g.unread.clone());
+        out.unread = unread;
         let out = Arc::new(out);
         *kept = Some(out.clone());
         out
