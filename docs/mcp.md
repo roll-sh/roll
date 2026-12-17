@@ -38,7 +38,9 @@ token, through the same gate as any other request. So:
   see `postgres_delete_project`. The list is a convenience: the gate decides every call anyway.
 - **Every call is in the audit log**, with the tool name and its arguments redacted
   ([permissions.md](permissions.md#audit)). The gate writes the row for a grant's calls; the MCP
-  server writes it for the operator's. The log is a hash chain roll signs hourly, as CloudTrail's
+  server writes it for the operator's. roll code's own `/v1/code/mcp`, whose owner tokens aren't
+  grants, writes one row per call in the owner's own audit log instead (`mcp.call`: the tool, the
+  token, the outcome and a refusal's why; docs/code/mcp.md, "Audit"). The log is a hash chain roll signs hourly, as CloudTrail's
   log validation is: `roll access audit verify [--file export.jsonl --jwks keys.json [--allow-unsigned-tail]] [--since TIME]`
   says where it breaks, if it does ([Tamper evidence](permissions.md#tamper-evidence);
   `GET /v1/access/audit/digests` has no tool, see `no-tool.txt`). The same rows add up to how agents use the server
@@ -687,7 +689,8 @@ public repo (`code_list_comments`, `code_my_work`'s inbox excerpt), a fork's cha
 on a preview. So is an answer with something in a field its tool names as anyone's to write
 (`Tool::outside`: a search's queries, a chat profile's answer, a service's activity fields), on the
 condition that marks the grant untrusted. This holds on roll's `/v1/mcp` (roll's own tools and roll
-code's fronted ones) and on roll code's own `/v1/code/mcp`. Lockdown withholds such text from the model; without lockdown, the
+code's fronted ones) and on roll code's own `/v1/code/mcp`, which fences the bot transcripts too
+(once: a call `/v1/mcp` fronts is fenced only here). Lockdown withholds such text from the model; without lockdown, the
 fence keeps it from reading as roll's words.
 
 - The tag's random part (128 bits) is new for every call, so nothing stored can name it. The tag's
@@ -755,9 +758,17 @@ into the list in the same transaction (on the whole family).
     review requests (GitHub MCP's toxic flow was a private repo's issue posted on a public one).
     Both MCP servers decide this by one rule (`code_control::mcp_flow::Reads`): each request the
     tool made names its repo as cluster routing finds it. A private or internal repo's answer
-    marks. So does a request whose repo can't be shown public (a search or a list across repos,
-    `code_my_work`, a bot's settings), and a call that made no request. A public repo's answer
-    doesn't mark: anyone could read it already. `CODE_DATA` is only what a metadata-only
+    marks. So does a request whose repo can't be shown public (a bot's settings), and a call that
+    made no request. A public repo's answer doesn't mark: anyone could read it already. Two kinds
+    of tool are decided by what their answer holds instead (decided 2026-12-16, gap review 15):
+    tools that answer roll's own figures or settings and no repo's content (`mcp_flow::OWN`:
+    review pricing and usage, CI usage and runners, sandboxes and their usage, machines, the
+    automation catalog) never mark, and a list (`mcp_flow::LISTS`: `list_repos`, `my_work`,
+    `search`, `list_bots`, `get_bot_access`, `list_routines`, `list_agent_threads`,
+    `list_agent_automations`) marks only when one of its rows belongs to a repo that isn't public,
+    or names none it can be shown public by (a `members` bot, a routine, a thread whose project
+    has no public repo). An empty list marks nothing. So a bot that lists its owner's public repos
+    before it answers a stranger isn't held, and one that lists a private repo is. `CODE_DATA` is only what a metadata-only
     connection hides. A bot session's transcript is its session's repo's; a chat's (`code_bot_chat`) and an
     exchange's (`code_teammate_replies`) always mark. On `/v1/mcp`, roll code says so in the
     answer's `_meta` (`roll_auth::mcp::PUBLIC_READ`, set in process), and roll-mcp takes it out
@@ -788,6 +799,28 @@ into the list in the same transaction (on the whole family).
   the guard would ask about here, since it has no approvals to wait on. The refusal tells the agent to tell the user what it read and what it was about to send (the user can do it themselves, or connect the agent through `/v1/mcp` with a scoped token and approve it), and when the hold ends. The policy's
   `flow_guard` (`off` turns it off) and `flow_guard_acts` decide there too (docs/code/mcp.md,
   "Flow guard").
+- **Hand-offs carry the marks** (decided 2026-12-16, gap review 15). A bot's turn runs with a
+  token of its own, made as it starts. Without this, a marked token could hand what it read to a
+  fresh, unmarked one, and a bot a stranger summoned would never be held. So a turn's token starts
+  with:
+  - `untrusted` when its turn is (`bot_turns.untrusted`: its prompt holds an outsider's words),
+    named by what made it so ("the turn's prompt: @bob's comment on acme/site#1"), and `private`
+    too when its prompt is teammates' replies (transcripts, as `code_teammate_replies` marks);
+  - the live marks of every token whose request started or messaged it: `ask_bot`,
+    `message_bot` (a message that steers a running turn adds them to its token at once),
+    `chat_bot`, `message_teammate`, a comment that summons it, handing it an issue or a review.
+    rolld's gate puts a grant's live marks on its request (`roll_auth::mcp::FlowMarks`), so a
+    hand-off through `/v1/mcp` carries them as one through `/v1/code/mcp` does; roll code reads an
+    owner token's from control.db (`mcp_flow::handing`, `mcp_flow::hand`);
+  - a routine's marks: `make_routine` or a change to it by a marked token keeps the token's live
+    marks on the routine, and each turn it asks starts with them;
+  - and, when it goes on from earlier turns of its session (their conversation is in its
+    context), their tokens' marks. A turn that carries on after a plan's limit starts with the
+    stopped turn's.
+
+  Each keeps the time of the read that set it, so it lasts the rest of the same hour, never a new
+  one: a routine that runs after that hour starts unmarked (it says nothing about what its maker
+  read later, and its message is its maker's words).
 
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
 are read for it only for whether they make something public (`visibility`), never for their text.
@@ -811,6 +844,25 @@ are read for it only for whether they make something public (`visibility`), neve
   `members` (an organisation's bot is public when it's left out); and a repo's or a bot's change to
   `public`. What such a create writes (a description, a bot's name and role) is anyone's to read at
   once. A private create isn't held.
+- A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
+  request's targets and their visibility decide, never its text. roll code's own MCP server holds
+  the same routes (`code_control::mcp_flow::LANDS`, kept equal by rolld's tests):
+  - `code_ask_bot` on a public repo's change or issue (the body's `subject`), and
+    `code_message_bot` and `code_report` in a session on one. Anyone who reads the repo reads the
+    session, its messages and its report too. The gate finds the repo with rolld's `change`, `work`
+    and `bot-session` resolvers, then `public-repo`. A chat with a bot is its person's own, so it
+    isn't held.
+  - `code_change_bot` on a public bot when it sets `handle`, `display_name`, `role` or `avatar`
+    (`roll_auth::mcp::PUBLIC_BOT_FIELDS`), which anyone reads at `GET /v1/code/owners/{owner}/bots`
+    (resolver `public-bot`). A members-only bot isn't held, and neither is a change of its model.
+  - Rows that always land outside the grant (`Lands::Out`): a status page's incidents and their
+    updates (`apps_create_incident`, `apps_update_incident`) and the page itself, a notification
+    made or changed (`apps_update_notification` can change whom an email one mails, and every
+    later event goes there), and a log drain's change. roll-mcp marks their tools `openWorldHint`
+    from the row, so each keeps its `approval` argument.
+
+  A fronted roll code tool on such a route carries `_meta["roll/lands"]`, so it keeps its
+  `approval` argument too.
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
   API's and isn't guarded.
 
@@ -3542,7 +3594,9 @@ project, is theirs to make).
   `invalid_arguments`, saying which, what the tool takes, and the nearest name for a slip:
   "unknown argument \"stauts\" (did you mean \"status\"?)"), so the model can correct them, as
   the spec asks. A value of the wrong type says so rather than that it's missing: "change must be
-  a string (got a number: 1)", on roll code's own server too (`roll_auth::mcp::check_types`). The
+  a string (got a number: 1)", on roll code's own server too (`roll_auth::mcp::check_types`), which
+  refuses an argument its tool doesn't take with the same words (`check_unknown`) rather than
+  dropping it. The
   value is quoted only when it's a number, a boolean or a short string that doesn't look like a
   credential, and never for an argument named like a secret (the audit log's rule): "token must be
   a string (got a number)". roll's own tools take any scalar in a path, a query or a header (`1`

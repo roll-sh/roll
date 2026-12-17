@@ -972,8 +972,8 @@ products), so the dashboard still shows each once.
 
 A list is judged item by item: a token with `reveal` on one database and `read` on every one lists
 them all, and sees only that one's credentials (the others' are replaced). A preview's links
-(`share_url`, in `GET /v1/previews` and `GET /v1/previews/{id}`) carry its access token, so they
-are credentials too, as its QR code is.
+(`share_url` and `open_url`, in `GET /v1/previews` and `GET /v1/previews/{id}`) carry its access
+token, so they are credentials too, as its QR code is.
 
 The workspace's project list is judged by reach: a project is listed to a grant that reaches any
 part of it (a rule limited to its `development` environment, or to one folder), because its name
@@ -1646,7 +1646,9 @@ type Approval = {
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
-  data out, from a token that read outside text and private data in the last hour, or that needs
+  data out (including a request whose text lands somewhere anyone reads: a catalogue row's `lands`,
+  such as a bot session on a public repo's issue, a public bot's role, a status page's incident or
+  a notification's recipients), from a token that read outside text and private data in the last hour, or that needs
   one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text
   in the last hour. Its approval
   has `flow` (why), its summary starts "flow guard:", and the audit row's decision is

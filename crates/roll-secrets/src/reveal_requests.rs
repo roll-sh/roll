@@ -19,7 +19,8 @@
 //! a token made with no person behind it, and the deployment's own operator token, which is how
 //! the deployment's operator turns the protection off anyway. An approval is used only by the
 //! credential that asked for it: one asked from a session by that person's sessions, one asked by a
-//! token by that token alone.
+//! token by that token alone. Never by a call through roll's MCP server, whatever session or token
+//! it rides: an approval lets a person look, not their agent ([`mcp_refusal`]).
 //!
 //! The gate ([`RevealGate`]) rides on the caller ([`Caller::reveal_gate`]): [`Caller::need`] asks
 //! it of every reveal at an environment (a folder, a key, the whole environment), and the resolver
@@ -66,9 +67,13 @@ const KEYS_MAX: usize = 100;
 const OPEN_MAX: i64 = 10;
 /// The longest reason.
 const REASON_MAX: usize = 500;
-/// The most folders a lasting request names, and the longest name or destination it says.
+/// The most folders a lasting request names, and the longest name or destination it says (a
+/// longer one is shown shortened, and bound whole by [`Lasting::bound`]).
 const LASTING_PATHS_MAX: usize = 50;
 const LASTING_TEXT_MAX: usize = 300;
+/// The longest of a [`Trust`]'s texts, and the most claims or addresses it names.
+const TRUST_TEXT_MAX: usize = 512;
+const TRUST_LIST_MAX: usize = 50;
 
 /// Whether a request for folder `req_path` (its `req_keys`, or with none every key in it and in the
 /// folders under it) covers revealing `key` of folder `path` (`None`: the folder as a whole;
@@ -89,8 +94,107 @@ fn breadth(path: &str, keys: Option<&[String]>) -> (u8, std::cmp::Reverse<usize>
     (keys.is_none() as u8, std::cmp::Reverse(path.split('/').filter(|s| !s.is_empty()).count()))
 }
 
-/// The registrations a lasting-access approval is for (docs/secrets.md, "Approved reveals").
-pub const REGISTRATIONS: &[&str] = &["sync", "identity", "reference", "hosts", "export", "gateway"];
+/// The registrations a lasting-access approval is for (docs/secrets.md, "Approved reveals"). A
+/// `bootstrap` (one more machine logs in as a workload identity) and a `promote` (a gated
+/// environment's values copied into another) are made once; a `backup` schedule is the project's.
+pub const REGISTRATIONS: &[&str] = &["sync", "identity", "reference", "hosts", "export", "gateway", "bootstrap", "backup", "promote"];
+
+/// Who may log in as a workload identity (an identity's lasting access, a bootstrap token's): its
+/// kind and what a login must show, as the identity holds them. Public parts only: the pinned keys
+/// by a digest, never a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trust {
+    /// `oidc`, `aws` or `machine`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub issuer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audience: String,
+    /// `sub` (`*` for any run of characters), an AWS role's ARN.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub claims: std::collections::BTreeMap<String, String>,
+    /// SHA-256 (hex) of the issuer keys it pins; absent: fetched from the issuer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
+    /// The client addresses (CIDRs) a login works from; absent: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_ips: Option<Vec<String>>,
+}
+
+impl Trust {
+    /// An identity's, from its row: `jwks` its pinned keys as stored.
+    pub(crate) fn of(kind: &str, issuer: &str, audience: &str, subject: &str, claims: &std::collections::BTreeMap<String, String>, jwks: Option<&str>, allowed_ips: Option<&[String]>) -> Trust {
+        let keys = jwks.map(|d| hex_sha256(&[b"roll-lasting-jwks-v1", d.trim().as_bytes()]));
+        let mut ips = allowed_ips.map(<[String]>::to_vec);
+        if let Some(i) = &mut ips {
+            i.sort();
+            i.dedup();
+        }
+        Trust { kind: kind.into(), issuer: issuer.into(), audience: audience.into(), subject: subject.into(), claims: claims.clone(), keys, allowed_ips: ips }
+    }
+
+    /// Who it lets log in, in roll's words.
+    pub fn what(&self) -> String {
+        let from = self.allowed_ips.as_ref().map_or_else(String::new, |i| format!(", from {}", i.join(", ")));
+        match self.kind.as_str() {
+            "aws" => format!("AWS {}{from}", self.subject),
+            "machine" => format!("machines with the bootstrap tokens made for it{from}"),
+            _ => {
+                let claims = if self.claims.is_empty() { String::new() } else { format!(", {}", self.claims.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")) };
+                let keys = self.keys.as_ref().map_or_else(String::new, |k| format!(", pinned keys {}", &k[..k.len().min(12)]));
+                format!("tokens from {} for {} with subject {}{claims}{keys}{from}", self.issuer, self.audience, self.subject)
+            }
+        }
+    }
+
+    fn checked(&self) -> Result<()> {
+        let bad = || Error::BadRequest("lasting.trust: send it as roll's refusal gave it".into());
+        if !["oidc", "aws", "machine"].contains(&self.kind.as_str()) {
+            return Err(bad());
+        }
+        let texts = [&self.issuer, &self.audience, &self.subject].into_iter().chain(self.claims.iter().flat_map(|(k, v)| [k, v])).chain(self.allowed_ips.iter().flatten());
+        if self.claims.len() > TRUST_LIST_MAX || self.allowed_ips.as_ref().is_some_and(|i| i.len() > TRUST_LIST_MAX) {
+            return Err(bad());
+        }
+        for t in texts {
+            if t.chars().count() > TRUST_TEXT_MAX || t.chars().any(char::is_control) {
+                return Err(bad());
+            }
+        }
+        if self.keys.as_ref().is_some_and(|k| !is_digest(k)) {
+            return Err(bad());
+        }
+        Ok(())
+    }
+}
+
+/// Lowercase hex SHA-256 of `parts`, each ended by a NUL.
+fn hex_sha256(parts: &[&[u8]]) -> String {
+    use roll_crypto::sha2::Digest as _;
+    let mut h = roll_crypto::sha2::Sha256::new();
+    for p in parts {
+        h.update(p);
+        h.update(b"\0");
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `s` cut to `max` characters, ending in `…` when it was longer.
+fn shortened(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
 
 /// What a lasting-access approval is for: one registration that reads `environment` as its maker
 /// until it's removed. Names and places only, never a credential: a refusal hands it to the person,
@@ -113,6 +217,15 @@ pub struct Lasting {
     /// Where the values go or what it may do: a sync's target, the hosts, the projects shared with,
     /// an identity's actions, a reference's reader.
     pub to: String,
+    /// Who may log in as it: an identity's, a bootstrap token's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<Trust>,
+    /// A digest (hex) of what the definition holds beyond what's shown: a sync's whole target (it's
+    /// shown by host) and a backup's recipient key, keyed by the deployment ([`Lasting::binding`]),
+    /// and a name or destination too long to show whole. Bound by the digest like every other
+    /// field, so the approval is for exactly that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<String>,
 }
 
 impl Lasting {
@@ -125,7 +238,32 @@ impl Lasting {
             k.dedup();
             k
         });
-        Lasting { registration: registration.into(), name: name.into(), environment: environment.into(), paths, keys, to: to.into() }
+        let (name, to): (String, String) = (name.into(), to.into());
+        let mut l = Lasting { registration: registration.into(), name: shortened(&name, LASTING_TEXT_MAX), environment: environment.into(), paths, keys, to: shortened(&to, LASTING_TEXT_MAX), trust: None, bound: None };
+        // Too long to show whole: shown shortened, bound whole. A name and a destination are
+        // names and places (never a credential), so a plain digest of them gives nothing away.
+        if l.name != name || l.to != to {
+            l.bound = Some(hex_sha256(&[b"roll-lasting-bound-v1", b"", format!("{name}\0{to}").as_bytes()]));
+        }
+        l
+    }
+
+    /// This, also bound to `part` (never shown: [`Lasting::bound`]), by a digest keyed by the
+    /// deployment ([`crate::Keyring::lasting_mac`]): `part` can hold a credential (a sync's target,
+    /// a webhook's token in its URL), which a plain digest would let anyone holding the definition
+    /// guess offline. A request opened before binding was keyed (or before a deployment key's
+    /// rotation) names another digest, so it pays for nothing: the refusal carries the definition
+    /// to ask again with.
+    pub(crate) fn binding(mut self, keys: &crate::Keyring, part: &str) -> Lasting {
+        let before = self.bound.take().unwrap_or_default();
+        self.bound = Some(keys.lasting_mac(&[b"roll-lasting-bound-v2", before.as_bytes(), part.as_bytes()]));
+        self
+    }
+
+    /// This, with who may log in as it.
+    pub(crate) fn trusting(mut self, trust: Trust) -> Lasting {
+        self.trust = Some(trust);
+        self
     }
 
     /// What it is, for whoever approves it: roll's words, made from the definition alone.
@@ -134,7 +272,16 @@ impl Lasting {
         let keys = self.keys.as_ref().map_or_else(String::new, |k| format!(" ({})", k.join(", ")));
         match self.registration.as_str() {
             "sync" => format!("a {} sync pushes {at}{keys} to {} until it's removed", self.name, self.to),
-            "identity" => format!("workload identity {} may {} {at}{keys} until it's removed", self.name, self.to),
+            "identity" => {
+                let who = self.trust.as_ref().map_or_else(String::new, |t| format!(", logged in as by {}", t.what()));
+                format!("workload identity {} may {} {at}{keys} until it's removed{who}", self.name, self.to)
+            }
+            "bootstrap" => {
+                let who = self.trust.as_ref().and_then(|t| t.allowed_ips.as_ref()).map_or_else(String::new, |i| format!(" from {}", i.join(", ")));
+                format!("one more machine{who} logs in as workload identity {} ({}) and reads {at}{keys} as it until its credentials end", self.name, self.to)
+            }
+            "backup" => format!("scheduled backups seal every value of {} to {} until they're stopped", self.environment, self.to),
+            "promote" => format!("{at}{keys} is copied into {} once, where it stays", self.to),
             "reference" => format!("{} reads {at}{keys} as you at every use until it's removed", self.to),
             "hosts" => format!("{} in {at} goes to {} through placeholders until it's unbound", self.name, self.to),
             "export" => format!("{at} is shared with {} until it's unshared", self.to),
@@ -188,6 +335,12 @@ impl Lasting {
                 return Err(Error::BadRequest(format!("lasting.{field} is at most {LASTING_TEXT_MAX} characters: send it as roll's refusal gave it")));
             }
         }
+        if let Some(t) = &self.trust {
+            t.checked()?;
+        }
+        if self.bound.as_ref().is_some_and(|b| !is_digest(b)) {
+            return Err(Error::BadRequest("lasting.bound is a digest: send it as roll's refusal gave it".into()));
+        }
         Ok(())
     }
 
@@ -237,6 +390,15 @@ impl std::fmt::Debug for RevealGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RevealGate").field("person", &self.person).field("credential", &self.credential).finish_non_exhaustive()
     }
+}
+
+/// Why a call through roll's MCP server is refused where `env` asks for approved reveals: it never
+/// uses an approval, whose credential it rides (the person's session, a token of theirs), so the
+/// person does `what` themselves.
+fn mcp_refusal(what: &str, env: &str) -> Error {
+    Error::RevealApprovalRequired(format!(
+        "{what} needs another person's approval ({env}'s protection asks for approved reveals), and a call through roll's MCP server never uses one: tell the user; they ask for it themselves, in the dashboard or with `roll secrets reveal-requests open` from their own terminal, and do it there"
+    ))
 }
 
 /// What a reveal at `path` (`None`: the whole environment) of `key` (`None`: the folder) is, said
@@ -331,6 +493,9 @@ impl RevealGate {
     /// any.
     pub(crate) fn pass_at(&self, caller: &Caller, project: &str, env: &str, path: Option<&str>, key: Option<&str>, spend: Spend) -> Result<()> {
         let Some(env_id) = self.gated(project, env)? else { return Ok(()) };
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("revealing {} in {env}", what(path, key)), env));
+        }
         let mut approved = self.approved.lock().unwrap_or_else(|e| e.into_inner());
         if !approved.contains_key(&env_id) {
             let now = self.db.now_ms()?;
@@ -396,17 +561,30 @@ impl RevealGate {
     /// Answers the approvals it used ([`crate::lasting::Lasted`]), for the registration's own write
     /// to record.
     pub(crate) fn lasting(&self, caller: &Caller, project: &str, l: &Lasting) -> Result<crate::lasting::Lasted> {
+        self.lasting_spent(caller, project, l, Spend::Use)
+    }
+
+    /// [`RevealGate::lasting`] that only asks that an approval for `l` is there, using none: a plan
+    /// that shows fingerprints of what the registration would do (a promote's).
+    pub(crate) fn lasting_asked(&self, caller: &Caller, project: &str, l: &Lasting) -> Result<()> {
+        self.lasting_spent(caller, project, l, Spend::Ask).map(crate::lasting::Lasted::not_kept)
+    }
+
+    fn lasting_spent(&self, caller: &Caller, project: &str, l: &Lasting, spend: Spend) -> Result<crate::lasting::Lasted> {
         if l.environment.is_empty() {
             let slugs: Vec<String> = self.db.read(|c| {
                 c.query("SELECT slug FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1 ORDER BY slug", [project], |r| r.get(0))
             })?;
             let mut lasted = crate::lasting::Lasted::default();
             for slug in slugs {
-                lasted.extend(self.lasting(caller, project, &Lasting { environment: slug, ..l.clone() })?);
+                lasted.extend(self.lasting_spent(caller, project, &Lasting { environment: slug, ..l.clone() }, spend)?);
             }
             return Ok(lasted);
         }
         let Some(env_id) = self.gated(project, &l.environment)? else { return Ok(Default::default()) };
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("this registration ({})", l.what()), &l.environment));
+        }
         let digest = l.digest(project);
         let now = self.db.now_ms()?;
         let rows: Vec<(String, String)> = self.db.read(|c| {
@@ -420,7 +598,10 @@ impl RevealGate {
             return Ok(crate::lasting::Lasted::one(env_id, id.clone()));
         }
         let what = l.what();
-        for (id, _) in rows.iter().filter(|(_, state)| state == "approved") {
+        if spend == Spend::Ask && rows.iter().any(|(_, state)| state == "approved") {
+            return Ok(Default::default());
+        }
+        for (id, _) in rows.iter().filter(|(_, state)| state == "approved" && spend == Spend::Use) {
             let mac = self.keys.as_deref().ok_or_else(|| Error::Unavailable("roll secrets is sealed".into()))?;
             let won = self.db.write(|c| {
                 let n = c.execute("UPDATE reveal_requests SET state = 'used', used_at = ? WHERE id = ? AND state = 'approved'", params![now, id])?;
@@ -932,6 +1113,22 @@ impl Deciders {
 #[cfg(test)]
 mod tests {
     use super::covers;
+
+    /// A sync's whole target is bound under the deployment's key: the same under one key (an
+    /// approval matches its registration), another under another, never a plain digest that a
+    /// guessed webhook token could be checked against.
+    #[test]
+    fn a_bound_target_is_keyed_by_the_deployment() {
+        use super::{Lasting, hex_sha256, is_digest};
+        let ring = |k: char| crate::Keyring::new(&k.to_string().repeat(32), None).unwrap();
+        let (a, b) = (ring('a'), ring('b'));
+        let target = r#"{"url":"https://hooks.example/T0K3N"}"#;
+        let bound = |r: &crate::Keyring| Lasting::new("sync", "webhook", "production", ["/".to_string()], None, "hooks.example").binding(r, target).bound.unwrap();
+        assert_eq!(bound(&a), bound(&a));
+        assert_ne!(bound(&a), bound(&b));
+        assert_ne!(bound(&a), hex_sha256(&[&b"roll-lasting-bound-v1"[..], b"", target.as_bytes()]));
+        assert!(is_digest(&bound(&a)));
+    }
 
     #[test]
     fn a_request_covers_its_keys_or_its_folders() {

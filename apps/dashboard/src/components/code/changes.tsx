@@ -587,7 +587,16 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             )}
             {c.state === "open" && c.queue?.state === "ejected" && c.queue.error && <EjectedNote reason={c.queue.error} output={c.queue.output ?? null} />}
             {conflict && c.state !== "landed" && <ConflictNote paths={conflict.paths} head={conflict.head} branch={r.default_branch} />}
-            {!conflict && c.state === "open" && diff && <BehindNote repo={r.full_name} head={c.head} branch={r.default_branch} diff={diff} />}
+            {!conflict && c.state === "open" && diff && (
+              <BehindNote
+                repo={r.full_name}
+                head={c.head}
+                branch={r.default_branch}
+                diff={diff}
+                // A writer brings it up to date here (a host's pull request on the host).
+                update={writer && !c.github_pr && !c.origin ? { run: () => run("update", () => codeApi.updateBranch(c.id)), busy: busy === "update", disabled: busy !== null } : undefined}
+              />
+            )}
             <ChangeAgent repo={r.full_name} number={c.number} conflict={!!conflict && c.state !== "landed" && c.state !== "closed"} />
 
             {/* The diff and the talk about it take the room; everything that decides whether it lands is one rail. */}
@@ -833,6 +842,18 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           Mark as draft
                         </button>
                       )}
+                      {/* GitHub's auto-merge, where Land lands at once (a queue's Land waits already). */}
+                      {writer && !queuePolicy && c.state === "open" && !c.github_pr && !c.origin && (
+                        <button
+                          onClick={() => run("auto-land", () => codeApi.autoLand(c.id, !c.auto_land))}
+                          disabled={busy !== null}
+                          aria-pressed={!!c.auto_land}
+                          title={c.auto_land ? `On (${c.auto_land.by}): it lands once nothing holds it and its checks pass` : "Land it once nothing holds it and its checks pass"}
+                          className={btn}
+                        >
+                          {busy === "auto-land" ? <span className="shimmer">Saving…</span> : c.auto_land ? "Turn off auto-land" : "Auto-land when ready"}
+                        </button>
+                      )}
                       {/* A writer's (the API refuses anyone else), asked first. */}
                       {writer && (
                         <button
@@ -846,6 +867,11 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         </button>
                       )}
                     </div>
+                    {c.auto_land && c.state === "open" && (
+                      <p className="text-[12px] text-muted">
+                        Auto-land is on (<span className="text-fg">{c.auto_land.by}</span>): it lands once nothing holds it and its checks pass.
+                      </p>
+                    )}
                     {queuePolicy && admin && canLand && (
                       <div>
                         {bypassing ? (
@@ -910,7 +936,20 @@ function ConflictNote({ paths, head, branch }: { paths: string[]; head: string; 
  * since this pull request left it, and the files both changed, where landing may conflict (roll
  * merges each file three ways: lines apart still merge).
  */
-function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; branch: string; diff: Compare }) {
+function BehindNote({
+  repo,
+  head,
+  branch,
+  diff,
+  update,
+}: {
+  repo: string;
+  head: string;
+  branch: string;
+  diff: Compare;
+  /** Update branch (GitHub's, with rebase): replayed on the default branch as the next revision. */
+  update?: { run: () => void; busy: boolean; disabled: boolean };
+}) {
   const [moved, setMoved] = useState<Compare | null>(null);
   useEffect(() => {
     setMoved(null);
@@ -955,6 +994,14 @@ function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; 
           ))}
           {both.length > 20 && <li className="font-sans text-subtle">and {both.length - 20} more</li>}
         </ul>
+      )}
+      {update && (
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button type="button" onClick={update.run} disabled={update.disabled} className={btn}>
+            {update.busy ? <span className="shimmer">Updating…</span> : "Update branch"}
+          </button>
+          <span className="text-[12px] text-subtle">replays it on {branch} as its next revision (pull with --rebase after)</span>
+        </div>
       )}
     </div>
   );

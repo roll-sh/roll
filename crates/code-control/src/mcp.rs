@@ -22,7 +22,7 @@
 //! - Requests with an `Origin` header (browsers) must come from the web app or the API itself,
 //!   so a page can't drive a local daemon (DNS rebinding).
 
-use crate::Code;
+use crate::{Caller, Code};
 use axum::body::Body as AxumBody;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
@@ -49,6 +49,8 @@ pub const SESSION_IDLE_S: i64 = 7 * 24 * 3600;
 const SESSION_TOUCH_S: i64 = 5;
 /// How often a node prunes idle and excess sessions (seconds).
 const SESSION_PRUNE_S: i64 = 60;
+/// How long a tool call's audit row (`mcp.call`) is kept: roll-access's audit log's default.
+const AUDIT_DAYS: i64 = 90;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS mcp_sessions (
@@ -129,11 +131,12 @@ impl Mcp {
         }
     }
 
-    /// Forget idle sessions, the least recently used past [`MAX_SESSIONS`], and the flow guard's
-    /// marks whose hour ended.
+    /// Forget idle sessions, the least recently used past [`MAX_SESSIONS`], the flow guard's
+    /// marks whose hour ended, and tool calls' audit rows past [`AUDIT_DAYS`].
     fn prune(&self, now: i64) -> crate::Result<()> {
         crate::mcp_flow::prune(&self.code)?;
         let sql = self.code.db.sql();
+        sql.execute("DELETE FROM bot_audit WHERE action = 'mcp.call' AND at < ?", [now - AUDIT_DAYS * 86_400])?;
         sql.execute("DELETE FROM mcp_sessions WHERE last_seen <= ?", [now - SESSION_IDLE_S])?;
         sql.execute(
             "DELETE FROM mcp_sessions WHERE last_seen < (SELECT last_seen FROM mcp_sessions ORDER BY last_seen DESC LIMIT 1 OFFSET ?)",
@@ -172,7 +175,7 @@ fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty())
 }
 
-fn bearer(h: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer(h: &HeaderMap) -> Option<String> {
     let v = header_str(h, "authorization")?;
     let (scheme, t) = v.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then(|| t.trim().to_string())
@@ -1121,7 +1124,7 @@ fn every_tool() -> Vec<Value> {
         tool(
             "change_bot",
             "Change a bot",
-            "Change a bot's settings, as its admins do. A bot (with its turn's token, for a person who manages the owner's bots and is waiting) changes only name, look, description, instructions, model and effort, its own or another's; a lead or what pays is a person's yes. A receipt on your turn the person can undo.",
+            "Change a bot's settings, as its admins do. A bot (with its turn's token, for a person who manages the owner's bots and is waiting) changes only name, look, description, model and effort, its own or another's (instructions change with set_bot_instructions); a lead or what pays is a person's yes. A receipt on your turn the person can undo.",
             json!({
                 "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "display_name": s("Its name"), "role": s("What it's for"),
                 "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }), "model": s("Its model"), "effort": s("Its effort"),
@@ -1926,6 +1929,55 @@ fn body_of(args: &Value, drop: &[&str]) -> Value {
 }
 
 async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: crate::mcp_policy::Conn) -> Value {
+    let result = answer(m, headers, name, args, conn).await;
+    audit_call(&m.code, headers, name, &result);
+    result
+}
+
+/// One row of the caller's owner's audit log per tool call (`bot_audit`, `mcp.call`; docs/code/mcp.md,
+/// "Audit"), as roll's own /v1/mcp's gate writes one per request: the tool, the token, the outcome,
+/// and a refusal's code and why. Never the arguments or the answer. The operator and no token have
+/// no owner to log it for.
+fn audit_call(code: &Code, headers: &HeaderMap, name: &str, result: &Value) {
+    let Some(bearer) = bearer(headers) else { return };
+    let Ok(caller) = code.caller(Some(&bearer)) else { return };
+    let (owner, bot, token) = match &caller {
+        Caller::Owner { id, token, .. } => (id.clone(), caller.bot().map(|b| b.bot.id.clone()), token.clone()),
+        Caller::App { owner_id, name: app, .. } => (owner_id.clone(), None, format!("app:{app}")),
+        _ => return,
+    };
+    let actor = if matches!(caller, Caller::App { .. }) { token.clone() } else { code.bot_actor(&caller) };
+    let s = &result["structuredContent"];
+    let refused = matches!(s["code"].as_str(), Some(crate::mcp_flow::REFUSED | crate::mcp_policy::AGENTS_ASK)) || s["refused"].is_string();
+    let outcome = if result["isError"] != true {
+        "ok"
+    } else if refused {
+        "refused"
+    } else {
+        "error"
+    };
+    let mut detail = json!({ "tool": name, "token": token, "outcome": outcome });
+    // The token's id (`tok_…`), as the dashboard's tokens list shows it; the name alone for an app.
+    let id: Option<String> = code.db.sql().query_row("SELECT id FROM owner_tokens WHERE hash = ?", [crate::hash_token(&bearer)], |r| r.get(0)).optional().ok().flatten().flatten();
+    if let Some(id) = id {
+        detail["token_id"] = json!(id);
+    }
+    if let Some(c) = s["code"].as_str().or(s["refused"].as_str()) {
+        detail["code"] = json!(c);
+    }
+    if refused && let Some(why) = s["flow"].as_str().or(s["error"].as_str()) {
+        detail["why"] = json!(why);
+    }
+    if let Some(status) = s["http_status"].as_u64() {
+        detail["status"] = json!(status);
+    }
+    if let Err(e) = code.db.sql().write(|c| crate::bots::audit(c, &owner, bot.as_deref(), &actor, "mcp.call", &detail)) {
+        tracing::warn!(tool = %name, error = %e, "an MCP call's audit row wasn't written");
+    }
+}
+
+/// The answer of one tool call on `/v1/code/mcp`.
+async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: crate::mcp_policy::Conn) -> Value {
     // A credential headed where people and agents read it isn't sent (roll_auth::credentials, as
     // roll's own `/v1/mcp` does before it fronts these tools): a write's arguments only.
     let definition = tools().into_iter().find(|t| t["name"] == name);
@@ -1963,10 +2015,12 @@ async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn:
         let text = serde_json::to_string(&result["structuredContent"]).unwrap_or_default();
         result["content"] = json!([{ "type": "text", "text": text }]);
     }
-    // A stranger's words (a record marked outside: an issue or a comment on a public repo) come
-    // inside a boundary random per call, lockdown or not, as roll's own /v1/mcp fences customer
-    // data (roll_auth::lockdown::fence): never in roll's voice.
-    if result["isError"] != true && roll_auth::lockdown::holds_outside(&result["structuredContent"]) {
+    // A stranger's words (a record marked outside: an issue or a comment on a public repo), and a
+    // bot's transcript (crate::mcp_flow::TRANSCRIPTS: anyone's text, and other bots' turns a bot
+    // reads), come inside a boundary random per call, lockdown or not, as roll's own /v1/mcp fences
+    // customer data (roll_auth::lockdown::fence): never in roll's voice. A fronted call (`call`)
+    // isn't fenced here: /v1/mcp fences it once.
+    if result["isError"] != true && (crate::mcp_flow::TRANSCRIPTS.contains(&name) || roll_auth::lockdown::holds_outside(&result["structuredContent"])) {
         for c in result["content"].as_array_mut().into_iter().flatten().filter(|c| c["type"] == "text") {
             if let Some(t) = c["text"].as_str() {
                 c["text"] = Value::String(roll_auth::lockdown::fence(name, t));
@@ -2016,7 +2070,7 @@ fn lockdown_asked(uri: &axum::http::Uri, headers: &HeaderMap) -> std::result::Re
 pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
     let reads = crate::mcp_flow::Reads::default();
     let mut result = guarded(api, headers, extensions, None, &reads, name, args).await;
-    if result["isError"] != true && read_only(name) && !reads.private(code, name, args) {
+    if result["isError"] != true && read_only(name) && !reads.private(code, name, args, &result["structuredContent"]) {
         result["_meta"][roll_auth::mcp::PUBLIC_READ] = Value::Bool(true);
     }
     result
@@ -2024,10 +2078,10 @@ pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Op
 
 async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, held: Option<&Held<'_>>, reads: &crate::mcp_flow::Reads, name: &str, args: &Value) -> Value {
     let c = Call { api, headers, extensions, held, reads, tool: name };
-    // A value of the wrong type says so, rather than "is required" (roll_auth::mcp, as roll's own
-    // /v1/mcp does).
+    // An argument the tool doesn't take is refused, not dropped, and a value of the wrong type says
+    // so, rather than "is required" (roll_auth::mcp, as roll's own /v1/mcp does).
     let product = if name.contains("agent") { "agents" } else { "code" };
-    let mistyped = tools().iter().find(|t| t["name"] == name).and_then(|t| roll_auth::mcp::check_types(&t["inputSchema"], args, product));
+    let mistyped = tools().iter().find(|t| t["name"] == name).and_then(|t| roll_auth::mcp::check_unknown(name, &t["inputSchema"], args).or_else(|| roll_auth::mcp::check_types(&t["inputSchema"], args, product)));
     let outcome = match mistyped {
         Some(e) => Outcome { ok: false, data: json!({ "error": e, "code": "invalid_arguments" }), text: Some(e) },
         None => match run(&c, name, args).await {

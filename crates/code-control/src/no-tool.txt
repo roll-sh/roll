@@ -245,6 +245,9 @@ GET /v1/code/changes/{id}/reactions                                             
 GET /v1/code/changes/{id}/revisions                                             each push's head and base, for the dashboard's revisions list; compare reads any two
 GET /v1/code/changes/{id}/events                                                the dashboard's timeline; get_change answers the change as it is
 POST /v1/code/changes/{id}/reopen                                               a person's call from the pull request's page (an agent makes a new change instead)
+POST /v1/code/changes/{id}/update                                               a person's call from the pull request's page (an agent merges on its machine and pushes)
+PUT /v1/code/changes/{id}/auto-land                                             a person's call: it lands as their landing (an agent lands when it's ready)
+DELETE /v1/code/changes/{id}/auto-land                                          a person's call from the pull request's page
 PUT /v1/code/changes/{id}/reactions/{emoji}                                     a person's reaction, in the dashboard
 DELETE /v1/code/changes/{id}/reactions/{emoji}                                  a person taking back their reaction, in the dashboard
 PUT /v1/code/changes/{id}/comments/{cid}/reactions/{emoji}                      a person's reaction, in the dashboard

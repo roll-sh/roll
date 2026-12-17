@@ -232,6 +232,9 @@ fn writes() -> Vec<(&'static str, String)> {
         change("POST", "/land"),
         change("POST", "/close"),
         change("POST", "/reopen"),
+        change("POST", "/update"),
+        change("PUT", "/auto-land"),
+        change("DELETE", "/auto-land"),
         change("POST", "/checks"),
         change("POST", "/preview"),
         change("DELETE", "/preview"),
@@ -734,6 +737,8 @@ async fn a_bot_is_refused_what_only_people_do() {
         ("PATCH", format!("{change}/enqueue"), json!({ "lane": "urgent" }), "bot_land"),
         ("POST", format!("{change}/approve-run"), json!({}), "bot_approve"),
         ("POST", format!("{change}/reopen"), json!({}), "person_reopen"),
+        ("POST", format!("{change}/update"), json!({}), "person_update"),
+        ("PUT", format!("{change}/auto-land"), json!({}), "person_auto_land"),
         ("POST", format!("{change}/reviews"), json!({ "verdict": "approve" }), "bot_approve"),
         ("POST", w.path("pub", &format!("{R}/releases")), json!({ "tag": "v9.9.9" }), "bot_release"),
         ("PATCH", w.path("pub", &format!("{R}/releases/rel_x")), json!({ "draft": false }), "bot_release"),
@@ -952,6 +957,9 @@ async fn statuses_of_every_route() {
         ("POST", "/land"),
         ("POST", "/close"),
         ("POST", "/reopen"),
+        ("POST", "/update"),
+        ("PUT", "/auto-land"),
+        ("DELETE", "/auto-land"),
         ("POST", "/checks"),
         ("POST", "/preview"),
         ("DELETE", "/preview"),
@@ -978,6 +986,7 @@ async fn statuses_of_every_route() {
     a.ok("POST", &format!("/v1/code/changes/{lid}/land"), None).await;
     assert_eq!(call(&a, "POST", &format!("/v1/code/changes/{lid}/close"), None, None).await, StatusCode::CONFLICT);
     assert_eq!(call(&a, "POST", &format!("/v1/code/changes/{lid}/reopen"), None, None).await, StatusCode::CONFLICT);
+    assert_eq!(call(&a, "POST", &format!("/v1/code/changes/{lid}/update"), None, None).await, StatusCode::CONFLICT);
     // An empty repo's log is empty, not an error.
     assert_eq!(a.ok("GET", "/v1/code/repos/acme/y/log", None).await, json!({ "items": [], "cursor": null }));
 

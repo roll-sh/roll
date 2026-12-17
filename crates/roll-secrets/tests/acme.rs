@@ -188,6 +188,14 @@ fn problem(e: instant_acme::Error) -> String {
     }
 }
 
+/// A problem document's detail.
+fn detail(e: instant_acme::Error) -> String {
+    match e {
+        instant_acme::Error::Api(p) => p.detail.unwrap_or_default(),
+        e => panic!("not a problem document: {e}"),
+    }
+}
+
 fn dns(name: &str) -> Identifier {
     Identifier::Dns(name.into())
 }
@@ -419,14 +427,23 @@ fn tagged(n: u32, inner: Vec<u8>) -> Vec<u8> {
 /// SHA-256 of the key authorization, `sig` the device key's signature over it, and the serial
 /// number hardware-attested.
 fn android(vendor: &Vendor, device: &KeyPair, key_auth: &str, serial: &str, level: u8) -> Vec<u8> {
+    let x5c = android_x5c(vendor, device, key_auth, serial, level);
+    att_obj("android-key", vec![("alg", cbor_head(1, 6)), ("sig", cbor_bytes(&device.sign(key_auth.as_bytes()).unwrap()))], &x5c)
+}
+
+/// [`android`]'s `x5c`, leaf first.
+fn android_x5c(vendor: &Vendor, device: &KeyPair, key_auth: &str, serial: &str, level: u8) -> Vec<Vec<u8>> {
+    vendor.x5c(device, &[(&[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17], key_description(key_auth, serial, level))])
+}
+
+/// A key description attesting `serial` at `level`, its challenge SHA-256 of `key_auth`.
+fn key_description(key_auth: &str, serial: &str, level: u8) -> Vec<u8> {
     let enumerated = |n: u8| der(&[10], &[n]);
     let int = |n: u8| der(&[2], &[n]);
     let root_of_trust = der(&[0x30], &[der(&[4], &[7; 32]), der(&[1], &[0xff]), enumerated(0)].concat());
     let hardware = [tagged(1, der(&[0x31], &int(2))), tagged(702, int(0)), tagged(704, root_of_trust), tagged(713, der(&[4], serial.as_bytes()))].concat();
     let challenge = Sha256::digest(key_auth.as_bytes());
-    let description = der(&[0x30], &[int(100), enumerated(level), int(100), enumerated(level), der(&[4], &challenge), der(&[4], b""), der(&[0x30], b""), der(&[0x30], &hardware)].concat());
-    let x5c = vendor.x5c(device, &[(&[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17], description)]);
-    att_obj("android-key", vec![("alg", cbor_head(1, 6)), ("sig", cbor_bytes(&device.sign(key_auth.as_bytes()).unwrap()))], &x5c)
+    der(&[0x30], &[int(100), enumerated(level), int(100), enumerated(level), der(&[4], &challenge), der(&[4], b""), der(&[0x30], b""), der(&[0x30], &hardware)].concat())
 }
 
 /// A device's CSR for `key` (its subject isn't read; it names nothing).
@@ -525,6 +542,20 @@ async fn an_android_device_gets_a_certificate_for_the_key_its_tee_attested() {
     let audit = s.ok(Method::GET, "/audit", None).await;
     assert!(audit.as_array().unwrap().iter().any(|e| e["summary"].as_str().unwrap().contains("device R5CT00TEST1 (android-key attestation, TEE)")), "{audit}");
 
+    // An attested key's own certificate never issues: a device's app signing a certificate that
+    // claims another device's serial (and a key it holds in software) with its attested key is
+    // refused, though every signature in it checks.
+    let (attested_der, forged_key) = (android_x5c(&google, &key, "attacker-key-auth", "R5CT00TEST1", 1).remove(0), KeyPair::generate().unwrap());
+    let (_, outcome) = attested(&account, "R5CT00VICTIM", |_, key_auth| {
+        let issuer = Issuer::from_ca_cert_der(&attested_der.clone().into(), &key).unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.custom_extensions = vec![CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17], key_description(key_auth, "R5CT00VICTIM", 1))];
+        let x5c = vec![p.signed_by(&forged_key, &issuer).unwrap().der().to_vec(), attested_der.clone(), google.intermediate.clone()];
+        att_obj("android-key", vec![("alg", cbor_head(1, 6)), ("sig", cbor_bytes(&forged_key.sign(key_auth.as_bytes()).unwrap()))], &x5c)
+    })
+    .await;
+    assert_eq!(outcome, Err("badAttestationStatement".into()));
+
     // A CA that requires StrongBox refuses the same TEE attestation.
     s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "android": true, "require_strongbox": true } }))).await;
     let (_, outcome) = attested(&account, "R5CT00TEST1", |_, key_auth| android(&google, &key, key_auth, "R5CT00TEST1", 1)).await;
@@ -532,7 +563,8 @@ async fn an_android_device_gets_a_certificate_for_the_key_its_tee_attested() {
 }
 
 /// Apple's MDM ACME payload sends no External Account Binding: with `no_binding` on, such an account
-/// orders only a device on the CA's inventory, and taking it off revokes what it got.
+/// orders only a device on the CA's inventory. A device keeps two certificates through it (a third
+/// supersedes the oldest), and taking it off revokes what it got.
 #[tokio::test]
 async fn a_device_on_the_inventory_enrolls_without_a_binding() {
     let s = Setup::new().await;
@@ -554,22 +586,40 @@ async fn a_device_on_the_inventory_enrolls_without_a_binding() {
     let added = s.ok(Method::POST, &format!("/cas/{id}/acme/devices"), Some(json!({ "devices": [{ "identifier": "fake-serial-0001", "label": "test ipad" }, { "identifier": "FAKE-SERIAL-0002" }] }))).await;
     assert_eq!((added["added"].as_u64(), added["total"].as_i64()), (Some(2), Some(2)), "{added}");
     let key = KeyPair::generate().unwrap();
-    let (mut order, outcome) = attested(&account, "FAKE-SERIAL-0001", |token, _| apple(&apple_vendor, &key, token, "FAKE-SERIAL-0001")).await;
-    assert_eq!(outcome, Ok(()));
-    assert_eq!(order.poll_ready(&RetryPolicy::new().initial_delay(FAST)).await.unwrap(), OrderStatus::Ready);
-    order.finalize_csr(&device_csr(&key)).await.unwrap();
-    let chain = order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap();
-    let leaf = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next().unwrap().unwrap();
-    let serial: String = leaf.parse_x509().unwrap().raw_serial().iter().map(|b| format!("{b:02x}")).collect();
+    let (account, apple_vendor, key) = (&account, &apple_vendor, &key);
+    let enroll = || async move {
+        let (mut order, outcome) = attested(account, "FAKE-SERIAL-0001", |token, _| apple(apple_vendor, key, token, "FAKE-SERIAL-0001")).await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(order.poll_ready(&RetryPolicy::new().initial_delay(FAST)).await.unwrap(), OrderStatus::Ready);
+        order.finalize_csr(&device_csr(key)).await.unwrap();
+        let chain = order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap();
+        let leaf = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next().unwrap().unwrap();
+        leaf.parse_x509().unwrap().raw_serial().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let (oldest, renewed, serial) = (enroll().await, enroll().await, enroll().await);
+    let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
+    let revoked = |serial: &str| listed.as_array().unwrap().iter().find(|c| c["serial"] == serial).unwrap()["reason"].as_str().map(String::from);
+    assert_eq!((revoked(&oldest).as_deref(), revoked(&renewed), revoked(&serial)), (Some("superseded"), None, None), "{listed}");
 
     // Taken off: no new order, and its certificate is revoked.
     let page = s.ok(Method::GET, &format!("/cas/{id}/acme/devices?limit=1"), None).await;
     assert_eq!((page["devices"][0]["identifier"].as_str(), page["next"].as_str(), page["total"].as_i64()), (Some("FAKE-SERIAL-0001"), Some("FAKE-SERIAL-0001"), Some(2)), "{page}");
     let removed = s.ok(Method::POST, &format!("/cas/{id}/acme/devices/remove"), Some(json!({ "identifiers": ["FAKE-SERIAL-0001"] }))).await;
-    assert_eq!((removed["removed"].as_u64(), removed["revoked"].as_u64()), (Some(1), Some(1)), "{removed}");
+    assert_eq!((removed["removed"].as_u64(), removed["revoked"].as_u64()), (Some(1), Some(2)), "{removed}");
     assert_eq!(problem(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0001")])).await.err().unwrap()), "rejectedIdentifier");
     let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
     assert!(listed.as_array().unwrap().iter().any(|c| c["serial"] == serial.as_str() && c["revoked_at"].is_i64()), "{listed}");
+
+    // A device the inventory doesn't take gets one answer, whatever the reason (never on it, its
+    // place ended): asking can't read the inventory. Why is in the project's audit log.
+    let soon = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 1_500;
+    s.ok(Method::POST, &format!("/cas/{id}/acme/devices"), Some(json!({ "devices": [{ "identifier": "FAKE-SERIAL-0003", "expires_at": soon }] }))).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+    let never = detail(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0009")])).await.err().unwrap());
+    let ended = detail(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0003")])).await.err().unwrap());
+    assert_eq!(never, ended);
+    let audit = s.ok(Method::GET, "/audit", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "ca.acme.device.refused" && e["summary"].as_str().unwrap().contains("has ended")), "{audit}");
 
     // Turned off again: the account stops at once.
     s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "apple": true } }))).await;

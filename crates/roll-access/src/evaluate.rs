@@ -1486,7 +1486,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !decided_before
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
-        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, action, &needs, json_body.as_ref(), &ctx.grant.taint, policy.flow_guard_acts).await
+        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), &ctx.grant.taint, policy.flow_guard_acts).await
     {
         let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
         let (a, g, k) = (access.clone(), ctx.grant.id.clone(), key.clone());
@@ -1826,6 +1826,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ask_otherwise: ctx.grant.ask_otherwise,
         consented: ctx.grant.consented,
     });
+    // The grant's live flow guard marks (crate::flow): a bot's turn or routine this request starts
+    // starts with them (roll code reads them), so a marked token can't hand what it read to a
+    // fresh, unmarked one.
+    let live = |m: &Option<(i64, String)>| m.clone().filter(|(at, _)| now - at < crate::flow::WINDOW_MS);
+    let marks = roll_auth::mcp::FlowMarks { untrusted: live(&ctx.grant.taint.untrusted), private: live(&ctx.grant.taint.private) };
+    if marks != roll_auth::mcp::FlowMarks::default() {
+        parts.extensions.insert(marks);
+    }
     // The route's own resource in another of its indices: the same decision, the index changed
     // (search's evaluate reads a judgment list's index beside the one it evaluates). Only an
     // allow reaches it: an `ask` asks nobody here, and an agent's request is refused an action
@@ -2480,10 +2488,10 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
 /// or it's at one of the policy's `flow_guard_acts` (or its row always holds: `flow_holds`) once the
 /// token read outside text.
 #[allow(clippy::too_many_arguments)]
-async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action, needs: &[Action], body: Option<&Value>, taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<String> {
+async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, needs: &[Action], body: Option<&Value>, taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<String> {
     let now = code_sql::now_ms();
     if let Some((untrusted, private)) = taint.both(now)
-        && let Some(call) = egress(access, m, row, pin, target, action, body, &taint.from).await
+        && let Some(call) = egress(access, m, row, pin, target, params, action, body, &taint.from).await
     {
         return Some(crate::flow::why(untrusted, private, &call));
     }
@@ -2500,11 +2508,12 @@ async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&De
 /// flagged `egress` (open world and not read-only), an upstream MCP server's tool (whatever it's
 /// sent leaves roll, whether the tool reads or writes there; one pinned `read` doesn't count only
 /// when all the grant's private data came from that upstream itself, `from`), a write to a public
-/// roll code repo (its comments, work items, changes and settings are anyone's to read), or a
+/// roll code repo (its comments, work items, changes and settings are anyone's to read), a
 /// request whose body makes a repo or a bot public ([`Row::publishes`]: its `visibility` only;
-/// the body's text is never read for it).
+/// the body's text is never read for it), or one whose text lands somewhere public
+/// ([`Row::lands`]: a bot session on a public repo, a public bot's profile, a status page).
 #[allow(clippy::too_many_arguments)]
-async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action, body: Option<&Value>, from: &crate::flow::Sources) -> Option<String> {
+async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, body: Option<&Value>, from: &crate::flow::Sources) -> Option<String> {
     let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
     if let Some(p) = pin {
         if p.action != Action::Read {
@@ -2515,6 +2524,11 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
             _ => "",
         };
         return (upstream.is_empty() || !from.only(upstream, code_sql::now_ms())).then(|| format!("{}, an upstream MCP server's read-only tool{on}: its arguments go to that upstream, and the private data came from elsewhere", m.tool));
+    }
+    if let Some(lands) = row.lands
+        && let Some(place) = lands_public(access, lands, params, body).await
+    {
+        return Some(roll_auth::mcp::lands_public_call(&m.tool, &place));
     }
     if m.egress {
         return Some(format!("{}, a tool that reaches outside roll{on}", m.tool));
@@ -2534,6 +2548,34 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
         return public.then(|| format!("{}, a write to public repo {}", m.tool, r.id.as_deref().unwrap_or_default()));
     }
     None
+}
+
+/// Where a request's text lands, in words, when that's somewhere anyone reads ([`Row::lands`]),
+/// found by the product's resolvers from the path and the body's targets (never its text). Fails
+/// closed: a place that can't be checked counts.
+async fn lands_public(access: &Arc<Access>, lands: crate::catalog::Lands, params: &[(String, String)], body: Option<&Value>) -> Option<String> {
+    use crate::catalog::Lands;
+    let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let (a, body) = (access.clone(), body.cloned().unwrap_or(Value::Null));
+    let (session, bot) = (param("id"), format!("{}/{}", param("owner"), param("handle")));
+    let found = tokio::task::spawn_blocking(move || {
+        let r = &a.resolvers;
+        let public_repo = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| format!("a bot session on public repo {}", p.id));
+        match lands {
+            Lands::Out(what) => Some(what.to_string()),
+            Lands::Subject => {
+                let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());
+                public_repo(matches!(kind, "change" | "work").then(|| r.resolve(kind, id)).flatten())
+            }
+            Lands::Session => public_repo(r.resolve("bot-session", &session)),
+            Lands::BotProfile => {
+                let sets = body.as_object().is_some_and(|b| roll_auth::mcp::PUBLIC_BOT_FIELDS.iter().any(|f| b.contains_key(*f)));
+                sets.then(|| r.resolve("public-bot", &bot)).flatten().map(|b| format!("public bot {}", b.id))
+            }
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| Some("a place roll couldn't check".to_string()))
 }
 
 /// The approval whose remembered rule let an allowed request run: none when the grant's own rules

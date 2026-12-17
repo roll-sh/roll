@@ -152,9 +152,10 @@ impl Secrets {
         self.project(project)?;
         let (_, name, _, _) = self.ca_of(Some(project), ca)?;
         if change.pre_authorize.is_none() && change.device_attest.is_none() {
-            return Err(Error::BadRequest("PATCH …/acme takes {pre_authorize?, device_attest?: {apple?, android?, require_strongbox?, no_binding?}}".into()));
+            return Err(Error::BadRequest("PATCH …/acme takes {pre_authorize?, device_attest?: {apple?, android?, require_strongbox?, no_binding?, android_packages?, android_signers?}}".into()));
         }
-        if let Some(d) = change.device_attest {
+        let device_attest = change.device_attest.map(|d| d.checked().map_err(Error::BadRequest)).transpose()?;
+        if let Some(d) = &device_attest {
             if d.require_strongbox && !d.android {
                 return Err(Error::BadRequest("require_strongbox is Android's: turn android on with it".into()));
             }
@@ -169,8 +170,8 @@ impl Secrets {
         }
         let now = self.db.now_ms()?;
         self.db.write(|c| {
-            if let Some(d) = change.device_attest {
-                let stored = d.on().then(|| crate::json(&d));
+            if let Some(d) = &device_attest {
+                let stored = d.on().then(|| crate::json(d));
                 c.execute("UPDATE cas SET acme_device_attest = ? WHERE id = ?", params![stored, ca])?;
                 let what = format!("{name}: device attestation (device-attest-01) {}", d.describe());
                 audit::record(c, self.keys()?, project, caller, "ca.acme", None, None, &[], &what, now)?;
@@ -287,11 +288,11 @@ impl Secrets {
                 c.execute("DELETE FROM acme_authz WHERE id = ?", [z])?;
             }
             c.execute("DELETE FROM acme_certs WHERE not_after < ?", [now])?;
-            // Accounts without a binding cost a client nothing to make: one with no order left
-            // goes after a month.
+            // Accounts without a binding cost a client nothing to make: one that never ordered goes
+            // after a day, one with no order left after a month.
             c.execute(
-                "DELETE FROM acme_accounts WHERE binding_id = ? AND created_at < ? AND NOT EXISTS (SELECT 1 FROM acme_orders o WHERE o.account_id = acme_accounts.id)",
-                params![super::NO_BINDING, now - super::DEVICE_ACCOUNT_IDLE_MS],
+                "DELETE FROM acme_accounts WHERE binding_id = ? AND ((ordered_at IS NULL AND created_at < ?) OR created_at < ?) AND NOT EXISTS (SELECT 1 FROM acme_orders o WHERE o.account_id = acme_accounts.id)",
+                params![super::NO_BINDING, now - super::DEVICE_ACCOUNT_UNUSED_MS, now - super::DEVICE_ACCOUNT_IDLE_MS],
             )?;
             Ok(())
         })

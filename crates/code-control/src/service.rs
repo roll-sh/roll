@@ -843,6 +843,21 @@ impl Code {
         self.find_repo(owner, name).is_ok_and(|r| Self::is_public(&r))
     }
 
+    /// The repo (`owner/name`) of a bot session's change or issue: what's said in the session is
+    /// anyone's to read when that repo is public (both flow guards count it as a write there).
+    pub fn bot_session_repo(&self, id: &str) -> Option<String> {
+        let repo: Option<String> = code_sql::OptionalExtension::optional(self.db.sql().query_row("SELECT repo_id FROM bot_sessions WHERE id = ? AND subject_kind != 'chat'", [id], |r| r.get(0))).ok()??;
+        self.db.repo_by_id(&repo?).ok()?.map(|r| r.full_name())
+    }
+
+    /// Whether a bot (`owner/handle`) is public: what anyone reads of it
+    /// (`roll_auth::mcp::PUBLIC_BOT_FIELDS`) is on public pages.
+    pub fn bot_is_public(&self, full_name: &str) -> bool {
+        let Some((owner, handle)) = full_name.split_once('/') else { return false };
+        let Ok(o) = self.owner_or_404(owner) else { return false };
+        crate::bots::bot_by_handle(self.db.sql(), &o.id, handle).ok().flatten().is_some_and(|b| b.visibility == "public")
+    }
+
     pub fn change_or_404(&self, id: &str) -> Result<Change> {
         let c = self.db.change(id)?.ok_or_else(|| Error::NotFound(format!("change {id}")))?;
         self.change_view(c)
@@ -866,12 +881,16 @@ impl Code {
 
     pub(crate) fn emit_change(&self, c: &Change) {
         self.emit(&c.repo_id, "change", serde_json::to_value(c).unwrap_or_default());
+        // What it waits for may have come (a check, a review, a push): auto-land tries again.
+        self.kick_auto_land(c);
     }
 
     /// [`Code::emit_change`] for a change whose state change promised the event (see
     /// [`webhooks::Promises`]).
     pub(crate) fn emit_change_kept(&self, promised: &mut webhooks::Promises, c: &Change) {
         self.emit_kept(promised, &c.repo_id, "change", serde_json::to_value(c).unwrap_or_default());
+        // A check reported or finished, a reopen: auto-land tries again.
+        self.kick_auto_land(c);
     }
 
     fn emit_work(&self, w: &WorkItem) {
@@ -990,6 +1009,12 @@ impl Code {
     /// [`Code::revise_change`] with who pushed it when the caller isn't them (a git push writes as
     /// the server); without, the caller's credit.
     pub async fn revise_change_by(&self, r: &RepoRow, caller: &Caller, c: &Change, input: &Value, credit: Option<&crate::profile::Credit>) -> Result<Change> {
+        self.revise_change_from(r, caller, c, input, credit, false).await
+    }
+
+    /// [`Code::revise_change_by`]; with `from_head`, only while the change is still at `c.head`
+    /// (a 409 when a push moved it meanwhile: Update branch built on that head).
+    async fn revise_change_from(&self, r: &RepoRow, caller: &Caller, c: &Change, input: &Value, credit: Option<&crate::profile::Credit>, from_head: bool) -> Result<Change> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
             return Err(Error::Conflict(format!("change {} is {}", c.number, c.state.as_str())));
         }
@@ -999,7 +1024,9 @@ impl Code {
             self.db.mark_outside(&r.id, &[cs_id(&cs)])?;
         }
         let by = credit.cloned().or_else(|| self.credit(caller)).map(|c| c.stored());
-        self.db.revise_change(&c.id, &self.base_of(r, &cs)?, &cs_id(&cs), by.as_deref())?;
+        if !self.db.revise_change_from(&c.id, from_head.then_some(c.head.as_str()), &self.base_of(r, &cs)?, &cs_id(&cs), by.as_deref())? {
+            return Err(Error::Conflict("it moved meanwhile (a push): update it again".into()));
+        }
         // A queued change stays queued, but whatever batch it was in tested the old head.
         self.queued_change_moved(r, c, true)?;
         let c = self.change_or_404(&c.id)?;
@@ -1119,6 +1146,11 @@ impl Code {
         }
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None, by)?;
         self.db.add_change_events(&c.id, &[("closed", json!({}))], by)?;
+        // Closing turns auto-land off (as GitHub's auto-merge): a reopen waits for a person again.
+        if c.auto_land_by.is_some() {
+            self.db.set_auto_land(&c.id, None)?;
+            self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": "closed" }))], None)?;
+        }
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         Ok(c)
@@ -1149,6 +1181,61 @@ impl Code {
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         Ok(c)
+    }
+
+    /// GitHub's "Update branch" (with rebase): the change's own changesets replayed onto the default
+    /// branch's head as its next revision, each file merged 3-way as the lander merges, authors
+    /// and messages kept (`Store::rebase_onto`). Linear, so it lands as any change does. Its pushed
+    /// branch moves there too (from the head it had: a push meanwhile wins), as a `push`. A
+    /// conflict changes nothing and names its files (rebase on a machine).
+    pub async fn update_branch(&self, r: &RepoRow, caller: &Caller, c: &Change) -> Result<Change> {
+        if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
+            return Err(Error::Conflict(format!("change {} is {}", c.number, c.state.as_str())));
+        }
+        // A host's pull request takes its commits from the host, and so does a branch of a repo a
+        // host keeps (its next push there would no longer follow): update it there.
+        if c.github_pr.is_some() || c.origin.is_some() || (c.branch.is_some() && r.remote.is_some()) {
+            return Err(Error::Conflict("its branch follows the host: update it there".into()));
+        }
+        let head = self.store.resolve_or_404(&r.id, &c.head)?;
+        let main = self.head(r)?.ok_or_else(|| Error::Conflict(format!("{} has no changesets yet", r.default_branch)))?;
+        let base = match self.merge_base_with(r, &main, &head)? {
+            crate::review::MergeBase::At(b) => b,
+            crate::review::MergeBase::Unrelated => return Err(Error::Conflict(format!("it shares no history with {}", r.default_branch))),
+            crate::review::MergeBase::TooFar => return Err(Error::Conflict(format!("it's too far from {} to find where it left: rebase on a machine", r.default_branch))),
+        };
+        if base == head {
+            return Err(Error::Conflict(format!("its changes are on {} already", r.default_branch)));
+        }
+        if base == main {
+            return Err(Error::Conflict(format!("it has everything on {} already", r.default_branch)));
+        }
+        let rebased = match self.store.rebase_onto(&r.id, &head, &base, &main, &self.signature(caller, None)).await {
+            Ok(Ok(cs)) => cs,
+            Ok(Err(paths)) => {
+                let shown: Vec<&str> = paths.iter().take(20).map(String::as_str).collect();
+                let more = if paths.len() > shown.len() { format!(" and {} more", paths.len() - shown.len()) } else { String::new() };
+                return Err(Error::Conflict(format!("{} and it both changed {}{more}: rebase on a machine", r.default_branch, shown.join(", "))));
+            }
+            // What it can't replay here (a merge in it, a chain past the cap) is said; anything
+            // else (storage) is the server's.
+            Err(e) if e.to_string().contains("update it on a machine") || e.to_string().contains("changesets to replay") => return Err(Error::Unprocessable(e.to_string())),
+            Err(e) => return Err(Error::Internal(e)),
+        };
+        // The revision first: a crash before the branch moves leaves the change rebased and its
+        // branch where it was, which its next push revises again (never a branch ahead of it).
+        let c2 = self.revise_change_from(r, caller, c, &json!({ "changeset": cs_id(&rebased) }), None, true).await?;
+        if let Some(branch) = &c.branch {
+            let name = format!("refs/heads/{branch}");
+            if self.store.get_ref(&r.id, &name)? == Some(head) {
+                let moved = self.store.update_ref(&r.id, &name, code_store::Expect::Is(head), Some(rebased)).await.is_ok();
+                if moved {
+                    let hex = |cs: &ChangesetId| self.store.derive_git(&r.id, cs).ok().map(|(c, _)| c.hex());
+                    self.emit(&r.id, "push", json!({ "ref": name, "before": hex(&head), "after": hex(&rebased), "pusher": caller.identity(), "accepted": true, "reason": null }));
+                }
+            }
+        }
+        Ok(c2)
     }
 
     /// Land a change on the default branch. Returns the land body; a conflict is

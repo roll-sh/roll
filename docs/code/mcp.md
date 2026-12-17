@@ -59,8 +59,11 @@ Without lockdown, an answer that holds a record marked `outside` anywhere in it 
 or comment, a fork's change, a `my_work` inbox excerpt) has its text block fenced as customer data
 is on roll's `/v1/mcp` (docs/mcp.md, "Customer data is data"): inside an `<untrusted-data-…>`
 boundary random per call (`roll_auth::lockdown::fence`), so a stranger's words never read as
-roll's. `structuredContent` is unchanged, an answer with no outside record isn't fenced, and the
-server's instructions say what the boundary is. Lockdown stays the way to withhold the text.
+roll's. A bot's transcript (`bot_session`, `bot_chat`, `teammate_replies`: `mcp_flow::TRANSCRIPTS`)
+is fenced the same way, lockdown or not, as `/v1/mcp` fences them: anyone may have written what a
+bot was asked, and bots read other bots' turns through these. `structuredContent` is unchanged,
+any other answer isn't fenced, and the server's instructions say what the boundary is. `/v1/mcp`
+fences the tools it fronts itself, once. Lockdown stays the way to withhold the text.
 
 ## Flow guard
 
@@ -77,11 +80,24 @@ the same rules and for the same hour:
   (`read_file`, `search_code`, `blame`, `compare`, `get_changeset`, `log`, `search`, `fetch`, and
   the transcripts) as much as its issues, comments, changes and review requests (`get_work`,
   `list_comments`, `get_change`, …). Each request the call made names its repo as cluster routing
-  finds it; a private or internal repo's, or one that can't be shown public (a search or a list
-  across repos, `my_work`, a bot's settings, a chat's or an exchange's transcript), marks, and a
-  public repo's doesn't. A bot session's transcript is its session's repo's. So a bot that reads a
-  stranger's issue and the public repo's files still answers on it. roll's own `/v1/mcp` marks
-  roll code's reads by this same rule (`mcp_flow::Reads`; docs/mcp.md, "Flow guard").
+  finds it; a private or internal repo's, or one that can't be shown public (a bot's settings, a
+  chat's or an exchange's transcript), marks, and a public repo's doesn't. A bot session's
+  transcript is its session's repo's. Tools that answer roll's own figures or settings
+  (`mcp_flow::OWN`: `get_ai_review_pricing`, `get_review_usage`, `get_ci_usage`,
+  `list_ci_runners`, `list_agent_sandboxes`, `get_agent_sandbox_usage`, `list_agent_machines`,
+  `get_agent_automation_catalog`) never mark. A list (`mcp_flow::LISTS`: `list_repos`, `my_work`,
+  `search`, `list_bots`, `get_bot_access`, `list_routines`, `list_agent_threads`,
+  `list_agent_automations`) marks only when a row belongs to a repo that isn't public or names
+  none it can be shown public by (a `members` bot, a routine); an empty list marks nothing. So a
+  bot that reads a stranger's issue, lists its owner's public repos and reads one's files still
+  answers on it. roll's own `/v1/mcp` marks roll code's reads by this same rule (`mcp_flow::Reads`;
+  docs/mcp.md, "Flow guard").
+
+A bot's turn token starts with marks (docs/mcp.md, "Flow guard", "Hand-offs carry the marks"):
+`untrusted` when its turn's prompt holds an outsider's words, and the live marks of the token
+that asked it, messaged it, handed it work or made its routine. So a bot a stranger's issue
+summoned is held once it reads a private repo, and a marked token can't hand what it read to a
+fresh one.
 
 There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
 (`403 flow_guard`, with the same `flow` text). An agent can't change its own connection, so the
@@ -94,7 +110,13 @@ gives. These calls are refused:
   (`openWorldHint` and not read-only), a write (`write`, `deploy`, `admin`) to a public repo (its
   comments, issues, changes and description), and a request whose body makes a repo or a bot
   public (`create_repo` and `create_agent_project` unless `visibility` is `private`, `make_bot`
-  unless it's `members`, or a change to `public`: only `visibility` is read, never the text);
+  unless it's `members`, or a change to `public`: only `visibility` is read, never the text), and
+  a request whose text lands somewhere anyone reads (`mcp_flow::LANDS`, the catalogue's `lands`
+  rows): `ask_bot` on a public repo's change or issue, `message_bot` and `report` in a session on
+  one (anyone who reads the repo reads the session), `change_bot` setting a public bot's `handle`,
+  `display_name`, `role` or `avatar` (anyone reads them at `GET /v1/code/owners/{owner}/bots`), and
+  a bot turn's `message_teammate` from a session on a public repo (the answer comes back into that
+  session). Only the targets and their visibility are read, never the text;
 - while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
   (`delete` when left out), and a request that changes what a bot is told (`set_bot_instructions`:
   `mcp_flow::HELD`, the catalogue's `flow_holds` rows), whatever the policy's acts.
@@ -246,6 +268,20 @@ changes return an approval card. A pending card means the action still needs a d
 - API failures come back as tool results with `isError: true`. The text says what happened: "not
   found", "not allowed", or "this needs a token". Protocol problems, such as an unknown method or tool,
   or arguments that aren't an object, are JSON-RPC errors.
+- Arguments are checked against the tool's input schema, which is closed, before anything is sent,
+  with `/v1/mcp`'s words (`roll_auth::mcp`): an argument the tool doesn't take is a tool error
+  naming what it takes and the nearest name ("change_bot: unknown argument \"instructions\"; it
+  takes …"), never dropped, and a value of the wrong type says so rather than "is required".
+
+### Audit
+
+Each tool call is a row of the caller's owner's audit log (`bot_audit`, action `mcp.call`; read at
+`GET /v1/code/agents/{owner}/bots/audit` and on Settings → Bots → Audit), as `/v1/mcp`'s gate writes
+one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok`, `error` or
+`refused`), the HTTP status of a failure, and a refusal's `code` (`flow_guard`, `agents_ask`,
+`credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls are the bot's rows. Never the
+arguments or the answer. The operator's token, an open daemon's callers and callers with no token
+have no owner and aren't logged here. Rows are kept 90 days (roll-access's audit log's default).
 - `claim_work` returns `{work: null}` when nothing matches.
 - Every `/v1/code` route the routers declare is a tool's or has a reason, method by method.
   `ROUTES` in `src/mcp.rs` lists the routes each tool calls; `src/no-tool.txt` lists every other

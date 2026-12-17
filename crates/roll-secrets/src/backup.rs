@@ -940,7 +940,8 @@ impl Secrets {
         let (environments, paths, actions) = match caller {
             Some(caller) => {
                 // Restored disabled and with no maker: enabling it asks again, and records that.
-                let (environments, paths, actions, lasted) = crate::caller::scope(project, name, list("environments")?, list("paths")?, actions, caller)?;
+                let trust = crate::reveal_requests::Trust::of(kind.as_str(), &issuer, &audience, &subject, &claims, jwks.as_deref(), allowed_ips.as_deref());
+                let (environments, paths, actions, lasted) = crate::caller::scope(project, name, list("environments")?, list("paths")?, actions, &trust, caller)?;
                 lasted.not_kept();
                 (environments, paths, actions)
             }
