@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS inbox_follows (
 "#;
 
 /// The reasons a row is written for, the list's `reason` filter's words.
-const REASONS: [&str; 10] = ["mention", "reply", "assigned", "review_requested", "reviewed", "released", "subscribed", "landed", "closed", "failed"];
+const REASONS: [&str; 11] = ["mention", "reply", "assigned", "review_requested", "reviewed", "released", "subscribed", "landed", "closed", "failed", "auto_land"];
 
 /// Most people one comment tells besides those it mentions (a long conversation's people).
 const REPLY_MAX: usize = 100;
@@ -194,6 +194,12 @@ pub(crate) fn outcome(c: &Conn<'_>, change: &str, repo: &str, reason: &str, by: 
         }
     }
     Ok(())
+}
+
+/// The person who turned auto-land on, told it landed their pull request or went off by itself
+/// (a conflict, their access, someone else closing it): `auto_land` (the change's state says which).
+pub(crate) fn auto_land(c: &Conn<'_>, to: &str, change: &str, repo: &str) -> code_sql::Result<()> {
+    put(c, to, "auto_land", "change", change, repo, "roll", None)
 }
 
 /// The people subscribed to a pull request or issue, earliest first.

@@ -486,7 +486,7 @@ impl Secrets {
         let (environments, paths, actions, lasted) = match &gateway {
             // Its rule is the gateway's own (gateways::rule), whatever the identity's scope says.
             Some(_) if n.environments.is_some() || n.paths.is_some() || !n.actions.is_empty() || sign_cas.is_some() => return Err(bad("an identity that logs a gateway in has no environments, paths, actions or sign_cas")),
-            Some(_) => (None, None, vec![], Default::default()),
+            Some(g) => (None, None, vec![], crate::caller::gateway_identity_lasting(project, &name, g, &trust, "making an identity that logs a gateway in", caller)?),
             None => identity_scope(project, &name, n.environments, n.paths, n.actions, sign_cas.is_some(), &trust, caller)?,
         };
         self.project(project)?;
@@ -615,8 +615,9 @@ impl Secrets {
         // doesn't cover who will.
         let found: Option<(Identity, String, Option<String>)> = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ? AND project_id = ?"), [id, project], identity_row).optional())?;
         let (before, ..) = found.ok_or_else(|| Error::NotFound(format!("no identity {id}")))?;
-        let lasted = match before.kind {
-            IdentityKind::Oidc if before.gateway.is_none() => crate::caller::identity_lasting(project, &before.name, &before.environments, &before.paths, &before.actions, &before.trust(Some(jwks)), caller)?,
+        let lasted = match (&before.kind, &before.gateway) {
+            (IdentityKind::Oidc, None) => crate::caller::identity_lasting(project, &before.name, &before.environments, &before.paths, &before.actions, &before.trust(Some(jwks)), caller)?,
+            (IdentityKind::Oidc, Some(g)) => crate::caller::gateway_identity_lasting(project, &before.name, g, &before.trust(Some(jwks)), "giving an identity that logs a gateway in new keys", caller)?,
             _ => Default::default(),
         };
         let now = self.db.now_ms()?;
@@ -673,7 +674,9 @@ impl Secrets {
             if i.created_by.is_empty() && i.gateway.is_none() {
                 let trust = i.trust(jwks.as_deref());
                 lasted = Some(identity_scope(project, &i.name, i.environments, i.paths, i.actions, i.sign_cas.is_some(), &trust, caller)?.3);
-            } else if i.gateway.is_none() {
+            } else if let Some(g) = &i.gateway {
+                lasted = Some(crate::caller::gateway_identity_lasting(project, &i.name, g, &i.trust(jwks.as_deref()), "enabling an identity that logs a gateway in", caller)?);
+            } else {
                 // Enabled again, it reveals as its maker once more: lasting access, as making it.
                 lasted = Some(crate::caller::identity_lasting(project, &i.name, &i.environments, &i.paths, &i.actions, &i.trust(jwks.as_deref()), caller)?);
             }
@@ -972,13 +975,19 @@ impl Secrets {
         }
         // One more machine reads as the identity, whoever made it: lasting access of its own where
         // the identity reveals in an environment that asks (docs/secrets.md, "Approved reveals").
-        let lasted = match i.actions.contains(&Action::Reveal) {
-            true => {
-                let trust = Trust { allowed_ips: allowed.clone(), ..Trust::of("machine", "", "", "", &BTreeMap::new(), None, None) };
-                let l = crate::reveal_requests::Lasting::new("bootstrap", i.name.clone(), "", i.paths.clone().unwrap_or_else(|| vec!["/".into()]), None, format!("a bootstrap token of {minutes} min, credentials of {hours} h")).trusting(trust);
+        // One that logs a gateway in: one more way to log in as the gateway, in every environment.
+        let token = format!("a bootstrap token of {minutes} min, credentials of {hours} h");
+        let trust = Trust { allowed_ips: allowed.clone(), ..Trust::of("machine", "", "", "", &BTreeMap::new(), None, None) };
+        let lasted = match (&i.gateway, i.actions.contains(&Action::Reveal)) {
+            (Some(g), _) => {
+                let l = crate::reveal_requests::Lasting::new("bootstrap", i.name.clone(), "", ["/".to_string()], None, format!("gateway {g}; {token}")).trusting(trust);
+                crate::caller::lasting_in(project, &None, "making a bootstrap token for an identity that logs a gateway in", l, caller)?
+            }
+            (None, true) => {
+                let l = crate::reveal_requests::Lasting::new("bootstrap", i.name.clone(), "", i.paths.clone().unwrap_or_else(|| vec!["/".into()]), None, token).trusting(trust);
                 crate::caller::lasting_in(project, &i.environments, "making a bootstrap token for a workload identity that reveals", l, caller)?
             }
-            false => Default::default(),
+            (None, false) => Default::default(),
         };
         let workloads = self.workloads.clone().ok_or_else(|| bad("machine identities aren't on this server"))?;
         let owner = match self.maker(&i.created_by)? {

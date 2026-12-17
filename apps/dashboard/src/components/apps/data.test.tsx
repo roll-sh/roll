@@ -10,18 +10,24 @@ vi.mock("@/lib/roll-api", async (orig) => ({ ...(await orig<typeof import("@/lib
 vi.mock("../link", () => ({ Link: ({ href, children, className }: { href: string; children: React.ReactNode; className?: string }) => <a href={href} className={className}>{children}</a> }));
 
 describe("DataTab", () => {
-  it("opens a table on its first rows, keeping NULL apart and saying what was cut", async () => {
+  it("opens a table in its browser on its first page, keeping NULL apart, and sorts by a header's click", async () => {
     api.savedQueries.mockResolvedValue([]);
     api.templateTables.mockResolvedValue({ template: "mysql", cut: false, tables: [{ database: "app", name: "users", kind: "table", rows: 3 }] });
+    api.templateColumns.mockResolvedValue({ template: "mysql", columns: ["id", "note"], cut: false });
     api.templateQuery.mockResolvedValue({ template: "mysql", columns: ["id", "note"], rows: [["1", null], ["2", "NULL"]], cut: "rows", limit: 100, took_ms: 4 });
-    render(<DataTab service="svc_1" env="production" template="mysql" />);
+    const onView = vi.fn();
+    render(<DataTab service="svc_1" env="production" template="mysql" onView={onView} />);
     await userEvent.click(await screen.findByRole("button", { name: /users/ }));
-    await waitFor(() => expect(api.templateQuery).toHaveBeenCalledWith("svc_1", "production", { query: "SELECT * FROM `app`.`users` LIMIT 100" }, 100));
+    await waitFor(() => expect(api.templateQuery).toHaveBeenCalledWith("svc_1", "production", { browse: { table: "users", database: "app", sort: [], filters: [], offset: 0 } }, 100));
     const cells = (await screen.findAllByRole("cell")).map((c) => c.textContent);
     expect(cells).toEqual(["1", "NULL", "2", "NULL"]);
     expect(screen.getAllByRole("cell")[1].querySelector(".text-subtle")).not.toBeNull();
     expect(screen.getAllByRole("cell")[3].querySelector(".text-subtle")).toBeNull();
-    expect(screen.getByText(/the first 100: there are more/)).toBeInTheDocument();
+    expect(screen.getByText(/rows 1–2/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "id" }));
+    await waitFor(() => expect(api.templateQuery).toHaveBeenLastCalledWith("svc_1", "production", { browse: { table: "users", database: "app", sort: [{ column: "id" }], filters: [], offset: 0 } }, 100));
+    expect(onView).toHaveBeenLastCalledWith({ db: "app", table: "users", sort: [{ column: "id" }], filters: [], page: 1 });
   });
 
   it("completes a table's name as it's typed, and its columns after it", async () => {
