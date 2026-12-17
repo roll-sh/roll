@@ -397,7 +397,9 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
             }
             // Into the branch its host says now, before its head moves: a revision's base is
             // where it left that one.
-            code.follow_base(r, &code.change_or_404(&c.id)?, into)?;
+            // A merge request adopting its branch's change (pushed before it opened) moves nothing
+            // anyone was told of.
+            code.follow_base(r, &code.change_or_404(&c.id)?, into, c.github_pr.is_some())?;
             if c.head != cs_id(&cs) && c.state != ChangeState::Landed {
                 code.revise_change(r, &Caller::Admin, &code.change_or_404(&c.id)?, &json!({ "changeset": cs_id(&cs) })).await?;
             }
@@ -418,7 +420,7 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
         // Merged on the host: the push to the default branch brings the commits (one into
         // another branch is merged there, its base branch kept: landed where it was for).
         (MrState::Merged, Some(c)) => {
-            code.follow_base(r, &c, into)?;
+            code.follow_base(r, &c, into, c.github_pr.is_some())?;
             if c.state != ChangeState::Landed {
                 // It mustn't land a second time from the merge queue.
                 code.queued_change_moved(r, &c, false)?;

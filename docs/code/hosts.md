@@ -33,7 +33,9 @@ The rules are the same for every host. They are described in
     so it's merged on GitLab") and `land` and `enqueue` answer 422 with it. No bypass lands it:
     an admin's bypass of a queue repo's queue lands on the default branch, which this change was
     never for. Its host merges it; merged there, the change is `landed` with its `base_branch`
-    kept and no `landed_as`.
+    kept and no `landed_as`. Landing its head on the default branch by hand (`POST …/land` with
+    its changeset, a push to the default branch) is a landing of its own: on a queue repo it
+    becomes another change, into the default branch, never this one.
   - **Landing rules stay the default branch's.** Its own checks and preview read `roll.toml` at
     its own head, as any change's do. The rules that hold a landing (`roll.toml`'s settings,
     `.roll/review.yaml`, CODEOWNERS) are read from the default branch's head and still shown on

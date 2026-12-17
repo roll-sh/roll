@@ -1669,6 +1669,12 @@ async fn a_pull_request_into_another_branch_is_a_change_its_host_lands() {
         assert_eq!((s, b["blockers"][0]["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("base_branch")), "{body:?}: {b}");
     }
     assert_eq!(a.req("POST", &format!("/v1/code/changes/{id}/enqueue"), None, None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Landing its head on main by hand is another change, into main: never this one, queued.
+    a.ok("POST", "/v1/code/repos/acme/app/queue/pause", None).await;
+    let (s, queued) = a.req("POST", "/v1/code/repos/acme/app/land", Some(json!({ "changeset": c4["head"] })), None).await;
+    assert_eq!((s, queued["change"]["id"] != id.as_str(), queued["change"]["base_branch"].is_null()), (StatusCode::ACCEPTED, true, true), "{queued}");
+    a.ok("POST", &format!("/v1/code/changes/{}/close", queued["change"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(of(4).await.pop().unwrap()["state"], "open", "the pull request's change is where it was");
     assert_eq!(a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"], main_sha.as_str(), "nothing landed on main");
     a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "land_policy": "post_merge" }))).await;
 

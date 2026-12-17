@@ -1459,8 +1459,9 @@ impl Db {
     /// The branch a host's merge request is into now (`None`: the default branch) and where its
     /// head left it: the change follows its merge request to another base, as one change. Its
     /// current revision's base moves with it (a retarget is no push), and a move between branches
-    /// is a line on its timeline. `false`: it said that already.
-    pub fn set_change_base(&self, id: &str, base_branch: Option<&str>, base: &str, default_branch: &str) -> Result<bool> {
+    /// is a line on its timeline when `said` (the repo's default branch, for the line's words).
+    /// `false`: it said that already.
+    pub fn set_change_base(&self, id: &str, base_branch: Option<&str>, base: &str, said: Option<&str>) -> Result<bool> {
         self.write(|c| {
             let Some((was, was_base, revision)) =
                 c.query_row("SELECT base_branch, base, revision FROM changes WHERE id = ?", [id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).optional()?
@@ -1473,7 +1474,7 @@ impl Db {
             let t = now();
             c.execute("UPDATE changes SET base_branch = ?, base = ?, updated_at = ? WHERE id = ?", params![base_branch, base, t, id])?;
             c.execute("UPDATE change_revisions SET base = ? WHERE change_id = ? AND revision = ?", params![base, id, revision])?;
-            if was.as_deref() != base_branch {
+            if let Some(default_branch) = said.filter(|_| was.as_deref() != base_branch) {
                 let data = serde_json::json!({ "from": was.as_deref().unwrap_or(default_branch), "to": base_branch.unwrap_or(default_branch) });
                 let last: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_events WHERE change_id = ?", [id], |r| r.get(0))?;
                 c.execute(
@@ -2159,12 +2160,14 @@ impl Db {
         Ok(out)
     }
 
-    /// An open (or queued) change whose head is `head`.
+    /// An open (or queued) change into the default branch whose head is `head`: what a landing
+    /// there of that head is the landing of. One into another branch (a host's merge request
+    /// there) with the same head isn't: landing its head on the default branch is another change.
     pub fn change_by_head(&self, repo_id: &str, head: &str) -> Result<Option<Change>> {
         let row = self
             .sql
             .query_row(
-                &format!("SELECT {CHANGE_COLS} FROM changes WHERE repo_id = ? AND head = ? AND state IN ('open', 'queued') ORDER BY number DESC LIMIT 1"),
+                &format!("SELECT {CHANGE_COLS} FROM changes WHERE repo_id = ? AND head = ? AND state IN ('open', 'queued') AND base_branch IS NULL ORDER BY number DESC LIMIT 1"),
                 params![repo_id, head],
                 change_row,
             )

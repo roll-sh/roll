@@ -6607,6 +6607,7 @@ type Preview = {
   release_checks?: "check" | "required" | null; // the project's rule for its release at each head, where it has a Postgres branch to rehearse on
   regressions_accepted?: { head: string; by: string; at: number } | null;
   regressions_compared?: boolean;     // compared with main's preview at its head (errors; routes too with traces)
+  base_branch?: string;               // the branch its change is into, when that isn't its repo's default branch: compared with that branch's preview when the project has one, else main's ("Pull requests into another branch")
   timeline?: { head: string; started_at: number; steps: { step: "data" | "copies" | "setup" | "deploy" | "checks" | "ready"; at: number }[] };
                                       // how its head came up: each step once, when it first finished
   waiting?: { review: boolean; assigned: number; mentions: number }; // what of it waits on the caller: only on GET /v1/previews?for=me's rows

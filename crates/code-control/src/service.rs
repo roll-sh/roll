@@ -909,14 +909,18 @@ impl Code {
     /// default branch): the same change, its base where its head left that branch, a line on
     /// its timeline when the branch changed. One that was waiting in the merge queue leaves it
     /// when it's no longer into the default branch (roll lands there only). Whether anything
-    /// changed.
-    pub(crate) fn follow_base(&self, r: &RepoRow, c: &Change, into: Option<&str>) -> Result<bool> {
-        if matches!(c.state, ChangeState::Landed | ChangeState::Closed) && c.base_branch.as_deref() == into {
+    /// changed. One into the default branch that stays there is left as it is (its base moves
+    /// with its pushes only, as it always did); one into another branch has its base read again,
+    /// so a base branch roll didn't have when the change was made counts once it does. `said`:
+    /// whether a move goes on its timeline (not when a merge request adopts the change a pushed
+    /// branch made, which was never said to be into anything).
+    pub(crate) fn follow_base(&self, r: &RepoRow, c: &Change, into: Option<&str>, said: bool) -> Result<bool> {
+        if c.base_branch.as_deref() == into && (into.is_none() || matches!(c.state, ChangeState::Landed | ChangeState::Closed)) {
             return Ok(false);
         }
         let head = self.store.resolve_or_404(&r.id, &c.head)?;
         let base = self.base_of(r, &head, into)?;
-        if !self.db.set_change_base(&c.id, into, &base, &r.default_branch)? {
+        if !self.db.set_change_base(&c.id, into, &base, said.then_some(r.default_branch.as_str()))? {
             return Ok(false);
         }
         if into.is_some() && c.state == ChangeState::Queued {

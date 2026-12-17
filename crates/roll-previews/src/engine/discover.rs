@@ -231,7 +231,9 @@ impl Engine {
                 info!(preview = %r.id, change = %c.id, "previews: new preview");
             }
             // The branch it's into, when that isn't the default one: what it's compared with.
-            self.store.set_runtime_fact(&r.id, crate::BASE_BRANCH, c.base_branch.as_ref())?;
+            if c.base_branch.is_some() {
+                self.store.set_runtime_fact(&r.id, crate::BASE_BRANCH, c.base_branch.as_ref())?;
+            }
         }
         self.keep_baseline(&project, &repos, s).await?;
         // What changed for the previews this project has.
@@ -279,7 +281,8 @@ impl Engine {
                         // Into another branch now (retargeted on its host, or the branch under it
                         // merged and it moved to the default one): compared with that one's
                         // preview from here on, and said so.
-                        if self.store.set_runtime_fact(&r.id, crate::BASE_BRANCH, c.base_branch.as_ref())? {
+                        if self.store.runtime_fact::<String>(&r.id, crate::BASE_BRANCH)? != c.base_branch {
+                            self.store.set_runtime_fact(&r.id, crate::BASE_BRANCH, c.base_branch.as_ref())?;
                             let to = c.base_branch.as_deref().unwrap_or("the default branch");
                             self.store.log(&r.id, &format!("its change is into {to} now: its pages are compared with that branch's preview when the project has one"))?;
                             self.compare_with_default_branch(&r).await;
