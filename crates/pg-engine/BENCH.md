@@ -9531,6 +9531,124 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## The sequential scan a row at a time, lever A: the scan makes its projection's rows (2026-12-17, agent 362)
+
+`cand/a362-41` (HANDOFF, the section of the same name). Dist builds, user instructions a statement of the server, workers off, a fresh server an arm, A B A B: b74 origin `27b194979f`, n74 the change on it; b77 / n77 the same on origin `01e8173135`; PostgreSQL 18.6 from the reference container. `a361g_t`: 1,000,000 rows `(id int, k int, t text, f float8)`; `s32`: three int columns of it. No measurement overlapped a batch train.
+
+**Before the change, against 18.6** (M):
+
+| statement | roll | 18.6 | |
+|---|---|---|---|
+| agent 361's control, `SELECT k FROM a361g_t UNION ALL SELECT k + 20 FROM a361g_t OFFSET 1999999` | 3,907.8 | 1,148.0 | 3.4x |
+| `SELECT k FROM a361g_t OFFSET 999999` | 1,888.7 | 511.9 | 3.7x |
+| `SELECT k + 20 …` | 1,933.7 | 566.0 | 3.4x |
+| `SELECT * FROM a361g_t OFFSET 999999` | 1,969.5 | 305.9 | 6.4x |
+| `SELECT k … WHERE k >= 0 OFFSET 999999` | 2,209.1 | 619.9 | 3.6x |
+| `SELECT * FROM s32 OFFSET 999999` | 1,780.7 | 304.6 | 5.8x |
+| sent to the client: `SELECT k FROM a361g_t` | 2,312.2 | 1,282.2 | 1.8x |
+| `SELECT * FROM a361g_t` | 3,641.9 | 2,873.8 | 1.27x |
+| `SELECT * FROM s32` | 2,588.9 | 2,103.1 | 1.23x |
+| `SELECT count(k) FROM a361g_t` | 298.6 | 573.0 | 0.52x |
+
+**Where a row goes** (Intel PT, 100,000 rows, `SELECT a FROM pb OFFSET 99999`; instructions a row, 2,176 in all):
+
+| | a row |
+|---|---|
+| storage, a block's rows to the batch (`Block::run_rows_to`) | 150 |
+| the loop around a row: `ScanNode::next` 153, `next_raw_ref` 84, `RowBatch::peek` 92 (twice a row), `next_plain` 38, `lazy_scan`, `heap_mode`, `prune_to` 57 | 425 |
+| `emit`'s bookkeeping: `emit` 219, `stored_tid` 118 (twice a row), `split_header_tid` 82, `sizing::tracked` 36 (twice), `note_fetch` 32, `count_row` 27, `note_read` 24, a `Vec<Bytes>` dropped 25, varints about 60 | 620 |
+| the row, four wide for one value: `scan_row_need` 105, `decode_row_need_spare` 152, `decode_value` 58, `extend_with` and `resize` 68, `full_row` 42, `scan_row_rest` 33, malloc about 65 | 525 |
+| the projection: `ProjectNode::next` 77, `project_moving` 170, malloc, free and the first row's drop about 145 | 390 |
+| `LimitNode::next` | 32 |
+
+**The change** (M; b74, n74, two passes each where both are shown):
+
+| statement | b74 | n74 | | 18.6 | n74 against it |
+|---|---|---|---|---|---|
+| agent 361's control | 3,907.9, 3,907.8 | 2,976.4, 2,976.4 | -23.83% | 1,148.0 | 2.6x |
+| `SELECT k FROM a361g_t OFFSET 999999` | 1,888.7 | 1,294.5 | -31.46% | 511.9 | 2.5x |
+| `SELECT k + 20 …` | 1,933.7 | 1,596.6 | -17.44% | 566.0 | 2.8x |
+| `SELECT id …` | 1,871.7 | 1,272.5 | -32.02% | 485.8 | 2.6x |
+| `SELECT f …` | 1,922.7 | 1,401.5 | -27.11% | 586.8 | 2.4x |
+| `SELECT t …` | 2,083.6 | 1,493.3 | -28.33% | 539.8 | 2.8x |
+| `SELECT k FROM s32 OFFSET 999999` | 1,804.9, 1,812.3 | 1,392.7, 1,392.7 | -23.00% | 510.5 | 2.7x |
+| sent: `SELECT k FROM a361g_t` | 2,312.1 | 1,717.8 | -25.70% | 1,282.2 | 1.34x |
+| `SELECT * FROM a361g_t OFFSET 999999` | 1,969.5 | 1,969.5 | +0.00% | 305.9 | 6.4x |
+| `SELECT k … WHERE k >= 0 OFFSET …` | 2,209.1 | 2,209.1 | +0.00% | 619.9 | 3.6x |
+| `SELECT count(k)`; `SELECT sum(k)` | 298.6; 310.4 | 298.6; 310.4 | 0.00% | 573.0; 570.9 | 0.52x; 0.54x |
+| `SELECT * FROM s32 OFFSET 999999` | 1,776.9, 1,785.1 | 1,776.9, 1,776.9 | -0.23% (b74's own spread 0.46%) | 304.6 | 5.8x |
+| sent: `SELECT * FROM a361g_t` | 3,641.7 | 3,641.7 | +0.00% | 2,873.8 | 1.27x |
+| sent: `SELECT * FROM s32` | 2,585.0, 2,597.2 | 2,585.1, 2,585.0 | -0.23% (b74's own spread 0.47%) | 2,103.1 | 1.23x |
+
+**In a store that writes column blocks** (ROLL_COLBLOCKS; M):
+
+| statement | b74 | n74 | |
+|---|---|---|---|
+| agent 361's control | 3,913.8 | 2,982.4 | -23.80% |
+| `SELECT k … OFFSET` | 1,891.8 | 1,297.6 | -31.41% |
+| `SELECT k + 20 …` | 1,936.9 | 1,599.8 | -17.40% |
+| `SELECT id …`; `SELECT f …`; `SELECT t …` | 1,874.5; 1,925.5; 2,087.8 | 1,275.3; 1,404.2; 1,497.6 | -31.97%; -27.07%; -28.27% |
+| `SELECT k FROM s32 OFFSET …` | 2,175.9 | 1,763.8 | -18.94% |
+| sent: `SELECT k FROM a361g_t` | 2,315.3 | 1,721.1 | -25.67% |
+| `SELECT *` under an OFFSET (both tables), sent (both), the filtered scan, count, sum | | | each within 0.01% |
+
+**Off this path:**
+
+| cell | b74 | n74 | |
+|---|---|---|---|
+| two int keys, `id, k, r FROM s32 ORDER BY r, id OFFSET 999999`, 4MB; 1GB (M) | 2,412.3; 2,191.1 | 2,412.3; 2,191.1 | 0.00% |
+| two of twelve columns sorted, 4MB; 1GB (M) | 3,090.4; 2,269.5 | 3,090.2; 2,269.5 | -0.01%; 0.00% |
+| twelve columns sorted, 4MB; 1GB (M) | 7,094.6; 4,600.6 | 7,094.4; 4,597.4 | -0.00%; -0.07% |
+| `SELECT a FROM bulk ORDER BY a OFFSET 999999` (G) | 2.1967 | 2.1967 | 0.00% |
+| `SELECT b FROM bulk ORDER BY b OFFSET 999999` (G) | 3.6444 | 3.6443 | -0.00% |
+| two keys; 100,000 groups; the 1M join (G) | 4.4161; 1.3977; 6.6558 | 4.4161; 1.3977; 6.6549 | 0.00%; 0.00%; -0.01% |
+| the window statement (G) | 7.2665, 7.2665 | 7.2695, 7.2695 | +0.04% |
+
+**A statement that reads few rows** (pgbench -s 10, one client; instructions a statement of the connection's thread, two runs an arm; good to about 1%):
+
+| cell | b74 | n74 | |
+|---|---|---|---|
+| `SELECT tid, tbalance FROM pgbench_tellers` (100 rows, two of four columns), prepared | 334,015, 332,515 | 281,416, 281,567 | -15.5% |
+| pgbench -S, prepared | 47,037, 46,760 | 48,270, 46,918 | inside the cell's own spread (2.9% in n74's two runs, 0.6% in b74's) |
+| pgbench -S, simple | 45,226, 45,138 | 44,609, 43,788 | -2.2% (n74's runs 1.9% apart) |
+| `SELECT * FROM pgbench_branches` (ten rows), prepared | 67,559, 67,099 | 67,753, 66,943 | level (0.0%; spreads 0.7%, 1.2%) |
+| `SELECT bid FROM pgbench_branches WHERE bbalance = 0` | 76,426, 76,585 | 76,068, 76,009 | -0.6% |
+
+**The same by an exact count** (instructions a statement in the two functions the change touches):
+
+| statement | `ScanNode::project_columns` | `ProjectNode::compute_below` | the row path |
+|---|---|---|---|
+| `SELECT a FROM pb WHERE id = 5` (a point select by the index) | 97 -> 103 | 61 -> 68 | none |
+| `SELECT bid FROM br WHERE bbalance = 0` (ten rows, a filter) | 14 -> 55 (it says no one test later) | the same | none |
+| `SELECT bid FROM br` (ten rows, one of three columns) | 14 -> 133 (it says yes) | the same | -3,340 (ten rows: the wide row's and the projection's seven functions 5,070, `projected_row` and `decode_cols` 1,730) |
+
+**The row after the change** (exact count, instructions a row):
+
+| | b74 | n74 |
+|---|---|---|
+| the statement | 2,176.4 | 1,569.0 (-607.4) |
+| `project_moving` | 170.0 | gone |
+| `decode_row_need_spare`, `scan_row_need`, `decode_value`, `full_row`, `scan_row_rest`, `note_read`, the NULLs' `extend_with` and `resize` | 482.0 | gone |
+| `ScanNode::projected_row`, `row::decode_cols` | | 195.0 |
+| `ProjectNode::next` | 77.0 | 49.0 |
+| malloc and free (two Vecs a row, one) | 123.2 | 62.2 |
+| the dropped row's values (`drop_glue`, six a row, one) | 48.0 | 8.0 |
+| `ScanNode::emit` | 219.0 | 222.0 |
+| `SELECT * FROM pb OFFSET 99999`, the statement | 2,256.7 | 2,256.8 |
+
+**The build as handed in against its origin** (b77 = `01e8173135`, n77; M but where said; every hash of the 22 equal, no query past 0.18%):
+
+| | b77 | n77 | |
+|---|---|---|---|
+| agent 361's control | 3,907.9, 3,907.9 | 2,976.5, 2,976.8 | -23.83% |
+| `SELECT k FROM a361g_t OFFSET 999999` | 1,888.7, 1,888.7 | 1,294.5, 1,294.6 | -31.46% |
+| `SELECT k + 20 …` | 1,933.7, 1,933.7 | 1,596.6, 1,596.8 | -17.43% |
+| `SELECT k FROM s32 OFFSET 999999` | 1,810.4, 1,810.4 | 1,392.7, 1,392.8 | -23.07% |
+| sent: `SELECT k FROM a361g_t` | 2,312.1, 2,312.1 | 1,717.9, 1,718.0 | -25.70% |
+| `SELECT * … OFFSET`; the filtered scan; `count(k)`; sent `SELECT *` | 1,969.5; 2,209.1; 298.6; 3,641.8 | 1,969.5; 2,209.1; 298.5; 3,641.8 | +0.00%; +0.00%; -0.01%; +0.00% |
+| the one-column scan by an exact count, 100,000 rows (instructions) | 217,635,194 | 156,855,110 | 2,176.4 -> 1,568.6 a row |
+| TPC-H SF1, the 22 (G), two passes an arm | 65.098, 65.075 | 65.096, 65.105 | -0.00%, +0.05% |
+
 ## Sorts and groupings, round 45: a Sort over a sequential scan holds the scan's rows as they are stored (2026-12-15, agent 362)
 
 HANDOFF "Sorts and groupings, round 45" has what it means. Plain dist builds, exact user
