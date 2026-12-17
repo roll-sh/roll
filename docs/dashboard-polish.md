@@ -2892,6 +2892,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A review's summary and the names an edit adds tell the people they mention.
 - The editor's colours follow a line wherever it moved, and colour a CRLF file.
 
+## A submodule links its commit as its host does (#2924)
+
+- A submodule's link goes to its pinned commit in its host's own form (the tree API's
+  `submodule.at`): GitHub's and roll's `/tree/<sha>`, GitLab's `/-/tree/<sha>`, Bitbucket's
+  `/src/<sha>/`, Gitea's and Forgejo's `/src/commit/<sha>`, Azure DevOps' `?version=GC<sha>`; a
+  host roll can't tell links the repo itself rather than a guess.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2909,8 +2916,7 @@ Ranked by what a person notices first. The top item is in progress.
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): an update from the page (the files both changed are said since #2797; it needs a store
    operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass.
-4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
-   on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
+4. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a
    fork's blame in lockdown.
 5. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
