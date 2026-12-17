@@ -149,6 +149,7 @@ impl Code {
         if !self.person_caller(&by)?.is_some_and(|p| Code::writes(&p, &r)) {
             self.db.set_auto_land(&c.id, None)?;
             self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": "access" }))], None)?;
+            self.db.write(|db| crate::inbox::auto_land(db, &by, &c.id, &r.id))?;
             self.emit_change(&self.change_or_404(&c.id)?);
             return Ok(());
         }
@@ -168,6 +169,7 @@ impl Code {
                 self.landed_by(self.credit_of(by, false).as_ref(), r, &l);
                 self.mark_landed(c, &l, Some(by))?;
                 self.db.set_auto_land(&c.id, None)?;
+                self.db.write(|db| crate::inbox::auto_land(db, by, &c.id, &r.id))?;
                 Ok(())
             }
             Ok(LandOutcome::Conflict(k)) => {
@@ -176,6 +178,7 @@ impl Code {
                 // A conflict needs a person: auto-land goes off, said on the timeline.
                 self.db.set_auto_land(&c.id, None)?;
                 self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": "conflict" }))], None)?;
+                self.db.write(|db| crate::inbox::auto_land(db, by, &c.id, &r.id))?;
                 self.emit_change(&self.change_or_404(&c.id)?);
                 Ok(())
             }
