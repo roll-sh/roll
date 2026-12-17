@@ -111,7 +111,10 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
   const diff = useMemo(() => {
     if (!preview || mode !== "edit" || ready?.kind !== "file") return null;
     const [was, now] = [ready.text.endsWith("\n"), text.endsWith("\n")];
-    const rows = diffLines(was ? ready.text.slice(0, -1) : ready.text, now ? text.slice(0, -1) : text);
+    const [a, b] = [was ? ready.text.slice(0, -1) : ready.text, now ? text.slice(0, -1) : text];
+    // An empty file has no lines (not one empty line to remove or keep).
+    const all = (t: string, kind: "add" | "del") => t.split("\n").map((line, i) => ({ kind, text: line, old: kind === "del" ? i + 1 : null, new: kind === "add" ? i + 1 : null }));
+    const rows = ready.text === "" ? (text === "" ? [] : all(b, "add")) : text === "" ? all(a, "del") : diffLines(a, b);
     return { ...toPatch(rows), eol: was === now ? null : now ? "adds" : "removes" };
   }, [preview, mode, ready, text]);
 
@@ -273,13 +276,26 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
         <>
           {ready?.kind === "file" && ready.mixed && <p className="text-[12px] text-subtle">This file mixes Windows and Unix line endings: saving writes every line with Unix&apos;s.</p>}
           {mode === "edit" && (
-            <div className="flex rounded-lg border border-line bg-panel p-0.5 text-[12px] w-fit" role="radiogroup" aria-label="Editor view">
+            <div
+              className="flex rounded-lg border border-line bg-panel p-0.5 text-[12px] w-fit"
+              role="radiogroup"
+              aria-label="Editor view"
+              // A radio group's keys: the arrows move between the two (one tab stop for both).
+              onKeyDown={(e) => {
+                if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+                e.preventDefault();
+                const next = !preview;
+                setPreview(next);
+                (e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next ? 1 : 0])?.focus();
+              }}
+            >
               {(["Edit", "Preview changes"] as const).map((v, i) => (
                 <button
                   key={v}
                   type="button"
                   role="radio"
                   aria-checked={preview === (i === 1)}
+                  tabIndex={preview === (i === 1) ? 0 : -1}
                   onClick={() => setPreview(i === 1)}
                   className={`rounded-md px-2.5 py-1 transition ${preview === (i === 1) ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
                 >
