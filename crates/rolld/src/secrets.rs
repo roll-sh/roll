@@ -55,6 +55,14 @@ fn mark_roll_mcp(mut req: Request<Body>) -> Request<Body> {
     req
 }
 
+/// `caller` as another product asks roll secrets for a request of theirs (`Secrets::caller_of`):
+/// marked as a call through roll's MCP server when the request was one (`mcp`, from
+/// [`roll_auth::mcp::through_mcp_server`]), so it never uses a person's approved reveal, as
+/// secrets' own routes refuse it ([`from_roll_mcp`]).
+fn through_mcp(caller: roll_secrets::Caller, mcp: bool) -> roll_secrets::Caller {
+    if mcp { caller.through_mcp() } else { caller }
+}
+
 /// The router of every product's routes (no gate), set once rolld has built it; the same routes
 /// behind rolld's gate, for a call made as someone ([`Api::rotate_as`]); and a test's own wait for
 /// every rotation's product call, in place of [`ROTATE_PASSWORD_WAIT`] and
@@ -3427,7 +3435,7 @@ impl roll_mcp::gateway::SecretRefs for ForMcp {
     fn bind(&self, upstream: &str, project: &str, reference: &str, who: &roll_mcp::gateway::Who) -> Result<String, roll_access::Error> {
         use roll_access::Error as A;
         let resource = Self::resource(upstream);
-        let caller = self.0.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| A::Forbidden(e.to_string()))?;
+        let caller = through_mcp(self.0.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| A::Forbidden(e.to_string()))?, who.mcp);
         let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| match e {
             roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
             // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
@@ -3488,9 +3496,9 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let resource = Self::resource(holder);
         let (secrets, reference, who) = (self.0.clone(), reference.to_string(), who.clone());
         tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
+            let caller = through_mcp(secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?, who.mcp);
             let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| match e {
-                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_) | Error::LastingApprovalRequired(..)) => Refused::Forbidden(e.to_string()),
+                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_) | Error::LastingApprovalRequired(..) | Error::RevealApprovalRequired(_)) => Refused::Forbidden(e.to_string()),
                 e => Refused::Invalid(e.to_string()),
             })?;
             Ok(maker.to_string())
@@ -3524,7 +3532,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let resource = Self::resource(holder);
         let (secrets, who, to, value) = (self.0.clone(), who.clone(), to.clone(), search_control::secret_refs::Revealed::new(value.expose()));
         tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
+            let caller = through_mcp(secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?, who.mcp);
             let project = secrets.project_for(&resource, to.project.as_deref()).map_err(|e| Refused::Invalid(e.to_string()))?;
             // Checked with the password about to be set: a password or pattern rule judges it now.
             let batch = store_batch(&to, store_tags(&secrets, &project, &to, &caller), value.expose().to_string(), None);
@@ -3555,7 +3563,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         use search_control::secret_refs::Refused;
         let (secrets, who, to, target) = (self.0.clone(), who.clone(), to.clone(), target.clone());
         tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
+            let caller = through_mcp(secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?, who.mcp);
             let batch = store_batch(&to, store_tags(&secrets, &target.project, &to, &caller), value.expose().to_string(), Some(target.version));
             drop(value);
             secrets.batch(&target.project, &to.environment, batch, &caller).map_err(store_refusal)?;
@@ -3597,7 +3605,7 @@ fn store_batch(to: &search_control::secret_refs::StoreTo, tags: Option<Vec<Strin
 /// Never carries a value (roll secrets' errors don't).
 fn store_refusal(e: Error) -> search_control::secret_refs::Refused {
     match e {
-        Error::Forbidden(m) | Error::Unauthorized(m) => search_control::secret_refs::Refused::Forbidden(m),
+        Error::Forbidden(m) | Error::Unauthorized(m) | Error::RevealApprovalRequired(m) | Error::LastingApprovalRequired(m, _) => search_control::secret_refs::Refused::Forbidden(m),
         Error::Conflict(_, m) => search_control::secret_refs::Refused::Conflict(m),
         e => search_control::secret_refs::Refused::Invalid(e.to_string()),
     }
@@ -3915,16 +3923,18 @@ struct Asker {
     operator: bool,
     user: Option<roll_auth::SignedIn>,
     grant: Option<roll_auth::Grant>,
+    mcp: bool,
 }
 
 impl Asker {
     /// As roll secrets answers a request of theirs; one it wouldn't answer at all (a roll code
     /// owner token is no one to roll secrets) is refused.
     fn caller(&self, secrets: &Secrets) -> anyhow::Result<roll_secrets::Caller> {
-        secrets.caller_of(self.operator, self.user.as_ref(), self.grant.as_ref()).map_err(|e| match e {
+        let caller = secrets.caller_of(self.operator, self.user.as_ref(), self.grant.as_ref()).map_err(|e| match e {
             roll_secrets::Error::Unauthorized(_) => code_control::Refused("copying secrets into a sandbox needs a session, the operator token or a roll token (rlt_…) that may reveal them".into()).into(),
             e => anyhow::Error::from(e),
-        })
+        })?;
+        Ok(through_mcp(caller, self.mcp))
     }
 }
 
@@ -3968,6 +3978,7 @@ impl code_control::SecretEnv for ForCode {
                 Error::Unauthorized(_) => code_control::Error::Forbidden("a runner's secrets environments are chosen by someone roll secrets knows: a session, the operator token or a roll token (rlt_…) that may reveal them".into()),
                 e => for_code(e),
             })?;
+            let caller = through_mcp(caller, asker.mcp);
             let (slug, path) = environment.split_once(':').unwrap_or((&environment, "/"));
             secrets.register_reveal(&caller, &project, slug, path).map_err(|e| match e {
                 // Not seeing the project is not being allowed to reveal it.
@@ -3996,7 +4007,7 @@ impl code_control::SecretEnv for ForCode {
     }
 
     async fn for_owner(&self, owner: &str, project: &str, environment: &str, consumer: &str, who: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
-        let asker = Asker { operator: who.operator, user: who.user.cloned(), grant: who.grant.cloned() };
+        let asker = Asker { operator: who.operator, user: who.user.cloned(), grant: who.grant.cloned(), mcp: who.mcp };
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
         let prefix = format!("{owner}/");
         // One of the owner's repositories on its canvas, which the project may reach.
@@ -4136,7 +4147,7 @@ impl code_control::SecretEnv for ForCode {
         let secrets = self.secrets()?;
         let (repo, asker, prefer) = (repo.to_string(), asker.clone(), prefer.map(str::to_string));
         let t = tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?;
+            let caller = through_mcp(secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?, asker.mcp);
             secrets.found_target(&repo, prefer.as_deref(), &caller)
         })
         .await
@@ -4149,7 +4160,7 @@ impl code_control::SecretEnv for ForCode {
         let secrets = self.secrets()?;
         let (repo, asker) = (repo.to_string(), asker.clone());
         let s = tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?;
+            let caller = through_mcp(secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?, asker.mcp);
             secrets.store_found(&repo, c.environment.as_deref(), c.prefer.as_deref(), &c.path, &c.key, c.value.0, c.message, &caller)
         })
         .await
@@ -4222,6 +4233,7 @@ fn bind_for_code(secrets: &Secrets, resource: &roll_secrets::ResourceRef, refere
         Error::Unauthorized(_) => code_control::Error::Forbidden("a roll:// key is set by someone roll secrets knows: a session, the operator token or a roll token (rlt_…) that may reveal it".into()),
         e => for_code(e),
     })?;
+    let caller = through_mcp(caller, asker.mcp);
     let maker = secrets.bind_ref(resource, reference, &caller).map_err(|e| match e {
         roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) => code_control::Error::Forbidden(e.to_string()),
         roll_secrets::Refusal::Failed(e) => for_code(e),
@@ -4986,13 +4998,48 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sandbox_gets_an_environment_only_for_someone_who_may_reveal_it() {
         use code_control::SecretEnv;
-        use tower::ServiceExt;
         let dir = tempfile::tempdir().unwrap();
         let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
         let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
         let project = ws.create("", "shop", "", None).unwrap().id;
         ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Repo, "acme/api", 0.0, 0.0).unwrap();
-        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "secrets").unwrap();
+        let secrets = bare_secrets(dir.path(), ws.clone());
+        as_operator(&secrets, "PUT", &format!("/v1/secrets/projects/{project}/environments/development/secrets/DB_URL"), json!({ "value": "postgres://dev" })).await;
+        let code = super::ForCode::default();
+        code.set(secrets.clone(), ws);
+        let grant = |id: &str, on: &str| {
+            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
+            roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
+        };
+        let refused = |r: anyhow::Result<code_control::Revealed>| r.err().and_then(|e| e.downcast::<code_control::Refused>().ok()).map(|r| r.0);
+        // A token with code manage but no reveal here, and a code owner token (no one to roll
+        // secrets): refused, and nothing read.
+        let other = grant("tok_other", "prj_other");
+        let asker = code_control::Asker { operator: true, user: None, grant: Some(&other), mcp: false };
+        assert!(refused(code.for_owner("acme", "shop", "development", "sandbox:sbx_1", asker).await).is_some_and(|m| m.contains("may not reveal development")));
+        assert!(refused(code.for_owner("acme", "shop", "development", "sandbox:sbx_1", code_control::Asker::default()).await).is_some());
+        // A token that may reveal it, and the operator: the values, and who copied them.
+        let mine = grant("tok_mine", &project);
+        let got = code.for_owner("acme", "shop", "development", "sandbox:sbx_2", code_control::Asker { operator: true, user: None, grant: Some(&mine), mcp: false }).await.unwrap();
+        assert_eq!((got.by.as_str(), got.values), ("token:tok_mine", vec![("DB_URL".to_string(), "postgres://dev".to_string())]));
+        let got = code.for_owner("acme", "shop", "development", "sandbox:sbx_3", code_control::Asker { operator: true, user: None, grant: None, mcp: false }).await.unwrap();
+        assert_eq!(got.by, "operator");
+        // Never production as a project starts (protected, nobody set it so), not even the
+        // operator's copy, and not for a check naming it.
+        let protected = |e: Option<anyhow::Error>| e.is_some_and(|e| e.to_string().contains("production is protected"));
+        assert!(protected(code.for_owner("acme", "shop", "production", "sandbox:sbx_4", code_control::Asker { operator: true, user: None, grant: None, mcp: false }).await.err()));
+        assert!(protected(code.resolve(project.clone(), "production", "check:acme/api#deploy", None).await.err()));
+        let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &roll_secrets::Caller::operator()).unwrap();
+        // The read is the person's or token's own, for the sandbox.
+        let reads: Vec<(&str, &str)> = audit.iter().filter(|a| a.summary.contains("sandbox:")).map(|a| (a.actor.as_str(), a.summary.as_str())).collect();
+        assert!(reads.contains(&("token:tok_mine", "resolved 1 value for sandbox:sbx_2 for token:tok_mine")), "{reads:?}");
+        assert!(reads.contains(&("operator", "resolved 1 value for sandbox:sbx_3 for operator")), "{reads:?}");
+        assert!(!reads.iter().any(|(_, s)| s.contains("sbx_1")), "a refused copy read nothing: {reads:?}");
+    }
+
+    /// roll secrets with no outside services, on `ws`, in `dir`: people are signed-in admins.
+    fn bare_secrets(dir: &std::path::Path, ws: Arc<roll_workspace::Workspace>) -> Arc<roll_secrets::Secrets> {
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("secrets.db")), "secrets").unwrap();
         let opts = roll_secrets::Options {
             keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
             key_source: roll_secrets::KeySource::Env,
@@ -5013,44 +5060,99 @@ mod tests {
             workloads: None,
             gateways: None,
         };
-        let secrets = Arc::new(roll_secrets::Secrets::new(db, ws.clone(), opts).unwrap());
-        let mut set = axum::http::Request::put(format!("/v1/secrets/projects/{project}/environments/development/secrets/DB_URL"))
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(json!({ "value": "postgres://dev" }).to_string()))
-            .unwrap();
-        set.extensions_mut().insert(roll_auth::Operator);
-        let r = roll_secrets::router(secrets.clone()).oneshot(set).await.unwrap();
-        assert!(r.status().is_success(), "{}", r.status());
-        let code = super::ForCode::default();
-        code.set(secrets.clone(), ws);
-        let grant = |id: &str, on: &str| {
-            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
-            roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
+        Arc::new(roll_secrets::Secrets::new(db, ws, opts).unwrap())
+    }
+
+    /// A request of the operator's to roll secrets' own routes, which must succeed.
+    async fn as_operator(secrets: &Arc<roll_secrets::Secrets>, method: &str, path: &str, body: Json) {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        req.extensions_mut().insert(roll_auth::Operator);
+        let r = roll_secrets::router(secrets.clone()).oneshot(req).await.unwrap();
+        assert!(r.status().is_success(), "{method} {path}: {}", r.status());
+    }
+
+    /// A call through roll's MCP server into roll code or roll search
+    /// (`roll_auth::mcp::through_mcp_server`: roll-mcp's `McpCall`, or the gate's `AgentCall` on the
+    /// node a forward reaches) never uses a person's approved reveal, as secrets' own routes don't
+    /// (docs/secrets.md, "Approved reveals"). Where production asks for approved reveals, an admin's
+    /// look approval isn't spent by her agent enabling a runner's production secrets, nor her
+    /// lasting approval by its binding a search repository's reference to production: both are
+    /// refused, the approvals stay unspent, and her own calls then use them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_through_roll_mcp_never_spends_a_persons_approval_in_code_or_search() {
+        use code_control::SecretEnv;
+        use search_control::secret_refs::ResourceSecrets;
+        let dir = tempfile::tempdir().unwrap();
+        let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+        let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+        let project = ws.create("", "shop", "", None).unwrap().id;
+        ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Repo, "acme/api", 0.0, 0.0).unwrap();
+        ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Search, "srch_logs", 0.0, 0.0).unwrap();
+        let secrets = bare_secrets(dir.path(), ws.clone());
+        let production = format!("/v1/secrets/projects/{project}/environments/production");
+        as_operator(&secrets, "PUT", &format!("{production}/secrets/DB_URL"), json!({ "value": "fake-production-url" })).await;
+        as_operator(&secrets, "PUT", &format!("{production}/policy"), json!({ "protected": true, "approvals": 0, "reveal_approval": true })).await;
+        let person = |id: &str| roll_auth::SignedIn { user: id.into(), handle: id.into(), admin: true, code_owner: None, fresh_until: 0, session: format!("ses_{id}") };
+        let (ada, bob) = (person("usr_ada"), person("usr_bob"));
+        let caller = |u: &roll_auth::SignedIn| secrets.caller_of(false, Some(u), None).unwrap();
+        // Ada asks (`look` or `lasting`), Bob approves: the request's id.
+        let approved = |asked: Json| {
+            let (secrets, project, ada, bob) = (secrets.clone(), project.clone(), caller(&ada), caller(&bob));
+            let new: roll_secrets::reveal_requests::NewRevealRequest = serde_json::from_value(asked).unwrap();
+            let r = secrets.open_reveal_request(&project, "production", new, &ada).unwrap();
+            let decided = secrets.decide_reveal_request(&project, "production", &r.id, true, serde_json::from_value(json!({})).unwrap(), &bob).unwrap();
+            assert_eq!(decided.state, "approved");
+            r.id
         };
-        let refused = |r: anyhow::Result<code_control::Revealed>| r.err().and_then(|e| e.downcast::<code_control::Refused>().ok()).map(|r| r.0);
-        // A token with code manage but no reveal here, and a code owner token (no one to roll
-        // secrets): refused, and nothing read.
-        let other = grant("tok_other", "prj_other");
-        let asker = code_control::Asker { operator: true, user: None, grant: Some(&other) };
-        assert!(refused(code.for_owner("acme", "shop", "development", "sandbox:sbx_1", asker).await).is_some_and(|m| m.contains("may not reveal development")));
-        assert!(refused(code.for_owner("acme", "shop", "development", "sandbox:sbx_1", code_control::Asker::default()).await).is_some());
-        // A token that may reveal it, and the operator: the values, and who copied them.
-        let mine = grant("tok_mine", &project);
-        let got = code.for_owner("acme", "shop", "development", "sandbox:sbx_2", code_control::Asker { operator: true, user: None, grant: Some(&mine) }).await.unwrap();
-        assert_eq!((got.by.as_str(), got.values), ("token:tok_mine", vec![("DB_URL".to_string(), "postgres://dev".to_string())]));
-        let got = code.for_owner("acme", "shop", "development", "sandbox:sbx_3", code_control::Asker { operator: true, user: None, grant: None }).await.unwrap();
-        assert_eq!(got.by, "operator");
-        // Never production as a project starts (protected, nobody set it so), not even the
-        // operator's copy, and not for a check naming it.
-        let protected = |e: Option<anyhow::Error>| e.is_some_and(|e| e.to_string().contains("production is protected"));
-        assert!(protected(code.for_owner("acme", "shop", "production", "sandbox:sbx_4", code_control::Asker { operator: true, user: None, grant: None }).await.err()));
-        assert!(protected(code.resolve(project.clone(), "production", "check:acme/api#deploy", None).await.err()));
-        let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &roll_secrets::Caller::operator()).unwrap();
-        // The read is the person's or token's own, for the sandbox.
-        let reads: Vec<(&str, &str)> = audit.iter().filter(|a| a.summary.contains("sandbox:")).map(|a| (a.actor.as_str(), a.summary.as_str())).collect();
-        assert!(reads.contains(&("token:tok_mine", "resolved 1 value for sandbox:sbx_2 for token:tok_mine")), "{reads:?}");
-        assert!(reads.contains(&("operator", "resolved 1 value for sandbox:sbx_3 for operator")), "{reads:?}");
-        assert!(!reads.iter().any(|(_, s)| s.contains("sbx_1")), "a refused copy read nothing: {reads:?}");
+        let state = |id: &str| secrets.reveal_request(&project, "production", id, &caller(&ada)).unwrap().state;
+        // Ada's own request, and her agent's: roll MCP's call on her session.
+        let mut hers = axum::http::Extensions::new();
+        hers.insert(ada.clone());
+        let mut agents = hers.clone();
+        agents.insert(roll_auth::mcp::McpCall { tool: "code_enable_runner".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+        // A forward's: the owner's gate marks an agent's call it decided, and no `McpCall` crosses.
+        let mut forwarded = hers.clone();
+        forwarded.insert(roll_auth::AgentCall);
+        let no_spend = |e: &str| assert!(e.contains("never uses one") && !e.contains("fake-production-url"), "{e}");
+
+        // roll code: enabling a runner's production secrets reveals production as whoever asks.
+        let code = super::ForCode::default();
+        code.set(secrets.clone(), ws.clone());
+        let look = approved(json!({ "reason": "the runner deploys production" }));
+        for ext in [&agents, &forwarded] {
+            let asker = code_control::SecretsAsker::of(ext);
+            assert!(asker.mcp);
+            match code.enable_for_runner("acme/api", "production", &asker).await {
+                Err(code_control::Error::Forbidden(e)) => no_spend(&e),
+                other => panic!("an agent's call spent or skipped her approval: {:?}", other.map_err(|e| e.to_string())),
+            }
+            assert_eq!(state(&look), "approved", "unspent");
+        }
+        let asker = code_control::SecretsAsker::of(&hers);
+        assert!(!asker.mcp);
+        assert_eq!(code.enable_for_runner("acme/api", "production", &asker).await.map_err(|e| e.to_string()).unwrap(), "usr_ada");
+        assert_eq!(state(&look), "used");
+
+        // roll search: a snapshot repository's reference to production is lasting access, bound to
+        // whoever writes it.
+        let search = super::ForSearch(secrets.clone());
+        let holder = search_control::secret_refs::Holder { id: "srch_logs".into(), copy: false, maker: String::new() };
+        let reference = "roll://production/DB_URL";
+        let lasting = match secrets.bind_ref(&roll_secrets::ResourceRef::new(roll_workspace::Kind::Search, "srch_logs"), reference, &caller(&ada)) {
+            Err(roll_secrets::Refusal::Failed(roll_secrets::Error::LastingApprovalRequired(_, l))) => serde_json::to_value(&*l).unwrap(),
+            other => panic!("binding production waits on a lasting approval: {:?}", other.map(|m| m.to_string())),
+        };
+        let kept = approved(json!({ "kind": "lasting", "lasting": lasting, "reason": "the logs cluster's snapshots" }));
+        for ext in [&agents, &forwarded] {
+            match search.may_write(&search_control::secret_refs::Who::of(ext), &holder, reference).await {
+                Err(search_control::secret_refs::Refused::Forbidden(e)) => no_spend(&e),
+                other => panic!("an agent's call spent or skipped her approval: {other:?}"),
+            }
+            assert_eq!(state(&kept), "approved", "unspent");
+        }
+        assert_eq!(search.may_write(&search_control::secret_refs::Who::of(&hers), &holder, reference).await.unwrap(), "usr_ada");
+        assert_eq!(state(&kept), "used");
     }
 
     /// An instance's token from roll's issuer goes only to a service its project stands for, in an
