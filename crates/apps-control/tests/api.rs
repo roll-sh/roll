@@ -244,7 +244,7 @@ impl apps_control::integrations::Resources for FakeResources {
         if sql.contains("FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace") || sql.contains("FROM pg_catalog.pg_attribute") {
             PG_CATALOG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
             let (columns, rows) = match sql.contains("pg_attribute") {
-                true => (vec!["attname".into()], vec![cells(&[Some("id")]), cells(&[Some("total")]), cells(&[Some("it's \"x\"")])]),
+                true => (vec!["attname".into(), "case".into()], vec![cells(&[Some("id"), Some("t")]), cells(&[Some("total"), Some("f")]), cells(&[Some("it's \"x\""), Some("f")])]),
                 false => (vec!["nspname".into(), "relname".into(), "case".into(), "reltuples".into()], vec![cells(&[Some("public"), Some("users"), Some("table"), Some("3")]), cells(&[Some("sales"), Some("orders"), Some("view"), None])]),
             };
             return Ok(apps_control::integrations::PgRows { columns, rows, cut: false });
@@ -3533,7 +3533,7 @@ async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let field = col.replace('"', "&quot;");
-    let xml = format!("<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"name\">id</field>\n  </row>\n  <row>\n\t<field name=\"name\">{field}</field>\n  </row>\n</resultset>\n");
+    let xml = format!("<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"name\">id</field>\n\t<field name=\"pk\">1</field>\n  </row>\n  <row>\n\t<field name=\"name\">{field}</field>\n  </row>\n</resultset>\n");
     *w.fake.exec_answers.lock() = vec![("mysql -uroll_read".to_string(), ok(&xml))];
     let base = format!("/v1/apps/services/{id}/environments/production/template/query");
     let mut b = browse("users");
@@ -3541,7 +3541,7 @@ async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
     let (st, a) = call(&w.api, "POST", &base, Some(json!({ "browse": b, "limit": 2 }))).await;
     assert_eq!((st, &a["cut"]), (StatusCode::OK, &json!(null)), "{a}");
     let quoted = "`we``ird\"col'\\0134%_`";
-    assert_eq!(sent(&w), format!("SELECT * FROM `app`.`users` WHERE {quoted} = _utf8mb4 X'{}' AND `id` IS NOT NULL ORDER BY {quoted} DESC LIMIT 3 OFFSET 2\\0012", hex(value)));
+    assert_eq!(sent(&w), format!("SELECT * FROM `app`.`users` WHERE {quoted} = _utf8mb4 X'{}' AND `id` IS NOT NULL ORDER BY {quoted} DESC, `id` LIMIT 3 OFFSET 2\\0012", hex(value)));
     let (st, e) = call(&w.api, "POST", &base, Some(json!({ "browse": { "table": "users", "sort": [{ "column": "nope" }] } }))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "a column the table hasn't: {e}");
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
@@ -3560,7 +3560,7 @@ async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
     let (st, a) = call(&w.api, "POST", &format!("/v1/apps/services/{mid}/environments/production/template/query"), Some(json!({ "browse": browse("users") }))).await;
     assert_eq!((st, &a["rows"]), (StatusCode::OK, &json!([[1]])), "{a}");
     let q: Value = serde_json::from_str(&sent(&w)).unwrap();
-    assert_eq!(q, json!({ "find": "users", "limit": 101, "skip": 2, "sort": [[col, -1]], "filter": { "$and": [{ col: { "$in": [value] } }, { "id": { "$ne": null } }] } }));
+    assert_eq!(q, json!({ "find": "users", "limit": 101, "skip": 2, "sort": [[col, -1], ["_id", 1]], "filter": { "$and": [{ col: { "$in": [value] } }, { "id": { "$ne": null } }] } }));
     // A linked Postgres: read as the person, names double-quoted, the value dollar-quoted with a
     // tag it doesn't hold; not in their history.
     let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "api", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "links": [{"kind": "postgres", "ref": "main"}] }))).await;
@@ -3578,7 +3578,7 @@ async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
     let ask = json!({ "source": "pg:main", "browse": { "table": "users", "schema": "sales", "sort": [{ "column": pcol }], "filters": [{ "column": "total", "op": "contains", "value": value }], "offset": 100 } });
     let (st, a) = as_ada("POST", format!("{env}/query"), Some(ask)).await;
     assert_eq!((st, &a["template"]), (StatusCode::OK, &json!("postgres")), "{a}");
-    let read = format!("usr_ada main SELECT * FROM \"sales\".\"users\" WHERE pg_catalog.strpos(\"total\"::pg_catalog.text, $v1${value}$v1$) OPERATOR(pg_catalog.>) 0 ORDER BY \"it's \"\"x\"\"\" LIMIT 101 OFFSET 100");
+    let read = format!("usr_ada main SELECT * FROM \"sales\".\"users\" WHERE pg_catalog.strpos(\"total\"::pg_catalog.text, $v1${value}$v1$) OPERATOR(pg_catalog.>) 0 ORDER BY \"it's \"\"x\"\"\", \"id\" LIMIT 101 OFFSET 100");
     assert!(PG_READS.lock().contains(&read), "{read}");
     assert_eq!(as_ada("GET", format!("{env}/history?source=pg:main"), None).await.1, json!([]), "a browse is no one's history");
 }
@@ -6673,8 +6673,9 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "INSIDE_URL"}))).await;
     assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("private address"), "{st} {e}");
     assert!(!e.to_string().contains("10.0.0.5") && !e.to_string().contains("s3cr3t"), "{e}");
-    // A roll database of another project, asked by a token that can't read it.
-    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
+    // A roll database of another project, asked by a token that can't read it (that may reveal
+    // production's values: a copy into it asks so first, review 33).
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow", "reveal": "allow"}}])).unwrap();
     let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false };
     let mut req = Request::post(&copy).header("content-type", "application/json").body(Body::from(json!({"from_var": "ORDERS_URL"}).to_string())).unwrap();
     req.extensions_mut().insert(grant);
@@ -6683,8 +6684,8 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     let said = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(said.contains("another project") && !said.contains("s3cr3t"), "{said}");
     // A person's token that may, within a session that may not: both are asked.
-    let all: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "*", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
-    let session = roll_auth::Grant { id: "usr_u".into(), name: "u".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap()), user: Some("usr_u".into()), ask_otherwise: false, consented: false };
+    let all: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "*", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow", "reveal": "allow"}}])).unwrap();
+    let session = roll_auth::Grant { id: "usr_u".into(), name: "u".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow", "reveal": "allow"}}])).unwrap()), user: Some("usr_u".into()), ask_otherwise: false, consented: false };
     let mut req = Request::post(&copy).header("content-type", "application/json").body(Body::from(json!({"from_var": "ORDERS_URL"}).to_string())).unwrap();
     req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "mine".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(all), user: Some("usr_u".into()), ask_otherwise: false, consented: false });
     req.extensions_mut().insert(roll_auth::SessionGrant(session));
