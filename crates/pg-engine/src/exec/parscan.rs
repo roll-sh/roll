@@ -4117,11 +4117,16 @@ fn run_rows_in<'d, const C: bool>(
                         }
                     }
                     // (Computed values over a row of a column block the batch filter passed: the row
-                    // decoded from the block, the values made below. A parallel scan's decode
-                    // leaves no column late, so every column a value reads is there.)
+                    // decoded from the block, every column it needs (no column late: a scan with
+                    // computed values decodes none so, `late` None in `start_parallel`), the values
+                    // made below over the row alone; its bytes are empty, which nothing here reads:
+                    // `with_extra` reads them only for `need_raw`, the top's key only for `topk`,
+                    // both out of `cols_passed_fit`. A `Pre` turned off passes no row, so none
+                    // comes this way then.)
                     _ if C && let Some((blk, row)) = colrow.take() => {
+                        debug_assert!(d.need_raw.is_none() && d.raw.is_empty() && d.topk.is_none(), "a passed row of a column block read from its bytes");
                         let mut r = Vec::new();
-                        match d.row_cols(key, &blk, row, &mut r, &mut cbuf, d.late.as_deref()) {
+                        match d.row_cols(key, &blk, row, &mut r, &mut cbuf, None) {
                             Ok(()) => {
                                 PASSED_COL_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 (r, true)
