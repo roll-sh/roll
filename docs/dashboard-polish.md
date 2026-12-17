@@ -2977,12 +2977,21 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   up by changeset or by name (`Store::refs_matching`, chunked `IN` lists), instead of reading
   every ref and filtering (a repo with tens of thousands of tags paid for each history page).
 
+## Pull request list filters (#TAG)
+
+- `GET …/changes` takes `author`, `label`, `review_requested` and `draft` (any case; `@me` is the
+  caller, a bot's token as its bot); `list_changes` passes them through.
+- The list's search box reads GitHub's qualifiers (`author:ana label:"needs review"
+  review-requested:@me is:draft`, `-is:draft`; `lib/change-query.ts`); words left search titles.
+  "Review requested" and "Yours" sit beside it for someone signed in. A search naming `@me`
+  loads in the browser as the viewer (the server reads public repos anonymously).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
-   - Pull request list: author, label, reviewer ("review requested from me"), draft filters and sort.
+   - Pull request list: sort (recently updated, most commented); the filters are done.
    - Issue list: label filter (the API takes it), assignee and author filters, sort.
    - Images in comments (paste, drop, pick): attachment storage.
    - Email for notifications, with preferences.

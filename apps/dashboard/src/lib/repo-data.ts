@@ -14,6 +14,7 @@ import { ROLL_API } from "./roll-api";
 import { createReleasesApi, type ReleasesApi } from "./releases-api";
 import * as read from "./repo-read";
 import { hintIn } from "./signed-in-hint";
+import { namesViewer } from "./change-query";
 
 /** Whether this browser reads as someone (a session, or a saved token). Never on the server. */
 export function asSomeone(): boolean {
@@ -138,7 +139,8 @@ export async function changeset(repo: Repo, id: string) {
 }
 
 export async function changes(repo: Repo, tab: read.ChangeTab, page: { before?: number; q?: string } = {}) {
-  if (inBrowser(repo)) return read.readChanges(viewerCode(), repo.full_name, tab, page);
+  // `@me` is the viewer: only their own session can say who that is (the route loads it here).
+  if (inBrowser(repo) || (asSomeone() && namesViewer(page.q))) return read.readChanges(viewerCode(), repo.full_name, tab, page);
   const { loadChanges } = await import("./repo-server");
   return loadChanges({ data: { repo: repo.full_name, tab, ...page } });
 }
