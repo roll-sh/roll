@@ -1776,7 +1776,7 @@ fn families_in_source() -> (std::collections::BTreeMap<String, String>, Vec<Stri
     let answers = Regex::new(r"fn family\(&?self\)\s*->\s*&'static str\s*\{").unwrap();
     let literal = Regex::new(r#""([^"]+)""#).unwrap();
     let shaped = Regex::new(r"^[a-z0-9_]+(\.[a-z0-9_]+)*$").unwrap();
-    let files: Vec<(String, String)> = sources().into_iter().map(|(p, t)| (p.split("/src/").last().unwrap_or_default().to_string(), t.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default().to_string())).collect();
+    let files: Vec<(String, String)> = sources().into_iter().map(|(p, t)| (p.split("/src/").last().unwrap_or_default().to_string(), t.split("\n#[cfg(test)]\nmod tests {").next().unwrap_or_default().to_string())).collect();
     let defined = files.iter().map(|(_, t)| constant.captures_iter(t).map(|c| (c[1].to_string(), c.get(2).or(c.get(3)).map_or("", |m| m.as_str()).trim().to_string())).collect()).collect();
     let scan = Scan { files, defined };
     let (mut found, mut lost) = (Vec::new(), Vec::new());
