@@ -99,7 +99,7 @@ pub(crate) fn plan(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Option
     Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
 }
 
-fn plan_on(c: &code_sql::Conn<'_>, owner_id: &str) -> code_sql::Result<Option<GatewayPlan>> {
+pub(super) fn plan_on(c: &code_sql::Conn<'_>, owner_id: &str) -> code_sql::Result<Option<GatewayPlan>> {
     let json: Option<String> = c.query_row("SELECT json FROM agent_gateway_plans WHERE owner_id = ?", [owner_id], |r| r.get(0)).optional()?;
     Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
 }
@@ -196,6 +196,7 @@ pub(super) async fn delete_plan(State(code): State<Arc<Code>>, caller: Caller, P
         // Its address and keys go with it: a gateway set up again gets new ones.
         c.execute("DELETE FROM agent_gateway_slugs WHERE owner_id = ?", [&o.id])?;
         c.execute("DELETE FROM agent_gateway_keys WHERE owner_id = ?", [&o.id])?;
+        c.execute("DELETE FROM agent_gateway_links WHERE owner_id = ?", [&o.id])?;
         retire_on(c, &o.id, &old.host.0)?;
         Ok(())
     })?;
@@ -572,23 +573,24 @@ pub(crate) fn pending_revocations(db: &code_sql::Db, owner_id: &str) -> code_sql
 /// the public address, and aren't found when they leak).
 /// A place held for it (`hold`) is given back in the same write.
 pub(crate) fn remember_key(code: &Code, owner_id: &str, issued: &agent_proto::IssuedClient, public: bool, by: Option<&str>, hold: Option<&str>) -> Result<bool> {
-    let Some(hash) = issued.key_hash.as_deref().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
-        if let Some(h) = hold {
-            super::gateway_people::release(code, h);
-        }
-        return Ok(false);
-    };
-    code.db.sql().write(|c| -> Result<()> {
+    code.db.sql().write(|c| {
         if let Some(h) = hold {
             super::gateway_people::release_on(c, h)?;
         }
-        c.execute(
-            "INSERT INTO agent_gateway_keys (key_hash, owner_id, client_id, name, public, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key_hash) DO NOTHING",
-            params![hash.to_ascii_lowercase(), owner_id, issued.client.id, issued.client.name, i64::from(public), now() as i64, by],
-        )?;
-        Ok(())
-    })?;
-    Ok(true)
+        remember_on(c, owner_id, issued, public, by)
+    })
+}
+
+/// A guest link is spent in the same write that makes its key usable.
+pub(super) fn remember_on(c: &code_sql::Conn<'_>, owner_id: &str, issued: &agent_proto::IssuedClient, public: bool, by: Option<&str>) -> Result<bool> {
+    let Some(hash) = issued.key_hash.as_deref().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
+        return Ok(false);
+    };
+    let inserted = c.execute(
+        "INSERT INTO agent_gateway_keys (key_hash, owner_id, client_id, name, public, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key_hash) DO NOTHING",
+        params![hash.to_ascii_lowercase(), owner_id, issued.client.id, issued.client.name, i64::from(public), now() as i64, by],
+    )?;
+    Ok(inserted == 1)
 }
 
 /// The owner's slug, made the first time (`<owner>-<4 random characters>`, until one is free).
@@ -646,6 +648,16 @@ fn random_label(n: usize) -> String {
     out
 }
 
+/// A manager can also turn on the public address in the same write as creating a guest link.
+pub(super) fn set_public_on(c: &code_sql::Conn<'_>, owner: &crate::model::Owner, plan: &mut GatewayPlan, on: bool) -> Result<()> {
+    ensure_slug_on(c, owner, plan)?;
+    if let Some(public) = &mut plan.public {
+        public.on = on;
+    }
+    plan.updated_at = now();
+    save_on(c, &owner.id, plan)
+}
+
 /// `PUT …/gateway/public GatewayPublicSet` → the plan: the public address on (made the first time)
 /// or off (every request through it refused at once, keys kept).
 pub(super) async fn set_public(State(code): State<Arc<Code>>, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<GatewayPlan>> {
@@ -656,18 +668,21 @@ pub(super) async fn set_public(State(code): State<Arc<Code>>, caller: Caller, Pa
     }
     let saved = code.db.sql().write(|c| -> Result<GatewayPlan> {
         let Some(mut p) = plan_on(c, &o.id)? else { return Err(no_plan()) };
-        ensure_slug_on(c, &o, &mut p)?;
-        if let Some(public) = &mut p.public {
-            public.on = want.on;
-        }
-        p.updated_at = now();
-        save_on(c, &o.id, &p)?;
+        set_public_on(c, &o, &mut p, want.on)?;
         Ok(p)
     })?;
     if !want.on {
         code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Gateway, Some(super::tunnel::LOCAL), "the gateway's public address was turned off");
     }
     Ok(Json(with_url(&code, saved)))
+}
+
+pub(super) fn key_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > gateway_limits::NAME || name.chars().any(char::is_control) {
+        return Err(Error::Invalid(format!("a key's name is one line of 1 to {} bytes", gateway_limits::NAME)));
+    }
+    Ok(name.to_string())
 }
 
 /// `POST …/gateway/keys GatewayKeyNew` → [`GatewayKeyMade`]: a key for the public address, for a
@@ -680,10 +695,7 @@ pub(super) async fn new_key(State(code): State<Arc<Code>>, caller: Caller, Path(
     let (o, person) = super::gateway_me::person(&code, &caller, &owner)?;
     let want: GatewayKeyNew = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid key: {e}")))?;
     super::api::check_seal_key(&want.seal_key)?;
-    let name = want.name.trim().to_string();
-    if name.is_empty() || name.len() > gateway_limits::NAME || name.chars().any(char::is_control) {
-        return Err(Error::Invalid(format!("a key's name is one line of 1 to {} bytes", gateway_limits::NAME)));
-    }
+    let name = key_name(&want.name)?;
     let asked = want.limits.check().map_err(Error::Invalid)?;
     if !person.manages && !asked.is_none() {
         return Err(Error::Forbidden(format!("only {}'s admins set limits: your keys take the members' limits", o.name)));
@@ -760,6 +772,7 @@ pub(super) async fn revoke_key(State(code): State<Arc<Code>>, caller: Caller, Pa
             "UPDATE agent_gateway_keys SET revoked_at = coalesce(revoked_at, ?), revoke_pending = 1 WHERE owner_id = ? AND client_id = ?",
             params![now() as i64, o.id, client],
         )?;
+        c.execute("DELETE FROM agent_gateway_links WHERE owner_id = ? AND client_id = ?", params![o.id, client])?;
         Ok(())
     })?;
     if let Some(host) = store::machine(db, &p.host.0)?.filter(|h| h.owner_id == o.id && !h.revoked) {
@@ -789,6 +802,7 @@ impl Code {
                 .optional()?;
             let Some((owner_id, client, name, public)) = row else { return Ok(None) };
             c.execute("UPDATE agent_gateway_keys SET revoked_at = ?, revoke_pending = 1 WHERE key_hash = ?", params![now() as i64, hash])?;
+            c.execute("DELETE FROM agent_gateway_links WHERE owner_id = ? AND client_id = ?", params![owner_id, client])?;
             Ok(Some((owner_id, client, name, public != 0)))
         });
         let (owner_id, client, name, public) = match found {

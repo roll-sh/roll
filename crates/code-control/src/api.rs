@@ -639,20 +639,14 @@ async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String,
     if at.as_ref().is_some_and(|a| a.len() > 200) {
         return Err(Error::Invalid("at names 200 changesets at most".into()));
     }
-    let within: Option<std::collections::HashSet<String>> = q.within.as_deref().map(|w| {
-        let segs: Vec<&str> = w.split('/').filter(|s| !s.is_empty()).take(256).collect();
-        (1..=segs.len()).flat_map(|k| {
-            let p = segs[..k].join("/");
-            [format!("refs/tags/{p}"), p]
-        }).collect()
-    });
-    let mut all = code.refs_view(&r)?;
-    if let Some(at) = at {
-        all.retain(|v| v["changeset"].as_str().is_some_and(|c| at.contains(c)));
+    // A page's marks or a pasted address's branch: looked up, never every ref read.
+    if at.is_some() || q.within.is_some() {
+        let at: Vec<&str> = at.map(|a| a.into_iter().collect()).unwrap_or_default();
+        let mut found = code.refs_view_matching(&r, &at, q.within.as_deref())?;
+        found.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        return Ok(Json(found));
     }
-    if let Some(within) = within {
-        all.retain(|v| v["name"].as_str().is_some_and(|n| within.contains(n)));
-    }
+    let all = code.refs_view(&r)?;
     Ok(Json(all))
 }
 

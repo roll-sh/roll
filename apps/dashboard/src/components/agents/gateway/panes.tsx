@@ -24,8 +24,8 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
 /** `gateway.usage` for `[from, to)`, again whenever those change (and while the host is connected). */
-export function useUsage(view: GatewayView, from: number, to: number, by: UsageBy, bucket: UsageBucket): { report: UsageReport | null; problem: string | null } {
-  const { gw, live } = view;
+export function useUsage(view: GatewayView | null, from: number, to: number, by: UsageBy, bucket: UsageBucket): { report: UsageReport | null; problem: string | null } {
+  const { gw, live } = view ?? {};
   const [report, setReport] = useState<UsageReport | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   useEffect(() => {

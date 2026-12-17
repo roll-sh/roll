@@ -388,6 +388,11 @@ pub struct ChangeInfo {
     pub title: String,
     /// The git branch it was pushed as.
     pub branch: Option<String>,
+    /// The branch its host's merge request is into, when that isn't its repo's default branch
+    /// (roll code's `base_branch`: a stack's lower branch, a release branch). Its preview compares
+    /// with that branch's preview when the project has one (docs/previews.md, "Pull requests into
+    /// another branch").
+    pub base_branch: Option<String>,
     pub head: String,
     pub open: bool,
     /// In roll code's merge queue, waiting to land (`queued`).
@@ -810,6 +815,12 @@ pub trait Source: Send + Sync {
     }
     /// Where `head` of `repo` left the default branch (`None`: not known).
     async fn merge_base(&self, _repo: &str, _head: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// Where `head` of `repo` left `branch` (`None`: not known, the branch's no longer there): a
+    /// change into another branch than the default one is compared with that branch's preview
+    /// where it left it.
+    async fn merge_base_on(&self, _repo: &str, _head: &str, _branch: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
     /// `repo`'s default branch (`None`: not known).
