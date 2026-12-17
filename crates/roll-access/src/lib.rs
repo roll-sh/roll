@@ -51,6 +51,7 @@ pub mod store;
 pub mod sponsors;
 pub mod spool;
 pub mod tighten;
+pub mod turns;
 pub mod recordings;
 pub mod reseal;
 pub mod upstreams;
@@ -846,6 +847,8 @@ pub struct Access {
     /// made or changed from a session only while it's fresh ([`Access::needs_step_up`], which also
     /// asks it of any rule that reveals or administers). Read on every check, never cached.
     pub step_up_reach: std::sync::OnceLock<StepUpReach>,
+    /// Who hears what happens to grants: roll code, for bots' turns' grants ([`turns::GrantEvents`]).
+    pub(crate) grant_events: std::sync::OnceLock<Arc<dyn turns::GrantEvents>>,
 }
 
 /// [`Access::lifetime_cap`].
@@ -873,7 +876,7 @@ impl Access {
         let store = Store::with_audit_key(db, config.audit_key.clone())?;
         // Every node says which key it seals with, rotating or not.
         let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
-        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default() }))
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -1771,6 +1774,10 @@ impl Access {
     /// ten minutes per person. A link, never a button: deciding stays in a signed-in session.
     /// Elevations mail their own approvers, and a client's change its own person.
     pub fn announce(self: &Arc<Self>, a: &store::Approval, user: Option<&str>) {
+        // A bot's turn's ask is a card in its chat too (docs/code/bots.md §5.14).
+        if a.state == "pending" && a.method != client_change::CLIENT_CHANGED && a.method != store::ELEVATE {
+            self.told_asked(a);
+        }
         if a.method != client_change::CLIENT_CHANGED && a.method != store::ELEVATE {
             self.mail_deciders(a, user);
         }
@@ -1952,7 +1959,11 @@ impl Access {
     /// `factor`: the fresh second factor `by` proved for this approval, when it takes one (the
     /// caller checked it, bound to this approval); without one such an approval isn't approved.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
-        counted_again(|| self.decide_once(id, approve, by, reason, factor))
+        counted_again(|| self.decide_once(id, approve, by, reason, factor)).inspect(|a| {
+            if a.state != "pending" {
+                self.told_decided(a);
+            }
+        })
     }
 
     fn decide_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
@@ -2599,7 +2610,8 @@ impl Access {
         })
         .await;
         match r {
-            Ok(Ok(())) => {}
+            // A bot's turn's roll code token is marked the same (docs/code/bots.md §5.14).
+            Ok(Ok(())) => self.told_marked(grant_id, m == "untrusted", what),
             Ok(Err(e)) => tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark"),
             Err(e) => tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark"),
         }

@@ -635,6 +635,8 @@ impl Code {
     /// requests, and the bot's record with their `chat` summary. The owner's stream gets the
     /// bot's record without `chat` (each reader's own; absent means keep yours).
     pub(crate) fn push_bot_session(&self, session: &str) {
+        // Marks handed to running turns' tokens reach their grants on roll's platform (§5.14).
+        super::platform::flush_marks(self);
         let Ok(Some((owner, v))) = super::api::session_value(self, session) else { return };
         let bot = v["bot"].as_str().and_then(|b| bot_by_id(self.db.sql(), b).ok().flatten());
         let person = (v["subject"]["kind"] == "chat").then(|| self.db.sql().query_row("SELECT subject_id FROM bot_sessions WHERE id = ?", [session], |r| r.get::<_, String>(0)).ok()).flatten();
@@ -762,6 +764,8 @@ impl Code {
             )?;
             Ok(Some((kept, promised, moved)))
         })?;
+        // Its grant on roll's platform ends with it (§5.14).
+        super::platform::end(self, &t.id);
         if let Some((kept, mut promised, moved)) = done {
             emit_comments(self, &mut promised, kept);
             super::exchanges::after(self, moved);
@@ -1249,8 +1253,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
     // setting, read now. A turn with no checkout starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
+    // roll's platform for the turn (docs/code/bots.md §5.14), decided before its prompt says so.
+    let platform = super::platform::plan(code, &bot, &t.principal, rights.planning_only(), repo.as_ref()).map_err(retry)?;
     let ask = super::prompt::Ask {
         agents,
+        platform: platform.as_ref(),
         rights: &rights,
         bot: &bot,
         chat_with: chat_with.as_deref(),
@@ -1288,7 +1295,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // `untrusted` when the turn is, `private` for teammates' replies (transcripts, as
     // `teammate_replies` answers them), what the requests that started it handed it, and the
     // marks of the turns it goes on from. A summoned bot that reads a private repo is held then.
-    let token = code.mint_turn_token(&t.id, now() + TURN_MAX.as_secs() as i64 + TURN_TOKEN_GRACE_S).map_err(retry)?;
+    let token_until = now() + TURN_MAX.as_secs() as i64 + TURN_TOKEN_GRACE_S;
+    let token = code.mint_turn_token(&t.id, token_until).map_err(retry)?;
     let untrusted = match held {
         Some(what) => Some(format!("the turn's prompt: {what}")),
         None => {
@@ -1298,6 +1306,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     let replies = (t.origin == super::exchanges::REPLIES_ORIGIN).then_some("the turn's prompt: teammates' replies");
     crate::mcp_flow::start_turn(code, &token, &t.id, &s.id, untrusted.as_deref(), replies, inherits).map_err(retry)?;
+    // Its grant on roll's platform, with the token's marks (§5.14). Never a child's (§5.13).
+    let more_mcp: Vec<BotMcp> = match &platform {
+        Some(p) => super::platform::start(code, p, &bot, &t, &token, token_until).await.into_iter().collect(),
+        None => Vec::new(),
+    };
     let base = continuing.as_deref().map_or(0, |th| runs_of(code, &m.id, th).iter().map(|r| r.ordinal).max().unwrap_or(0));
     let title = match crate::bots::api::subject_of(code, &s.subject_kind, &s.subject_id).ok().flatten() {
         Some((r, v)) => format!("@{} on {}#{}", bot.handle, r.full_name(), v["number"]),
@@ -1316,6 +1329,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         thread: continuing.map(ThreadId),
         branch: branch.clone(),
         mcp: BotMcp { name: "roll".into(), url: format!("{api}/v1/code/mcp"), headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]) },
+        more_mcp,
         isolated: true,
         pool,
         gateway: gateway.map(Box::new),

@@ -292,12 +292,20 @@ pub async fn rules_for_turn(code: &Arc<Code>, turn: &str) -> Result<Vec<roll_aut
 
 // ── parked asks ──
 
-/// The open card of a platform ask on `turn`, if it has one: its id and title.
+/// What a platform card asks, in words: its title without the "@rev asks to: " the card leads with.
+fn card_what(title: &str) -> String {
+    match title.split_once(" asks to: ") {
+        Some((who, what)) if who.starts_with('@') && !who.contains(' ') => what.to_string(),
+        _ => title.to_string(),
+    }
+}
+
+/// The open card of a platform ask on `turn`, if it has one: its id and what it asks.
 pub(crate) fn open_card(c: &Conn<'_>, turn: &str) -> code_sql::Result<Option<(String, String)>> {
     let rows: Vec<(String, String)> = c.query("SELECT id, payload FROM bot_requests WHERE turn_id = ? AND kind = 'approval' AND state = 'open' ORDER BY created_at, id", [turn], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.into_iter().find_map(|(id, p)| {
         let p: Value = serde_json::from_str(&p).unwrap_or_default();
-        (p["data"]["for"] == PLATFORM).then(|| (id, p["title"].as_str().unwrap_or("its ask").to_string()))
+        (p["data"]["for"] == PLATFORM).then(|| (id, card_what(p["title"].as_str().unwrap_or("its ask"))))
     }))
 }
 
@@ -347,7 +355,7 @@ pub(crate) fn answered(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: 
     }
     let Some(t) = card.turn.as_deref().map(|t| super::turn::turn_on(c, t)).transpose()?.flatten() else { return Ok(vec![]) };
     let routine: Option<String> = c.query_row("SELECT routine FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
-    let what = card.payload["title"].as_str().unwrap_or("its ask").to_string();
+    let what = card_what(card.payload["title"].as_str().unwrap_or("its ask"));
     if !yes {
         if let Some(r) = &routine {
             c.execute("UPDATE bot_schedules SET note = ? WHERE id = ?", params![format!("@{} declined: {}", code.owner_name_of(by), what), r])?;
@@ -399,7 +407,7 @@ pub(crate) fn waiting_json(code: &Code, routine: &str) -> Result<Value> {
         .optional()?;
     Ok(found.map_or(Value::Null, |(on, request, payload)| {
         let p: Value = serde_json::from_str(&payload).unwrap_or_default();
-        json!({ "on": code.owner_name_of(&on), "request": request, "what": p["title"] })
+        json!({ "on": code.owner_name_of(&on), "request": request, "what": card_what(p["title"].as_str().unwrap_or_default()) })
     }))
 }
 

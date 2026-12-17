@@ -50,6 +50,7 @@ it("opens the right bot from its sandbox and follows its activity without drawin
     allow: [], fix_checks: false, budget: { monthly_usd: null, session_usd: null, turn_minutes: 60, goal_children: 30 },
     busy: 1, display: "working", instructions_rev: 1, created_by: "ada", updated_at: T0,
     usd_month: 0, last_activity: T0, waiting: null, reports_to: null, team: [],
+    platform: { enabled: true, products: null, projects: null, available: [], reaches: [] },
   };
   const foreign = { ...rev, id: "bot_else", owner: "elsewhere", handle: "foreign" };
   const guest: BotRow = {

@@ -109,6 +109,34 @@ export interface Bot {
   reports_to: string | null;
   /** The bots that report to it, by handle: a lead's team. */
   team: string[];
+  /** Its reach into roll's platform (docs/code/bots.md §5.14). */
+  platform: BotPlatform;
+}
+
+/**
+ * A bot's reach into roll's platform (docs/code/bots.md §5.14): its turns' `platform` MCP server,
+ * a grant within the turn's person (making and changing allowed; deleting, administering, deploying
+ * to a protected environment and revealing a credential asked of them, as a card in the chat).
+ * `products` and `projects` null are the defaults: every product in `available`, every project the
+ * person reaches (and new ones). A list of projects keeps it to them, and it makes no new project.
+ */
+export interface BotPlatform {
+  enabled: boolean;
+  /** Of `available`; null: all of them. */
+  products: string[] | null;
+  /** Workspace project ids (`prj_…`, at most 20); null: every project its person reaches. */
+  projects: string[] | null;
+  /** What this deployment runs that a bot may reach (`DEFAULT_PRODUCTS` as far as it runs them). */
+  available: string[];
+  /** What its turns reach now: empty when it's off, or the platform isn't on here. */
+  reaches: string[];
+}
+
+/** `BotPatch.platform`: the fields given change; null sets one back to its default. 400 `bad_product` for one outside `available`'s list (never `access`, `agents`, `code`, `mcp` or `packages`). An admin's or the person's; a bot's turn gets 403 `not_yours_to_change`. */
+export interface BotPlatformInput {
+  enabled?: boolean;
+  products?: string[] | null;
+  projects?: string[] | null;
 }
 /** The caller's one chat with a bot, as its row in the sidebar says it. */
 export interface ChatSummary {
@@ -188,6 +216,7 @@ export interface BotPatch {
   budget?: Partial<BotBudget>;
   /** A lead of the owner; 400 when it names no lead, `cycle` when that lead reports (through its leads) to this bot, `too_deep` past 8 leads up. */
   reports_to?: string | null;
+  platform?: BotPlatformInput;
 }
 
 /**
@@ -195,16 +224,19 @@ export interface BotPatch {
  * roll's one line ("Made @ivy") and, while `undoable` and not `undone_at`, an Undo for the person
  * the turn worked for or an admin (`POST …/actions/{id}/undo`; 409 `undone`, `in_use`, `not_undoable`).
  */
-export type BotActionKind = "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created" | "routine.updated" | "routine.removed";
+export type BotActionKind = "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created" | "routine.updated" | "routine.removed" | "resource.created";
 export interface BotAction {
   id: string;
   kind: BotActionKind;
-  /** A bot (`bot_…`) or a routine (`bsc_…`). */
+  /** A bot (`bot_…`), a routine (`bsc_…`), or what it made on roll's platform (`<product>:<id>`, `resource.created`). */
   target: string;
   text: string;
   at: number;
   undone_at: number | null;
+  /** `resource.created`: only where its product has a delete route. Its Undo is the presser's own delete, as them (the product refuses one in use: 409 `in_use`). */
   undoable: boolean;
+  /** `resource.created`: its card on its project's canvas (`/dashboard/projects/{id}?resource={kind}:{id}`); null when it's in none. */
+  link?: string | null;
 }
 
 /**
@@ -422,6 +454,14 @@ export interface Report {
  * `approval` (options `accept`, `accept_for_session`, `decline`, `cancel`) or a `question` (one:
  * choices `o0`, `o1`… or words; several: words that answer each), with `thread_request` set.
  */
+/** `BotRequest.platform`. */
+export interface PlatformAsk {
+  approval: string;
+  tool: string | null;
+  product: string;
+  action: string;
+  resource: string | null;
+}
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 export interface BotRequest {
   id: string;
@@ -435,6 +475,13 @@ export interface BotRequest {
   manage: ManageRequest | null;
   /** One change to a sandbox, confirmed by its owner's signed-in admin. */
   sandbox?: "create" | "start" | "stop" | "update" | "delete" | null;
+  /**
+   * A call on roll's platform that asked its person (§5.14): roll-access's approval (`apr_…`) and
+   * what the call is. Its options are `approve` and `decline`; the answer decides the approval as
+   * the person (409 `answered` when it was decided elsewhere, 403 `fresh_factor_required` naming the
+   * approvals page when it takes a fresh second factor). Its deadline is the approval's own.
+   */
+  platform?: PlatformAsk | null;
   title: string;
   body: string;
   /** None: the answer is words. */

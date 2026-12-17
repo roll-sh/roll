@@ -20,6 +20,7 @@ pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod manage;
 pub(crate) mod memory;
+pub(crate) mod platform;
 pub(crate) mod pool;
 pub mod mentions;
 pub(crate) mod prompt;
@@ -321,6 +322,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     // a list still marks one whose author can't push now.
     ("comments", "outside", "INTEGER NOT NULL DEFAULT 0"),
     ("owner_tokens", "bot_id", "TEXT"),
+    // A receipt's link: a resource's card on its project's canvas (§5.14).
+    ("bot_actions", "link", "TEXT"),
     ("owner_tokens", "turn_id", "TEXT"),
     ("owner_tokens", "expires_at", "INTEGER"),
     ("bot_turns", "report", "TEXT"),
@@ -374,6 +377,9 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "repo_id", "TEXT"),
     ("bot_schedules", "standing", "TEXT NOT NULL DEFAULT '[]'"),
     ("bot_turns", "routine", "TEXT"),
+    // The standing approvals' rules a turn's platform grant was given as it started (§5.12): a
+    // grant narrowed later (it read outside text) keeps exactly these.
+    ("bot_platform_grants", "standing", "TEXT"),
 ];
 
 /// The longest instructions are (16 KiB).

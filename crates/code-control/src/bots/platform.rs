@@ -1,0 +1,573 @@
+//! roll's platform in a bot's turn (docs/code/bots.md §5.14): beside roll code's MCP server
+//! (`roll`), a turn gets roll's platform MCP (`platform`, `/v1/mcp`) with a grant of its own, so a
+//! bot makes the project, the service and the Redis its work needs.
+//!
+//! - **The grant** is roll-access's (`Access::mint_turn`): the turn's person's own (their `usr_…`),
+//!   so rolld's gate holds every request within their session as it is then, never cached; for a
+//!   personal bot, only its person's turns get one. Its rules are the bot's setting ([`Setting`]),
+//!   with the defaults of [`rules`]: making and changing is `allow`, deleting, administering,
+//!   deploying where the product says it's protected (production) and revealing a credential are
+//!   `ask`. It ends with the turn ([`end`]); a child agent never gets it (§5.13).
+//! - **The flow guard's marks** are one set across the turn's two credentials: the turn's token
+//!   starts with them and so does the grant ([`start`]); a mark either side sets is set on the other
+//!   ([`Code::platform_marked`], `mcp_flow::Guard::mark`, [`flush_marks`]). A turn that read outside
+//!   text loses `reveal` at once.
+//! - **An `ask`** is roll-access's approval, shown as a card in the bot's chat
+//!   ([`Code::platform_asked`]: a `bot_requests` row, `approval`, `data.for = "platform"`); the
+//!   person's answer decides it in roll-access as them ([`decide`]).
+//! - **What it makes** is a receipt on the turn (`resource.created`), linking the project's
+//!   canvas; Undo is the person's own delete through the product's route ([`undo`]).
+
+use super::BotRow;
+use crate::db::now;
+use crate::{Code, Error, Result, new_id};
+use code_sql::{Conn, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// The platform MCP server's name in a turn.
+pub const SERVER: &str = "platform";
+/// What a bot's grant reaches when its setting names no products, as far as the deployment runs
+/// them: every product whose resources a bot's work needs.
+pub const DEFAULT_PRODUCTS: [&str; 13] = ["apps", "nosql", "observability", "postgres", "previews", "queues", "redis", "search", "secrets", "storage", "streams", "tasks", "workspace"];
+/// Never a bot's through the platform: roll code and agents are its own server's (and their
+/// policy's), access would let it make tokens and decide approvals, the MCP gateway's upstreams
+/// hold people's own sign-ins, and the registry decides its own callers.
+pub const NEVER: [&str; 5] = ["access", "agents", "code", "mcp", "packages"];
+/// Products whose deploys are allowed where the product says the environment isn't protected.
+const DEPLOYS: [&str; 2] = ["apps", "previews"];
+/// The most projects a bot's setting names.
+pub const MAX_PROJECTS: usize = 20;
+
+pub(crate) const SCHEMA: &str = r#"
+-- A bot's reach into roll's platform (bots.md §5.14); no row: the defaults.
+CREATE TABLE IF NOT EXISTS bot_platform (
+    bot_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    -- JSON lists; NULL: the defaults (DEFAULT_PRODUCTS; every project its person reaches).
+    products TEXT,
+    projects TEXT,
+    updated_by TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+-- Each turn's grant in roll-access.
+CREATE TABLE IF NOT EXISTS bot_platform_grants (
+    turn_id TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    -- Its rules while the turn holds no outside text, and whether it does now (reveal gone).
+    products TEXT NOT NULL,
+    projects TEXT,
+    untrusted INTEGER NOT NULL DEFAULT 0,
+    project TEXT,
+    created_at INTEGER NOT NULL,
+    retired_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS bot_platform_grants_grant ON bot_platform_grants (grant_id);
+CREATE INDEX IF NOT EXISTS bot_platform_grants_session ON bot_platform_grants (session_id);
+-- Turns whose roll code token was handed marks mid-turn, to set on their grant (`flush_marks`).
+CREATE TABLE IF NOT EXISTS bot_platform_marks_out (turn_id TEXT PRIMARY KEY);
+"#;
+
+/// A bot's setting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Setting {
+    pub enabled: bool,
+    pub products: Option<Vec<String>>,
+    pub projects: Option<Vec<String>>,
+}
+
+impl Default for Setting {
+    fn default() -> Self {
+        Setting { enabled: true, products: None, projects: None }
+    }
+}
+
+pub(crate) fn setting(db: &code_sql::Db, bot: &str) -> code_sql::Result<Setting> {
+    let row: Option<(i64, Option<String>, Option<String>)> =
+        db.query_row("SELECT enabled, products, projects FROM bot_platform WHERE bot_id = ?", [bot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    Ok(match row {
+        None => Setting::default(),
+        Some((enabled, products, projects)) => Setting {
+            enabled: enabled != 0,
+            products: products.map(|p| serde_json::from_str(&p).unwrap_or_default()),
+            projects: projects.map(|p| serde_json::from_str(&p).unwrap_or_default()),
+        },
+    })
+}
+
+/// `PATCH …/bots/{handle}`'s `platform`: `{enabled?, products?, projects?}`, each `null` for its
+/// default. Only the fields it has change.
+pub(crate) fn input(cur: &Setting, v: &Value) -> Result<Setting> {
+    let Some(o) = v.as_object() else { return Err(Error::Invalid("platform is {enabled, products, projects}".into())) };
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "enabled" | "products" | "projects")) {
+        return Err(Error::Invalid(format!("platform has no field {k}: enabled, products, projects")));
+    }
+    let mut s = cur.clone();
+    if let Some(e) = o.get("enabled") {
+        s.enabled = e.as_bool().ok_or_else(|| Error::Invalid("platform.enabled is true or false".into()))?;
+    }
+    let list = |k: &str, v: &Value| -> Result<Option<Vec<String>>> {
+        match v {
+            Value::Null => Ok(None),
+            Value::Array(a) => {
+                let mut out: Vec<String> = a.iter().map(|x| x.as_str().map(|s| s.trim().to_string()).ok_or_else(|| Error::Invalid(format!("platform.{k} is a list of names")))).collect::<Result<_>>()?;
+                out.sort();
+                out.dedup();
+                Ok(Some(out))
+            }
+            _ => Err(Error::Invalid(format!("platform.{k} is a list, or null for the default"))),
+        }
+    };
+    if let Some(p) = o.get("products") {
+        s.products = list("products", p)?;
+        if let Some(bad) = s.products.iter().flatten().find(|p| !DEFAULT_PRODUCTS.contains(&p.as_str())) {
+            return Err(Error::Coded(
+                400,
+                "bad_product",
+                if NEVER.contains(&bad.as_str()) {
+                    format!("A bot never reaches {bad} through the platform.")
+                } else {
+                    format!("{bad} isn't one of: {}.", DEFAULT_PRODUCTS.join(", "))
+                },
+            ));
+        }
+    }
+    if let Some(p) = o.get("projects") {
+        s.projects = list("projects", p)?;
+        let projects = s.projects.as_deref().unwrap_or_default();
+        if projects.len() > MAX_PROJECTS || projects.iter().any(|p| !p.starts_with("prj_") || p.len() > 64) {
+            return Err(Error::Invalid(format!("platform.projects is at most {MAX_PROJECTS} project ids (prj_…)")));
+        }
+    }
+    Ok(s)
+}
+
+/// Inside a write: keep a bot's setting.
+pub(crate) fn save(c: &Conn<'_>, bot: &str, s: &Setting, by: &str) -> code_sql::Result<()> {
+    let list = |l: &Option<Vec<String>>| l.as_ref().map(|l| json!(l).to_string());
+    c.execute(
+        "INSERT INTO bot_platform (bot_id, enabled, products, projects, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (bot_id) DO UPDATE SET enabled = excluded.enabled, products = excluded.products, projects = excluded.projects, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+        params![bot, s.enabled as i64, list(&s.products), list(&s.projects), by, now()],
+    )?;
+    Ok(())
+}
+
+/// The products a setting reaches on this deployment: its own or [`DEFAULT_PRODUCTS`], as far as
+/// the deployment runs them.
+fn reaches(code: &Code, s: &Setting) -> Vec<String> {
+    let on = code.platform.get().map(|p| p.products()).unwrap_or_default();
+    let want: Vec<String> = s.products.clone().unwrap_or_else(|| DEFAULT_PRODUCTS.iter().map(|p| p.to_string()).collect());
+    want.into_iter().filter(|p| on.contains(p) && !NEVER.contains(&p.as_str())).collect()
+}
+
+/// `Bot.platform` (§8): the setting, and what it reaches here (`reaches`; empty: none, or no
+/// platform on this deployment).
+pub(crate) fn setting_json(code: &Code, bot: &BotRow) -> Result<Value> {
+    let s = setting(code.db.sql(), &bot.id)?;
+    let on = code.platform.get().map(|p| p.products()).unwrap_or_default();
+    let available: Vec<&str> = DEFAULT_PRODUCTS.iter().copied().filter(|p| on.iter().any(|o| o == p)).collect();
+    Ok(json!({
+        "enabled": s.enabled, "products": s.products, "projects": s.projects,
+        "available": available, "reaches": if s.enabled { reaches(code, &s) } else { Vec::new() },
+    }))
+}
+
+/// A turn's grant's rules (a scope's JSON): for each product, in `projects` (none: every resource,
+/// as far as the person reaches), reading and writing (making, changing) allowed; deleting,
+/// administering, deploying and revealing a credential asked of the person; deploying allowed where
+/// the product says the environment isn't protected (never `production`). `reveal` only while the
+/// turn holds no outside text: a turn that does can't show or hand out a credential at all.
+pub(crate) fn rules(products: &[String], projects: Option<&[String]>, reveal: bool) -> Value {
+    let resources = projects.map_or(json!("*"), |p| json!(p.iter().map(|id| json!({ "project": id })).collect::<Vec<_>>()));
+    let mut out = Vec::new();
+    for p in products {
+        let mut actions = json!({ "read": "allow", "scan": "allow", "write": "allow", "delete": "ask", "deploy": "ask", "admin": "ask" });
+        if reveal {
+            actions["reveal"] = json!("ask");
+        }
+        out.push(json!({ "product": p, "resources": resources, "actions": actions }));
+        if DEPLOYS.contains(&p.as_str()) {
+            out.push(json!({ "product": p, "resources": resources, "unprotected": true, "actions": { "deploy": "allow" } }));
+        }
+    }
+    Value::Array(out)
+}
+
+/// What a turn's platform will be, decided before its prompt is written: the person it acts as,
+/// the products and projects it reaches, and where new resources go.
+pub(crate) struct Plan {
+    /// The person's roll account (`usr_…`); `None`: the operator's turn.
+    pub account: Option<String>,
+    /// Their name, for the prompt (`@ana`, or `roll's operator`).
+    pub person: String,
+    pub products: Vec<String>,
+    pub projects: Option<Vec<(String, String)>>,
+    /// The project new resources go in when the bot names none: id and name.
+    pub home: Option<(String, String)>,
+}
+
+/// The turn's platform, or `None`: no platform here, the bot's setting is off, a lead planning a
+/// goal (it makes nothing), a personal bot asked by someone other than its person (its grant
+/// would reach both their rights, and a grant acts within one person's), or a person with no roll
+/// account to act as.
+pub(crate) fn plan(code: &Code, bot: &BotRow, principal: &str, planning_only: bool, repo: Option<&crate::model::RepoRow>) -> Result<Option<Plan>> {
+    let Some(p) = code.platform.get() else { return Ok(None) };
+    let s = setting(code.db.sql(), &bot.id)?;
+    if !s.enabled || planning_only {
+        return Ok(None);
+    }
+    if bot.owner_user.as_deref().is_some_and(|u| u != principal) {
+        return Ok(None);
+    }
+    let (account, person) = if principal == super::OPERATOR {
+        (None, "roll's operator".to_string())
+    } else {
+        match p.account_of(principal) {
+            Some(a) => (Some(a), format!("@{}", code.owner_name_of(principal))),
+            None => return Ok(None),
+        }
+    };
+    let products = reaches(code, &s);
+    if products.is_empty() {
+        return Ok(None);
+    }
+    let name = |id: &str| p.project_name(id).unwrap_or_else(|| id.to_string());
+    let projects = s.projects.as_ref().map(|l| l.iter().map(|id| (id.clone(), name(id))).collect::<Vec<_>>());
+    let home = p.home_project(repo.map(|r| (r.id.as_str(), r.full_name())).as_ref().map(|(i, f)| (*i, f.as_str())), account.as_deref());
+    // A setting that names projects keeps new resources in one of them.
+    let home = match (&s.projects, home) {
+        (Some(l), Some(h)) if l.contains(&h) => Some(h),
+        (Some(l), _) => l.first().cloned(),
+        (None, h) => h,
+    };
+    Ok(Some(Plan { account, person, products, projects, home: home.map(|h| (h.clone(), name(&h))) }))
+}
+
+/// The prompt's block about the platform: the same words for the same plan (it's part of the
+/// prompt's cached prefix for the session).
+pub(crate) fn prompt_block(plan: &Plan) -> String {
+    let who = &plan.person;
+    let projects = match &plan.projects {
+        Some(l) => format!(
+            "You may touch only these projects: {}. You make no new project.",
+            l.iter().map(|(id, name)| format!("{name} ({id})")).collect::<Vec<_>>().join(", ")
+        ),
+        None => format!("You may touch the projects {who} can, and make new ones."),
+    };
+    let home = match &plan.home {
+        Some((id, name)) => format!("What you make goes in {name} ({id}) unless you name another project with `workspace_project`."),
+        None => "Name the project with `workspace_project` when you make something.".to_string(),
+    };
+    format!(
+        "## roll's platform\n\nBeside roll code, the `platform` MCP server is roll's platform, within {who}'s rights now: make and change projects and resources \
+         (databases, Redis, storage, services and the rest). This roll runs: {products}. Anything else isn't on here: say so rather than look for it. {projects} {home}\n\n\
+         Making and changing things runs at once. Deleting, administering, deploying to production or a protected environment, and showing or handing out a \
+         credential ask {who} first: the call answers `approval_pending`, and {who} gets a card in this chat. If they're waiting on you, wait with \
+         `access_wait_approval` and call the tool again with its `approval`; if no one is, say in your report what waits on their yes and stop there. A card \
+         is pending, not done: report it so, and never ask for a second yes. A refusal (`not allowed`, a product that isn't open to members) is final for this \
+         turn: say what you couldn't do and who can. One product failing (\"Postgres isn't available here yet\") stops only that step: say so in \
+         words the person can act on, and go on with the rest.\n\nFor the usual jobs, follow roll's playbooks: ship a service, debug a failing service, review a preview.",
+        products = plan.products.join(", "),
+    )
+}
+
+/// After the turn's token and its marks exist: mint the turn's grant, with the token's marks and
+/// the earlier turns' approvals it takes over, and the platform server for `bot.start`. `None`
+/// when it couldn't be made (the turn runs with roll code alone; the bot finds no platform tools).
+pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super::turn::TurnRow, token: &str, until_s: i64) -> Option<agent_proto::BotMcp> {
+    let (turn, session, attended) = (t.id.as_str(), t.session.as_str(), t.attended);
+    let p = code.platform.get()?;
+    // A dispatch tried again mints again: the last try's grant goes.
+    end(code, turn);
+    let (untrusted, private) = crate::mcp_flow::token_marks(code, token);
+    let projects: Option<Vec<String>> = plan.projects.as_ref().map(|l| l.iter().map(|(id, _)| id.clone()).collect());
+    let mut rules = rules(&plan.products, projects.as_deref(), untrusted.is_none());
+    // A routine's standing approvals (§5.12): its maker's yes given in advance, still within them.
+    let standing = super::unattended::rules_for_turn(code, turn).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, turn, "a routine's standing approvals");
+        Vec::new()
+    });
+    let standing: Vec<Value> = standing.iter().filter_map(|rule| serde_json::to_value(rule).ok()).collect();
+    if let Some(r) = rules.as_array_mut() {
+        r.extend(standing.iter().cloned());
+    }
+    let name = format!("bot @{} · {turn}", bot.handle);
+    let (grant, secret) = match p.mint(&name, &rules, until_s * 1000, plan.account.as_deref(), &bot.id, attended).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!(error = %e, bot = %bot.id, turn, "a bot's turn's platform grant");
+            return None;
+        }
+    };
+    p.mark(&grant, untrusted.as_ref().map(|(_, w)| w.as_str()), private.as_ref().map(|(_, w)| w.as_str()));
+    let earlier: Vec<String> = code
+        .db
+        .sql()
+        .query("SELECT grant_id FROM bot_platform_grants WHERE session_id = ? AND turn_id <> ?", params![session, turn], |r| r.get(0))
+        .unwrap_or_default();
+    let recorded = code.db.sql().execute(
+        "INSERT INTO bot_platform_grants (turn_id, grant_id, session_id, bot_id, products, projects, untrusted, project, created_at, standing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (turn_id) DO UPDATE SET grant_id = excluded.grant_id, untrusted = excluded.untrusted, standing = excluded.standing, retired_at = NULL",
+        params![turn, grant, session, bot.id, json!(plan.products).to_string(), projects.as_ref().map(|l| json!(l).to_string()), untrusted.is_some() as i64, plan.home.as_ref().map(|h| h.0.clone()), now(), json!(standing).to_string()],
+    );
+    if let Err(e) = recorded {
+        tracing::warn!(error = %e, turn, "keeping a turn's platform grant");
+        p.retire(&grant);
+        return None;
+    }
+    // A person's yes to an earlier turn's card runs in this one (docs/code/bots.md §5.14).
+    if let Err(e) = p.rebind(&earlier, &grant) {
+        tracing::warn!(error = %e, turn, "taking over earlier turns' approvals");
+    }
+    let api = code.config.api_url.trim_end_matches('/');
+    let mut headers = std::collections::BTreeMap::from([("Authorization".to_string(), format!("Bearer {secret}"))]);
+    if let Some((home, _)) = &plan.home {
+        headers.insert("X-Roll-Project".to_string(), home.clone());
+    }
+    Some(agent_proto::BotMcp { name: SERVER.into(), url: format!("{api}/v1/mcp"), headers })
+}
+
+/// The turn ended or stopped: its grant's secret goes at once (and the grant, unless a card of it
+/// still waits on its person).
+pub(crate) fn end(code: &Code, turn: &str) {
+    let Some(p) = code.platform.get() else { return };
+    let grants: Vec<String> = code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE turn_id = ? AND retired_at IS NULL", [turn], |r| r.get(0)).unwrap_or_default();
+    for g in grants {
+        p.retire(&g);
+        let _ = code.db.sql().execute("UPDATE bot_platform_grants SET retired_at = ? WHERE turn_id = ? AND grant_id = ?", params![now(), turn, g]);
+    }
+}
+
+/// The turn a grant is, when it's a live turn's: (turn, session, bot).
+fn turn_of(code: &Code, grant: &str) -> Option<(String, String, String, bool)> {
+    code.db
+        .sql()
+        .query_row("SELECT turn_id, session_id, bot_id, untrusted FROM bot_platform_grants WHERE grant_id = ?", [grant], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+/// The turn's grant read outside text (either credential did): it can't show or hand out a
+/// credential from now on.
+fn lose_reveal(code: &Code, grant: &str) {
+    let Some(p) = code.platform.get() else { return };
+    let row: Option<(String, Option<String>, Option<String>)> = code
+        .db
+        .sql()
+        .query_row("SELECT products, projects, standing FROM bot_platform_grants WHERE grant_id = ? AND untrusted = 0", [grant], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .ok()
+        .flatten();
+    let Some((products, projects, standing)) = row else { return };
+    let products: Vec<String> = serde_json::from_str(&products).unwrap_or_default();
+    let projects: Option<Vec<String>> = projects.and_then(|p| serde_json::from_str(&p).ok());
+    let mut rules = rules(&products, projects.as_deref(), false);
+    // The routine's standing approvals it was given as it started (§5.12): none reveals.
+    let standing: Vec<Value> = standing.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    if let Some(r) = rules.as_array_mut() {
+        r.extend(standing);
+    }
+    match p.set_rules(grant, &rules) {
+        Ok(()) => {
+            let _ = code.db.sql().execute("UPDATE bot_platform_grants SET untrusted = 1 WHERE grant_id = ?", [grant]);
+        }
+        Err(e) => tracing::warn!(error = %e, grant, "taking reveal from a turn's grant"),
+    }
+}
+
+/// roll code's token of a turn was marked (its own MCP server's guard): the turn's grant is marked
+/// the same.
+pub(crate) fn token_marked(code: &Code, turn: &str, untrusted: Option<&str>, private: Option<&str>) {
+    let Some(p) = code.platform.get() else { return };
+    let grants: Vec<String> = code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE turn_id = ? AND retired_at IS NULL", [turn], |r| r.get(0)).unwrap_or_default();
+    for g in grants {
+        p.mark(&g, untrusted, private);
+        if untrusted.is_some() {
+            lose_reveal(code, &g);
+        }
+    }
+}
+
+/// Inside a write: a running turn's token was handed marks (`mcp_flow::give`): its grant is marked
+/// after the write ([`flush_marks`]).
+pub(crate) fn handed(c: &Conn<'_>, turn: &str) -> code_sql::Result<()> {
+    c.execute("INSERT INTO bot_platform_marks_out (turn_id) SELECT turn_id FROM bot_platform_grants WHERE turn_id = ? AND retired_at IS NULL ON CONFLICT (turn_id) DO NOTHING", [turn])?;
+    Ok(())
+}
+
+/// The marks handed to running turns' tokens, set on their grants too.
+pub(crate) fn flush_marks(code: &Code) {
+    if code.platform.get().is_none() {
+        return;
+    }
+    let turns: Vec<String> = code.db.sql().query("SELECT turn_id FROM bot_platform_marks_out LIMIT 50", (), |r| r.get(0)).unwrap_or_default();
+    for t in turns {
+        let tokens: Vec<String> = code.db.sql().query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [t.as_str()], |r| r.get(0)).unwrap_or_default();
+        for hash in tokens {
+            let (u, pr) = crate::mcp_flow::marks_of_hash(code, &hash);
+            token_marked(code, &t, u.as_ref().map(|m| m.1.as_str()), pr.as_ref().map(|m| m.1.as_str()));
+        }
+        let _ = code.db.sql().execute("DELETE FROM bot_platform_marks_out WHERE turn_id = ?", [t.as_str()]);
+    }
+}
+
+/// The card's answer: decide its approval in roll-access as the person who answered (`me`, their
+/// roll code owner, or the operator). 409 `answered` when it's no longer waiting there.
+pub(crate) fn decide(code: &Code, approval: &str, approve: bool, me: &str) -> Result<()> {
+    let p = code.platform.get().ok_or_else(|| Error::Coded(409, "answered", "roll's platform isn't on here any more.".into()))?;
+    let by = if me == super::OPERATOR { "operator".to_string() } else { p.account_of(me).ok_or_else(|| Error::Forbidden("Your roll account can't decide this.".into()))? };
+    if p.approval(approval).is_none_or(|a| a["state"] != "pending") {
+        return Err(Error::Coded(409, "answered", "This was decided already, or it expired.".into()));
+    }
+    p.decide(approval, approve, &by).map(|_| ()).map_err(|(status, code, msg)| {
+        let code = match code.as_str() {
+            "fresh_factor_required" => "fresh_factor_required",
+            "not_found" => "answered",
+            _ => "refused",
+        };
+        Error::Coded(status, code, msg)
+    })
+}
+
+impl Code {
+    /// roll-access made an approval (`ask`) for a grant: a card in the chat of the bot's turn whose
+    /// grant it is (`for = "platform"`), for its person, until the approval's own end. Anything
+    /// else's approval is no bot's.
+    pub fn platform_asked(self: &Arc<Self>, approval: &Value) {
+        let (Some(id), Some(grant)) = (approval["id"].as_str(), approval["grant_id"].as_str()) else { return };
+        let Some((turn, session, bot_id, _)) = turn_of(self, grant) else { return };
+        let Ok(Some(t)) = super::turn::turn_by_id(self.db.sql(), &turn) else { return };
+        let Ok(Some(bot)) = super::bot_by_id(self.db.sql(), &bot_id) else { return };
+        let summary = approval["summary"].as_str().unwrap_or_default();
+        let mut body = vec![summary.to_string(), "Approve: it runs once, as you. Decline: nothing changes.".to_string()];
+        if let Some(why) = approval["flow"].as_str() {
+            body.insert(1, format!("roll's flow guard asks because {why}."));
+        }
+        let payload = json!({
+            "title": format!("@{} asks to: {}", bot.handle, super::turn::first_line(summary, 150)),
+            "body": body.join("\n\n"),
+            "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Decline" }],
+            "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"] },
+        });
+        let deadline = approval["expires_at"].as_i64().map(|ms| ms / 1000);
+        if let Err(e) = super::requests::approval(self, &session, &t.id, &t.principal, &payload, deadline, &format!("platform:{id}")) {
+            tracing::warn!(error = %e, approval = id, "a platform ask's card");
+        }
+    }
+
+    /// A person decided a platform card's approval elsewhere (the approvals page, chat, the CLI):
+    /// the card follows at once, answered as they decided (by their roll code owner when they have
+    /// one). A card answered here already is left as it is.
+    pub fn platform_decided(&self, approval: &str, state: &str, by: Option<&str>) {
+        let option = match state {
+            "approved" | "used" => "approve",
+            "denied" => "decline",
+            _ => return,
+        };
+        let by = by.and_then(|u| self.platform.get()?.owner_of(u)).unwrap_or_else(|| super::OPERATOR.to_string());
+        let key = format!("platform:{approval}");
+        let card = self.db.sql().query_row("SELECT id FROM bot_requests WHERE key = ? AND state = 'open'", [key.as_str()], |r| r.get::<_, String>(0)).optional().ok().flatten();
+        let card = card.and_then(|id| super::requests::by_id(self, &id).ok().flatten());
+        let bot = card.as_ref().and_then(|r| r.turn.as_deref()).and_then(|t| super::turn::turn_by_id(self.db.sql(), t).ok().flatten()).and_then(|t| {
+            self.db.sql().query_row("SELECT bot_id FROM bot_sessions WHERE id = ?", [t.session.as_str()], |r| r.get::<_, String>(0)).ok()
+        });
+        let bot = bot.and_then(|b| super::bot_by_id(self.db.sql(), &b).ok().flatten());
+        let moved = self.in_write(|c, p| {
+            let Some((id, session)) = c.query_row("SELECT id, session_id FROM bot_requests WHERE key = ? AND state = 'open'", [key.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else {
+                return Ok(vec![]);
+            };
+            c.execute(
+                "UPDATE bot_requests SET state = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'open'",
+                params![json!({ "option": option, "text": null }).to_string(), by, now(), id],
+            )?;
+            let mut kept: Vec<_> = super::events::request(c, p, &session, "answered", &id)?.into_iter().collect();
+            // A parked turn's card decided there carries the turn on, as a yes here does (§5.12).
+            if let (Some(card), Some(bot)) = (&card, &bot) {
+                kept.extend(super::unattended::answered(c, self, p, bot, card, option == "approve", &by)?);
+            }
+            Ok(kept)
+        });
+        if let Err(e) = moved {
+            tracing::warn!(error = %e, approval, "a platform card decided elsewhere");
+        }
+        let session: Option<String> = self.db.sql().query_row("SELECT session_id FROM bot_requests WHERE key = ?", [key.as_str()], |r| r.get(0)).optional().ok().flatten();
+        if let Some(s) = session {
+            self.push_bot_session(&s);
+        }
+        if let Some(t) = card.as_ref().and_then(|r| r.turn.as_deref()) {
+            self.push_routine_of(t);
+            if let Some(b) = &bot {
+                self.wake_automations(&b.owner_id);
+            }
+        }
+    }
+
+    /// The flow guard marked a grant (roll's platform MCP): a turn's roll code token is marked the
+    /// same, and a turn that read outside text loses `reveal`.
+    pub fn platform_marked(&self, grant: &str, untrusted: bool, what: &str) {
+        let Some((turn, ..)) = turn_of(self, grant) else { return };
+        let (u, p) = if untrusted { (Some(what), None) } else { (None, Some(what)) };
+        crate::mcp_flow::mark_turn(self, &turn, u, p);
+        if untrusted {
+            lose_reveal(self, grant);
+        }
+    }
+
+    /// A grant's request made a resource: a receipt on the turn whose grant it is, linking the
+    /// project's canvas, with Undo (the person's own delete) where the product has a delete route
+    /// for it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn platform_created(self: &Arc<Self>, grant: &str, product: &str, kind: &str, id: &str, project: Option<&str>, tool: Option<&str>, path: &str) {
+        let Some((turn, session, bot_id, _)) = turn_of(self, grant) else { return };
+        let Ok(Some(t)) = super::turn::turn_by_id(self.db.sql(), &turn) else { return };
+        let Ok(Some(bot)) = super::bot_by_id(self.db.sql(), &bot_id) else { return };
+        let name = project.map(|p| self.platform.get().and_then(|x| x.project_name(p)).unwrap_or_else(|| p.to_string()));
+        let text = match &name {
+            Some(n) => format!("Made {kind} {id} in {n}"),
+            None => format!("Made {kind} {id}"),
+        };
+        // Its delete: the create's path with the new id, when the catalogue has that as a delete.
+        let delete = format!("{}/{}", path.trim_end_matches('/'), id);
+        let deletes = crate::mcp_policy::policy(self).about("DELETE", &delete, None).is_some_and(|(p, a)| p == product && a == roll_auth::scope::Action::Delete);
+        let undo = json!({ "product": product, "kind": kind, "id": id, "project": project, "tool": tool, "delete": deletes.then_some(delete) });
+        let link = project.map(|p| format!("/dashboard/projects/{p}?resource={kind}:{id}"));
+        let target = format!("{product}:{id}");
+        let written = self.db.sql().write(|c| -> code_sql::Result<()> {
+            let root = super::exchanges::chain_of(c, &t.id)?.0;
+            c.execute(
+                "INSERT INTO bot_actions (id, owner_id, bot_id, turn_id, seq, root_turn, principal, kind, target, text, undo, at, link) \
+                 VALUES (?, ?, ?, ?, (SELECT COUNT(*) + 1 FROM bot_actions WHERE turn_id = ?), ?, ?, 'resource.created', ?, ?, ?, ?, ?)",
+                params![new_id("bac"), bot.owner_id, bot.id, t.id, t.id, root, t.principal, target, text, undo.to_string(), now(), link],
+            )?;
+            super::audit(c, &bot.owner_id, Some(&bot.id), &bot.id, "resource.created", &json!({ "person": t.principal, "turn": t.id, "product": product, "id": id, "project": project }))
+        });
+        match written {
+            Ok(()) => self.push_bot_session(&session),
+            Err(e) => tracing::warn!(error = %e, turn, "a platform receipt"),
+        }
+    }
+}
+
+/// Undo of a `resource.created` receipt: the person who presses it deletes the resource, as
+/// themselves, through the product's own delete route (their rights decide, and the product
+/// refuses a resource that's in use). 409 `not_undoable` when the product has no such route.
+pub(crate) async fn undo(code: &Arc<Code>, me: &str, undo: &Value) -> Result<()> {
+    let Some(path) = undo["delete"].as_str() else {
+        return Err(Error::Coded(409, "not_undoable", "roll can't delete this from here: delete it on its project's canvas.".into()));
+    };
+    let Some(p) = code.platform.get() else { return Err(Error::Coded(409, "not_undoable", "roll's platform isn't on here.".into())) };
+    let person = if me == super::OPERATOR { None } else { Some(p.account_of(me).ok_or_else(|| Error::Forbidden("Your roll account can't do this.".into()))?) };
+    let (status, body) = match person {
+        Some(u) => code.as_person(&u, axum::http::Method::DELETE, path, None).await,
+        None => return Err(Error::Coded(409, "not_undoable", "Delete it on its project's canvas.".into())),
+    };
+    if status.is_success() || status == axum::http::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    let msg = body["error"].as_str().unwrap_or("the product refused").to_string();
+    Err(Error::Coded(status.as_u16(), if status == axum::http::StatusCode::CONFLICT { "in_use" } else { "refused" }, msg))
+}
