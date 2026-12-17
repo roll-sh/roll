@@ -2925,7 +2925,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   updates on the host; a change already on main is a 409; the revision is made before the branch
   moves (a crash between heals on its next push); only what it can't replay here is a 422.
 
-## Auto-land (#AUTOLAND)
+## Auto-land (#2938)
 
 - On a repo that lands directly, a writer turns on auto-land (GitHub's auto-merge; `PUT/DELETE
   /changes/{id}/auto-land`, `auto_land.rs`): the pull request lands as their landing as soon as
