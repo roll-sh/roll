@@ -2131,39 +2131,56 @@ through roll's proxy on the preview's public host, with a key made for that one 
   reading the working directory), in the isolated subnets, on the task role that can do
   nothing, at 1 vCPU and 2 GiB (Fargate's least memory for one vCPU). It's
   `code_preview::Isolation::browse`, and `Can::browser` says which kind an isolation has
-  (`Beside` on Docker, `Apart` here, `No`).
+  (`Beside` on Docker, `Apart` here, `No`, or `Unknown` while it can't tell: "Both ends say
+  so").
 - **What goes in.** The driver (`shot.js`), axe-core, the pages, widths, modes, states and
   crops to take, the sign-in and the key travel in the task's presigned bundle, as a tree and
   an env do: files of its working directory and the env. Nothing of them is in `RunTask`,
-  which shows in `DescribeTasks` and CloudTrail. The driver removes the sign-in and the key's
-  file once read, and the command removes them again before anything is handed back.
+  which shows in `DescribeTasks` and CloudTrail. What is in `RunTask` is the presigned GET
+  that opens the bundle (`fetch`'s command), so the bundle doesn't outlive `fetch`: the node
+  waits for `fetch` to exit, deletes the bundle, and only then waits for the run, as a
+  preview's own task does. Whoever reads the URL afterwards finds nothing behind it (the node
+  sees `fetch`'s exit within a poll, 2 s). The driver removes the sign-in and the key's file
+  once read, and the command removes them again before anything is handed back.
 - **What comes out.** The driver writes one folder (`/app/out`). The task's guard is
   `roll-fetch pack` on that folder only, obeying the task's own token: once `run` has ended
   the node sends it a presigned PUT for a key of the run's own under `code/runs/`, reads what
   was put there by the hostile tree's rules (regular files of that folder, no link followed),
   and deletes it. A run may hand back 64 MiB (twelve pictures and ten crops at their caps,
-  and what the pages said and served), held by the guard's `--max-bytes` as a build's bundle
-  is and again when the node reads it; a larger one hands back nothing. The bundle goes once the task has it, and the task is stopped when its
-  results are read, at its run's time, or by its own guard's deadline if the node is gone.
+  and what the pages said and served) in 64 entries (the driver writes about thirty files),
+  held by the guard's `--max-bytes` as a build's bundle is and again by the node: by the size
+  the object's own GET says, before a byte is read, and by bytes and entries as it unpacks.
+  More of either hands back nothing. The task is stopped when its results are read, at its
+  run's time, or by its own guard's deadline if the node is gone.
 - **The key** (`Store::browser_key`, `rpb_…`). Narrowest first:
-  - **one preview**: derived from the preview's id, how often it was rebuilt and whether its
-    code is the repo's own, with the store's signing key, as the service key is. Nothing is
-    kept, and another preview's key opens nothing;
+  - **one preview**: a MAC over the preview's id, how often it was rebuilt and whether its
+    code is the repo's own, with the store's signing key, as the service key is. Another
+    preview's key opens nothing, nor does one from before a rebuild, nor one made while the
+    preview was the repo's own once it's a fork's (or the other way round);
+  - **one run**: a random nonce of the run's own is in the key and under its MAC, and only
+    its hash is kept (`browser_runs`), until the run returns: finished, failed or given up,
+    the key opens nothing from that moment, whatever time it had left;
   - **reads only**: it opens a `GET` or a `HEAD` and nothing else, unless the run signs in
     first (`checks.login`, a trusted preview's only: a sign-in is a write), and then it says
     so in what's signed;
-  - **minutes**: good for the task's start (5 minutes), the run's own time (90 s and what its
-    pages add) and the reading of its results (5 minutes), 30 minutes at most. The run is
-    given up at the same moment, so no picture is ever taken with a key that ended;
-  - **never a fork's preview unless its rules allow it**: none is made for code from outside
-    the repo that's held to roll's products (`egress_forks: "roll"`, the default), because a
-    browser task has the internet and would run that code's pages with it. Such a preview
-    doesn't start on Fargate anyway; this holds whoever asks. Read again at every request, so
-    closing forks' egress ends their runs' keys.
-- **At the gate** it's a cookie of each of the preview's hosts alone (`roll_browser_<id>`,
-  `HttpOnly`, so no page's script reads it; `__Host-` on HTTPS). The proxy takes it off every
-  request, whatever the preview's access, so the app never sees it. It signs nobody in: no
-  toolbar, no session, no recording. A public preview needs no key and is given one all the
+  - **minutes**: good for the task's start (5 minutes) and the run's own time (90 s and what
+    its pages add), 30 minutes at most. That's as long as the task's process may go on;
+    reading its results back needs no key;
+  - **never code held to roll's products**: none is made for a preview whose code may reach
+    only roll (`egress: "roll"`, or a fork's under `egress_forks: "roll"`, the default),
+    because a browser task has the internet and would run that code's pages with it. Such a
+    preview doesn't start on Fargate anyway; this holds whoever asks. Read again at every
+    request, so a project that closes its egress ends its runs' keys.
+- **At the gate** it's a cookie of each of the preview's services' hosts alone
+  (`roll_browser_<id>`, `HttpOnly`, so no page's script reads it; `__Host-` on HTTPS), and
+  only of hosts that come back to this gate as this preview (`Runtime::own_origins`): never a
+  host something else serves. The proxy takes it off every request, whatever the preview's
+  access, so the app never sees it. A request it lets in is checked as a visitor's cookie's
+  is (`Origin`, Fetch Metadata): another site's page loaded in the same browser, another
+  preview's included, makes none of this preview's requests with it. It signs nobody in: no
+  toolbar, no session, no recording. (The `__Host-` and `Secure` form is what the runtime
+  writes over HTTPS and what `shot.js` sets; real Chromium was run against plain HTTP only,
+  so that form is unverified in a browser until the first run on roll.sh.) A public preview needs no key and is given one all the
   same (its access can change while a run is on). Its requests are lines of the preview's
   request log, as a visitor's are, and its service is kept awake while the run goes.
 - **Not roll apps' services.** A project whose services run on roll apps gets its browser
@@ -2191,6 +2208,24 @@ through roll's proxy on the preview's public host, with a key made for that one 
   builds. With either missing, `Can::browser` is `No` and everything above "Checks on the
   fleet" holds as it did: no screenshot asked for, said once, `visual_review: "required"`
   refused at save and holding nothing.
+  - **Not read yet is no answer.** A node told to run a browser that hasn't read the template
+    (a start while ECS doesn't answer; the nodes of the rolling update that first sets
+    `PreviewsBrowser=true`) doesn't know whether one runs. It says `Unknown`, and roll's
+    runtime answers that as an error, never as "no" (a gap review, 2026-12-17: it said "no",
+    so a `required` visual review was let go of and heads were recorded as tried, until
+    something read the template). While it's unknown every rule holds
+    (`Engine::rules_held`), no screenshot is asked for, nothing is recorded as tried and
+    nothing says "no screenshots"; the preview's run is asked again after each pass.
+  - **Read until it's read**, with a wait that doubles from the poll's 2 s to a minute, by a
+    task of the node's own (nothing else reads the template where no preview starts), and
+    then again every 10 minutes, so a label the stack adds after a node read the template is
+    seen there too.
+- **Slots.** Beside a preview a run uses this node's CPUs, so Docker's runs take per-core
+  slots (`ROLL_PREVIEWS_SCREENSHOT_SLOTS`). A browser task costs the node only a wait of
+  minutes, so the fleet's runs take none of those: they have a pool of their own
+  (`ROLL_PREVIEWS_BROWSER_TASKS`, 4 by default, 1 to 32), and a project has one run in
+  flight at a time, waited for before the pool. A project whose page hangs holds one place,
+  never the pool, and no other project's required review waits behind it.
 - **Cost.** The task's time from its launch to its end, at the memory it ran at, is added to
   the preview's runs in the unit Docker's browser time is (GiB-hours at the container rate):
   a run of 3 minutes at 2 GiB counts as 6 GiB-minutes. Fargate bills the vCPU too; the rate
@@ -2220,7 +2255,9 @@ through roll's proxy on the preview's public host, with a key made for that one 
 
 `code-preview/tests/fargate.rs::a_previews_browser_is_a_task_whose_job_and_results_never_ride_in_run_task`,
 `::no_browser_runs_on_fargate_unless_the_node_and_the_template_both_say_so`,
-`roll-previews/tests/engine.rs::a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review_runs`.
+`::a_template_not_read_yet_is_no_answer_about_a_browser_and_is_read_again`,
+`roll-previews/tests/engine.rs::a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review_runs`,
+`::a_required_visual_review_holds_while_a_node_hasnt_read_whether_a_browser_runs`.
 
 ### Keys a preview never holds
 
@@ -8232,9 +8269,10 @@ a network of its own, hardened as a check is, with its services' disks bounded (
 own", "A service's disk"). Then checks on the fleet: on Fargate a preview's screenshots, its pages'
 checks (accessibility, links, words, speed), its notes' crops and so its visual review come from a
 browser task of its own, which gets its job in its bundle, comes in through roll's proxy with a
-key for that one run (one preview, minutes, reads only unless the run signs in, never a fork's
-held to roll) and hands its results back through a presigned PUT; on only when the stack's
-template and the node both say so ("Checks on the fleet").
+key for that one run (one preview, minutes, reads only unless the run signs in, never code held
+to roll, ended with the run) and hands its results back through a presigned PUT; on only when
+the stack's template and the node both say so, and a node that hasn't read the template yet
+gives no answer, so no rule is let go of meanwhile ("Checks on the fleet").
 
 1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after

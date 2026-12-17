@@ -6997,6 +6997,7 @@ async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review
     let admin = code_control::Caller::Admin;
     let blog_repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "blog" })).await.unwrap();
     code.land_api(&blog_repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { "index.html": { "content": "blog" }, "roll.toml": { "content": FLEET_TOML } } })).unwrap(), None, false).await.unwrap();
+    code.create_change(&blog_repo, &admin, &json!({ "title": "a post", "message": "a post", "author": "ada", "files": { "index.html": { "content": "blog two" } } }), None).await.unwrap();
     let blog = f.ws.create("", "blog", "", None).unwrap();
     f.ws.place(roll_workspace::Scope::All, &blog.id, roll_workspace::Kind::Repo, "acme/blog", 0.0, 0.0).unwrap();
     store.put_settings(&blog.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
@@ -7005,7 +7006,7 @@ async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review
     // The rule saves here (where no browser runs it's a 400), and holds the change.
     let (status, answer) = save_rules(&f.engine, &f.shop, json!({ "visual_review": "required" })).await;
     assert_eq!(status, 200, "{answer}");
-    let blogs_shot = || store.rows(Some(&blog.id)).unwrap().first().is_some_and(|r| store.screenshot(&r.id).unwrap().is_some());
+    let blogs_shot = || store.rows(Some(&blog.id)).unwrap().iter().any(|r| store.screenshot(&r.id).unwrap().is_some());
     f.passes(|| f.review().is_some() && blogs_shot()).await;
     let p = f.preview().expect("its preview");
     let activity = f.activity();
@@ -7060,6 +7061,16 @@ async fn a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review
     // still went side by side, and never two of one project (its main's and its change's).
     assert!(iso.peak.load(Ordering::SeqCst) >= 2, "another project's run waits behind none of this one's");
     assert_eq!(iso.peak_of_one.load(Ordering::SeqCst), 1, "one run a project at a time");
+
+    // The key is only ever sent to a host that comes back to this gate as this preview: a
+    // service of the preview's that something else serves gets none.
+    {
+        use roll_previews::ports::Apps;
+        store.want_service(&p.id, "docs", "acme/web", &p.head, 512, &|_| "http://docs.elsewhere.test".to_string()).unwrap();
+        f.rt.screenshot(&p.id, "web", &Default::default()).await.unwrap().expect("a run");
+        let last = iso.runs.lock().last().cloned().unwrap();
+        assert_eq!(last.cookie_urls, [format!("{url}/")], "never elsewhere");
+    }
 
     // An hour at 2 GiB, in the preview's runs.
     let cost = store.preview(&p.id).unwrap().cost;
