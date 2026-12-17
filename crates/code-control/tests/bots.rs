@@ -4311,6 +4311,8 @@ async fn a_routines_standing_approvals_never_reach_production() {
     let w = world().await;
     let apps = Arc::new(FakeApps::default());
     w.a.code.set_apps_reach(apps.clone());
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
     w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
     let url = w.a.serve().await;
     let home = Home::start(&w, &url).await;
@@ -4328,7 +4330,11 @@ async fn a_routines_standing_approvals_never_reach_production() {
     let (_, t) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
     home.nth("bot.start", 1).await;
     let rules = code_control::bots::unattended::rules_for_turn(&w.a.code, t["id"].as_str().unwrap()).await.unwrap();
-    assert_eq!(serde_json::to_value(&rules).unwrap(), json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "environments": ["staging"], "actions": { "write": "allow" } }]));
+    let standing = json!({ "product": "apps", "resources": [{ "id": "svc_web" }], "environments": ["staging"], "actions": { "write": "allow" } });
+    assert_eq!(serde_json::to_value(&rules).unwrap(), json!([standing]));
+    // The run's platform grant carries it, beside the bot's own reach.
+    let minted = p.minted.lock().unwrap()[0].rules.clone();
+    assert!(minted.as_array().unwrap().contains(&standing), "{minted}");
     // A turn of the chat that isn't the routine's carries none.
     w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "hi", "key": "c1" }))).await;
     let chat = w.chat_until("ana", "Ana's own turn", |v| v["turns"].as_array().is_some_and(|t| t.len() == 2)).await;
@@ -4343,6 +4349,8 @@ async fn a_routines_standing_approvals_never_reach_production() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ask_parks_and_resumes_on_yes() {
     let w = world().await;
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
     w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
     let url = w.a.serve().await;
     let home = Home::start(&w, &url).await;
@@ -4351,28 +4359,28 @@ async fn an_ask_parks_and_resumes_on_yes() {
     let (_, r) = w.as_person("ana", "POST", path, Some(json!({ "message": "Redeploy staging if it's failing.", "cron": "0 3 * * *" }))).await;
     let id = r["id"].as_str().unwrap().to_string();
     let (_, t) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
-    let turn = t["id"].as_str().unwrap().to_string();
     let chat = t["session"].as_str().unwrap().to_string();
     let (_, start) = home.nth("bot.start", 1).await;
     let (_, _, _, _, token) = started(&(String::new(), start));
-    // The turn's platform grant asked (feat/bots-platform-reach's card): a card for Ana.
-    let card = json!({ "title": "Deploy web to staging", "body": "flow guard: …", "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Deny", "primary": false }],
-        "data": { "for": "platform", "approval": "apr_test" } });
-    w.a.code.db.sql().execute(
-        "INSERT INTO bot_requests (id, session_id, turn_id, kind, for_user, payload, deadline, key, created_at) VALUES ('brq_park', ?, ?, 'approval', ?, ?, ?, 'platform:apr_test', ?)",
-        code_sql::params![chat, turn, w.ids["ana"], card.to_string(), code_control::db::now() + 86_400, code_control::db::now()],
-    ).unwrap();
+    // No one waits on a routine's turn: its platform grant parks.
+    let Minted { grant, attended, .. } = p.minted.lock().unwrap()[0].clone();
+    assert!(!attended, "an unattended turn's grant");
+    // Its deploy asked: a card for Ana, as long as the parked approval waits.
+    w.a.code.platform_asked(&json!({ "id": "apr_test", "grant_id": grant, "summary": "deploy web to staging", "product": "apps", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
+    let v = w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
+    let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap().to_string();
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Waiting for Ana's yes to deploy staging." })).await, StatusCode::NO_CONTENT);
     let v = w.chat_until("ana", "the turn parked", |v| v["turns"][0]["reason"] == "parked").await;
-    assert_eq!((v["turns"][0]["state"].as_str(), v["turns"][0]["reason_text"].as_str()), (Some("done"), Some("Waiting on @ana: Deploy web to staging")), "{v}");
+    assert_eq!((v["turns"][0]["state"].as_str(), v["turns"][0]["reason_text"].as_str()), (Some("done"), Some("Waiting on @ana: deploy web to staging")), "{v}");
     let r = w.routine_until(&id, "the routine says whom it waits on", |r| r["waiting"]["on"] == "ana").await;
-    assert_eq!((r["waiting"]["request"].as_str(), r["waiting"]["what"].as_str()), (Some("brq_park"), Some("Deploy web to staging")), "{r}");
+    assert_eq!((r["waiting"]["request"].as_str(), r["waiting"]["what"].as_str()), (Some(card.as_str()), Some("deploy web to staging")), "{r}");
     w.fire(&id);
     w.routine_until(&id, "the next firing waits", |r| r["note"] == "Skipped: the last run waits on @ana.").await;
-    let (s, answered) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/requests/brq_park/answer", Some(json!({ "option": "approve" }))).await;
+    let (s, answered) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{card}/answer"), Some(json!({ "option": "approve" }))).await;
     assert_eq!((s, answered["parked"].as_bool()), (StatusCode::OK, Some(true)), "{answered}");
+    assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_test".to_string(), true, format!("usr_{}", w.ids["ana"]))], "decided as Ana");
     let next = answered["answer"]["turn"].as_str().expect("the carry-on").to_string();
-    let inbox: i64 = w.a.code.db.sql().query_row("SELECT COUNT(*) FROM bot_inbox WHERE key = 'resume:brq_park'", (), |r| r.get(0)).unwrap();
+    let inbox: i64 = w.a.code.db.sql().query_row("SELECT COUNT(*) FROM bot_inbox WHERE key = ?", [format!("resume:{card}")], |r| r.get(0)).unwrap();
     assert_eq!(inbox, 1, "its wake-up is durable");
     let (_, start) = home.nth("bot.start", 2).await;
     let Command::BotStart { prompt, thread, .. } = &start else { panic!("{start:?}") };
