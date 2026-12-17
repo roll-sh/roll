@@ -2389,8 +2389,13 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     // that steers its runtime, a job, another image, a snippet in every page, its paths sent to
     // another service, its own pages, its visitors split to staging, or staging's files restored
     // over its volume. Not by a stale session, nor by a token that deploys there but doesn't
-    // reveal its values.
-    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
+    // reveal its values (it may reveal staging's: a promote and a restore from there ask that
+    // first).
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([
+        {"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}},
+        {"product": "apps", "resources": "*", "environments": ["staging"], "actions": {"reveal": "allow"}},
+    ]))
+    .unwrap();
     let as_deployer = |method: &str, uri: String, body: Value| {
         let mut r = Request::builder().method(method).uri(uri).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
         r.extensions_mut().insert(roll_auth::Grant { id: "tok_d".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope.clone()), user: None, ask_otherwise: false, consented: false });
@@ -14637,7 +14642,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     // A security key on her account signs in when it was touched for the signature, and not when
     // it wasn't: each untouched one a failed sign-in (the probing connection's counted first).
     let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-    until(|| *keys.1.lock() >= failed + 1).await;
+    until(|| *keys.1.lock() > failed).await;
     let before = *keys.1.lock();
     assert_eq!(before, failed + 1, "the probing connection counted once");
     let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9; 32]);
