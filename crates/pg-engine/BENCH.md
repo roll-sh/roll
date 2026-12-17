@@ -2121,16 +2121,32 @@ HANDOFF "CREATE INDEX CONCURRENTLY in its transactions" has what it is. `bench/c
 table (300,000 rows), CREATE INDEX [CONCURRENTLY] on its int and its text column, three runs a cell, the
 index dropped before each, user instructions of the server's cgroup until it has been quiet 3 s (each
 statement's flushes and compactions counted). B/N/N/B, means of six; b56 = origin `27b194979f`,
-n111 = `1738453bbe` (the code handed in on `01e8173135`: nothing between touches its files); pg = 18.6.
+n111 = `1738453bbe` (the code handed in, less the materialized view's lookup and `mark_index`, neither
+on these paths; nothing else between touches its files); pg = 18.6. Measured 13:05:54 to 13:29:33 UTC
+2026-12-17, after train 20261217-130914 ended (13:05:35 UTC), no train meanwhile (the first figures
+given here overlapped trains 20261217-091357 and -034533; these replace them, within 1%).
 
 | statement | 18.6 | b56 | n111 [range] | n111 / b56 | n111 / 18.6 |
 |---|---:|---:|---:|---:|---:|
-| CREATE INDEX CONCURRENTLY, int | 1,141.2 M, 248 ms | 2,588.2 M, 622 ms | 1,823.8 M [1,817, 1,829], 400 ms | 0.705 | 1.60x |
-| CREATE INDEX CONCURRENTLY, text | 1,342.0 M, 309 ms | 3,670.3 M, 936 ms | 2,902.8 M [2,900, 2,906], 662 ms | 0.791 | 2.16x |
-| CREATE INDEX, int | 953.4 M, 172 ms | 1,841.7 M, 418 ms | 1,843.4 M, 426 ms | 1.001 | 1.93x |
-| CREATE INDEX, text | 1,125.4 M, 224 ms | 2,903.3 M, 771 ms | 2,902.4 M, 733 ms | 1.000 | 2.58x |
+| CREATE INDEX CONCURRENTLY, int | 1,212.5 M [1,141, 1,342] | 2,575.8 M | 1,835.0 M [1,815, 1,852] | 0.712 | 1.51x |
+| CREATE INDEX CONCURRENTLY, text | 1,341.4 M | 3,672.6 M | 2,902.6 M [2,896, 2,909] | 0.790 | 2.16x |
+| CREATE INDEX, int | 958.8 M | 1,823.6 M | 1,822.8 M | 1.000 | 1.90x |
+| CREATE INDEX, text | 1,127.3 M | 2,900.3 M | 2,902.7 M | 1.001 | 2.57x |
 
-Foreign load 2.2 to 2.9. Without the skip of an unneeded validation (n110 = `495e645e3c`, the same
+Foreign load 3.1 to 3.9 (times not given: they are that load's).
+
+**The write path** (`bench/write1.sh`, the same window): w (id int, a int, b text), 100,000 rows,
+indexes on a and on b, both valid; 20,000 single-row statements a run by one pgbench client (simple
+protocol, autocommit), three runs a cell after a warm-up, user instructions of the server's cgroup until
+it has been quiet 3 s, a statement. B/N/N/B.
+
+| cell | b56 runs 1 / 2 / 3 | n111 runs 1 / 2 / 3 | n111 / b56 |
+|---|---|---|---:|
+| INSERT, a fresh a | 357.3 352.2 376.5 · 357.4 351.3 375.2 k | 357.1 351.7 374.7 · 356.5 349.9 374.7 k | 0.998 |
+| UPDATE id WHERE a = (through w_a) | 103.9 110.9 162.3 · 101.3 111.3 158.3 k | 100.2 112.3 156.4 · 100.1 111.0 121.3 k | level |
+
+Each run's own background work (a flush, in run 3 a compaction) is in its count, alike both ways; one
+n111 UPDATE run 3 settled without its compaction. Without the skip of an unneeded validation (n110 = `495e645e3c`, the same
 otherwise, against b56): 3,734 M (int) and 5,046 M (text), +44% / +37%: a lookup of each row's entry.
 
 ## A linked run left in L0 goes to L1 as it was (2026-12-16, agent 351)

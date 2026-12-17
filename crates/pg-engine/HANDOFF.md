@@ -11238,6 +11238,37 @@ Now the statement is roll's own form of DefineIndex's transactions, each begun b
 
 **DETACH PARTITION CONCURRENTLY takes no session lock, as 18.6.** It was checked here, and `roll-detach-session-locks` records it. An ALTER TABLE of the partition that waited behind its first transaction gets in before its second, and finds the detach incomplete.
 
+**Validation skipped only when nothing changed: a rewritten file can't hide a change** (352's note 2).
+No fix and no new test: the code already guarantees it.
+- What `Store::changed_since` (`storage/mod.rs`) reads:
+  - range deletions' ts;
+  - memtables' newest ts, then their keys' ts;
+  - each SST's `SstMeta::commit_ts.unwrap_or(max_ts)`.
+- A file's `max_ts` is never below the ts of a version it holds:
+  - `SstWriter::add_from` / `add_row` / `add_index_entry` / `add_deletion` (`storage/sst.rs`) raise it
+    with each key's ts;
+  - a file with copied blocks takes the copied file's (`SstWriter::adopt`, which `copy_block`
+    requires);
+  - a linked run's is its commit's (`Store::link_run`: `max_ts` and `commit_ts` are the commit ts);
+  - no write lowers a version's ts: `sst::set_ts` sets keys only where a linked run is read, and in
+    `link_run`.
+- A compaction writes each version it keeps under its own ts.
+- A bulk DELETE's rewrite (`storage/rewrite.rs` `write_rows`, put in by `Store::install_rewrites`):
+  - It writes the rows it keeps at version S, its scan's snapshot.
+  - S is no older than any version it replaces (the scan read each row's newest at S), so the files'
+    `max_ts` is S.
+  - The commit's deletions it takes in are rows gone, which need no entry.
+  - Newer versions stay in their own files.
+
+So a version committed after the build's snapshot always leaves `changed_since` true.
+
+**An index the key-format upgrade leaves INVALID is not ready** (352's note 1, `Engine::mark_index`,
+legacy=false). Writers now keep up a ready index, and its entries hold the keys from before the
+format. A bpchar index left INVALID on those keys stays ready, because writers keep it up on them
+(`Catalog::bpchar_legacy_keys`). index_key_format checks both:
+`a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid` (not ready: a row equal under the
+collation goes in) and `bpchar_index_keys_are_upgraded` (ready). The mutant without it fails the first.
+
 **A materialized view's index.** Each transaction finds the table through `index_table` (`Ddl::phase_objects`, and `next_phase`'s relock), because a materialized view's storage isn't in `tables`. cand/a351-57 missed that: its second transaction ended the statement ("table was removed concurrently") and left the index INVALID.
 
 cand/a351-58 (cand/a351-57 with the materialized view fixed), agent 352 reviewing.
@@ -11260,8 +11291,18 @@ cand/a351-58 (cand/a351-57 with the materialized view fixed), agent 352 reviewin
 - WaitForOlderSnapshots skipped (the crash test finds it valid).
 
 **What it costs** (BENCH "CREATE INDEX CONCURRENTLY in its transactions"), user instructions with background work counted, against origin:
-- CREATE INDEX CONCURRENTLY on an int column -29.5% (2,588 -> 1,824 M), on a text column -21% (3,670 -> 2,903 M): the check pass is gone, and with no writes during the build there is nothing to validate. Against 18.6: 2.27x / 2.73x its instructions -> 1.60x / 2.16x. Its time: 622 -> 400 ms, 936 -> 662 ms.
+- CREATE INDEX CONCURRENTLY on an int column: -28.8% (2,576 -> 1,835 M).
+- On a text column: -21.0% (3,673 -> 2,903 M).
+- Why: the check pass is gone, and with no writes during the build there is nothing to validate.
+- Against 18.6's instructions: 2.12x / 2.74x -> 1.51x / 2.16x (1.59x against 18.6's median for the
+  int column).
 - Plain CREATE INDEX: level.
+- The write path (`bound_indexes_inner` on every write's binding), on a table with two valid indexes:
+  - single-row INSERT: level, 361.6 -> 360.7 k instructions a statement;
+  - single-row UPDATE: level in the runs no compaction lands in (101 to 112 k a statement both ways).
+- Measured 13:05:54 to 13:29:33 UTC, after train 20261217-130914 ended (13:05:35 UTC); no train ran
+  meanwhile. The figures first given here were taken during trains, and these replace them; they agree
+  within 1%.
 - With rows written during the build, `validate_index` reads the table and looks each row's entry up: about 6,000 instructions a row (1.9 G for 300,000 rows), where 18.6's validate sorts the index's TIDs and merges them with the table (about 190 M here).
 
 **Left:**
@@ -11273,7 +11314,8 @@ cand/a351-58 (cand/a351-57 with the materialized view fixed), agent 352 reviewin
 (its check of the build and `commit_on_error`, 2026-10-20, `2a71a91a59`; its later phases' waits,
 2026-10-25, `9407d0eef9`) and its upfront WaitForLockers (2026-10-25, `eeece98152`);
 `sql/binder/dml.rs` `bound_indexes_inner`'s filter (agent 352, 2026-12-14, `2e20c8a1af`);
-`session/ddl/partition.rs` `lock_relation_oid`'s visibility (2026-10-25, `1005ab86cb`).
+`session/ddl/partition.rs` `lock_relation_oid`'s visibility (2026-10-25, `1005ab86cb`);
+`engine.rs` `mark_index`'s comment and its `put_index` (agent 352, 2026-12-14, `2e20c8a1af`).
 
 ## A linked run left in L0 goes to L1 as it was once it stands alone there (agent 351)
 
