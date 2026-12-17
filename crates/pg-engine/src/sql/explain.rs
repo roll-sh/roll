@@ -7572,10 +7572,25 @@ impl Builder<'_, '_> {
                     .collect();
                 self.num_exec = saved;
                 let no_phvs = self.plain_consts.contains(&addr(p));
+                // (A set operation's arm converted to its types, in the arm's Subquery Scan:
+                // the nodes above show the conversion, get_variable deparsing a target entry
+                // that is no Var with its implicit casts, `(("*SELECT* 1".e)::integer)`; the
+                // scan's own Output hides it.)
+                let converted_arm = c.node.node_type == "Subquery Scan" && c.node.title.starts_with("Subquery Scan on \"*SELECT* ");
+                let conversions: Vec<Option<Name>> = exprs
+                    .iter()
+                    .map(|e| match e {
+                        Expr::Cast(x, from, to, false) if converted_arm && from != to => {
+                            Some(self.name(&Expr::Cast(x.clone(), from.clone(), to.clone(), true), &jcols, &[]))
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 let exported = exprs
                     .iter()
                     .zip(&internal)
-                    .map(|(e, n)| match e {
+                    .zip(conversions)
+                    .map(|((e, n), conv)| match e {
                         Expr::Col(j, _) => c.exported.get(*j).cloned().unwrap_or_else(|| n.clone()),
                         // (A constant isn't referenced from above: fix_upper_expr leaves it,
                         // search_indexed_tlist_for_non_var. A subquery's unread output NULLed
@@ -7583,7 +7598,7 @@ impl Builder<'_, '_> {
                         // referenced, unless none can be here.)
                         Expr::Const(Value::Null, _) if UNREAD_NULLS.with(|u| u.borrow().contains(&addr(p))) => n.clone(),
                         Expr::Const(..) if no_phvs => n.clone(),
-                        _ => n.wrapped(),
+                        _ => conv.as_ref().unwrap_or(n).wrapped(),
                     })
                     .collect();
                 // (The target list's SubPlans, for the relation's other paths too.)
