@@ -3391,7 +3391,9 @@ async fn bots_import_github_repos_with_their_persons_signin() {
     let answer = format!("/v1/code/agents/ada/bots/requests/{}/answer", card["id"].as_str().unwrap());
     assert_eq!(a.req("POST", &answer, Some(json!({ "option": "approve" })), bot).await.0, StatusCode::FORBIDDEN, "a bot answers nothing");
     let (s, v) = in_person("POST", answer, json!({ "option": "approve" })).await;
-    assert_eq!((s, &v["answer"]["github"]), (StatusCode::OK, &json!({ "repo": "ada/app", "level": "write" })), "{v}");
+    let done = &v["answer"]["github"];
+    assert_eq!((s, &done["repo"], &done["level"]), (StatusCode::OK, &json!("ada/app"), &json!("write")), "{v}");
+    assert!(done["import"]["state"].is_string(), "its import, live: {v}");
     until("import", || async { a.req("GET", "/v1/code/repos/ada/app", None, ada).await.1["import"]["state"] == "done" }).await;
     let repo_id = a.req("GET", "/v1/code/repos/ada/app", None, ada).await.1["id"].as_str().unwrap().to_string();
     // The card and the receipt in Ada's chat show the import's progress, done now.
