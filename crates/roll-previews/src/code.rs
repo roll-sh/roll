@@ -261,9 +261,11 @@ impl CodeSource {
                 id: p.id.clone(),
                 slug: p.slug.clone(),
                 state: p.state.as_str().to_string(),
+                // What there is to open: a worker has no URL.
                 services: p
                     .services
                     .iter()
+                    .filter(|x| !x.worker)
                     .map(|x| PreviewServiceLink { name: x.name.clone(), url: x.url.clone(), state: x.state.as_str().to_string() })
                     .collect(),
                 resources: p.resources.iter().map(|x| PreviewResourceLink {
@@ -490,6 +492,7 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
         build_in_tree: p.build_in_tree,
         run: p.run.clone(),
         port: p.port,
+        worker: p.worker,
         memory_mb: p.memory_mb,
         cpus: p.cpus,
         env: p.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),

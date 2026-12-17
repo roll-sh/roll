@@ -1145,6 +1145,11 @@ impl Isolation for Docker {
         Ok(SocketAddr::from(([127, 0, 0, 1], host_port(name, port).await?)))
     }
 
+    /// A worker's container was made with no port published (its job has none): it only starts.
+    async fn start_worker(&self, name: &str) -> anyhow::Result<()> {
+        docker(&["start", name]).await.map(drop)
+    }
+
     async fn running(&self, name: &str) -> bool {
         running(name).await
     }

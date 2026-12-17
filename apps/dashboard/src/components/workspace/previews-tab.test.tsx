@@ -127,6 +127,22 @@ describe("the Previews tab", () => {
     expect(await within(list).findByRole("button", { name: "Checkout redesign: Deleting" })).toBeInTheDocument();
   });
 
+  it("lists a worker among a preview's services with nothing to open", async () => {
+    const u = userEvent.setup({ delay: null });
+    const jobs = { ...preview.services[0], name: "jobs", url: "", share_url: null, worker: true };
+    api.list.mockResolvedValue([{ ...preview, services: [...preview.services, jobs] }]);
+    view();
+    const list = await screen.findByRole("list", { name: "Previews" });
+    expect(within(list).getByRole("link", { name: "Open web" })).toHaveAttribute("href", "https://web-pr482-shop.preview.roll.site");
+    // Its name, said to be a worker, in no link (React drops an empty href, so there'd be no link role to miss).
+    expect(within(list).getByText("jobs").closest("a")).toBeNull();
+    expect(within(list).getByText("worker")).toBeInTheDocument();
+    await u.click(within(list).getByRole("button", { name: "Checkout redesign: Ready" }));
+    expect(await screen.findByText("A worker: nothing to open. It runs while a web service is awake.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open jobs on a phone" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Open web on a phone" })).toBeInTheDocument();
+  });
+
   it("offers a repo's suggested [preview] in the empty state, and opens a change that adds it as you", async () => {
     const u = userEvent.setup({ delay: null });
     const toml = '[preview]\nimage = "node:22-slim"\nrun = "npm ci && npm start"\nport = 3000\n';

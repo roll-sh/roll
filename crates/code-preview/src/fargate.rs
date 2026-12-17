@@ -1130,6 +1130,32 @@ impl Fargate {
     }
 }
 
+impl Fargate {
+    /// Launch a prepared preview job's task and wait until it runs with its tree in: the task.
+    /// With a `port` its guard is the proxy nodes reach it through; without one (a worker) it's
+    /// the task's deadline, as a check's is, and nothing reaches it.
+    async fn launched(&self, name: &str, port: Option<u16>) -> anyhow::Result<Task> {
+        let p = self.prepared(name)?;
+        let arn = self.launch_job(name, &p, false, port).await?;
+        // Running, and the tree is in (the app waits for `fetch` to succeed).
+        let t = self.wait(&arn, |t| t.last_status() == Some("RUNNING") && container(t, FETCH).is_some_and(|c| c.exit_code().is_some())).await?;
+        let fetched = container(&t, FETCH).and_then(Container::exit_code);
+        if t.last_status() == Some("STOPPED") || fetched != Some(0) {
+            let log = self.log_lines(&p.template, FETCH, &arn, 20).await.join("\n");
+            // Its kept build went meanwhile (its push did, or the cap took it): said, so the next
+            // start, which builds again, isn't a surprise.
+            let gone = match &p.files {
+                Some(key) => matches!(self.s3.head(key).await, Err(object_store::Error::NotFound { .. })),
+                None => false,
+            };
+            let why = if gone { "its kept build went while it started (the next start builds again)".to_string() } else { format!("the preview's task stopped: {}", stopped_reason(&t)) };
+            bail!("{why}{}", if log.is_empty() { String::new() } else { format!("\n\n{log}") });
+        }
+        self.delete_bundle(&p.bundle).await;
+        Ok(t)
+    }
+}
+
 /// A job that asks for a network with no route out ([`Job::network`]) isn't run here: a task has
 /// the internet ([`Can::closed_egress`]), and running it open would be the rule ignored.
 fn closed_refused(job: &Job) -> anyhow::Result<()> {
@@ -1310,23 +1336,7 @@ impl Isolation for Fargate {
     }
 
     async fn start(&self, name: &str, port: u16) -> anyhow::Result<SocketAddr> {
-        let p = self.prepared(name)?;
-        let arn = self.launch_job(name, &p, false, Some(port)).await?;
-        // Running, and the tree is in (the app waits for `fetch` to succeed).
-        let t = self.wait(&arn, |t| t.last_status() == Some("RUNNING") && container(t, FETCH).is_some_and(|c| c.exit_code().is_some())).await?;
-        let fetched = container(&t, FETCH).and_then(Container::exit_code);
-        if t.last_status() == Some("STOPPED") || fetched != Some(0) {
-            let log = self.log_lines(&p.template, FETCH, &arn, 20).await.join("\n");
-            // Its kept build went meanwhile (its push did, or the cap took it): said, so the next
-            // start, which builds again, isn't a surprise.
-            let gone = match &p.files {
-                Some(key) => matches!(self.s3.head(key).await, Err(object_store::Error::NotFound { .. })),
-                None => false,
-            };
-            let why = if gone { "its kept build went while it started (the next start builds again)".to_string() } else { format!("the preview's task stopped: {}", stopped_reason(&t)) };
-            bail!("{why}{}", if log.is_empty() { String::new() } else { format!("\n\n{log}") });
-        }
-        self.delete_bundle(&p.bundle).await;
+        let t = self.launched(name, Some(port)).await?;
         let ip = t
             .containers()
             .iter()
@@ -1335,6 +1345,13 @@ impl Isolation for Fargate {
             .context("the preview's task has no private address")?;
         let ip: IpAddr = ip.parse().context("the preview's task address")?;
         Ok(SocketAddr::new(ip, self.cfg.preview_port))
+    }
+
+    /// A worker is a task of its own, as each of a preview's services is. It has no port for a
+    /// proxy guard to watch, so its guard is the task's deadline ([`Job::deadline`]): past it the
+    /// task ends by itself, whatever became of the node that started it.
+    async fn start_worker(&self, name: &str) -> anyhow::Result<()> {
+        self.launched(name, None).await.map(drop)
     }
 
     async fn running(&self, name: &str) -> bool {

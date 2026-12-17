@@ -458,7 +458,12 @@ pub struct ServiceSpec {
     /// what a runtime that keeps only the tree needs to keep it.
     pub build_in_tree: bool,
     pub run: String,
+    /// Where its app listens; 0 for a `worker`.
     pub port: u16,
+    /// A background process beside the preview's web services (`roll.toml` `worker = true`): no
+    /// port, no health path, no host or URL, and it's started and slept with them
+    /// ([`crate::runtime::Runtime`]; docs/previews.md, "Workers").
+    pub worker: bool,
     pub memory_mb: u32,
     pub cpus: f64,
     pub env: Vec<(String, String)>,
