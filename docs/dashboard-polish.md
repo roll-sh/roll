@@ -2892,7 +2892,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A review's summary and the names an edit adds tell the people they mention.
 - The editor's colours follow a line wherever it moved, and colour a CRLF file.
 
-## A submodule links its commit as its host does (#SUBMOD)
+## A submodule links its commit as its host does (#2924)
 
 - A submodule's link goes to its pinned commit in its host's own form (the tree API's
   `submodule.at`): GitHub's and roll's `/tree/<sha>`, GitLab's `/-/tree/<sha>`, Bitbucket's
