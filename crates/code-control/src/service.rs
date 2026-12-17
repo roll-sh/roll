@@ -889,6 +889,8 @@ impl Code {
     /// [`webhooks::Promises`]).
     pub(crate) fn emit_change_kept(&self, promised: &mut webhooks::Promises, c: &Change) {
         self.emit_kept(promised, &c.repo_id, "change", serde_json::to_value(c).unwrap_or_default());
+        // A check reported or finished, a reopen: auto-land tries again.
+        self.kick_auto_land(c);
     }
 
     fn emit_work(&self, w: &WorkItem) {
@@ -1007,6 +1009,12 @@ impl Code {
     /// [`Code::revise_change`] with who pushed it when the caller isn't them (a git push writes as
     /// the server); without, the caller's credit.
     pub async fn revise_change_by(&self, r: &RepoRow, caller: &Caller, c: &Change, input: &Value, credit: Option<&crate::profile::Credit>) -> Result<Change> {
+        self.revise_change_from(r, caller, c, input, credit, false).await
+    }
+
+    /// [`Code::revise_change_by`]; with `from_head`, only while the change is still at `c.head`
+    /// (a 409 when a push moved it meanwhile: Update branch built on that head).
+    async fn revise_change_from(&self, r: &RepoRow, caller: &Caller, c: &Change, input: &Value, credit: Option<&crate::profile::Credit>, from_head: bool) -> Result<Change> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
             return Err(Error::Conflict(format!("change {} is {}", c.number, c.state.as_str())));
         }
@@ -1016,7 +1024,9 @@ impl Code {
             self.db.mark_outside(&r.id, &[cs_id(&cs)])?;
         }
         let by = credit.cloned().or_else(|| self.credit(caller)).map(|c| c.stored());
-        self.db.revise_change(&c.id, &self.base_of(r, &cs)?, &cs_id(&cs), by.as_deref())?;
+        if !self.db.revise_change_from(&c.id, from_head.then_some(c.head.as_str()), &self.base_of(r, &cs)?, &cs_id(&cs), by.as_deref())? {
+            return Err(Error::Conflict("it moved meanwhile (a push): update it again".into()));
+        }
         // A queued change stays queued, but whatever batch it was in tested the old head.
         self.queued_change_moved(r, c, true)?;
         let c = self.change_or_404(&c.id)?;
@@ -1136,6 +1146,11 @@ impl Code {
         }
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Closed, None, None, by)?;
         self.db.add_change_events(&c.id, &[("closed", json!({}))], by)?;
+        // Closing turns auto-land off (as GitHub's auto-merge): a reopen waits for a person again.
+        if c.auto_land_by.is_some() {
+            self.db.set_auto_land(&c.id, None)?;
+            self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": "closed" }))], None)?;
+        }
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         Ok(c)
@@ -1209,7 +1224,7 @@ impl Code {
         };
         // The revision first: a crash before the branch moves leaves the change rebased and its
         // branch where it was, which its next push revises again (never a branch ahead of it).
-        let c2 = self.revise_change_by(r, caller, c, &json!({ "changeset": cs_id(&rebased) }), None).await?;
+        let c2 = self.revise_change_from(r, caller, c, &json!({ "changeset": cs_id(&rebased) }), None, true).await?;
         if let Some(branch) = &c.branch {
             let name = format!("refs/heads/{branch}");
             if self.store.get_ref(&r.id, &name)? == Some(head) {

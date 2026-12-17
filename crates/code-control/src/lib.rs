@@ -585,7 +585,7 @@ pub struct Code {
     /// a notebook's never meet).
     pub(crate) notebooks: Cache<(String, ChangesetId, String), Option<(String, String)>>,
     /// Changes an auto-land attempt runs for right now (one at a time each).
-    pub(crate) auto_landing: Mutex<std::collections::HashSet<String>>,
+    pub(crate) auto_landing: Mutex<HashMap<String, bool>>,
     pub(crate) blames: Cache<(String, ChangesetId, String), Arc<Value>>,
     /// Where two changesets' histories meet (`Code::merge_base_with`): ids never change, and the
     /// walk's limits are the config's. Review status, the push scan and the secrets check ask
