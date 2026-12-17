@@ -101,6 +101,10 @@ pub struct ExtSort {
     /// The rows held as they are stored, a scan's (`begin_stored`): no row is in `rows` or
     /// `packed` while this is set.
     stored: Option<Box<Stored>>,
+    /// How `put`'s rows are held, decided at the first one (`put_first`): as values
+    /// (true), or not yet decided or as their encoded bytes in `stored` (false:
+    /// `put_other`).
+    values: bool,
     /// PostgreSQL's bytes on tape of `rows` (writetup_heap / writetup_datum).
     run_pg: i64,
     tapes: Option<Tapes>,
@@ -230,6 +234,7 @@ impl ExtSort {
             rows: Vec::new(),
             packed: None,
             stored: None,
+            values: false,
             run_pg: 4,
             tapes: None,
             random,
@@ -366,6 +371,9 @@ impl ExtSort {
     /// (`put`'s and `put_extended`'s: the row with its keys counted and held.)
     #[inline(always)]
     fn put_sized(&mut self, mut row: Row, narrow: Option<&super::nodes::Narrow>, ctx: &ExecCtx) -> Result<()> {
+        if !self.values {
+            return self.put_other(row, narrow, ctx);
+        }
         let (tuplen, tape) = self.sizes(&row, ctx);
         if let Some(n) = narrow {
             self.narrowed = true;
@@ -382,6 +390,54 @@ impl ExtSort {
             self.dump(ctx)?;
         }
         Ok(())
+    }
+
+    /// `put_sized` of a sort that doesn't hold its rows as values, or hasn't decided: the
+    /// first row decides (`begin_values`); a row of a sort that holds encoded rows is
+    /// encoded with them (`put_made`, which goes back to values when its key doesn't pack).
+    /// (Out of `put_sized`, which every row of every sort of values goes through.)
+    #[inline(never)]
+    fn put_other(&mut self, row: Row, narrow: Option<&super::nodes::Narrow>, ctx: &ExecCtx) -> Result<()> {
+        if self.stored.is_none() && (narrow.is_some() || !self.begin_values()) {
+            self.values = true;
+            return self.put_sized(row, narrow, ctx);
+        }
+        self.put_made(row, ctx)
+    }
+
+    /// At the first row of a sort given values (`put`): whether it holds them as their
+    /// encoded bytes (`Stored`, as `begin_stored`'s sort holds a scan's rows), where a row
+    /// of values is dear to hold: one with a numeric column, each value of which is an
+    /// allocation of its own (a sort of 1,000,000 numerics held 190 bytes a row for
+    /// PostgreSQL's 37; so held, about 40). The keys must pack (`fastsort::Packer`: numerics
+    /// of nineteen digits do). A sort of one column's datums too: its counts are the
+    /// values' (`sizes`), whatever holds the rows. Not a bounded sort, one whose tuple a
+    /// target list lays out, or one with a computed key.
+    fn begin_values(&mut self) -> bool {
+        let numeric = (0..self.full).any(|i| {
+            matches!(self.types[i], DataType::Numeric(_)) && self.mask.as_ref().is_none_or(|m| m.get(i).copied().unwrap_or(false))
+        });
+        let fits = numeric
+            && self.appended == 0
+            && self.width == self.full
+            && self.order.is_none()
+            && !self.random
+            && !self.bounded
+            && self.rows.is_empty()
+            && self.packed.is_none()
+            && self.tapes.is_none();
+        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten() else {
+            return false;
+        };
+        self.stored = Some(Box::new(Stored {
+            bytes: Vec::new(),
+            ends: Vec::new(),
+            keys: Vec::new(),
+            packer,
+            cols: Vec::new(),
+            text: super::storedrow::text_cols(&self.types),
+        }));
+        true
     }
 
     /// Before the first row: whether this sort holds its rows as they are stored, a scan's
@@ -479,6 +535,8 @@ impl ExtSort {
     /// changes, they were counted as they came.
     #[inline(never)]
     fn unstore(&mut self) -> Result<()> {
+        // (Values from here on, `put_sized`.)
+        self.values = true;
         let Some(st) = self.stored.take() else { return Ok(()) };
         for i in 0..st.ends.len() {
             let b = st.row(i);
