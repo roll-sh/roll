@@ -10,6 +10,7 @@
 //! @roll don't flag <what>            remember it for future reviews (a learning)
 //! @roll preview redeploy|reset|wake|sleep|keep [hours]
 //!                                    act on the change's preview (a pull request's conversation)
+//! @roll preview open /path           the page the change is about (`/`: none)
 //! @roll <anything else>              a question, answered in the thread
 //! ```
 
@@ -35,7 +36,7 @@ pub enum Command {
 }
 
 /// What `@roll preview …` asks of the change's preview.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewAction {
     /// Build and deploy it again at its head.
     Redeploy,
@@ -45,11 +46,17 @@ pub enum PreviewAction {
     Sleep,
     /// Kept past its TTL for these hours (24 when not said).
     Keep(u32),
+    /// The page the change is about: the word after `open` as it was written (its case kept, cut
+    /// at [`PreviewAction::OPEN_MAX`] characters, `""` when there's none). Whether it's a page of
+    /// the preview is the preview backend's to say.
+    Open(String),
 }
 
 impl PreviewAction {
     /// What each does, for the answer to one it doesn't know.
-    pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said), `@roll preview approve` (a fork's head runs, from someone who can push)";
+    /// The most of `open`'s word that's carried (a page is shorter: the backend refuses the rest).
+    pub const OPEN_MAX: usize = 256;
+    pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said), `@roll preview open /path` (the page this change is about: where its link lands and the page taken first; `/` for none), `@roll preview approve` (a fork's head runs, from someone who can push)";
 }
 
 /// The command in a comment, if it mentions `@roll` (not `@rollbar`, not inside code: a code
@@ -78,7 +85,7 @@ pub fn parse(body: &str) -> Option<Command> {
 
 /// `body` with its code (code blocks and inline code spans, as comrak parses them) blanked out,
 /// line breaks kept.
-fn without_code(body: &str) -> String {
+pub fn without_code(body: &str) -> String {
     use comrak::nodes::NodeValue;
     let text = body.replace("\r\n", "\n").replace('\r', "\n");
     let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
@@ -121,13 +128,15 @@ fn command(rest: &str) -> Command {
         ["explain", ..] => Command::Explain,
         ["fix", ..] => Command::Fix,
         ["preview", "approve", ..] => Command::ApproveRun,
-        ["preview", rest @ ..] => Command::Preview(match rest {
+        ["preview", args @ ..] => Command::Preview(match args {
             ["redeploy" | "rebuild" | "refresh", ..] => Some(PreviewAction::Redeploy),
             ["reset", ..] => Some(PreviewAction::Reset),
             ["wake", ..] => Some(PreviewAction::Wake),
             ["sleep", ..] => Some(PreviewAction::Sleep),
             ["keep"] => Some(PreviewAction::Keep(24)),
             ["keep", n, ..] => n.trim_end_matches(['h', '.']).parse().ok().map(PreviewAction::Keep),
+            // A path's case is its own: the word as written, not lowered.
+            ["open", ..] => Some(PreviewAction::Open(rest.split_whitespace().nth(2).unwrap_or("").chars().take(PreviewAction::OPEN_MAX).collect())),
             _ => None,
         }),
         _ => {
@@ -158,6 +167,8 @@ mod tests {
         assert_eq!(p("@roll preview keep 72h"), Some(Command::Preview(Some(PreviewAction::Keep(72)))));
         assert_eq!(p("@roll preview keep forever"), Some(Command::Preview(None)));
         assert_eq!(p("@roll preview"), Some(Command::Preview(None)));
+        assert_eq!(p("@roll preview open /Checkout?step=2 please"), Some(Command::Preview(Some(PreviewAction::Open("/Checkout?step=2".into())))));
+        assert_eq!(p("@roll preview open"), Some(Command::Preview(Some(PreviewAction::Open(String::new())))));
     }
     use super::*;
 

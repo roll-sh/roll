@@ -1834,6 +1834,13 @@ impl Store {
                 db.add_column("previews", col, "INTEGER")?;
             }
         }
+        // The page the change is about, and the description's line it was last read from
+        // (`page.rs`).
+        for col in ["page", "page_said"] {
+            if !db.has_column("previews", col)? {
+                db.add_column("previews", col, "TEXT")?;
+            }
+        }
         // What only time makes due for the discovering node, read by index on every pass of its
         // (`Store::discover_due`); a row from before has none until its project is next discovered.
         if !db.has_column("previews", "discover_at")? {
@@ -3257,6 +3264,27 @@ impl Store {
             c.execute("UPDATE resources SET mask_digest = ? WHERE preview_id = ? AND kind = ? AND parent = ?", [digest, id, kind.as_str(), parent])?;
             Ok::<_, Error>(())
         })
+    }
+
+    /// The page the change is about (`None`: its first page), and the word its description's
+    /// `Preview:` line held when it was last heeded.
+    pub fn page(&self, id: &str) -> Result<(Option<String>, Option<String>)> {
+        Ok(self.db.read(|c| c.query_row("SELECT page, page_said FROM previews WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional())?.unwrap_or_default())
+    }
+
+    /// Set the page the change is about (a checked one: `page::check`; `None` its first page).
+    pub fn set_page(&self, id: &str, page: Option<&str>) -> Result<()> {
+        let n = self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE previews SET page = ? WHERE id = ?", params![page, id])?))?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no preview {id}")));
+        }
+        Ok(())
+    }
+
+    /// The description's line was heeded as it reads now (`said`: its word, `None` without one).
+    pub fn set_page_said(&self, id: &str, said: Option<&str>) -> Result<()> {
+        self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE previews SET page_said = ? WHERE id = ?", params![said, id])?))?;
+        Ok(())
     }
 
     /// Until when the preview is kept past its TTL (`None`: its rules decide).
@@ -6709,6 +6737,9 @@ impl Store {
         // The first web service's (web services come first): a worker has none.
         let url = services.first().filter(|(s, _)| !s.worker).map(|(s, _)| s.url.clone());
         let share_url = url.as_deref().map(share);
+        // The page the change is about, on the first service: where Open lands.
+        let page = self.page(&r.id)?.0;
+        let open_url = url.as_deref().zip(page.as_deref()).map(|(u, page)| crate::page::shared(u, page, token.as_deref()));
         let (schema_changes, schema_risks, release) = self.release_facts(&r.id)?;
         // Only at the head it's for: one asked at an earlier head never runs, and an earlier
         // head's outcome isn't this one's.
@@ -6733,7 +6764,12 @@ impl Store {
         let phone_percent = f.phone_change_bp.map(|bp| bp as f64 / 100.0);
         let visual_change = f.prev_head.clone().zip(f.change_bp).map(|(since, bp)| crate::VisualChange { since, percent: bp as f64 / 100.0, phone_percent });
         let phone_screenshot = f.has_phone;
-        let pages = self.page_checks(&r.id)?;
+        // The page the change is about leads the other pages, in the lists and in the review.
+        let mut pages = self.page_checks(&r.id)?;
+        if let Some(page) = &page {
+            let first = services.first().map(|(s, _)| s.name.as_str());
+            pages.sort_by_key(|p| !crate::page::is(&p.path, page, first));
+        }
         let baseline = r.is_baseline();
         let (page_a11y, page_health, page_links) = (f.a11y, f.health, f.links);
         let base_row = f.base;
@@ -6863,6 +6899,8 @@ impl Store {
             error: r.error,
             url,
             share_url,
+            page,
+            open_url,
             services: services
                 .into_iter()
                 .map(|(mut s, _)| {

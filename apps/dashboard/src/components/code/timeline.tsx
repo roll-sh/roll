@@ -100,6 +100,10 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
       ],
       closed: [<GitPullRequestClosed key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "closed this"],
       reopened: [<GitPullRequest key="i" className={`${icon} text-ok`} strokeWidth={1.5} />, "reopened this"],
+      auto_land: [
+        <ListOrdered key="i" className={`${icon} ${h.data.on ? "text-accent" : "text-subtle"}`} strokeWidth={1.5} />,
+        h.data.on ? "turned on auto-land" : h.data.reason === "conflict" ? "auto-land turned off: it conflicts with the default branch" : "turned off auto-land",
+      ],
     };
     const [m, what] = said[h.kind] ?? [null, h.kind];
     mark = m;

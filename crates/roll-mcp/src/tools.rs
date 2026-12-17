@@ -296,7 +296,7 @@ impl Tool {
         })
     }
 
-    fn build_definition(&self, actions: &[Action]) -> Value {
+    fn build_definition(&self, actions: &[Action], found: Option<&catalog::Found>) -> Value {
         let mut props = Map::new();
         let mut required = Vec::new();
         for p in self.params {
@@ -333,6 +333,9 @@ impl Tool {
         let read_only = !destructive
             && (self.hint == Hint::ReadOnly || (!actions.is_empty() && (actions.iter().all(|a| *a == Action::Read) || (self.method == "GET" && actions.iter().all(|a| matches!(a, Action::Read | Action::Reveal))))));
         let idempotent = read_only || self.method == "PUT" || self.method == "DELETE";
+        // What it writes always lands on a public page or with people outside roll (a status
+        // page's incident, a notification's recipients: its row's `lands`), as reaching outside does.
+        let open_world = self.open_world || found.is_some_and(|f| matches!(f.row.lands, Some(catalog::Lands::Out(_))));
         let then = self.find_then();
         // What it starts names the tool that follows it to its end, unless it says so already.
         let description = match then {
@@ -351,7 +354,7 @@ impl Tool {
             "title": self.title,
             "description": description,
             "inputSchema": { "type": "object", "properties": props, "required": required, "additionalProperties": false },
-            "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": self.open_world },
+            "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": open_world },
             "_meta": meta,
         })
     }
@@ -2141,11 +2144,17 @@ static TOOLS: &[Tool] = &[
     t(
         "previews_create",
         "Create a preview",
-        "A preview environment for a change or a branch: the project's resources branched, its services deployed.",
+        "A preview environment for a change or a branch: the project's resources branched, its services deployed. Answers the one it already has; with page, that one's page is set too.",
         "previews",
         "POST",
         "/v1/previews",
-        &[breq("project", Ty::Str, "Workspace project (prj_…)"), breq("repo", Ty::Str, "Repo in the project, owner/name"), b("branch", Ty::Str, "Branch"), b("change", Ty::Str, "Or a change (chg_…)")],
+        &[
+            breq("project", Ty::Str, "Workspace project (prj_…)"),
+            breq("repo", Ty::Str, "Repo in the project, owner/name"),
+            b("branch", Ty::Str, "Branch"),
+            b("change", Ty::Str, "Or a change (chg_…)"),
+            b("page", Ty::Str, "The page it's about, a path of its first service (/checkout; / for none): where its link lands (previews_get's open_url) and the page its screenshots take first"),
+        ],
     ),
     t("previews_refresh", "Refresh a preview", "Redeploy a preview now.", "previews", "POST", "/v1/previews/{id}/refresh", &[req("id", "Preview id")]),
     t("previews_errors", "Preview errors", "A preview's errors over the last minutes (5-1440, default 60), grouped by service and fingerprint, with counts, first and last seen and a sample (masked as its logs are). Start here when a preview fails.", "previews", "GET", "/v1/previews/{id}/errors", &[req("id", "Preview id"), q("minutes", Ty::Int, "How far back, 5-1440 (default 60)")]),
@@ -2428,7 +2437,7 @@ static PREPARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Pre
             let found = t.route();
             let found = found.as_ref();
             let actions = t.find_actions(found);
-            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), definition: t.build_definition(&actions), actions };
+            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), definition: t.build_definition(&actions, found), actions };
             (t.name, p)
         })
         .collect()
@@ -3230,7 +3239,8 @@ mod tests {
             assert_eq!(def(n)["annotations"]["destructiveHint"], true, "{n}");
         }
         // A tool that has roll reach an address the caller chose says so (MCP's openWorldHint); the rest don't.
-        for n in ["tasks_publish", "apps_add_drain", "apps_deploy", "secrets_rotate"] {
+        // And one whose text always lands on a public page or with people outside roll (its row's `lands`).
+        for n in ["tasks_publish", "apps_add_drain", "apps_deploy", "secrets_rotate", "apps_create_incident", "apps_update_incident", "apps_update_notification"] {
             assert_eq!(def(n)["annotations"]["openWorldHint"], true, "{n}");
         }
         for n in ["storage_list_buckets", "postgres_execute", "apps_delete_drain", "secrets_set"] {

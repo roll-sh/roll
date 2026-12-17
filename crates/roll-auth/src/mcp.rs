@@ -55,6 +55,16 @@ pub fn makes_public(body: &Value, create: bool) -> bool {
 pub fn makes_public_call(tool: &str, what: &str) -> String {
     format!("{tool}, which makes a {what} public: what it writes there is anyone's to read")
 }
+
+/// What anyone reads of a public roll code bot (`GET /v1/code/owners/{owner}/bots`): a request
+/// that sets one of these on a public bot puts its text on a public page, for both flow guards.
+pub const PUBLIC_BOT_FIELDS: &[&str] = &["handle", "display_name", "role", "avatar"];
+
+/// Why a call whose text lands somewhere anyone reads sends data out (a bot session on a public
+/// repo's issue, a public bot's profile, a status page), in both flow guards' words.
+pub fn lands_public_call(tool: &str, place: &str) -> String {
+    format!("{tool}, whose text lands on {place}, anyone's to read")
+}
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 /// How long a client may keep a list (`ttlMs`): tools follow the caller's rights, which can
 /// change, so a minute.

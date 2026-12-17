@@ -242,22 +242,29 @@ impl Secrets {
     }
 
     /// Whether `identifier` may be ordered by an account without a binding: on the CA's
-    /// inventory, before its end, added by someone who still administers the project.
-    pub(super) fn inventoried(&self, project: &str, ca: &str, ca_name: &str, identifier: &str) -> Result<std::result::Result<(), String>> {
+    /// inventory, before its end, added by someone who still administers the project. `Ok(Ok(end))`:
+    /// it may, until its place on the inventory ends (`None`: until it's removed). `Ok(Err(why))`:
+    /// it may not, and why, for the audit log only: the account hears [`NOT_TAKEN`] whatever the
+    /// reason, so asking can't tell which devices are on it.
+    pub(super) fn inventoried(&self, project: &str, ca: &str, ca_name: &str, identifier: &str) -> Result<std::result::Result<Option<i64>, String>> {
         let Ok(key) = device_key(identifier) else { return Ok(Err(format!("{identifier} isn't a device's identifier"))) };
         let row: Option<(String, Option<i64>)> = self.db.read(|c| c.query_row("SELECT added_by, expires_at FROM acme_devices WHERE ca_id = ? AND identifier = ?", [ca, key.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
         let Some((added_by, expires_at)) = row else {
-            return Ok(Err(format!("{identifier} isn't on {ca_name}'s device inventory: an admin of its project adds it (roll secrets cas devices add)")));
+            return Ok(Err(format!("{key} isn't on {ca_name}'s device inventory")));
         };
         if expires_at.is_some_and(|t| t <= code_sql::now_ms()) {
-            return Ok(Err(format!("{identifier}'s place on {ca_name}'s device inventory has ended")));
+            return Ok(Err(format!("{key}'s place on {ca_name}'s device inventory has ended")));
         }
         if !self.maker_reaches(&added_by, &[(Action::Admin, Scope::whole(project))])? {
-            return Ok(Err(format!("whoever added {identifier} to {ca_name}'s device inventory can no longer reach its project")));
+            return Ok(Err(format!("whoever added {key} to {ca_name}'s device inventory ({added_by}) can no longer reach its project")));
         }
-        Ok(Ok(()))
+        Ok(Ok(expires_at))
     }
 }
+
+/// What an account without a binding hears for a device the inventory doesn't take, whatever the
+/// reason (not on it, its place ended, whoever added it gone): the same answer for every one.
+pub(super) const NOT_TAKEN: &str = "this CA doesn't issue to that device for an account without an external account binding: an admin of its project adds the device to its inventory (roll secrets cas devices add)";
 
 /// Whether `identifier` is on the inventory now, inside the write that issues its certificate.
 pub(super) fn still_inventoried(c: &code_sql::Conn<'_>, ca: &str, identifier: &str, now: i64) -> Result<bool> {

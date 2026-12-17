@@ -602,6 +602,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             slug: "c1-shop".into(),
             state: "ready".into(),
             services: Vec::new(),
+            page: None,
             resources: Vec::new(),
             sleeping_usd_month: 0.0,
             active_usd_hour: 0.0,

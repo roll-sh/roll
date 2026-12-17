@@ -107,7 +107,13 @@ gives. These calls are refused:
   (`openWorldHint` and not read-only), a write (`write`, `deploy`, `admin`) to a public repo (its
   comments, issues, changes and description), and a request whose body makes a repo or a bot
   public (`create_repo` and `create_agent_project` unless `visibility` is `private`, `make_bot`
-  unless it's `members`, or a change to `public`: only `visibility` is read, never the text);
+  unless it's `members`, or a change to `public`: only `visibility` is read, never the text), and
+  a request whose text lands somewhere anyone reads (`mcp_flow::LANDS`, the catalogue's `lands`
+  rows): `ask_bot` on a public repo's change or issue, `message_bot` and `report` in a session on
+  one (anyone who reads the repo reads the session), `change_bot` setting a public bot's `handle`,
+  `display_name`, `role` or `avatar` (anyone reads them at `GET /v1/code/owners/{owner}/bots`), and
+  a bot turn's `message_teammate` from a session on a public repo (the answer comes back into that
+  session). Only the targets and their visibility are read, never the text;
 - while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
   (`delete` when left out), and a request that changes what a bot is told (`set_bot_instructions`:
   `mcp_flow::HELD`, the catalogue's `flow_holds` rows), whatever the policy's acts.
