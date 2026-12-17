@@ -738,3 +738,35 @@ async fn a_worker_roll_cant_cover_soundly_says_no_lines() {
     assert!(!ran[0].whole, "{ran:?}");
     assert_eq!(ran[0].covered, Covered { off: Some(Off::WorkerEnded), ..Default::default() });
 }
+
+/// Where roll's browser is a task of its own it comes in through roll's proxy as a visitor does
+/// (docs/previews.md, "Checks on the fleet"): the run's key, from `$COOKIES_FILE`, is a cookie of
+/// the preview's host that the gate sees on the page and on what the page asks for, that no
+/// page's script reads, and whose file is gone once read. Real Chromium, against a gate that
+/// serves the page only to the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_runs_key_is_a_cookie_the_gate_sees_and_no_page_reads() {
+    if !browser_or_skip() {
+        return;
+    }
+    const KEY: &str = "roll_browser_pv_1=rpb_r1_0123456789abcdef";
+    const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>In</title></head><body><h1>Inside</h1><p id="c"></p>
+<script>document.cookie = "theme=dark"; fetch("/api").then((r) => r.text()).then((t) => { document.getElementById("c").textContent = "page reads [" + document.cookie + "] api says [" + t + "]"; });</script></body></html>"#;
+    let has_key = |h: &axum::http::HeaderMap| h.get("cookie").and_then(|v| v.to_str().ok()).is_some_and(|c| c.split(';').any(|c| c.trim() == KEY));
+    let app = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::get(move |h: axum::http::HeaderMap| async move {
+                if has_key(&h) { (axum::http::StatusCode::OK, axum::response::Html(PAGE)) } else { (axum::http::StatusCode::UNAUTHORIZED, axum::response::Html("<h1>Outside</h1>")) }
+            }),
+        )
+        .route("/api", axum::routing::get(move |h: axum::http::HeaderMap| async move { if has_key(&h) { "with the key" } else { "without it" } }));
+    // The file as roll's runtime writes it, for the host this run is given.
+    let (name, value) = KEY.split_once('=').unwrap();
+    let command = format!(r#"printf '[{{"name":"{name}","value":"{value}","url":"%s"}}]' "$URL" > /o/cookies.json; {}"#, roll_previews::runtime::SCREENSHOT_COMMAND);
+    let out = run_in(app, roll_previews::runtime::SCREENSHOT_IMAGE, &command, ("ROLL_SHOT_JS", include_str!("../src/shot.js")), &[("COOKIES_FILE", "/o/cookies.json".to_string())]).await;
+    let said = std::fs::read_to_string(out.path().join("s.png.json")).unwrap();
+    let text = roll_previews::page_text(&said).unwrap_or_default();
+    assert!(text.contains("Inside") && text.contains("page reads [theme=dark] api says [with the key]"), "the gate saw it on the page and its request, and the page's script didn't: {said}");
+    assert!(!said.contains(value) && !out.path().join("cookies.json").exists(), "nothing of it in what the run said, and its file is gone");
+}

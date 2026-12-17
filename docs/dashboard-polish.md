@@ -2963,6 +2963,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Editing an empty file previews its first lines as added, with no blank line removed.
 - The editor's Edit / Preview changes switch is a radio group's: one tab stop, the arrows move.
 
+## The editor's previews (#2951)
+
+- A new file has Preview changes too (its lines, all added), and a Markdown file has Preview (the
+  text as it reads, GitHub's editor's): the switch is Edit, Preview changes and, for Markdown,
+  Preview, a radio group's keys moving among them.
+- Deleting a file with a message typed asks before the page is left (its message is what leaving
+  loses).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2979,7 +2987,7 @@ Ranked by what a person notices first. The top item is in progress.
 3. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
    ref; the table isn't searchable or virtualized.
-4. **The twenty-fifth review's rest** (#2760-#2765): a new file and Markdown have no preview; delete mode doesn't guard a typed message; opening the editor runs the folder's
+4. **The twenty-fifth review's rest** (#2760-#2765): opening the editor runs the folder's
    last-change scan it doesn't use.
 5. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
