@@ -679,7 +679,7 @@ mod tests {
         .iter()
         .map(|s| num(s))
         .collect();
-        let ty = T::Numeric(None);
+        let ty = T::Numeric(-1);
         for desc in [false, true] {
             for nf in [false, true] {
                 let p = Packer::of(&[SortKey { expr: Expr::Col(0, ty.clone()), desc, nulls_first: nf, using: None }]).unwrap();
