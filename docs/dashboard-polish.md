@@ -2855,6 +2855,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   "file"` (kept as line 0), on a binary file too; it follows the file to new revisions, mirrors to
   and from GitHub as a file comment, and its suggestions don't apply. MCP's comment tool takes it.
 
+## A pending review's comments follow a new revision (#2918)
+
+- Comments written on an older revision of a pull request move to where their lines are now, as
+  its threads do (`lib/draft-carry.ts`, the server's `lines::carry` in the browser: every line
+  unchanged and still together), once the files at both heads are read. One whose lines changed is
+  kept, marked outdated in the review's list to copy, and never sent (it would land on the wrong
+  lines); a comment on the whole file follows the file; the old side's stay (the merge base).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2872,8 +2880,7 @@ Ranked by what a person notices first. The top item is in progress.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): an update from the page (the files both changed are said since #2797; it needs a store
-   operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass; a pending review's drafts kept on a
-   new revision at stale lines.
+   operation the lander lacks: a merge changeset with main as its second parent, so the merge base moves); auto-land when checks pass.
 4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
    fork's blame in lockdown.

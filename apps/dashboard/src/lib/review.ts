@@ -251,6 +251,8 @@ export const selectionLabel = (sel: Pick<LineSelection, "start" | "end">) => (se
 export interface DraftComment extends NewReviewComment {
   /** Local only. */
   id: string;
+  /** Written on an older revision whose lines changed since: kept to copy, never sent. */
+  outdated?: boolean;
 }
 
 /** Comments a reviewer has written but not submitted, kept per change in local storage. */
@@ -315,7 +317,7 @@ export function canSubmit(verdict: Verdict, body: string, comments: number) {
 /** The request body for submitting a pending review. */
 export function reviewPayload(p: PendingReview, verdict: Verdict): { verdict: Verdict; body?: string; comments?: NewReviewComment[] } {
   const body = p.body.trim();
-  const comments = p.comments.filter((c) => c.body.trim()).map(({ id: _id, ...c }) => ({ ...c, body: c.body.trim() }));
+  const comments = p.comments.filter((c) => c.body.trim() && !c.outdated).map(({ id: _id, outdated: _o, ...c }) => ({ ...c, body: c.body.trim() }));
   return { verdict, ...(body ? { body } : {}), ...(comments.length ? { comments } : {}) };
 }
 
@@ -324,7 +326,7 @@ export function reviewPayload(p: PendingReview, verdict: Verdict): { verdict: Ve
 export function draftsOnRow(p: PendingReview, path: string, l: Line | null, side?: ThreadSide, oldPath?: string | null) {
   const spots = rowSpots(l).filter((s) => !side || s.side === side);
   const at = (c: NewReviewComment) => ((c.side ?? "new") === "old" && oldPath ? oldPath : path);
-  return p.comments.filter((c) => c.path === at(c) && spots.some((s) => s.side === (c.side ?? "new") && s.line === c.line));
+  return p.comments.filter((c) => !c.outdated && c.path === at(c) && spots.some((s) => s.side === (c.side ?? "new") && s.line === c.line));
 }
 
 // ── keyboard ──
