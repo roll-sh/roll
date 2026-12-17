@@ -10329,7 +10329,8 @@ reads any key there alone.
      asking roll secrets for such a call (roll code's runners, sandboxes, found credentials and
      `roll://` keys; roll search's repositories and kept passwords; the MCP gateway's upstreams):
      it marks its caller as one (`Caller::through_mcp`) from `roll_auth::mcp::through_mcp_server`,
-     which also reads the gate's `AgentCall` on the node a forward reaches.
+     which also reads, on the node a fleet's forward reaches, the mark the hop carried signed
+     (`AgentCall` or `McpHop`, a person's session's call included; docs/mcp.md, "How it works").
   2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
      or with none named its admins and owners; never the requester; names and the reason, never a
      value; the mail names who asked, through which token if one). One of them approves or denies

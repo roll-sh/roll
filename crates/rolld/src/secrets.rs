@@ -35,7 +35,8 @@ mod syncs;
 pub use syncs::search::router as search_inference;
 
 /// What roll secrets knows of a call through roll's MCP server (roll-access's `McpCall`, which only
-/// roll MCP's in-process requests carry). Every such call is [`roll_secrets::ThroughMcp`]: a
+/// roll MCP's in-process requests carry, or a fleet's forward of one:
+/// `roll_auth::mcp::through_mcp_server`). Every such call is [`roll_secrets::ThroughMcp`]: a
 /// person's own call for others refuses it, even on their session. `X-Roll-Guard` (a credential
 /// guard's scan, audited apart as `secrets.guard`) is kept only on a request its guard tool makes
 /// (`McpCall` with tool `guard`), removed from anyone else's, so no caller can file deliberate scans
@@ -46,7 +47,7 @@ pub async fn from_roll_mcp(req: Request<Body>) -> Request<Body> {
 
 fn mark_roll_mcp(mut req: Request<Body>) -> Request<Body> {
     let call = req.extensions().get::<roll_access::evaluate::McpCall>().map(|m| &*m.tool == "guard");
-    if call.is_some() {
+    if roll_auth::mcp::through_mcp_server(req.extensions()) {
         req.extensions_mut().insert(roll_secrets::ThroughMcp);
     }
     if call != Some(true) {
@@ -5106,13 +5107,79 @@ mod tests {
         assert!(r.status().is_success(), "{method} {path}: {}", r.status());
     }
 
+    /// Two fleet nodes in process (`roll_cluster`, one Memory backend): a request with `sent`'s
+    /// extensions forwarded from `a` to `b` arrives with what `b`'s handler sees behind
+    /// `accept_forwarded` (rolld's outermost layer), plus the person `b`'s gate signs in from the
+    /// forwarded cookie. Also the owner's answer to a forged hop mark.
+    struct Fleet {
+        a: Arc<roll_cluster::Cluster>,
+        b: Arc<roll_cluster::Cluster>,
+        url: String,
+        seen: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<axum::http::Extensions>>,
+    }
+
+    impl Fleet {
+        const SECRET: &'static [u8] = b"0123456789abcdef0123456789abcdef";
+
+        async fn start() -> Fleet {
+            let store = roll_cluster::MemoryStore::new();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let join = |id: &'static str, url: String| {
+                let store = store.clone();
+                tokio::task::spawn_blocking(move || roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(store)), roll_cluster::ClusterConfig::for_tests(id, url, Fleet::SECRET)).unwrap())
+            };
+            let b = join("b", url.clone()).await.unwrap();
+            let a = join("a", "http://127.0.0.1:9".into()).await.unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/code/repos/acme/api",
+                    axum::routing::any(move |req: axum::extract::Request| {
+                        let _ = tx.send(req.extensions().clone());
+                        async { "ok" }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(b.clone(), roll_cluster::accept_forwarded));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Fleet { a, b, url, seen: tokio::sync::Mutex::new(rx) }
+        }
+
+        async fn hop(&self, sent: &axum::http::Extensions, person: &roll_auth::SignedIn) -> axum::http::Extensions {
+            let mut req = axum::http::Request::post("/v1/code/repos/acme/api").body(axum::body::Body::empty()).unwrap();
+            *req.extensions_mut() = sent.clone();
+            req.extensions_mut().remove::<roll_auth::SignedIn>();
+            let r = self.a.forward(&self.b.node(), req, 0).await;
+            assert_eq!(r.status(), 200);
+            let mut got = self.seen.lock().await.recv().await.unwrap();
+            assert_eq!(got.get::<roll_cluster::Forwarded>().map(|f| f.node.as_str()), Some("a"), "it hopped");
+            assert!(got.get::<roll_auth::mcp::McpCall>().is_none(), "no McpCall crosses");
+            got.insert(person.clone());
+            got
+        }
+
+        /// The owner's answer to a hop whose mark nobody signed: added to a signed hop, or sent alone.
+        async fn forged(&self, mark: &str) -> u16 {
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let path = "/v1/code/repos/acme/api";
+            let mut signed = self.a.sign(&axum::http::Method::POST, path);
+            signed.insert("x-roll-code-mcp", mark.parse().unwrap());
+            let added = http.post(format!("{}{path}", self.url)).headers(signed).send().await.unwrap().status().as_u16();
+            let alone = http.post(format!("{}{path}", self.url)).header("x-roll-code-mcp", mark).send().await.unwrap().status().as_u16();
+            assert_eq!(added, alone);
+            added
+        }
+    }
+
     /// A call through roll's MCP server into roll code or roll search
-    /// (`roll_auth::mcp::through_mcp_server`: roll-mcp's `McpCall`, or the gate's `AgentCall` on the
-    /// node a forward reaches) never uses a person's approved reveal, as secrets' own routes don't
-    /// (docs/secrets.md, "Approved reveals"). Where production asks for approved reveals, an admin's
-    /// look approval isn't spent by her agent enabling a runner's production secrets, nor her
-    /// lasting approval by its binding a search repository's reference to production: both are
-    /// refused, the approvals stay unspent, and her own calls then use them.
+    /// (`roll_auth::mcp::through_mcp_server`: roll-mcp's `McpCall`, or, on the owner a fleet's
+    /// forward reaches, the hop's signed mark as `McpHop` or `AgentCall`) never uses a person's
+    /// approved reveal, as secrets' own routes don't (docs/secrets.md, "Approved reveals"). Where
+    /// production asks for approved reveals, an admin's look approval isn't spent by her agent
+    /// enabling a runner's production secrets, nor her lasting approval by its binding a search
+    /// repository's reference to production, on the node that took the call or on the owner it's
+    /// forwarded to (her session's call included): all are refused, the approvals stay unspent, and
+    /// her own calls (forwarded too) then use them. A hop mark nobody signed is refused.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_through_roll_mcp_never_spends_a_persons_approval_in_code_or_search() {
         use code_control::SecretEnv;
@@ -5145,16 +5212,28 @@ mod tests {
         hers.insert(ada.clone());
         let mut agents = hers.clone();
         agents.insert(roll_auth::mcp::McpCall { tool: "code_enable_runner".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
-        // A forward's: the owner's gate marks an agent's call it decided, and no `McpCall` crosses.
-        let mut forwarded = hers.clone();
-        forwarded.insert(roll_auth::AgentCall);
+        // Forwarded to the repo's or cluster's owner on a fleet: her agent's call on her session
+        // (no `AgentCall`: a session is a person to the gate), and a call the gate decided as an
+        // agent's; her own call arrives unmarked.
+        let fleet = Fleet::start().await;
+        let sessions_hop = fleet.hop(&agents, &ada).await;
+        assert!(sessions_hop.get::<roll_auth::mcp::McpHop>().is_some());
+        let mut decided = agents.clone();
+        decided.insert(roll_auth::AgentCall);
+        let agents_hop = fleet.hop(&decided, &ada).await;
+        assert!(agents_hop.get::<roll_auth::AgentCall>().is_some());
+        let hers_hop = fleet.hop(&hers, &ada).await;
+        assert!(!roll_auth::mcp::through_mcp_server(&hers_hop), "unmarked stays unmarked");
+        for mark in ["mcp", "agent"] {
+            assert_eq!(fleet.forged(mark).await, 401, "a hop mark nobody signed");
+        }
         let no_spend = |e: &str| assert!(e.contains("never uses one") && !e.contains("fake-production-url"), "{e}");
 
         // roll code: enabling a runner's production secrets reveals production as whoever asks.
         let code = super::ForCode::default();
         code.set(secrets.clone(), ws.clone());
         let look = approved(json!({ "reason": "the runner deploys production" }));
-        for ext in [&agents, &forwarded] {
+        for ext in [&agents, &sessions_hop, &agents_hop] {
             let asker = code_control::SecretsAsker::of(ext);
             assert!(asker.mcp);
             match code.enable_for_runner("acme/api", "production", &asker).await {
@@ -5163,7 +5242,7 @@ mod tests {
             }
             assert_eq!(state(&look), "approved", "unspent");
         }
-        let asker = code_control::SecretsAsker::of(&hers);
+        let asker = code_control::SecretsAsker::of(&hers_hop);
         assert!(!asker.mcp);
         assert_eq!(code.enable_for_runner("acme/api", "production", &asker).await.map_err(|e| e.to_string()).unwrap(), "usr_ada");
         assert_eq!(state(&look), "used");
@@ -5178,14 +5257,14 @@ mod tests {
             other => panic!("binding production waits on a lasting approval: {:?}", other.map(|m| m.to_string())),
         };
         let kept = approved(json!({ "kind": "lasting", "lasting": lasting, "reason": "the logs cluster's snapshots" }));
-        for ext in [&agents, &forwarded] {
+        for ext in [&agents, &sessions_hop, &agents_hop] {
             match search.may_write(&search_control::secret_refs::Who::of(ext), &holder, reference).await {
                 Err(search_control::secret_refs::Refused::Forbidden(e)) => no_spend(&e),
                 other => panic!("an agent's call spent or skipped her approval: {other:?}"),
             }
             assert_eq!(state(&kept), "approved", "unspent");
         }
-        assert_eq!(search.may_write(&search_control::secret_refs::Who::of(&hers), &holder, reference).await.unwrap(), "usr_ada");
+        assert_eq!(search.may_write(&search_control::secret_refs::Who::of(&hers_hop), &holder, reference).await.unwrap(), "usr_ada");
         assert_eq!(state(&kept), "used");
     }
 
