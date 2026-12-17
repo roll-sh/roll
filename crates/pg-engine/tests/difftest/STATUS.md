@@ -482,7 +482,9 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
    candidates onto origin's head (a conflicting one is left out), runs the full train once,
    pushes the combination with `tools/push.sh` when green, and keeps its clippy warnings for
    quick-check. After a batch it deletes pg-engine's build and the path crates' and keeps the
-   locked dependencies' and one ICU4C build for the next (agent 363; header). Red, it re-runs the failing stages (and only the failing tests: `lib::<path>` as
+   locked dependencies' and one ICU4C build for the next (agent 363; header). The train takes
+   no heavy slot (`HEAVY_NO_SLOT=1`), and an agent's job waits for it with `tools/train-wait.sh`,
+   which gives the job's slot back meanwhile (tools/heavy.sh's header). Red, it re-runs the failing stages (and only the failing tests: `lib::<path>` as
    `--lib`, `<target>::<name>` as `--test <target>`, each `--exact`; `TRAIN_PLAN=1` on
    verification-train.sh prints that mapping, agent 293) on the same combination
    (passing then: a flake, everything lands), else on halving prefixes to name the candidate at

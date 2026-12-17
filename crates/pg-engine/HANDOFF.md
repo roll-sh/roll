@@ -44556,6 +44556,16 @@ Cargo.toml has `[profile.verify-power]` (verify, another directory) and verifica
 starts that build with the others; with TRAIN_PGO_PROFDATA it stays the dist build it was.
 quick-check's power cut build is unchanged (`$QC_PROFILE`, beside its tests).
 
+**A heavy slot is for work, not for waiting** (cand/a363-5). Train 20261217-224952 stood 9
+minutes before its first stage: batch-train.sh ran it under heavy.sh, all six slots were held by
+agents' chains parked at their train guards, and the chains waited for the train. heavy.sh:
+`HEAVY_NO_SLOT=1` takes no slot (batch-train.sh sets it: one train at a time by its own lock;
+the disk guard, the caps and nice stay), and `heavy.sh --park <command>` runs a command with the
+job's slot given back and takes a slot again after. `tools/train-wait.sh [-q]` is the guard for
+chains: returns after 3 readings 40 s apart with no train (`-q`: none queued either), parked
+through heavy.sh while there is one. tools/test-heavy.py reproduces the deadlock (origin's
+heavy.sh times out on it) and checks a parked chain holds no slot and has one again after.
+
 **Left** (ranked, with the coordinator): the numbers for the caps, from a train run with them;
 quick-check's second engine build (129 of 544 source
 files carry unit tests, so most runs build the lib's tests too); the engine's own compile time

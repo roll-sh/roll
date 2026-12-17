@@ -167,7 +167,8 @@ train() {
   [ -n "$J$T$PL" ] && log "caps: ${J:+jobs $J }${T:+threads $T }${PL:+pool $PL}"
   ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
   mkdir -p "$ICU"
-  taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" PG_ICU_CACHE="$ICU" \
+  # (No heavy slot: agents' parked jobs hold them while a train runs, heavy.sh's header.)
+  HEAVY_NO_SLOT=1 taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" PG_ICU_CACHE="$ICU" \
     ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
     ${RP:+TRAIN_PORTS="$RP"} ${IREF:+TRAIN_ISO_REF="127.0.0.1:$IREF"} TRAIN_NO_CHECKOUT=1 CARGO_TARGET_DIR="$WT/target" \
     TRAIN_STAGES="${1:-build,clippy,tests,checked,crash,power,regress,iso,dump}" TRAIN_TESTS="${2:-}" \
