@@ -13,9 +13,11 @@ import { ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, pr
  * Shown above the change requests, beside the approvals that already render there.
  */
 export function RevealRequests({ env }: { env: Environment }) {
-  const { api } = useSecrets();
+  const { api, search } = useSecrets();
   const list = useLoad(() => api.revealRequests(env.slug), [api, env.slug]);
-  const [asking, setAsking] = useState(false);
+  // A refusal elsewhere (roll apps' `link`) names the folder and keys it read: asked filled in.
+  const named = search.keys?.split(",").filter(Boolean);
+  const [asking, setAsking] = useState(!!named?.length);
   const changed = (next: RevealRequest) => list.set([next, ...(list.data ?? []).filter((r) => r.id !== next.id)]);
   const shown = (list.data ?? []).filter((r) => r.state === "open" || r.state === "approved");
   return (
@@ -29,7 +31,7 @@ export function RevealRequests({ env }: { env: Environment }) {
         </button>
       </div>
       <ErrorNote error={list.error} />
-      {asking && <AskReveal env={env.slug} onOpened={(r) => (changed(r), setAsking(false))} />}
+      {asking && <AskReveal env={env.slug} initial={{ path: search.path, keys: named }} onOpened={(r) => (changed(r), setAsking(false))} />}
       {shown.map((r) => (
         <RevealRow key={r.id} env={env} request={r} onChanged={changed} />
       ))}

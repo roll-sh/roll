@@ -239,8 +239,9 @@ pub struct Approval {
     pub code: &'static str,
     pub why: String,
     pub lasting: Option<serde_json::Value>,
-    /// Where the person asks for it: the environment's requests in the dashboard, filled in by roll
-    /// apps where it knows the project and environment (`crate::reveal_request_link`).
+    /// Where the person asks for it: the environment's requests in the dashboard
+    /// (`crate::reveal_request_link`), with the folder and keys refused when the source knows
+    /// them, else filled in by roll apps from the project and environment.
     pub link: Option<String>,
 }
 
