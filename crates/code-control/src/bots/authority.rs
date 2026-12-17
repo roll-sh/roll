@@ -77,6 +77,15 @@ impl Code {
         Ok(())
     }
 
+    /// `403 person_update`: Update branch is a person's (an agent merges on its own machine and
+    /// pushes, as it does any change).
+    pub(crate) fn refuse_agent_update(caller: &Caller) -> Result<()> {
+        if caller.bot().is_some() || caller.agent().is_some() {
+            return Err(Error::Coded(403, "person_update", "A person updates a pull request's branch here: an agent merges and pushes.".into()));
+        }
+        Ok(())
+    }
+
     /// `403 lead_no_code`: a planning turn writes no code (§7.5): no change, no clone, no publish, no
     /// git grant. Enforced here and in [`BotCaller::may_push`], not by its prompt.
     pub(crate) fn refuse_lead_code(caller: &Caller) -> Result<()> {
