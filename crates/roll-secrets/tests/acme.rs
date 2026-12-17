@@ -188,14 +188,6 @@ fn problem(e: instant_acme::Error) -> String {
     }
 }
 
-/// A problem document's detail.
-fn detail(e: instant_acme::Error) -> String {
-    match e {
-        instant_acme::Error::Api(p) => p.detail.unwrap_or_default(),
-        e => panic!("not a problem document: {e}"),
-    }
-}
-
 fn dns(name: &str) -> Identifier {
     Identifier::Dns(name.into())
 }
@@ -476,15 +468,41 @@ fn device(serial: &str) -> Identifier {
 /// An order for `serial`, its device-attest-01 answered with what `attest` makes of the token and
 /// key authorization: the order, and the challenge's outcome (its problem type).
 async fn attested(account: &Account, serial: &str, attest: impl FnOnce(&str, &str) -> Vec<u8>) -> (Order, Result<(), String>) {
+    let (order, outcome) = attested_problem(account, serial, attest).await;
+    (order, outcome.map_err(problem))
+}
+
+/// [`attested`], with the challenge's whole problem.
+async fn attested_problem(account: &Account, serial: &str, attest: impl FnOnce(&str, &str) -> Vec<u8>) -> (Order, Result<(), instant_acme::Error>) {
     let mut order = account.new_order(&NewOrder::new(&[device(serial)])).await.unwrap();
     let outcome = {
         let mut authzs = order.authorizations();
         let mut a = authzs.next().await.unwrap().unwrap();
         let mut ch = a.challenge(ChallengeType::DeviceAttest01).expect("a device-attest-01 challenge");
         let att = attest(&ch.token.clone(), ch.key_authorization().as_str());
-        ch.send_device_attestation(&DeviceAttestation { att_obj: att.into() }).await.map(|_| ()).map_err(problem)
+        ch.send_device_attestation(&DeviceAttestation { att_obj: att.into() }).await.map(|_| ())
     };
     (order, outcome)
+}
+
+/// An Apple device `serial` (holding `key`) ordered, attested and finalized: its certificate's
+/// serial, or finalize's problem.
+async fn enroll(account: &Account, vendor: &Vendor, key: &KeyPair, serial: &str) -> Result<String, instant_acme::Error> {
+    let (mut order, outcome) = attested(account, serial, |token, _| apple(vendor, key, token, serial)).await;
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(order.poll_ready(&RetryPolicy::new().initial_delay(FAST)).await.unwrap(), OrderStatus::Ready);
+    order.finalize_csr(&device_csr(key)).await?;
+    let chain = order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap();
+    let leaf = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next().unwrap().unwrap();
+    Ok(leaf.parse_x509().unwrap().raw_serial().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A problem's type and detail.
+fn api(e: instant_acme::Error) -> (String, String) {
+    match e {
+        instant_acme::Error::Api(p) => (p.r#type.unwrap_or_default().trim_start_matches("urn:ietf:params:acme:error:").to_string(), p.detail.unwrap_or_default()),
+        e => panic!("not a problem document: {e}"),
+    }
 }
 
 const FAST: std::time::Duration = std::time::Duration::from_millis(10);
@@ -563,8 +581,10 @@ async fn an_android_device_gets_a_certificate_for_the_key_its_tee_attested() {
 }
 
 /// Apple's MDM ACME payload sends no External Account Binding: with `no_binding` on, such an account
-/// orders only a device on the CA's inventory. A device keeps two certificates through it (a third
-/// supersedes the oldest), and taking it off revokes what it got.
+/// orders only a device on the CA's inventory, read only once the device's hardware attested it. A
+/// device renews once its certificate has used half its life, a few times a day at most, and keeps
+/// two certificates through it (a third supersedes the oldest); taking it off, or moving its end
+/// earlier, revokes what it got.
 #[tokio::test]
 async fn a_device_on_the_inventory_enrolls_without_a_binding() {
     let s = Setup::new().await;
@@ -577,49 +597,75 @@ async fn a_device_on_the_inventory_enrolls_without_a_binding() {
     s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "apple": true, "no_binding": true } }))).await;
     assert_eq!(s.ok(Method::GET, &directory[API.len()..], None).await["meta"]["externalAccountRequired"], false);
     let account = s.account(&directory, None).await.unwrap();
+    let key = KeyPair::generate().unwrap();
 
-    // Refused: a device that isn't on the inventory, and any DNS name.
-    assert_eq!(problem(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0001")])).await.err().unwrap()), "rejectedIdentifier");
+    // Refused: any DNS name; and a device that isn't on the inventory, only once its own hardware
+    // attested it (its order is made: ordering can't read the inventory).
     assert_eq!(problem(account.new_order(&NewOrder::new(&[dns("api.svc.internal")])).await.err().unwrap()), "rejectedIdentifier");
+    let (_, outcome) = attested(&account, "FAKE-SERIAL-0001", |token, _| apple(&apple_vendor, &key, token, "FAKE-SERIAL-0001")).await;
+    assert_eq!(outcome, Err("rejectedIdentifier".into()));
 
     // On the inventory (matched without regard to case): issued for the key it attested.
     let added = s.ok(Method::POST, &format!("/cas/{id}/acme/devices"), Some(json!({ "devices": [{ "identifier": "fake-serial-0001", "label": "test ipad" }, { "identifier": "FAKE-SERIAL-0002" }] }))).await;
     assert_eq!((added["added"].as_u64(), added["total"].as_i64()), (Some(2), Some(2)), "{added}");
-    let key = KeyPair::generate().unwrap();
-    let (account, apple_vendor, key) = (&account, &apple_vendor, &key);
-    let enroll = || async move {
-        let (mut order, outcome) = attested(account, "FAKE-SERIAL-0001", |token, _| apple(apple_vendor, key, token, "FAKE-SERIAL-0001")).await;
-        assert_eq!(outcome, Ok(()));
-        assert_eq!(order.poll_ready(&RetryPolicy::new().initial_delay(FAST)).await.unwrap(), OrderStatus::Ready);
-        order.finalize_csr(&device_csr(key)).await.unwrap();
-        let chain = order.poll_certificate(&RetryPolicy::new().initial_delay(FAST)).await.unwrap();
-        let leaf = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next().unwrap().unwrap();
-        leaf.parse_x509().unwrap().raw_serial().iter().map(|b| format!("{b:02x}")).collect::<String>()
-    };
-    let (oldest, renewed, serial) = (enroll().await, enroll().await, enroll().await);
+    let oldest = enroll(&account, &apple_vendor, &key, "FAKE-SERIAL-0001").await.unwrap();
+
+    // It renews once its certificate has used half its life; two live at once, a third supersedes.
+    let (kind, why) = api(enroll(&account, &apple_vendor, &key, "FAKE-SERIAL-0001").await.err().unwrap());
+    assert_eq!(kind, "rateLimited", "{why}");
+    assert!(why.contains("more than half its life left"), "{why}");
+    let age = || s.db.write(|c| c.execute("UPDATE ca_certs SET issued_at = issued_at - ? WHERE ca_id = ?", code_sql::params![60 * 86_400_000_i64, id.as_str()]));
+    age().unwrap();
+    let renewed = enroll(&account, &apple_vendor, &key, "FAKE-SERIAL-0001").await.unwrap();
+    age().unwrap();
+    let serial = enroll(&account, &apple_vendor, &key, "FAKE-SERIAL-0001").await.unwrap();
     let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
     let revoked = |serial: &str| listed.as_array().unwrap().iter().find(|c| c["serial"] == serial).unwrap()["reason"].as_str().map(String::from);
     assert_eq!((revoked(&oldest).as_deref(), revoked(&renewed), revoked(&serial)), (Some("superseded"), None, None), "{listed}");
 
-    // Taken off: no new order, and its certificate is revoked.
+    // Revoking its own to order again stops at a few a day (each would be on the CRL).
+    let looping = s.account(&directory, None).await.unwrap();
+    let (mut newest, mut issued) = (serial, 0);
+    let (kind, why) = loop {
+        assert_eq!(s.call(Method::POST, &format!("/cas/{id}/revoke"), Some(json!({ "serial": newest }))).await.0, StatusCode::NO_CONTENT);
+        match enroll(&looping, &apple_vendor, &key, "FAKE-SERIAL-0001").await {
+            Ok(next) => (newest, issued) = (next, issued + 1),
+            Err(e) => break api(e),
+        }
+        assert!(issued < 10, "never refused");
+    };
+    assert_eq!((kind.as_str(), issued), ("rateLimited", roll_secrets::acme::DEVICE_ISSUES_PER_DAY - 1), "{why}");
+
+    // Taken off: no new certificate, and the one it still holds (the loop revoked its newest) is
+    // revoked.
     let page = s.ok(Method::GET, &format!("/cas/{id}/acme/devices?limit=1"), None).await;
     assert_eq!((page["devices"][0]["identifier"].as_str(), page["next"].as_str(), page["total"].as_i64()), (Some("FAKE-SERIAL-0001"), Some("FAKE-SERIAL-0001"), Some(2)), "{page}");
     let removed = s.ok(Method::POST, &format!("/cas/{id}/acme/devices/remove"), Some(json!({ "identifiers": ["FAKE-SERIAL-0001"] }))).await;
-    assert_eq!((removed["removed"].as_u64(), removed["revoked"].as_u64()), (Some(1), Some(2)), "{removed}");
-    assert_eq!(problem(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0001")])).await.err().unwrap()), "rejectedIdentifier");
+    assert_eq!((removed["removed"].as_u64(), removed["revoked"].as_u64()), (Some(1), Some(1)), "{removed}");
+    let (_, outcome) = attested(&looping, "FAKE-SERIAL-0001", |token, _| apple(&apple_vendor, &key, token, "FAKE-SERIAL-0001")).await;
+    assert_eq!(outcome, Err("rejectedIdentifier".into()));
     let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
-    assert!(listed.as_array().unwrap().iter().any(|c| c["serial"] == serial.as_str() && c["revoked_at"].is_i64()), "{listed}");
+    assert!(listed.as_array().unwrap().iter().any(|c| c["serial"] == renewed.as_str() && c["revoked_at"].is_i64()), "{listed}");
 
     // A device the inventory doesn't take gets one answer, whatever the reason (never on it, its
     // place ended): asking can't read the inventory. Why is in the project's audit log.
+    let fresh = s.account(&directory, None).await.unwrap();
     let soon = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 1_500;
     s.ok(Method::POST, &format!("/cas/{id}/acme/devices"), Some(json!({ "devices": [{ "identifier": "FAKE-SERIAL-0003", "expires_at": soon }] }))).await;
     tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
-    let never = detail(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0009")])).await.err().unwrap());
-    let ended = detail(account.new_order(&NewOrder::new(&[device("FAKE-SERIAL-0003")])).await.err().unwrap());
-    assert_eq!(never, ended);
+    let refused = |serial: &'static str| attested_problem(&fresh, serial, |token, _| apple(&apple_vendor, &key, token, serial));
+    let (never, ended) = (refused("FAKE-SERIAL-0009").await.1.err().map(api).unwrap(), refused("FAKE-SERIAL-0003").await.1.err().map(api).unwrap());
+    assert_eq!((never.0.as_str(), &never), ("rejectedIdentifier", &ended));
     let audit = s.ok(Method::GET, "/audit", None).await;
     assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "ca.acme.device.refused" && e["summary"].as_str().unwrap().contains("has ended")), "{audit}");
+
+    // Its end moved earlier: what it holds that would outlive it is revoked.
+    let other = enroll(&fresh, &apple_vendor, &key, "FAKE-SERIAL-0002").await.unwrap();
+    let earlier = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 3_600_000;
+    let added = s.ok(Method::POST, &format!("/cas/{id}/acme/devices"), Some(json!({ "devices": [{ "identifier": "FAKE-SERIAL-0002", "expires_at": earlier }] }))).await;
+    assert_eq!(added["revoked"].as_u64(), Some(1), "{added}");
+    let listed = s.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
+    assert!(listed.as_array().unwrap().iter().any(|c| c["serial"] == other.as_str() && c["reason"] == "cessationOfOperation"), "{listed}");
 
     // Turned off again: the account stops at once.
     s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "device_attest": { "apple": true } }))).await;

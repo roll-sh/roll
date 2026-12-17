@@ -599,14 +599,45 @@ impl RevealGate {
                 return Ok(crate::lasting::Lasted::one(env_id, id.clone()));
             }
         }
-        let env = &l.environment;
-        Err(Error::LastingApprovalRequired(
-            format!(
-                "{what}: that's lasting access to {env}, whose protection asks for approved reveals, so it needs another person's approval for exactly this first (a look approval never pays for it): ask for it (POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests {{\"kind\": \"lasting\", \"lasting\": <this answer's lasting>, \"reason\"}}, `roll secrets -e {env} reveal-requests open --lasting '<it>'`, or the dashboard) and make it again once it's approved: an approval is good for this one, once, within an hour, from the session or token that asked"
-            ),
-            Box::new(l.clone()),
-        ))
+        Err(lasting_refusal(project, l))
     }
+
+    /// [`RevealGate::lasting`] inside the write that makes registration `l` (`l.environment` one
+    /// environment): its approval used there, so the registration and every approval it uses
+    /// happen together or not at all (a promote's change, or the change request it opens). Only
+    /// the database: the write may run it again.
+    pub(crate) fn lasting_in(&self, c: &Conn<'_>, caller: &Caller, project: &str, l: &Lasting, now: i64) -> Result<()> {
+        let env_id: Option<String> = c
+            .query_row(
+                "SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1",
+                [project, l.environment.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(env_id) = env_id else { return Ok(()) };
+        let id: Option<String> = c
+            .query_row(
+                "SELECT id FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND kind = 'lasting' AND digest = ? AND state = 'approved' AND decided_at > ? ORDER BY decided_at LIMIT 1",
+                params![env_id, self.person, self.credential, l.digest(project), now - USE_MS],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else { return Err(lasting_refusal(project, l)) };
+        let mac = self.keys.as_deref().ok_or_else(|| Error::Unavailable("roll secrets is sealed".into()))?;
+        c.execute("UPDATE reveal_requests SET state = 'used', used_at = ? WHERE id = ? AND state = 'approved'", params![now, id])?;
+        audit::record(c, mac, project, caller, "reveal_request.use", Some(&l.environment), Some(&l.folder()), l.keys.as_deref().unwrap_or_default(), &format!("lasting access under {id}: {}", l.what()), now)
+    }
+}
+
+/// 403 `lasting_approval_required` for registration `l`, carrying it to open a request with.
+fn lasting_refusal(project: &str, l: &Lasting) -> Error {
+    let (what, env) = (l.what(), &l.environment);
+    Error::LastingApprovalRequired(
+        format!(
+            "{what}: that's lasting access to {env}, whose protection asks for approved reveals, so it needs another person's approval for exactly this first (a look approval never pays for it): ask for it (POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests {{\"kind\": \"lasting\", \"lasting\": <this answer's lasting>, \"reason\"}}, `roll secrets -e {env} reveal-requests open --lasting '<it>'`, or the dashboard) and make it again once it's approved: an approval is good for this one, once, within an hour, from the session or token that asked"
+        ),
+        Box::new(l.clone()),
+    )
 }
 
 /// Asking to reveal (`POST …/reveal-requests`).
