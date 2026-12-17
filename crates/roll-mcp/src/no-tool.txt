@@ -181,6 +181,9 @@ DELETE /v1/secrets/projects/{project}/cas/{id}                                 a
 PATCH /v1/secrets/projects/{project}/cas/{id}/acme                             an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/cas/{id}/acme/eab                          an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/cas/{id}/acme/eab/{eab}                  an outside integration's setup: an admin's, with its credentials
+GET /v1/secrets/projects/{project}/cas/{id}/acme/devices                       an outside integration's setup: an admin's, a CA's device inventory
+POST /v1/secrets/projects/{project}/cas/{id}/acme/devices                      an outside integration's setup: an admin's, a CA's device inventory
+POST /v1/secrets/projects/{project}/cas/{id}/acme/devices/remove               an outside integration's setup: an admin's, a CA's device inventory
 POST /v1/secrets/projects/{project}/cas/{id}/est/bindings                      an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}          an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}           an outside integration's setup: an admin's, with its credentials

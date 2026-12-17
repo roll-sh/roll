@@ -954,6 +954,13 @@ impl Secrets {
         // (acme/attest.rs).
         db.add_column("cas", "acme_device_attest", "TEXT")?;
         db.add_column("acme_authz", "attested", "TEXT")?;
+        // Accounts without a binding (acme/devices.rs): the client address an account and its
+        // orders came from (counted per hour), and the device a certificate went to through the
+        // CA's inventory (revoked when it's taken off).
+        db.add_column("acme_accounts", "ip", "TEXT")?;
+        db.add_column("acme_orders", "ip", "TEXT")?;
+        db.add_column("acme_certs", "device", "TEXT")?;
+        db.ensure_schema(acme::INDEXES)?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;
         // A leak's revocation held for an admin (public_certs.rs): why; the job doesn't send it.
