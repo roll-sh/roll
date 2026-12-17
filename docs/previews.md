@@ -2175,7 +2175,8 @@ through roll's proxy on the preview's public host, with a key made for that one 
   loads (a `POST` from its script, a state's step that submits a form) gets the gate's answer
   for that request and says so among its failed requests, unless the run signs in.
 - **What it doesn't yet** (a new item in `## Next`). The engine asks for none of these here
-  and the preview's activity says which the project wanted, once:
+  and the preview's activity says which the project wanted, once. What isn't taken holds no
+  change: a flow that wasn't replayed is no failed flow, and the review is of the pages taken:
   - **flows**: a flow replays on a copy of the service and its data that's shut in on a
     network with no route out, on a host no visitor reaches. Fargate closes no network
     ("Roll-only egress on the fleet"), and the proxy has no way in to a copy;
