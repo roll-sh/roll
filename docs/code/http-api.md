@@ -582,7 +582,7 @@ EntryState = "waiting" | "testing" | "bisecting" | "landing" | "ejected" | "land
 A change in the queue has state "queued". Ejected for a conflict: state "conflict" (with `conflict`);
 for failing checks or a blocker: back to "open", with `queue.state` "ejected" and `queue.error`.
 
-GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds it, any case (at most 200 bytes); author: by them, any case (roll's author or the account on its host); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; author, label and review_requested at most 100 bytes; limit 1–200 (200); 400 for another state or limit
+GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); author: by them, any case (roll's author, the account on its host, or the person who opened it); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; author, label and review_requested at most 100 bytes; limit 1–200 (200); 400 for another state or limit
 POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + message + files), work_item?, author?, draft?} → Change
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
@@ -1014,11 +1014,15 @@ GET|PUT|DELETE /v1/code/changes/{id}/viewed → {[path]: print} | 204    a perso
 POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 201 {id /* att_… */, name, content_type, size, url, markdown /* ![name](url) */}
       a picture for a comment (GitHub's paste or drop into a comment box): whoever may comment (a person or a bot who reads
       the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 404 for a repo they don't read). PNG, JPEG, GIF or WebP, told by its bytes (415
-      `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB, `attachments_quota` past 200 MiB a
-      person a day, `repo_attachments_full` past 2 GiB a repo. `url` is absolute (this API's public address)
+      `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB, `attachments_quota` past 300 pictures
+      or 200 MiB a day (a person's, or a bot's own), `repo_attachments_full` past 2 GiB a repo. `url` is absolute (this
+      API's public address)
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
-      for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). They go with the repo
+      for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
+      to the same picture under its new name. They go with the repo
+DELETE /v1/code/repos/{owner}/{repo}/attachments/{id} → 204    a picture taken down (it stops showing where comments link
+      it): whoever uploaded it or a writer of the repo (403 for anyone else who reads it, 404 otherwise)
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
       issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`
@@ -1275,7 +1279,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
-GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&author=&assignee=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; label: with it, any case; author: opened by that person, assignee: assigned to them (names, any case; `@me` is the caller, 400 for one that's no person or bot; assignee `none`: to nobody); label, author and assignee at most 100 bytes; before: numbered below it (the next page); q: the title holds it, any case (at most 200 bytes); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
+GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&author=&assignee=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; label: with it, any case; author: opened by that person, assignee: assigned to them (names, any case; `@me` is the caller, 400 for one that's no person or bot; assignee `none`: to nobody); label, author and assignee at most 100 bytes; before: numbered below it (the next page); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
 POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, parent_id?, acceptance?} → WorkItem
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204

@@ -11,7 +11,8 @@ import { CONDITIONS, routineWhen } from "@/lib/bot-together";
 import { ApiError } from "@/lib/code-call";
 import { botAppHref } from "@/lib/bots-panel";
 import { ago, formatDateTime } from "@/lib/time";
-import { DotLine, errorText, Failed, field, ghost, Rows, Section, solid, useLoad } from "./app-ui";
+import { DotLine, Failed, field, ghost, Rows, Section, solid, useLoad } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { useNow } from "./clock";
 import { StateGlyph } from "./state-glyph";
 

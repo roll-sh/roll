@@ -13,7 +13,7 @@ import { isExpandedPage, openTeammate, panelHref, type PanelView } from "@/lib/b
 import { addTeamBot, useTeam } from "@/lib/bots-team";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
-import { errorText } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { ColorRow, faceChoices, FaceRow } from "./look";
 import { setNewBotOpen, useNewBotOpen } from "./new-bot-open";

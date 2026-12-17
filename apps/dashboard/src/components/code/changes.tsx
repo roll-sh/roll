@@ -55,6 +55,7 @@ import { RepoConversation } from "@/components/bots/comments";
 import { MentionTextarea } from "@/components/bots/mention-list";
 import { ReviewTextBox, type ReviewTextProps } from "./review-text";
 import { usePictures } from "./use-pictures";
+import { uploading } from "@/lib/comment-pictures";
 import { LinkedIssue } from "./linked-issue";
 import { useReactions } from "@/components/bots/reactions";
 import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
@@ -68,9 +69,9 @@ function ReviewBox({ repo, inputRef, ...p }: ReviewTextProps & { repo: string })
   return (
     <>
       <MentionTextarea {...p} inputRef={ref} repo={repo} peopleOnly onPaste={pictures.onPaste} onDrop={pictures.onDrop} onDragOver={pictures.onDragOver} />
-      {(pictures.note || pictures.busy > 0) && (
+      {(pictures.note || uploading(p.value)) && (
         <p role={pictures.note ? "alert" : "status"} className={`mt-1 text-[12px] ${pictures.note ? "text-danger" : "text-subtle"}`}>
-          {pictures.note ?? "Uploading a picture…"}
+          {pictures.note ?? "Uploading…"}
         </p>
       )}
     </>
