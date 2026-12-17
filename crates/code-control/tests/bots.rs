@@ -4198,6 +4198,39 @@ impl code_control::AppsReach for FakeApps {
     }
 }
 
+/// acme's agents stream (`GET /v1/code/agents/acme/events`) as its admin reads it.
+struct Stream {
+    body: axum::body::BodyDataStream,
+    buf: String,
+}
+
+impl Stream {
+    async fn open(w: &World) -> Stream {
+        let req = axum::http::Request::get("/v1/code/agents/acme/events").header("authorization", format!("Bearer {}", A.unwrap())).body(axum::body::Body::empty()).unwrap();
+        let resp = w.a.send(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        Stream { body: resp.into_body().into_data_stream(), buf: String::new() }
+    }
+
+    /// The next `bot_routine` event for which `f` holds.
+    async fn routine_until(&mut self, f: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            if let Some(end) = self.buf.find("\n\n") {
+                let block: String = self.buf.drain(..end + 2).collect();
+                if let Some(d) = block.lines().find_map(|l| l.strip_prefix("data:"))
+                    && let Ok(agent_proto::StreamEvent::BotRoutine { routine }) = serde_json::from_str(d.trim())
+                    && f(&routine)
+                {
+                    return *routine;
+                }
+                continue;
+            }
+            let chunk = tokio::time::timeout(PATIENCE, self.body.next()).await.expect("a routine's event in time").expect("open").unwrap();
+            self.buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+}
+
 impl World {
     /// Fire routine `id` now, as its cron would.
     fn fire(&self, id: &str) {
@@ -4257,8 +4290,11 @@ async fn service_failing_skips_a_healthy_night() {
     let (s, r) = w.as_person("ana", "POST", path, Some(body)).await;
     assert_eq!((s, r["only_if"]["kind"].as_str()), (StatusCode::CREATED, Some("service_failing")), "{r}");
     let id = r["id"].as_str().unwrap().to_string();
+    // The dashboard hears of the skip on the agents stream, with no reload.
+    let mut stream = Stream::open(&w).await;
     w.fire(&id);
-    w.routine_until(&id, "the healthy night's note", |r| r["note"] == "Skipped: svc_web's staging is healthy.").await;
+    let live = stream.routine_until(|r| r["id"] == id.as_str() && r["note"] == "Skipped: svc_web's staging is healthy.").await;
+    assert_eq!(live["only_if"]["service"].as_str(), Some("svc_web"), "{live}");
     assert!(home.sent("bot.start").is_empty(), "no model on a healthy night");
     apps.attention.lock().unwrap().push("deploy_failed");
     w.fire(&id);
@@ -4329,6 +4365,8 @@ async fn an_ask_parks_and_resumes_on_yes() {
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Waiting for Ana's yes to deploy staging." })).await, StatusCode::NO_CONTENT);
     let v = w.chat_until("ana", "the turn parked", |v| v["turns"][0]["reason"] == "parked").await;
     assert_eq!((v["turns"][0]["state"].as_str(), v["turns"][0]["reason_text"].as_str()), (Some("done"), Some("Waiting on @ana: Deploy web to staging")), "{v}");
+    let r = w.routine_until(&id, "the routine says whom it waits on", |r| r["waiting"]["on"] == "ana").await;
+    assert_eq!((r["waiting"]["request"].as_str(), r["waiting"]["what"].as_str()), (Some("brq_park"), Some("Deploy web to staging")), "{r}");
     w.fire(&id);
     w.routine_until(&id, "the next firing waits", |r| r["note"] == "Skipped: the last run waits on @ana.").await;
     let (s, answered) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/requests/brq_park/answer", Some(json!({ "option": "approve" }))).await;

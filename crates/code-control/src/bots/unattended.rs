@@ -285,6 +285,7 @@ pub async fn rules_for_turn(code: &Arc<Code>, turn: &str) -> Result<Vec<roll_aut
     if !left_out.is_empty() {
         let note = format!("This run asks for what it was approved in advance to do: {}.", left_out.join("; "));
         code.db.sql().execute("UPDATE bot_schedules SET note = ? WHERE id = ?", params![note, routine])?;
+        code.push_routine(&routine);
     }
     Ok(rules)
 }
@@ -382,6 +383,24 @@ pub(crate) fn answered(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: 
     // It carries on what the parked turn read.
     crate::mcp_flow::hand_on(c, &t.id, &next)?;
     Ok(event.into_iter().collect())
+}
+
+/// `ScheduledAsk.waiting`: the card its last run waits on, if it does (§5.12, "Parked asks"):
+/// `{on, request, what}`.
+pub(crate) fn waiting_json(code: &Code, routine: &str) -> Result<Value> {
+    let found: Option<(String, String, String)> = code
+        .db
+        .sql()
+        .query_row(
+            "SELECT t.principal, r.id, r.payload FROM bot_turns t JOIN bot_requests r ON r.turn_id = t.id WHERE t.routine = ? AND t.reason = ? AND r.state = 'open' AND (r.deadline IS NULL OR r.deadline > ?) ORDER BY r.created_at DESC LIMIT 1",
+            params![routine, PARKED, now()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(found.map_or(Value::Null, |(on, request, payload)| {
+        let p: Value = serde_json::from_str(&payload).unwrap_or_default();
+        json!({ "on": code.owner_name_of(&on), "request": request, "what": p["title"] })
+    }))
 }
 
 /// The routine's last run still waits on its card: why its next firing skips (§5.12).

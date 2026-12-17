@@ -767,6 +767,8 @@ impl Code {
             super::exchanges::after(self, moved);
             // A chat report, sent at once rather than at the worker's next pass.
             crate::chatops::bots::send_reports(self, &t.id);
+            // A routine's run ended (done, failed, or waiting on someone): its routine says so live.
+            self.push_routine_of(&t.id);
             self.wake_automations(&bot.owner_id);
             self.push_bot_session(&s.id);
             // A plan's session ended: one waiting for it may start (§6.6, 8).

@@ -906,6 +906,8 @@ export interface ScheduledAsk {
   repo: string | null;
   /** Its maker's yes, given in advance, to these actions in its runs (§5.12): never production, a protected environment, a delete or a reveal. */
   standing: StandingApproval[];
+  /** Its last run ended waiting on this card (§5.12, "Parked asks"): its next firings skip until it's answered. */
+  waiting: { on: string; request: string; what: string } | null;
   /** Unix seconds; null while it's off. */
   next_run_at: number | null;
   /** The last run: when, its maker's chat and how it went. */

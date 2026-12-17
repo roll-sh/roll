@@ -2563,6 +2563,14 @@ The owner's agents stream gains three record kinds, upserted by id with the newe
 winning, like every mirror record: `bot_session`, `bot_turn` and `bot_request`. The dashboard's
 `agents-api.ts` stream reader handles them in `bots-api.ts` (§10.6).
 
+A routine is a fourth, `bot_routine` (§5.12): the whole `ScheduledAsk`, upserted by `id`, and
+`{id, bot, deleted: true}` once it's removed. It's pushed whenever the routine is made, changed,
+undone or removed, when a firing runs, skips (its `note`) or turns it off, when its run ends
+(done, failed, or parked: its `waiting`), and when its card is answered. A parked turn and its card
+reach the chat's person as `bot_session` and `bot_request` do, so Needs you shows the card live.
+What drives a routine is durable: the engine's firing, the turn's `bot_inbox` row, the carry-on's.
+The stream only tells the dashboard.
+
 ### 9.3 MCP tools
 
 These are roll code's MCP tools (`crates/code-control/src/mcp.rs:508` `ROUTES`), one route
@@ -3136,6 +3144,7 @@ export interface ScheduledAsk {
   id: string; bot: string; message: string; cron: string; timezone: string; enabled: boolean;
   once: boolean; only_if: RoutineCondition | null;
   repo: string | null; standing: StandingApproval[];
+  waiting: { on: string; request: string; what: string } | null; // its last run's parked card
   next_run_at: number | null;   // s; null while it's off
   last: { at: number; session: string; display: DisplayState } | null; // session: its maker's chat
   note: string | null;          // why it turned itself off

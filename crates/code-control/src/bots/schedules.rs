@@ -127,7 +127,40 @@ fn schedule_json(code: &Code, s: &Row) -> Result<Value> {
         "only_if": Condition::from_column(s.only_if.as_deref()).map(|c| c.json()),
         "repo": s.repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()).map(|r| r.full_name()),
         "standing": s.standing.iter().map(|a| a.json(code)).collect::<Vec<_>>(),
+        "waiting": super::unattended::waiting_json(code, &s.id)?,
     }))
+}
+
+impl Code {
+    /// Push a routine, whole, on its bot owner's agents stream (§9.2, `bot_routine`): made,
+    /// changed, run, skipped, waiting on someone or done, the dashboard sees it at once. One that's
+    /// gone is `{id, bot, deleted: true}`.
+    pub(crate) fn push_routine(&self, id: &str) {
+        let sql = self.db.sql();
+        let ev = match one(sql, id) {
+            Ok(Some(s)) => match (bot_by_id(sql, &s.bot_id), schedule_json(self, &s)) {
+                (Ok(Some(b)), Ok(v)) => Some((b.owner_id, v)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((owner, v)) = ev {
+            let _ = self.agents.hub(&owner).events.send(Arc::new(agent_proto::StreamEvent::BotRoutine { routine: Box::new(v) }));
+        }
+    }
+
+    /// A routine removed, on its bot owner's stream.
+    fn push_routine_removed(&self, owner: &str, bot: &str, id: &str) {
+        let v = json!({ "id": id, "bot": bot, "deleted": true, "updated_at": now() });
+        let _ = self.agents.hub(owner).events.send(Arc::new(agent_proto::StreamEvent::BotRoutine { routine: Box::new(v) }));
+    }
+
+    /// The routine a turn ran for, pushed (its run moved on).
+    pub(crate) fn push_routine_of(&self, turn: &str) {
+        if let Ok(Some(Some(r))) = self.db.sql().query_row("SELECT routine FROM bot_turns WHERE id = ?", [turn], |r| r.get::<_, Option<String>>(0)).optional() {
+            self.push_routine(&r);
+        }
+    }
 }
 
 /// The hidden automation's spec: the cron line, and the one step.
@@ -347,6 +380,7 @@ async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
     if let Some(a) = &acting {
         code.push_bot_session(&a.turn.session);
     }
+    code.push_routine(&id);
     let s = one(code.db.sql(), &id)?.ok_or_else(|| Error::NotFound(format!("schedule {id}")))?;
     Ok((StatusCode::CREATED, Json(schedule_json(&code, &s)?)))
 }
@@ -395,6 +429,7 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(S
     if let Some(a) = &acting {
         code.push_bot_session(&a.turn.session);
     }
+    code.push_routine(&id);
     let s = one(code.db.sql(), &id)?.ok_or_else(|| Error::NotFound(format!("schedule {id}")))?;
     Ok(Json(schedule_json(&code, &s)?))
 }
@@ -419,6 +454,7 @@ async fn remove(State(code): S, caller: Caller, Path((owner, handle, id)): Path<
         }
         audit(c, &o.id, Some(&bot.id), &actor, "schedule.remove", &json!({ "schedule": s.id }))
     })?;
+    code.push_routine_removed(&bot.owner_id, &bot.id, &s.id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -456,6 +492,13 @@ impl Code {
     /// Ask the schedule's bot (`key`: the firing or the Run now): one unattended turn in its
     /// maker's chat with the bot, within their rights now.
     pub(crate) async fn ask_on_schedule(self: &Arc<Self>, id: &str, key: &str) -> Result<Asked> {
+        let asked = self.ask_routine(id, key).await;
+        // Run, skipped or turned off: the dashboard sees it at once.
+        self.push_routine(id);
+        asked
+    }
+
+    async fn ask_routine(self: &Arc<Self>, id: &str, key: &str) -> Result<Asked> {
         let sql = self.db.sql();
         if let Some((turn, session)) = sql.query_row("SELECT id, session_id FROM bot_turns WHERE key = ?", [key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
             return Ok(Asked::Turn(super::sessions::Sent { session, turn, new: false }));
@@ -617,12 +660,14 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
     let Some(bot) = bot_by_id(code.db.sql(), &s.bot_id)? else { return Ok(()) };
     if kind == "routine.created" {
         code.db.sql().write(|c| drop_on(c, &bot.owner_id, &s.id))?;
+        code.push_routine_removed(&bot.owner_id, &bot.id, &s.id);
         return Ok(());
     }
     // A standing approval a turn added (§5.12): gone, the rest as they are.
     if kind == "routine.approved" {
         let left: Vec<Standing> = s.standing.iter().filter(|a| undo["standing"].as_str() != Some(a.id.as_str())).cloned().collect();
         code.db.sql().execute("UPDATE bot_schedules SET standing = ?, updated_at = ? WHERE id = ?", params![serde_json::to_string(&left).unwrap_or_else(|_| "[]".into()), now(), s.id])?;
+        code.push_routine(&s.id);
         return Ok(());
     }
     let cron = undo["cron"].as_str().unwrap_or(&s.cron).to_string();
@@ -651,6 +696,7 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
         Ok(())
     })?;
     code.wake_automations(&bot.owner_id);
+    code.push_routine(&s.id);
     Ok(())
 }
 

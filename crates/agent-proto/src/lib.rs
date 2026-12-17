@@ -3270,6 +3270,11 @@ pub enum StreamEvent {
     /// A roll bot's request opened or moved on (§9.2): `InboxItem` of `bots-api.ts` (`{owner, bot,
     /// request, subject}`), upserted by `request.id`. No SSE `id:`.
     BotRequest { item: Box<Value> },
+    /// A roll bot's routine was made, changed, ran, skipped or waits (docs/code/bots.md §5.12):
+    /// the whole `ScheduledAsk` of `bots-api.ts` (its `note` says why a firing asked nothing, its
+    /// `last` the run, its `standing` approvals), upserted by `routine.id`; `{id, bot, deleted:
+    /// true}` once it's removed. No SSE `id:`; the newest `updated_at` wins.
+    BotRoutine { routine: Box<Value> },
 }
 
 /// roll code's MCP server for one bot turn: its bearer token (the turn's, docs/code/bots.md

@@ -2037,7 +2037,13 @@ export type StreamEvent =
   /** A roll bot changed: the whole `Bot` of `bots-api.ts`, kept whole here. No cursor; the newest `updated_at` wins. */
   | { type: "bot"; bot: Record<string, unknown> }
   /** A roll bot's request opened or moved on: `InboxItem` of `bots-api.ts`, upserted by `request.id`. No cursor. */
-  | { type: "bot_request"; item: Record<string, unknown> };
+  | { type: "bot_request"; item: Record<string, unknown> }
+  /**
+   * A roll bot's routine was made, changed, ran, skipped or waits: the whole `ScheduledAsk` of
+   * `bots-api.ts`, upserted by `id` (`{id, bot, deleted: true}` once removed). No cursor; the newest
+   * `updated_at` wins.
+   */
+  | { type: "bot_routine"; routine: Record<string, unknown> };
 
 /** `GET`/`PUT /v1/code/agents/{owner}/canvas`: the canvas as the owner arranged it (opaque here). */
 export interface SavedCanvas {
@@ -3190,6 +3196,7 @@ export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   bot_session: obj<{ session: Record<string, unknown> }>({ session: jsonObjectD }),
   bot: obj<{ bot: Record<string, unknown> }>({ bot: jsonObjectD }),
   bot_request: obj<{ item: Record<string, unknown> }>({ item: jsonObjectD }),
+  bot_routine: obj<{ routine: Record<string, unknown> }>({ routine: jsonObjectD }),
 } satisfies Record<StreamEvent["type"], Decoder<object>>);
 
 /** The canvas document: any JSON object (the canvas parses it), kept whole. */

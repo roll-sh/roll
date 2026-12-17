@@ -719,6 +719,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept: all, promised, expired: false })
     })?;
     let Answered { owner, session, kept, mut promised, expired } = done;
+    let platform_turn = r.turn.clone().filter(|_| r.payload["data"]["for"] == super::unattended::PLATFORM);
     emit_comments(&code, &mut promised, kept);
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
@@ -744,6 +745,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         code.push_bot_session(&session);
     }
     code.wake_automations(&owner);
+    // A parked routine's card answered: its routine stops waiting (or says it was declined), live.
+    if let Some(t) = &platform_turn {
+        code.push_routine_of(t);
+    }
     if expired {
         return Err(Error::Coded(410, "expired", "This request expired before it was answered.".into()));
     }
