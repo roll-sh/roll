@@ -1993,8 +1993,11 @@ impl Secrets {
     /// change; a managed link gets its own credential in `to`.
     pub fn promote(&self, project: &str, to: &str, from: &str, p: Promote, caller: &Caller) -> Result<Applied> {
         let path = names::path(p.path.as_deref().unwrap_or("/"))?;
-        self.no_gated_copy(project, from, to, caller)?;
-        caller.need(Action::Reveal, &Scope::at(project, from, &path))?;
+        let gated = self.no_gated_copy(project, from, to, caller)?;
+        match gated {
+            true => caller.need_ungated(Action::Reveal, &Scope::at(project, from, &path))?,
+            false => caller.need(Action::Reveal, &Scope::at(project, from, &path))?,
+        }
         caller.need(Action::Write, &Scope::at(project, to, &path))?;
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
@@ -2009,6 +2012,11 @@ impl Secrets {
         // A planned promotion checks the target again in the write that applies it.
         let versions = if p.expect.is_some() { versions } else { Vec::new() };
         self.check_items(project, to, &items, caller)?;
+        // Out of an environment whose reveals wait on approval, a copy stays where it lands: a
+        // lasting approval for exactly this one, used by it (its last refusal before the write).
+        if gated {
+            caller.need_lasting(&Scope::env(project, from), "promoting values that wait on approval into another environment", promote_lasting(from, to, &path, p.keys.as_deref()))?.not_kept();
+        }
         let message = p.message.unwrap_or_else(|| format!("promoted {} from {from}", plural(items.len(), "key")));
         names::message(&message)?;
         // Into a protected environment, or a folder with a change policy, a promotion is a change
@@ -2030,23 +2038,33 @@ impl Secrets {
 
     /// A person whose reveals wait in `from` (docs/secrets.md, "Approved reveals") never copies its
     /// values into `to` where they wouldn't: there they'd read them alone, as often as they liked.
-    /// Into another environment that asks, the promote uses an approval as any reveal does; the
-    /// deployment's operator token, which waits on no one, still may.
-    fn no_gated_copy(&self, project: &str, from: &str, to: &str, caller: &Caller) -> Result<()> {
-        let Some(g) = caller.reveal_gate() else { return Ok(()) };
-        if g.asks(project, from)? && !g.asks(project, to)? {
+    /// Into another environment that asks, the copy outlives any one look (it's there under other
+    /// approvers, and stays if `to` stops asking), so it's lasting access: an approval for exactly
+    /// that promote ([`promote_lasting`]), used once. The deployment's operator token, which waits
+    /// on no one, still may. `true`: the caller's reveals wait in `from`.
+    fn no_gated_copy(&self, project: &str, from: &str, to: &str, caller: &Caller) -> Result<bool> {
+        let Some(g) = caller.reveal_gate() else { return Ok(false) };
+        if !g.asks(project, from)? {
+            return Ok(false);
+        }
+        if !g.asks(project, to)? {
             return Err(Error::Forbidden(format!("{from} asks another person to approve each reveal you make there, and {to} doesn't: promoting {from}'s values into {to} would let you read them there without one. Promote into an environment that asks too, or have the deployment's operator do it")));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// What [`Self::promote`] would do, checked as it is, writing nothing: each key it would add or
     /// change with its fingerprints, and why a key is probably meant to differ.
     pub fn promote_plan(&self, project: &str, to: &str, from: &str, p: &Promote, caller: &Caller) -> Result<PromotePlan> {
         let path = names::path(p.path.as_deref().unwrap_or("/"))?;
-        self.no_gated_copy(project, from, to, caller)?;
-        // Fingerprints only: an approved reveal is asked (the promote itself uses it), never used.
-        caller.need_unspent(Action::Reveal, &Scope::at(project, from, &path))?;
+        // Fingerprints only: an approval is asked (the promote itself uses it), never used.
+        match self.no_gated_copy(project, from, to, caller)? {
+            true => {
+                caller.need_ungated(Action::Reveal, &Scope::at(project, from, &path))?;
+                caller.need_lasting_unspent(&Scope::env(project, from), "promoting values that wait on approval into another environment", promote_lasting(from, to, &path, p.keys.as_deref()))?;
+            }
+            false => caller.need_unspent(Action::Reveal, &Scope::at(project, from, &path))?,
+        }
         caller.need(Action::Write, &Scope::at(project, to, &path))?;
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
@@ -2310,6 +2328,12 @@ pub(crate) fn open_parts(dek: &Dek, project: &str, state: &Json) -> Result<BTree
     let plain = dek.open(&format!("roll-secrets:credential:{project}:{id}"), &sealed)?;
     let parts: BTreeMap<String, String> = serde_json::from_str(plain.expose()).map_err(|_| Error::Internal("a credential's parts aren't JSON".into()))?;
     Ok(parts.into_iter().map(|(k, v)| (k, Value::new(v))).collect())
+}
+
+/// A promote out of `from` (folder `path`, its `keys` or every key) into `to` as lasting access to
+/// `from`: made once, so its approval is used by that one copy.
+fn promote_lasting(from: &str, to: &str, path: &str, keys: Option<&[String]>) -> crate::reveal_requests::Lasting {
+    crate::reveal_requests::Lasting::new("promote", from, from, [path.to_string()], keys.map(<[String]>::to_vec), to)
 }
 
 pub(crate) fn plural(n: usize, w: &str) -> String {
