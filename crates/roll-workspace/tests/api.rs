@@ -61,11 +61,160 @@ impl Api {
         (status, if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() })
     }
 
+    /// `req` as `user` would send it through rolld's gate (`None`: the operator).
+    fn signed(&self, user: Option<&str>, mut req: Request<Body>) -> Request<Body> {
+        if let Some(u) = user {
+            let signed_in = roll_auth::SignedIn { user: u.into(), handle: u.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_test".into() };
+            req.extensions_mut().insert(signed_in);
+            let scope = roll_auth::roles::session_scope(&self.ws.memberships_of(u).unwrap());
+            req.extensions_mut().insert(roll_auth::Grant { id: "ses_test".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(scope), user: Some(u.into()), ask_otherwise: false, consented: false });
+        }
+        req
+    }
+
+    /// The live feed as a stream (`Accept: text/event-stream`), from `last` (`Last-Event-ID`).
+    async fn live(&self, user: Option<&str>, last: Option<i64>) -> Live {
+        let mut req = Request::builder().method(Method::GET).uri("/v1/workspace/feed").header("accept", "text/event-stream");
+        if let Some(l) = last {
+            req = req.header("last-event-id", l.to_string());
+        }
+        let resp = self.router.clone().oneshot(self.signed(user, req.body(Body::empty()).unwrap())).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        Live { body: resp.into_body(), buf: String::new() }
+    }
+
     async fn create(&self, name: &str) -> Value {
         let (s, p) = self.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": name }))).await;
         assert_eq!(s, StatusCode::CREATED, "{p}");
         p
     }
+}
+
+/// An open live feed stream: its events as they arrive.
+struct Live {
+    body: Body,
+    buf: String,
+}
+
+impl Live {
+    /// The next event (its `id:` and its JSON), within five seconds.
+    async fn next(&mut self) -> (i64, Value) {
+        loop {
+            if let Some(end) = self.buf.find("\n\n") {
+                let block: String = self.buf.drain(..end + 2).collect();
+                let field = |name: &str| block.lines().find_map(|l| l.strip_prefix(name)).map(str::trim).map(str::to_string);
+                if let (Some(id), Some(data)) = (field("id:"), field("data:")) {
+                    return (id.parse().unwrap(), serde_json::from_str(&data).unwrap());
+                }
+                continue;
+            }
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), self.body.frame()).await.expect("an event within 5 s").expect("the stream is open").unwrap();
+            if let Ok(data) = frame.into_data() {
+                self.buf.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    }
+}
+
+fn kinds(page: &Value) -> Vec<String> {
+    page["events"].as_array().unwrap().iter().map(|e| format!("{} {}", e["kind"].as_str().unwrap(), e["data"]["ref"].as_str().or(e["data"]["user"].as_str()).unwrap_or("-"))).collect()
+}
+
+/// The live feed (docs/workspace.md, "The live feed"): a stream sends each change as it's written;
+/// one that drops and comes back with its last id gets what it missed, in order, and nothing twice.
+#[tokio::test]
+async fn the_live_feed_resumes_from_its_cursor_after_a_disconnect() {
+    let api = Api::new();
+    let (_, p) = api.call_as(Some("usr_ada"), Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let put = |kind: &str, r: &str| format!("/v1/workspace/projects/{id}/resources/{kind}/{r}");
+
+    // From now: what's placed after it opens arrives as it's written.
+    let mut live = api.live(Some("usr_ada"), None).await;
+    let (s, _) = api.call_as(Some("usr_ada"), Method::PUT, &put("bucket", "assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (last, e) = live.next().await;
+    assert_eq!((e["kind"].as_str(), e["project"].as_str(), e["data"]["ref"].as_str(), e["seq"].as_i64()), (Some("resource.placed"), Some(id.as_str()), Some("assets"), Some(last)), "{e}");
+    drop(live);
+
+    // While it's away: a cache is made and the bucket taken off.
+    api.call_as(Some("usr_ada"), Method::PUT, &put("redis", "rds_cache"), Some(json!({ "x": 300, "y": 0 }))).await;
+    api.call_as(Some("usr_ada"), Method::DELETE, &put("bucket", "assets"), None).await;
+    let mut live = api.live(Some("usr_ada"), Some(last)).await;
+    let (a, first) = live.next().await;
+    let (b, second) = live.next().await;
+    assert!(last < a && a < b, "{last} {a} {b}");
+    assert_eq!((first["kind"].as_str(), first["data"]["ref"].as_str()), (Some("resource.placed"), Some("rds_cache")));
+    assert_eq!((second["kind"].as_str(), second["data"]["ref"].as_str(), second["data"]["reason"].as_str()), (Some("resource.removed"), Some("assets"), Some("removed")));
+    // The same from a page, after the same cursor.
+    let (_, page) = api.call_as(Some("usr_ada"), Method::GET, &format!("/v1/workspace/feed?after={last}"), None).await;
+    assert_eq!((kinds(&page), &page["next"]), (vec!["resource.placed rds_cache".to_string(), "resource.removed assets".to_string()], &json!(b)));
+}
+
+/// Each event is for whoever reaches its project when it's read: someone taken out hears that
+/// they were, then nothing more of it; someone outside never hears anything.
+#[tokio::test]
+async fn someone_who_loses_a_project_stops_getting_its_events() {
+    let api = Api::new();
+    let (_, p) = api.call_as(Some("usr_ada"), Method::POST, "/v1/workspace/projects", Some(json!({ "name": "pay" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let at = |rest: &str| format!("/v1/workspace/projects/{id}{rest}");
+    let (_, inv) = api.call_as(Some("usr_ada"), Method::POST, &at("/invites"), Some(json!({ "email": "bob@example.com", "role": "developer" }))).await;
+    let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    api.call_as(Some("usr_bob"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await;
+    let from = |user: &'static str| {
+        let api = &api;
+        async move { api.call_as(Some(user), Method::GET, "/v1/workspace/feed?latest=1", None).await.1["next"].as_i64().unwrap() }
+    };
+    let (bob, eve) = (from("usr_bob").await, from("usr_eve").await);
+
+    api.call_as(Some("usr_ada"), Method::PUT, &at("/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (_, page) = api.call_as(Some("usr_bob"), Method::GET, &format!("/v1/workspace/feed?after={bob}"), None).await;
+    assert_eq!(kinds(&page), vec!["resource.placed assets"]);
+    let bob = page["next"].as_i64().unwrap();
+
+    assert_eq!(api.call_as(Some("usr_ada"), Method::DELETE, &at("/members/usr_bob"), None).await.0, StatusCode::NO_CONTENT);
+    api.call_as(Some("usr_ada"), Method::PUT, &at("/resources/redis/rds_cache"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (_, page) = api.call_as(Some("usr_bob"), Method::GET, &format!("/v1/workspace/feed?after={bob}"), None).await;
+    assert_eq!(kinds(&page), vec!["member.removed usr_bob"], "{page}");
+    assert!(page["next"].as_i64().unwrap() > bob, "the cursor passes what they don't see");
+
+    let (_, page) = api.call_as(Some("usr_eve"), Method::GET, &format!("/v1/workspace/feed?after={eve}"), None).await;
+    assert_eq!(kinds(&page), Vec::<String>::new());
+    // Ada sees all of it, the invite's address too (she manages the project).
+    let (_, page) = api.call_as(Some("usr_ada"), Method::GET, "/v1/workspace/feed", None).await;
+    assert!(page.to_string().contains("bob@example.com"), "{page}");
+}
+
+/// A resource its product is still making shows `creating` on every canvas it's on, and the flip
+/// to `ready` (or `failed`, with why) is one event; telling the same state again is none.
+#[tokio::test]
+async fn provisioning_flips_to_ready_in_the_feed_and_on_the_canvas() {
+    let api = Api::new();
+    let id = api.create("site").await["id"].as_str().unwrap().to_string();
+    let repo = roll_workspace::Kind::Repo;
+    // Told before the card is placed (an import starts with its create): the card arrives creating.
+    api.ws.provisioning(repo, "acme/site", roll_workspace::Provisioning::Creating, None).unwrap();
+    let start = api.call(Method::GET, "/v1/workspace/feed?latest=1", None).await.1["next"].as_i64().unwrap();
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/repo/acme%2Fsite"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (_, p) = api.call(Method::GET, &format!("/v1/workspace/projects/{id}"), None).await;
+    assert_eq!(p["resources"][0]["provisioning"]["state"], "creating", "{p}");
+
+    api.ws.provisioning(repo, "acme/site", roll_workspace::Provisioning::Creating, None).unwrap();
+    api.ws.provisioning(repo, "acme/site", roll_workspace::Provisioning::Ready, None).unwrap();
+    api.ws.provisioning(repo, "acme/site", roll_workspace::Provisioning::Ready, None).unwrap();
+    let (_, page) = api.call(Method::GET, &format!("/v1/workspace/feed?after={start}"), None).await;
+    let states: Vec<(String, Value)> = page["events"].as_array().unwrap().iter().map(|e| (e["kind"].as_str().unwrap().to_string(), e["data"]["provisioning"]["state"].clone().as_str().map_or_else(|| e["data"]["state"].clone(), |s| json!(s)))).collect();
+    assert_eq!(states, vec![("resource.placed".into(), json!("creating")), ("resource.state".into(), json!("ready"))], "{page}");
+    let (_, p) = api.call(Method::GET, &format!("/v1/workspace/projects/{id}"), None).await;
+    assert!(p["resources"][0].get("provisioning").is_none(), "ready: nothing kept {p}");
+
+    api.ws.provisioning(roll_workspace::Kind::Service, "svc_web", roll_workspace::Provisioning::Creating, None).unwrap();
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/service/svc_web"), Some(json!({ "x": 300, "y": 0 }))).await;
+    api.ws.provisioning(roll_workspace::Kind::Service, "svc_web", roll_workspace::Provisioning::Failed, Some("the build failed")).unwrap();
+    let (_, p) = api.call(Method::GET, &format!("/v1/workspace/projects/{id}"), None).await;
+    let web = p["resources"].as_array().unwrap().iter().find(|r| r["ref"] == "svc_web").unwrap();
+    assert_eq!((&web["provisioning"]["state"], &web["provisioning"]["error"]), (&json!("failed"), &json!("the build failed")));
 }
 
 fn names(list: &Value) -> Vec<&str> {
@@ -704,26 +853,26 @@ async fn a_role_change_is_the_next_event_and_after_returns_only_later_ones() {
     let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
     api.call_as(Some("usr_bob"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await;
 
-    // The maker joining, the invite sent and accepted, bob joining: the head is at 4.
+    // The project made, the maker joining, the invite sent and accepted, bob joining: the head is at 5.
     let (s, head) = api.call_as(Some("usr_ada"), Method::GET, &at("/events?latest=1"), None).await;
-    assert_eq!((s, head), (StatusCode::OK, json!({ "events": [], "next": 4 })));
+    assert_eq!((s, head), (StatusCode::OK, json!({ "events": [], "next": 5 })));
     for bad in ["/events?latest=1&after=1", "/events?kinds=member.nope"] {
         assert_eq!(api.call_as(Some("usr_ada"), Method::GET, &at(bad), None).await.0, StatusCode::BAD_REQUEST, "{bad}");
     }
 
     let (s, _) = api.call_as(Some("usr_ada"), Method::PATCH, &at("/members/usr_bob"), Some(json!({ "role": "viewer" }))).await;
     assert_eq!(s, StatusCode::OK);
-    let (_, page) = api.call_as(Some("usr_ada"), Method::GET, &at("/events?after=4"), None).await;
+    let (_, page) = api.call_as(Some("usr_ada"), Method::GET, &at("/events?after=5"), None).await;
     let e = &page["events"][0];
-    assert_eq!((page["events"].as_array().unwrap().len(), &page["next"], &e["seq"], &e["kind"]), (1, &json!(5), &json!(5), &json!("member.role_changed")), "{page}");
+    assert_eq!((page["events"].as_array().unwrap().len(), &page["next"], &e["seq"], &e["kind"]), (1, &json!(6), &json!(6), &json!("member.role_changed")), "{page}");
     assert_eq!(e["data"], json!({ "user": "usr_bob", "handle": "bob", "from": { "role": "developer", "environments": null }, "to": { "role": "viewer", "environments": null }, "actor": "usr_ada" }));
 
     // A family, paged; a page cut short by its filter moves the cursor to the head.
     let (_, page) = api.call_as(Some("usr_ada"), Method::GET, &at("/events?kinds=member.*&limit=2"), None).await;
     let seqs = |p: &Value| p["events"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()).collect::<Vec<_>>();
-    assert_eq!((seqs(&page), &page["next"]), (vec![1, 4], &json!(4)));
-    let (_, page) = api.call_as(Some("usr_ada"), Method::GET, &at("/events?kinds=invite.*&after=3"), None).await;
-    assert_eq!((seqs(&page), &page["next"]), (vec![], &json!(5)));
+    assert_eq!((seqs(&page), &page["next"]), (vec![2, 5], &json!(5)));
+    let (_, page) = api.call_as(Some("usr_ada"), Method::GET, &at("/events?kinds=invite.*&after=4"), None).await;
+    assert_eq!((seqs(&page), &page["next"]), (vec![], &json!(6)));
 }
 
 #[tokio::test]

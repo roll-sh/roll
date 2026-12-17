@@ -11,6 +11,7 @@ roll-crypto.workspace = true
 axum.workspace = true
 bytes.workspace = true
 code-sql.workspace = true
+futures.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 roll-auth.workspace = true
