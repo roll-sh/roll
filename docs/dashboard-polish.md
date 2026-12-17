@@ -2876,6 +2876,22 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   typing stops, and always of the text as it is (a line its colours aren't of yet is drawn plain).
   A file over 200 KB, or of a language roll doesn't know, stays plain text.
 
+## The thirty-fourth review's fixes (#2921)
+
+- A comment on a whole file never panics Azure DevOps' delivery (line 0 is refused there and said
+  in the conversation, as on GitLab, Bitbucket and Gitea, naming the file); a roll review's file
+  comments go to GitHub after the review, one by one (a review takes line comments), each keyed to
+  its own; a file comment is checked by its entry, never read; a carried one is announced; `@roll
+  fix` in one describes a fix and suggests none, and Apply isn't offered; Comment on this file then
+  shift-click starts a range at that line.
+- A pending review's comments are carried from the revision each was written on (one written after
+  a new push isn't moved again), its old side between the revisions' bases, a revision past the
+  first page read from the next; a file is sized before it's read (none over 2 MB), a read that
+  fails marks nothing; the carrying matches the lines where they stand together (no cap on a long
+  file's distance).
+- A review's summary and the names an edit adds tell the people they mention.
+- The editor's colours follow a line wherever it moved, and colour a CRLF file.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
