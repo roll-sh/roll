@@ -1097,6 +1097,16 @@ impl Db {
             .optional()?)
     }
 
+    /// The repos of `ids` that exist, read 200 to a query.
+    pub fn repos_by_ids(&self, ids: &[String]) -> Result<Vec<RepoRow>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            out.extend(self.sql.query(&format!("SELECT {REPO_COLS} FROM repos r JOIN owners o ON o.id = r.owner_id WHERE r.id IN ({marks})"), chunk.to_vec(), repo_row)?);
+        }
+        Ok(out)
+    }
+
     pub fn redirect(&self, owner_id: &str, name: &str) -> Result<Option<String>> {
         Ok(self
             .sql

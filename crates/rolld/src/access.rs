@@ -778,7 +778,8 @@ fn code_tool_row(name: &str, f: impl Fn(&roll_access::catalog::Row) -> bool) -> 
 /// roll code's tools as `/v1/mcp` lists them ([`CodeTools`]).
 fn code_tools() -> Vec<Value> {
     code_control::mcp::tools()
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|mut t| {
             use roll_auth::scope::Action;
             let name = t["name"].as_str().unwrap_or_default().to_string();
@@ -818,7 +819,10 @@ impl roll_mcp::ToolSet for CodeTools {
     fn call(&self, api: axum::Router, headers: axum::http::HeaderMap, extensions: axum::http::Extensions, name: String, mut args: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> {
         let code = self.0.clone();
         Box::pin(async move {
-            let Some(original) = code_control::mcp::tools().into_iter().map(|t| t["name"].as_str().unwrap_or_default().to_string()).find(|n| rename(n) == name) else {
+            // Each listed name's roll code tool, named once.
+            static ORIGINAL: std::sync::LazyLock<std::collections::HashMap<String, &'static str>> =
+                std::sync::LazyLock::new(|| code_control::mcp::tools().iter().filter_map(|t| t["name"].as_str()).map(|n| (rename(n), n)).collect());
+            let Some(original) = ORIGINAL.get(&name).map(|n| n.to_string()) else {
                 return serde_json::json!({ "content": [{ "type": "text", "text": format!("unknown tool {name}") }], "isError": true });
             };
             if let Some(o) = args.as_object_mut() {

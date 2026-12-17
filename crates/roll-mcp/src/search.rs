@@ -697,7 +697,8 @@ mod finds {
     /// roll code's tools as rolld lists them (rolld's `access.rs`, `rename`).
     fn fronted() -> Vec<serde_json::Value> {
         code_control::mcp::tools()
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|mut t| {
                 let name = t["name"].as_str().unwrap_or_default().to_string();
                 let (new, product) = match name.as_str() {
