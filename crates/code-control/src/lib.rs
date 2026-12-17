@@ -52,7 +52,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Platform, PreviewBackend, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -611,6 +611,8 @@ pub struct Code {
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
     /// roll-access's flow guard policy for `/v1/code/mcp` ([`Code::set_flow_policy`]).
     pub(crate) flow_policy: std::sync::OnceLock<Arc<dyn FlowPolicy>>,
+    /// roll's platform for bots' turns ([`Code::set_platform`]).
+    pub(crate) platform: std::sync::OnceLock<Arc<dyn Platform>>,
     /// The workspace's orgs: what a signed-in person reaches of each ([`Code::set_org_reach`]).
     pub(crate) org_reach: std::sync::OnceLock<Arc<dyn OrgReach>>,
     pub(crate) queues: queue::Queues,
@@ -787,6 +789,7 @@ impl Code {
             secret_env: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
+            platform: std::sync::OnceLock::new(),
             org_reach: std::sync::OnceLock::new(),
             queues: queue::Queues::default(),
             settings_cache: Mutex::new(HashMap::new()),
@@ -853,6 +856,11 @@ impl Code {
     /// Plug in roll-access's flow guard policy and catalogue (roll code's own MCP server's guard).
     pub fn set_flow_policy(&self, p: Arc<dyn FlowPolicy>) {
         let _ = self.flow_policy.set(p);
+    }
+
+    /// Plug in roll's platform for bots' turns (docs/code/bots.md §5.14).
+    pub fn set_platform(&self, p: Arc<dyn Platform>) {
+        let _ = self.platform.set(p);
     }
 
     /// The cluster, if this node is part of one.

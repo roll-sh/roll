@@ -204,6 +204,8 @@ fn postgres() -> Router {
         .route("/v1/storage/buckets/{name}", get(|| async { axum::Json(json!({ "name": "logs" })) }))
         .route("/v1/storage/buckets", get(|| async { axum::Json(json!([{ "name": "logs" }, { "name": "media" }])) }))
         .route("/v1/apps/services", post(|| async { axum::Json(json!({ "id": "svc_new" })) }))
+        .route("/v1/redis/databases", post(|| async { (StatusCode::CREATED, axum::Json(json!({ "id": "rds_new", "password": "fresh" }))) }))
+        .route("/v1/redis/databases/{id}", delete(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/plan", post(|| async { axum::Json(json!({ "builder": "node" })) }))
         .route("/v1/apps/services/{id}", axum::routing::patch(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/links/{kind}/{ref}", axum::routing::put(|| async { axum::Json(json!({ "ok": true })) }))
@@ -6594,4 +6596,103 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     let left = store.retire_spool_region("us-west-2", "operator").unwrap();
     assert!(left["retired"] == false && left["why"].as_str().unwrap().contains("merged"), "{left}");
     assert_eq!(store.verify_audit_chain().unwrap().rows, 3, "no spool_retired row");
+}
+
+/// What roll code hears of grants (`roll_access::turns::GrantEvents`), as lines.
+#[derive(Default)]
+struct Heard(std::sync::Mutex<Vec<String>>);
+
+impl roll_access::turns::GrantEvents for Heard {
+    fn asked(&self, a: &roll_access::store::Approval) {
+        self.0.lock().unwrap().push(format!("asked {} {} {}", a.grant_id, a.action, a.resource.as_deref().unwrap_or("-")));
+    }
+    fn created(&self, grant: &str, m: &roll_access::turns::Made) {
+        self.0.lock().unwrap().push(format!("created {grant} {} {} {} {}", m.product, m.id, m.project.as_deref().unwrap_or("-"), m.path));
+    }
+    fn marked(&self, grant: &str, untrusted: bool, what: &str) {
+        self.0.lock().unwrap().push(format!("marked {grant} {untrusted} {what}"));
+    }
+}
+
+impl Heard {
+    async fn until(&self, line: &str) {
+        for _ in 0..100 {
+            if self.0.lock().unwrap().iter().any(|l| l.starts_with(line)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("never heard {line:?}: {:?}", self.0.lock().unwrap());
+    }
+}
+
+/// docs/code/bots.md §5.14: a bot's turn's grant is its person's, decided within them now. Ana (an
+/// admin) has her bot make a project and a Redis in it (roll code hears the create, with the
+/// project); its delete asks (roll code hears the ask), and her yes lets it run once, after a later
+/// turn took the approval over; a grant whose turn read outside text loses reveal; a retired grant
+/// is dead at once. Bo (a member) gets no further than his own rights: Redis isn't open to members,
+/// said so a bot can pass it on, and Ana's project doesn't exist for him.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
+    let d = Daemon::new(200);
+    let heard = Arc::new(Heard::default());
+    d.access.set_grant_events(heard.clone());
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    d.people.add("usr_bo", "bo");
+    let rules = |reveal: bool| {
+        let mut actions = json!({ "read": "allow", "write": "allow", "delete": "ask" });
+        if reveal {
+            actions["reveal"] = json!("ask");
+        }
+        serde_json::from_value::<roll_auth::scope::Scope>(json!(["workspace", "redis", "secrets"].iter().map(|p| json!({ "product": p, "resources": "*", "actions": actions })).collect::<Vec<_>>())).unwrap()
+    };
+    let until = code_sql::now_ms() + 60_000;
+    let mint = |user: &'static str, turn: &str| {
+        let new = roll_access::store::NewGrant { name: format!("bot @rev · {turn}"), rules: rules(true), ..Default::default() };
+        d.access.mint_turn(new, until, Some(user), "bot_rev")
+    };
+    let (g1, t1) = mint("usr_ana", "btn_1").await.unwrap();
+    assert_eq!((g1.kind, g1.user.as_deref()), ("workload", Some("usr_ana")), "a workload, her own");
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
+    assert!(!list.to_string().contains(&g1.id), "not in the token list: {list}");
+
+    let (s, p) = d.call(&t1, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    let prj = p["id"].as_str().unwrap().to_string();
+    let (s, r) = d.send(&t1, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache" })), &[("x-roll-project", &prj)]).await;
+    assert_eq!((s, r["password"].as_str()), (StatusCode::CREATED, None), "made, its password kept from a grant that only asks to reveal: {r}");
+    heard.until(&format!("created {} redis rds_new {prj} /v1/redis/databases", g1.id)).await;
+
+    // Deleting asks; the turn ends before Ana answers. The grant is dead, its approval isn't.
+    let (s, pending) = d.call(&t1, Method::DELETE, "/v1/redis/databases/rds_new", None).await;
+    assert_eq!((s, pending["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{pending}");
+    heard.until(&format!("asked {} delete rds_new", g1.id)).await;
+    let apr = pending["approval"].as_str().unwrap().to_string();
+    assert!(d.access.store.retire_turn(&g1.id).unwrap());
+    assert_eq!(d.call(&t1, Method::GET, "/v1/redis/databases/rds_new", None).await.0, StatusCode::UNAUTHORIZED, "dead at once");
+    d.access.decide(&apr, true, "usr_ana", None, None).unwrap();
+    // Her next turn takes it over: the call sent again with the approval runs once, as hers.
+    let (g2, t2) = mint("usr_ana", "btn_2").await.unwrap();
+    assert_eq!(d.access.store.rebind_turn(std::slice::from_ref(&g1.id), &g2.id).unwrap(), 1);
+    let (s, ran) = d.send(&t2, Method::DELETE, "/v1/redis/databases/rds_new", None, &[("x-roll-approval", &apr)]).await;
+    assert_eq!((s, ran["grant"].as_str(), ran["approved"]["id"].as_str()), (StatusCode::OK, Some(g2.id.as_str()), Some(apr.as_str())), "{ran}");
+    assert_eq!(d.send(&t2, Method::DELETE, "/v1/redis/databases/rds_new", None, &[("x-roll-approval", &apr)]).await.0, StatusCode::FORBIDDEN, "once");
+
+    // A turn that read outside text: its grant narrows, and a credential isn't its to ask for.
+    let value = format!("/v1/secrets/projects/{prj}/environments/development/secrets/STRIPE_KEY/value");
+    assert_eq!(d.call(&t2, Method::GET, &value, None).await.1["code"], "approval_pending");
+    d.access.store.narrow_turn(&g2.id, &rules(false)).unwrap();
+    let (s, refused) = d.call(&t2, Method::GET, &value, None).await;
+    assert!(s == StatusCode::FORBIDDEN && refused["code"] != "approval_pending", "{refused}");
+    assert!(d.access.store.narrow_turn(&g2.id, &rules(true)).is_err(), "it only narrows");
+
+    // Bo's bot: his rights, whatever its rules say.
+    let (_, tb) = mint("usr_bo", "btn_3").await.unwrap();
+    let (s, refused) = d.send(&tb, Method::POST, "/v1/redis/databases", Some(json!({ "name": "x" })), &[("x-roll-project", &prj)]).await;
+    assert_eq!((s, refused["code"].as_str(), refused["product"].as_str()), (StatusCode::FORBIDDEN, Some("operator_only"), Some("redis")), "{refused}");
+    assert!(refused["error"].as_str().unwrap().starts_with("redis isn't open to members on this roll yet"), "{refused}");
+    let (s, _) = d.call(&tb, Method::GET, &format!("/v1/secrets/projects/{prj}/environments/development/secrets"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "Ana's project isn't Bo's");
+    assert!(d.access.mint_turn(roll_access::store::NewGrant { name: "x".into(), rules: rules(true), ..Default::default() }, until, Some("usr_gone"), "bot_rev").await.is_err(), "nobody to act as");
 }

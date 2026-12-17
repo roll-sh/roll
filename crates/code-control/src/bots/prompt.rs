@@ -139,6 +139,8 @@ pub(crate) struct Ask<'a> {
     pub rights: &'a BotCaller,
     /// How many agents the turn may run at once on its home (0: none, and no `agents` server).
     pub agents: i64,
+    /// roll's platform for the turn (`platform` server, §5.14), when it has it.
+    pub platform: Option<&'a super::platform::Plan>,
     /// A chat's person (their name): the turn is part of their one ongoing chat with the bot.
     pub chat_with: Option<&'a str>,
     /// A chat's last exchanges, when its conversation couldn't go on and this turn starts a new
@@ -502,6 +504,9 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
              every agent you started.",
             n = a.agents,
         ));
+    }
+    if let Some(plan) = a.platform {
+        parts.push(super::platform::prompt_block(plan));
     }
     parts.push(format!(
         "## When you're done\n\nCall the `report` tool of the `roll` MCP server exactly once, last, with owner \"{owner}\", bot \"{handle}\", session \"{session}\" and \

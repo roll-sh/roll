@@ -1,0 +1,140 @@
+//! roll's platform for roll code bots' turns (docs/code/bots.md §5.14): roll code mints, narrows
+//! and retires each turn's grant through roll-access ([`BotPlatform`]), and hears from roll-access
+//! what happens to grants ([`BotGrantEvents`]): an `ask` (a card in the bot's chat), a create (a
+//! receipt on its turn) and a flow guard mark (the turn's roll code token marked the same).
+
+use roll_access::Access;
+use roll_workspace::{Scope, Workspace};
+use serde_json::Value;
+use std::sync::{Arc, Weak};
+
+pub struct BotPlatform {
+    pub access: Arc<Access>,
+    pub accounts: Arc<roll_accounts::Accounts>,
+    pub workspace: Arc<Workspace>,
+    /// The products this node runs, as rules name them.
+    pub products: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl code_control::Platform for BotPlatform {
+    fn products(&self) -> Vec<String> {
+        let mut p: Vec<String> = self.products.iter().cloned().chain(["workspace".to_string()]).collect();
+        p.sort();
+        p.dedup();
+        p
+    }
+
+    fn account_of(&self, owner_id: &str) -> Option<String> {
+        self.accounts.user_of_code_owner(owner_id).ok().flatten()
+    }
+
+    async fn mint(&self, name: &str, rules: &Value, until: i64, user: Option<&str>, bot: &str, _attended: bool) -> Result<(String, String), String> {
+        let rules: roll_auth::scope::Scope = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
+        let new = roll_access::store::NewGrant { name: name.chars().take(80).collect(), rules, ..Default::default() };
+        // An unattended turn's asks wait longer: feat/bots-unattended-routines' `set_parks` plugs in here.
+        let (g, secret) = self.access.mint_turn(new, until, user, bot).await.map_err(|e| e.to_string())?;
+        Ok((g.id, secret))
+    }
+
+    fn retire(&self, grant: &str) {
+        if let Err(e) = self.access.store.retire_turn(grant) {
+            tracing::warn!(error = %e, grant, "retiring a bot turn's grant");
+        }
+    }
+
+    fn rebind(&self, from: &[String], to: &str) -> Result<usize, String> {
+        self.access.store.rebind_turn(from, to).map_err(|e| e.to_string())
+    }
+
+    fn set_rules(&self, grant: &str, rules: &Value) -> Result<(), String> {
+        let rules: roll_auth::scope::Scope = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
+        self.access.store.narrow_turn(grant, &rules).map_err(|e| e.to_string())
+    }
+
+    fn mark(&self, grant: &str, untrusted: Option<&str>, private: Option<&str>) {
+        // The store's own write: roll-access's `Access::mark` would tell roll code back.
+        if let Some(w) = untrusted
+            && let Err(e) = self.access.store.mark(grant, roll_access::flow::Mark::Untrusted, w)
+        {
+            tracing::warn!(error = %e, grant, "marking a bot turn's grant");
+        }
+        if let Some(w) = private
+            && let Err(e) = self.access.store.mark(grant, roll_access::flow::Mark::Private(roll_access::flow::ROLL), w)
+        {
+            tracing::warn!(error = %e, grant, "marking a bot turn's grant");
+        }
+    }
+
+    fn marks(&self, grant: &str) -> (Option<(i64, String)>, Option<(i64, String)>) {
+        let now = code_sql::now_ms();
+        let live = |m: Option<(i64, String)>| m.filter(|(at, _)| now - at < roll_access::flow::WINDOW_MS);
+        match self.access.store.get(grant) {
+            Ok(g) => (live(g.taint.untrusted), live(g.taint.private)),
+            Err(_) => (None, None),
+        }
+    }
+
+    fn decide(&self, id: &str, approve: bool, by: &str) -> Result<Value, (u16, String, String)> {
+        match self.access.decide(id, approve, by, None, None) {
+            Ok(a) => {
+                self.access.changed(&a);
+                Ok(serde_json::to_value(&a).unwrap_or(Value::Null))
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let (status, code) = match &e {
+                    roll_access::Error::Code(s, c, _) => (*s, c.to_string()),
+                    roll_access::Error::NotFound(_) => (404, "not_found".into()),
+                    roll_access::Error::Conflict(_) => (409, "answered".into()),
+                    roll_access::Error::Forbidden(_) => (403, "forbidden".into()),
+                    _ => (500, "internal".into()),
+                };
+                Err((status, code, msg))
+            }
+        }
+    }
+
+    fn approval(&self, id: &str) -> Option<Value> {
+        self.access.store.approval(id).ok().and_then(|a| serde_json::to_value(&a).ok())
+    }
+
+    fn home_project(&self, repo: Option<(&str, &str)>, person: Option<&str>) -> Option<String> {
+        let (id, name) = repo?;
+        let mut found: Vec<String> = Vec::new();
+        for r in [name, id] {
+            found.extend(self.workspace.projects_of("repo", r).unwrap_or_default());
+        }
+        found.into_iter().find(|p| match person {
+            Some(u) => self.workspace.get(Scope::Member(u), p).is_ok(),
+            None => true,
+        })
+    }
+
+    fn project_name(&self, id: &str) -> Option<String> {
+        self.workspace.get(Scope::All, id).ok().map(|p| p.name)
+    }
+}
+
+/// roll-access's grant events, told to roll code (it ignores what isn't a bot's turn's grant).
+pub struct BotGrantEvents(pub Weak<code_control::Code>);
+
+impl roll_access::turns::GrantEvents for BotGrantEvents {
+    fn asked(&self, approval: &roll_access::store::Approval) {
+        let Some(code) = self.0.upgrade() else { return };
+        let Ok(v) = serde_json::to_value(approval) else { return };
+        tokio::task::spawn_blocking(move || code.platform_asked(&v));
+    }
+
+    fn created(&self, grant: &str, made: &roll_access::turns::Made) {
+        let Some(code) = self.0.upgrade() else { return };
+        let (grant, made) = (grant.to_string(), made.clone());
+        tokio::task::spawn_blocking(move || code.platform_created(&grant, &made.product, &made.kind, &made.id, made.project.as_deref(), made.tool.as_deref(), &made.path));
+    }
+
+    fn marked(&self, grant: &str, untrusted: bool, what: &str) {
+        let Some(code) = self.0.upgrade() else { return };
+        let (grant, what) = (grant.to_string(), what.to_string());
+        tokio::task::spawn_blocking(move || code.platform_marked(&grant, untrusted, &what));
+    }
+}

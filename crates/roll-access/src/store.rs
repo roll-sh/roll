@@ -1304,7 +1304,7 @@ pub fn parse_ip_allow(list: &[String]) -> Result<Vec<ipnet::IpNet>> {
         .collect()
 }
 
-fn check_name(name: &str) -> Result<()> {
+pub(crate) fn check_name(name: &str) -> Result<()> {
     match name.trim().chars().count() {
         // Agents read names (`roll://access/me`, approvals): one line of plain text.
         // Invisible characters too: a name reaches consent screens and agents' instructions.

@@ -2617,6 +2617,14 @@ async fn run(ctx: &Arc<Ctx>, t: &tools::Tool, args: &Value, ext: Extensions, via
     for (k, v) in &built.headers {
         req = req.header(*k, v);
     }
+    // A connection's own `X-Roll-Project` is where a tool that makes something puts it when the
+    // call names no `workspace_project` (a bot's turn's platform server: its project, docs/code/bots.md §5.14).
+    if !built.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-roll-project"))
+        && t.params.iter().any(|p| p.at == tools::At::Header("x-roll-project"))
+        && let Some(v) = ctx.headers.get("x-roll-project")
+    {
+        req = req.header("x-roll-project", v);
+    }
     let req = match built.body {
         tools::Built::None => req.body(Body::empty()),
         tools::Built::Json(v) => req.header(header::CONTENT_TYPE, "application/json").body(Body::from(v.to_string())),

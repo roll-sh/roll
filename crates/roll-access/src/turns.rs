@@ -1,0 +1,203 @@
+//! A bot's turn's grant (docs/code/bots.md §5.14): roll's platform for one turn of a roll code bot.
+//! roll code mints it as the turn starts and retires it as the turn ends; the gate decides it as
+//! any person's token, within their session now (`Grant::user`), so it never reaches past them.
+//!
+//! It's a workload grant: out of the token list, the checkup and the tokens' caps, it makes no
+//! token and asks for no access of its own (the bot's settings and its person's rights decide what
+//! it reaches). Its name says whose turn it is (`bot @rev · btn_…`), and `created_by` names the bot
+//! (`bot:<bot id>`).
+//!
+//! What roll code needs to hear of it comes through [`GrantEvents`], for every grant: an `ask`
+//! (an approval card in the bot's chat), a create (a receipt on the turn) and a flow guard mark (the
+//! turn's roll code token marked the same). roll code ignores what isn't a turn's.
+
+use crate::store::{self, NewGrant};
+use crate::{Access, Error, Result};
+use code_sql::{OptionalExtension, params};
+use std::sync::Arc;
+
+/// What [`Access::mint_turn`] makes a turn's grant's `created_by` start with.
+pub const CREATED_BY: &str = "bot:";
+
+/// A resource a grant's request made (a create route answered it).
+#[derive(Clone, Debug)]
+pub struct Made {
+    pub product: String,
+    /// The catalogue's kind for it (`redis`, `project`, `service`, …).
+    pub kind: String,
+    pub id: String,
+    /// The workspace project it was made in (the gate's decision), if any.
+    pub project: Option<String>,
+    /// The MCP tool that made it, when a tool did.
+    pub tool: Option<String>,
+    pub method: String,
+    /// The request's path (the create's own: `/v1/redis/databases`).
+    pub path: String,
+}
+
+/// What happened to a grant that roll code follows for a bot's turn. Called off the request's
+/// path (spawned), never inside a write; each says nothing back.
+pub trait GrantEvents: Send + Sync + 'static {
+    /// An `ask` made an approval (pending), for the grant it names.
+    fn asked(&self, approval: &store::Approval);
+    /// A create route made a resource for the grant.
+    fn created(&self, grant: &str, made: &Made);
+    /// The flow guard marked the grant: `untrusted` (outside text) or private data, by `what`.
+    fn marked(&self, grant: &str, untrusted: bool, what: &str);
+}
+
+impl Access {
+    /// Where roll code hears what happens to grants ([`GrantEvents`]). Once.
+    pub fn set_grant_events(&self, events: Arc<dyn GrantEvents>) {
+        let _ = self.grant_events.set(events);
+    }
+
+    pub(crate) fn told_asked(&self, a: &store::Approval) {
+        if let Some(e) = self.grant_events.get() {
+            e.asked(a);
+        }
+    }
+
+    pub(crate) fn told_created(&self, grant: &str, made: &Made) {
+        if let Some(e) = self.grant_events.get() {
+            e.created(grant, made);
+        }
+    }
+
+    pub(crate) fn told_marked(&self, grant: &str, untrusted: bool, what: &str) {
+        if let Some(e) = self.grant_events.get() {
+            e.marked(grant, untrusted, what);
+        }
+    }
+
+    /// A bot's turn's grant: `new`'s rules until `until` (unix ms), its person's own (`user`, a
+    /// `usr_…`; `None`: the operator's turn), made for `bot` (its id). The person must be able to
+    /// sign in now. Its secret is returned this once.
+    pub async fn mint_turn(self: &Arc<Self>, new: NewGrant, until: i64, user: Option<&str>, bot: &str) -> Result<(store::Grant, String)> {
+        if let Some(u) = user {
+            let people = self.people.get().cloned().ok_or_else(|| Error::Forbidden("no accounts here".into()))?;
+            if people.person(u).await.map_err(Error::Internal)?.is_none() {
+                return Err(Error::Forbidden("the turn's person can't sign in".into()));
+            }
+        }
+        let (a, by, user) = (self.clone(), format!("{CREATED_BY}{bot}"), user.map(str::to_string));
+        tokio::task::spawn_blocking(move || a.store.create_turn(&new, until, &by, user.as_deref())).await.map_err(|e| Error::Internal(e.to_string()))?
+    }
+}
+
+impl store::Store {
+    /// [`Access::mint_turn`]'s write: a workload grant with the turn's own end.
+    pub fn create_turn(&self, new: &NewGrant, until: i64, created_by: &str, user: Option<&str>) -> Result<(store::Grant, String)> {
+        store::check_name(&new.name)?;
+        store::check_rules(&new.rules)?;
+        let now = code_sql::now_ms();
+        if until <= now {
+            return Err(Error::BadRequest("a turn's grant ends after it starts".into()));
+        }
+        let id = crate::new_id("tok");
+        let token = crate::new_secret(store::TOKEN_PREFIX);
+        let rules = serde_json::to_string(&new.rules).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise) VALUES (?, ?, 'workload', ?, ?, '[]', ?, ?, NULL, NULL, ?, 0)",
+                params![id, new.name.trim(), rules, until, created_by, now, user],
+            )?;
+            store::name_rules(c, &id)?;
+            c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at) VALUES (?, ?, 'token', ?, ?)", params![crate::hash(&token), id, until, now])?;
+            Ok::<_, Error>(())
+        })?;
+        Ok((self.get(&id)?, token))
+    }
+
+    /// A turn's grant as its turn ends: its secret goes at once (the token answers 401 from its
+    /// next use). While a person's approval of it waits (a card in the bot's chat), the grant
+    /// itself stays, unusable, until the last one ends, so the person can still answer it and a
+    /// later turn can take it over ([`Store::rebind_turn`]); with none, it's revoked. Only a turn's
+    /// grant (`created_by` [`CREATED_BY`]). Whether it found one.
+    pub fn retire_turn(&self, id: &str) -> Result<bool> {
+        let now = code_sql::now_ms();
+        let done = self.db.write(|c| {
+            let by: Option<String> = c.query_row("SELECT created_by FROM grants WHERE id = ? AND revoked_at IS NULL", [id], |r| r.get(0)).optional()?;
+            if !by.is_some_and(|b| b.starts_with(CREATED_BY)) {
+                return Ok::<_, Error>(false);
+            }
+            c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+            let waiting: Option<i64> = c.query_row("SELECT MAX(expires_at) FROM approvals WHERE grant_id = ? AND state IN ('pending', 'approved') AND expires_at > ?", params![id, now], |r| r.get(0))?;
+            match waiting {
+                Some(until) => c.execute("UPDATE grants SET expires_at = ? WHERE id = ?", params![until, id])?,
+                None => c.execute("UPDATE grants SET revoked_at = ?, revoked_why = 'its turn ended' WHERE id = ?", params![now, id])?,
+            };
+            Ok(true)
+        })?;
+        if done {
+            self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
+        }
+        Ok(done)
+    }
+
+    /// A turn's grant's rules narrowed (a turn that read outside text loses `reveal`): only ever
+    /// within what it had, and only a turn's grant. Its next request is decided by them.
+    pub fn narrow_turn(&self, id: &str, rules: &roll_auth::scope::Scope) -> Result<()> {
+        store::check_rules(rules)?;
+        let g = self.get(id)?;
+        if !g.created_by.starts_with(CREATED_BY) {
+            return Err(Error::BadRequest("only a turn's grant narrows here".into()));
+        }
+        if !g.rules.covers(rules) {
+            return Err(Error::Forbidden("a turn's grant only narrows".into()));
+        }
+        let json = serde_json::to_string(rules).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| store::set_rules(c, id, &json))?;
+        Ok(())
+    }
+
+    /// A later turn of the same conversation takes over what a person still has to answer, or has
+    /// just answered, of earlier turns' grants (`from`, retired): those approvals become `to`'s, so
+    /// the bot's call sent again with the approval runs once, for its new grant. The earlier grants
+    /// are then revoked. Only turns' grants. How many it took over.
+    pub fn rebind_turn(&self, from: &[String], to: &str) -> Result<usize> {
+        if from.is_empty() {
+            return Ok(0);
+        }
+        let now = code_sql::now_ms();
+        self.db.write(|c| {
+            let ok: Option<String> = c.query_row("SELECT created_by FROM grants WHERE id = ?", [to], |r| r.get(0)).optional()?;
+            if !ok.is_some_and(|b| b.starts_with(CREATED_BY)) {
+                return Err(Error::BadRequest("only a turn's grant takes over a turn's approvals".into()));
+            }
+            let mut n = 0;
+            for id in from.iter().filter(|f| f.as_str() != to) {
+                let turn: Option<String> = c.query_row("SELECT created_by FROM grants WHERE id = ?", [id.as_str()], |r| r.get(0)).optional()?;
+                if !turn.is_some_and(|b| b.starts_with(CREATED_BY)) {
+                    continue;
+                }
+                n += c.execute("UPDATE approvals SET grant_id = ? WHERE grant_id = ? AND state IN ('pending', 'approved') AND expires_at > ?", params![to, id, now])?;
+                c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id.as_str()])?;
+                c.execute("UPDATE grants SET revoked_at = ?, revoked_why = 'a later turn took it over' WHERE id = ? AND revoked_at IS NULL", params![now, id])?;
+            }
+            Ok(n)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turns_grant_is_out_of_reach_once_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store::Store::new(code_sql::Db::open_sqlite(&dir.path().join("a.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap()).unwrap();
+        let rules: roll_auth::scope::Scope = serde_json::from_value(serde_json::json!([{ "product": "redis", "resources": "*", "actions": { "write": "allow" } }])).unwrap();
+        let new = NewGrant { name: "bot @rev · btn_1".into(), rules, ..Default::default() };
+        let (g, secret) = s.create_turn(&new, code_sql::now_ms() + 60_000, "bot:bot_1", Some("usr_ana")).unwrap();
+        assert_eq!(g.kind, "workload");
+        assert!(s.by_secret(&secret).unwrap().is_some());
+        assert!(s.retire_turn(&g.id).unwrap());
+        assert!(s.by_secret(&secret).unwrap().is_none(), "dead at once");
+        assert!(s.get(&g.id).unwrap().revoked_at.is_some(), "nothing waits on it: revoked");
+        // Not a turn's: left alone.
+        let (other, _) = s.create(&new, roll_auth::GrantKind::Token, "operator", None, None).unwrap();
+        assert!(!s.retire_turn(&other.id).unwrap());
+    }
+}

@@ -834,7 +834,17 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     );
     if as_user && !reachable {
         ctx.audit(None, None, None, "deny", None, StatusCode::FORBIDDEN);
-        return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(), json!({}));
+        // Said so an agent can pass it on (a bot's turn acts as its person, docs/code/bots.md §5.14):
+        // which product isn't open to members here, and who can do it instead.
+        let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path().to_string(), |o| o.0.path().to_string());
+        let product = catalog::find(&ctx.method, &ctx.route, &path).map(|f| f.row.product).filter(|p| !roll_auth::roles::MEMBER_PRODUCTS.contains(p));
+        let text = match product {
+            Some(p) => format!(
+                "{p} isn't open to members on this roll yet: a member's token reaches roll code, agents, their projects (with their secrets and previews) and their search clusters. An admin of this roll can do this for you"
+            ),
+            None => "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(),
+        };
+        return deny(StatusCode::FORBIDDEN, "operator_only", text, json!({ "product": product }));
     }
     // A person's token acts within their session too (docs/members.md, "Evaluation"): their
     // memberships as they are now, so removing someone stops every token of theirs at once.
@@ -1714,6 +1724,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let at = lent_folder.as_ref().map(|(e, f)| format!("{key} in {e}:{f}")).unwrap_or(key);
                 let also = lent_also.as_ref().map(|a| format!(", and {a}")).unwrap_or_default();
                 let via = ctx.mcp.as_ref().map(|m| format!(", tool {}", m.tool)).unwrap_or_default();
+                // A link hands the resource's credentials to a service's variables, which its code
+                // reads: the person approves the lend, and nobody sees the value.
+                if row.product == "apps" && row.route.contains("/links/{kind}/{ref}") && action == Action::Reveal {
+                    let service = resource.as_deref().unwrap_or("the service");
+                    return format!("lend {p} {id}{at} to service {service} (value not shown){also} ({} {}{via})", ctx.method, row.route);
+                }
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
             let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
@@ -1920,10 +1936,18 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if let Some(e) = &envelope {
         parts.extensions.insert(e.clone());
     }
+    // What a bot's turn's grant makes is a receipt on its turn (crate::turns): the answer is read
+    // for the new resource's id.
+    let made = match (&row.target, &target) {
+        (Tgt::Create { place, id_field, .. }, Target::Create { project, .. }) if ctx.grant.created_by.starts_with(crate::turns::CREATED_BY) => {
+            Some(Made { kind: place.unwrap_or(row.product), id_field, project: project.clone(), path: parts.uri.path().to_string() })
+        }
+        _ => None,
+    };
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
-    let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some()) {
-        post_process(&ctx, row, action, &scope, &guard, resp, filter_list, redact_fields, redact_items, place).await
+    let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some() || made.is_some()) {
+        post_process(&ctx, row, action, &scope, &guard, resp, filter_list, redact_fields, redact_items, place, made).await
     } else {
         resp
     };
@@ -2635,6 +2659,15 @@ pub async fn wait(access: &Arc<Access>, id: &str, max: std::time::Duration) -> c
     }
 }
 
+/// A create by a bot's turn's grant, for its receipt: the resource's kind, where its id is in the
+/// answer, and the project the gate made it in.
+struct Made {
+    kind: &'static str,
+    id_field: &'static str,
+    project: Option<String>,
+    path: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn post_process(
     ctx: &Ctx,
@@ -2647,6 +2680,7 @@ async fn post_process(
     redact_fields: bool,
     redact_items: bool,
     place: Option<(&'static str, &'static str, String)>,
+    made: Option<Made>,
 ) -> Response {
     let (mut parts, body) = resp.into_parts();
     let is_json = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("application/json"));
@@ -2673,6 +2707,21 @@ async fn post_process(
                 o.insert("workspace_error".into(), Value::String(format!("created, but not put in the workspace project: {e}")));
             }
         }
+    }
+    if let Some(m) = made
+        && let Some(id) = v.get(m.id_field).and_then(Value::as_str)
+    {
+        let made = crate::turns::Made {
+            product: row.product.to_string(),
+            kind: m.kind.to_string(),
+            id: id.to_string(),
+            project: m.project,
+            tool: ctx.mcp.as_ref().map(|c| c.tool.to_string()),
+            method: ctx.method.clone(),
+            path: m.path,
+        };
+        let (a, grant) = (ctx.access.clone(), ctx.grant.id.clone());
+        tokio::spawn(async move { a.told_created(&grant, &made) });
     }
     if (filter_list || redact_items) && let Tgt::List { items, id_field, kind } = row.target {
         let (a, s, product, prefix, fields, person, filters_index, g) = (ctx.access.clone(), scope.clone(), row.product, ctx.list_prefix.clone(), row.reveals, ctx.person, row.filters_index, guard.clone());

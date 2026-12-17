@@ -39,7 +39,7 @@ pub const OTHERS_FIELDS: [&str; 7] = ["display_name", "avatar", "role", "instruc
 /// The most bots one person's ask makes (its whole chain).
 pub const CREATES_PER_TURN: i64 = 5;
 /// The receipts' kinds that undo exactly.
-pub const UNDOABLE: [&str; 7] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated"];
+pub const UNDOABLE: [&str; 8] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated", "resource.created"];
 
 pub(crate) const SCHEMA: &str = r#"
 -- What a bot's turn changed (bots.md §4.4): a receipt on the turn, with what undoes it.
@@ -215,13 +215,15 @@ pub(crate) fn actions_of(code: &Code, turn: &str) -> Vec<Value> {
     code.db
         .sql()
         .query(
-            "SELECT id, kind, target, text, at, undone_at FROM bot_actions WHERE turn_id = ? ORDER BY seq",
+            "SELECT id, kind, target, text, at, undone_at, link, undo FROM bot_actions WHERE turn_id = ? ORDER BY seq",
             [turn],
             |r| {
                 let kind: String = r.get(1)?;
+                // A resource the platform made undoes only where its product has a delete route.
+                let undoable = UNDOABLE.contains(&kind.as_str()) && (kind != "resource.created" || parse_json(&r.get::<_, String>(7)?, json!({}))["delete"].is_string());
                 Ok(json!({
-                    "id": r.get::<_, String>(0)?, "undoable": UNDOABLE.contains(&kind.as_str()), "kind": kind, "target": r.get::<_, String>(2)?, "text": r.get::<_, String>(3)?,
-                    "at": r.get::<_, i64>(4)?, "undone_at": r.get::<_, Option<i64>>(5)?,
+                    "id": r.get::<_, String>(0)?, "undoable": undoable, "kind": kind, "target": r.get::<_, String>(2)?, "text": r.get::<_, String>(3)?,
+                    "at": r.get::<_, i64>(4)?, "undone_at": r.get::<_, Option<i64>>(5)?, "link": r.get::<_, Option<String>>(6)?,
                 }))
             },
         )
@@ -289,6 +291,8 @@ pub(crate) async fn undo(State(code): S, caller: Caller, via: crate::api::Via, P
             }
         }
         "routine.created" | "routine.updated" => super::schedules::undo(&code, &kind, &target, &undo)?,
+        // What the bot made on roll's platform (§5.14): the person's own delete, as them.
+        "resource.created" => super::platform::undo(&code, &me, &undo).await?,
         _ => {}
     }
     code.db.sql().execute("UPDATE bot_actions SET undone_at = ?, undone_by = ? WHERE id = ? AND undone_at IS NULL", params![now(), me, id])?;

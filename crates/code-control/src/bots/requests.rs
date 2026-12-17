@@ -418,6 +418,10 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     let options: Vec<Value> = p["options"].as_array().cloned().unwrap_or_default().into_iter().map(|o| json!({ "id": o["id"], "label": o["label"], "primary": o["primary"].as_bool().unwrap_or(false) })).collect();
     let thread_request = (p["data"]["for"] == "thread").then(|| p["data"]["request"].clone());
     let sandbox = (p["data"]["for"] == "sandbox").then(|| p["data"]["operation"]["action"].clone());
+    let platform = (p["data"]["for"] == "platform").then(|| {
+        let d = &p["data"];
+        json!({ "approval": d["approval"], "tool": d["tool"], "product": d["product"], "action": d["action"], "resource": d["resource"] })
+    });
     let answer = r.answer.as_ref().map(|a| {
         let mut v = json!({ "option": a["option"], "text": a["text"] });
         if sandbox.is_some() {
@@ -430,7 +434,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
-        "sandbox": sandbox, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
+        "sandbox": sandbox, "platform": platform, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": answer,
         "answered_by": r.answered_by.as_deref().map(|u| code.owner_name_of(u)), "deadline": r.deadline, "on_deadline": r.on_deadline,
@@ -566,6 +570,21 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         _ => {}
     }
     let me = caller_id(&caller).ok_or(Error::Unauthorized)?;
+    // A call on roll's platform that asked (§5.14): the person decides its approval in roll-access,
+    // as themselves, before the card says so. Approved, a call still waiting runs now; one the bot
+    // sends again with the approval runs once (a later turn of the chat takes it over).
+    if r.kind == "approval" && r.payload["data"]["for"] == "platform" {
+        let Some(approval) = r.payload["data"]["approval"].as_str() else { return Err(not_found()) };
+        match option.as_deref() {
+            Some(o @ ("approve" | "decline")) => {
+                if r.shown_state() != "open" {
+                    return Err(Error::Coded(409, "answered", "This request was answered already.".into()));
+                }
+                super::platform::decide(&code, approval, o == "approve", &me)?;
+            }
+            _ => return Err(Error::Coded(400, "bad_option", "Approve it or decline it.".into())),
+        }
+    }
     // The provider's own question goes to the thread, not to a new turn.
     if r.payload["data"]["for"] == "thread" {
         return answer_thread(&code, &caller, &bot.handle, &r, option.as_deref(), text.as_deref(), &me).await;
@@ -663,7 +682,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             }
             // Apply the exact change after this write on approval. The card records the
             // outcome, so answering it doesn't start another model turn.
-            ("approval", "manage" | "sandbox") => {}
+            // A platform card's answer was decided in roll-access above: the bot's call (waiting, or
+            // sent again) runs or is refused there. A turn that ended is carried on by its own
+            // owner (feat/bots-unattended-routines' parked asks).
+            ("approval", "manage" | "sandbox" | "platform") => {}
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();

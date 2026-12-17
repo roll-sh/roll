@@ -2279,6 +2279,11 @@ pub enum Command {
         /// The worktree's branch (`bot/<handle>/<short>`, or the change's own branch).
         branch: String,
         mcp: BotMcp,
+        /// More MCP servers for the turn beside `mcp`, each with the turn's own credential: roll's
+        /// platform MCP (`platform`, `{api}/v1/mcp` with the turn's grant, docs/code/bots.md §5.14).
+        /// A daemon that doesn't know the field starts the turn with `mcp` alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more_mcp: Vec<BotMcp>,
         #[serde(default, skip_serializing_if = "is_false")]
         isolated: bool,
         /// The org's pool (docs/code/bots.md §6.3): the turn's provider goes through it, as an
