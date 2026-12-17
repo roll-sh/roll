@@ -501,11 +501,18 @@ impl FieldTable {
     /// script's `doc['hidden'].size()` is 0). `None` on the OpenSearch dialect, where it
     /// wasn't checked: there a hidden field stays unmapped to scripts.
     pub fn hidden(&self, name: &str) -> Option<&Arc<FieldInfo>> {
-        self.source_filter.as_ref().filter(|f| !f.searchable(name))?;
+        let filter = self.source_filter.as_ref()?;
         if crate::opensearch::active() {
             return None;
         }
-        self.base.as_ref()?.get(name)
+        let base = self.base.as_ref()?;
+        // By its own name, or as an alias of a field that is: an alias is hidden with its
+        // target, whatever its own name.
+        let target = base.aliases.get(name).map(String::as_str).unwrap_or(name);
+        if filter.searchable(name) && filter.searchable(target) {
+            return None;
+        }
+        base.get(name)
     }
 
     /// A document's `_source` as this table's reader may see it.

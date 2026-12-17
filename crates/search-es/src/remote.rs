@@ -23,6 +23,7 @@ use crate::obj;
 
 pub mod contexts;
 pub mod links;
+pub(crate) mod lookups;
 
 /// A configured remote cluster.
 #[derive(Clone, Debug, PartialEq)]

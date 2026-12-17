@@ -311,7 +311,8 @@ pub async fn start_scroll(ctx: &Ctx<'_>, req: &SearchRequest, body: Option<&Valu
     let ka_text = ctx.query("scroll").map(str::to_string).unwrap_or_else(|| ka_text(ka));
     let size = req.source.size.unwrap_or(10).max(0) as usize;
     let has_aggs = links::has_aggs(req);
-    let mut body = links::part_body(body, size as i64);
+    let resolved = super::lookups::resolved(ctx, body)?;
+    let mut body = links::part_body(resolved.as_ref().or(body), size as i64);
     if let Value::Obj(m) = &mut body {
         m.shift_remove("from");
     }
@@ -713,6 +714,8 @@ pub async fn pit_search(ctx: &Ctx<'_>, req: &SearchRequest, body: Option<&Value>
     let qs = links::query_string(ctx, links::PART_DROP, &[]);
     let keep_alive = pit.keep_alive.map(|k| format!("{}ms", k.as_millis())).or_else(|| body.and_then(|b| b.pointer(&["pit", "keep_alive"])).map(Value::to_es_string));
     let local_part = parts.iter().position(|(remote, _)| remote.is_none());
+    // The documents the queries name are this cluster's, read here as the request's reader.
+    let resolved = if parts.iter().any(|(remote, _)| remote.is_some()) { super::lookups::resolved(ctx, body)? } else { None };
     let mut legs = Vec::new();
     let mut remote_parts = Vec::new();
     // Merge part numbers: 0 the local part, then the remote parts in order.
@@ -721,7 +724,7 @@ pub async fn pit_search(ctx: &Ctx<'_>, req: &SearchRequest, body: Option<&Value>
         let Some((alias, target)) = remote else { continue };
         let part_no = number;
         number += 1;
-        let mut b = match links::part_body(body, from + size) {
+        let mut b = match links::part_body(resolved.as_ref().or(body), from + size) {
             Value::Obj(m) => m,
             _ => Map::new(),
         };
