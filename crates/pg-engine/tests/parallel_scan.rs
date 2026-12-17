@@ -2356,6 +2356,29 @@ fn seq_projected_body() {
     assert!(taken[0].starts_with("ERROR: could not obtain lock on row"), "a locking scan's rows are locked: {taken:?}");
     s.query("COMMIT").unwrap();
     assert_eq!(out(&mut other, "SELECT id FROM sp WHERE id = 2 FOR UPDATE NOWAIT"), ["[Int4(2)]"]);
+    // (An OFFSET's skipped rows are passed over unmade by such a scan, `ScanNode::skip_rows`,
+    // counted by `SEQ_SKIPPED`: the rows after them are the ones the scan that makes every
+    // row gives. Not a filtered scan's, nor rows an expression is evaluated over: those are
+    // made, as PostgreSQL makes them (a division by zero in a skipped row is raised).)
+    use pg_engine::exec::scan::SEQ_SKIPPED;
+    for (q, unmade) in [
+        ("SELECT * FROM sp OFFSET 19990", 19989),
+        ("SELECT id, k FROM sp LIMIT 4 OFFSET 12345", 12344),
+        ("SELECT ctid, t FROM sp OFFSET 19996", 19995),
+        ("SELECT k FROM sp OFFSET 30000", 19999),
+        ("SELECT k + 1 FROM sp OFFSET 19990", 0),
+        ("SELECT * FROM sp WHERE id > 0 OFFSET 19990", 0),
+    ] {
+        let before = SEQ_SKIPPED.load(Relaxed);
+        let got = out(&mut s, q);
+        assert_eq!(SEQ_SKIPPED.load(Relaxed) - before, unmade, "{q}: rows passed over unmade");
+        let made = match q.contains("WHERE") {
+            true => q.replace("WHERE id > 0", "WHERE id > -1"),
+            false => q.replace(" FROM sp", " FROM sp WHERE id > 0"),
+        };
+        assert_eq!(got, out(&mut s, &made), "{q}");
+    }
+    assert!(out(&mut s, "SELECT 1 / (id - 5) FROM sp OFFSET 100")[0].starts_with("ERROR: division by zero"));
     // (A cursor read in parts; one a row is updated through, which reads its rows' keys.)
     let fetches = |s: &mut Session, q: &str| {
         s.query("BEGIN").unwrap();
