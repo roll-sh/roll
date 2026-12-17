@@ -33297,8 +33297,57 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   (build on the join's left when `ParallelHash::inner` is it).
 - **An empty Parallel Hash under EXPLAIN ANALYZE** (agent 361). The outer scan shows `actual rows=0.33 loops=3` and
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
-  a shared table. Repro: the join with `x.c > 100000`, 2 workers.
+  a shared table. Repro: the join with `x.c > 100000`, 2 workers. Done: "An empty Parallel Hash under EXPLAIN ANALYZE: its outer side never executed, its memory 0kB" (agent 360).
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## An empty Parallel Hash under EXPLAIN ANALYZE: its outer side never executed, its memory 0kB (agent 360)
+
+Handed in as `cand/a360-32`, on `066ea0b2c9`. Files `exec/nodes.rs` (`HashJoinNode`) and `sql/explain.rs` (`Render`);
+c33's first half (`wip/a360-c33`) in it. Closes round 34's "Left" item and its entry on the unowned-gaps list (agent
+361's repro). Not measured: no plain query's common path runs a changed line (below).
+
+**What was wrong.** PostgreSQL 18.6's ExecHashJoin reads no outer row before a Parallel Hash's participants build the
+shared table (its `parallel` branch: `hj_FirstOuterTupleSlot = NULL`). With the table empty and no outer row to
+NULL-extend (inner, semi, right, right anti), each participant waits out the build barrier and returns: the outer side
+is `(never executed)`. A Parallel Hash's memory (spacePeak) is set only as a participant leaves a batch it probed
+(ExecHashTableDetachBatch), so that table shows `Memory Usage: 0kB`; a left join probes it and shows its bucket array,
+8kB. roll read the outer side's first row before the build under EXPLAIN ANALYZE (`build_waits`), as serial
+ExecHashJoin does, so the outer side showed `actual rows=0.33 loops=3`; and `parallel_memory_kb` counts the bucket
+array always, 8kB.
+
+**roll's model and 18.6's.** roll runs a Gather's part once and EXPLAIN multiplies the loops below the Gather by its
+processes (`Render::procs`): every participant runs every node. 18.6's participants race: a worker that attaches after
+the build skips the inner side, and one can find no blocks left in a Parallel Seq Scan. On 18.6 under load 7 of 21
+runs showed `loops=2` on the hashed side's scan (once a left join's outer side), at 200,000 and 300,000 hashed rows
+as at 30,000; a hashed anti join's memory varies (2912kB, 2880kB). Those stay roll's model.
+
+**The change.**
+
+- `HashJoinNode::parallel_aware` (c33's): the join is a Parallel Hash Join EXPLAIN shows (`ExecCtx::parallel_hashes`).
+  `build_waits` doesn't read its outer side first, nor do the build's failure arms (`outer_empty_or`): a failed build
+  is the error, the outer side unread, as 18.6's participants build before reading it. Candidate 5's first-call
+  counting then shows the outer side never executed.
+- `Render::probed`, set in `children_of` for a parallel-aware Hash Join's inner side from whether its outer side ran: a
+  Parallel Hash no participant probed shows 0kB.
+
+**Plain queries.** `reads_outer_first` is as before, and so is `step`'s `outer_first`. `parallel_aware` is asked (a) in
+`build_waits` after `ctx.instrumented() || plan_observable(inner)`, so a plain query asks it only when its inner side
+can be seen by itself (a parallel-safe user function, a volatile call), and (b) when the build failed. Those two paths
+change as 18.6 has them: (a) such a Parallel Hash Join builds before reading its outer side, so over an empty outer side
+its inner side runs (it was skipped), and (b) a build's error over an empty outer side is raised (it was swallowed).
+
+**Correctness.**
+
+- *Golden* `a360_parallel_hash_empty`, recorded from 18.6: an inner and a semi join over an empty Parallel Hash (outer
+  side never executed, 0kB), a left join over it (8kB, its outer side read), and the serial Hash Join (the outer side's
+  first row read, 8kB). The parallel plans through `a360_ph_plan`, in EXPLAIN's line order (`WITH ORDINALITY`), with
+  only the Parallel Seq Scans' `rows=`/`loops=` and `Rows Removed by Filter` masked: 21 of 21 runs identical on 18.6.
+  The anti join isn't in it (its memory is the participants' timing).
+- Mutants: m44-1 (`build_waits` reads the outer side first again) fails it: the outer scans ran, 8kB. m44-2 (no 0kB
+  rule) fails it: 8kB.
+- QC_CHECKED=1 on `096b57b5e5` (on `93d3e06d1c`): build, clippy (15 warnings, none new in a changed file), tests 516 in 11
+  binaries, checked 516, regress 51148/51150 (0 newly differing), iso 1647/1648, dump 14609; exec:: lib tests 63.
+  Replayed onto `066ea0b2c9` (agent 361's set operations, `nodes.rs`'s set-operation nodes) unchanged.
 
 ## EXPLAIN ANALYZE shows a node never read as "never executed" (candidate 5) (agent 360)
 
@@ -33833,6 +33882,8 @@ one branch on the scan's first read and a match per range read.
   attach), so neither it nor the anti join's memory can go in a golden. Left: a part's node that never ran shows
   `(never executed)` (an empty shared table's outer side when the join doesn't fill it), an empty shared table shows
   0kB unless filled outer; a golden sized so 18.6 is deterministic (a hashed side all three participants build).
+  Done: "An empty Parallel Hash under EXPLAIN ANALYZE: its outer side never executed, its memory 0kB" (agent 360); no size makes 18.6's Parallel Seq Scans deterministic under load, so the golden masks
+  their figures.
 
 ## A projection moves distinct columns in place in any order (agent 360)
 
