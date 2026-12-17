@@ -341,11 +341,12 @@ async fn git_auth_matrix_over_smart_http() {
     }
 }
 
-/// GitHub's Update branch: the default branch merged into a pull request as its next revision, a
-/// merge commit git sees on the branch (two parents), files both changed merged 3-way; up to date
-/// and a conflict are 409s that change nothing.
+/// GitHub's Update branch (with rebase): a pull request's commits replayed onto the default
+/// branch as its next revision, its branch moved there (linear, its commits' messages kept, files
+/// both changed merged 3-way), and it lands after main moves on again; up to date and a conflict
+/// are 409s that change nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn update_branch_merges_the_default_branch_in() {
+async fn update_branch_rebases_on_the_default_branch() {
     let r = setup().await;
     let w = r.w();
     let lines = |edit: &[(usize, &str)]| (0..20).map(|i| edit.iter().find(|e| e.0 == i).map_or(format!("line {i}\n"), |e| format!("{}\n", e.1))).collect::<String>();
@@ -353,10 +354,10 @@ async fn update_branch_merges_the_default_branch_in() {
     r.commit(&w, "notes.txt", &lines(&[(2, "topic 2")]), "Topic edits line 2");
     r.git(&w, &["push", "-q", "origin", "topic"]);
     let c = r.a.ok("GET", "/v1/code/repos/acme/web/changes?state=open", None).await[0].clone();
-    let update = format!("/v1/code/changes/{}/update", c["id"].as_str().unwrap());
+    let id = c["id"].as_str().unwrap().to_string();
+    let update = format!("/v1/code/changes/{id}/update");
     // Nothing new on main: up to date.
-    let (s, v) = r.a.req("POST", &update, None, None).await;
-    assert_eq!(s, axum::http::StatusCode::CONFLICT, "{v}");
+    assert_eq!(r.a.req("POST", &update, None, None).await.0, axum::http::StatusCode::CONFLICT);
     // main moves on: another line of the same file, and a file of its own.
     r.git(&w, &["checkout", "-q", "main"]);
     r.commit(&w, "notes.txt", &lines(&[(17, "main 17")]), "Main edits line 17");
@@ -365,20 +366,31 @@ async fn update_branch_merges_the_default_branch_in() {
     let main_sha = r.git(&w, &["rev-parse", "HEAD"]).trim().to_string();
     let c2 = r.a.ok("POST", &update, None).await;
     assert_eq!(c2["revision"], 2, "{c2}");
-    // The branch moved to the merge: git sees both parents, and both edits.
-    r.git(&w, &["fetch", "-q", "origin"]);
-    let parents = r.git(&w, &["log", "-1", "--format=%P", "origin/topic"]);
-    assert!(parents.split_whitespace().count() == 2 && parents.contains(&main_sha), "{parents}");
+    // Its branch is its commit on top of main: one parent, main's, its message kept, both edits.
+    r.git(&w, &["fetch", "-q", "origin", "+topic:refs/remotes/origin/topic"]);
+    assert_eq!(r.git(&w, &["log", "-1", "--format=%P", "origin/topic"]).trim(), main_sha);
+    assert_eq!(r.git(&w, &["log", "-1", "--format=%s", "origin/topic"]).trim(), "Topic edits line 2");
     let notes = r.git(&w, &["show", "origin/topic:notes.txt"]);
     assert!(notes.contains("topic 2") && notes.contains("main 17"), "{notes}");
     assert_eq!(r.git(&w, &["show", "origin/topic:main.txt"]), "m\n");
-    // Up to date now; then both change one line: a conflict naming the file, nothing changed.
-    assert_eq!(r.a.req("POST", &update, None, None).await.0, axum::http::StatusCode::CONFLICT);
-    r.commit(&w, "notes.txt", &lines(&[(2, "main 2"), (17, "main 17")]), "Main edits line 2 too");
+    assert_eq!(r.a.req("POST", &update, None, None).await.0, axum::http::StatusCode::CONFLICT, "up to date now");
+    // main moves on again: it still lands (a linear change rebases as any does).
+    r.commit(&w, "other.txt", "o\n", "Main adds another");
     r.git(&w, &["push", "-q", "origin", "main"]);
-    let (s, v) = r.a.req("POST", &update, None, None).await;
+    let (s, v) = r.a.req("POST", &format!("/v1/code/changes/{id}/land"), None, None).await;
+    assert!(s.is_success(), "{s} {v}");
+    // Both change one line: a conflict naming the file, nothing changed.
+    r.git(&w, &["fetch", "-q", "origin"]);
+    r.git(&w, &["checkout", "-q", "-B", "main", "origin/main"]);
+    r.git(&w, &["checkout", "-qb", "topic2"]);
+    r.commit(&w, "notes.txt", &notes.replace("line 5\n", "topic 5\n"), "Topic edits line 5");
+    r.git(&w, &["push", "-q", "origin", "topic2"]);
+    let c = r.a.ok("GET", "/v1/code/repos/acme/web/changes?state=open", None).await[0].clone();
+    r.git(&w, &["checkout", "-q", "main"]);
+    r.commit(&w, "notes.txt", &r.git(&w, &["show", "origin/main:notes.txt"]).replace("line 5\n", "main 5\n"), "Main edits line 5");
+    r.git(&w, &["push", "-q", "origin", "main"]);
+    let (s, v) = r.a.req("POST", &format!("/v1/code/changes/{}/update", c["id"].as_str().unwrap()), None, None).await;
     assert_eq!(s, axum::http::StatusCode::CONFLICT, "{v}");
     assert!(v["error"].as_str().unwrap().contains("notes.txt"), "{v}");
-    let after = r.a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
-    assert_eq!(after["revision"], 2, "a conflict changes nothing");
+    assert_eq!(r.a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await["revision"], 1, "a conflict changes nothing");
 }

@@ -931,7 +931,7 @@ function BehindNote({
   head: string;
   branch: string;
   diff: Compare;
-  /** Update branch (GitHub's): the default branch merged in as the next revision. */
+  /** Update branch (GitHub's, with rebase): replayed on the default branch as the next revision. */
   update?: { run: () => void; busy: boolean; disabled: boolean };
 }) {
   const [moved, setMoved] = useState<Compare | null>(null);
@@ -984,7 +984,7 @@ function BehindNote({
           <button type="button" onClick={update.run} disabled={update.disabled} className={btn}>
             {update.busy ? <span className="shimmer">Updating…</span> : "Update branch"}
           </button>
-          <span className="text-[12px] text-subtle">merges {branch} into it as its next revision</span>
+          <span className="text-[12px] text-subtle">replays it on {branch} as its next revision (pull with --rebase after)</span>
         </div>
       )}
     </div>

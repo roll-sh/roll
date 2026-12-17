@@ -261,6 +261,9 @@ pub fn router(code: Arc<Code>) -> Router {
         }
     };
     let git = routed(git).layer(axum::middleware::from_fn_with_state(code.clone(), crate::git::serve_read));
+    // A write by a token the flow guard marked hands its marks to the bot turns and routines it
+    // starts (crate::mcp_flow::handing), on the node that serves it.
+    let api = api.layer(axum::middleware::from_fn_with_state(code.clone(), crate::mcp_flow::handing));
     let all = routed(api).merge(git);
     // The agents relay calls the rest of the API on a caller's behalf, like MCP tools. It's a
     // request extension on the outer router, so `all` itself never holds it (no cycle).
