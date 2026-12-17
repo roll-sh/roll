@@ -179,6 +179,32 @@ impl Sorted {
     }
 }
 
+impl Sorted {
+    /// `next` up to `n` times, the rows thrown away (an OFFSET's, `Node::skip_rows`): how many
+    /// there were. Rows the sort holds in memory are passed over, values dropped and encoded
+    /// rows never made; a merge's are read off its runs as `next` reads them.
+    pub fn skip(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
+        fn pass<T>(it: &mut std::vec::IntoIter<T>, n: u64) -> u64 {
+            let k = (it.len() as u64).min(n);
+            if k > 0 {
+                it.nth(k as usize - 1);
+            }
+            k
+        }
+        match self {
+            Sorted::Mem(it) => Ok(pass(it, n)),
+            Sorted::Stored(s) => Ok(pass(&mut s.order, n)),
+            Sorted::Merge(_) | Sorted::MergePacked(_) => {
+                let mut k = 0;
+                while k < n && self.next(ctx)?.is_some() {
+                    k += 1;
+                }
+                Ok(k)
+            }
+        }
+    }
+}
+
 impl StoredOut {
     /// The next row in order, made of its bytes. (Out of `Sorted::next`: with this in it
     /// that function was a call a row for every sort, 48 instructions a row of a sort that

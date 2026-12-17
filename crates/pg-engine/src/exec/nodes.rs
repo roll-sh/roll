@@ -5181,6 +5181,10 @@ impl SortNode {
     }
 }
 
+/// Rows a Sort passed over for an OFFSET above it (`SortNode::skip_rows`; tests).
+#[doc(hidden)]
+pub static SORT_SKIPPED: crate::counter::Counter = crate::counter::Counter::new();
+
 /// Sorts that held their input's rows as they are stored (`SortNode::sort_stored`; tests).
 pub static STORED_SORTS: crate::counter::Counter = crate::counter::Counter::new();
 
@@ -5359,6 +5363,22 @@ impl Node for SortNode {
             return self.first(ctx);
         }
         self.next_out(ctx)
+    }
+
+    /// (An OFFSET's rows over a sort: sorted as `next` sorts them, its first row made, the
+    /// rest passed over in what the sort holds, `Sorted::skip`. PostgreSQL's Limit fetches a
+    /// skipped tuple of its Sort and deforms nothing.)
+    fn skip_rows(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
+        let mut k = 0;
+        if n > 0 && self.input.is_some() {
+            if self.first(ctx)?.is_none() {
+                return Ok(0);
+            }
+            k = 1;
+        }
+        let passed = self.out.skip(n - k, ctx)?;
+        SORT_SKIPPED.fetch_add(passed, std::sync::atomic::Ordering::Relaxed);
+        Ok(k + passed)
     }
 }
 
