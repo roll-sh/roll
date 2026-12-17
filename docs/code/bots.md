@@ -2006,6 +2006,14 @@ turn's principal only; anyone else's token (the bot's admins, another bot, the p
   person's session; then it answers the card `saved`. A body with a value is a 400. roll code, the
   bot, its provider and the org never see it.
 
+**Live.** Every change (the person's, a bot's save or forget, an undo) sends the whole `Profile` as
+a `profile` event on the person's own owner's agents stream, which nobody else reads (as their chats
+go only there); the receipts and the secret's card ride their chat's `bot_session` and
+`bot_request`, like every receipt and request. Each is a whole record of rows already written, so a
+reconnect reads them again (`GET /v1/code/me/profile`, the chat) and nothing is missed. A bot's
+placement card (§4.5) is a request of its turn's session: on the stream the same way, to the chat's
+person only when it's a chat.
+
 Decisions (2026-12-17):
 - **Secrets: the person's own project, not personal values.** roll secrets' personal values
   (docs/secrets.md, "Secrets") are overrides of one project's key in one environment: an org's
@@ -2636,7 +2644,8 @@ their own transaction (`webhooks::Promises`) and emitted with `Code::emit_kept`.
 ### 9.2 The agents stream (SSE)
 
 The owner's agents stream gains three record kinds, upserted by id with the newest `seq`
-winning, like every mirror record: `bot_session`, `bot_turn` and `bot_request`. The dashboard's
+winning, like every mirror record: `bot_session`, `bot_turn` and `bot_request`. A fourth,
+`profile` (§7.9), is the person's whole profile, sent only on their own owner's stream. The dashboard's
 `agents-api.ts` stream reader handles them in `bots-api.ts` (§10.6).
 
 ### 9.3 MCP tools

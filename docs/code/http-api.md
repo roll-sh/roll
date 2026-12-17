@@ -2103,6 +2103,10 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
                                               own stream gets it with their `chat` too
        event: bot_request      (no id)        data: {type: "bot_request", item: InboxItem}   each request of that session, as Needs you shows it
                                               neither replays: `GET …/bots` and `GET /v1/code/bots/inbox` read them again after a reconnect
+       event: profile          (no id)        data: {type: "profile", profile: Profile}   the person's own profile, whole, after any change
+                                              (theirs, a bot's save or forget, an undo): only on their own stream; `GET /v1/code/me/profile`
+                                              reads it again after a reconnect. A bot's placement card and its receipts ride the chat's
+                                              `bot_session` and `bot_request` as any request and receipt do
        Load /state, then open /events?after=<state.cursor>: a snapshot plus everything with a newer
        cursor is complete. A reconnect with Last-Event-ID (EventSource sends it) first gets what
        changed since, from the mirror (each record once, at its newest), then goes on live; cursors

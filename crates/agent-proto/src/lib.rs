@@ -3270,6 +3270,10 @@ pub enum StreamEvent {
     /// A roll bot's request opened or moved on (§9.2): `InboxItem` of `bots-api.ts` (`{owner, bot,
     /// request, subject}`), upserted by `request.id`. No SSE `id:`.
     BotRequest { item: Box<Value> },
+    /// A person's own profile changed (docs/code/bots.md §7.9): the whole `Profile` of
+    /// `bots-api.ts`, sent only on that person's own owner's stream, which nobody else reads. No
+    /// SSE `id:`; `GET /v1/code/me/profile` reads it again.
+    Profile { profile: Box<Value> },
 }
 
 /// roll code's MCP server for one bot turn: its bearer token (the turn's, docs/code/bots.md

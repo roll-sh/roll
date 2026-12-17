@@ -166,6 +166,15 @@ fn profile_json(code: &Code, person: &str) -> Result<Value> {
     Ok(json!({ "preferences": list(code, person, "preference")?, "notes": list(code, person, "note")?, "other_bots": other_bots(code, person) }))
 }
 
+/// The person's whole profile, live, on their own owner's agents stream only (nobody else reads
+/// it), after a change that's already written: a missed one is read again with
+/// `GET /v1/code/me/profile` when the stream reconnects.
+pub(crate) fn push(code: &Code, person: &str) {
+    if let Ok(p) = profile_json(code, person) {
+        let _ = code.agents.hub(person).events.send(Arc::new(agent_proto::StreamEvent::Profile { profile: Box::new(p) }));
+    }
+}
+
 /// `GET /v1/code/me/profile` (→ `Profile`).
 async fn show(State(code): S, caller: Caller) -> Result<Json<Value>> {
     let p = person(&code, &caller)?;
@@ -180,6 +189,7 @@ async fn add(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<
     let text = body_text(&b)?;
     let id = new_id("ppf");
     code.db.sql().write(|c| insert(c, &id, &p, &kind, &text, &json!({ "kind": "person" })))?;
+    push(&code, &p);
     Ok((StatusCode::CREATED, Json(entry(&code, &p, &id)?)))
 }
 
@@ -195,6 +205,7 @@ async fn edit(State(code): S, caller: Caller, via: Via, Path(id): Path<String>, 
     if n == 0 {
         return Err(Error::NotFound(format!("profile entry {id}")));
     }
+    push(&code, &p);
     Ok(Json(entry(&code, &p, &id)?))
 }
 
@@ -206,6 +217,7 @@ async fn remove(State(code): S, caller: Caller, Path(id): Path<String>) -> Resul
     if n == 0 {
         return Err(Error::NotFound(format!("profile entry {id}")));
     }
+    push(&code, &p);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -218,6 +230,7 @@ async fn settings(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Re
         "INSERT INTO person_profile_settings (person, other_bots, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET other_bots = excluded.other_bots, updated_at = excluded.updated_at",
         params![p, on as i64, now()],
     )?;
+    push(&code, &p);
     Ok(Json(profile_json(&code, &p)?))
 }
 
@@ -287,6 +300,7 @@ async fn bot_save(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
         Ok(super::manage::private_receipt(c, &acting, "profile.saved", &id, &format!("Saved a {kind} to your profile"), &json!({}))?)
     })?;
     code.push_bot_session(&acting.turn.session);
+    push(&code, &p);
     Ok((StatusCode::CREATED, Json(json!({ "status": "saved", "entry": entry(&code, &p, &id)?, "action": action }))))
 }
 
@@ -347,6 +361,7 @@ async fn bot_forget(State(code): S, caller: Caller, Path((owner, handle, id)): P
         Ok(super::manage::private_receipt(c, &acting, "profile.forgotten", &id, &format!("Forgot a {kind} from your profile"), &json!({}))?)
     })?;
     code.push_bot_session(&acting.turn.session);
+    push(&code, &p);
     Ok(Json(json!({ "status": "forgotten", "action": action })))
 }
 
@@ -360,6 +375,7 @@ pub(crate) fn undo(code: &Code, person: &str, kind: &str, id: &str) -> Result<()
     if n == 0 {
         return Err(Error::Coded(409, "undone", "That entry is gone from the profile already.".into()));
     }
+    push(code, person);
     Ok(())
 }
 
