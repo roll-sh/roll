@@ -44432,7 +44432,21 @@ binary), `pool N` (TRAIN_POOL: tests and checked run N binaries at a time, the l
 status line and .fails as with one). The train's cgroup waited for a CPU 7.7% of the time at box
 load 55-112 (cpu.pressure) while it used 3.2 CPUs: it lacks runnable threads, not CPUs.
 
-**Left** (ranked, with the coordinator): the numbers for those caps, from a train run with them;
-dependencies kept between trains (ICU4C is built from source three times a train, 5.7 minutes
-each: the train's target has no CACHEDIR.TAG, so pg-icu's build.rs caches per profile); the
-powerloss lib built beside the others; the engine lib's compile time and its unit-test build.
+**Dependencies kept between batches** (cand/a363-3, batch-train.sh). A batch deleted its whole
+build; the next compiled ~265 locked dependencies for each of three profiles and ICU4C from
+source three times (336-346 s each: pg-icu's build.rs found no CACHEDIR.TAG in a target heavy.sh
+had made, so each profile cached its own in OUT_DIR): the engine's lib started 528 s into train
+20261217-201145. Now `prune` cleans pg-engine and the path crates (`cargo clean -p`, every
+profile), checks nothing of pg-engine is left, and keeps the rest (cap BT_DEPS_MAX_MB, 4 GB);
+ICU4C is built once under `~/.cache/pg-engine-train/icu4c`. On my build: 6,713 MB -> 1,088 MB in
+2 s (verify 627 MB, debug 409 MB), no pg_engine file or test binary left, and the next cargo
+rebuilt pg-icu, crossbeam-skiplist, pg-snowball and pg-engine only. A kept ICU also ends a full
+engine rebuild in re-run passes: the `ok` file build.rs writes and watches is newer than its own
+run, so a profile's second cargo ran the script again (201145 pass 1: 820 s to re-run one test).
+Cold `--profile verify` build of all 66 binaries at 8 jobs, the train's settings, ICU cached:
+813 s (dependencies 113, lib 461, lib tests 612, 14.4 GB peak, load 68-75) against 2,168 s at 2.
+
+**Left** (ranked, with the coordinator): the numbers for the caps, from a train run with them;
+the powerloss lib built beside the others; quick-check's second engine build (129 of 544 source
+files carry unit tests, so most runs build the lib's tests too); the engine's own compile time
+(its front end is 110 CPU-s of a lib's 20 minutes at one thread: the rest spreads over jobs).
