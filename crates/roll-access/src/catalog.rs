@@ -1495,8 +1495,9 @@ const TASKS_SECRETS: &[&str] = &["headers"];
 const STORAGE_SECRETS: &[&str] = &["webhook_secret", "secret_access_key", "session_token", "anon_key", "service_key"];
 const QUEUE_SECRETS: &[&str] = &["password", "urls", "password_hash"];
 const SEARCH_SECRETS: &[&str] = &["password"];
-/// A preview's answer: its link and each service's and earlier push's carry the link's access token.
-const PREVIEW: &[&str] = &["share_url"];
+/// A preview's answer: its link and each service's and earlier push's carry the link's access
+/// token, and so does where Open lands (the link at the page the change is about).
+const PREVIEW: &[&str] = &["share_url", "open_url"];
 
 const PG: &[&str] = &["id"];
 /// A judgment list's index is `roll-judgments-<name>` (search-control's `judgments::index_name`).

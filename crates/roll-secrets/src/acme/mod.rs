@@ -165,6 +165,19 @@ CREATE INDEX IF NOT EXISTS acme_certs_device ON acme_certs (ca_id, device);
 /// What `acme_accounts.binding_id` holds for an account made without a binding.
 const NO_BINDING: &str = "";
 
+/// What accounts and orders without a binding are counted by (`acme_accounts.ip`,
+/// `acme_orders.ip`): an IPv4 address, or an IPv6 address's /64 (one host has a whole one).
+fn rate_key(ip: Option<&str>) -> String {
+    match ip.map(str::trim).and_then(|i| i.parse::<std::net::IpAddr>().ok()) {
+        Some(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => ipnet::Ipv6Net::new(v6, 64).map(|n| n.trunc().to_string()).unwrap_or_default(),
+        },
+        Some(v4) => v4.to_string(),
+        None => ip.unwrap_or_default().to_string(),
+    }
+}
+
 /// The largest request (a JWS; a CSR rides inside one).
 pub(crate) const JWS_MAX: usize = 64 * 1024;
 /// Names in one order, and in one binding.
@@ -174,12 +187,20 @@ const BINDING_NAMES_MAX: usize = 50;
 const ORDERS_PER_DAY: i64 = 300;
 const ACCOUNTS_PER_BINDING: i64 = 50;
 const BINDINGS_MAX: i64 = 200;
-/// Accounts without a binding: those one client address makes on a CA in an hour, and the orders
-/// it makes in an hour; the orders one such account makes in an hour; how long one that has no
-/// order is kept.
+/// Accounts without a binding: those one client address (an IPv6 one by its /64, [`rate_key`])
+/// makes on a CA in an hour, and the orders it makes in an hour; those every address makes on a
+/// CA in an hour; the orders one such account makes in an hour; the orders one address, and every
+/// address, asks a CA for in a minute, whether the inventory takes the device or not (on this node:
+/// a refused one leaves no row to count); how long one that never ordered is kept, and one with no
+/// order left.
 const DEVICE_ACCOUNTS_PER_ADDRESS_HOUR: i64 = 500;
 const DEVICE_ORDERS_PER_ADDRESS_HOUR: i64 = 1_000;
+const DEVICE_ACCOUNTS_PER_CA_HOUR: i64 = 5_000;
+const DEVICE_ORDERS_PER_CA_HOUR: i64 = 10_000;
 const DEVICE_ORDERS_PER_ACCOUNT_HOUR: i64 = 10;
+const DEVICE_ASKS_PER_ADDRESS_MINUTE: u32 = 60;
+const DEVICE_ASKS_PER_CA_MINUTE: u32 = 1_000;
+const DEVICE_ACCOUNT_UNUSED_MS: i64 = 24 * 60 * 60_000;
 const DEVICE_ACCOUNT_IDLE_MS: i64 = 30 * 24 * 60 * 60_000;
 const HOUR_MS: i64 = 60 * 60_000;
 /// How long a nonce, an order and its authorizations last; how long an order's row is kept after.
@@ -227,6 +248,8 @@ pub enum AlpnFailure {
 const STATUS_FRESH_MS: i64 = 60 * 60_000;
 const STATUS_STALE_MS: i64 = 24 * 60 * 60_000;
 const STATUS_MAX: usize = 4 << 20;
+/// After a failed read of it, how long until the next.
+const STATUS_RETRY_MS: i64 = 60_000;
 
 /// ACME's state on a node: rolld's checks once it says, the nonce key once read, the device
 /// attestation roots, and Google's revocation list as last read.
@@ -236,6 +259,9 @@ pub(crate) struct State {
     nonce_key: OnceLock<[u8; 32]>,
     roots: OnceLock<attest::Roots>,
     revoked: Mutex<Option<(i64, Arc<HashSet<String>>)>>,
+    /// Held by the one read of Google's list under way, and when the last one failed.
+    reading: Mutex<()>,
+    failed_at: Mutex<Option<i64>>,
 }
 
 /// An RFC 8555 problem document (`urn:ietf:params:acme:error:<kind>`). Never key material.
@@ -752,12 +778,16 @@ impl Secrets {
         let contact = contact_of(p)?;
         let id = names::new_id("acct", 16);
         let now = self.db.now_ms()?;
-        let ip = req.ip.clone().unwrap_or_default();
+        let ip = rate_key(req.ip.as_deref());
         let caller = Secrets::acme_caller(&live.acting_as(&id), &req.ip);
         let made = self.db.write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM acme_accounts WHERE ca_id = ? AND ip = ? AND created_at > ?", params![req.ca, ip, now - HOUR_MS], |r| r.get(0))?;
             if n >= DEVICE_ACCOUNTS_PER_ADDRESS_HOUR {
                 return Err(Error::TooMany(format!("this address made {DEVICE_ACCOUNTS_PER_ADDRESS_HOUR} accounts without a binding on this CA in the last hour: that's the most; try again later")));
+            }
+            let all: i64 = c.query_row("SELECT COUNT(*) FROM acme_accounts WHERE ca_id = ? AND binding_id = ? AND created_at > ?", params![req.ca, NO_BINDING, now - HOUR_MS], |r| r.get(0))?;
+            if all >= DEVICE_ACCOUNTS_PER_CA_HOUR {
+                return Err(Error::TooMany(format!("{DEVICE_ACCOUNTS_PER_CA_HOUR} accounts without a binding were made on this CA in the last hour: that's the most; try again later")));
             }
             let made = c.execute(
                 "INSERT INTO acme_accounts (id, ca_id, binding_id, thumbprint, jwk, contact, status, created_at, ip) VALUES (?, ?, ?, ?, ?, ?, 'valid', ?, ?) ON CONFLICT (ca_id, thumbprint) DO NOTHING",
@@ -772,6 +802,33 @@ impl Secrets {
             return self.existing_account(req, thumbprint)?.ok_or_else(|| Problem::new("serverInternal", 500, "try again"));
         }
         Ok(Answer { status: 201, body: Body::Json(Secrets::account_json(req, &id, "valid", &contact)), location: Some(req.account_url(&id)), up: None })
+    }
+
+    /// One more order asked of CA `ca` without a binding from address `ip` ([`rate_key`]), counted
+    /// before the inventory is read, so its answers can't be read faster than this.
+    fn device_asked(&self, ca: &str, ip: &str) -> Acme<()> {
+        if !self.logins.allow(&format!("acme-device:{ca}:{ip}"), DEVICE_ASKS_PER_ADDRESS_MINUTE) {
+            return Err(Error::TooMany(format!("this address asked this CA for {DEVICE_ASKS_PER_ADDRESS_MINUTE} devices without a binding in the last minute: that's the most; try again in a minute")).into());
+        }
+        if !self.logins.allow(&format!("acme-device:{ca}"), DEVICE_ASKS_PER_CA_MINUTE) {
+            return Err(Error::TooMany(format!("this CA was asked for {DEVICE_ASKS_PER_CA_MINUTE} devices without a binding in the last minute: that's the most; try again in a minute")).into());
+        }
+        Ok(())
+    }
+
+    /// Whether the CA's inventory takes `identifier` for account `a` (without a binding): until
+    /// when, or [`devices::NOT_TAKEN`], the same answer whatever the reason, which goes to the
+    /// project's audit log only.
+    fn device_taken(&self, req: &Req<'_>, a: &Account, live: &Live, identifier: &str) -> Acme<Option<i64>> {
+        match self.inventoried(&live.project, req.ca, &live.ca_name, identifier)? {
+            Ok(until) => Ok(until),
+            Err(why) => {
+                let caller = Secrets::acme_caller(&live.acting_as(&a.id), &req.ip);
+                let now = self.db.now_ms()?;
+                self.db.write(|c| audit::record(c, self.keys()?, &live.project, &caller, "ca.acme.device.refused", None, None, &[], &format!("{}: refused a device to account {} without a binding: {why}", live.ca_name, a.id), now))?;
+                Err(Problem::new("rejectedIdentifier", 400, devices::NOT_TAKEN))
+            }
+        }
     }
 
     fn binding_key(&self, live: &Live) -> Acme<Value> {
@@ -838,11 +895,12 @@ impl Secrets {
         if devices > 0 && ids.len() > 1 {
             return Err(Problem::new("rejectedIdentifier", 400, "an order for a device names its permanent identifier alone"));
         }
-        if live.device_only() {
-            self.inventoried(&live.project, req.ca, &live.ca_name, &ids[0].1)?.map_err(|m| Problem::new("rejectedIdentifier", 400, m))?;
-        }
         // An account without a binding: its orders are counted by account and by client address.
-        let ip = live.device_only().then(|| req.ip.clone().unwrap_or_default());
+        let ip = live.device_only().then(|| rate_key(req.ip.as_deref()));
+        if let Some(ip) = &ip {
+            self.device_asked(req.ca, ip)?;
+            self.device_taken(req, a, live, &ids[0].1)?;
+        }
         if devices == 0 && !live.pre_authorize && self.acme.checks.get().is_none() {
             return Err(Problem::new("rejectedIdentifier", 400, "this server validates no challenges: an admin of the CA's project can pre-authorize its bindings' names"));
         }
@@ -862,6 +920,12 @@ impl Secrets {
                 if from >= DEVICE_ORDERS_PER_ADDRESS_HOUR {
                     return Err(Error::TooMany(format!("this address made {DEVICE_ORDERS_PER_ADDRESS_HOUR} orders without a binding on this CA in the last hour: that's the most; try again later")));
                 }
+                let all: i64 = c.query_row("SELECT COUNT(*) FROM acme_orders WHERE ca_id = ? AND ip IS NOT NULL AND created_at > ?", params![req.ca, now - HOUR_MS], |r| r.get(0))?;
+                if all >= DEVICE_ORDERS_PER_CA_HOUR {
+                    return Err(Error::TooMany(format!("{DEVICE_ORDERS_PER_CA_HOUR} orders without a binding were made on this CA in the last hour: that's the most; try again later")));
+                }
+                // It ordered: kept while it has orders, or for a month (`DEVICE_ACCOUNT_IDLE_MS`).
+                c.execute("UPDATE acme_accounts SET ordered_at = ? WHERE id = ?", params![now, a.id])?;
             }
             let mut expires = now + ORDER_MS;
             let mut reused: Vec<Option<String>> = vec![];
@@ -957,13 +1021,10 @@ impl Secrets {
             }
         };
         // A device ordered without a binding is still on the inventory (and again as it's issued).
-        let inventoried = match (&device, live.device_only()) {
-            (Some((identifier, _)), true) => {
-                self.inventoried(&live.project, req.ca, &live.ca_name, identifier)?.map_err(Problem::unauthorized)?;
-                Some(identifier.clone())
-            }
+        let (inventoried, until) = match (&device, live.device_only()) {
+            (Some((identifier, _)), true) => (Some(identifier.clone()), self.device_taken(req, a, live, identifier)?),
             (None, true) => return Err(Problem::unauthorized("an account without an external account binding orders only devices")),
-            (_, false) => None,
+            (_, false) => (None, None),
         };
         let now = self.db.now_ms()?;
         // Claimed in one write: no two nodes sign one order.
@@ -1032,7 +1093,8 @@ impl Secrets {
             audit::record(c, self.keys()?, &live.project, &caller, "ca.acme.issue", None, None, &[], &summary, at)
         };
         let signed = match (subject, &device) {
-            (Csr::Device(public), Some((identifier, _))) => self.sign_device(&live.project, req.ca, public, identifier, "acme", &principal, commit),
+            // Through the inventory, it ends no later than the device's place on it.
+            (Csr::Device(public), Some((identifier, _))) => self.sign_device(&live.project, req.ca, public, identifier, until, "acme", &principal, commit),
             (Csr::Names(csr), _) => self.sign_read(&live.project, req.ca, *csr, names, None, "acme", &principal, commit),
             (Csr::Device(_), None) => Err(Error::Internal("a device's CSR on an order for names".into())),
         };
@@ -1130,7 +1192,7 @@ impl Secrets {
             if claimed {
                 let key_auth = format!("{tok}.{}", a.thumbprint);
                 let outcome = match &att_obj {
-                    Some(att) => self.attest(&value, &tok, &key_auth, att, live.device).map(Some),
+                    Some(att) => self.attest(&value, &tok, &key_auth, att, &live.device).map(Some),
                     None => self.validate(&typ, &kind, &value, &tok, &key_auth).map(|()| None),
                 };
                 let at = self.db.now_ms()?;
@@ -1191,7 +1253,7 @@ impl Secrets {
 
     /// device-attest-01: the attestation verified against the CA's formats and the vendors' roots,
     /// Google's revocation list read only for an Android one.
-    fn attest(&self, identifier: &str, token: &str, key_auth: &str, att_obj: &[u8], policy: DeviceAttest) -> Acme<Attested> {
+    fn attest(&self, identifier: &str, token: &str, key_auth: &str, att_obj: &[u8], policy: &DeviceAttest) -> Acme<Attested> {
         let evidence = attest::Evidence { att_obj, token, key_auth, identifier };
         let roots = self.acme.roots.get_or_init(attest::Roots::vendors);
         let now = code_sql::now_ms().div_euclid(1000);
@@ -1203,11 +1265,26 @@ impl Secrets {
     /// is used for a day; with none, no Android attestation is taken.
     fn google_revoked(&self) -> std::result::Result<Arc<HashSet<String>>, String> {
         let now = code_sql::now_ms();
+        let usable = |kept: &Option<(i64, Arc<HashSet<String>>)>, age: i64| kept.as_ref().filter(|(at, _)| now - at < age).map(|(_, l)| l.clone());
         let kept = self.acme.revoked.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((at, list)) = &kept
-            && now - at < STATUS_FRESH_MS
-        {
-            return Ok(list.clone());
+        if let Some(list) = usable(&kept, STATUS_FRESH_MS) {
+            return Ok(list);
+        }
+        // One read at a time: whoever finds one under way takes the list it has (stale, within a
+        // day), or waits for that read and takes what it got.
+        let _reading = match self.acme.reading.try_lock() {
+            Ok(g) => g,
+            Err(_) if usable(&kept, STATUS_STALE_MS).is_some() => return Ok(usable(&kept, STATUS_STALE_MS).expect("checked")),
+            Err(_) => self.acme.reading.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        let kept = self.acme.revoked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(list) = usable(&kept, STATUS_FRESH_MS) {
+            return Ok(list);
+        }
+        // After a failed read, at most one a minute.
+        let failed = *self.acme.failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        if failed.is_some_and(|f| now - f < STATUS_RETRY_MS) {
+            return usable(&kept, STATUS_STALE_MS).ok_or_else(|| "Google's revocation list of attestation certificates couldn't be read a moment ago, so no Android attestation is taken now: try again in a minute".to_string());
         }
         let read = match self.deliver.as_ref() {
             Some(d) => d.get(attest::GOOGLE_STATUS, STATUS_MAX).map_err(|e| e.to_string()).and_then(|b| attest::status_list(&b)),
@@ -1217,9 +1294,11 @@ impl Secrets {
             Ok(list) => {
                 let list = Arc::new(list);
                 *self.acme.revoked.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, list.clone()));
+                *self.acme.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 Ok(list)
             }
             Err(e) => {
+                *self.acme.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
                 tracing::warn!("roll secrets ACME: Google's attestation revocation list: {e}");
                 match kept {
                     Some((at, list)) if now - at < STATUS_STALE_MS => Ok(list),

@@ -972,8 +972,8 @@ products), so the dashboard still shows each once.
 
 A list is judged item by item: a token with `reveal` on one database and `read` on every one lists
 them all, and sees only that one's credentials (the others' are replaced). A preview's links
-(`share_url`, in `GET /v1/previews` and `GET /v1/previews/{id}`) carry its access token, so they
-are credentials too, as its QR code is.
+(`share_url` and `open_url`, in `GET /v1/previews` and `GET /v1/previews/{id}`) carry its access
+token, so they are credentials too, as its QR code is.
 
 The workspace's project list is judged by reach: a project is listed to a grant that reaches any
 part of it (a rule limited to its `development` environment, or to one folder), because its name

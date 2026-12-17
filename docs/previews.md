@@ -259,10 +259,60 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
 - **From the pull request or roll's change** (Bunnyshell's and Uffizzi's comment commands):
   someone who can write to the repo comments, in the pull request's conversation, an inline
   review comment or any of the change's threads in roll, `@roll preview redeploy` (build and deploy it again), `reset` (its
-  data branched again from the parents), `wake`, `sleep` or `keep [hours]` (past its TTL, 24 when
-  not said, at most 720); roll answers where it was asked with what it did, and the preview's
+  data branched again from the parents), `wake`, `sleep`, `keep [hours]` (past its TTL, 24 when
+  not said, at most 720) or `open /path` (the page the change is about, below); roll answers where it was asked with what it did, and the preview's
   activity names who asked ("@octo asked for its data reset from the pull request"). Readers and
   strangers get nothing, as with every `@roll` command (roll code's GitHub permission check).
+- **The page a change is about** (Netlify's `@netlify /path`): a change that touches one page says
+  which, and its preview opens there.
+  - **Who says it.**
+    - Someone who can write to the repo comments `@roll preview open /checkout`, where the other
+      `@roll preview` commands are read. roll answers with where the link lands now.
+    - The change's description has a line of its own, `Preview: /checkout` (the key in any case,
+      one word after it, outside code). It's `Preview:` and not Netlify's `@roll /path`: an
+      `@roll` in a description is a mention on a host, where `roll` can be someone's login, and
+      everywhere else `@roll …` is a command to the reviewer.
+    - `roll preview create --page /checkout` (`POST /v1/previews`' `page`, roll MCP's
+      `previews_create`) sets it on a preview made by hand, or on the one the branch or change
+      already has. A branch's preview has no comment and no description, so this is its only way.
+  - **Which one wins.** The latest. A comment after the description's line wins over it, and the
+    line is heeded again only when it reads otherwise than when it was last heeded. Taking the
+    line out, or `@roll preview open /`, puts the first page back.
+  - **What a page is** (`page.rs`'s `check`, the one check, made before anything is kept): a path
+    on the preview's own address. It starts with one `/`, has no `//` anywhere, holds only
+    letters, digits and `-._~%?=&+/`, and is at most 200 characters. So no scheme, no host, no
+    backslash, no fragment and no markup: roll only ever writes it after the first service's own
+    address, and no link it hands out leaves the preview. Anything else is refused where it was
+    said, with the rule ("I couldn't: `https://…` isn't a page of this preview: …"); a
+    description's line that isn't a page changes nothing and is said in the preview's activity.
+    Whoever writes it into a comment checks it again there (`notify.rs`'s `page_link`).
+  - **Code from outside.** A fork's description is its author's text: it names no page while its
+    head waits for a writer, and a new head's description waits again (`ChangeInfo::may_run`).
+    A comment counts only from someone the host says can push, on a head that may run, as every
+    `@roll preview` command does.
+  - **What it changes.**
+    - The pull request comment's link for the first service is that page (a plain link: the
+      comment can be public, so the link's token never goes there). The `roll/preview` status and
+      the deployment keep the service's address.
+    - The record has `page` and `open_url` (`share_url` at that page; a credential to a grant
+      without reveal, as `share_url` is). `roll preview open` prints it for the first service,
+      and the dashboard's Open goes there and names the page.
+    - A screenshot run takes it first, ahead of the project's widths, modes and `checks.pages`,
+      listed there or not, so a run's ten pages never leave it out. `/` stays the screenshot
+      itself (its speed, accessibility and links). It leads the other pages in the record's
+      `pages`, the comment and the visual review.
+    - Main's preview takes the pages its open changes are about beside its own (asked once a
+      head), so the change's page has main's to be compared with and reviewed against. Never a
+      fork's page, approved or not: main's preview is signed in (`checks.login`) on the project's
+      data, and which of its pages are pictured isn't a fork's to choose.
+    - A page said in a comment or with `page` takes the screenshots once more at the same head,
+      with that page first. A description's line reaches the screenshots at the change's next
+      run (its first, when the line is there from the start): an edit of a description starts no
+      browser.
+  - **Kept** on the preview, so across pushes, for as long as the change has that preview.
+  - **Tests:** `engine.rs::a_writers_comment_sets_the_page_and_the_comment_links_to_it`,
+    `a_page_off_the_preview_or_from_outside_is_refused`,
+    `the_page_a_change_is_about_is_taken_first`.
 - **Watch paths** (Railway's watch paths, Render's per-service build filters): a `roll.toml`
   service lists the paths whose change rebuilds it (`[preview] watch = ["web/**",
   "package.json"]`, gitignore-style as `paths` reads them; at most 50, no `!negation`). A push to
@@ -6390,7 +6440,7 @@ every route rolld serves under `/v1/previews` with one.
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/previews?project=&state=&notes=&by=&for=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word); `by=me`: only the previews of the caller's own changes ("Your previews": the change's author by roll handle or a linked GitHub login, roll code's `author` as the change's own word or a GitHub pull request's checked opener by a linked GitHub login; another host's merge request's opener, by login or by the name the host shows, is nobody's, as roll's accounts link only GitHub; a preview made by hand without a change, by who made it), the person signed in or behind their token, in the projects they're on (a person's token: its person's memberships, as their session's); 400 for the operator (no person) and for another word; `for=me`: only the previews with something waiting on the caller ("Waiting on you"), each saying what (`waiting: {review, assigned, mentions}`: its change asks them for a review of its head by roll code's review request; how many of its open notes are assigned to them; how many mention them with no word of theirs after), the person as `by=me`'s, in the projects they're on, and a note only where their own role opens the project's previews; 400 for the operator and for another word; both may be given, and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
-| `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
+| `POST /v1/previews` | `{project, repo, branch? , change?, page?}` | 201 `Preview` (or 200 with the project's existing one). `page` (`/checkout`; `/` for none) is the page it's about, set on the one made or the existing one ("The page a change is about"); 400 saying why when it isn't a page of the preview, before anything is made. 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/health` | | `{reseal: {key, resealed: "all" \| n, unopened, finished_at} \| null}`: the reseal after a deployment-key rotation ("Credentials at rest", "Key rotation"); null with no deployment key. The operator's and an admin account's (roll-access's catalogue: a token or another person gets 403) |
 | `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off", preview_mail: boolean}`: the signed-in person's own settings for the mail about notes ("Your own mail") and about their pushes' failed previews and the notes assigned to them ("Told when your push broke its preview", "Notes assigned, with a priority"; `true` until they turn it off), in every project; 400 for the operator (no person). Never a token's (403) |
@@ -6525,6 +6575,8 @@ type Preview = {
   next_at: number | null;             // a failed one's next try on the backoff (ms); null while it's tried, or otherwise
   url: string | null;                 // the first service's URL (one that answers: workers come last, and have none)
   share_url: string | null;           // url with its access token (link access; plain otherwise): the one to hand out
+  page?: string;                      // the page the change is about, a path of the first service's ("The page a change is about"); left out: its first page
+  open_url?: string;                  // with a page: share_url at that page, where Open lands
   services: Service[]; resources: Resource[];
   cost: { sleeping_usd_month: number; active_usd_hour: number; month_to_date_usd: number; runs_usd: number; bytes: number }; // runs_usd: of month_to_date, its browsers' and jobs' containers
   schema_changes: string[] | null;    // "+ …"/"- …" against the parents, once read at `head`; null: not known
@@ -8121,7 +8173,11 @@ of its own on the fleet, and listed with no link ("`[preview]`", "Workers"). The
 from the third gap review: a rule the runtime can't keep is refused, not ignored (Roll-only egress
 and a required visual review on Fargate: "What a runtime can keep"), and on Docker every preview has
 a network of its own, hardened as a check is, with its services' disks bounded ("A network of its
-own", "A service's disk").
+own", "A service's disk"). Then the page a change is about: `@roll preview open /checkout` from
+someone who can push, or a `Preview: /checkout` line in its description (a fork's only at an
+approved head), sets where the comment's link, `roll preview open` and the dashboard's Open land
+and the page a screenshot run takes first, a path on the preview's own address and nothing else
+("The page a change is about").
 
 1. **Checks on the fleet**: screenshots, the visual review, accessibility, flows, `try` and note
    crops for a preview on roll.sh, from a browser task of its own beside the services', reaching
@@ -8151,15 +8207,13 @@ own", "A service's disk").
 9. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
     preview runs once its head is ready, with `ROLL_PREVIEW_URL` and the preview's key (trusted
     changes only), and reports as any check, with no CI workflow and bypass to set up.
-10. **The page a change is about**: `@roll preview open /checkout`, or a line in the description,
-    sets where the comment's link lands and which page is taken first (Netlify's `@netlify /path`).
-11. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
+10. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
     repo's service at that change's head here, for writers of both repos, never a fork's head
     (Signadot's route groups).
-12. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+11. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-13. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+12. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

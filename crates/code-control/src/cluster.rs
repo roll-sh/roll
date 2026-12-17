@@ -339,6 +339,7 @@ impl Code {
         };
         self.schedule_pack(repo_id);
         self.schedule_checkout(repo_id);
+        self.resume_auto_land(repo_id);
         match self.db.active_entries(repo_id) {
             Ok(e) if !e.is_empty() => self.kick(repo_id),
             Ok(_) => {}

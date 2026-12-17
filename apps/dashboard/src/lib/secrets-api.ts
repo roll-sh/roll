@@ -319,6 +319,8 @@ export function secretsApi(project: string) {
     gateways: () => req<Gateway[]>("GET", `${P}/gateways`),
     addGateway: (g: { name: string; token?: boolean }) => req<MadeGateway>("POST", `${P}/gateways`, g),
     deleteGateway: (id: string) => req<null>("DELETE", `${P}/gateways/${enc(id)}`),
+    /** Stop the project's scheduled backups (the backups made stay in the bucket). */
+    deleteBackupSchedule: () => req<null>("DELETE", `${P}/backup/schedule`),
     updateOutsideDatabase: (id: string, ch: { name?: string; url?: string; ca?: string }) => req<OutsideDatabase>("PATCH", `${P}/outside-databases/${enc(id)}`, ch),
     rotateOutsideAdmin: (id: string) => req<OutsideDatabase>("POST", `${P}/outside-databases/${enc(id)}/rotate-admin`),
     /** `format` other than `roll` needs the SIEM's `token` (sealed, never shown again). */
