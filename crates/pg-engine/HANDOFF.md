@@ -11212,6 +11212,109 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## REINDEX CONCURRENTLY in its transactions: each index's copy built once, swapped in, the old one dropped (agent 351)
+
+Until now REINDEX CONCURRENTLY was one transaction. It waited for the writers, older snapshots and
+readers upfront (`wait_for_lockers` / `wait_for_older_snapshots`, in a loop), checked each copy's build
+(`index_build_error`, then `commit_on_error`), and then gave each index a new oid in place (`renumber_index`),
+rebuilding its entries under the old index's id. That cost two passes over the table where 18.6 makes one.
+A failed REINDEX TABLE left only the failing index's copy. Readers saw the swap and the new entries at a
+single commit.
+
+Now `session/ddl/reindexcc.rs` `reindex_concurrently` runs ReindexRelationConcurrently's transactions for a
+table that isn't temporary (a materialized view's storage too), through `Ddl::next_phase`. Session locks
+(`Ddl::session_locks`, ShareUpdateExclusiveLock) on the table, its TOAST table and index, the indexes and
+their copies hold across the statement.
+
+1. **Copies.** Each index gets a copy, `<name>_ccnew`, with a new oid and its own entry range (an index
+   whose entries are the rows, `id` 0, keeps that). The copy goes into the catalog INVALID and not ready,
+   in the index's tablespace or the statement's, without primary, parent, CLUSTER or replica identity
+   marks. This commits, so a failure from here on leaves every copy INVALID, as in 18.6.
+2. **Builds.** Once the table's writers have ended (WaitForLockers, ShareLock, its own transaction), each
+   copy is built from the rows (`build_index`, its predicate folded first) and made ready, each in its own
+   transaction.
+3. **Validation.** Once the writers that began before then have ended, each copy gets the entries of rows
+   committed after its build's snapshot (`validate_index`, only when `Store::changed_since` says some
+   row changed). Then, in the next transaction, every older snapshot ends (WaitForOlderSnapshots). A build
+   on plain columns is one that others' WaitForOlderSnapshots skip (PROC_IN_SAFE_IC).
+4. **Swap** (index_concurrently_swap). Each copy takes its index's name, place in the table's lists,
+   constraint, primary key, partition parent, CLUSTER and replica identity marks, comment and column
+   statistics, and becomes valid. The old index, renamed `<name>_ccold`, is INVALID and still maintained.
+5. **Marked dead.** Once every transaction using the table has ended (WaitForLockers,
+   AccessExclusiveLock), the old indexes are no longer maintained (`not_ready`).
+6. **Dropped.** Once those transactions have ended too, the old indexes and their entry ranges are
+   dropped (`drop_index_tree`).
+
+The statement has 18.6's transactions: 3 per index plus 6. A temporary table's indexes are rebuilt in
+place, as 18.6's reindex_relation does, with no waits. The INFO lines of VERBOSE come at the end.
+`index_build_error` is gone (its only caller was the copy check).
+
+**Tests:**
+- Isolation spec `roll-reindex-cc-phases` (18.6 recorded):
+  - a writer during a build, with its row found through the index;
+  - an older snapshot;
+  - a reader holding the statement between the swap and the drop (`rc_p` valid, `rc_p_ccold` INVALID
+    and ready, seen from another session);
+  - canceled in the build wait (copy not ready) and in the snapshot wait (copy ready);
+  - the last index's build failing in REINDEX TABLE (every copy INVALID, the earlier ones ready);
+  - the whole table with its primary key (the duplicate's error names `rc_t_pkey`);
+  - a VACUUM queued during a build;
+  - a materialized view.
+- Against 18.6 with the upstream concurrent-index specs, `roll-cic-phases` and roll's own: 42 of 43
+  specs, 351 of 352 permutations and 2,499 of 2,499 steps match. The one that differs is
+  `roll-vector-ssi`, because the reference has no vector extension.
+- `crash_bulk` `kill_at_each_phase_of_a_concurrent_reindex`: kill -9 in the build wait, the snapshot
+  wait and the drop wait leaves 18.6's state (`c_v_ccnew` INVALID, not ready / ready; `c_v` new and
+  valid with `c_v_ccold` INVALID and ready). The leftover's DROP removes it, and `c_v` answers with the
+  rows.
+- `drop_storage` `drops_delete_every_record`: a REINDEX CONCURRENTLY keeps the store's key count
+  (the old range goes).
+
+Mutants (each caught):
+- validation skipped;
+- WaitForOlderSnapshots skipped;
+- copies never made ready;
+- the old index's entries left behind;
+- no session locks.
+
+**What it costs** (BENCH "REINDEX CONCURRENTLY in its transactions"): user instructions, with background work counted, against origin:
+
+| Statement | Before | After | Change |
+|---|---|---|---|
+| REINDEX INDEX CONCURRENTLY, int index | 2,591 M | 1,835 M | −29.2% |
+| REINDEX INDEX CONCURRENTLY, text index | 3,672 M | 2,903 M | −21.0% |
+| REINDEX TABLE CONCURRENTLY, three indexes | 10,212 M | 7,053 M | −30.9% |
+
+- The check pass is gone, and with no writes during the builds nothing is validated.
+- Against 18.6: 2.26x / 2.73x / 3.16x its instructions → 1.60x / 2.15x / 2.19x.
+- Plain REINDEX is level.
+- Measured 13:05:54 to 13:29:33 UTC, after train 20261217-130914 ended; no train ran meanwhile.
+- With writes during a build, validation costs what CREATE INDEX CONCURRENTLY's does (its section's Left).
+
+`Index::not_ready`'s comment says what it means now. cand/a351-59, on cand/a351-58, agent 352
+reviewing.
+
+**Left:** 18.6's REINDEX SCHEMA / DATABASE CONCURRENTLY commits around each table as well
+(ReindexMultipleTables). Roll runs each table's phases in the statement's chain of transactions, the
+same count less those.
+
+**Lines replaced** (for the push guard):
+- `session/ddl/table.rs` `reindex`:
+  - the CONCURRENTLY waits and their transaction counting (2026-10-25 `9407d0eef9`, `eeece98152` and
+    `d1ba9e7eac`; agent 128's `d22006b92e`; mine, `d452b29307`);
+  - the copy check (`2a71a91a59`; agent 163's `639a9be655`; 2026-10-26 `a97a31c2f3`; mine,
+    `311e82ef05`);
+  - the valid indexes' indcheckxmin match (agent 312's `c8c1df2551`, agent 352's `2e20c8a1af`, 2026-11-03
+    `21e3863f33`, mine);
+  - the `concurrently && !temp` renumbering branch (`2a71a91a59`, agent 312's `c8c1df2551`; mine,
+    `d452b29307` and `a9cf4a745a`).
+- `index_build_error`, whole: `2a71a91a59`, 2026-10-25 `c0e67df678`, agent 163's `639a9be655`,
+  2026-11-01 `c560de779e`, 2026-10-26 `611bf364bc`.
+- `session/ddl/objects.rs`: `drop_index_tree` and `fold_index_predicate` made `pub(super)`
+  (`2a71a91a59`, `9407d0eef9`).
+- `catalog/mod.rs`: `Index::not_ready`'s comment (2026-11-03 `21e3863f33`).
+- `tests/drop_storage.rs`: the module comment's first lines (2026-10-31 `7c1f72b305`).
+
 ## CREATE INDEX CONCURRENTLY in its transactions: built once, validated, no snapshot planning around it (agent 351)
 
 CREATE INDEX CONCURRENTLY was one transaction:

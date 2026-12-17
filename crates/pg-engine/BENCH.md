@@ -2115,6 +2115,37 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## REINDEX CONCURRENTLY in its transactions (2026-12-17, agent 351)
+
+HANDOFF "REINDEX CONCURRENTLY in its transactions" describes the change.
+
+Setup (`bench/ric.sh`, which is reindex2.sh's cells):
+- The table is reindex.sh's: 300,000 rows, a primary key and two indexes.
+- Each cell is REINDEX INDEX CONCURRENTLY of the int index, then of the text index, then REINDEX TABLE
+  CONCURRENTLY, with plain REINDEX INDEX of the int index as the control.
+- Three runs a cell. The count is the user instructions of the server's cgroup until it has been quiet
+  3 s, so each statement's flushes and compactions are counted.
+- B/N/N/B, means of six. b56 is origin `27b194979f`. n112 is `32130fcb8f`, the code handed in (on
+  cand/a351-58) except for one statement clippy rewrote and cand/a351-58's `mark_index`, neither on
+  these paths. Nothing else between them touches these files. pg is 18.6.
+- Measured 13:05:54 to 13:29:33 UTC 2026-12-17, after train 20261217-130914 ended (13:05:35 UTC); no
+  train ran meanwhile. Foreign load was 2.6 to 3.7, so times aren't given.
+
+| statement | 18.6 | b56 | n112 [range] | n112 / b56 | n112 / 18.6 |
+|---|---:|---:|---:|---:|---:|
+| REINDEX INDEX CONCURRENTLY, int | 1,146.9 M | 2,590.6 M | 1,835.4 M [1,800, 1,858] | 0.708 | 1.60x |
+| REINDEX INDEX CONCURRENTLY, text | 1,347.3 M | 3,672.4 M | 2,902.7 M [2,897, 2,915] | 0.790 | 2.15x |
+| REINDEX TABLE CONCURRENTLY | 3,227.7 M | 10,211.9 M | 7,052.9 M [7,034, 7,082] | 0.691 | 2.19x |
+| REINDEX INDEX, int | 964.1 M | 1,824.0 M [1,794, 1,854] | 1,835.2 M [1,829, 1,840] | 1.006 | 1.90x |
+
+Notes:
+- The plain REINDEX is level: the ranges overlap.
+- The concurrent statements now cost what CREATE INDEX CONCURRENTLY's build costs (1,824 / 2,903 M):
+  - one build per index;
+  - no check pass;
+  - no validation (no rows were written during the builds);
+  - the old index's range dropped.
+
 ## CREATE INDEX CONCURRENTLY in its transactions (2026-12-17, agent 351)
 
 HANDOFF "CREATE INDEX CONCURRENTLY in its transactions" has what it is. `bench/cic.sh`: reindex.sh's
