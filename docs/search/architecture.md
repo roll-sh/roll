@@ -1626,21 +1626,79 @@ both with Elasticsearch 9.5.5's shapes, validation and state machines
 
   Self-managed connectors otherwise keep Elasticsearch's behaviour: their values are stored as
   given, since their service reads them through the API.
-- **roll's own Postgres and storage** (next step; not in the first slice). A person points a
-  connector at their own roll Postgres project or roll storage bucket without copying a
-  credential: `POST /v1/search/clusters/{id}/connectors/{connector}/link`
-  (`{"kind": "postgres" | "bucket", "ref": …, "branch"?}`), rolld glue like apps' links. It
-  checks the caller manages the cluster and reaches the resource (`Workspace::trusts`, as roll
-  secrets' `members` and apps' links do), issues a read-only credential of the connector's own
-  through roll secrets' `LinkProvider`s (`rolld` `secrets.rs`: a Postgres role with
-  `pg_read_all_data`, a storage key with `read` on that bucket; never the project's password),
-  writes host, port, user and the sealed secret into the connector's configuration through the
-  cluster's API, and records the link in `connector.roll` (the issued handle, and the exact
-  `host:port` it names). Only that `host:port` is then exempt from the private-address rule for
-  that connector, so a tenant can't point a linked connector elsewhere and keep the exemption;
-  deleting the connector or the link revokes the credential. Credentials kept in roll secrets
-  bind the same way as inference keys (#134): the value is revealed as the caller, written
-  sealed, and a `search-connector` sync of roll secrets pushes it again on rotation.
+- **roll's own storage** (next step; not in the first slice). A person points a connector at
+  their own roll storage bucket without copying a credential, as `roll_postgres` below does for
+  a database: a storage key with `read` on that bucket issued for the connector, never shown.
+
+### roll Postgres
+
+`roll_postgres` (`search-es` `sync/roll_postgres.rs`, `search-control` `roll_postgres.rs`, rolld's
+`search::PostgresForSearch`) feeds an index from a table or one `SELECT` of the person's own roll
+Postgres database, with no credential copied, typed or stored. It is what a bot asked for "a search
+index of our products, fed from Postgres" calls (`search_link_postgres`): one call, no rows paged
+through its own context.
+
+- **Linking.** `POST /v1/search/clusters/{id}/connectors/roll-postgres` (README, the roll API's
+  table) takes `write` on the cluster and `reveal` on the database at the gate: roll-access's
+  catalogue lends the body's `project` (`search_postgres_link`), as linking a database to a roll
+  apps service does, since what the connector reads is what the database's credential reads. The
+  route resolves the project (by id or name) and the branch, asks again whether the caller (kept
+  as the connector's maker) may reveal it now, makes the connector's role, and makes the
+  connector through the cluster's API as roll, with the link in a header only roll's control plane
+  sends (`x-roll-postgres-link`, stripped from every client's request, as the stream link's). The link
+  (maker, project, branch, role, schema, table or query, key) is kept in the connector's
+  `connector.roll` record; the configuration only shows it. A connector made, or re-aimed,
+  through the cluster's own endpoint doesn't run (its sync compares the two), and a branch never
+  inherits a link (`stream::forget_links`), so a branch never reads its parent's database.
+- **The role.** `roll_srch_` and 16 hex digits of a hash of the cluster's id and the connector's,
+  so nothing has to remember it (pg-control `make_reader`, `roles::reader_sql`), made with roll's
+  own SQL (`SqlAs::Internal`: catalog names only, `NO_TRIGGERS`, checked to be the superuser),
+  never the console's `/query` (the operator's `SqlAs::Owner`). It holds `pg_read_all_data` and
+  nothing else, its sessions' transactions are read-only (`ALTER ROLE … SET
+  default_transaction_read_only`), it opens at most two sessions, and it is marked
+  (`COMMENT ON ROLE … 'roll:reader'`): a role of that name that isn't marked, or has any attribute
+  or membership beyond reading, is refused, never changed or dropped, so a link can't take over an
+  app's role. It has no password between syncs.
+- **A sync's login.** Every sync asks rolld (`RollPostgres::open`): roll-access says whether the
+  maker may still reveal the database (a revoked token or a person who left stops the next sync),
+  then the role gets a new random password valid for a sync's longest (6 h 10 min) and the login
+  goes to the sync in memory (`reader_login`, its SCRAM verifier sent on a session whose statements
+  aren't tracked or logged, `roles::QUIET`). It's never stored, never in a job's error (scrubbed),
+  never shown; the next sync's password ends it. The sync connects through roll Postgres' proxy
+  (`options=endpoint=<id>`, or the endpoint's name under the fleet's domain over TLS), which wakes
+  a sleeping compute, to the address rolld gave: no egress check is involved, and no tenant input
+  picks it.
+- **Reading** is the `postgresql` connector's reader (`postgres::sync_linked`), with every bound in
+  [Limits](#connectors) unchanged: one `REPEATABLE READ READ ONLY` snapshot, keyset pages cut by
+  the server at 20 MiB, documents over 10 MiB skipped, the connection's byte window and header
+  checks, statement timeouts racing the job's cancel, and the node's rates. A table's key is its
+  primary key unless `key_column` names one; a query (one `SELECT`, `WITH`, `VALUES` or `TABLE`,
+  at most 64 KiB, read as a subquery, so a data-changing `WITH` is refused by Postgres) needs
+  `key_column`. A key must be unique and never NULL: a NULL key's row is never read. Each row is a
+  document of its columns as named (plus `_timestamp`), `_id` its key's values joined by `_`.
+- **Incremental, not logical replication.** Incremental syncs read rows whose `incremental_column`
+  is at or after the last sync's maximum in its snapshot (`sync_cursor.source`); full syncs read
+  everything and delete documents of rows gone since. The default schedules are an incremental
+  sync every 15 minutes and a full one daily at 03:00 UTC; the first sync is full. Logical
+  replication was the other way. It isn't used: a replication slot pins WAL on a compute that
+  scales to zero and whose WAL lives in object storage, so a cluster asleep for a week would hold
+  a week of WAL and keep the database from suspending cleanly; the connector would need
+  `REPLICATION` (a role that reads the whole WAL stream, every table's, beyond what the link
+  lends) and a `pgoutput` decoder in roll search; and a slot lost in a restore or a branch reset
+  forces a full copy anyway. A cursor needs none of that and reuses the bounded reader. Its
+  limits are a timestamp cursor's ([`postgresql`](#connectors): a row committed late with an
+  older value is caught by the next full sync) and that deletes wait for the full sync.
+- **Pause, resume, delete.** Pausing turns both schedules off and cancels a job waiting or
+  running; resuming turns them on and starts an incremental sync. Deleting removes the connector
+  and its jobs, then drops the role and ends its sessions (`drop_reader`); the index stays. A
+  role left behind (its project unreachable then, or the connector deleted through the cluster's
+  own endpoint) has no password that works.
+- **On the fleet.** Syncs run on the cluster's owner like every connector's (lease
+  `search:cluster:<id>`), their writes go through the cluster's WAL, and a takeover suspends a
+  running sync, which the next owner runs again from the last completed sync's cursor (a new
+  login: the old owner's password was the old sync's). The link routes call the cluster through
+  `on_owner`; the role SQL runs on whichever node got the call, through pg-control. Postgres is
+  off on the roll.sh fleet today, so this runs on rolld nodes that serve both products.
 
 ## Web crawler
 

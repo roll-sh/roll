@@ -419,6 +419,13 @@ fn search_remote(b: &Value) -> Vec<Lent> {
     b.get("cluster").and_then(Value::as_str).map(|p| Lent { kind: "search".into(), r#ref: p.into(), action: Action::Admin, folder: None, key: None }).into_iter().collect()
 }
 
+/// The roll Postgres project a search connector reads (`project`): `reveal` on it, since roll makes
+/// a role there that reads every table for the cluster. A body without one lends nothing, and
+/// search refuses it before anything is made.
+fn search_postgres_link(b: &Value) -> Vec<Lent> {
+    b.get("project").and_then(Value::as_str).map(|p| Lent { kind: "postgres".into(), r#ref: p.into(), action: Action::Reveal, folder: None, key: None }).into_iter().collect()
+}
+
 /// What an apps link's kind is, as a rule names it: its product and the resource kind its ids are.
 pub fn link_target(kind: &str) -> Option<(&'static str, &'static str)> {
     Some(match kind {
@@ -2038,6 +2045,16 @@ static ROWS: &[Row] = &[
     // A roll stream's topic into the cluster: `read` on the stream is asked by search itself
     // (`Grant::allows`, and roll-access for the maker on every read).
     row("POST", "/v1/search/clusters/{id}/connectors/roll-stream", "search", W, one(PG, "cluster")),
+    // A roll Postgres table or query into the cluster: roll makes a reader role of the connector's
+    // own on the database, whose password only a sync ever holds, so linking lends the database
+    // (`reveal` on it, as linking it to a roll apps service does); search asks the maker's reveal
+    // again on every sync. Listing, reading, pausing and deleting the links are the cluster's.
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-postgres", "search", W, one(PG, "cluster")).lends(Lend::Each(search_postgres_link)),
+    row("GET", "/v1/search/clusters/{id}/connectors/roll-postgres", "search", R, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}", "search", R, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}", "search", D, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}/pause", "search", W, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}/resume", "search", W, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/export", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),

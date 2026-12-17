@@ -1236,6 +1236,72 @@ async fn a_databases_role_setting_never_makes_rolls_superuser_sql_the_owners() {
 /// is made as the superuser later once it's asked for again, but it is no superuser: no program
 /// on the compute, none of the server's files, no role of its own making. A branch made after
 /// it takes the tables from it, as a preview's role must.
+/// A reader (roll search's `roll_postgres` connectors): it reads every table through the proxy
+/// with the login `reader_login` hands out, never writes (nor in a transaction it opens read-write,
+/// nor through the app's own function), can't sign in before a login or after it's replaced, and is
+/// dropped with its sessions. A role of that name that isn't a reader is never taken over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_reads_every_table_and_never_writes() {
+    let h = harness!();
+    let db = h.project(None).await;
+    let c = h.connect(&db, &db.ep.id).await;
+    seed(&c, 10).await;
+    let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+    let app = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
+    // The app's own table, and a function of the app's that writes for whoever calls it.
+    app.batch_execute("CREATE TABLE public.products (id int PRIMARY KEY, name text); INSERT INTO public.products VALUES (1, 'tea'), (2, 'jam');
+         CREATE FUNCTION public.scribble() RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ INSERT INTO public.products VALUES (99, 'x') $$;")
+        .await
+        .unwrap();
+    let role = "roll_srch_00112233aabbccdd";
+    h.control.make_reader(&db.project.id, "main", role).await.unwrap();
+    // No login yet.
+    assert!(h.connect_as(role, "anything", &db.ep.id).await.is_err(), "a reader signs in before a sync gave it a login");
+    let uri = h.control.reader_login(&db.project.id, "main", role, 600).await.unwrap();
+    let u = url::Url::parse(&uri).unwrap();
+    assert!(u.username() == role && !uri.contains(&db.project.password), "{}", u.username());
+    let password = u.password().unwrap().to_string();
+    let r = h.connect_as(role, &password, &db.ep.id).await.unwrap();
+    assert_eq!(count(&r, "SELECT count(*) FROM public.products").await, 2);
+    assert_eq!(count(&r, "SELECT count(*) FROM t").await, 10, "every table is readable");
+    for write in [
+        "INSERT INTO public.products VALUES (3, 'cake')",
+        "UPDATE public.products SET name = 'x'",
+        "BEGIN READ WRITE; DELETE FROM public.products; COMMIT",
+        "BEGIN READ WRITE; SELECT public.scribble(); COMMIT",
+        "CREATE TABLE public.mine (id int)",
+        "SET default_transaction_read_only = off; INSERT INTO public.products VALUES (4, 'pie')",
+    ] {
+        assert!(r.batch_execute(write).await.is_err(), "a reader wrote: {write}");
+        let _ = r.batch_execute("ROLLBACK").await;
+    }
+    assert_eq!(count(&c, "SELECT count(*) FROM public.products").await, 2);
+    let powers = format!("SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname = '{role}'");
+    assert!(!c.query_one(&powers, &[]).await.unwrap().get::<_, bool>(0));
+    // A new login replaces the old one's password.
+    let again = h.control.reader_login(&db.project.id, "main", role, 600).await.unwrap();
+    assert_ne!(again, uri);
+    assert!(h.connect_as(role, &password, &db.ep.id).await.is_err(), "the last sync's password still signs in");
+    // A role of the same kind of name that isn't a reader (the app's own, say): never taken over.
+    let other = "roll_srch_ffffffffffffffff";
+    c.batch_execute(&format!("CREATE ROLE {other} LOGIN PASSWORD 'mine'; GRANT \"{}\" TO {other}", main.id)).await.unwrap();
+    for e in [
+        h.control.make_reader(&db.project.id, "main", other).await.unwrap_err().to_string(),
+        h.control.reader_login(&db.project.id, "main", other, 600).await.unwrap_err().to_string(),
+        h.control.drop_reader(&db.project.id, "main", other).await.unwrap_err().to_string(),
+    ] {
+        assert!(e.contains("not a reader"), "{e}");
+    }
+    assert!(h.connect_as(other, "mine", &db.ep.id).await.is_ok(), "the other role was changed");
+    // Dropped with its sessions; dropping again is done.
+    h.control.drop_reader(&db.project.id, "main", role).await.unwrap();
+    assert!(r.simple_query("SELECT 1").await.is_err(), "the reader's session outlived it");
+    assert_eq!(count(&c, &format!("SELECT count(*) FROM pg_roles WHERE rolname = '{role}'")).await, 0);
+    h.control.drop_reader(&db.project.id, "main", role).await.unwrap();
+    drop((r, app, c));
+    h.control.delete_project(&db.project.id).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     let h = harness!();

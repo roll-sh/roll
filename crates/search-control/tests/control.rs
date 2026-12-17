@@ -6581,6 +6581,8 @@ mod cloud_repositories;
 mod grpc;
 #[path = "control/roll_stream.rs"]
 mod roll_stream;
+#[path = "control/roll_postgres.rs"]
+mod roll_postgres;
 use grpc::grpc;
 
 fn gzip(raw: &[u8]) -> Vec<u8> {
