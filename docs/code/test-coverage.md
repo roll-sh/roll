@@ -1572,7 +1572,7 @@ database, or on DynamoDB Local with `ROLL_CODE_TEST_CLUSTER_BACKEND=dynamodb`: `
 | Behaviour | Tests |
 | --- | --- |
 | which routes are repo-scoped (repos, git, changes, threads, work items) and which are global | `code-control/src/cluster.rs::repo_scoped_paths_are_classified` |
-| every repo request through every node runs on the repo's owner: API reads and landings, changes, threads and work items by id, git push and clone through other nodes, an event stream through a non-owner (with an event emitted on a third node, forwarded to the owner), MCP tool calls | `cluster.rs::every_request_for_a_repo_runs_on_its_owner` |
+| every repo request through every node runs on the repo's owner: API reads and landings, changes, threads and work items by id, git push and clone through other nodes, an event stream through a non-owner (with an event emitted on a third node, forwarded to the owner), MCP tool calls (which arrive there marked as MCP calls, through the hop's signed `x-roll-code-mcp`, where plain requests arrive unmarked) | `cluster.rs::every_request_for_a_repo_runs_on_its_owner` |
 | 64 concurrent landings over every node: each lands exactly once | `cluster.rs::concurrent_landings_through_every_node_land_exactly_once` |
 | a killed owner (port closed, connections dropped, no `leave`): another node takes the repo after the lease expires (not before), landings through the others keep going, every acknowledged one is on main once | `cluster.rs::a_dead_owners_repo_moves_and_keeps_every_acknowledged_landing` |
 | the merge queue: a dead owner's in-flight batch is recovered, tested again and landed by the new owner | `cluster.rs::the_merge_queue_continues_a_dead_owners_batch` |

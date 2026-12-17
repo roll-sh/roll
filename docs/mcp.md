@@ -45,7 +45,9 @@ token, through the same gate as any other request. So:
   mark back before anything decides: `AgentCall` for `agent`, `McpHop` for anything else. Products
   ask `roll_auth::mcp::through_mcp_server`, which reads all three, so roll secrets never lets an
   agent spend a person's approved reveal on the owner either (docs/secrets.md, "Approved reveals").
-  A hop without the attribute stays unmarked. A client that sends the header, or a hop with the
+  roll code's own `/v1/code/mcp` puts `McpCall` on every request its tools make too, and the
+  agents relay keeps the mark on the calls it makes for a request (`agents::code::Forward`). A hop
+  without the attribute stays unmarked. A client that sends the header, or a hop with the
   attribute added after signing, gets a 401, and a forward never copies a client's header. Why:
   before 2026-12-17 only a token's call kept its mark (in its signed decision), so an agent on a
   person's session reached the owner unmarked and could spend the person's approval there.

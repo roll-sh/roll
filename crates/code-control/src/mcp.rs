@@ -2011,7 +2011,12 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: cr
     };
     let reads = crate::mcp_flow::Reads::default();
     let held = Held { code: &m.code, guard: guard.as_ref(), agents_ask: conn.agents_ask };
-    let mut result = guarded(&m.api, headers, None, Some(&held), &reads, name, args).await;
+    // Every request the call makes is one through an MCP server (`McpCall`, as roll's own `/v1/mcp`
+    // marks its tool calls; its arguments stay out): roll secrets never lets it spend a person's
+    // approval, here or on the repo's owner, where a forward carries the mark signed.
+    let mut marked = axum::http::Extensions::new();
+    marked.insert(roll_auth::mcp::McpCall { tool: name.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, name, args).await;
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer) {
         match g.mark(b, args, &reads, &result, lockdown) {
