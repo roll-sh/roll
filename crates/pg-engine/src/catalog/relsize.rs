@@ -59,7 +59,7 @@ pub(crate) fn type_layout(ty: &DataType) -> (isize, usize) {
         T::Lseg | T::GBox => (32, 8),
         T::Line | T::Circle => (24, 8),
         T::Array(e) => (-1, if type_layout(e).1 == 8 { 8 } else { 4 }),
-        T::Path | T::Polygon => (-1, 8),
+        T::Path | T::Polygon | T::PgSnapshot | T::TxidSnapshot => (-1, 8),
         // (A composite type's typalign is 'd', whatever its fields.)
         T::Row(_) => (-1, 8),
         // A user-defined base type: its typlen and typalign.
@@ -528,7 +528,17 @@ fn varlena_payload(v: &Value, ty: &DataType, text: &dyn Fn(&Value, &DataType) ->
         // Short numeric: a 2-byte header and the base-10000 digits.
         Value::Numeric(n) => 2 + 2 * small_numeric_digits(n).unwrap_or_else(|| numeric_digits(&text(v, ty))),
         Value::Bits(n, _) => 4 + (*n as usize).div_ceil(8),
-        Value::Inet(a, _) => 3 + a.len(),
+        // (inet_struct: family and bits, then the address.)
+        Value::Inet(a, _) => 2 + a.len(),
+        // (PATH: npts, closed and a pad word, then the points; POLYGON: npts and the bounding
+        // box, then the points.)
+        Value::Geo(g) => match &**g {
+            crate::types::geo::Geo::Path(p) => 12 + 16 * p.p.len(),
+            crate::types::geo::Geo::Polygon(p) => 36 + 16 * p.p.len(),
+            _ => text(v, ty).len(),
+        },
+        // (pg_snapshot / txid_snapshot: nxip, xmin and xmax, then the in-progress ids.)
+        Value::Snapshot(s) => 20 + 8 * s.xip.len(),
         Value::Ext(k, b) if let Some(n) = crate::ext::types::stored_payload(*k, b) => n,
         Value::Array(a) => {
             let elem = ty.elem().cloned().unwrap_or_else(|| a.elem.clone());
