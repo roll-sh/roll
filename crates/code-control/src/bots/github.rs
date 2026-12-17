@@ -468,6 +468,25 @@ async fn import_now(code: &Arc<Code>, caller: &Caller, r: &RequestRow, data: &Va
     Ok((repo, lvl))
 }
 
+/// A repo's import as a bot's card and receipt show it: `{state: "importing" | "done" | "error",
+/// commits, total, error}`, read now; null once nothing is importing (a native repo).
+pub(crate) fn import_of(code: &Code, repo_id: &str) -> Value {
+    code.db.repo_by_id(repo_id).ok().flatten().and_then(|r| r.import).unwrap_or(Value::Null)
+}
+
+/// A repo's import started or ended: the sessions of the turns that imported it (their receipt
+/// and their card show its state) are sent again on the owner's agents stream.
+pub(crate) fn import_moved(code: &Code, repo_id: &str) {
+    let sessions: Vec<String> = code
+        .db
+        .sql()
+        .query("SELECT DISTINCT t.session_id FROM bot_actions a JOIN bot_turns t ON t.id = a.turn_id WHERE a.kind = 'repo.imported' AND a.target = ?", [repo_id], |r| r.get(0))
+        .unwrap_or_default();
+    for s in sessions {
+        code.push_bot_session(&s);
+    }
+}
+
 /// `BotRequest.github` (docs/code/bots.md §10.6): what a card of this module asks, for the
 /// dashboard's buttons; null for any other request.
 pub(crate) fn request_github(code: &Code, data: &Value) -> Value {

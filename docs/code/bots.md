@@ -839,6 +839,12 @@ sign-in; `403 not_your_signin`):
    in the new repo (`bot_turns.repo_id`, kept while the bot reaches it), not the chat's usual best
    repo. A failed import is on the card (`answer.github.error`) and in that turn's message, so the
    bot reports it. A decline queues a turn that says so.
+6. **Live.** The card (`answer.github.import`) and the receipt (`import`) carry the repo's import
+   as it is when the record is built: `importing`, then `done`, or `error` with why. When GitHub's
+   import starts or ends (`github::set_import`), the sessions of the turns holding that receipt are
+   sent again on the owner's agents stream (`bot_session`, with its requests), so the dashboard
+   follows it with no reload or poll; a reconnecting client reads the same records whole. The cards
+   themselves are requests of the session, sent the same way when opened, answered or withdrawn.
 
 **Unattended too.** A routine's or a goal's turn has a principal and the same rights: it lists, and
 asks, and the card waits in the session until the person answers. Nothing is ever imported
@@ -3266,7 +3272,9 @@ export interface BotAction {
   id: string; kind: "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed"
     | "routine.created" | "routine.updated" | "routine.removed" | "repo.imported";
   target: string; text: string; at: number; undone_at: number | null; undoable: boolean;
+  import?: RepoImport | null; // repo.imported: the repo's import, live (§4.5)
 }
+export interface RepoImport { state: "importing" | "done" | "error"; commits: number; total: number | null; error: string | null }
 export interface WorkLog { turn: string; plan: PlanItem[]; steps: LiveStep[]; activity_at: number | null }
 export type RequestKind =
   | "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked"
@@ -3291,7 +3299,7 @@ export interface BotRequest {
   title: string; body: string; options: { id: string; label: string; primary: boolean }[];
   state: "open" | "answered" | "expired" | "withdrawn";
   answer: { option: string | null; text: string | null; turn?: string | null;
-    github?: { repo: string; level: "read" | "write" } | { error: string } } | null; // an import's outcome (§4.5)
+    github?: { repo: string; level: "read" | "write"; import: RepoImport | null } | { error: string } } | null; // an import's outcome (§4.5)
   answered_by: string | null;
   deadline: number | null; on_deadline: string | null; created_at: number; answered_at: number | null;
 }

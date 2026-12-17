@@ -221,6 +221,15 @@ export interface BotAction {
   at: number;
   undone_at: number | null;
   undoable: boolean;
+  /** `repo.imported`: the repo's import, live over the agents stream (§4.5). */
+  import?: RepoImport | null;
+}
+/** A repo's import as a bot's card and receipt show it, live: importing, then done or error (with why). */
+export interface RepoImport {
+  state: "importing" | "done" | "error";
+  commits: number;
+  total: number | null;
+  error: string | null;
 }
 
 /**
@@ -486,7 +495,7 @@ export interface BotRequest {
     turn?: string | null;
     sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
     /** An import's outcome (§4.5). */
-    github?: { repo: string; level: "read" | "write" } | { error: string };
+    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string };
   } | null;
   answered_by: string | null;
   deadline: number | null;

@@ -425,6 +425,10 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         }
         if !a["github"].is_null() {
             v["github"] = a["github"].clone();
+            // The import's progress, live: importing → done, or error with why (§4.5).
+            if let Some(repo) = a["github"]["repo"].as_str().and_then(|n| n.split_once('/')).and_then(|(o, n)| code.find_repo_following(o, n).ok()) {
+                v["github"]["import"] = super::github::import_of(code, &repo.id);
+            }
         }
         if r.kind == "question" && thread_request.is_none() {
             v["turn"] = json!(r.answer_turn);

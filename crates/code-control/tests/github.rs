@@ -3394,6 +3394,12 @@ async fn bots_import_github_repos_with_their_persons_signin() {
     assert_eq!((s, &v["answer"]["github"]), (StatusCode::OK, &json!({ "repo": "ada/app", "level": "write" })), "{v}");
     until("import", || async { a.req("GET", "/v1/code/repos/ada/app", None, ada).await.1["import"]["state"] == "done" }).await;
     let repo_id = a.req("GET", "/v1/code/repos/ada/app", None, ada).await.1["id"].as_str().unwrap().to_string();
+    // The card and the receipt in Ada's chat show the import's progress, done now.
+    let chat = a.req("GET", "/v1/code/agents/ada/bots/scribe/chat", None, ada).await.1;
+    let shown = chat["requests"].as_array().unwrap().iter().find(|r| r["id"] == card["id"]).cloned().expect("the card in her chat");
+    assert_eq!(shown["answer"]["github"]["import"]["state"], "done", "{shown}");
+    let receipt = chat["turns"].as_array().unwrap().iter().flat_map(|t| t["actions"].as_array().cloned().unwrap_or_default()).find(|x| x["kind"] == "repo.imported").expect("the receipt");
+    assert_eq!(receipt["import"]["state"], "done", "{receipt}");
     // The bot reaches it on its next request, and its next turn works there.
     assert_eq!(a.req("GET", "/v1/code/repos/ada/app", None, bot).await.0, StatusCode::OK);
     assert_eq!(a.req("POST", "/v1/code/repos/ada/app/work", Some(json!({ "title": "set it up" })), bot).await.0, StatusCode::CREATED, "write");
