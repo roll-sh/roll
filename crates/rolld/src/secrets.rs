@@ -3885,12 +3885,23 @@ impl ForCode {
                 // project's values. Their rules decide references and imports too.
                 Some(a) => {
                     let caller = a.caller(&secrets)?;
-                    match caller.need(roll_secrets::Action::Reveal, &roll_secrets::Scope::at(&project, &slug, &path)) {
+                    let at = roll_secrets::Scope::at(&project, &slug, &path);
+                    let may_not = || -> anyhow::Error { code_control::Refused(format!("{} may not reveal {environment}", caller.principal, environment = if path == "/" { slug.clone() } else { format!("{slug}:{path}") })).into() };
+                    if !caller.allows(roll_secrets::Action::Reveal, &at) {
+                        return Err(may_not());
+                    }
+                    // A protected environment is refused before anything is asked of the person:
+                    // it never goes to a sandbox, so an approved reveal of theirs is never used up
+                    // on one (only a protected environment asks for approved reveals).
+                    if !secrets.untrusted(&project, &caller.clone().not_runtime())?.allows(roll_secrets::Action::Reveal, &at) {
+                        return Err(refuse(format!("{slug} is protected: protected environments never go to checks or sandboxes")));
+                    }
+                    match caller.need(roll_secrets::Action::Reveal, &at) {
                         Ok(()) => {
                             let consumer = format!("{consumer} for {}", caller.principal);
                             (caller, consumer)
                         }
-                        Err(roll_secrets::Error::Forbidden(_)) => return Err(code_control::Refused(format!("{} may not reveal {environment}", caller.principal, environment = if path == "/" { slug.clone() } else { format!("{slug}:{path}") })).into()),
+                        Err(roll_secrets::Error::Forbidden(_)) => return Err(may_not()),
                         Err(e) => return Err(e.into()),
                     }
                 }
