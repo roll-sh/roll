@@ -2935,6 +2935,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   timeline, as are turning it on and off. A queue repo's Land waits for its checks already; a
   host's pull request auto-merges on the host; an agent can't turn it on (`person_auto_land`).
 
+## Auto-land lands only at its person's rights now (#RIGHTS)
+
+- Auto-land lands as the person who turned it on only while they may write the repo at that
+  moment (their access read at each attempt, never as it was): no longer, it goes off, said on the
+  timeline ("who turned it on can't write the repo now").
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.

@@ -616,7 +616,8 @@ PUT    /v1/code/changes/{id}/auto-land → Change     writers, people (403 `pers
      holds it (the same blockers as Land, none bypassed; their turning it on vouches for an outsider's change, as their
      Land would) and its checks have passed (every one finished, none failed or cancelled, the required ones satisfied),
      tried whenever the change is told (a check, a review, a push) on the repo's owner and when the repo resumes there.
-     A conflict turns it off. 409 for a landed or closed change, a merge-queue repo (Land queues it there) or a host's pull
+     It lands only while that person may write the repo then (read at each attempt): no longer, it goes off (`reason:
+     "access"`), as a conflict turns it off (`"conflict"`). 409 for a landed or closed change, a merge-queue repo (Land queues it there) or a host's pull
      request (auto-merge on the host). `Change.auto_land: {by}` while on; `auto_land` events on the timeline
 DELETE /v1/code/changes/{id}/auto-land → Change  writers: off
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change

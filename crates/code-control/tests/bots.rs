@@ -4112,4 +4112,22 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     w.a.req("POST", &format!("/v1/code/changes/{other}/checks"), Some(check("success")), A).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(w.a.req("GET", &format!("/v1/code/changes/{other}"), None, A).await.1["state"], "open", "off: it waits for a person");
+    // On, then its person can only read the repo: it doesn't land as them, and goes off.
+    let third = w.change("acme/web").await;
+    w.a.req("POST", &format!("/v1/code/changes/{third}/checks"), Some(check("running")), A).await;
+    w.as_person("ana", "PUT", &format!("/v1/code/changes/{third}/auto-land"), None).await;
+    w.set("ana", RepoPermission::Read);
+    w.a.req("POST", &format!("/v1/code/changes/{third}/checks"), Some(check("success")), A).await;
+    let mut off = false;
+    for _ in 0..100 {
+        let events = w.a.req("GET", &format!("/v1/code/changes/{third}/events"), None, A).await.1;
+        if events.as_array().unwrap().iter().any(|e| e["kind"] == "auto_land" && e["data"]["reason"] == "access") {
+            off = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let c = w.a.req("GET", &format!("/v1/code/changes/{third}"), None, A).await.1;
+    assert!(off && c["state"] == "open" && c.get("auto_land").is_none(), "{c}");
+    w.set("ana", RepoPermission::Write);
 }

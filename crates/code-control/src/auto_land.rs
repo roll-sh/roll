@@ -122,6 +122,14 @@ impl Code {
         if self.blockers(&r, &c, &settings).iter().any(|b| b.kind != "untrusted") {
             return Ok(());
         }
+        // It lands as theirs: only while they may write the repo now (their access read as it is,
+        // never as it was when they turned it on). Gone, it goes off, said on the timeline.
+        if !self.person_caller(&by)?.is_some_and(|p| Code::writes(&p, &r)) {
+            self.db.set_auto_land(&c.id, None)?;
+            self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": "access" }))], None)?;
+            self.emit_change(&self.change_or_404(&c.id)?);
+            return Ok(());
+        }
         self.auto_land_now(&r, &c, &by).await
     }
 
