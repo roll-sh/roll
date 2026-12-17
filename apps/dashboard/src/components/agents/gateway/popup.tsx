@@ -21,6 +21,7 @@ import { gatewayEntries, ManageLine, UpdateGatewayLine, useGatewayManage } from 
 import { GatewayRows, type GatewayPart } from "./section";
 import { message, Problem, smallBtn, useGatewayPlan, usePoll, type GatewayState } from "./shared";
 import { ConnectPane, MemberLimits } from "./keys";
+import { GuestAccess } from "./guests";
 import { OverviewPane, UsagePane } from "./panes";
 import { closeGatewayPopup, openGatewayMe, setGatewayTab, useGatewayPopup, type GatewayTab } from "./popup-state";
 
@@ -204,6 +205,7 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
             <NoGateway onSetup={() => one.start()} />
           ) : ROWS[tab] ? (
             <div className="px-1 pb-4 sm:px-3">
+              {tab === "machines" && <GuestAccess view={view} />}
               <GatewayRows g={g} onSetup={() => one.start(plan.host || undefined)} parts={ROWS[tab]} />
               {tab === "machines" && <MemberLimits view={view} />}
               {tab === "machines" && keys > 0 && (
@@ -219,7 +221,7 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
             <div className="px-4 py-4 sm:px-6 sm:py-5">
               {tab === "overview" && <OverviewPane view={view} onAccounts={() => setTab("accounts")} />}
               {tab === "usage" && <UsagePane view={view} />}
-              {tab === "connect" && <ConnectPane view={view} />}
+              {tab === "connect" && <ConnectPane view={view} onGuests={() => setTab("machines")} />}
             </div>
           )}
           <p className="px-4 pb-4 text-[11.5px] leading-snug text-subtle md:hidden">Requests go out from {hostName}: providers see its network and IP address.</p>

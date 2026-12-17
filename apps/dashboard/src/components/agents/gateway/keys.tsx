@@ -7,10 +7,11 @@
  * its next request; no other key notices.
  */
 
-import { MoreHorizontal } from "lucide-react";
+import { Link2, MoreHorizontal } from "lucide-react";
 import { useMemo, useState } from "react";
 import { IDENTITY_COLORS, PUBLIC_KEY_CONTEXT, type GatewayClient, type GatewayKeyMade, type GatewayKeyNew, type IdentityColor, type KeyLimits } from "@/lib/agents-api";
 import { oneTimeKey } from "@/lib/agents-seal";
+import { connectCommand } from "@/lib/gateway-connect";
 import { compact } from "@/lib/agents-gateway";
 import { copyPlain, copySecret } from "@/lib/clipboard";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -25,25 +26,6 @@ import { useUsage } from "./panes";
 import { Labeled, message, primaryBtn, Problem, smallBtn, textBtn } from "./shared";
 
 const DAY = 86_400_000;
-/** Where `roll connect` asks for a gateway when it isn't told: roll's own. */
-const DEFAULT_GATEWAY = "https://gateway.roll.sh";
-
-/** `https://acme-x7k2.gateway.roll.sh` → `https://gateway.roll.sh`, the domain `roll connect` asks. */
-export function gatewayDomain(url: string): string {
-  try {
-    const u = new URL(url);
-    return `${u.protocol}//${u.host.split(".").slice(1).join(".")}`;
-  } catch {
-    return DEFAULT_GATEWAY;
-  }
-}
-
-/** The command that sets up a computer. It asks for the key (never an argument: that would put
- *  the key in the shell's history and the process list). */
-export function connectCommand(url: string): string {
-  const domain = gatewayDomain(url);
-  return ["roll connect", ...(domain === DEFAULT_GATEWAY ? [] : [`--gateway ${domain}`])].join(" ");
-}
 
 const day = (t: number) => new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 
@@ -64,25 +46,47 @@ function colourOf(key: string): IdentityColor {
 
 const initial = (name: string) => (name.match(/[A-Za-z0-9]/)?.[0] ?? "?").toUpperCase();
 
-export function ConnectPane({ view }: { view: GatewayView }) {
-  const { services, owner } = useAgents();
-  const plan = view.plan!;
-  const pub = plan.public;
-  const keys = (view.info?.clients ?? []).filter((c) => c.public).sort((a, b) => a.created_at - b.created_at);
+/** Connect shows usage in the list. Guest access only asks for it when a guest's limits open. */
+export function useKeyDetails(view: GatewayView, showUsageInList = false) {
+  const [client, setClient] = useState<GatewayClient | null>(null);
+  const [open, setOpen] = useState(false);
   const to = useMemo(() => Math.ceil(Date.now() / DAY) * DAY, []);
-  const week = useUsage(view, to - 7 * DAY, to, "client", "day");
+  const week = useUsage(showUsageInList || client ? view : null, to - 7 * DAY, to, "client", "day");
   const used = useMemo(() => {
     const m = new Map<string, number>();
     for (const r of week.report?.rows ?? []) m.set(r.key, (m.get(r.key) ?? 0) + r.input_tokens + r.output_tokens + r.cache_read_tokens + r.cache_write_tokens);
     return m;
   }, [week.report]);
   const seen = new Map((view.status?.clients_seen ?? []).map((s) => [s.client, s.at]));
+  const openLimits = (c: GatewayClient) => {
+    setClient(c);
+    setOpen(true);
+  };
+  const limitsDialog = client && (
+    <LimitsDialog
+      key={client.id}
+      open={open}
+      client={client}
+      view={view}
+      tokens={week.report ? used.get(client.id) ?? 0 : undefined}
+      last={seen.get(client.id)}
+      onClose={() => setOpen(false)}
+      onExited={() => setClient(null)}
+    />
+  );
+  return { used, seen, openLimits, limitsDialog };
+}
+
+export function ConnectPane({ view, onGuests }: { view: GatewayView; onGuests: () => void }) {
+  const { services, owner } = useAgents();
+  const plan = view.plan!;
+  const pub = plan.public;
+  const keys = (view.info?.clients ?? []).filter((c) => c.public).sort((a, b) => a.created_at - b.created_at);
+  const { used, seen, openLimits, limitsDialog } = useKeyDetails(view, true);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [making, setMaking] = useState<{ n: number; open: boolean }>({ n: 0, open: false });
-  const [limits, setLimits] = useState<GatewayClient | null>(null);
-  const [limitsOpen, setLimitsOpen] = useState(false);
   const url = pub?.url;
 
   const setPublic = async (on: boolean) => {
@@ -116,11 +120,6 @@ export function ConnectPane({ view }: { view: GatewayView }) {
       setProblem(message(e));
     }
   };
-  const openLimits = (c: GatewayClient) => {
-    setLimits(c);
-    setLimitsOpen(true);
-  };
-
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start gap-x-6 gap-y-3">
@@ -128,11 +127,16 @@ export function ConnectPane({ view }: { view: GatewayView }) {
           <h3 className="text-[15px] font-semibold tracking-[-0.02em]">Use it from any computer</h3>
           <p className="mt-1 text-[12.5px] text-muted">One address for everyone; each person or computer gets its own key. Revoke a key and only it stops.</p>
         </div>
-        <div className="flex shrink-0 items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-2.5 text-[12.5px] text-muted">
             Public
             <Switch checked={!!pub?.on} disabled={busy || !services?.gateway} onCheckedChange={(on) => void setPublic(on)} aria-label="Its public address answers" />
           </label>
+          {services?.gateway?.guestLinks && (
+            <button type="button" className={smallBtn} onClick={onGuests}>
+              <Link2 className="size-3.5" /> Guest links
+            </button>
+          )}
           <button type="button" disabled={!view.live || !services?.gateway} onClick={() => setMaking((m) => ({ n: m.n + 1, open: true }))} className={primaryBtn} title={view.live ? undefined : `${view.hostName} makes keys: it isn't connected`}>
             New key
           </button>
@@ -186,7 +190,7 @@ export function ConnectPane({ view }: { view: GatewayView }) {
       )}
       <p className="text-[12px] text-subtle">{note ?? "Tokens are this week's. Click a row for its usage and limits."}</p>
       <NewKeyDialog key={making.n} open={making.open} onClose={() => setMaking((m) => ({ ...m, open: false }))} url={url} make={(k) => services!.gateway!.newKey(owner, k)} />
-      {limits && <LimitsDialog key={limits.id} open={limitsOpen} client={limits} view={view} tokens={used.get(limits.id) ?? 0} last={seen.get(limits.id)} onClose={() => setLimitsOpen(false)} onExited={() => setLimits(null)} />}
+      {limitsDialog}
     </div>
   );
 }
@@ -336,7 +340,7 @@ const field = cn(box, "w-full");
 
 /** The fields that say what a key may do (models, an end date, tokens a day), and what they say
  *  as limits, or why they can't. A per-person budget stays one. */
-function useLimitFields(l: KeyLimits) {
+export function useLimitFields(l: KeyLimits) {
   const [models, setModels] = useState<ModelChoice>(!l.models?.length ? "all" : l.models.length === 1 && l.models[0] === "claude-*" ? "claude" : "pick");
   const [patterns, setPatterns] = useState((l.models ?? []).join(", "));
   const [ends, setEnds] = useState(l.expires_at ? new Date(l.expires_at).toISOString().slice(0, 10) : "");
@@ -386,7 +390,7 @@ function useLimitFields(l: KeyLimits) {
 }
 
 /** A key's usage this week and its limits: models, an end date, tokens a day. */
-function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: { open: boolean; client: GatewayClient; view: GatewayView; tokens: number; last?: number; onClose: () => void; onExited: () => void }) {
+function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: { open: boolean; client: GatewayClient; view: GatewayView; tokens?: number; last?: number; onClose: () => void; onExited: () => void }) {
   const [name, setName] = useState(client.name);
   const limits = useLimitFields(client.limits ?? {});
   const [busy, setBusy] = useState(false);
@@ -413,7 +417,7 @@ function LimitsDialog({ open, client, view, tokens, last, onClose, onExited }: {
       onExited={onExited}
       busy={busy}
       title={client.name}
-      lead={`This week: ${tokens ? `${compact(tokens)} tokens` : "no requests"} · last used ${last ? ago(last) : "never"}${client.last4 ? ` · key …${client.last4}` : ""}`}
+      lead={[tokens !== undefined && `${compact(tokens)} tokens this week`, `Last used ${last ? ago(last) : "never"}`, client.last4 && `key …${client.last4}`].filter(Boolean).join(" · ")}
       footer={
         <>
           <button type="button" onClick={onClose} className={textBtn}>

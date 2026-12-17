@@ -45,6 +45,7 @@ import { Route as OwnerRepoQueueRouteImport } from './routes/$owner/$repo/queue'
 import { Route as OwnerRepoSearchRouteImport } from './routes/$owner/$repo/search'
 import { Route as OwnerRepoSettingsRouteImport } from './routes/$owner/$repo/settings'
 import { Route as OwnerAtChar123handleChar125IndexRouteImport } from './routes/$owner/@{$handle}/index'
+import { Route as AgentsConnectOwnerRouteImport } from './routes/agents/connect/$owner'
 import { Route as DashboardAccessIndexRouteImport } from './routes/dashboard/access/index'
 import { Route as DashboardAccessApprovalsRouteImport } from './routes/dashboard/access/approvals'
 import { Route as DashboardAccessAuditRouteImport } from './routes/dashboard/access/audit'
@@ -300,6 +301,11 @@ const OwnerAtChar123handleChar125IndexRoute =
     path: '/$owner/@{$handle}/',
     getParentRoute: () => rootRouteImport,
   } as any)
+const AgentsConnectOwnerRoute = AgentsConnectOwnerRouteImport.update({
+  id: '/agents/connect/$owner',
+  path: '/agents/connect/$owner',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardAccessIndexRoute = DashboardAccessIndexRouteImport.update({
   id: '/dashboard/access/',
   path: '/dashboard/access/',
@@ -720,6 +726,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
+  '/agents/connect/$owner': typeof AgentsConnectOwnerRoute
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
@@ -830,6 +837,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
+  '/agents/connect/$owner': typeof AgentsConnectOwnerRoute
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
@@ -942,6 +950,7 @@ export interface FileRoutesById {
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
+  '/agents/connect/$owner': typeof AgentsConnectOwnerRoute
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
@@ -1055,6 +1064,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
     | '/$owner/$repo/settings'
+    | '/agents/connect/$owner'
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
@@ -1165,6 +1175,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
     | '/$owner/$repo/settings'
+    | '/agents/connect/$owner'
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
@@ -1276,6 +1287,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
     | '/$owner/$repo/settings'
+    | '/agents/connect/$owner'
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
@@ -1380,6 +1392,7 @@ export interface RootRouteChildren {
   DashboardIndexRoute: typeof DashboardIndexRoute
   ProductsIndexRoute: typeof ProductsIndexRoute
   V2IndexRoute: typeof V2IndexRoute
+  AgentsConnectOwnerRoute: typeof AgentsConnectOwnerRoute
   DashboardAccessApprovalsRoute: typeof DashboardAccessApprovalsRoute
   DashboardAccessAuditRoute: typeof DashboardAccessAuditRoute
   DashboardAccessNewRoute: typeof DashboardAccessNewRoute
@@ -1687,6 +1700,13 @@ declare module '@tanstack/react-router' {
       path: '/$owner/@{$handle}'
       fullPath: '/$owner/@{$handle}/'
       preLoaderRoute: typeof OwnerAtChar123handleChar125IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/agents/connect/$owner': {
+      id: '/agents/connect/$owner'
+      path: '/agents/connect/$owner'
+      fullPath: '/agents/connect/$owner'
+      preLoaderRoute: typeof AgentsConnectOwnerRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/access/': {
@@ -2332,6 +2352,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardIndexRoute: DashboardIndexRoute,
   ProductsIndexRoute: ProductsIndexRoute,
   V2IndexRoute: V2IndexRoute,
+  AgentsConnectOwnerRoute: AgentsConnectOwnerRoute,
   DashboardAccessApprovalsRoute: DashboardAccessApprovalsRoute,
   DashboardAccessAuditRoute: DashboardAccessAuditRoute,
   DashboardAccessNewRoute: DashboardAccessNewRoute,

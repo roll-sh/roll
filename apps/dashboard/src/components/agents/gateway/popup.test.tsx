@@ -3,12 +3,13 @@
  * the whole window (never inside the surface that opened it); a new key comes sealed to this browser,
  * is opened here and shown once; revoking a key asks first.
  */
-import { screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useMemo } from "react";
 import { PUBLIC_KEY_CONTEXT, type Command, type GatewayInfo, type GatewayMe, type GatewayPlan, type Reply } from "@/lib/agents-api";
-import type { GatewayApi } from "@/lib/agents-gateway-api";
+import { createGatewayApi, type GatewayApi } from "@/lib/agents-gateway-api";
+import { guestLink } from "@/lib/gateway-connect";
 import { sealTo } from "@/lib/agents-seal";
 import { machine, machineConfig, provider, SEAL_KEY } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
@@ -17,8 +18,10 @@ import { useAgents, useAgentsSnapshot } from "../use-agents";
 import { GatewayMeHost } from "./me-host";
 import { closeGatewayPopup, GatewayPopupHost } from "./popup";
 import { closeGatewayMe } from "./popup-state";
+import { GatewayClaimPage } from "./claim-page";
 
 const KEY = `rgk_${"a7".repeat(29)}`;
+const TOKEN = `rgl_${"t5".repeat(20)}`;
 const DAY = 86_400_000;
 const info: GatewayInfo = {
   settings: { enabled: true, port: 8790 },
@@ -95,6 +98,8 @@ afterEach(() => {
   closeGatewayPopup();
   closeGatewayMe();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  history.replaceState(null, "", "/");
 });
 
 describe("the gateway's popup", () => {
@@ -129,7 +134,7 @@ describe("the gateway's popup", () => {
 
     expect(await screen.findByText("Lin's laptop is ready")).toBeInTheDocument();
     // Only this browser's one-time public key went out; the key came back sealed and is opened here.
-    expect(newKey).toHaveBeenCalledWith("acme", { name: "Lin's laptop", seal_key: expect.stringMatching(/^[\w-]{43}$/) });
+    expect(newKey).toHaveBeenCalledWith("acme", { name: "Lin's laptop", seal_key: expect.stringMatching(/^[\w-]{87}$/) });
     expect(screen.getByText(KEY)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Done" }));
     await waitFor(() => expect(document.body.innerHTML).not.toContain(KEY));
@@ -151,6 +156,89 @@ describe("the gateway's popup", () => {
     await revoke();
     await waitFor(() => expect(api.revokeKey).toHaveBeenCalledWith("acme", "gwc_ci"));
   });
+
+  it("shares a one-time link, cancels it and adjusts a claimed guest's own limits", async () => {
+    const user = userEvent.setup();
+    const link = { name: "Alex", id: "gwl_1", expires_at: Date.now() + DAY };
+    const claimed = { ...link, name: "CI", id: "gwl_2", client_id: "gwc_ci" };
+    let pending = false;
+    const call = vi.fn(async (method: string) => {
+      if (method === "GET") return pending ? [link, claimed] : [claimed];
+      pending = method === "POST";
+      return pending ? { token: TOKEN, link } : null;
+    });
+    const { api, h } = setup({ get: async () => ({ ...PLAN, public: pending ? PLAN.public : undefined }), guestLinks: createGatewayApi(call).guestLinks });
+    const dialog = await open("Connect");
+    await user.click(within(dialog).getByRole("button", { name: "Guest links" }));
+    await user.click(within(dialog).getByRole("button", { name: "Create link" }));
+    const form = await screen.findByRole("dialog", { name: "Create a guest link" });
+    await user.type(within(form).getByLabelText("Guest name"), "Alex");
+    await user.click(within(form).getByText("Key limits"));
+    await user.click(within(form).getByText("Claude only"));
+    await user.type(within(form).getByLabelText("Tokens a day"), "12,000");
+    await user.click(within(form).getByRole("button", { name: "Turn on and create link" }));
+    const url = guestLink(location.origin, "acme", TOKEN);
+    expect(await screen.findByText(url)).toBeInTheDocument();
+    expect(call).toHaveBeenCalledWith("POST", "/v1/code/agents/acme/gateway/links", { name: "Alex", limits: { models: ["claude-*"], daily_tokens: 12000 }, enable_public: true });
+    expect(api.setPublic).not.toHaveBeenCalled();
+    expect(api.newKey).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Copy link" }));
+    expect(await navigator.clipboard.readText()).toBe(url);
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(document.body.innerHTML).not.toContain(TOKEN));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await user.click(within(dialog).getByRole("button", { name: "Revoke access for Alex" }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith("DELETE", "/v1/code/agents/acme/gateway/links/gwl_1"));
+    expect(within(dialog).queryByText("Alex")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Limits for CI" }));
+    const edit = await screen.findByRole("dialog", { name: "CI" });
+    const budget = within(edit).getByLabelText("Tokens a day");
+    await user.clear(budget);
+    await user.type(budget, "50,000");
+    await user.click(within(edit).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(h.command).toHaveBeenCalledWith(HOST.id, expect.any(String), {
+      type: "gateway.client.limits", client: "gwc_ci", limits: { models: ["claude-*"], daily_tokens: 50000 },
+    }));
+  });
+});
+
+it("claims only on a click, without credentials, retries an offline host and opens the key only in this browser", async () => {
+  const user = userEvent.setup();
+  const url = guestLink(location.origin, "acme", TOKEN);
+  history.replaceState(null, "", url);
+  const post = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const { seal_key } = JSON.parse(String(init?.body));
+    return Response.json({ url: PLAN.public!.url, limits: { daily_tokens: 12000 }, sealed: await sealTo(seal_key, PUBLIC_KEY_CONTEXT, KEY) });
+  });
+  post.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  vi.stubGlobal("fetch", post);
+  const page = render(<GatewayClaimPage owner="acme" />);
+  expect(post).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Get my key" }));
+  await user.click(await screen.findByRole("button", { name: "Try again" }));
+  expect(await screen.findByText(KEY)).toBeInTheDocument();
+  expect(location.hash).toBe("");
+  expect(screen.getByText("roll connect")).toBeInTheDocument();
+  expect(screen.getByText(PLAN.public!.url!)).toBeInTheDocument();
+  expect(post).toHaveBeenCalledTimes(2);
+  for (const [endpoint, init] of post.mock.calls) {
+    expect(String(endpoint)).toMatch(/\/v1\/code\/agents\/acme\/gateway\/links\/claim$/);
+    expect(init).toMatchObject({ method: "POST", cache: "no-store", credentials: "omit", redirect: "error" });
+    expect(init?.headers).toEqual({ "content-type": "application/json" });
+    expect(JSON.parse(String(init?.body))).toEqual({ token: TOKEN, seal_key: expect.stringMatching(/^[\w-]{87}$/) });
+  }
+  await user.click(screen.getByRole("button", { name: "Copy your key" }));
+  expect(await navigator.clipboard.readText()).toBe(KEY);
+  await user.click(screen.getByRole("button", { name: "Done and hide key" }));
+  expect(document.body.innerHTML).not.toContain(KEY);
+  page.unmount();
+  history.replaceState(null, "", url);
+  post.mockResolvedValueOnce(new Response(null, { status: 404 }));
+  render(<GatewayClaimPage owner="acme" />);
+  await user.click(screen.getByRole("button", { name: "Get my key" }));
+  await waitFor(() => expect(location.hash).toBe(""));
+  expect(screen.queryByRole("button", { name: "Get my key" })).not.toBeInTheDocument();
+  expect(document.body.innerHTML).not.toContain(KEY);
 });
 
 describe("your model access", () => {
