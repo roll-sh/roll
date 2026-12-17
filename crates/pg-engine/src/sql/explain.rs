@@ -4583,11 +4583,10 @@ fn setop_types(arms: &[&Arc<Plan>]) -> Vec<DataType> {
 /// be converted to the set operation's types (generate_setop_tlist's trivial_tlist: its
 /// Subquery Scan computes the columns). Domains, which sort by their base type's, aren't
 /// told apart here.
-fn setop_unmerged(types: &[DataType], arms: &[&Arc<Plan>], built: &[&ExNode]) -> bool {
+fn setop_unmerged(types: &[DataType], built: &[&ExNode]) -> bool {
     types.iter().any(|t| matches!(t, DataType::Varchar(_)) || matches!(t, DataType::Row(rt) if rt.oid != 0))
-        // (An INTERSECT's inputs may come the other way round in `built`: not told by pairs.)
-        || (built.iter().any(|b| b.node_type == "Subquery Scan")
-            && arms.iter().any(|a| matches!(&***a, Plan::Barrier { alias, .. } if alias.starts_with("*SELECT* "))))
+        // (Shown as a Subquery Scan on "*SELECT* n": the scan the conversion is computed in.)
+        || built.iter().any(|b| b.node_type == "Subquery Scan" && b.title.starts_with("Subquery Scan on \"*SELECT* "))
 }
 
 /// A non-ALL set operation's Append returns the set operation's own columns, Vars of no
@@ -9710,7 +9709,7 @@ impl Builder<'_, '_> {
                     best = Some(u);
                     // The Merge Append: each arm in the keys' order already, or sorted.
                     let kids_in: Vec<ExNode> = app.node.children.to_vec();
-                    let unmerged = kids_in.len() == arms.len() && setop_unmerged(&types, &arms, &kids_in.iter().collect::<Vec<_>>());
+                    let unmerged = kids_in.len() == arms.len() && setop_unmerged(&types, &kids_in.iter().collect::<Vec<_>>());
                     if kids_in.len() > 1 && app.node.node_type == "Append" && !names.is_empty() && !unmerged {
                         let mut kids = Vec::new();
                         let (mut startup, mut total, mut rows) = (0.0, 0.0, 0.0);
@@ -9892,7 +9891,7 @@ impl Builder<'_, '_> {
                     + costs::CPU_OPERATOR_COST * n.rows;
                 // (Its rows come in its inputs' order; an ORDER BY on its columns reads that
                 // order where the sort keys are the plain columns: `setop_unmerged`.)
-                so.order = match setop_unmerged(&types, &[left, right], &[&l.node, &r.node]) {
+                so.order = match setop_unmerged(&types, &[&l.node, &r.node]) {
                     true => Vec::new(),
                     false => sl.order.clone(),
                 };
@@ -11867,7 +11866,7 @@ impl Builder<'_, '_> {
         // union's pathkeys are its columns ascending, in the select list's order
         // (generate_union_paths: make_pathkeys_for_sortclauses of its group list), so
         // `ORDER BY 2, 1` and `ORDER BY 1 DESC` sort above the hashed form.
-        let unmerged = setop_unmerged(&types, &arms, &built.iter().map(|b| &b.node).collect::<Vec<_>>());
+        let unmerged = setop_unmerged(&types, &built.iter().map(|b| &b.node).collect::<Vec<_>>());
         if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 && !unmerged {
             let mut kids = Vec::new();
             let (mut startup, mut run, mut rows) = (0.0, 0.0, 0.0);
