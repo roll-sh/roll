@@ -2373,8 +2373,13 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             // Bounded as the path is by the request line; kept whole, since the approval binds it.
             let query = query.map(str::to_string);
             let res = resource.clone();
-            let wait_ms = access.policy_now().approval_wait_ms(&product, action.as_str(), environment.as_deref());
+            let policy = access.policy_now();
+            let wait_ms = policy.approval_wait_ms(&product, action.as_str(), environment.as_deref());
+            // An unattended agent's ask is parked (docs/permissions.md, "Parked asks"): it waits a
+            // day for its person, unless an approval rule covering it says otherwise.
+            let parked_wait = policy.covering_wait_ms(&product, action.as_str(), environment.as_deref()).unwrap_or(crate::flow::PARKED_WAIT_MS);
             blocking(move || {
+                let wait_ms = if a.store.parks(&grant.id)? { parked_wait } else { wait_ms };
                 a.store.ask(Ask {
                     grant: &grant,
                     product: &product,
@@ -2531,6 +2536,9 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
         return Some(roll_auth::mcp::lands_public_call(&m.tool, &place));
     }
     if m.egress {
+        if row.own_deploy && own_deploy(access, params, body, from).await {
+            return None;
+        }
         return Some(format!("{}, a tool that reaches outside roll{on}", m.tool));
     }
     if let Some((what, makes)) = row.publishes
@@ -2548,6 +2556,29 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
         return public.then(|| format!("{}, a write to public repo {}", m.tool, r.id.as_deref().unwrap_or_default()));
     }
     None
+}
+
+/// Whether a roll apps deploy is the service's own ([`Row::own_deploy`]; docs/mcp.md, "Flow guard",
+/// "A service's own deploy"): it isn't production, its body carries nothing the agent wrote (only
+/// [`crate::flow::OWN_DEPLOY_FIELDS`], so it deploys the head of the branch the environment
+/// follows), every source of the grant's private mark in the hour is that service, and rolld's
+/// `apps-own-deploy` resolver says the environment isn't protected (no approvals) and follows its
+/// roll code repo's default branch, where only what a person landed is (a bot's change waits for a
+/// person's approval). The code that goes live is people's, so the deploy sends nothing the agent
+/// read anywhere. Fails closed: anything it can't check is a deploy like any other.
+async fn own_deploy(access: &Arc<Access>, params: &[(String, String)], body: Option<&Value>, from: &crate::flow::Sources) -> bool {
+    let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let (service, env) = (param("id"), param("env"));
+    if service.is_empty() || env.is_empty() || env == roll_auth::scope::PRODUCTION {
+        return false;
+    }
+    let carries_nothing = body.and_then(Value::as_object).is_some_and(|o| o.keys().all(|k| crate::flow::OWN_DEPLOY_FIELDS.contains(&k.as_str())));
+    if !carries_nothing || !from.only(&crate::flow::service_source(&service), code_sql::now_ms()) {
+        return false;
+    }
+    let a = access.clone();
+    let key = format!("{service}/{env}");
+    tokio::task::spawn_blocking(move || a.resolvers.resolve("apps-own-deploy", &key).is_some()).await.unwrap_or(false)
 }
 
 /// Where a request's text lands, in words, when that's somewhere anyone reads ([`Row::lands`]),
