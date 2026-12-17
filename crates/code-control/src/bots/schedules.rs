@@ -249,7 +249,7 @@ fn repo_of(code: &Code, bot: &BotRow, person: &str, v: Option<&Value>) -> Result
     let (owner, repo) = name.split_once('/').ok_or_else(|| Error::Invalid("repo is owner/name".into()))?;
     let r = code.find_repo(owner, repo).map_err(|_| no_access())?;
     let rights = code.bot_caller_with(bot.clone(), None, Some(person.to_string()))?;
-    if !rights.repos.contains_key(&r.id) {
+    if rights.permission_on(&r).is_none() {
         return Err(no_access());
     }
     Ok(Some(Some(r.id)))
@@ -578,7 +578,7 @@ impl Code {
         let Some(id) = repo_id else { return chat_repo(self, bot, made_by) };
         let rights = self.bot_caller_with(bot.clone(), None, Some(made_by.to_string()))?;
         match self.db.repo_by_id(id)? {
-            Some(r) if rights.repos.contains_key(&r.id) => Ok(Some(r)),
+            Some(r) if rights.permission_on(&r).is_some() => Ok(Some(r)),
             Some(r) => Err(Error::Forbidden(format!("@{} can no longer reach {} for @{}.", bot.handle, r.full_name(), self.owner_name_of(made_by)))),
             None => Err(Error::NotFound("its repo was deleted.".into())),
         }

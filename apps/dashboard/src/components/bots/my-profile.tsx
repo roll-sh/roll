@@ -5,7 +5,21 @@ import { viewerBots, type Profile, type ProfileEntry } from "@/lib/bots-api";
 import { onProfile } from "@/lib/bots-events";
 import { useBotStream } from "@/lib/bots-live";
 import { ago } from "@/lib/time";
-import { errorText, Failed, Rows, useLoad } from "./app-ui";
+import { errorText, Failed, Rows, useLoad, useWho } from "./app-ui";
+
+/** `/dashboard/settings/profile`: the person's own, signed in; nobody else's page shows it. */
+export function ProfilePage() {
+  const who = useWho();
+  return (
+    <div className="mx-auto max-w-3xl space-y-8">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-[-0.04em]">Your profile</h1>
+        <p className="text-[13px] text-muted">What your bots keep for you. Only you see this page.</p>
+      </div>
+      {who.status === "in" && who.handle ? <BotsKeep handle={who.handle} /> : who.status === "loading" ? <Rows n={3} /> : <p className="text-[13px] text-muted">Sign in to see what your bots keep for you.</p>}
+    </div>
+  );
+}
 
 /**
  * What a person's bots keep for them (docs/code/bots.md §7.9), on their own account page and

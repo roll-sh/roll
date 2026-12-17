@@ -15,7 +15,6 @@ import { LoadFailed } from "./loading";
 import { Connecting, EmptyPanel, Switch } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
 import { confirmAction } from "@/components/confirm-dialog";
-import { BotsKeep } from "./bots/my-profile";
 
 // An admin's enterprise sign-in section brings access' client: it loads when an admin's page shows it.
 const SsoSection = onDemand(() => import("./account-sso").then((m) => m.SsoSection));
@@ -97,7 +96,16 @@ export function AccountPage() {
           <SshKeys />
           <Sessions />
           <PreviewMail />
-          <BotsKeep handle={user.handle} />
+          <section className="rise">
+            <h2 className="text-[15px] font-semibold tracking-[-0.03em]">What your bots keep for you</h2>
+            <p className="mt-0.5 text-[12.5px] text-muted">
+              Preferences, notes and secrets you asked them to remember, on{" "}
+              <Link href="/dashboard/settings/profile" className="text-accent underline-offset-2 hover:underline">
+                your profile
+              </Link>
+              .
+            </p>
+          </section>
           <RecentActivity me={user.id} />
           <YourData handle={user.handle} />
           {user.admin && <Resets me={user.id} />}

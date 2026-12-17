@@ -3479,12 +3479,21 @@ while words arrive, and both go the moment the turn ends. No bot screen drives t
   `bot-defaults.ts` (what a new bot gets), `bot-blocker.ts` (why it can't run), `bot-together.ts`
   (who started a turn, exchanges, manage approvals, routines in words, teams in the roster; pure),
   `bot-motion.ts` and `bot-head.ts`.
+- Bots that do the work without their person (§4.5, §5.12, §5.14, §7.9), each a card or a receipt
+  in the chat, one line with its answers, arriving with `pop-in`: `components/bots/platform-card.tsx`
+  (a call on roll's platform that asks: Yes and No), `space-cards.tsx` (where a thing goes; a profile
+  secret typed straight into the person's own roll secrets, `lib/profile-secret.ts`),
+  `github-cards.tsx` (Connect GitHub, Import with its live progress), `platform-settings.tsx`
+  (the profile's "What it can use": the GitHub sign-in, products, projects), `my-profile.tsx`
+  (`/dashboard/settings/profile`, the person's own). `lib/bot-platform.ts` words them (pure):
+  never a route, tool or rule name on the surface.
 - Routes:
   - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
     bare `$repo`, which is to be confirmed when the route tree is generated),
   - `routes/dashboard/bots/new.tsx`, `inbox.tsx`, `settings.tsx`, `$owner/$handle/index.tsx`,
     `$owner/$handle/sessions/$id.tsx`, `$owner/$handle/goals/$work.tsx` (no index: the
-    sidebar's section is the list).
+    sidebar's section is the list),
+  - `routes/dashboard/settings/profile.tsx` (what a person's bots keep for them).
 
 No new top-level route and no file in `public/`, so no new reserved owner name
 (`names.rs`, `reserved-names.ts`).

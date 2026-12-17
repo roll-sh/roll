@@ -36,7 +36,7 @@ const TOOLS: [&str; 129] = [
 /// `bot_tools_map_onto_their_routes`).
 const AGENT_TOOLS: usize = 57;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 51] = [
+const READ_ONLY: [&str; 52] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage", "get_bot_access",
