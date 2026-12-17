@@ -687,9 +687,48 @@ async fn create_service(State(apps): S, ext: Extensions, b: Bytes) -> R {
     {
         apps.check_references(project, name, crate::model::PRODUCTION, &values, asker(&ext)).await?;
     }
+    let mut b = b;
+    let site = functions_for(&apps, &ext, &mut b).await?;
     let deploys = b["project"].as_str().is_some_and(|p| may(&ext, &crate::gate_resource(p, None, crate::model::PRODUCTION, false), roll_auth::scope::Action::Deploy));
     let s = apps.create_service(b, actor(&ext), Some(asker(&ext)), deploys).await?;
+    keep_functions_for(&apps, site, &s.id).await?;
     Ok((StatusCode::CREATED, Json(s)).into_response())
+}
+
+/// `functions_for` in a new service's body ("Run its functions", review 33, finding 3): the site
+/// whose functions it runs, the one service its edge paths go to, kept by id
+/// ([`crate::store::Store::functions_of`]). Only here, never a `PATCH`: a `functions` build in the
+/// site's project, one per site, and where the site has a production it asks what changing
+/// production's code asks (its visitors' requests on those paths go there, cookies and all).
+async fn functions_for(apps: &Arc<Apps>, ext: &Extensions, b: &mut Value) -> Result<Option<String>, Error> {
+    let Some(site) = b.as_object_mut().and_then(|o| o.remove("functions_for")).filter(|v| !v.is_null()) else { return Ok(None) };
+    let site = site.as_str().ok_or_else(|| Error::BadRequest("functions_for is the site's service id".into()))?.to_string();
+    let svc = apps.service(&site).await?;
+    if b["project"].as_str() != Some(svc.project.as_str()) {
+        return Err(Error::BadRequest(format!("functions_for: {} is a service of another project", svc.name)));
+    }
+    if b["build"]["builder"] != "functions" {
+        return Err(Error::BadRequest("functions_for: a site's functions are built by the functions builder (build.builder \"functions\")".into()));
+    }
+    let sid = site.clone();
+    if let Some(had) = apps.db(move |s| s.functions_of(&sid)).await? {
+        return Err(Error::Conflict(format!("{} runs its functions in {had} already", svc.name)));
+    }
+    let sid = site.clone();
+    if apps.db(move |s| s.environment_if(&sid, crate::model::PRODUCTION)).await?.is_some() {
+        check_production_code(apps, ext, &site, "running a site's functions in front of production").await?;
+    }
+    Ok(Some(site))
+}
+
+/// The new service kept as `site`'s functions service ([`functions_for`]); a second made at the
+/// same moment isn't (the first stays).
+async fn keep_functions_for(apps: &Arc<Apps>, site: Option<String>, id: &str) -> Result<(), Error> {
+    if let Some(site) = site {
+        let id = id.to_string();
+        apps.db(move |s| s.state_or(&crate::store::functions_key(&site), &id)).await?;
+    }
+    Ok(())
 }
 
 async fn create_project_service(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
@@ -702,7 +741,9 @@ async fn create_project_service(State(apps): S, Path(project): Path<String>, ext
     crate::mcp_env::may_make(&ext, v["name"].as_str().unwrap_or_default())?;
     let deploys = may(&ext, &crate::gate_resource(&project, None, crate::model::PRODUCTION, false), roll_auth::scope::Action::Deploy);
     v["project"] = Value::String(project);
+    let site = functions_for(&apps, &ext, &mut v).await?;
     let s = apps.create_service(v, actor(&ext), Some(asker(&ext)), deploys).await?;
+    keep_functions_for(&apps, site, &s.id).await?;
     Ok((StatusCode::CREATED, Json(s)).into_response())
 }
 
@@ -780,6 +821,12 @@ async fn project_activity(State(apps): S, Path(project): Path<String>, Query(q):
 }
 
 async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    // A link sets production's variables at its next deploy (review 33, finding 5): made or
+    // changed where production is, it asks what a variable written there asks.
+    let sid = id.clone();
+    if apps.db(move |s| s.environment_if(&sid, crate::model::PRODUCTION)).await?.is_some() {
+        check_production_code(&apps, &ext, &id, "linking what production's variables come from").await?;
+    }
     let entry = Audit::service("link.added", &id, "", actor(&ext), json!({ "kind": kind, "ref": r }));
     let l = apps.put_link(&id, &kind, &r, body(&b)?, Some(entry)).await?;
     // Where the service's variables live in roll secrets, its link's keys go there too, as the
@@ -1991,7 +2038,7 @@ async fn env_logs(State(apps): S, Path((id, env)): Path<(String, String)>, Query
 /// id, else the operator.
 /// Who asks, for another product's rule (roll secrets' reveal): what rolld's gate put on it.
 fn asker(ext: &Extensions) -> crate::integrations::Asker<'_> {
-    crate::integrations::Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext) }
+    crate::integrations::Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext), mcp: ext.get::<roll_access::evaluate::McpCall>().is_some() }
 }
 
 /// Whether the request may `action` on `on` as well, as rolld's gate decides it: no grant is the
@@ -2112,9 +2159,9 @@ fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
 /// (reviews 31 and 32), from what it was (`before`, as answered): the branch it follows changed
 /// (its head is what a plain deploy builds), or the tags it deploys; a snippet or a route added or
 /// changed (HTML in every page it answers; another service answering its paths, cookies and all);
-/// its own error or maintenance page set or changed; or its visitors split to another environment
-/// (set, moved, or a larger share). Removing one isn't asked. Each asks what changing its code
-/// asks.
+/// its own error or maintenance page set or changed; a runtime config key set or changed; or its
+/// visitors split to another environment (set, moved, or a larger share). Removing one isn't
+/// asked. Each asks what changing its code asks.
 fn chooses_production_code(put: &Value, before: &Value) -> Option<&'static str> {
     let changed = |k: &str| put.get(k).is_some_and(|p| p != before.get(k).unwrap_or(&Value::Null));
     if changed("branch") {
@@ -2138,6 +2185,14 @@ fn chooses_production_code(put: &Value, before: &Value) -> Option<&'static str> 
         let page = |v: Option<&Value>, k: &str| v.and_then(|v| v.get(k)).filter(|h| !h.is_null()).cloned();
         if ["error", "maintenance"].iter().any(|k| page(Some(p), k).is_some_and(|h| page(before.get("pages"), k) != Some(h))) {
             return Some("changing production's own pages");
+        }
+    }
+    // Its runtime config is what it reads without a deploy (review 33, finding 4): a key added or
+    // changed steers it as a variable does. Removing one isn't asked.
+    if let Some(Value::Object(new)) = put.get("config") {
+        let old = before.get("config").and_then(Value::as_object);
+        if new.iter().any(|(k, v)| old.and_then(|o| o.get(k)) != Some(v)) {
+            return Some("changing production's runtime config");
         }
     }
     let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
@@ -3207,6 +3262,17 @@ async fn delete_private_network(State(apps): S, Path((id, env)): Path<(String, S
 /// `crate::data_copy`.
 async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let body = body(&b)?;
+    // Into production's database (review 33, finding 2): the source's dump runs as its owner, so
+    // it asks what changing production's code asks, and never takes a preview's or an untrusted
+    // environment's reference. Production's own source is as before.
+    if env == crate::model::PRODUCTION {
+        check_production_code(&apps, &ext, &id, "copying another database into production's").await?;
+        if let Some(Ok(Some(r))) = body.get("from_secret_ref").and_then(Value::as_str).map(roll_secrets_ref::Reference::parse)
+            && r.env != crate::model::PRODUCTION
+        {
+            apps.check_copy_source(&id, &r.env).await?;
+        }
+    }
     // What it was asked for: names, never the URL they hold.
     let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link"), "follow": body.get("follow").and_then(Value::as_bool).unwrap_or(false), "publication": body.get("publication") });
     let change = apps.start_data_copy(&id, &env, body, asker(&ext), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]);
@@ -3223,6 +3289,9 @@ async fn data_copy_status(State(apps): S, Path((id, env, copy)): Path<(String, S
 /// `POST …/data/copy/{copy}/cutover`: the environment moved onto the database the copy followed
 /// into, each step's outcome answered.
 async fn data_copy_cutover(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    if env == crate::model::PRODUCTION {
+        check_production_code(&apps, &ext, &id, "moving production onto another database").await?;
+    }
     let out = apps.cut_over(&id, &env, &copy, body(&b)?, actor(&ext)).await?;
     apps.audit("data.copy_cutover", &id, &env, actor(&ext), json!({ "job": copy, "ok": out["ok"], "steps": out["steps"].as_array().map(|s| s.iter().map(|s| json!({ "step": s["step"], "ok": s["ok"] })).collect::<Vec<_>>()) })).await;
     ok(out)

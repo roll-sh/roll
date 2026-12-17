@@ -168,9 +168,9 @@ impl Apps {
     /// dropped connection doesn't cancel it.
     pub async fn rotate_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<Rotation> {
         let (this, service, kind, r) = (self.clone(), service.to_string(), kind.to_string(), r#ref.to_string());
-        let (operator, user, grant) = (who.operator, who.user.cloned(), who.grant.cloned());
+        let (operator, user, grant, mcp) = (who.operator, who.user.cloned(), who.grant.cloned(), who.mcp);
         tokio::spawn(async move {
-            let who = crate::integrations::Asker { operator, user: user.as_ref(), grant: grant.as_ref() };
+            let who = crate::integrations::Asker { operator, user: user.as_ref(), grant: grant.as_ref(), mcp };
             this.rotate(&service, &kind, &r, body, who, actor).await
         })
         .await

@@ -1057,7 +1057,7 @@ impl Caller {
     }
 
     /// This caller as a tool call through roll's MCP server made it ([`ThroughMcp`]).
-    pub(crate) fn through_mcp(mut self) -> Caller {
+    pub fn through_mcp(mut self) -> Caller {
         self.mcp = true;
         self
     }
