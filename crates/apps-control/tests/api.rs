@@ -11005,6 +11005,14 @@ async fn a_link_to_a_template_database_reads_its_credentials_after_they_move() {
     assert_eq!(st, StatusCode::CREATED, "{db}");
     let id = db["id"].as_str().unwrap().to_string();
     settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    // Its reader's password is made once it's live: a change of its variables, which would let a
+    // refused move ask again, so it's waited for first.
+    for _ in 0..200 {
+        if w.apps.store.variables(&id, "production").unwrap().get("MYSQL_READ_PASSWORD").is_some_and(|p| !p.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let base = format!("/v1/apps/services/{id}/environments/production");
     let redeploy = |base: String, sid: String| {
         let w = &w;
