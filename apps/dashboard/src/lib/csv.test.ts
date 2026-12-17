@@ -17,3 +17,8 @@ it("reads CSV and TSV as rows, quoting as RFC 4180 has it, bounded", () => {
   // A quote that never closes: not a table (read as text).
   expect(parseTable('a,"b\n1,2\n', "q.csv")).toBeNull();
 });
+
+it("reads a semicolon CSV (a spreadsheet's, where a comma is the decimal point) as its columns", () => {
+  expect(parseTable("name;price\nTea;2,50\n", "prices.csv")?.rows).toEqual([["name", "price"], ["Tea", "2,50"]]);
+  expect(parseTable('a,b;c\n"x;y",z\n', "mixed.csv")?.rows).toEqual([["a", "b;c"], ["x;y", "z"]]);
+});

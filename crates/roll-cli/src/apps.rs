@@ -4491,6 +4491,36 @@ pub enum DataCmd {
         #[arg(long)]
         csv: bool,
     },
+    /// One table of a MySQL or MongoDB template service, or of a roll Postgres it links (`--pg`),
+    /// a page at a time (the Data tab's table browser): sorted, filtered, 100 rows a page. roll
+    /// builds the read from these (names quoted, values never SQL text); it prints as `query` does.
+    Browse {
+        /// The table (MongoDB's collection).
+        table: String,
+        /// A roll Postgres the service links (its ref, `roll apps links`) instead of its template
+        /// database, read as you.
+        #[arg(long, value_name = "REF")]
+        pg: Option<String>,
+        /// The table's database (a template's; the app's by default), or with --pg its schema
+        /// (public by default).
+        #[arg(long, value_name = "NAME")]
+        db: Option<String>,
+        /// Sort by a column, `col` or `col:desc`; again for a second and third.
+        #[arg(long, value_name = "COL[:desc]")]
+        sort: Vec<String>,
+        /// Keep the rows where `col OP value` (OP one of = != < > contains), `col is null` or `col
+        /// is not null`; again for more, every one must match (at most 10).
+        #[arg(long = "where", value_name = "COL OP VALUE")]
+        filters: Vec<String>,
+        /// The page, 100 rows each.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=10_001))]
+        page: u64,
+        #[command(flatten)]
+        target: Target,
+        /// The view as CSV from its first row (up to 50,000 rows), not one page.
+        #[arg(long)]
+        csv: bool,
+    },
     /// A template service's saved queries (the Data tab's), or a linked Postgres' (`--pg`): id,
     /// name, version and text, tab-separated; or one's earlier versions.
     Saved {
@@ -4664,6 +4694,57 @@ async fn saved_versions(api: &Api, cmd: SavedCmd, json_out: bool) -> anyhow::Res
     Ok(())
 }
 
+/// A Data tab answer: as JSON, or its columns and rows a line each, tab-separated (NULL for a null),
+/// and what was cut on stderr.
+fn print_rows(a: &Value, json_out: bool) -> anyhow::Result<()> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(a)?);
+        return Ok(());
+    }
+    // One row a line: a tab, a line break or a backslash in a value escaped, as mysql's batch output does.
+    let field = |v: &Value| match v {
+        Value::Null => "NULL".to_string(),
+        Value::String(x) => x.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n"),
+        v => v.to_string(),
+    };
+    let line = |r: &Value| r.as_array().into_iter().flatten().map(field).collect::<Vec<_>>().join("\t");
+    println!("{}", line(&a["columns"]));
+    for r in a["rows"].as_array().into_iter().flatten() {
+        println!("{}", line(r));
+    }
+    match a["cut"].as_str() {
+        Some("rows") => eprintln!("(the first {}: there are more)", a["limit"]),
+        Some("bytes") => eprintln!("(up to 1 MiB of output: there are more)"),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `--sort col` or `col:desc` (`:asc` too) as a browse's sort.
+fn sort_arg(s: &str) -> Value {
+    match s.rsplit_once(':') {
+        Some((c, d)) if d.eq_ignore_ascii_case("desc") => json!({ "column": c, "desc": true }),
+        Some((c, a)) if a.eq_ignore_ascii_case("asc") => json!({ "column": c }),
+        _ => json!({ "column": s }),
+    }
+}
+
+/// `--where 'col OP value'` (OP `=`, `!=`, `<>`, `<`, `>` or `contains`), `col is null` or `col is
+/// not null` as a browse's filter: the leftmost operator splits it, the value is the rest after one space.
+fn where_arg(w: &str) -> anyhow::Result<Value> {
+    let lower = w.to_ascii_lowercase();
+    for (end, op) in [(" is not null", "not_null"), (" is null", "is_null")] {
+        if lower.trim_end().ends_with(end) {
+            return Ok(json!({ "column": w.trim_end()[..w.trim_end().len() - end.len()].trim(), "op": op }));
+        }
+    }
+    let ops = [("!=", "ne"), ("<>", "ne"), ("=", "eq"), ("<", "lt"), (">", "gt"), (" contains ", "contains")];
+    let found = ops.iter().filter_map(|(t, op)| lower.find(t).map(|i| (i, t.len(), *op))).min_by_key(|(i, len, _)| (*i, std::cmp::Reverse(*len)));
+    let Some((i, len, op)) = found else { anyhow::bail!("--where {w:?}: write it `col OP value` (OP = != < > contains), `col is null` or `col is not null`") };
+    let value = &w[i + len..];
+    Ok(json!({ "column": w[..i].trim(), "op": op, "value": value.strip_prefix(' ').unwrap_or(value) }))
+}
+
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
     let cmd = match cmd {
         DataCmd::Tables { target, pg } => {
@@ -4773,28 +4854,33 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             }
             let limit = limit.unwrap_or(100);
             body["limit"] = json!(limit);
+            return print_rows(&api.post(&path, body).await?, json_out);
+        }
+        DataCmd::Browse { table, pg, db, sort, filters, page, target, csv } => {
+            let svc = service(api, &target).await?;
+            let path = format!("{}/template/query", env_path(&svc, &target.env));
+            let mut browse = json!({ "table": table, "sort": sort.iter().map(|s| sort_arg(s)).collect::<Vec<_>>(), "filters": filters.iter().map(|w| where_arg(w)).collect::<anyhow::Result<Vec<_>>>()? });
+            if let Some(d) = db {
+                browse[if pg.is_some() { "schema" } else { "database" }] = json!(d);
+            }
+            let mut body = json!({ "browse": browse });
+            if let Some(r) = &pg {
+                body["source"] = json!(format!("pg:{r}"));
+            }
+            if csv {
+                body["format"] = json!("csv");
+                return csv_download(api.open_post_stream(&path, &body).await?).await;
+            }
+            body["browse"]["offset"] = json!((page - 1) * 100);
+            body["limit"] = json!(100);
             let a = api.post(&path, body).await?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&a)?);
-                return Ok(());
+            if !json_out {
+                let n = a["rows"].as_array().map_or(0, Vec::len) as u64;
+                if n > 0 {
+                    eprintln!("(rows {}–{})", (page - 1) * 100 + 1, (page - 1) * 100 + n);
+                }
             }
-            // One row a line: a tab, a line break or a backslash in a value escaped, as mysql's batch output does.
-            let field = |v: &Value| match v {
-                Value::Null => "NULL".to_string(),
-                Value::String(x) => x.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n"),
-                v => v.to_string(),
-            };
-            let line = |r: &Value| r.as_array().into_iter().flatten().map(field).collect::<Vec<_>>().join("\t");
-            println!("{}", line(&a["columns"]));
-            for r in a["rows"].as_array().into_iter().flatten() {
-                println!("{}", line(r));
-            }
-            match a["cut"].as_str() {
-                Some("rows") => eprintln!("(the first {}: there are more)", a["limit"]),
-                Some("bytes") => eprintln!("(up to 1 MiB of output: there are more)"),
-                _ => {}
-            }
-            return Ok(());
+            return print_rows(&a, json_out);
         }
         DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow, publication, status, cutover, timeout, cancel, forget } => (target, from_var, from_url, from_secret, into_existing, link, follow, publication, status, cutover, timeout, cancel, forget),
     };
@@ -8251,6 +8337,18 @@ fn metric_alert(rule: &str) -> anyhow::Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_browse_reads_its_sorts_and_filters_as_written() {
+        use serde_json::json;
+        assert_eq!(super::where_arg("plan = pro").unwrap(), json!({ "column": "plan", "op": "eq", "value": "pro" }));
+        assert_eq!(super::where_arg("note contains a=b ").unwrap(), json!({ "column": "note", "op": "contains", "value": "a=b " }));
+        assert_eq!(super::where_arg("age<>3").unwrap(), json!({ "column": "age", "op": "ne", "value": "3" }));
+        assert_eq!(super::where_arg("deleted_at IS NOT NULL").unwrap(), json!({ "column": "deleted_at", "op": "not_null" }));
+        assert!(super::where_arg("plan pro").is_err());
+        assert_eq!(super::sort_arg("at:desc"), json!({ "column": "at", "desc": true }));
+        assert_eq!(super::sort_arg("a:b"), json!({ "column": "a:b" }));
+    }
+
     #[test]
     fn a_url_with_a_password_is_sealed_whatever_its_name() {
         assert!(super::url_with_password("mongodb://app:s3cret@db.example:27017/app"));

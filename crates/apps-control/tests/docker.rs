@@ -1131,6 +1131,13 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
             // A line break before a digit stays one (review 25, finding 4: `\012` then `4` was `T`).
             let (st, q) = data("query", Some(json!({ "query": "SELECT v FROM t WHERE v IN (1,\n42)" }))).await;
             assert_eq!((st, &q["rows"]), (StatusCode::OK, &json!([["42"]])), "{q}");
+            // The table browser's read (README, "Data tab"): an integer compared with a hex
+            // literal, a `contains` with LIKE's own characters, a hostile value that matches nothing.
+            let browse = |filters: Value| json!({ "browse": { "table": "t", "sort": [{ "column": "v", "desc": true }], "filters": filters } });
+            let (st, q) = data("query", Some(browse(json!([{ "column": "v", "op": "gt", "value": "41" }, { "column": "v", "op": "contains", "value": "4" }])))).await;
+            assert_eq!((st, &q["rows"][0][0]), (StatusCode::OK, &json!("42")), "{q}");
+            let (st, q) = data("query", Some(browse(json!([{ "column": "v", "op": "contains", "value": "%_!\\' OR 1=1 -- `" }])))).await;
+            assert_eq!((st, &q["rows"]), (StatusCode::OK, &json!([])), "{q}");
             // Review 25, finding 1: the client read `--\x01` as no comment and ran the rest as root.
             // Refused, as a plain write is; and roll_read's own grants refuse a write that gets past
             // every check, with the table as it was.
@@ -1171,6 +1178,12 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
             // A collection's fields: its documents' keys, read by the server alone.
             let (st, c) = data("tables/t/columns", None).await;
             assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["_id", "v"])), "{c}");
+            // The table browser's find (README, "Data tab"): a number typed as text matches, the
+            // sort a list in its order, a regex's characters escaped.
+            let (st, q) = data("query", Some(json!({ "browse": { "table": "t", "sort": [{ "column": "v", "desc": true }, { "column": "_id" }], "filters": [{ "column": "v", "op": "eq", "value": "42" }] } }))).await;
+            assert_eq!((st, &q["columns"], &q["rows"][0][1]), (StatusCode::OK, &json!(["_id", "v"]), &json!(42)), "{q}");
+            let (st, q) = data("query", Some(json!({ "browse": { "table": "t", "filters": [{ "column": "_id", "op": "contains", "value": ".*" }] } }))).await;
+            assert_eq!((st, &q["rows"]), (StatusCode::OK, &json!([])), "{q}");
         }
         _ => assert_eq!(data("query", Some(json!({ "query": "x" }))).await.0, StatusCode::BAD_REQUEST),
     }

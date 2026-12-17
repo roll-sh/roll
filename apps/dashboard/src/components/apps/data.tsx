@@ -5,23 +5,16 @@ import { api as pgApi, type Branch, type Project } from "@/lib/roll-api";
 import { Link } from "../link";
 import { btn, CopyButton, input, LoadError, Panel, panel, primary, useCopy } from "../ui";
 import { SkeletonLines } from "../loading";
+import type { TableView } from "@/lib/apps-browse";
 import { QueryBox } from "./query-box";
 import { clock, message, SureButton, until } from "./shared";
+import { cell, TableBrowser } from "./table-browser";
 
-/** The rows a table opens with. */
-const FIRST = 100;
 /** The most a query from the box answers (the route's cap). */
 const MOST = 500;
 
-const quoted = (name: string) => "`" + name.replaceAll("`", "``") + "`";
-const pgQuoted = (name: string) => '"' + name.replaceAll('"', '""') + '"';
-
-/** What opening `t` runs: its first rows. */
-export function firstRows(template: ServiceTemplate | "postgres", t: TemplateTable): string {
-  if (template === "mysql") return `SELECT * FROM ${quoted(t.database)}.${quoted(t.name)} LIMIT ${FIRST}`;
-  if (template === "postgres") return `SELECT * FROM ${pgQuoted(t.database)}.${pgQuoted(t.name)} LIMIT ${FIRST}`;
-  return JSON.stringify({ find: t.name, database: t.database, limit: FIRST });
-}
+/** A table opened in the browser on its first page. */
+const opened = (t: TemplateTable, pg?: string): TableView => ({ ...(pg ? { pg } : {}), db: t.database, table: t.name, sort: [], filters: [], page: 1 });
 
 /** Where a read runs: the template database (none) or a roll Postgres the service links (`pg:<ref>`). */
 export type QuerySource = `pg:${string}` | undefined;
@@ -32,11 +25,6 @@ export function askFor(query: string, saved: SavedQuery | null | undefined, sour
   return source ? { ...ask, source } : ask;
 }
 
-/** A value as the table shows it: MySQL's strings as they are, MongoDB's others as JSON; null is null. */
-export function cell(v: unknown): string | null {
-  if (v === null || v === undefined) return null;
-  return typeof v === "string" ? v : JSON.stringify(v);
-}
 
 /** A roll Postgres the service links: its project (the link's ref), and the environment's own branch of it when it has data of its own. */
 export interface LinkedPg {
@@ -46,16 +34,25 @@ export interface LinkedPg {
 
 /**
  * The Data tab (docs/apps/README.md, "Data tab"): each roll Postgres the service links, with a way
- * to its console and a read-only query, then a template database's own rows.
+ * to its console and a read-only query, then a template database's own rows. The table open in
+ * its browser is `view` at first (the URL's) and goes to `onView` (back to the URL) as it changes.
  */
-export function DataTab({ service, env, template, postgres = [] }: { service: string; env: string; template?: ServiceTemplate; postgres?: readonly LinkedPg[] }) {
+export function DataTab({ service, env, template, postgres = [], view: initial = null, onView }: { service: string; env: string; template?: ServiceTemplate; postgres?: readonly LinkedPg[]; view?: TableView | null; onView?: (v: TableView | null) => void }) {
+  const [view, setView] = useState<TableView | null>(initial);
+  const change = (v: TableView | null) => {
+    setView(v);
+    onView?.(v);
+  };
   return (
     <div className="space-y-4">
-      {postgres.length > 0 && <LinkedPostgres service={service} env={env} links={postgres} />}
-      {template && <TemplateData service={service} env={env} template={template} />}
+      {postgres.length > 0 && <LinkedPostgres service={service} env={env} links={postgres} view={view} onView={change} />}
+      {template && <TemplateData service={service} env={env} template={template} view={view && !view.pg ? view : null} onView={change} />}
     </div>
   );
 }
+
+/** What a box shows under it: the table open in the browser, else the box's own answer. */
+type Browsing = { view: TableView | null; onView: (v: TableView | null) => void };
 
 /** The branch a link reaches in this environment: its own (`data: "branch"`), else the main one. */
 export function reachedBranch(project: Project, link: LinkedPg): Branch | null {
@@ -69,26 +66,26 @@ export function reachedBranch(project: Project, link: LinkedPg): Branch | null {
  * roll apps runs through roll postgres' own query route with `read_only` (a role that can only
  * read, at `read` on the endpoint), as the viewer. A database the viewer can't read keeps only its link out.
  */
-function LinkedPostgres({ service, env, links }: { service: string; env: string; links: readonly LinkedPg[] }) {
+function LinkedPostgres({ service, env, links, view, onView }: { service: string; env: string; links: readonly LinkedPg[] } & Browsing) {
   return (
     <Panel title="Postgres" aside={<span className="text-[12px] text-muted">Linked roll Postgres: its rows are in its console</span>}>
       <ul className="divide-y divide-line">
         {links.map((l) => (
-          <PgRow key={l.ref} service={service} env={env} link={l} />
+          <PgRow key={l.ref} service={service} env={env} link={l} view={view?.pg === l.ref ? view : null} onView={onView} />
         ))}
       </ul>
     </Panel>
   );
 }
 
-function PgRow({ service, env, link }: { service: string; env: string; link: LinkedPg }) {
+function PgRow({ service, env, link, view, onView }: { service: string; env: string; link: LinkedPg } & Browsing) {
   const [project, setProject] = useState<Project | null | "unread">(null);
-  const [open, setOpen] = useState(false);
+  // Open at once when the URL holds one of its tables.
+  const [open, setOpen] = useState(!!view);
   const source: QuerySource = `pg:${link.ref}`;
-  const q = useQueries(service, env, source, open);
+  const q = useQueries(service, env, source, open, () => onView(null));
   const [tables, setTables] = useState<{ list: TemplateTable[]; cut: boolean } | null>(null);
   const [tablesFailed, setTablesFailed] = useState<string | null>(null);
-  const [opened, setOpened] = useState<{ key: string; text: string } | null>(null);
   useEffect(() => {
     pgApi.project(link.ref).then(setProject, () => setProject("unread"));
   }, [link.ref]);
@@ -103,13 +100,7 @@ function PgRow({ service, env, link }: { service: string; env: string; link: Lin
       (e: unknown) => setTablesFailed(message(e)),
     );
   }, [open, service, env, source, tables]);
-  const openTable = (t: TemplateTable) => {
-    const text = firstRows("postgres", t);
-    setOpened({ key: `${t.database}/${t.name}`, text });
-    q.setCurrent(null);
-    q.setQuery(text);
-    void q.run(askFor(text, null, source), FIRST);
-  };
+
   const p = project && project !== "unread" ? project : null;
   const branch = p ? reachedBranch(p, link) : null;
   const href = `/dashboard/databases?project=${encodeURIComponent(link.ref)}${branch ? `&branch=${encodeURIComponent(branch.id)}` : ""}`;
@@ -145,7 +136,7 @@ function PgRow({ service, env, link }: { service: string; env: string; link: Lin
             {tablesFailed && !tables ? (
               <p className="px-5 py-2 text-[12px] text-danger">{tablesFailed}</p>
             ) : (
-              <TableList tables={tables} isOpen={(key) => opened?.key === key && opened.text === q.query} onOpen={openTable} qualify={(t) => t.database !== "public"} reading="Reading its tables…" />
+              <TableList tables={tables} isOpen={(key) => !!view && `${view.db}/${view.table}` === key} onOpen={(t) => onView(opened(t, link.ref))} qualify={(t) => t.database !== "public"} reading="Reading its tables…" />
             )}
             <SavedList q={q} service={service} env={env} source={source} />
             <RecentList q={q} service={service} env={env} source={source} />
@@ -170,10 +161,16 @@ function PgRow({ service, env, link }: { service: string; env: string; link: Lin
                 placeholder="SELECT * FROM users LIMIT 10"
                 label={`Query ${p?.name ?? link.ref}`}
               />
-              <QueryActions q={q} hint="As a role that can only read: Postgres refuses a write. It wakes the branch's compute if it's asleep." />
+              <QueryActions q={q} downloads={!view} hint="As a role that can only read: Postgres refuses a write. It wakes the branch's compute if it's asleep." />
             </form>
-            {q.error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{q.error}</p>}
-            {q.answer && <Rows answer={q.answer} />}
+            {view ? (
+              <TableBrowser service={service} env={env} source={source} view={view} onView={onView} />
+            ) : (
+              <>
+                {q.error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{q.error}</p>}
+                {q.answer && <Rows answer={q.answer} />}
+              </>
+            )}
           </div>
         </div>
       )}
@@ -184,9 +181,10 @@ function PgRow({ service, env, link }: { service: string; env: string; link: Lin
 /**
  * The query box's state, shared by a template's and a linked Postgres' (`source`): its text, the
  * answer, the saved queries there and the one the box was loaded from, the viewer's own recent
- * runs, and what each button does. Saved and recent are read once `enabled`.
+ * runs, and what each button does. Saved and recent are read once `enabled`. A run shows its answer
+ * in place of a table's browser (`leave`).
  */
-function useQueries(service: string, env: string, source: QuerySource, enabled: boolean) {
+function useQueries(service: string, env: string, source: QuerySource, enabled: boolean, leave: () => void) {
   const [query, setQuery] = useState("");
   const [answer, setAnswer] = useState<TemplateQuery | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -253,6 +251,7 @@ function useQueries(service: string, env: string, source: QuerySource, enabled: 
       setTimeout(() => URL.revokeObjectURL(url), 0);
     });
   const run = async (ask: QueryAsk, limit: number) => {
+    leave();
     const n = ++last.current;
     setRunning(true);
     setError(null);
@@ -372,8 +371,8 @@ function RecentList({ q, service, env, source }: { q: Queries; service: string; 
   );
 }
 
-/** Under a box: what it runs as (`hint`), naming it to save, Update or Save as… once edited, the downloads, and Run. */
-function QueryActions({ q, hint }: { q: Queries; hint: string }) {
+/** Under a box: what it runs as (`hint`), naming it to save, Update or Save as… once edited, the downloads (not while a table's browser shows: it has its own), and Run. */
+function QueryActions({ q, hint, downloads = true }: { q: Queries; hint: string; downloads?: boolean }) {
   return (
     <div className="mt-2 flex flex-wrap items-center gap-2">
       <span className="mr-auto text-[12px] text-subtle">{hint}</span>
@@ -410,7 +409,7 @@ function QueryActions({ q, hint }: { q: Queries; hint: string }) {
           </button>
         </>
       )}
-      {(["csv", "json"] as const).map((f) => (
+      {downloads && (["csv", "json"] as const).map((f) => (
         <button key={f} type="button" className={btn} disabled={!q.query.trim()} onClick={() => void q.download(f)} aria-label={`Download as ${f.toUpperCase()}`}>
           <Download className="size-3.5" strokeWidth={1.5} /> {f.toUpperCase()}
         </button>
@@ -428,13 +427,11 @@ function QueryActions({ q, hint }: { q: Queries; hint: string }) {
  * lists its queues. Every read runs in the live instance, woken for it as a shell's is, and says so.
  * "Recent" is the viewer's own last runs there (none for a token of no one's).
  */
-function TemplateData({ service, env, template }: { service: string; env: string; template: ServiceTemplate }) {
+function TemplateData({ service, env, template, view, onView }: { service: string; env: string; template: ServiceTemplate } & Browsing) {
   const [tables, setTables] = useState<{ list: TemplateTable[]; cut: boolean } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
-  // The table opened, while the box still holds what opening it put there.
-  const [opened, setOpened] = useState<{ key: string; text: string } | null>(null);
-  const q = useQueries(service, env, undefined, template !== "rabbitmq");
-  const isOpen = (key: string) => opened?.key === key && opened.text === q.query;
+  const q = useQueries(service, env, undefined, template !== "rabbitmq", () => onView(null));
+  const isOpen = (key: string) => !!view && `${view.db}/${view.table}` === key;
   const readTables = () =>
     appsApi.templateTables(service, env).then(
       (t) => {
@@ -446,12 +443,8 @@ function TemplateData({ service, env, template }: { service: string; env: string
   useEffect(() => {
     void readTables();
   }, [service, env]);
-  const open = (t: TemplateTable) => {
-    const text = firstRows(template, t);
-    setOpened({ key: `${t.database}/${t.name}`, text });
-    q.setCurrent(null);
-    q.setQuery(text);
-    void q.run({ query: text }, FIRST);
+  const runBox = () => {
+    if (q.query.trim()) void q.run(askFor(q.query, q.chosen), MOST);
   };
   const several = new Set(tables?.list.map((t) => t.database)).size > 1;
   const what = template === "mysql" ? "Tables" : template === "mongodb" ? "Collections" : "Queues";
@@ -481,7 +474,7 @@ function TemplateData({ service, env, template }: { service: string; env: string
   return (
     <div className="grid gap-4 lg:grid-cols-[15rem_minmax(0,1fr)]">
       <Panel title={what}>
-        <TableList tables={tables} isOpen={isOpen} onOpen={open} qualify={() => several} reading={`Reading its ${what.toLowerCase()}, waking it if it's asleep…`} />
+        <TableList tables={tables} isOpen={isOpen} onOpen={(t) => onView(opened(t))} qualify={() => several} reading={`Reading its ${what.toLowerCase()}, waking it if it's asleep…`} />
         <SavedList q={q} service={service} env={env} source={undefined} />
         <RecentList q={q} service={service} env={env} source={undefined} />
       </Panel>
@@ -490,7 +483,7 @@ function TemplateData({ service, env, template }: { service: string; env: string
           className={`${panel} p-3`}
           onSubmit={(e) => {
             e.preventDefault();
-            if (q.query.trim()) void q.run(askFor(q.query, q.chosen), MOST);
+            runBox();
           }}
         >
           <QueryBox
@@ -500,13 +493,19 @@ function TemplateData({ service, env, template }: { service: string; env: string
             tables={tables?.list ?? []}
             value={q.query}
             onChange={q.setQuery}
-            onRun={() => void q.run(askFor(q.query, q.chosen), MOST)}
+            onRun={runBox}
             placeholder={template === "mysql" ? "SELECT * FROM users WHERE id = 1" : '{"find": "users", "filter": {"active": true}}'}
           />
-          <QueryActions q={q} hint={`${template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance (woken if it's asleep, as opening this tab wakes it); at most ${MOST} rows here, 50,000 in a download.`} />
+          <QueryActions q={q} downloads={!view} hint={`${template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance (woken if it's asleep, as opening this tab wakes it); at most ${MOST} rows here, 50,000 in a download.`} />
         </form>
-        {q.error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{q.error}</p>}
-        {q.answer && <Rows answer={q.answer} />}
+        {view ? (
+          <TableBrowser service={service} env={env} view={view} onView={onView} />
+        ) : (
+          <>
+            {q.error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{q.error}</p>}
+            {q.answer && <Rows answer={q.answer} />}
+          </>
+        )}
       </div>
     </div>
   );

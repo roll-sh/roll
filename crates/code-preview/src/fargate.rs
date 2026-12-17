@@ -58,9 +58,30 @@
 //!   and this node signs no URL and sends no line for one.
 //!
 //! The template says its `fetch` image knows how ([`FETCH_CACHES_LABEL`]), as it does of builds.
+//!
+//! A preview's browser (docs/previews.md, "Checks on the fleet"; [`Isolation::browse`]) is a
+//! task of its own from the same copy of the preview template a build's is, with roll's browser
+//! image as `run`:
+//!
+//! - **Its input** (the pages to take, roll's driver, the run's way into the preview) is the
+//!   task's bundle: files of the working directory and the env, never in `RunTask`. The bundle's
+//!   presigned GET is in `RunTask` (`fetch`'s command), so the bundle is deleted as soon as
+//!   `fetch` has exited, while `run` goes on: as a preview's own task's is.
+//! - **Its results** come back as a build's files do. Its guard is `roll-fetch pack` on the
+//!   folder the driver writes ([`crate::isolation::BROWSE_OUT`]); once `run` has ended, this node
+//!   sends it a presigned PUT for a key of the run's own under the runs' prefix, reads what was
+//!   put there by the hostile tree's rules, within the run's bound, and deletes it.
+//! - **It reaches nothing of the preview's from here**: a task can't reach another task's
+//!   address, so the caller gives it the preview's public host and a way in through roll's proxy.
+//!
+//! Both ends say they can, as for builds: this node (`ROLL_CODE_FARGATE_BROWSER=1`) and the
+//! preview template ([`FETCH_BROWSER_LABEL`]). Until this node has read the template once its
+//! answer is [`Browser::Unknown`], never "no": a node that said "no" at its start would let go
+//! of every rule a browser keeps (a required visual review) until something read the template.
+//! The read is tried again, with backoff, until it's in ([`Fargate::read_template`]).
 
 use crate::docker::Tail;
-use crate::isolation::{BuildRef, CACHE_DIR, CACHE_ENV, Cache, Can, Couldnt, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind, Unkeepable};
+use crate::isolation::{BROWSE_OUT, Browse, Browsed, Browser, BuildRef, CACHE_DIR, CACHE_ENV, Cache, Can, Couldnt, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind, Unkeepable};
 use code_control::About;
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
@@ -101,6 +122,19 @@ pub const FETCH_BUILDS_LABEL: &str = "sh.roll.fetch.builds";
 /// The same for a repo's package cache (`"1"`): its `fetch` image knows a bundle's `cache` entry
 /// and `--cache`, and its `pack` the handoff's second line.
 pub const FETCH_CACHES_LABEL: &str = "sh.roll.fetch.caches";
+/// The label that says the template's tasks can run roll's browser (`"1"`): its `fetch` image
+/// hands a run's files back (`roll-fetch pack`), and its tasks can pull the browser's image.
+/// rolld sees neither from a node, so the stack says so, beside the image.
+pub const FETCH_BROWSER_LABEL: &str = "sh.roll.fetch.browser";
+/// The group a browser's task runs in (a preview's is `roll-preview`).
+pub const BROWSER_GROUP: &str = "roll-browser";
+/// How long a browser's task may take to start (its image pulled, its bundle in) before its
+/// process's own time begins.
+pub const BROWSER_START: Duration = Duration::from_secs(300);
+/// The most entries a browser's results may hold (its driver writes about thirty files).
+pub const BROWSER_MAX_ENTRIES: u64 = 64;
+/// The longest wait between two tries at reading the preview template.
+const TEMPLATE_RETRY_MOST: Duration = Duration::from_secs(60);
 /// Where a build's `guard` packs the cache before it uploads it, and where `fetch` notes what
 /// the cache started with: on the `roll` volume, which `run` only reads.
 pub const CACHE_STAGE_PATH: &str = "/roll/cache.tgz";
@@ -175,6 +209,10 @@ pub struct FargateConfig {
     /// The most a repo's package cache may hold, unpacked: a build that leaves more saves none,
     /// and is kept all the same. 0: no cache is restored or saved.
     pub cache_max_bytes: u64,
+    /// Whether this node runs a preview's browser as a task of its own ([`Isolation::browse`];
+    /// `ROLL_CODE_FARGATE_BROWSER=1`). The preview template has to say its tasks can too
+    /// ([`FETCH_BROWSER_LABEL`]): a browser runs only when both do.
+    pub browser: bool,
 }
 
 /// What `ROLL_PREVIEWS_BUILD_MAX_GB` is without one, and at most: a task's 20 GiB of storage
@@ -193,7 +231,8 @@ impl FargateConfig {
     /// `_SANDBOX_TASK`, `_PUBLIC_IP` (`1`), `_SPOT` (`1`), `_PREVIEW_PORT` (9970), `_BUCKET`
     /// (default `ROLL_S3_BUCKET`), `_PREFIX` (`code/runs/`), `_BUILDS` (`1`: keep previews' builds),
     /// `_BUILDS_PREFIX` (`code/builds/`), `ROLL_PREVIEWS_BUILD_MAX_GB` (4, at most 6),
-    /// `ROLL_PREVIEWS_CACHE_MAX_GB` (2, at most 4; 0: no package cache) and `AWS_REGION`.
+    /// `ROLL_PREVIEWS_CACHE_MAX_GB` (2, at most 4; 0: no package cache), `_BROWSER` (`1`: a
+    /// preview's browser as a task of its own) and `AWS_REGION`.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>, scratch: PathBuf) -> anyhow::Result<Option<FargateConfig>> {
         match get("ROLL_CODE_RUNNER").as_deref().map(str::trim) {
             None | Some("") | Some("docker") => return Ok(None),
@@ -252,6 +291,7 @@ impl FargateConfig {
             builds_prefix,
             build_max_bytes: build_max_gb << 30,
             cache_max_bytes: cache_max_gb << 30,
+            browser: flag("ROLL_CODE_FARGATE_BROWSER"),
         }))
     }
 }
@@ -332,6 +372,8 @@ struct Started {
     build: Option<(String, Option<i32>)>,
     /// The repo whose package cache its guard saves once the build is kept ([`Prepared::cache`]).
     cache: Option<String>,
+    /// A browser's task: where its results are put, which goes with its bundle.
+    out: Option<ObjPath>,
 }
 
 /// Which copy of a template a job runs from.
@@ -342,6 +384,8 @@ enum Variant {
     /// A preview's `build`: `run` isn't essential and `guard` mounts what `fetch` does (the
     /// working directory read only), so the guard can pack what the build left. A volume more
     /// is the repo's package cache, there for `fetch` to fill, `run` to use and `guard` to pack.
+    /// A preview's browser runs from the same copy (with roll's browser image): its guard packs
+    /// what the driver left, and it's told of no cache.
     Build,
 }
 
@@ -396,6 +440,10 @@ pub struct Fargate {
     template_builds: std::sync::atomic::AtomicBool,
     /// And whether it says it restores and saves a repo's package cache.
     template_caches: std::sync::atomic::AtomicBool,
+    /// And whether it says its tasks can run roll's browser.
+    template_browser: std::sync::atomic::AtomicBool,
+    /// Whether the preview template has been read at all: until then what it says isn't known.
+    template_read: std::sync::atomic::AtomicBool,
 }
 
 /// A connection to a build's guard, a line at a time.
@@ -489,15 +537,46 @@ impl Fargate {
             started: Mutex::default(),
             template_builds: Default::default(),
             template_caches: Default::default(),
+            template_browser: Default::default(),
+            template_read: Default::default(),
         });
         // What the preview template says of its `fetch` image, before the first start asks. One
         // that can't be read yet keeps no build until it can (every later read says again).
-        if f.cfg.keeps_builds
+        if (f.cfg.keeps_builds || f.cfg.browser)
             && let Err(e) = f.template(&f.cfg.preview_task).await
         {
-            warn!(error = %format!("{e:#}"), "reading the preview template; builds aren't kept until it's read");
+            warn!(error = %format!("{e:#}"), "reading the preview template; builds aren't kept until it's read, and whether a browser runs isn't known");
+        }
+        // A node told to run a browser keeps the template's word known (a failed read is no
+        // answer, and nothing else reads it where no preview starts).
+        if f.cfg.browser {
+            tokio::spawn(Self::read_template(Arc::downgrade(&f)));
         }
         Ok(f)
+    }
+
+    /// Keep what the preview template says known to a node that's told to run a browser: read
+    /// it until it's read, waiting longer after each failure (from the poll's time to
+    /// [`TEMPLATE_RETRY_MOST`]), and then again whenever it's due ([`TEMPLATE_TTL`]), so a label
+    /// a stack update adds after this node read the template is seen without a preview having
+    /// to start here. A later read that fails leaves the last answer.
+    async fn read_template(this: std::sync::Weak<Fargate>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(poll) = this.upgrade().map(|f| f.cfg.poll) else { return };
+        let mut wait = poll;
+        loop {
+            let Some(f) = this.upgrade() else { return };
+            let read = f.template_read.load(Relaxed);
+            drop(f);
+            tokio::time::sleep(if read { TEMPLATE_TTL + poll } else { wait }).await;
+            let Some(f) = this.upgrade() else { return };
+            match f.template(&f.cfg.preview_task).await {
+                Ok(_) if !read => info!("read the preview template"),
+                Ok(_) => {}
+                Err(e) => warn!(error = %format!("{e:#}"), "reading the preview template again"),
+            }
+            wait = if f.template_read.load(Relaxed) { poll } else { (wait * 2).min(TEMPLATE_RETRY_MOST) };
+        }
     }
 
     async fn template(&self, family: &str) -> anyhow::Result<Arc<Template>> {
@@ -513,6 +592,8 @@ impl Fargate {
             let says = |label: &str| labels.and_then(|l| l.get(label)).is_some_and(|v| v == "1");
             self.template_builds.store(says(FETCH_BUILDS_LABEL), std::sync::atomic::Ordering::Relaxed);
             self.template_caches.store(says(FETCH_CACHES_LABEL), std::sync::atomic::Ordering::Relaxed);
+            self.template_browser.store(says(FETCH_BROWSER_LABEL), std::sync::atomic::Ordering::Relaxed);
+            self.template_read.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let t = Arc::new(Template { def, arn, fetched: Instant::now() });
         cache.insert(family.to_string(), t.clone());
@@ -896,7 +977,7 @@ impl Fargate {
         ];
         let group = format!("roll-{}", p.kind.as_str());
         let arn = self.launch(Launch { name, group: &group, task_def: &p.task_def, spot, cpu: p.cpu, memory: p.memory, disk_gib: None, containers }).await?;
-        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), cache: p.cache.clone() });
+        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), cache: p.cache.clone(), out: None });
         Ok(arn)
     }
 
@@ -1156,6 +1237,109 @@ impl Fargate {
     }
 }
 
+/// A file's name with nothing of a path in it.
+fn plain_name(n: &str) -> bool {
+    !n.is_empty() && n != "." && n != ".." && n.len() <= 200 && !n.contains(['/', '\\', '\0'])
+}
+
+impl Fargate {
+    /// A browser's task from its launch to its results: its process's exit code and the files it
+    /// left, read by the hostile tree's rules within `b.max_bytes`.
+    async fn browsed(&self, b: &Browse, template: &Arc<Template>, task_def: &str, bundle: &str, out: &ObjPath, (cpu, memory): (u32, u32)) -> anyhow::Result<(i32, Vec<(String, Vec<u8>)>)> {
+        let url = self.bundle_url(bundle).await?;
+        let workdir = Kind::Preview.workdir();
+        // Made for this one task, and worth nothing outside it.
+        let mut token = [0u8; 32];
+        roll_crypto::random(&mut token);
+        let token = hex::encode(token);
+        let within = b.timeout + BROWSER_START;
+        // The guard hands back only the folder the driver writes: never the run's input.
+        let guard: Vec<String> = [
+            "roll-fetch",
+            "pack",
+            "--listen",
+            &self.cfg.preview_port.to_string(),
+            "--token",
+            &token,
+            "--tree",
+            &format!("{workdir}/{BROWSE_OUT}"),
+            "--stage",
+            STAGE_PATH,
+            "--max-bytes",
+            &b.max_bytes.to_string(),
+            "--deadline",
+            // Past its run's time and this node's reading of it the task ends by itself.
+            &(within.as_secs() + 300).to_string(),
+        ]
+        .map(String::from)
+        .to_vec();
+        let containers = vec![
+            container_override(FETCH, Self::fetch_command(&url, workdir, None)),
+            container_override(GUARD, guard),
+            container_override(RUN, vec![RUN_SCRIPT.to_string(), b.run.clone()]),
+        ];
+        let arn = self.launch(Launch { name: &b.name, group: BROWSER_GROUP, task_def, spot: false, cpu, memory, disk_gib: None, containers }).await?;
+        if let Some(s) = self.started.lock().get_mut(&b.name) {
+            s.arn = arn.clone();
+        }
+        let began = Instant::now();
+        let late = || anyhow!("the browser's task didn't finish within {} s", within.as_secs());
+        // First its bundle in: the bundle holds the run's way in (and a sign-in), and the URL
+        // that opens it is in `RunTask`, so it goes the moment `fetch` has it, not when the
+        // run ends.
+        let fetched = |t: &Task| container(t, FETCH).is_some_and(|c| c.exit_code().is_some());
+        let t = tokio::time::timeout(within, self.wait(&arn, fetched)).await.map_err(|_| late())??;
+        self.delete_bundle(bundle).await;
+        if container(&t, FETCH).and_then(Container::exit_code) != Some(0) {
+            let log = self.log_lines(template, FETCH, &arn, 20).await.join("\n");
+            bail!("the browser's task stopped before it ran: {}{}", stopped_reason(&t), if log.is_empty() { String::new() } else { format!("\n\n{log}") });
+        }
+        // Then its run, to its exit code.
+        let ran = |t: &Task| container(t, RUN).is_some_and(|c| c.exit_code().is_some());
+        let t = tokio::time::timeout(within.saturating_sub(began.elapsed()), self.wait(&arn, ran)).await.map_err(|_| late())??;
+        let Some(code) = container(&t, RUN).and_then(Container::exit_code) else { bail!("the browser's task stopped before it ran: {}", stopped_reason(&t)) };
+        if t.last_status() == Some("STOPPED") {
+            bail!("the browser's task stopped before its results were read: {}", stopped_reason(&t));
+        }
+        let ip = t.containers().iter().flat_map(|c| c.network_interfaces()).find_map(|n| n.private_ipv4_address()).context("the browser's task has no private address")?;
+        let addr = SocketAddr::new(ip.parse::<IpAddr>().context("the browser's task address")?, self.cfg.preview_port);
+        let mut guard = self.reach_guard(addr).await?;
+        self.hand_over(&mut guard, &token, out).await.context("the browser's results")?;
+        // A page's code wrote them: no more than the run may hold is read (a gzip of that much,
+        // with its headers), and nothing is followed.
+        // The size is the answer's own, of the object whose bytes are read: not an earlier look's.
+        let most = b.max_bytes + b.max_bytes / 8 + (1 << 20);
+        let got = self.s3.get(out).await.context("the browser's results aren't in the bucket")?;
+        let size = got.meta.size;
+        if size > most {
+            bail!("the browser's results are {size} bytes, more than a run may hand back");
+        }
+        let packed = got.bytes().await.context("reading the browser's results")?;
+        let (dir, max) = (self.cfg.scratch.join(format!("{bundle}.out")), b.max_bytes);
+        let d = dir.clone();
+        let read = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+            std::fs::create_dir(&d)?;
+            // A driver's few files, never a tree: a page that wrote a million empty ones is
+            // refused at the sixty-fifth.
+            roll_fetch::unpack_files(&packed[..], &d, roll_fetch::Limits { max_entries: BROWSER_MAX_ENTRIES, ..roll_fetch::files_limits(max) })?;
+            let mut files = Vec::new();
+            for e in std::fs::read_dir(&d)? {
+                let e = e?;
+                // Only a regular file, never through a link.
+                let (Ok(meta), Some(name)) = (std::fs::symlink_metadata(e.path()), e.file_name().to_str().map(str::to_string)) else { continue };
+                if meta.is_file() {
+                    files.push((name, std::fs::read(e.path())?));
+                }
+            }
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(files)
+        })
+        .await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok((code, read??))
+    }
+}
+
 /// A job that asks for a network with no route out ([`Job::network`]) isn't run here: a task has
 /// the internet ([`Can::closed_egress`]), and running it open would be the rule ignored.
 fn closed_refused(job: &Job) -> anyhow::Result<()> {
@@ -1197,10 +1381,60 @@ impl Isolation for Fargate {
     /// A task is on the isolated subnets with the internet (docs/cloud/README.md, "Isolated
     /// work"): no network of a job's own, no browser beside it, no image built. A build's
     /// working directory's files are kept when this node and the template's `fetch` image both
-    /// can.
+    /// can; a browser runs as a task of its own when this node and the template both say so.
     fn can(&self) -> Can {
         let builds = if self.cfg.keeps_builds && self.template_builds.load(std::sync::atomic::Ordering::Relaxed) { Keeps::Tree } else { Keeps::Nothing };
-        Can { builds, ..Can::NOTHING }
+        use std::sync::atomic::Ordering::Relaxed;
+        // A node told to run one doesn't know whether it does until the template says: that's
+        // no answer, and never "no".
+        let browser = match (self.cfg.browser, self.template_read.load(Relaxed), self.template_browser.load(Relaxed)) {
+            (false, ..) | (true, true, false) => Browser::No,
+            (true, false, _) => Browser::Unknown,
+            (true, true, true) => Browser::Apart,
+        };
+        Can { builds, browser, ..Can::NOTHING }
+    }
+
+    async fn browse(&self, b: &Browse) -> anyhow::Result<Browsed> {
+        // Read again when it's due: a stack update takes the label away as it gives it.
+        let template = self.template(&self.cfg.preview_task).await?;
+        if self.can().browser != Browser::Apart {
+            bail!("no browser runs here: this node (ROLL_CODE_FARGATE_BROWSER) and the preview template ({FETCH_BROWSER_LABEL}) don't both say it can");
+        }
+        if let Some((name, _)) = b.files.iter().find(|(n, _)| !plain_name(n)) {
+            bail!("a browser's file is a plain name, not {name:?}");
+        }
+        let task_def = self.task_def(&template, &b.image, Variant::Build).await?;
+        let (cpu, memory) = fargate_size(b.cpus, b.memory_mb);
+        let bundle = format!("{}-{}", b.name, crate::docker::random_suffix());
+        // Its files as a tree of this node's own, there only while it's packed.
+        let dir = self.cfg.scratch.join(format!("{bundle}.in"));
+        let (d, files) = (dir.clone(), b.files.clone());
+        let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            std::fs::DirBuilder::new().mode(0o700).create(&d)?;
+            for (name, data) in files {
+                use std::io::Write;
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(d.join(name))?.write_all(&data)?;
+            }
+            Ok(())
+        })
+        .await?;
+        let env: BTreeMap<String, String> = b.env.iter().cloned().collect();
+        let uploaded = match written {
+            Ok(()) => self.upload(&bundle, env, Some(&dir), None).await,
+            Err(e) => Err(anyhow!("writing the browser's files: {e}")),
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        uploaded?;
+        let out = ObjPath::from(format!("{}{bundle}.out.tgz", self.cfg.prefix));
+        // From here on what's made for it goes with `release`, whoever calls it.
+        self.started.lock().insert(b.name.clone(), Started { arn: String::new(), bundle: bundle.clone(), template: template.clone(), seen: None, build: None, cache: None, out: Some(out.clone()) });
+        let began = Instant::now();
+        let ran = self.browsed(b, &template, &task_def, &bundle, &out, (cpu, memory)).await;
+        self.release(&b.name).await;
+        let (code, files) = ran?;
+        Ok(Browsed { code, files, ms: began.elapsed().as_millis() as u64, memory_mb: memory })
     }
 
     async fn has_build(&self, of: &BuildRef) -> bool {
@@ -1388,8 +1622,14 @@ impl Isolation for Fargate {
         let prepared = self.prepared.lock().remove(name);
         let started = self.started.lock().remove(name);
         if let Some(s) = &started {
-            self.stop_task(&s.arn, "roll: the run ended").await;
+            // A browser's is known before its task is: nothing to stop until it has one.
+            if !s.arn.is_empty() {
+                self.stop_task(&s.arn, "roll: the run ended").await;
+            }
             self.delete_bundle(&s.bundle).await;
+            if let Some(out) = &s.out {
+                self.delete_kept(out, "deleting a browser's results").await;
+            }
         }
         if let Some(p) = prepared.filter(|p| started.as_ref().is_none_or(|s| s.bundle != p.bundle)) {
             self.delete_bundle(&p.bundle).await;
