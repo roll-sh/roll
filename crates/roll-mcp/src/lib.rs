@@ -1912,8 +1912,16 @@ fn instructions(ctx: &Ctx) -> Value {
     };
     // A client offers prompts only as slash commands a person types: the model gets them through
     // roll_find_tools, wherever the connection has it.
+    // A client that loads neither prompts nor skills (a bot's provider CLI: docs/code/bots.md §7.8,
+    // "Playbooks") learns which there are here, by name: the same for every request of this
+    // connection, so the text stays a stable prefix.
+    let offered: Vec<String> = prompts::list(&tool_names(ctx))["prompts"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str().map(str::to_string)).collect();
     let workflows = if ctx.search || ctx.pick.keeps(search::FIND) {
-        format!("call {} with what the user wants (workflows come first in its answer), then call it with {{\"workflow\": its name, \"arguments\": {{…}}}} for that workflow's steps, and follow them", search::FIND)
+        format!(
+            "call {} with what the user wants (workflows come first in its answer), then call it with {{\"workflow\": its name, \"arguments\": {{…}}}} for that workflow's steps, and follow them. This connection's workflows: {}. Each is also the skill skill://roll/<its name with - for _>/SKILL.md",
+            search::FIND,
+            offered.join(", ")
+        )
     } else {
         "a client offers them as prompts".to_string()
     };

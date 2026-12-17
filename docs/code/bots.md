@@ -1901,6 +1901,38 @@ opens.
 The total loaded is bounded at 64 KiB. Past that, the oldest memory entries are skipped and
 listed in `skipped`, never cut silently.
 
+**Playbooks** (decided 2026-12-17). A bot that can reach the whole platform still has to know how
+to do a whole job without its person: deploy a GitHub repo with Postgres and Redis, fix a failing
+service on staging, make a preview on a fresh database branch, feed a search index from Postgres,
+keep something in the person's own profile. Those are roll's workflows (`crates/roll-mcp/src/prompts.rs`),
+one source that is at once an MCP prompt, an Agent Skill (`skill://roll/<name>/SKILL.md`) and a
+`roll_find_tools` workflow. Each is short imperative steps naming the exact tool, saying what asks
+the person (a card in the bot's chat, reported as waiting, never asked twice) and what to report.
+
+- **How they reach a turn.** Not through the turn's prompt: they're served by roll's platform MCP
+  server (`/v1/mcp`), which a turn holds as its `platform` server (the platform grant). A provider
+  CLI never invokes an MCP prompt, so the server says, in its `initialize` instructions, which
+  workflows this connection has by name and how to get one's steps (`roll_find_tools` with
+  `{"workflow": …}`), and each is also a resource the CLI can read (`resources/read` of its
+  `skill://` URI; `skills/list` for hosts that load skills over MCP). Claude Code puts a server's
+  instructions in its system prompt, so every CLI learns them the same way, from the server, and
+  the bot's own prompt stays byte for byte what it was. The instructions vary only with the
+  connection's tools, so they're the same text every turn of the same bot.
+- **What a turn is offered.** The workflows whose tools the turn's grant has, as for any
+  connection: a bot without Redis gets no Redis playbook. roll code's server (`roll`,
+  `/v1/code/mcp`) serves none.
+- **They can't rot.** `prompts::tests::every_tool_a_workflow_names_exists` holds every tool a
+  workflow, a skill or the guide names to a real one: roll-mcp's own, roll code's as `/v1/mcp`
+  fronts it (`code_…`), or, in a workflow's backticks, as a bot's `roll` server names it. A tool
+  another branch is still adding goes on `prompts::PENDING` with that branch: a workflow that
+  `needs` it isn't offered until it lands, a step naming it is skipped and said, and the test fails
+  once the tool exists (take the entry off) or once no workflow names it.
+- **They're checked end to end.** The MCP sweep's journeys (`scripts/mcp-sweep.py`, `--writes`)
+  run the deploy playbook's chain against a rolld with every product on: a project, Postgres,
+  Redis, a service from an image, both linked, a deploy waited for, and no connection string in
+  any answer. The same journey driven by a bot's turn (the fake provider's `roll:journey`,
+  `roll-cli/tests/agent.rs`) waits on the turn's `platform` server (`feat/bots-platform-reach`).
+
 ---
 
 ## 8. The HTTP contract
