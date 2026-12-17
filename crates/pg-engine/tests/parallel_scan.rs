@@ -3002,16 +3002,20 @@ fn passed_rows_with_computed_values_inner() {
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
     s.query(
         "CREATE TABLE pa (id int PRIMARY KEY, brand text, typ text, size int, pad text); \
-         INSERT INTO pa SELECT i, 'B' || (i % 25), 'T' || (i % 150) || ' X', i % 50, repeat('p', 60) FROM generate_series(1, 60000) i; \
+         INSERT INTO pa SELECT i, CASE WHEN i % 97 = 0 THEN NULL ELSE 'B' || (i % 25) END, 'T' || (i % 150) || ' X', i % 50, repeat('p', 60) FROM generate_series(1, 60000) i; \
          CREATE TABLE ps (pk int, sk int, pad text); \
          INSERT INTO ps SELECT (i % 60000) + 1, i % 1000, repeat('q', 30) FROM generate_series(1, 240000) i; \
          ANALYZE pa; ANALYZE ps",
     )
     .unwrap();
     last_level_only(&s);
-    let q = "SELECT p.brand, p.typ, p.size, count(DISTINCT ps.sk) FROM ps JOIN pa p ON p.id = ps.pk \
-             WHERE p.brand <> 'B5' AND p.typ NOT LIKE 'T1%' AND p.size IN (1, 3, 5, 7, 9) \
-             GROUP BY 1, 2, 3 ORDER BY 4 DESC, 1, 2, 3";
+    // (Computed values over the rows: one over a column only the filter reads besides (size),
+    // one a kernel can't give for every row (a concatenation with a NULL brand), the row then
+    // going back for the executor to finish.)
+    let q = "SELECT p.brand, p.typ, p.size * 7 + 1 AS s7, p.brand || '/' || p.typ AS bt, count(DISTINCT ps.sk) \
+             FROM ps JOIN pa p ON p.id = ps.pk \
+             WHERE p.brand IS DISTINCT FROM 'B5' AND p.typ NOT LIKE 'T1%' AND p.size IN (1, 3, 5, 7, 9) \
+             GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC, 1, 2, 3, 4";
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial = out(&mut s, q);
     assert!(serial.len() > 100, "{}", serial.len());
