@@ -8538,9 +8538,13 @@ impl ScanNode {
         self.count_row(ctx);
         let (_, tid, data) = split_header_tid(bytes)?;
         self.note_fetch(key, tid, ctx);
-        // (A filter the key range applies exactly holds: checked again in debug builds.)
+        // (A filter the key range applies exactly holds: checked again in debug builds, not one
+        // that runs something (`key_runs`: a domain's CHECK calling a function would run again
+        // a row; a debug check must have no effect of its own).)
         #[cfg(debug_assertions)]
-        if let Some(flt) = &self.plan.filter {
+        if let Some(flt) = &self.plan.filter
+            && !key_runs(flt)
+        {
             let whole = self.full_row(key, bytes, ctx)?;
             assert!(eval_bool(flt, &whole, ctx).unwrap_or(true), "a row outside its index range");
         }
@@ -8705,7 +8709,9 @@ impl ScanNode {
         self.note_fetch(key, dir.tid_of(d, row as usize), ctx);
         // (A filter the key range applies exactly holds: checked again in debug builds.)
         #[cfg(debug_assertions)]
-        if let Some(flt) = &self.plan.filter {
+        if let Some(flt) = &self.plan.filter
+            && !key_runs(flt)
+        {
             let mut bytes = Vec::new();
             blk.row_into(row, None, &mut bytes);
             let whole = self.full_row(key, &bytes, ctx)?;
@@ -9018,6 +9024,7 @@ impl ScanNode {
         #[cfg(debug_assertions)]
         if self.implied
             && let Some(f) = &self.plan.filter
+            && !key_runs(f)
         {
             let whole = if self.proj.is_some() { self.filter_row(key, bytes, f, ctx)? } else { row.clone() };
             assert!(eval_bool(f, &whole, ctx).unwrap_or(true), "a row outside its index range");
@@ -9041,7 +9048,7 @@ impl ScanNode {
             && let Some(implied) = implied_conjuncts(&self.plan)
         {
             let whole = self.filter_row(key, bytes, f, ctx)?;
-            for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(_, i)| i) {
+            for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(c, i)| i && !key_runs(c)) {
                 assert!(eval_bool(c, &whole, ctx).unwrap_or(true), "a row outside its index range");
             }
         }

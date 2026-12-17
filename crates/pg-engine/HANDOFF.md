@@ -32979,7 +32979,9 @@ the sequence). Candidate 3a had moved only such a key's error to the first read.
 - Agent 356's review: `start_parallel` binds such a scan first (it's the scan's first read), so the parallel
   decisions read its ranges and `reads_little` keeps a narrow one serial; before, a deferred scan never took workers
   (no ranges yet: `range_count() != 1`). `deferred_keys` is decided once per open and passed to `open_scan_as`. A cast
-  to a domain whose CHECK runs something counts (`domain_runs`: user code with no call node in the key).
+  to a domain whose CHECK runs something counts (`domain_runs`: user code with no call node in the key). Debug builds'
+  re-checks that a row meets the filter its key range applies skip a filter that runs something (`key_runs`): under
+  the checked build the domain's CHECK ran again for each of the 207 rows (208 notices, 1 in 18.6 and in release).
 - Agent 356's review of 3b: the extension AM's begin is out of `next_stored`, in `begin_am` (cold, out of line, the
   `ssi_fetched_am` pattern): `next_stored` 29,440 -> 25,335 bytes, under its pre-3b 25,559.
 
