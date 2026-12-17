@@ -244,6 +244,8 @@ pub trait Platform: Send + Sync {
     fn products(&self) -> Vec<String>;
     /// The roll account (`usr_…`) of a person's roll code owner (`own_…`); `None`: none.
     fn account_of(&self, owner_id: &str) -> Option<String>;
+    /// The roll code owner (`own_…`) of a roll account (`usr_…`); `None`: none.
+    fn owner_of(&self, account: &str) -> Option<String>;
     /// A turn's grant (roll-access's `Access::mint_turn`): `rules` (a scope's JSON) until
     /// `until` (unix ms), the person's own (`user`; `None`: the operator's), for `bot`. Its id and
     /// secret. `attended`: someone waits on the turn (an unattended one's asks can wait longer).

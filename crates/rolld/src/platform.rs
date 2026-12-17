@@ -29,6 +29,10 @@ impl code_control::Platform for BotPlatform {
         self.accounts.user_of_code_owner(owner_id).ok().flatten()
     }
 
+    fn owner_of(&self, account: &str) -> Option<String> {
+        self.accounts.code_owner_id(account).ok().flatten()
+    }
+
     async fn mint(&self, name: &str, rules: &Value, until: i64, user: Option<&str>, bot: &str, _attended: bool) -> Result<(String, String), String> {
         let rules: roll_auth::scope::Scope = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
         let new = roll_access::store::NewGrant { name: name.chars().take(80).collect(), rules, ..Default::default() };
@@ -130,6 +134,12 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
         let Some(code) = self.0.upgrade() else { return };
         let (grant, made) = (grant.to_string(), made.clone());
         tokio::task::spawn_blocking(move || code.platform_created(&grant, &made.product, &made.kind, &made.id, made.project.as_deref(), made.tool.as_deref(), &made.path));
+    }
+
+    fn decided(&self, approval: &roll_access::store::Approval) {
+        let Some(code) = self.0.upgrade() else { return };
+        let (id, state, by) = (approval.id.clone(), approval.state.clone(), approval.decided_by.clone());
+        tokio::task::spawn_blocking(move || code.platform_decided(&id, &state, by.as_deref()));
     }
 
     fn marked(&self, grant: &str, untrusted: bool, what: &str) {

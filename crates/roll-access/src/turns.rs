@@ -44,6 +44,9 @@ pub trait GrantEvents: Send + Sync + 'static {
     fn created(&self, grant: &str, made: &Made);
     /// The flow guard marked the grant: `untrusted` (outside text) or private data, by `what`.
     fn marked(&self, grant: &str, untrusted: bool, what: &str);
+    /// A person decided an approval, wherever they did (the approvals page, chat, the CLI): a card
+    /// of it follows at once.
+    fn decided(&self, approval: &store::Approval);
 }
 
 impl Access {
@@ -61,6 +64,12 @@ impl Access {
     pub(crate) fn told_created(&self, grant: &str, made: &Made) {
         if let Some(e) = self.grant_events.get() {
             e.created(grant, made);
+        }
+    }
+
+    pub(crate) fn told_decided(&self, a: &store::Approval) {
+        if let Some(e) = self.grant_events.get() {
+            e.decided(a);
         }
     }
 

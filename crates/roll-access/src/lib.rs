@@ -1959,7 +1959,11 @@ impl Access {
     /// `factor`: the fresh second factor `by` proved for this approval, when it takes one (the
     /// caller checked it, bound to this approval); without one such an approval isn't approved.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
-        counted_again(|| self.decide_once(id, approve, by, reason, factor))
+        counted_again(|| self.decide_once(id, approve, by, reason, factor)).inspect(|a| {
+            if a.state != "pending" {
+                self.told_decided(a);
+            }
+        })
     }
 
     fn decide_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {

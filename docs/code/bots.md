@@ -1227,8 +1227,13 @@ fresh second factor hold as on the approvals page, whose refusals the answer ret
   grants (`Store::rebind_turn`), so the call sent again in that turn runs. The routines thread's
   parked asks queue that turn.
 - Declined, nothing changes, and the call answers `denied`.
+- Decided anywhere else (the approvals page, chat, `roll mcp approve`), the card follows at once
+  (`GrantEvents::decided` → `Code::platform_decided`), answered as that person decided.
 
-No turn starts from the card itself.
+No turn starts from the card itself. Cards and receipts are the session's records: they reach the
+dashboard live on the owner's agents stream (`bot_session` and `bot_request`, newest `seq` wins),
+never on the lossy broadcast channel. What a resource does after it's made (placed on its canvas,
+creating → ready) is the workspace's and its product's, on their own live paths.
 
 **Receipts.** A create route a turn's grant called that answers its new resource's id is a receipt
 on the turn (`GrantEvents::created` → `Code::platform_created`): `Turn.actions` row

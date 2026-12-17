@@ -6612,6 +6612,9 @@ impl roll_access::turns::GrantEvents for Heard {
     fn marked(&self, grant: &str, untrusted: bool, what: &str) {
         self.0.lock().unwrap().push(format!("marked {grant} {untrusted} {what}"));
     }
+    fn decided(&self, a: &roll_access::store::Approval) {
+        self.0.lock().unwrap().push(format!("decided {} {}", a.id, a.state));
+    }
 }
 
 impl Heard {
@@ -6661,7 +6664,7 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     assert_eq!(s, StatusCode::CREATED, "{p}");
     let prj = p["id"].as_str().unwrap().to_string();
     let (s, r) = d.send(&t1, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache" })), &[("x-roll-project", &prj)]).await;
-    assert_eq!((s, r["password"].as_str()), (StatusCode::CREATED, None), "made, its password kept from a grant that only asks to reveal: {r}");
+    assert_eq!((s, r["password"].as_str()), (StatusCode::CREATED, Some("[redacted]")), "made, its password kept from a grant that only asks to reveal: {r}");
     heard.until(&format!("created {} redis rds_new {prj} /v1/redis/databases", g1.id)).await;
 
     // Deleting asks; the turn ends before Ana answers. The grant is dead, its approval isn't.
@@ -6672,6 +6675,7 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     assert!(d.access.store.retire_turn(&g1.id).unwrap());
     assert_eq!(d.call(&t1, Method::GET, "/v1/redis/databases/rds_new", None).await.0, StatusCode::UNAUTHORIZED, "dead at once");
     d.access.decide(&apr, true, "usr_ana", None, None).unwrap();
+    heard.until(&format!("decided {apr} approved")).await;
     // Her next turn takes it over: the call sent again with the approval runs once, as hers.
     let (g2, t2) = mint("usr_ana", "btn_2").await.unwrap();
     assert_eq!(d.access.store.rebind_turn(std::slice::from_ref(&g1.id), &g2.id).unwrap(), 1);

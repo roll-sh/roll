@@ -275,7 +275,8 @@ pub(crate) fn prompt_block(plan: &Plan) -> String {
          credential ask {who} first: the call answers `approval_pending`, and {who} gets a card in this chat. If they're waiting on you, wait with \
          `access_wait_approval` and call the tool again with its `approval`; if no one is, say in your report what waits on their yes and stop there. A card \
          is pending, not done: report it so, and never ask for a second yes. A refusal (`not allowed`, a product that isn't open to members) is final for this \
-         turn: say what you couldn't do and who can.\n\nFor the usual jobs, follow roll's playbooks: ship a service, debug a failing service, review a preview.",
+         turn: say what you couldn't do and who can. One product failing (\"Postgres isn't available here yet\") stops only that step: say so in \
+         words the person can act on, and go on with the rest.\n\nFor the usual jobs, follow roll's playbooks: ship a service, debug a failing service, review a preview.",
         products = plan.products.join(", "),
     )
 }
@@ -449,6 +450,36 @@ impl Code {
         let deadline = approval["expires_at"].as_i64().map(|ms| ms / 1000);
         if let Err(e) = super::requests::approval(self, &session, &t.id, &t.principal, &payload, deadline, &format!("platform:{id}")) {
             tracing::warn!(error = %e, approval = id, "a platform ask's card");
+        }
+    }
+
+    /// A person decided a platform card's approval elsewhere (the approvals page, chat, the CLI):
+    /// the card follows at once, answered as they decided (by their roll code owner when they have
+    /// one). A card answered here already is left as it is.
+    pub fn platform_decided(&self, approval: &str, state: &str, by: Option<&str>) {
+        let option = match state {
+            "approved" | "used" => "approve",
+            "denied" => "decline",
+            _ => return,
+        };
+        let by = by.and_then(|u| self.platform.get()?.owner_of(u)).unwrap_or_else(|| super::OPERATOR.to_string());
+        let key = format!("platform:{approval}");
+        let moved = self.in_write(|c, p| {
+            let Some((id, session)) = c.query_row("SELECT id, session_id FROM bot_requests WHERE key = ? AND state = 'open'", [key.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else {
+                return Ok(vec![]);
+            };
+            c.execute(
+                "UPDATE bot_requests SET state = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'open'",
+                params![json!({ "option": option, "text": null }).to_string(), by, now(), id],
+            )?;
+            Ok(super::events::request(c, p, &session, "answered", &id)?.into_iter().collect())
+        });
+        if let Err(e) = moved {
+            tracing::warn!(error = %e, approval, "a platform card decided elsewhere");
+        }
+        let session: Option<String> = self.db.sql().query_row("SELECT session_id FROM bot_requests WHERE key = ?", [key.as_str()], |r| r.get(0)).optional().ok().flatten();
+        if let Some(s) = session {
+            self.push_bot_session(&s);
         }
     }
 

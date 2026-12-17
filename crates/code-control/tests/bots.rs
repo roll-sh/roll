@@ -4192,6 +4192,9 @@ impl code_control::Platform for Platform {
     fn account_of(&self, owner: &str) -> Option<String> {
         Some(format!("usr_{owner}"))
     }
+    fn owner_of(&self, account: &str) -> Option<String> {
+        account.strip_prefix("usr_").map(String::from)
+    }
     async fn mint(&self, _name: &str, rules: &Value, _until: i64, user: Option<&str>, _bot: &str, attended: bool) -> Result<(String, String), String> {
         let mut m = self.minted.lock().unwrap();
         let n = m.len() + 1;
@@ -4294,7 +4297,7 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     // Outside text read through the platform: no more reveal, and the roll code token marked too.
     w.a.code.platform_marked(&grant, true, "postgres_query, data from the user's systems");
     assert!(!reveals(&p.rules.lock().unwrap()[&grant]), "reveal gone");
-    let refused = mcp_call(&w.a, &token, "delete_bot", json!({ "owner": "acme", "handle": "rev" })).await;
+    let refused = mcp_call(&w.a, &token, "delete_bot", json!({ "owner": "acme", "bot": "rev" })).await;
     assert!(refused.to_string().contains("postgres_query, data from the user's systems"), "{refused}");
 
     // The grant ends with the turn.

@@ -1549,6 +1549,21 @@ was to audit every grant.
   guardrails is still made: rules say what a token may ask for, guardrails what nobody gets, and a
   guardrail removed later shouldn't need every token made again.
 
+### A bot's turn's grant
+
+A roll code bot's turn reaches roll's platform with a grant of its own (docs/code/bots.md §5.14,
+`crates/roll-access/src/turns.rs`): roll code mints it as the turn starts (`Access::mint_turn`),
+its person's own (`user`), so the gate holds it within their session now as it does any person's
+token; it's a workload grant (out of the token list, the checkup and the caps, making no token,
+asking for no access, changed only narrowed by roll code: `Store::narrow_turn`). Its secret goes
+when the turn ends (`Store::retire_turn`); the grant itself stays, unusable, while a person's
+approval of it still waits, and the session's next turn takes those approvals over
+(`Store::rebind_turn`). roll code hears of grants through `turns::GrantEvents`: an approval made
+(a card in the bot's chat), decided (the card follows), a create's new resource (a receipt), a flow
+guard mark (the turn's roll code token marked the same). A refusal of a person's token on a product
+that isn't open to members names the product (`"redis isn't open to members on this roll yet … An
+admin of this roll can do this for you"`, `product` in the body), so an agent can pass it on.
+
 ## Grants outside a request
 
 A product that acts later on a grant's behalf (secrets' syncs push with their creator's access)
