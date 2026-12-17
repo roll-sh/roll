@@ -107,7 +107,12 @@ and a pass-through leaf whose bare name the restriction names.
   key counts by its `access` alone. Otherwise anyone who may make a key (a descriptor of
   `*` with a `query_string`) would stop every restricted writer of the cluster from mapping
   a field. A writer is refused for another reader's restriction as for its own. The roles'
-  and keys' records are read once for each state of them, not once a write.
+  and keys' records are read once for each state of them, not once a write, and a record
+  once for as long as it stays the same (`named::Sources`): a role put or a key made reads
+  that record again, and every other record keeps what was read from it. A record is the
+  same when it compares equal to the one its sources were read from, so a put, an update, a
+  delete, an invalidation and a restored state each read what they changed; expiry is
+  asked of the clock at every check.
 - **The one field a restricted writer's document maps.** A name every restriction uses only
   as a string of a `term` or `terms` is mapped **as the index's own dynamic rules map that
   string**: what an operator's first document carrying the restriction's value would have

@@ -574,6 +574,8 @@ mod tests {
         call(&c, "PUT", "/i-1", "{}").await;
         call(&c, "PUT", "/_security/role/r1", &role("a")).await;
         call(&c, "PUT", "/_security/role/r2", &role("b")).await;
+        // A role of other names: its list of names keeps its number while its sources are carried over.
+        call(&c, "PUT", "/_security/role/rj", &role("jf").replace("i-*", "j-*")).await;
         let k1 = id(&call(&c, "POST", "/_security/api_key", &key("k1", "kf")).await);
         let k2 = id(&call(&c, "POST", "/_security/api_key", &key("k2", "kg")).await);
         let read = |c: &Cluster| {
