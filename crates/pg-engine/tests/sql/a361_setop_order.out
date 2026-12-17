@@ -1497,3 +1497,32 @@ g:int4
 n:numeric
 -- SELECT 0
 
+> CREATE TYPE a361s_pair AS (a int, b numeric)
+-- CREATE TYPE
+
+> SELECT count(*), sum(length(((p).b)::text)) FROM (SELECT ROW(id % 50, n)::a361s_pair AS p FROM a361s_i1 INTERSECT SELECT ROW(id % 50, n)::a361s_pair FROM a361s_i2) s
+count:int8 | sum:int8
+650 | 3790
+-- SELECT 1
+
+> SELECT count(*), sum(length(((p).b)::text)) FROM (SELECT ROW(id % 50, n)::a361s_pair AS p FROM a361s_i2 EXCEPT ALL SELECT ROW(id % 50, n)::a361s_pair FROM a361s_i1) s
+count:int8 | sum:int8
+1250 | 7279
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT md5(string_agg(p::text, ',')), count(*) FROM (SELECT ROW(id % 50, n)::a361s_pair AS p FROM a361s_i1 INTERSECT SELECT ROW(id % 50, n)::a361s_pair FROM a361s_i2 ORDER BY 1) s
+md5:text | count:int8
+a9d832273e5ef66e66bcce844358ed6e | 650
+-- SELECT 1
+
+> SELECT md5(string_agg(p::text, ',')), count(*) FROM (SELECT ROW(id % 50, n)::a361s_pair AS p FROM a361s_i2 EXCEPT ALL SELECT ROW(id % 50, n)::a361s_pair FROM a361s_i1 ORDER BY 1) s
+md5:text | count:int8
+9be75050d732d22e12f1751f01c8c8a1 | 1250
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+
