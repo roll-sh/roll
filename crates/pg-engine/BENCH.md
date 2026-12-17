@@ -4214,6 +4214,51 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A set operation over composites: a row a group (2026-12-17, agent 361)
+
+cand/a361-37 (HANDOFF "A set operation over composites or a SQL function reads its inputs as they come").
+The set operations the streaming node refuses (a composite column; an input that is a SQL function's
+statement) ran both inputs to their end with every row held; they now go through the same table and the same
+count as the others.
+
+Builds: verify, k0 = origin 27b194979f's sources, k3 = the candidate's, both `cargo build --profile verify
+--bin roll-engine`. No batch train was active during any run (the scripts wait for none and mark a run one
+starts in). `a361g_t` as below (1,000,000 rows, `k = id % 40`); `CREATE TYPE a361_pair AS (a int, b int)`;
+`CREATE FUNCTION a361_kf() RETURNS SETOF int LANGUAGE sql AS 'SELECT k + 20 FROM a361g_t'`. The statements,
+at work_mem 4MB, each ending in an OFFSET past its rows: `SELECT ROW(k, k % 3)::a361_pair FROM a361g_t
+INTERSECT (EXCEPT ALL) SELECT ROW(k + 20, k % 3)::a361_pair FROM a361g_t`; the INTERSECT again with
+enable_hashagg off at 256MB; `SELECT k FROM a361g_t INTERSECT SELECT * FROM a361_kf()`.
+
+**Peak memory**, MB over the idle server's, two passes of each build; PostgreSQL 18.6's from its cgroup:
+
+| statement | origin | the candidate | PostgreSQL 18.6 |
+|---|---|---|---|
+| hashed INTERSECT of two-field rows, 40 groups | 332.6 332.6 | 42.2 42.3 | 2.5 |
+| hashed EXCEPT ALL of them (500,000 rows come out) | 335.8 328.9 | 42.3 42.2 | 3.6 |
+| sorted INTERSECT of them (enable_hashagg off), work_mem 256MB | 350.2 349.9 | 203.1 202.7 | 114.1 114.2 |
+| hashed INTERSECT, ints against a SQL function's rows | 51.9 48.0 | 50.9 51.9 | 5.1 |
+| hashed INTERSECT of ints (unchanged path) | 42.1 42.2 | 42.2 42.2 |  |
+| sorted INTERSECT of numerics, 4MB (unchanged path) | 60.6 67.7 | 60.5 60.3 |  |
+
+**Instructions**, M user instructions a statement, two passes of each build:
+
+| statement | origin | the candidate | |
+|---|---|---|---|
+| hashed INTERSECT of two-field rows | 11,318.9 11,400.8 | 11,236.2 11,481.0 | level |
+| hashed EXCEPT ALL of them | 11,609.7 11,601.8 | 11,470.0 11,521.6 | level |
+| sorted INTERSECT of them, 256MB | 14,247.9 14,240.9 | 14,150.7 14,139.3 | level |
+| hashed INTERSECT against a SQL function's rows | 8,378.4 8,383.3 | 8,290.8 8,290.1 | -1.1% |
+| hashed INTERSECT of ints | 5,701.0 5,679.6 | 5,577.0 5,782.0 | level |
+| hashed EXCEPT of ints | 5,700.6 5,679.5 | 5,604.0 5,821.6 | level |
+| sorted INTERSECT of numerics, 256MB | 6,140.7 6,163.0 | 6,176.0 6,158.3 | level |
+| the same, 4MB | 9,919.0 9,919.0 | 9,917.1 9,915.3 | level |
+| UNION of ints under ORDER BY | 5,207.4 5,204.2 | 5,199.8 5,227.3 | level |
+
+The hashed composite forms come down to a bare scan's figure, the EXCEPT ALL too once its 500,000 copies are
+given out as they are asked for (it read 116 MB while they were built as a vector). The sorted one holds its
+first input and one Sort of it (203 MB; PostgreSQL's two Sorts hold 114). The function's 1,000,000 rows are
+its call's (50 MB on both builds; PostgreSQL's function scan spills them: 5 MB).
+
 ## INTERSECT and EXCEPT: a row a group, or two Sorts (2026-12-16, agent 361)
 
 cand/a361-36 (HANDOFF "INTERSECT and EXCEPT read their inputs as they come"). A hashed INTERSECT or EXCEPT
@@ -4310,8 +4355,15 @@ a UNION (cand/a361-34) held every row before sorting and the whole output before
 feed the plan's Sorts a row at a time and are read off them. The cell that showed it is the numeric UNION of
 60 values at three scales each, 2,000,000 rows, whose form really runs (the groups' rows differ).
 
-Builds: verify, c0 = origin 4ac15dc251's sources, c2 = the candidate (77e1b267b2's sources; c1, one change
-earlier, for the instruction counts), all `cargo build --profile verify --bin roll-engine`; cd1 = a plain dist
+**Correction (2026-12-17, agent 361).** Two sets of figures here were first taken while a batch train ran
+(the instruction pair on 12-16 04:50 to 05:01, inside train 20261216-035233; PostgreSQL's instructions and
+peaks for the UNION cells on 12-15 15:35 to 16:00, inside train 20261215-152720), which voids them. Both are
+replaced below by reruns of 12-17 in clean windows (the pair from rebuilt binaries: origin 4167fd893d's
+sources against d89ca56b27's, the landed code). No conclusion moves; a million distinct ints cost 1.9% more
+where 1.1% was written, at 4MB 1.2% for 0.6%, and text at 4MB 0.8% where "level" was written.
+
+Builds: verify, c0 = origin 4ac15dc251's sources, c2 = the candidate (77e1b267b2's sources) for the memory
+figures; p0 = origin 4167fd893d's sources, p1 = the landed code's (d89ca56b27) for the instruction counts; all `cargo build --profile verify --bin roll-engine`; cd1 = a plain dist
 build of the candidate (`tools/dist.sh`) for the comparison with PostgreSQL 18.6 (the reference container,
 default settings but work_mem and max_parallel_workers_per_gather = 0). Tables as in the section below.
 
@@ -4320,53 +4372,53 @@ over its RssAnon before; PostgreSQL's the same from its container's cgroup (`ano
 
 | statement (`... ORDER BY 1`) | origin | the candidate | PostgreSQL 18.6 |
 |---|---|---|---|
-| numerics, 60 values at three scales each, work_mem 256MB | 376.8 384.6 | 346.1 346.1 | 65.9 68.1 |
-| the same, 4MB | 322.4 310.7 | 84.4 81.8 | 16.4 16.3 |
-| numerics, 60 values at one scale each, 256MB | 34.8 | 31.1 | 68.6 |
+| numerics, 60 values at three scales each, work_mem 256MB | 376.8 384.6 | 346.1 346.1 | 66.2 66.6 |
+| the same, 4MB | 322.4 310.7 | 84.4 81.8 | 16.2 16.5 |
+| numerics, 60 values at one scale each, 256MB | 34.8 | 31.1 | 68.3 |
 | the same, 4MB | 25.4 | 32.0 | 16.5 |
 | numerics, 1,000,000 values, 256MB | 287.8 | 267.0 | 43.7 |
-| the same, 4MB | 233.8 233.3 | 78.4 76.9 | 15.6 |
+| the same, 4MB | 233.8 233.3 | 78.4 76.9 | 15.8 |
 | ints, 1,000,000 values, 256MB | 159.8 186.6 | 165.7 171.1 | |
 | the same, 4MB | 114.8 105.4 | 66.6 70.9 | |
 | text, 1,000,000 values, 4MB | 137.3 136.9 | 78.7 66.5 | |
 | ints, 60 values, 256MB | 74.3 74.2 | 74.2 74.1 | |
 | the int UNION with no ORDER BY | 135.4 | 135.5 | |
-| the numeric UNION with no ORDER BY | 237.6 | 237.1 | 56.9 |
-| control: `SELECT m FROM a361n_t ORDER BY 1`, a plain Sort of 1,000,000 numerics, 256MB | 199.0 | 177.8 | 37.4 |
+| the numeric UNION with no ORDER BY | 237.6 | 237.1 | 57.4 |
+| control: `SELECT m FROM a361n_t ORDER BY 1`, a plain Sort of 1,000,000 numerics, 256MB | 199.0 | 177.8 | 38.2 |
 | the control at 4MB | 52.4 | 46.2 | 12.3 |
 
 The bar set for the three-scale cell was the form holding no more than two of roll's own Sorts hold for those
 rows, within 10%: the control puts that at 356 to 398 MB at 256MB and 92 to 105 MB at 4MB, and the cell reads
 346 and 82 to 84. What is left to PostgreSQL's 66 and 16 MB is the control's own gap, a Sort's footprint a row
-(178 to 199 MB for PostgreSQL's 37; 46 to 52 for 12 once spilled): the sort's row store, not this form.
+(178 to 199 MB for PostgreSQL's 38; 46 to 52 for 12 once spilled): the sort's row store, not this form.
 At 4MB the mostly distinct UNIONs hold a third of what they did, on origin too before cand/a361-33 (the
 hashed form's rows under a Sort node: 76.5 MB for the numerics); the UNIONs that don't come this way are
 unchanged.
 
-**Instructions**, M user instructions a statement, verify, two passes of each build (c0, c1):
+**Instructions**, M user instructions a statement, verify, two passes of each build (p0, p1):
 
 | statement (`... ORDER BY 1`) | origin | the candidate | |
 |---|---|---|---|
-| numerics, 2,000,000 rows of 60 values at three scales each, work_mem 256MB | 12,965.1 12,965.4 | 12,649.6 12,646.6 | -2.4% |
-| the same, 4MB | 17,205.4 17,210.9 | 16,806.9 16,805.3 | -2.3% |
-| numerics, 60 values at one scale each, 256MB | 6,359.8 6,359.9 | 6,356.9 6,358.8 | level |
-| the same, 4MB | 6,353.4 6,353.6 | 6,350.6 6,348.5 | level |
-| numerics, 1,200,000 rows, 1,000,000 values, 256MB | 7,426.0 7,425.9 | 7,249.6 7,248.3 | -2.4% |
-| the same, 4MB | 9,810.2 9,810.4 | 9,595.0 9,594.7 | -2.2% |
-| ints, 2,000,000 rows of 60 values, 256MB | 5,205.6 5,202.5 | 5,202.4 5,200.6 | level |
-| two int columns, 2,000,000 rows, 256MB | 6,086.6 6,087.8 | 6,087.6 6,087.9 | level |
-| ints, 1,200,000 rows, 1,000,000 values, 256MB | 5,824.3 5,824.7 | 5,889.2 5,887.3 | +1.1% |
-| the same, 4MB | 8,139.0 8,137.8 | 8,191.4 8,187.3 | +0.6% |
-| text, 1,200,000 rows, 1,000,000 values, 256MB | 7,626.6 7,627.0 | 7,691.4 7,688.8 | +0.8% |
-| the same, 4MB | 10,955.9 10,965.1 | 10,991.7 11,002.8 | level |
-| the int UNION with no ORDER BY | 4,746.7 4,747.1 | 4,746.8 4,746.9 | level |
-| the numeric UNION with no ORDER BY | 5,949.4 5,949.8 | 5,949.0 5,947.7 | level |
-| UNION ALL of the ints | 5,531.2 5,531.5 | 5,531.2 5,568.1 | level |
-| INTERSECT of the ints | 5,266.4 5,266.7 | 5,269.3 5,277.5 | level |
-| INTERSECT of the numerics | 6,283.1 6,283.3 | 6,282.8 6,282.8 | level |
+| numerics, 2,000,000 rows of 60 values at three scales each, work_mem 256MB | 12,965.7 12,965.0 | 12,649.6 12,653.2 | -2.4% |
+| the same, 4MB | 17,185.6 17,184.6 | 16,808.1 16,806.3 | -2.2% |
+| numerics, 60 values at one scale each, 256MB | 6,367.2 6,364.8 | 6,425.8 6,355.0 | level |
+| the same, 4MB | 6,362.0 6,403.4 | 6,356.6 6,349.9 | level |
+| numerics, 1,200,000 rows, 1,000,000 values, 256MB | 7,426.6 7,426.6 | 7,248.3 7,250.1 | -2.4% |
+| the same, 4MB | 9,815.5 9,814.5 | 9,594.7 9,595.1 | -2.2% |
+| ints, 2,000,000 rows of 60 values, 256MB | 5,205.0 5,199.0 | 5,207.5 5,201.8 | level |
+| two int columns, 2,000,000 rows, 256MB | 6,088.9 6,047.9 | 6,087.9 6,087.6 | level |
+| ints, 1,200,000 rows, 1,000,000 values, 256MB | 5,821.6 5,837.9 | 5,966.9 5,911.4 | +1.9% |
+| the same, 4MB | 8,165.6 8,142.0 | 8,254.0 8,254.6 | +1.2% |
+| text, 1,200,000 rows, 1,000,000 values, 256MB | 7,624.2 7,728.5 | 7,711.9 7,714.1 | level |
+| the same, 4MB | 10,955.6 10,964.0 | 11,053.4 11,052.1 | +0.8% |
+| the int UNION with no ORDER BY | 4,744.5 4,743.9 | 4,741.0 4,744.0 | level |
+| the numeric UNION with no ORDER BY | 5,946.4 5,947.5 | 5,951.4 5,948.2 | level |
+| UNION ALL of the ints | 5,528.9 5,564.8 | 5,563.5 5,528.9 | level |
+| INTERSECT of the ints | 5,267.0 5,273.5 | 5,270.0 5,267.1 | level |
+| INTERSECT of the numerics | 6,283.5 6,283.9 | 6,283.6 6,284.0 | level |
 
 The numeric forms cost 2% less (their rows go into the Sorts as they come, where they were collected and
-handed over); the plain types' distinct rows cost 0.6 to 1.1% more where there are a million of them (a
+handed over); the plain types' distinct rows cost 0.5 to 1.9% more where there are a million of them (a
 row at a time into the Sort, and pulled out of it, where the Sort took a vector), and nothing where there
 are few.
 
@@ -4374,19 +4426,19 @@ are few.
 
 | statement (`... ORDER BY 1`) | the candidate, dist | PostgreSQL 18.6 | |
 |---|---|---|---|
-| numerics, 60 values at three scales each, work_mem 256MB | 11,160.7 11,163.7 | 7,269.7 7,269.7 | +54% |
-| the same, 4MB | 14,671.8 14,671.8 | 7,640.2 7,640.2 | +92% |
-| numerics, 60 values at one scale each, 256MB | 5,530.0 5,522.2 | 7,174.0 7,174.0 | -23% |
-| the same, 4MB | 5,526.5 5,518.7 | 7,548.0 7,543.9 | -27% |
-| numerics, 1,000,000 values, 256MB | 6,368.7 6,368.8 | 3,506.4 3,506.4 | +82% |
-| the same, 4MB | 8,350.5 8,350.8 | 4,853.0 4,857.0 | +72% |
+| numerics, 60 values at three scales each, work_mem 256MB | 11,160.7 11,163.7 | 7,291.0 7,275.8 | +53% |
+| the same, 4MB | 14,671.8 14,671.8 | 7,657.9 7,640.2 | +92% |
+| numerics, 60 values at one scale each, 256MB | 5,530.0 5,522.2 | 7,195.1 7,192.6 | -23% |
+| the same, 4MB | 5,526.5 5,518.7 | 7,562.7 7,556.3 | -27% |
+| numerics, 1,000,000 values, 256MB | 6,368.7 6,368.8 | 3,520.9 3,506.4 | +81% |
+| the same, 4MB | 8,350.5 8,350.8 | 4,867.3 4,853.0 | +72% |
 | control: a plain Sort of 1,000,000 numerics, 256MB | 3,458.9 3,458.8 | 3,093.7 3,092.1 | +12% |
 | the control at 4MB | 5,224.9 5,224.9 | 3,036.4 3,043.9 | +72% |
 
 Where no group's rows differ roll sorts 60 rows and PostgreSQL 2,000,000: ahead by a quarter. Where the form
 runs, roll is behind by half at 256MB and nearly twice at 4MB; the control gives the Sort's own share of
 that (+12% within work_mem, +72% spilled, for one Sort of 1,000,000 numerics), and the form is two such Sorts, a
-merge and a Unique over 2,000,000 rows. The mostly distinct UNION is behind by 72 to 82% for the same
+merge and a Unique over 2,000,000 rows. The mostly distinct UNION is behind by 72 to 81% for the same
 reason. The Sort's footprint and its spilled speed are agent 362's item, with these figures as its start.
 
 ## A UNION under an ORDER BY in its plan's form (2026-12-15, agent 361)
