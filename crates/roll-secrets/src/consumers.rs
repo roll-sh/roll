@@ -334,6 +334,9 @@ impl Secrets {
             return Err(Refusal::NotAllowed(format!("{} runs code nobody vetted, so it reads no roll:// reference", caller.principal)));
         }
         self.may_reveal_for(&project, &r, caller)?;
+        // Their step-up and approved reveals ask first, so the refusal says what to do; the read
+        // below uses the approval.
+        caller.need_unspent(crate::access::Action::Reveal, &crate::access::Scope::at(&project, &r.env, &r.path).key(&r.key))?;
         // Read with the caller's rights, never as a runtime (so a sensitive key is refused unless
         // it's opted in for this use and the value goes only to `to`: `consumer_entry`), and named
         // for the resource (with a `:`, so no person's own overrides are read: `Caller::personal`).
