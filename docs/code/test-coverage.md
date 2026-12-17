@@ -217,6 +217,8 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `GET /v1/code/changes/{id}/viewed` | 200, 401, 404 | `bots.rs::viewed_marks_follow_a_person`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/changes/{id}/viewed` | 204, 400, 403, 404 | `bots.rs::viewed_marks_follow_a_person`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/changes/{id}/viewed` | 204, 403, 404 | `bots.rs::viewed_marks_follow_a_person`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `POST /v1/code/repos/{owner}/{repo}/attachments` | 201, 401, 403 `not_a_person`, 404, 413, 415 | `api.rs::comment_pictures_are_the_repos_own`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/repos/{owner}/{repo}/attachments/{id}` | 200, 304, 404 | `api.rs::comment_pictures_are_the_repos_own`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/work/{id}/mute` | 200, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/work/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/work/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
