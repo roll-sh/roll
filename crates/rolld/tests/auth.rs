@@ -374,8 +374,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
     let as_ada: serde_json::Value = http.get(format!("{api}/v1/code")).bearer_auth(&adas).send().await.unwrap().json().await.unwrap();
     assert_eq!((as_ada["auth"]["caller"]["kind"].as_str(), as_ada["auth"]["caller"]["owner"].as_str()), (Some("owner"), Some("ada")), "{as_ada}");
     let projects = http.get(format!("{api}/v1/workspace/projects")).bearer_auth(&adas).send().await.unwrap().status();
-    let operators = http.get(format!("{api}/v1/redis/databases")).bearer_auth(&adas).send().await.unwrap().status();
-    assert!(projects.is_success() && operators == 403, "projects {projects}, redis {operators}");
+    let operators = http.get(format!("{api}/v1/streams")).bearer_auth(&adas).send().await.unwrap().status();
+    assert!(projects.is_success() && operators == 403, "projects {projects}, streams {operators}");
     // Members (docs/members.md): a project she isn't a member of doesn't exist for her session,
     // nor for her token; her own (she made it: its owner) answers both.
     let theirs: serde_json::Value = http.post(format!("{api}/v1/workspace/projects")).header("authorization", &operator).json(&serde_json::json!({ "name": "theirs" })).send().await.unwrap().json().await.unwrap();
