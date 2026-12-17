@@ -1647,13 +1647,13 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     }
     // A developer makes a database in the project: unprotected, with its credentials.
     let (s, db) = does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "cache" })), Some(&project)).await;
-    assert_eq!((s, db["protected"].as_bool(), db["redis_url"].is_string()), (200, Some(false), true), "{db}");
+    assert_eq!((s, db["protected"].as_bool(), db["redis_url"].as_str().is_some_and(|u| u.starts_with("redis"))), (200, Some(false), true), "{db}");
     let id = db["id"].as_str().unwrap().to_string();
     let path = format!("/v1/redis/databases/{id}");
     let command = |who: usize, words: &[&str]| does(who, M::POST, format!("{path}/command"), Some(serde_json::json!({ "command": words })), None);
     // A viewer reads it and runs what only reads, but holds no credential and writes nothing.
     let (s, v) = does(cy, M::GET, path.clone(), None, None).await;
-    assert_eq!((s, v["redis_url"].is_string()), (200, false), "{v}");
+    assert!(s == 200 && v["redis_url"] != db["redis_url"], "a viewer's answer is redacted: {v}");
     assert_eq!(command(cy, &["DBSIZE"]).await.0, 200);
     assert_eq!(command(cy, &["SET", "k", "v"]).await.0, 403);
     assert_eq!(command(bob, &["SET", "k", "v"]).await.0, 200);
@@ -1665,7 +1665,7 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert_eq!((s, v["protected"].as_bool()), (200, Some(true)), "{v}");
     assert_eq!(command(bob, &["SET", "k", "w"]).await.0, 403);
     let (s, v) = does(bob, M::GET, path.clone(), None, None).await;
-    assert_eq!((s, v["redis_url"].is_string()), (200, false), "{v}");
+    assert!(s == 200 && v["redis_url"] != db["redis_url"], "a developer's answer is redacted once it's protected: {v}");
     // Outside the project it isn't there; and a database is a project's, never a person's own.
     assert_eq!(does(dee, M::GET, path.clone(), None, None).await.0, 404);
     let (s, listed) = does(dee, M::GET, "/v1/redis/databases".into(), None, None).await;

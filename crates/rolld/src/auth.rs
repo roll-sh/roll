@@ -96,14 +96,15 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/projects", access: Access::User("Postgres: the databases in a person's projects, as their role there allows (docs/members.md)") },
     Rule { route: "/v1/endpoints", access: Access::User("Postgres: the endpoints of the databases in a person's projects, as their role there allows") },
     Rule { route: "/v1/redis", access: Access::User("Redis: the databases in a person's projects, as their role there allows (docs/members.md)") },
-    Rule { route: "/v1/apps", access: Access::User("roll apps: the services in a person's projects, as their role there allows (docs/members.md)") },
-    // …except what's about the whole deployment, or roll previews' plumbing, or reaches past one
-    // tenant (catalog::OPERATOR_ONLY): the operator's, before any product sees a person.
-    Rule { route: "/v1/apps/health", access: Access::Operator },
+    // `/v1/apps` itself (every service on the deployment) and its event feed stay the operator's;
+    // a person reaches services, projects and transfers.
+    Rule { route: "/v1/apps/services", access: Access::User("roll apps: the services in a person's projects, as their role there allows (docs/members.md)") },
+    Rule { route: "/v1/apps/projects", access: Access::User("roll apps: what apps keeps for a person's projects, as their role there allows (docs/members.md)") },
+    Rule { route: "/v1/apps/transfers", access: Access::User("roll apps: a service offered between projects, decided by each side's admins") },
+    // …except what reaches past one tenant (catalog::OPERATOR_ONLY): the operator's, before any
+    // product sees a person.
     Rule { route: "/v1/apps/services/{id}/environments/{env}/views/{name}", access: Access::Operator },
     Rule { route: "/v1/apps/services/{id}/github", access: Access::Operator },
-    // A sign-in-gated environment's visit is a signed-in person's (apps checks they may open it).
-    Rule { route: "/v1/apps/services/{id}/environments/{env}/visit", access: Access::User("roll apps: a person signs in to a sign-in-gated environment they may open") },
     // roll apps' deploy hooks: the secret is the URL's last segment (`rlk_…`, a hash kept), for CI
     // and registries' webhooks that send no header; anything but a live hook is a 404, and each
     // deploy is in the service's activity with the caller's address (docs/apps/README.md).
@@ -452,9 +453,10 @@ mod tests {
         let served: Vec<&str> = super::RULES
             .iter()
             .filter(|r| matches!(r.access, Access::User(_) | Access::UserOrCredential(_)))
-            .filter_map(|r| r.route.strip_prefix("/v1/").filter(|p| !p.contains('/')))
-            // Orgs and their invites are the workspace product's routes (docs/orgs.md).
-            .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites"))
+            .filter_map(|r| r.route.strip_prefix("/v1/").and_then(|p| p.split('/').next()))
+            // Orgs and their invites are the workspace product's routes (docs/orgs.md), and a
+            // person's own billing account is theirs, no product's.
+            .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites" | "billing"))
             // Postgres' routes are `/v1/projects` and `/v1/endpoints`: the product they're served for.
             .map(|p| match p {
                 "projects" | "endpoints" => "postgres",

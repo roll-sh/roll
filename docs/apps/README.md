@@ -2262,8 +2262,9 @@ roll apps is a member product (docs/members.md, "Built-in roles"): `/v1/apps` is
 at rolld's gate, and a project's members reach its services as their role there allows, decided by
 roll-access's rows like any token (a viewer reads; a developer deploys, writes and reveals in every
 environment but `production`, and changes a service's settings and links only while it has no
-production; an admin or owner does the rest, production's `deploy` included). The deployment's
-`health`, roll previews' `views` and the GitHub App's installations stay the operator's. A second
+production; an admin or owner does the rest, production's `deploy` included). `/v1/apps` itself and
+its event feed (every service on the deployment), the deployment's `health`, roll previews'
+`views`, the GitHub App's installations, plans, imports and SSH stay the operator's. A second
 check inside apps (`gate_resource`, `env_protected`) says production is protected, as rolld's
 resolver does, so a developer's rules reach the rest there too.
 

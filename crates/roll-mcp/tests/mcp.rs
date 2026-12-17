@@ -1267,14 +1267,14 @@ async fn a_token_is_offered_what_it_reaches() {
         // A person's own token's page shows only what their account reaches (as `tools/list` would for
         // them): rules for everything, but Postgres is the operator's, so none of its tools; previews are a
         // member product (their role decides), so its tools are there.
-        let d = Daemon::with_products(vec!["postgres".into(), "previews".into()]);
+        let d = Daemon::with_products(vec!["streams".into(), "previews".into()]);
         let new = serde_json::from_value::<roll_access::store::NewGrant>(json!({ "name": "alices", "rules": [{ "product": "*", "resources": "*", "actions": { "read": "allow" } }] })).unwrap();
         let (g, _) = d.access.store.create(&new, roll_auth::GrantKind::Token, "usr_alice", None, Some("usr_alice")).unwrap();
         let (s, _, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/access/tokens/{}/tools", g.id), None).await;
         assert_eq!(s, StatusCode::OK, "{seen}");
         let tools: Vec<&str> = seen["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(tools.contains(&"workspace_list_projects"), "{tools:?}");
-        assert!(!tools.iter().any(|t| t.starts_with("postgres_")), "a person's token never reaches Postgres: {tools:?}");
+        assert!(!tools.iter().any(|t| t.starts_with("streams_")), "a person's token never reaches streams (not a member product): {tools:?}");
         assert!(tools.contains(&"previews_list"), "a member's role reaches previews: {tools:?}");
     }
     {
