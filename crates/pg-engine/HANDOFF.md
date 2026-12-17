@@ -32976,6 +32976,12 @@ the sequence). Candidate 3a had moved only such a key's error to the first read.
   its index scans evaluate them as they begin (candidate 1's `BitmapRun`). `bitmap_at_init` (SP-GiST / BRIN under SSI)
   locks such an index's whole range without evaluating.
 - The point probe stays on for such a scan: it's decided by the plan (`unique_point`) and probes after binding.
+- Agent 356's review: `start_parallel` binds such a scan first (it's the scan's first read), so the parallel
+  decisions read its ranges and `reads_little` keeps a narrow one serial; before, a deferred scan never took workers
+  (no ranges yet: `range_count() != 1`). `deferred_keys` is decided once per open and passed to `open_scan_as`. A cast
+  to a domain whose CHECK runs something counts (`domain_runs`: user code with no call node in the key). Debug builds'
+  re-checks that a row meets the filter its key range applies skip a filter that runs something (`key_runs`): under
+  the checked build the domain's CHECK ran again for each of the 207 rows (208 notices, 1 in 18.6 and in release).
 - Agent 356's review of 3b: the extension AM's begin is out of `next_stored`, in `begin_am` (cold, out of line, the
   `ssi_fetched_am` pattern): `next_stored` 29,440 -> 25,335 bytes, under its pre-3b 25,559.
 
@@ -32985,7 +32991,10 @@ estimates the condition (estimate_expression_value), roll's doesn't, so the noti
 1, never fetched 1, fetched 2 in 18.6); logged as agent 361's planner gap. Candidate 4 defers such a key, which
 matches 18.6's execution-time call.
 
-**Measured.** Point selects (pi-bsel, 6 x b/n/n/b) 53.22 -> 53.55 K user instructions (+0.64%, the cell's 4% spread);
+**Measured.** Point selects by an exact count (Intel PT of 300 pi-bsel selects a side, the whole process,
+`bench/pt41.sh`): about +18 instructions a select (0.04%): `ScanNode::begin` +10 a call, two a select; `open_scan` runs
+3 times in 300 (the prepared point path reuses its scan), so the key walk isn't paid per select; the totals' ±1% is
+the background threads' idle and timing code. Sampled (pi-bsel, 6 x b/n/n/b) 53.22 -> 53.55 K (+0.64%, the spread);
 an InitPlan-keyed range read (pi-brng, 100 rows, 2 x b/n/n/b) 979.5 -> 977.5 K (-0.20%); the 22 65.100 -> 65.120 G
 (+0.03%, hashes equal).
 
@@ -32999,9 +33008,15 @@ an InitPlan-keyed range read (pi-brng, 100 rows, 2 x b/n/n/b) 979.5 -> 977.5 K (
   40, as before).
 - *big_tables* `bitmap_scans_past_the_model_count_as_they_begin`: a past-model bitmap scan keyed by an InitPlan calling
   `nextval()` takes no dense read; never fetched the sequence is uncalled, fetched it advances once.
+- *Golden*, agent 356's review: a key cast to a domain whose CHECK calls a user's function (`3::a360_rk_d`): never
+  fetched, no notice; fetched, one (18.6 doesn't fold a CoerceToDomain).
+- *big_tables* `deferred_keys_bind_before_the_parallel_decision` (min_parallel_index_scan_size at a page: at its
+  default, this table's ranges all read too little): a constant key's wide range reads with workers, a deferred wide
+  one too once bound, a deferred narrow one (20 rows) without (`PAR_INDEX_WORKERS`, per thread).
 - Mutants, each built and failing: m41-1, keys evaluated at open (`a360_rk_z` scanned and the sequence called for the
   never-fetched index scan); m41-2, the dense read taken for such a bitmap scan (big_tables: "a never fetched scan's
-  InitPlan ran").
+  InitPlan ran"); m41-3, the parallel decision before binding (big_tables: the deferred wide range without workers);
+  m41-4, no domain arm (the never-fetched domain key's notice).
 - The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
   `QC_CHECKED=1` on this head: see the hand-in.
 
