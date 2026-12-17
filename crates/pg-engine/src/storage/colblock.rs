@@ -667,8 +667,8 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize,
     // (`str_body`), a NULL or boolean its tag alone (`cols::skip`'s), and a raw column's bytes as
     // they are; so every row made back from the section is the row it was. Release builds check
     // the section where a layout's mistake would show at its cheapest: its directory read back,
-    // every row's length as the section gives it (`lens_back`: a row's readers take its place in
-    // a block from them) and the rows of a sample made back (`sampled_back`: the first, every
+    // every row's header and length as the section gives them (`lens_back`: a row's readers take
+    // its place in a block from its length) and the rows of a sample made back (`sampled_back`: the first, every
     // 64th, the last). Debug builds make every row back (`made_back`): every test that writes a
     // column block checks the encoder so. Making every block's rows back in release builds too
     // was about a third of the encoder, 2% of a TPC-H load (HANDOFF "Storage format 5: the
@@ -684,9 +684,10 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize,
     true
 }
 
-/// Whether section `d` (in `out`) gives every row of `rows` its length, and their sum as its
-/// `vlen`: each row's header and its columns' values' lengths as `rows_into` sizes them, no row
-/// made. `encode_in`'s release check, with `sampled_back`.
+/// Whether section `d` (in `out`) gives every row of `rows` its header and its length, and
+/// their sum as its `vlen`: each row's header as `rows_into` writes it (against the row's first
+/// bytes) and its columns' values' lengths as `rows_into` sizes them, no value made.
+/// `encode_in`'s release check, with `sampled_back`.
 #[cold]
 #[inline(never)]
 fn lens_back(d: &ColDir, out: &[u8], rows: &[&[u8]]) -> bool {
@@ -699,12 +700,25 @@ fn lens_back(d: &ColDir, out: &[u8], rows: &[&[u8]]) -> bool {
         if all.len() < n {
             all.extend(all.len() as u32..n as u32);
         }
-        let hdr = 1 + varint_len(d.ncols as u64);
+        // (Each row's header as `rows_into` writes it, against the row's first bytes: its tag,
+        // xmin, TID and column count.)
+        let first = if d.tid { ROW_HEADER_TID } else { ROW_HEADER };
+        let mut h = [0u8; 48];
         lens.clear();
-        lens.extend((0..n).map(|r| {
-            let tid = if d.tid { varint_len(d.tb.get(out, r)) + varint_len(d.to.get(out, r)) } else { 0 };
-            hdr + varint_len(d.xmin.get(out, r)) + tid
-        }));
+        for (r, row) in rows.iter().enumerate() {
+            h[0] = first;
+            let mut p = 1;
+            varint_at(&mut h, &mut p, d.xmin.get(out, r));
+            if d.tid {
+                varint_at(&mut h, &mut p, d.tb.get(out, r));
+                varint_at(&mut h, &mut p, d.to.get(out, r));
+            }
+            varint_at(&mut h, &mut p, d.ncols as u64);
+            if row.get(..p) != Some(&h[..p]) {
+                return false;
+            }
+            lens.push(p);
+        }
         for c in 0..d.ncols as usize {
             d.col_lens(out, c, &all[..n], lens);
         }
