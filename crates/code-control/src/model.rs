@@ -1507,6 +1507,10 @@ pub struct Change {
     /// Who turned auto-land on, an owner id (whose landing it is).
     #[serde(skip)]
     pub auto_land_by: Option<String>,
+    /// How landing it lands it: `squash` (GitHub's "Squash and merge": one commit, its title and
+    /// number); none: its commits as they are, rebased onto the default branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub land_method: Option<String>,
     /// Its labels (a GitHub pull request's, or set with `PATCH`); roll previews reads
     /// `preview` and `no-preview`.
     #[serde(default)]

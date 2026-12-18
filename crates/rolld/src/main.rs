@@ -750,7 +750,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         c.code.set_mailbox(std::sync::Arc::new(code::AccountsMail(accounts.clone())));
     }
     // roll apps emails a project's owner what needs them, through their account.
+    // The workspace's live feed (docs/workspace.md, "The live feed"): its streams ask roll accounts
+    // whether a session still works, and its sequencer, pruning and sweep run on one node.
+    workspace.set_sessions(std::sync::Arc::new(workspace::FeedSessions(accounts.clone())));
+    {
+        let cluster = cluster.clone();
+        workspace.run_feed_jobs(std::sync::Arc::new(move || cluster.singleton("workspace:feed")));
+    }
     if let Some(a) = &apps {
+        let apps_weak = std::sync::Arc::downgrade(&a.apps);
+        workspace.probe(roll_workspace::Kind::Service, std::sync::Arc::new(move |s| apps_weak.upgrade().map_or(roll_workspace::Probe::Unknown, |a| a.provisioning_probe(s))));
         a.apps.set_mailbox(std::sync::Arc::new(apps::AccountsMail(accounts.clone())));
         a.apps.set_visitors(std::sync::Arc::new(apps::AccountsVisitors(accounts.clone())));
         // The SSH listener's people: their keys on their accounts.
@@ -956,6 +965,29 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(c) = &code {
         c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach { workspace: workspace.clone(), accounts: people.accounts.clone() }));
+        // A repo's import shows on every canvas it's on as it goes (docs/workspace.md,
+        // "Provisioning"): the workspace keeps it and tells the live feed.
+        let ws = workspace.clone();
+        c.code.on_provisioning(std::sync::Arc::new(move |repo, state, error| {
+            let state = match state {
+                "creating" => roll_workspace::Provisioning::Creating,
+                "ready" => roll_workspace::Provisioning::Ready,
+                _ => roll_workspace::Provisioning::Failed,
+            };
+            let go = || {
+                if let Err(e) = ws.provisioning(roll_workspace::Kind::Repo, repo, state, error) {
+                    tracing::warn!(repo, error = %e, "telling the workspace a repo's import");
+                }
+            };
+            // The workspace's database is blocking: off the runtime's worker where there is one.
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(go),
+                _ => go(),
+            }
+        }));
+        // A repo left `creating` (its tell lost) is asked about by the workspace's sweep.
+        let code_weak = std::sync::Arc::downgrade(&c.code);
+        workspace.probe(roll_workspace::Kind::Repo, std::sync::Arc::new(move |r| code_weak.upgrade().map_or(roll_workspace::Probe::Unknown, |c| c.import_probe(r))));
         // A person's profile secrets (docs/code/bots.md §7.9): their own project, made on first use.
         c.code.set_profile_secrets(std::sync::Arc::new(secrets::ProfileFor { secrets: code_secrets.clone(), accounts: people.accounts.clone() }));
         // Sandboxes on roll's machines bill their project's namespace, else their owner's
@@ -1133,11 +1165,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlq_", move |token, why| secrets.cancel_leaked_value_request(token, why));
     }
     let mut secrets_router = roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::from_roll_mcp));
-    // The home of several regions: each write's answer carries the beacon `seq` after it, so the
-    // caller's reads in a read region wait for it (docs/secrets/multi-region.md, 4.8).
+    // The home of several regions: each write's answer carries the beacon `seq` of the beat after
+    // it, so the caller's reads in a read region wait for it (docs/secrets/multi-region.md, 4.8).
     if regions.as_ref().is_some_and(|r| r.is_home()) {
         let s = secrets.clone();
-        secrets_router = roll_region::stamp(secrets_router, std::sync::Arc::new(move || s.beacon_beat().map_err(|e| e.to_string())), roll_secrets::region::writes);
+        secrets_router = roll_region::stamp(secrets_router, std::sync::Arc::new(move || s.beacon().map_err(|e| e.to_string())), roll_secrets::region::writes);
     }
     router = router.merge(secrets_router).merge(gateways.router());
     // The home of several regions: its beacon, beaten once a second on one node, asked by the

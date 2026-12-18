@@ -368,7 +368,8 @@ pub(crate) struct ChatAsk<'a> {
     pub message: &'a str,
     pub model: Option<String>,
     pub key: &'a str,
-    /// The routine it runs for (§5.12): its repo, its standing approvals.
+    /// The routine it runs for (§5.12): its repo, its standing approvals; its turn starts with what
+    /// the routine holds (`mcp_flow::hand_on`), handed in the write that queues it, before it can start.
     pub routine: Option<&'a str>,
 }
 
@@ -438,6 +439,9 @@ pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, s
         params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t, a.routine],
     )?;
     crate::mcp_flow::hand(c, &turn)?;
+    if let Some(routine) = a.routine {
+        crate::mcp_flow::hand_on(c, routine, &turn)?;
+    }
     c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",

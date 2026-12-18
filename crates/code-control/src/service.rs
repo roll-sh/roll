@@ -450,7 +450,12 @@ impl Code {
         };
         self.store.create_repo(&row.id)?;
         match self.db.insert_repo(&row)? {
-            crate::db::NameClaim::Claimed => {}
+            crate::db::NameClaim::Claimed => {
+                // An import starts with it: its card shows it being made until it's done.
+                if row.import.is_some() {
+                    self.import_state(&row.id, "importing", None);
+                }
+            }
             claim => {
                 self.store.delete_repo(&row.id).await?;
                 return Err(Error::Conflict(match claim {
@@ -674,7 +679,7 @@ impl Code {
 
     // ── writing and landing ──
 
-    fn signature(&self, caller: &Caller, author: Option<&Value>) -> Signature {
+    pub(crate) fn signature(&self, caller: &Caller, author: Option<&Value>) -> Signature {
         let (name, email) = match author {
             Some(Value::String(n)) => (Some(n.as_str()), None),
             Some(v) => (v.get("name").and_then(Value::as_str), v.get("email").and_then(Value::as_str)),
@@ -1357,9 +1362,11 @@ impl Code {
                 self.audit_review_bypass(r, caller, Some(&c.id), &head)?;
             }
         }
+        // Its commits, or (squashing) its one changeset.
+        let tip = self.land_tip(r, c, &self.signature(caller, None)).await?;
         self.db.set_change_state(&c.id, ChangeState::Queued, None, None)?;
         self.emit_change(&self.change_or_404(&c.id)?);
-        match self.land(r, None, head, Some(&c.id)).await {
+        match self.land(r, None, tip, Some(&c.id)).await {
             Ok(LandOutcome::Landed(l)) => {
                 self.landed_by(self.credit(caller).as_ref(), r, &l);
                 self.mark_landed(c, &l, crate::inbox::person(self, caller)?.as_deref())?;
