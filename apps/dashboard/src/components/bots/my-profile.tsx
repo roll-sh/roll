@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
 import { viewerBots, type Profile, type ProfileEntry } from "@/lib/bots-api";
 import { onProfile } from "@/lib/bots-events";
-import { useBotStream } from "@/lib/bots-live";
+import { useBotStream, usePollWhenDown } from "@/lib/bots-live";
 import { ago } from "@/lib/time";
 import { errorText } from "@/lib/error-text";
 import { Failed, Rows, useLoad, useWho } from "./app-ui";
@@ -22,16 +23,38 @@ export function ProfilePage() {
 }
 
 /**
- * What a person's bots keep for them (docs/code/bots.md §7.9), on their own account page and
+ * What a person's bots keep for them (docs/code/bots.md §7.9), on their own profile page and
  * nowhere else: the preferences every turn of theirs reads, the notes a bot reads only when asked
- * in their own chat, and where the secrets went. Each is forgotten with one press; whether other
- * people's bots read the preferences is one switch. Live on their own stream (`profile`).
+ * in their own chat, and the names of the secrets they keep. Each is forgotten from its row (a
+ * secret after a confirm); whether other people's bots read the preferences is one switch. Live on
+ * their own stream (`profile`); read again when the stream comes back, and slowly while it's down.
  */
 export function BotsKeep({ handle }: { handle: string }) {
   const p = useLoad(() => viewerBots.profile(), [handle]);
+  // Each profile event: the secrets' names may have changed too (a card saved one).
+  const [rev, setRev] = useState(0);
   // Their own stream carries the whole profile after any change (theirs, a bot's, an undo).
-  useBotStream([handle], () => {});
-  useEffect(() => onProfile((next) => p.set(next)), [p.set]);
+  const live = useBotStream([handle], () => {});
+  useEffect(
+    () =>
+      onProfile((next, owner) => {
+        // Only the person's own stream speaks for their profile.
+        if (owner.toLowerCase() !== handle.toLowerCase()) return;
+        p.set(next);
+        setRev((n) => n + 1);
+      }),
+    [p.set, handle],
+  );
+  // What changed while the stream was down: read again when it's back.
+  const was = useRef(live);
+  useEffect(() => {
+    if (live && !was.current) {
+      void p.reload();
+      setRev((n) => n + 1);
+    }
+    was.current = live;
+  }, [live, p.reload]);
+  usePollWhenDown(live, () => void p.reload());
   return (
     <section id="bots" className="rise scroll-mt-16">
       <h2 className="text-[15px] font-semibold tracking-[-0.03em]">What your bots keep for you</h2>
@@ -44,14 +67,14 @@ export function BotsKeep({ handle }: { handle: string }) {
       ) : p.status === "absent" || !p.data ? (
         <p className="text-[12.5px] text-subtle">Bots aren&apos;t on this roll.</p>
       ) : (
-        <Kept profile={p.data} onChanged={(next) => p.set(next)} />
+        <Kept profile={p.data} rev={rev} onChanged={(next) => p.set(next)} />
       )}
       </div>
     </section>
   );
 }
 
-function Kept({ profile: p, onChanged }: { profile: Profile; onChanged: (p: Profile) => void }) {
+function Kept({ profile: p, rev, onChanged }: { profile: Profile; rev: number; onChanged: (p: Profile) => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const keep = async (e: ProfileEntry) => {
@@ -81,25 +104,30 @@ function Kept({ profile: p, onChanged }: { profile: Profile; onChanged: (p: Prof
       setBusy(null);
     }
   };
+  const [sharing, setSharing] = useState(false);
   const share = async (on: boolean) => {
+    if (sharing) return;
+    setSharing(true);
     setError(null);
     try {
       onChanged(await viewerBots.setProfileSettings({ other_bots: on }));
     } catch (err) {
       setError(errorText(err));
+    } finally {
+      setSharing(false);
     }
   };
   return (
     <div className="space-y-5">
       <Entries title="Preferences" hint="Every bot working for you reads these." empty="None yet. Tell a bot “remember I prefer pnpm”." list={p.preferences} busy={busy} onForget={forget} onKeep={keep} />
       <Entries title="Notes" hint="A bot reads these only when you ask, in your own chat with it." empty="None yet." list={p.notes} busy={busy} onForget={forget} onKeep={keep} />
-      {p.secrets && <Secrets at={p.secrets} />}
+      {p.secrets && <Secrets at={p.secrets} rev={rev} />}
       <div className="flex items-center gap-4">
         <div className="min-w-0 flex-1">
           <p className="text-[13px]">Your org&apos;s bots read your preferences</p>
           <p className="text-[12px] text-subtle">{p.other_bots ? "When you ask them, in your own turns. Off: only your own bots do." : "Off: only your own bots read them."}</p>
         </div>
-        <Switch checked={p.other_bots} onChange={(on) => void share(on)} aria-label="Your org's bots read your preferences" />
+        <Switch checked={p.other_bots} disabled={sharing} onChange={(on) => void share(on)} aria-label="Your org's bots read your preferences" />
       </div>
       {error && (
         <p role="alert" className="text-[12px] text-danger">
@@ -148,16 +176,30 @@ function Entries({ title, hint, empty, list, busy, onForget, onKeep }: { title: 
 }
 
 /** The secrets kept in their own `profile` project: names only, each with Forget. */
-function Secrets({ at }: { at: { project: string; environment: string } }) {
+function Secrets({ at, rev }: { at: { project: string; environment: string }; rev: number }) {
   const names = useLoad(async () => (await import("@/lib/profile-secret")).profileSecretNames(at), [at.project, at.environment]);
+  // A profile event (a card saved one): read the names again, keeping what's shown meanwhile.
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) {
+      first.current = false;
+      return;
+    }
+    void names.reload();
+  }, [rev, names.reload]);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
   const forget = async (name: string) => {
+    if (busy || !(await confirmAction(`Forget ${name}? Its value is deleted from your own secrets.`, { action: "Forget", danger: true, keep: "Keep it" }))) return;
+    setBusy(name);
     setError(null);
     try {
       await (await import("@/lib/profile-secret")).forgetProfileSecret(at, name);
       names.set((names.data ?? []).filter((n) => n !== name));
     } catch (e) {
       setError(errorText(e));
+    } finally {
+      setBusy(null);
     }
   };
   return (
@@ -173,8 +215,8 @@ function Secrets({ at }: { at: { project: string; environment: string } }) {
           {names.data.map((n) => (
             <li key={n} className="flex items-center gap-3 px-3 py-2">
               <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{n}</span>
-              <button type="button" onClick={() => void forget(n)} className="shrink-0 rounded px-1 text-[12px] text-muted transition-colors hover:text-fg">
-                Forget
+              <button type="button" disabled={busy !== null} onClick={() => void forget(n)} className="shrink-0 rounded px-1 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50">
+                {busy === n ? "Forgetting…" : "Forget"}
               </button>
             </li>
           ))}

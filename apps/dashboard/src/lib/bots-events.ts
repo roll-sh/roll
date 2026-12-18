@@ -22,20 +22,20 @@ export function onAnyBot(fn: (ev: BotLiveEvent, owner: string) => void): () => v
   return () => void listeners.delete(fn);
 }
 
-const profileListeners = new Set<(profile: Profile) => void>();
+const profileListeners = new Set<(profile: Profile, owner: string) => void>();
 
 /**
  * The signed-in person's own profile, live (`profile` on their own owner's stream, bots.md §7.9):
  * the whole record each time. On a reconnect, read it again with `profile()`.
  */
-export function onProfile(fn: (profile: Profile) => void): () => void {
+export function onProfile(fn: (profile: Profile, owner: string) => void): () => void {
   profileListeners.add(fn);
   return () => void profileListeners.delete(fn);
 }
 
 /** From the agents client: the person's profile, as their own stream carried it. */
-export function emitProfile(profile: Record<string, unknown>) {
-  for (const l of profileListeners) l(profile as unknown as Profile);
+export function emitProfile(profile: Record<string, unknown>, owner: string) {
+  for (const l of profileListeners) l(profile as unknown as Profile, owner);
 }
 
 /** From the agents client: one of `owner`'s stream's bots events. */

@@ -24,7 +24,7 @@ export function PlaceCard({ request: r, handle, answering: x }: { request: BotRe
     <div role="group" aria-label={`@${handle} asks: ${r.title}`} style={rising} className={card}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <p className="flex min-w-0 flex-1 basis-60 items-baseline gap-2 text-[13.5px] text-fg/90">
-          <FolderInput aria-hidden className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
+          <FolderInput aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
           <span className="min-w-0 text-pretty">
             {r.title}
             {r.place?.visibility && <span className="ml-1.5 rounded border border-line px-1 py-px text-[11px] text-muted">{r.place.visibility === "private" ? "Private" : "Public"}</span>}
@@ -61,15 +61,20 @@ export function ProfileSecretForm({ request: r, owner, onSaved }: { request: Bot
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The value is in their secrets already: a retry only tells the card, never writes it twice.
+  const [stored, setStored] = useState(false);
   const name = r.profile_secret.name;
   const save = async () => {
-    if (!value) return;
+    if (!value && !stored) return;
     setBusy(true);
     setError(null);
     try {
-      const { saveProfileSecret } = await import("@/lib/profile-secret");
-      await saveProfileSecret(r.profile_secret, value);
-      setValue("");
+      if (!stored) {
+        const { saveProfileSecret } = await import("@/lib/profile-secret");
+        await saveProfileSecret(r.profile_secret, value);
+        setStored(true);
+        setValue("");
+      }
       onSaved?.(await submitAnswer(owner, r, { option: "saved", text: null }));
     } catch (e) {
       setError(errorText(e));
@@ -84,13 +89,17 @@ export function ProfileSecretForm({ request: r, owner, onSaved }: { request: Bot
         void save();
       }}
     >
-      <label className="flex min-w-0 flex-1 basis-52 items-center gap-2 rounded-lg border border-line bg-bg/40 px-2.5 transition-colors focus-within:border-line-2">
-        <KeyRound aria-hidden className="size-3.5 shrink-0 text-subtle" />
-        <span className="sr-only">Value of {name}</span>
-        <input type="password" autoComplete="off" spellCheck={false} value={value} onChange={(e) => setValue(e.target.value)} placeholder={name} className="h-8 min-w-0 flex-1 bg-transparent font-mono text-[12.5px] outline-none placeholder:text-subtle max-sm:h-9" />
-      </label>
-      <button type="submit" disabled={!value || busy} className={`${button} bg-fg text-bg hover:opacity-90`}>
-        {busy ? <Busy on>Saving</Busy> : "Save"}
+      {stored ? (
+        <p className="min-w-0 flex-1 basis-52 text-[12.5px] text-muted">Saved in your own secrets.</p>
+      ) : (
+        <label className="flex min-w-0 flex-1 basis-52 items-center gap-2 rounded-lg border border-line bg-bg/40 px-2.5 transition-colors focus-within:border-line-2">
+          <KeyRound aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0 text-subtle" />
+          <span className="sr-only">Value of {name}</span>
+          <input type="password" autoComplete="off" spellCheck={false} data-1p-ignore data-lpignore="true" value={value} onChange={(e) => setValue(e.target.value)} placeholder={name} className="h-8 min-w-0 flex-1 bg-transparent font-mono text-[12.5px] outline-none placeholder:text-subtle max-sm:h-9" />
+        </label>
+      )}
+      <button type="submit" disabled={(!value && !stored) || busy} className={`${button} bg-fg text-bg hover:opacity-90`}>
+        {busy ? <Busy on>Saving</Busy> : stored ? "Try again" : "Save"}
       </button>
       {error && (
         <p role="alert" className="basis-full text-[12px] text-danger">
@@ -106,7 +115,7 @@ export function ProfileSecretCard({ request: r, handle, owner, answering: x, onS
   return (
     <div role="group" aria-label={`@${handle} asks: ${r.title}`} style={rising} className={card}>
       <div className="flex items-baseline gap-2">
-        <KeyRound aria-hidden className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
+        <KeyRound aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
         <p className="min-w-0 flex-1 text-[13.5px] text-fg/90">
           Keep <code className="rounded bg-fg/[0.06] px-1 py-px font-mono text-[0.9em]">{r.profile_secret.name}</code> in your own secrets
         </p>
@@ -144,7 +153,7 @@ export function ConfirmCard({ request: r, handle, answering: x }: { request: Bot
     <div role="group" aria-label={`@${handle} asks: ${r.title}`} style={rising} className={card}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <p className="flex min-w-0 flex-1 basis-60 items-baseline gap-2 text-[13.5px] text-fg/90">
-          <UserRound aria-hidden className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
+          <UserRound aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
           <span className="min-w-0 text-pretty">
             Keep {kind} from @{handle}: <span className="text-fg">“{quoted || r.title}”</span>
           </span>

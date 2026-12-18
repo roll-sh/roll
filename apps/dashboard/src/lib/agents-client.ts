@@ -263,7 +263,7 @@ export class AgentsClient {
     }
     // A person's own profile: theirs, on their own stream only (`bots-events.ts`).
     if (ev.type === "profile") {
-      emitProfile(ev.profile);
+      emitProfile(ev.profile, this.owner);
       return;
     }
     if (ev.type === "delta" && ev.delta.type === "terminal") {
