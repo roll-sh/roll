@@ -51,7 +51,8 @@ impl Apps {
     /// `image` to deploy another image), or of `upload` (a `roll up` tree).
     /// With `key` (an `Idempotency-Key`), a retry answers the deployment the first call queued.
     pub async fn deploy(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Bytes>, key: Option<&str>) -> Result<Deployment> {
-        self.deploy_as(service, env, body, by, upload, key, false).await
+        // Boxed: a deploy is a deep future, and every caller's stack carries it otherwise.
+        Box::pin(self.deploy_as(service, env, body, by, upload, key, false)).await
     }
 
     /// Whether `revision`, a deploy's, is the head of the branch `env` follows (review 30,
@@ -1574,7 +1575,8 @@ impl Apps {
         // A service's own deploy goes live only with the settings roll checked (docs/mcp.md, "A
         // service's own deploy"): anything that changed them since fails it.
         let did = d.id.clone();
-        if let Some(expect) = self.db(move |s| s.expect_vars(&did)).await?
+        // Boxed: the rollout is a deep future already (a debug build's stack is 2 MiB).
+        if let Some(expect) = Box::pin(self.db(move |s| s.expect_vars(&did))).await?
             && expect != vars_hash
         {
             anyhow::bail!("its settings or variables changed after roll checked them for this deploy; deploy again to put them live");
