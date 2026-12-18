@@ -99,7 +99,7 @@ export interface Bot {
   allow: string[];
   fix_checks: boolean;
   budget: BotBudget;
-  /** It may use its person's GitHub sign-in to find and import repositories (§4.5; default on). */
+  /** It may use its person's GitHub sign-in to find and import repositories (§4.6; default on). */
   github_signin: boolean;
   instructions_rev: number;
   busy: number;
@@ -248,6 +248,8 @@ export type BotActionKind =
   | "resource.created"
   /** A repo the turn made in its space (§4.5): not undoable here. */
   | "repo.created"
+  /** A GitHub repository imported on the person's yes (§4.6): `target` is the new repo (`repo_…`); not undoable. */
+  | "repo.imported"
   /** The turn's person's own profile (§7.9): only that person undoes these, never an admin. */
   | "profile.saved" | "profile.forgotten"
   /** A GitHub repository imported on the person's yes (§4.5): `target` is the new repo (`repo_…`); not undoable. */
@@ -264,7 +266,7 @@ export interface BotAction {
   undoable: boolean;
   /** `resource.created`: its card on its project's canvas (`/dashboard/projects/{id}?resource={kind}:{id}`); null when it's in none. */
   link?: string | null;
-  /** `repo.imported`: the repo's import, live over the agents stream (§4.5). */
+  /** `repo.imported`: the repo's import, live over the agents stream (§4.6). */
   import?: RepoImport | null;
 }
 /** A repo's import as a bot's card and receipt show it, live: importing, then done or error (with why). */
@@ -511,24 +513,30 @@ export interface PlatformAsk {
 }
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked" | "github";
 /**
- * What a card about the person's GitHub sign-in asks (docs/code/bots.md §4.5). `connect` and
+ * What a card about the person's GitHub sign-in asks (docs/code/bots.md §4.6). `connect` and
  * `install` (kind `github`): the button is `codeApi.githubAuthorize(owner, returnTo, request.id)`
  * (`githubInstall` for `install`) from the person's browser, `returnTo` the bot's chat; coming back
  * answers the card and wakes the bot. Its options ("done", "decline") answer it from the chat for a
  * sign-in made elsewhere. `import` (kind `approval`): Import / Decline imports and gives the bot
- * access on one yes; `answer.github` is what happened.
+ * access on one yes, with the visibility shown; `answer.github` is what happened. `pick`: an org's
+ * bot asks the person to pick one of their own repositories. Only the card's person answers it, in
+ * their own signed-in session (§8.7 has the whole contract).
  */
 export interface GithubCard {
-  action: "connect" | "install" | "import";
+  /** `pick` (an org's bot): the person picks one of their own repositories in the dashboard and
+   * answers `{option: "pick", text: "owner/name"}`; the bot never sees their list (§8.7). */
+  action: "connect" | "install" | "import" | "pick";
   reason: "not_connected" | "expired" | "install" | null;
   /** Whose sign-in: the person's own owner, the authorize call's `owner`. */
   owner: string;
   /** The GitHub repository, "owner/name". */
   repo: string | null;
   install_url?: string | null;
-  into?: string;
+  into?: string | null;
   name?: string;
   level?: "read" | "write";
+  /** An import's visibility, as the yes will make it: show it on the card. */
+  visibility?: "private" | "public";
 }
 export interface BotRequest {
   id: string;
@@ -558,7 +566,7 @@ export interface BotRequest {
   profile_secret?: ProfileSecretRequest | null;
   /** A bot's write to the person's profile, pending until they answer `confirm` (or `decline`). */
   profile_confirm?: { entry: string; kind: "preference" | "note"; by: string } | null;
-  /** A card about the person's GitHub sign-in (§4.5); null for every other request. */
+  /** A card about the person's GitHub sign-in (§4.6); null for every other request. */
   github: GithubCard | null;
   title: string;
   body: string;
@@ -572,10 +580,11 @@ export interface BotRequest {
     text: string | null;
     turn?: string | null;
     sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
-    /** An import's outcome (§4.5). */
-    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string };
     /** A placement card's outcome: what was made (`{repo: "owner/name"}`), or why nothing was. */
     place?: { made: { repo?: string } | null } | { error: string; code: string | null } | null;
+    /** An import's outcome (§4.6). */
+    /** `request`: a new connect card when the sign-in died before the yes. */
+    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null; request?: string | null };
   } | null;
   answered_by: string | null;
   deadline: number | null;

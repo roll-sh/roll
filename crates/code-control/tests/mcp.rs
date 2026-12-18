@@ -1463,14 +1463,14 @@ async fn bot_tools_map_onto_their_routes() {
     assert_eq!((chat["id"].clone(), chat["turns"][0]["id"].clone()), (said["session"].clone(), said["id"].clone()), "{chat}");
     let refused = person.tool_err("report", json!({ "owner": "ada", "bot": "rev", "session": chat["id"], "status": "done", "summary": "x" })).await;
     assert!(refused.contains("Only a bot's turn reports"), "{refused}");
-    // A bot's turn uses its person's GitHub sign-in (docs/code/bots.md §4.5): a person's token is
+    // A bot's turn uses its person's GitHub sign-in (docs/code/bots.md §4.6): a person's token is
     // refused, and the bot's turn reaches the routes (a 404 here: no GitHub App).
     let refused = person.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev" })).await;
     assert!(refused.contains("These are a bot's"), "{refused}");
     let turn_token = a.code.mint_turn_token(said["id"].as_str().unwrap(), i64::MAX).unwrap();
     let mut rev = Client::new(&a, Some(turn_token.as_str()));
     rev.initialize("2025-11-25").await;
-    let listed = rev.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev", "query": "app" })).await;
+    let listed = rev.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev", "query": "octo/hello" })).await;
     assert!(listed.contains("not found: GitHub authorization"), "{listed}");
     let asked = rev.tool_err("import_github_repo", json!({ "owner": "ada", "bot": "rev", "repo": "octo/hello", "installation_id": 7 })).await;
     assert!(asked.contains("not found: GitHub authorization"), "{asked}");

@@ -245,7 +245,7 @@ pub(crate) fn actions_of(code: &Code, turn: &str) -> Vec<Value> {
         .unwrap_or_default()
         .into_iter()
         .map(|mut a: Value| {
-            // An imported repo's progress, live (§4.5).
+            // An imported repo's progress, live (§4.6).
             if a["kind"] == "repo.imported" {
                 a["import"] = super::github::import_of(code, a["target"].as_str().unwrap_or_default());
             }

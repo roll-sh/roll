@@ -3163,7 +3163,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
     // What a bot used this month: its members read it (no message, no transcript).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/usage", "agents", R, one(&["owner"], "owner")),
-    // A bot's turn using its person's GitHub sign-in (docs/code/bots.md §4.5): roll code answers
+    // A bot's turn using its person's GitHub sign-in (docs/code/bots.md §4.6): roll code answers
     // only the bot's own turn token. Importing opens the person's card (their yes imports).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/github/import", "agents", W, one(&["owner"], "owner")),

@@ -354,7 +354,7 @@ impl Code {
 
     /// [`Code::create_repo`]; a GitHub source is checked with the authorization kept under
     /// `signin` (a person's own owner: a bot's import their card approved, docs/code/bots.md
-    /// §4.5) instead of the target owner's, and for the admin too.
+    /// §4.6) instead of the target owner's, and for the admin too.
     pub(crate) async fn create_repo_with(self: &Arc<Self>, caller: &Caller, input: &Value, signin: Option<&str>) -> Result<RepoRow> {
         let s = |k: &str| input.get(k).and_then(Value::as_str);
         let owner_name = s("owner").ok_or_else(|| Error::Invalid("owner is required".into()))?;

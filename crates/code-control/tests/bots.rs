@@ -4701,7 +4701,9 @@ impl World {
     /// Ana's own bot `helper`, on her own machine (connected here).
     async fn helper(&self, url: &str) -> Home {
         let ana = Home::connect(self, url, "ana").await;
-        let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine } });
+        // No repos (since #2961 a bot made without a list has Full access, and a chat with a repo is
+        // that repo's owner's space): its chat has no repo, so its space is Ana's own.
+        let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine }, "access": [] });
         let (s, v) = self.as_person("ana", "POST", "/v1/code/agents/ana/bots", Some(body)).await;
         assert_eq!((s, v["personal"].as_bool()), (StatusCode::CREATED, Some(true)), "{v}");
         ana

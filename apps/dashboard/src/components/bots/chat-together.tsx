@@ -136,9 +136,9 @@ const ACTION_ICON: Record<BotAction["kind"], typeof BotIcon> = {
   "routine.approved": CalendarCheck,
   "resource.created": Box,
   "repo.created": FolderGit2,
+  "repo.imported": GitBranchPlus,
   "profile.saved": UserRound,
   "profile.forgotten": UserRound,
-  "repo.imported": GitBranchPlus,
 };
 
 /**

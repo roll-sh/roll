@@ -1071,7 +1071,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // routine's turn in its routine's repo, when it names one (§5.12).
     let chat = s.subject_kind == "chat";
     if chat {
-        // A turn roll queued for one repo (an import's next turn, §4.5) works there while the bot
+        // A turn roll queued for one repo (an import's next turn, §4.6) works there while the bot
         // reaches it; else the best one.
         let wanted: Option<String> = code.db.sql().query_row("SELECT repo_id FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().map_err(retry)?.flatten();
         let reaches = |id: &str| {
