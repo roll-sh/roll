@@ -2554,7 +2554,9 @@ fn is_distinct_body() {
         }
     }
     s.state.db.store.flush_memtables().unwrap();
-    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    // (A parallel plan whatever the table's size: the probe is whether the filter is a kernel
+    // the workers can run.)
+    s.query("ANALYZE dt; SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 0; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0").unwrap();
     let started = pg_engine::exec::parscan::started;
     for (test, same) in [
         ("a IS DISTINCT FROM 3", "(a <> 3 OR a IS NULL)"),
