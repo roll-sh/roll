@@ -48,6 +48,13 @@
 #   QC_DIR     scratch (default ~/.cache/qc-$QC_PREFIX); QC_BASE (default origin's branch)
 #   QC_PROFILE cargo profile (default verify: release without LTO, as the train builds)
 #   QC_SKIP    steps to skip, comma-separated (regress,iso,dump without containers; clippy; crash)
+#   QC_TRAIN_WAIT=0  don't wait for the batch train. Otherwise nothing here runs a test while a
+#              train does (its stages run the same tests on the same CPUs, and a test that fails
+#              under that load costs the train a pass): before the reference suites, the tests,
+#              the crash step and the checked step, and between the suites, it waits with
+#              tools/train-wait.sh, which gives this job's heavy slot back meanwhile. A wait of a
+#              minute or more is a line of its own ("qc train ok <seconds>s ..."). Its builds go
+#              on: compiling beside a train's test stages is allowed
 #   QC_TESTS   more test binaries (names under tests/, space-separated); QC_ALL=1 runs all of them
 #   QC_DRY=1   print the diff step's choice of tests and stop
 #   QC_PGO     a tools/dist-pgo.sh output dir: the shipped build's check (HANDOFF "The shipped
@@ -82,11 +89,21 @@ run() { b=$(bin "$1"); shift; [ -n "$b" ] || { echo "no binary built"; return 1;
 
 # The reference suites, in their own process group (re-run of this script with QC_REF_CHAIN=1):
 # one status line each to $D/ref.status.
+# Wait while a batch train runs (QC_TRAIN_WAIT above), one reading when none does.
+train_gap() {
+  [ "${QC_TRAIN_WAIT:-1}" = 0 ] && return 0
+  tw=$(now)
+  TRAIN_WAIT_READINGS=${TRAIN_WAIT_READINGS:-1} "$TOOLS/train-wait.sh"
+  [ $(( $(now) - tw )) -lt 60 ] || echo "qc train ok $(( $(now) - tw ))s waited for the batch train before $1"
+}
 if [ "${QC_REF_CHAIN:-}" = 1 ]; then
   . "$TOOLS/ref-suites.sh"
   set -- $(echo "$QC_PORTS" | tr , ' ')
+  # (The main run parks the job's slot; this one only waits.)
+  unset HEAVY_SLOT_FILE
   for suite in regress iso dump; do
     skip $suite && continue
+    train_gap "$suite" >>"$D/train-waits"
     case $suite in regress) port=$1 ;; iso) port=$2 ;; dump) port=$3 ;; esac
     if ref_suite $suite "$port" "$4"; then echo "$suite ok $REF_SECS $REF_DETAIL"
     elif [ $suite = regress ]; then
@@ -261,7 +278,8 @@ if [ $REF = 1 ]; then
       "$TOOLS/ref-containers.sh" up "$P" "$D" "$IR" >>"$D/containers.log" 2>&1; rc=$?
   fi
   [ $rc = 0 ] || fail containers "$T0" "$(tail -1 "$D/containers.log")"
-  : >"$D/ref.status"
+  train_gap "the reference suites"
+  : >"$D/ref.status"; : >"$D/train-waits"
   export QC_REF_CHAIN=1 QC_PREFIX QC_PORTS QC_DIR="$D" QC_PROFILE="$PROF" QC_SKIP="${QC_SKIP:-}"
   setsid "$TOOLS/quick-check.sh" </dev/null >"$D/ref-chain.log" 2>&1 &
   REFPID=$!; KILLGRPS="$KILLGRPS $REFPID"
@@ -339,6 +357,7 @@ ref_failed() {
   step=$1 secs=$3; shift 3
   echo "qc $step FAIL ${secs}s $* (log: $D/$step.log)"; cleanup; exit 1
 }
+train_gap "the tests"
 t=$(now); : >"$D/tests.log"
 for s in $SEL; do
   echo "=== $s" >>"$D/tests.log"
@@ -348,6 +367,7 @@ for s in $SEL; do
 done
 line tests ok "$t" "$(grep -o '[0-9]* passed' "$D/tests.log" | awk '{s += $1} END {print s}') passed in $(echo $SEL | wc -w) binaries"
 if [ $CRASH = 1 ]; then
+  train_gap "the crash step"
   t=$(now)
   CRASH_SEEDS=1,2,3 CRASH_ROUNDS=2 run $CR >"$D/crash.log" 2>&1 ||
     fail crash "$t" "seeds 1-3 x 2: $(grep -m1 'panicked' "$D/crash.log")"
@@ -366,6 +386,7 @@ if [ $CRASH = 1 ]; then
   line crash ok "$t" "seeds 1-3 x 2 rounds, power_cut_at_every_point, power_cut_after_a_full_disk_at_every_point${CR#crash_random}$BIN${STALE:-}"
 fi
 if [ -n "${QC_CHECKED:-}" ]; then
+  train_gap "the checked step"
   t=$(now); : >"$D/checked.log"
   wait "$CHECKB"; artifacts @checked <"$D/build-checked.json" >>"$D/bins"
   for s in $SEL; do
@@ -396,4 +417,5 @@ if [ $REF = 1 ]; then
   done
   KILLGRPS=
 fi
+[ -s "$D/train-waits" ] && cat "$D/train-waits"
 line all ok "$T0" "$(git rev-parse --short=9 HEAD)$([ -n "$(git status --porcelain --untracked-files=no)" ] && echo ' + uncommitted changes')"
