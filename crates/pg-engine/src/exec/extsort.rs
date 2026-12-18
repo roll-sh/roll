@@ -641,8 +641,10 @@ impl ExtSort {
             } else {
                 let text = |v: &Value, t: &DataType| crate::types::text::format_value(v, t, ctx.fmt());
                 let w = crate::catalog::relsize::datum_width(v, ty, &text) as i64;
-                // (A short varlena is its bytes and one: unpacked, its bytes and four.)
-                if self.datum_made && w <= 127 { w + 3 } else { w }
+                // (A short varlena is its bytes and one: unpacked, its bytes and four. Only a
+                // varlena has the two headers, and one stored plain has four either way.)
+                let short = w <= 127 && crate::catalog::relsize::typlen(ty) == -1 && !crate::catalog::relsize::plain_storage(ty);
+                if self.datum_made && short { w + 3 } else { w }
             };
             return (0, 4 + n + trail);
         }
