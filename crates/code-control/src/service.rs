@@ -664,7 +664,7 @@ impl Code {
 
     // ── writing and landing ──
 
-    fn signature(&self, caller: &Caller, author: Option<&Value>) -> Signature {
+    pub(crate) fn signature(&self, caller: &Caller, author: Option<&Value>) -> Signature {
         let (name, email) = match author {
             Some(Value::String(n)) => (Some(n.as_str()), None),
             Some(v) => (v.get("name").and_then(Value::as_str), v.get("email").and_then(Value::as_str)),
@@ -1347,9 +1347,11 @@ impl Code {
                 self.audit_review_bypass(r, caller, Some(&c.id), &head)?;
             }
         }
+        // Its commits, or (squashing) its one changeset.
+        let tip = self.land_tip(r, c, &self.signature(caller, None)).await?;
         self.db.set_change_state(&c.id, ChangeState::Queued, None, None)?;
         self.emit_change(&self.change_or_404(&c.id)?);
-        match self.land(r, None, head, Some(&c.id)).await {
+        match self.land(r, None, tip, Some(&c.id)).await {
             Ok(LandOutcome::Landed(l)) => {
                 self.landed_by(self.credit(caller).as_ref(), r, &l);
                 self.mark_landed(c, &l, crate::inbox::person(self, caller)?.as_deref())?;
