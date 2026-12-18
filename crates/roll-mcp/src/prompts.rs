@@ -70,8 +70,6 @@ pub const FRONTED: &[&str] = &[
 pub(crate) const PENDING: &[(&str, &str, &str)] = &[
     ("code_list_github_repos", "feat/bots-github-import", "2026-12-17"),
     ("code_import_github_repo", "feat/bots-github-import", "2026-12-17"),
-    ("search_link_postgres", "feat/search-roll-postgres-connector", "2026-12-17"),
-    ("search_get_postgres_link", "feat/search-roll-postgres-connector", "2026-12-17"),
     ("code_save_to_profile", "feat/bots-personal-space", "2026-12-17"),
     ("save_to_profile", "feat/bots-personal-space", "2026-12-17"),
     ("read_my_profile", "feat/bots-personal-space", "2026-12-17"),
