@@ -6341,6 +6341,25 @@ HANDOFF "A bpchar column's planner end read from its index" has what changed. Pl
   its 400,000 rows (a profile of such plans before: `Planner::endpoint` 91% inclusive, `l2prof.sh cplan`).
 - TPC-H SF1's 22 (lane C, hashes equal): 65.110 / 65.099 G → 65.091 / 65.149 G; peak anon+shmem 1,605-1,610 MB both.
 
+## An index-only run of one key's entries taken again: the plain dist pair (2026-12-18, agent 352)
+
+**b137** = origin `1b1278c5be`, **n137** = cand/a352-37's code on it (`5191f3c64c`). `ios.sh` (300,000 rows; M user
+instructions an execution, ten counted), lane A, B N N B, and 18.6:
+
+| cell | b137 | n137 | 18.6 |
+|---|---:|---:|---:|
+| gm idx (`SELECT m, count(*) … GROUP BY m`, GroupAggregate over IOS) | 413.1 / 412.1 | 196.4 / 196.4 | 202.3 |
+| gm seq | 304.3 / 304.3 | 304.3 / 304.3 | 341.5 |
+| gm, 2 workers (Parallel IOS) | 453.8 / 453.8 | 441.4 / 441.6 | 226.1 |
+| dm idx (`SELECT DISTINCT m`, Unique over IOS) | 375.5 / 375.5 | 191.0 / 191.0 | 165.9 |
+| gn idx (`SELECT m … GROUP BY m`) | 374.3 / 374.3 | 190.5 / 190.5 | 164.7 |
+| gn, 2 workers | 426.0 / 426.1 | 414.3 / 419.8 | 186.7 |
+| gi idx (`GROUP BY id`, a group a row) | 1,123.5 / 1,123.5 | 1,130.7 / 1,130.6 | 914.7 |
+| sm / si idx (sums: not taken again) | 329.9 / 1,427.0–1,431.2 | 329.9 / 1,431.1 | 348.3 / 1,078.2 |
+
+crng 99.88 / 99.94 -> 99.91 / 99.88 G; cpsel 37.27 / 37.23 -> 37.21 / 37.18 G; psel 6.68 / 6.66 -> 6.75 / 6.70 G (no code
+of the change on its path: layout); TPC-H SF1's 22 65.095 / 65.112 -> 65.119 / 65.123 G, hashes equal.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds

@@ -31309,6 +31309,23 @@ Reviews: agent 356 (scan.rs), the coordinator.
 Gated on `e09c9cc7c6` (origin `f2aef75d6b`: the whole golden suite, the mutant, QC_CHECKED); replayed onto `f9455043e6`
 with the same code, the whole golden suite and `index_key_format` again there.
 
+## An index-only run of one key's entries taken again undecoded (agent 352)
+
+`SELECT m, count(*) FROM t GROUP BY m` over an Index Only Scan (300,000 rows, 1,000 groups; the default plan) cost 413 M
+user instructions against 18.6's 202 M and roll's own Seq Scan's 304 M: each entry was decoded (`Decode::ios_row`, a
+new Vec), its word key made and hashed (`Partials::row_words` / `add_words`), 1,377 instructions a row (Intel PT).
+Now the aggregating scan's index-only row path remembers the bytes the last row it took was decoded from
+(`Partials::note_span`: the entry from offset 8 to the end of the last column read); an entry beginning with them has
+the same values (the encoding is prefix-free), so its counts go to the last group unmade (`repeats` / `repeat_last`).
+Only for `repeatable` specs: words, every state a count of nothing or of a key column, keys columns or constants, not
+hash-ordered (`Spec::seq`: a row of an existing group still grows simplehash's model at its threshold); no filter or
+stages. The span is cleared by `take`, `row`, `batch_row` and `batch_run`; `ios_row`'s Vec is reused (LazyBuf).
+gm 413 -> 196 M (18.6: 202), dm / gn -49%; with 2 workers few rows reach this path (gm -2.7%, gn -2%; which path the workers' runs take is left unmeasured). A group a row
+(`GROUP BY id`) +0.6%: the span compared and copied for nothing. Tests: golden `a352_ios_runs` (18.6), parallel_scan
+`an_index_runs_rows_are_taken_again` (serial counter; rows equal in parallel). Mutants: a sum repeated, the whole entry
+compared, a span one byte short fail; the seq gate removed and the span kept across `take` survive (`get_mut` on the
+taken part's words finds nothing). Reviews: 356 (parscan.rs), 362 (partial.rs).
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
