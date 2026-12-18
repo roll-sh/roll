@@ -741,6 +741,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "base_branch", "TEXT"),
     // How landing a change lands it (`squash`; none: its commits, rebased).
     ("changes", "land_method", "TEXT"),
+    // Who wrote the words a change closes an issue by (a person's owner id).
+    ("change_closes", "by_id", "TEXT"),
 ];
 
 /// An owner token as a request resolves it.
@@ -1351,7 +1353,7 @@ impl Db {
                 params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.base_branch, n.trusted, n.draft, n.opened_by, t, t],
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
-            crate::closes::sync(c, id, repo_id, n.title, n.body)?;
+            crate::closes::sync(c, id, repo_id, n.body, n.opened_by)?;
             let mut p = crate::webhooks::Promises::default();
             p.promise(c, repo_id, "change", id, None)?;
             Ok(p)
@@ -1987,7 +1989,11 @@ impl Db {
 
     fn with_changes(&self, mut w: WorkItem) -> Result<WorkItem> {
         // The changes that do it, and those that say they close it ("Fixes #12").
-        w.linked = self.sql.query("SELECT id, number, title, state FROM changes WHERE work_item = ?1 OR id IN (SELECT change_id FROM change_closes WHERE work_id = ?1) ORDER BY number", [w.id.as_str()], |r| {
+        // Only its own repo's: another repo's change (a private one's title) isn't the issue's readers' to see.
+        w.linked = self.sql.query(
+            "SELECT id, number, title, state FROM changes WHERE (work_item = ?1 OR id IN (SELECT change_id FROM change_closes WHERE work_id = ?1)) AND repo_id = ?2 ORDER BY number",
+            [w.id.as_str(), w.repo_id.as_str()],
+            |r| {
             Ok(crate::model::LinkedChange { id: r.get(0)?, number: r.get::<_, i64>(1)? as u64, title: r.get(2)?, state: r.get(3)? })
         })?;
         w.changes = w.linked.iter().map(|c| c.id.clone()).collect();
@@ -2167,7 +2173,8 @@ impl Db {
 
     // ── change flags ──
 
-    pub fn update_change_meta(&self, id: &str, title: Option<&str>, body: Option<&str>, draft: Option<bool>, labels: Option<&[String]>) -> Result<()> {
+    /// A change's title, body, draft and labels; `by` (a person's owner id) wrote them.
+    pub fn update_change_meta(&self, id: &str, title: Option<&str>, body: Option<&str>, draft: Option<bool>, labels: Option<&[String]>, by: Option<&str>) -> Result<()> {
         let labels = labels.map(|l| serde_json::to_string(l).unwrap_or_else(|_| "[]".into()));
         let t = now();
         self.write(|c| {
@@ -2176,9 +2183,9 @@ impl Db {
                 params![title, body, draft, labels, t, id],
             )?;
             // What it says it closes, as its words read now.
-            if title.is_some() || body.is_some() {
-                for (repo, title, body) in c.query("SELECT repo_id, title, body FROM changes WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-                    crate::closes::sync(c, id, &repo, &title, &body)?;
+            if body.is_some() {
+                for (repo, body) in c.query("SELECT repo_id, body FROM changes WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    crate::closes::sync(c, id, &repo, &body, by)?;
                 }
             }
             Ok(())

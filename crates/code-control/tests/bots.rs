@@ -4199,8 +4199,9 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     let check = |status: &str| json!({ "name": "build", "status": status, "source": "external" });
     w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(check("running")), A).await;
     let at = format!("/v1/code/changes/{change}/auto-land");
-    let (s, c) = w.as_person("ana", "PUT", &at, None).await;
-    assert_eq!((s, &c["auto_land"]), (StatusCode::OK, &json!({ "by": "ana" })), "{c}");
+    // Squashed when it lands, as Land would.
+    let (s, c) = w.as_person("ana", "PUT", &at, Some(json!({ "method": "squash" }))).await;
+    assert_eq!((s, &c["auto_land"], c["land_method"].as_str()), (StatusCode::OK, &json!({ "by": "ana" }), Some("squash")), "{c}");
     // Its check still running: it waits (a while: the finished check itself is what tells it).
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(w.a.req("GET", &format!("/v1/code/changes/{change}"), None, A).await.1["state"], "open");
@@ -4215,6 +4216,8 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     }
     assert_eq!(landed["state"], "landed", "{landed}");
     assert_eq!(landed["ended_by"], "ana", "{landed}");
+    let log = w.a.req("GET", "/v1/code/repos/acme/web/log?limit=1", None, A).await.1;
+    assert_eq!(log["items"][0]["message"].as_str().unwrap().lines().next(), Some(format!("c (#{})", landed["number"]).as_str()), "{log}");
     // She hears it landed (her inbox), though nobody's told of what they did themselves.
     let inbox = w.as_person("ana", "GET", "/v1/code/inbox?reason=auto_land", None).await.1;
     assert_eq!(inbox.as_array().map(Vec::len), Some(1), "{inbox}");

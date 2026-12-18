@@ -9,7 +9,8 @@ use code_sql::params;
 use code_store::{ChangesetId, RebaseStop, Signature};
 
 pub(crate) const SCHEMA: &str = r#"
--- A squashing change's one changeset, made for its head (`land_method` = squash).
+-- A squashing change's one changeset, made for its head, base and message (`head` holds the three's
+-- key, `Code::land_tip`'s: a changed title or description makes it again).
 CREATE TABLE IF NOT EXISTS change_squash (
     change_id TEXT PRIMARY KEY,
     head TEXT NOT NULL,
@@ -37,21 +38,31 @@ impl Code {
         Ok(())
     }
 
-    /// What landing `c` lands: its head, or (squashing) its one changeset for that head, made the
-    /// first time with `committer`. 409 `squash_too_long` past what a squash reads.
+    /// What landing `c` lands: its head, or (squashing) its one changeset for that head, base and
+    /// message, made the first time with `committer`. 409 `squash_too_long` past what a squash
+    /// reads, `nothing_to_squash` when its commits change nothing over its base.
     pub(crate) async fn land_tip(&self, r: &RepoRow, c: &Change, committer: &Signature) -> Result<ChangesetId> {
         let head = self.store.resolve_or_404(&r.id, &c.head)?;
         if c.land_method.as_deref() != Some("squash") {
             return Ok(head);
         }
+        // What it's made from: a new head, base, title or description makes it again.
+        let key = {
+            use roll_crypto::sha2::{Digest, Sha256};
+            format!("{}:{}", c.head, hex::encode(&Sha256::digest(format!("{}\n{}", c.base, message(c)).as_bytes())[..12]))
+        };
         let kept: Option<String> =
-            self.db.sql().query("SELECT squashed FROM change_squash WHERE change_id = ? AND head = ?", params![c.id, c.head], |x| x.get(0))?.into_iter().next();
+            self.db.sql().query("SELECT squashed FROM change_squash WHERE change_id = ? AND head = ?", params![c.id, key], |x| x.get(0))?.into_iter().next();
         if let Some(kept) = kept {
             return Ok(self.store.resolve_or_404(&r.id, &kept)?);
         }
         let base = self.store.resolve_or_404(&r.id, &c.base)?;
         let author = self.store.changeset(&r.id, &head).map_err(Error::Internal)?.map(|cs| cs.author).ok_or_else(|| Error::NotFound(format!("changeset {}", c.head)))?;
         let squashed: ChangesetId = match self.store.squash(&r.id, &head, &base, author, committer, message(c)).await.map_err(Error::Internal)? {
+            // Its commits undo each other: nothing would land but main as it was.
+            Ok(id) if id == base => {
+                return Err(Error::Coded(409, "nothing_to_squash", format!("change {}'s commits change nothing over its base", c.number)));
+            }
             Ok(id) => id,
             Err(RebaseStop::TooLong) => {
                 return Err(Error::Coded(
@@ -66,7 +77,7 @@ impl Code {
         self.db.sql().write(|x| {
             Ok::<_, Error>(x.execute(
                 "INSERT INTO change_squash (change_id, head, squashed) VALUES (?, ?, ?) ON CONFLICT (change_id) DO UPDATE SET head = excluded.head, squashed = excluded.squashed",
-                params![c.id, c.head, id],
+                params![c.id, key, id],
             )?)
         })?;
         Ok(squashed)

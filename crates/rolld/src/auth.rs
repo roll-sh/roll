@@ -75,6 +75,9 @@ pub const RULES: &[Rule] = &[
     // A note mail's one-click unsubscribe link (RFC 8058): a mail program POSTs it with no session.
     // Its token is signed for one person and only stops their mail about notes (HMAC, 90 days).
     Rule { route: "/v1/previews/unsubscribe", access: Access::Public("previews' one-click unsubscribe links: the signed token in the URL is the credential") },
+    // roll code's mail's (the inbox's email): a person signed in on the API's site presses the
+    // page's button with their cookie, and no CSRF header, as apps' and previews' do.
+    Rule { route: "/v1/code/email/unsubscribe", access: Access::Public("roll code's one-click unsubscribe links: the signed token in the URL is the credential") },
     Rule { route: "/v1/previews/{id}/screenshot.png", access: Access::Public("a public preview's screenshot behind a signed, expiring link (GitHub fetches the pull request comment's image anonymously)") },
     // roll code has owners and tokens of its own (docs/code/http-api.md "Auth"): public repos and
     // pages read anonymously, git per its own rules, GitHub/Slack/Discord/Linear webhooks verify
