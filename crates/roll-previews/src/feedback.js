@@ -189,7 +189,7 @@ textarea{min-height:72px;resize:vertical}
 <div class="list" hidden role="list" aria-label="Feedback on this page"></div>
 <form class="list flags" hidden aria-label="Flags for your view"></form>
 <div class="list review" hidden role="list" aria-label="This page against main's"></div>
-<div class="bar"><span class="kept" hidden tabindex="0" role="note"><span class="dot"></span>Session kept for your team</span><button class="count reviewbtn" type="button" hidden aria-label="This page against main's" aria-expanded="false">Review</button><button class="count mainbtn" type="button" hidden aria-label="This page on main's preview">Main</button><button class="count flagbtn" type="button" hidden aria-label="Flags for your view">Flags</button><button class="count" type="button" hidden aria-label="Feedback on this page"></button><button class="btn" type="button" aria-label="Leave feedback on this page"><span class="dot"></span>Feedback</button></div>
+<div class="bar"><span class="kept" hidden tabindex="0" role="note"><span class="dot"></span>Session kept for your team</span><button class="count signbtn" type="button" hidden>Sign off</button><button class="count reviewbtn" type="button" hidden aria-label="This page against main's" aria-expanded="false">Review</button><button class="count mainbtn" type="button" hidden aria-label="This page on main's preview">Main</button><button class="count flagbtn" type="button" hidden aria-label="Flags for your view">Flags</button><button class="count" type="button" hidden aria-label="Feedback on this page"></button><button class="btn" type="button" aria-label="Leave feedback on this page"><span class="dot"></span>Feedback</button></div>
 <form class="card" hidden>
   <div class="muted">On <code class="where"></code></div>
   <input class="name" placeholder="Your name" aria-label="Your name" maxlength="40" hidden>
@@ -201,7 +201,7 @@ textarea{min-height:72px;resize:vertical}
   <div class="row"><button type="button" class="cancel">Cancel</button><button type="submit" class="go">Post in roll</button></div>
 </form>`;
   const $ = (s) => root.querySelector(s);
-  const btn = $(".btn"), form = $("form.card"), box = $(".box"), note = $("textarea"), where = $(".where"), count = $(".count:not(.flagbtn):not(.mainbtn):not(.reviewbtn)"), list = $("div.list");
+  const btn = $(".btn"), form = $("form.card"), box = $(".box"), note = $("textarea"), where = $(".where"), count = $(".count:not(.flagbtn):not(.mainbtn):not(.reviewbtn):not(.signbtn)"), list = $("div.list");
   let picking = false, picked = null;
   const name = $("input.name"), said = $(".said");
   // Said while a session can be kept (the recorder is running and the project keeps them).
@@ -476,7 +476,24 @@ textarea{min-height:72px;resize:vertical}
     if (acts.childNodes.length) item.append(acts);
     return item;
   };
+  // Sign-off (Chromatic's UI Review, of the preview as a whole): where the project asks named
+  // people to sign off on a change's preview, how many have at this head. Signing off is roll's:
+  // the button opens the preview's sheet there, where a person named for it signs off, so nothing
+  // on this page (its own script included) can sign off for anyone. Counts only, never who.
+  const signBtn = $(".signbtn");
+  const signOff = (s) => {
+    const shown = !!(TARGET && s && typeof s.asked === "number" && typeof s.signed === "number" && (s.state === "waiting" || s.state === "signed"));
+    signBtn.hidden = !shown;
+    if (!shown) return;
+    const done = s.state === "signed";
+    signBtn.textContent = done ? `Signed off · ${s.signed}` : `Sign off · ${s.signed} of ${s.asked}`;
+    const what = done ? "Everyone asked has signed off on this preview at this push" : `${s.signed} of ${s.asked} asked have signed off on this preview at this push: open roll to sign off`;
+    signBtn.title = what;
+    signBtn.setAttribute("aria-label", what);
+  };
+  signBtn.addEventListener("click", () => window.open(`${TARGET}&fb_sign_off=1`, "_blank", "noopener"));
   const review = (r) => {
+    signOff(r && r.sign_off);
     if (!r || !r.compared || !Array.isArray(r.pages) || !r.pages.length) return;
     const branch = typeof r.branch === "string" ? r.branch : "main";
     const most = Math.max(0, ...r.pages.map((p) => (typeof p.percent === "number" ? p.percent : 0)));
@@ -497,7 +514,7 @@ textarea{min-height:72px;resize:vertical}
     const loadReview = () => {
       if (seen === location.pathname) return;
       seen = location.pathname;
-      reviewBtn.hidden = reviewList.hidden = true;
+      reviewBtn.hidden = reviewList.hidden = signBtn.hidden = true;
       unpin();
       fetch(`/__roll/review.json?path=${encodeURIComponent(location.pathname)}`, { credentials: "same-origin" })
         .then((r) => (r.ok ? r.json() : null))

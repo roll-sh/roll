@@ -177,17 +177,19 @@ impl Priority {
 /// What of a preview waits on one person (`GET /v1/previews?for=me`, `Preview.waiting`): its
 /// change asks them for a review of its head, and how many of its open notes are assigned to
 /// them or mention them with no word of theirs after ([`Note::mentions_waiting`]). A note that is
-/// both counts as assigned.
+/// both counts as assigned. `sign_off`: it asked them to sign off at its head, and they haven't.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Waiting {
     pub review: bool,
     pub assigned: u32,
     pub mentions: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sign_off: bool,
 }
 
 impl Waiting {
     pub fn any(&self) -> bool {
-        self.review || self.assigned > 0 || self.mentions > 0
+        self.review || self.assigned > 0 || self.mentions > 0 || self.sign_off
     }
 }
 
@@ -410,13 +412,16 @@ pub enum Why {
     /// A note was assigned to them (docs/previews.md, "Notes assigned, with a priority"): their
     /// `preview_mail` decides it too.
     Assigned,
+    /// A change's preview asks them to sign off at a head (docs/previews.md, "A sign-off from the
+    /// people you name"): their `preview_mail` decides it too.
+    SignOff,
 }
 
 impl Why {
     /// Told to an account (`usr_…`) roll already matched, under their `preview_mail`; the others
     /// go to a handle, under their [`NoteMail`].
     pub fn by_account(self) -> bool {
-        matches!(self, Why::Failed | Why::Assigned)
+        matches!(self, Why::Failed | Why::Assigned | Why::SignOff)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -426,6 +431,7 @@ impl Why {
             Why::Mention => "mention",
             Why::Failed => "failed",
             Why::Assigned => "assigned",
+            Why::SignOff => "sign_off",
         }
     }
 
@@ -436,6 +442,7 @@ impl Why {
             "mention" => Why::Mention,
             "failed" => Why::Failed,
             "assigned" => Why::Assigned,
+            "sign_off" => Why::SignOff,
             _ => Why::Thread,
         }
     }
@@ -487,7 +494,8 @@ impl NoteMail {
 }
 
 /// What a one-click unsubscribe link stops (each signs its own scope): one person's mail about
-/// notes, or their `preview_mail` (their pushes' failed previews and notes assigned to them), in
+/// notes, or their `preview_mail` (their pushes' failed previews, notes assigned to them and
+/// sign-offs asked of them), in
 /// every project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsubscribe {

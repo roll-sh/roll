@@ -3008,6 +3008,28 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   a link (a comment never makes its readers' browsers ask another server). A private repo's picture
   is read again with the viewer's credentials when the browser can't load it.
 
+## The thirty-seventh review's fixes: list filters and pictures (#2966)
+
+- A renamed or moved repo's pictures answer 301 to their new address (the repo's own 301 dropped
+  the path, so every posted picture broke). A picture is taken down by whoever uploaded it or a
+  writer (`DELETE …/attachments/{id}`). The bytes go up before the row is written; a bot's uploads
+  count against its own quota (an org's bot had none), and a day allows 300 pictures too.
+- `author:@me` (and any author) matches who opened a pull request, not only the author name its
+  commits carry. A title search matches each word, wherever it is (`fix author:ana login`).
+- Sending waits for pictures still going up in every comment box (a review reply, a draft, the
+  review itself), and an upload that ends while its box is gone (a review box's Preview) still
+  takes its placeholder's place when the box is back. A `$` in a file's name stays a character;
+  several pictures land in the order picked.
+- `-label:bug` stays words instead of meaning `label:bug`; `review_requested:` parses; a signed-out
+  `@me` link shows an empty list, not an error; `[![CI](badge)](link)` is one linked picture; a
+  label with a `"` stays a plain chip.
+
+## The pull request page off its budget (#2978)
+
+- `errorText` (one line) lives in `lib/error-text.ts`: the bots' request answer took it from
+  `components/bots/app-ui.tsx`, which brought all 9 KiB of that module onto the pull request page.
+  990 → 981 KiB of its 990.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3080,7 +3102,7 @@ Ranked by what a person notices first. The top item is in progress.
 17. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-19. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+18. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
    mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
    GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
@@ -3090,7 +3112,7 @@ Ranked by what a person notices first. The top item is in progress.
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-20. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+19. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

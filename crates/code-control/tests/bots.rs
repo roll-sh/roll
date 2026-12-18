@@ -3969,6 +3969,15 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     assert_eq!(titles("bo", "author=ANA").await, ["docs are stale"]);
     assert!(titles("bo", "assignee=BO&author=ana").await.is_empty());
     assert!(!titles("bo", "assignee=none").await.contains(&"flaky test".to_string()));
+    // A pull request ana opened with another author's name on it (a push's commits can carry
+    // one): her "Yours" still lists it.
+    let (s, opened) = w
+        .as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "named otherwise", "base": "main", "message": "m", "files": { "n.txt": { "content": "n\n" } }, "author": "Ana Lovelace" })))
+        .await;
+    assert_eq!((s, opened["author"].as_str()), (StatusCode::CREATED, Some("Ana Lovelace")), "{opened}");
+    let (_, mine) = w.as_person("ana", "GET", "/v1/code/repos/acme/web/changes?author=@me", None).await;
+    assert!(mine.as_array().unwrap().iter().any(|c| c["number"] == opened["number"]), "{mine}");
+    w.a.req("POST", &format!("/v1/code/changes/{}/close", opened["id"].as_str().unwrap()), None, A).await;
 
     // A page at a time (`before` and `before_id`, the last row's): every row once, none skipped.
     let all = inbox("bo", "?all=true").await.1;
