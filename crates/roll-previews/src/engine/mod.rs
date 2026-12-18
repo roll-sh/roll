@@ -336,6 +336,9 @@ pub struct Engine {
     /// whose rules take their database from Neon (`settings::Database`); unset, such a branch fails
     /// saying so.
     pub neon: std::sync::OnceLock<crate::neon::Api>,
+    /// What rolld's gate would decide for a grant's own request to roll code (rolld: roll-access);
+    /// unset, no grant writes roll code through previews.
+    pub gate: std::sync::OnceLock<Arc<dyn crate::ports::Gate>>,
     /// Open shells in previews' services (`shell.rs`), by id.
     shells: Mutex<HashMap<String, Arc<shell::ShellSession>>>,
     /// Each running service's follower to the drains (`drains.rs`), by preview and service.
@@ -545,6 +548,7 @@ impl Engine {
             views_unreached: Mutex::new(HashMap::new()),
             reveal: std::sync::OnceLock::new(),
             neon: std::sync::OnceLock::new(),
+            gate: std::sync::OnceLock::new(),
             forwards: Mutex::new(HashMap::new()),
             forwards_said: Mutex::new(HashMap::new()),
             forwards_end: Mutex::new(HashMap::new()),
@@ -1536,6 +1540,7 @@ mod drains;
 mod env;
 mod kept;
 pub mod flows;
+mod lasting;
 mod main_on_change;
 mod masks;
 mod page_review;
@@ -1547,7 +1552,7 @@ pub use seeds::{SeedBaseCheck, SeedBaseRepo, SeedBaseStop};
 pub mod shell;
 pub mod traces;
 pub use masks::ErrorMasks;
-pub use requests::{NoteRecording, NotesFilter, error_span};
+pub use requests::{CodeWrite, NoteRecording, NotesFilter, error_span};
 mod requests;
 mod sessions;
 mod sign_off;

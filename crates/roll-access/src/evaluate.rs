@@ -2535,6 +2535,7 @@ async fn lands_public(access: &Arc<Access>, lands: crate::catalog::Lands, params
         let public_repo = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| format!("a bot session on public repo {}", p.id));
         match lands {
             Lands::Out(what) => Some(what.to_string()),
+            Lands::OutIf(sends) => sends(&body),
             Lands::Subject => {
                 let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());
                 public_repo(matches!(kind, "change" | "work").then(|| r.resolve(kind, id)).flatten())
