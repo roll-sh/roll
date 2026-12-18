@@ -11212,6 +11212,34 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## DETACH CONCURRENTLY: a column the parent got meanwhile fails the detach, as 18.6's (agent 351)
+
+An ALTER TABLE of the parent that runs between DETACH PARTITION CONCURRENTLY's transactions:
+- In 18.6, its recursion leaves the pending partition out (find_inheritance_children /
+  find_all_inheritors). A column it adds or retypes is the parent's alone.
+- The detach's last step then maps the parent's columns onto the partition's (DetachPartitionFinalize's
+  build_attrmap_by_name) and fails with 42804 "could not convert row type" ("Attribute "c" of type
+  dsl_p does not exist in type dsl_c."). That leaves the detach pending; its FINALIZE fails the same
+  way until the parent drops the column. (The partition itself takes no ALTER while pending.)
+- Roll gave the partition the column too, and the detach completed.
+
+Now `inherit.rs` leaves partitions pending detach out of ADD COLUMN's recursion and of the column
+subcommands `inh_recurse` carries to every inheritor (ALTER TYPE, SET DEFAULT / STATISTICS / STORAGE /
+EXPRESSION). `partition::detach_attr_map` makes the check in `detach_finish`, for both the concurrent
+detach's last step and FINALIZE.
+
+**Test:** `roll-detach-session-locks` (18.6 recorded) gains the parent's permutation: the error,
+pg_inherits still pending, FINALIZE failing, the partition's ALTER refused, the parent's DROP COLUMN,
+FINALIZE completing. With it, roll matches 18.6 on that spec and on detach-partition-concurrently-1..4.
+Mutant: the map check skipped (the detach completes): the spec differs. cand/a351-63, agent 352
+reviewing.
+
+**Left:** the other recursions of ALTER TABLE (constraints, NOT NULL, …) still reach a pending
+partition; they can't break the detach's map.
+
+**Lines replaced:** `session/ddl/inherit.rs` `add_column_children`'s list of children and
+`inh_recurse`'s skip of children without the column (2026-10-20, `2a71a91a59`).
+
 ## Concurrent index validation reads only the rows changed since the build (agent 351)
 
 `validate_index` is CREATE INDEX / REINDEX CONCURRENTLY's third phase. Whenever any row had changed
