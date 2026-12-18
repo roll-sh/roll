@@ -199,6 +199,37 @@ pub fn stored_payload(kind: u16, b: &[u8]) -> Option<usize> {
             }
             Some(n)
         }
+        // lquery: numlevel, firstgood and flag padded to LQUERY_HDRSIZE (16); each level's header
+        // (LQL_HDRSIZE, 16), each variant's crc, length and flag (LVAR_HDRSIZE, 8) and name
+        // MAXALIGNed (parse_lquery's totallen).
+        LQUERY => {
+            let (mut n, mut i) = (16 - 4, 0);
+            let get = |i: usize| b.get(i..i + 2).map(|w| u16::from_le_bytes([w[0], w[1]]) as usize);
+            while i + 8 <= b.len() {
+                let vars = get(i + 6)?;
+                i += 8;
+                n += 16;
+                for _ in 0..vars {
+                    let len = get(i + 2)?;
+                    n += (8 + len).div_ceil(8) * 8;
+                    i += 4 + len;
+                }
+            }
+            Some(n)
+        }
+        // ltxtquery: size padded to HDRSIZEQT (8), a 12-byte ITEM an item, each operand's name and
+        // its NUL (COMPUTESIZE).
+        LTXTQUERY => {
+            let (mut n, mut i) = (8 - 4, 0);
+            while i + 8 <= b.len() {
+                let len = u16::from_le_bytes([b[i + 6], b[i + 7]]) as usize;
+                n += 12 + if b[i] == super::ltree::txt::VAL { len + 1 } else { 0 };
+                i += 8 + len;
+            }
+            Some(n)
+        }
+        // query_int: size, then an 8-byte ITEM (type, left, val) an item.
+        QUERY_INT => Some(4 + 8 * (b.len() / 7)),
         _ => None,
     }
 }
