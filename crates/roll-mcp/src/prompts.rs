@@ -53,6 +53,8 @@ pub const FRONTED: &[&str] = &[
     "code_create_repo",
     "code_land",
     "code_save_to_profile",
+    "code_list_github_repos",
+    "code_import_github_repo",
     "agents_list_machines",
     "agents_list_threads",
     "agents_create_thread",
@@ -69,8 +71,6 @@ pub const FRONTED: &[&str] = &[
 /// workflow writes them: `/v1/mcp`'s (`code_…` for roll code's fronted tools), or roll code's own
 /// in backticks (`save_to_profile`, a bot's `roll` server).
 pub(crate) const PENDING: &[(&str, &str, &str)] = &[
-    ("code_list_github_repos", "feat/bots-github-import", "2026-12-17"),
-    ("code_import_github_repo", "feat/bots-github-import", "2026-12-17"),
     ("search_link_postgres", "feat/search-roll-postgres-connector", "2026-12-17"),
     ("search_get_postgres_link", "feat/search-roll-postgres-connector", "2026-12-17"),
 ];
@@ -551,8 +551,8 @@ const PROMPTS: &[Prompt] = &[
             format!(
                 "Deploy the GitHub repository I name as a service in workspace project {} (empty: workspace_create_project named \
                  after the repo, then use its id). 1. The source: a public repository is a Git source ({{kind: \"git\", url}}). A \
-                 private one comes into roll code first with my own GitHub sign-in: code_list_github_repos to find it, then \
-                 code_import_github_repo (a card asks me), then a source of kind \"repo\" naming the imported owner/name. If it \
+                 private one comes into roll code first with my own GitHub sign-in: code_list_github_repos with its \"owner/name\" \
+                 to find it, then code_import_github_repo (a card asks me), then a source of kind \"repo\" naming the imported owner/name. If it \
                  has a roll.toml, a docker-compose file or another platform's file, apps_import first and use what it says the \
                  app needs. 2. The data: postgres_create_project and redis_create_database, named after the repo, each with \
                  workspace_project set to the project; reuse what the project already has (workspace_get_project) rather than \
