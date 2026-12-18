@@ -44681,7 +44681,15 @@ reading; `QC_TRAIN_WAIT=0` not), its builds going on. `tools/build-prune.sh [<ta
 train's prune for any build directory (6,801 MB -> 681 MB on a copy of mine), `--stale [<hours>]`
 removes only incremental caches not written for 6 hours, and both refuse while a cargo holds
 the directory. Tests without a compiler: tools/test-quick-check.py, tools/test-train.py,
-tools/test-heavy.py.
+tools/test-heavy.py. A real run of the new quick-check on itself, from an empty target (the
+machine's cleanup had just taken it): dependencies 402 s, then the lib 1,257 s and the lib's
+tests 1,333 s side by side (1,737 s in all; one after the other they are 2,590 s of engine
+builds alone); a train started meanwhile and it waited 1,321 s before its suites; tests 874 s,
+405 passed, regress, isolation and pg_dump_tap as ever. `cleanup-builds.timer` (every 3 hours)
+removes any target idle for 10 minutes once the disk is 85% full, 12 hours otherwise: 73
+removals in 27 hours, agents' among them, which is where most cold builds came from. Trains
+20261218-030425 and -042143, dependencies kept: the engine's builds began 10 s in; 46.3 min at
+box load 93-116 and 37.0 min at 60-70 (build 19.4, test phase 17.6).
 
 **Left**: the engine's own compile time (its front end, until its metadata is written, is 254 s
 of a 461 s lib build at 8 jobs: no job count gets one engine build under 4 to 5 minutes, and a
