@@ -11212,6 +11212,38 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## Concurrent index validation reads only the rows changed since the build (agent 351)
+
+`validate_index` is CREATE INDEX / REINDEX CONCURRENTLY's third phase. Whenever any row had changed
+after the build's snapshot, it read every row, computed its index values and looked up its entry. Only
+rows with a version committed after that snapshot can lack one.
+
+`Store::keys_changed_since` lists those rows' keys. It reads only the memtables and files holding a
+version newer than the snapshot (a linked run whole), and validation reads just those rows, at its own
+snapshot.
+
+**Test:** `storage::tests::keys_changed_since_lists_the_newer_versions_keys` (memtable, a deletion,
+L0, L1, a linked run, keys out of range). Mutants: newer versions in files missed; in memtables missed.
+Each fails it. The specs' writer-during-build permutations cover the validation itself.
+
+**What it gives** (BENCH "Concurrent index validation reads only the changed rows"):
+- CIC of an expression index with 3,000 rows written during its build: −48.5% (28.3 → 14.6 G). The old
+  validation computed the expression and looked up the entry again for all 300,000 rows.
+- Plain CIC: level.
+
+cand/a351-61, agent 352 reviewing.
+
+**Also:** big_tables' `bulk_delete_rewrites_the_table` and disk_full's rewriting DELETEs counted
+rewrites put in place and given up with the process's `rewrite::INSTALLED` / `DROPPED`, which the
+tests running beside them bump too (a flake). Each store now keeps its own (`rewrite::Counts`,
+`Store::rewrite_counts`), and the tests read their engine's (`Engine::rewrite_counts_for_test`).
+
+**Lines replaced:**
+- `session/ddl/table.rs` `validate_index`'s scan of the table (mine, cand/a351-57 / -58);
+- the `changed_since` calls in `objects.rs` and `reindexcc.rs` (mine, cand/a351-58 / -59);
+- `rewrite.rs`'s DROPPED / INSTALLED increments and big_tables' / disk_full's reads of them
+  (2026-11-30 `656a9b9352`, the bulk DELETE rewrite).
+
 ## A load's linked run in L1 written again with column blocks in the background (agent 351)
 
 A load's linked run in L1 (`alone_at_bottom`) kept the run writer's plain row blocks until a compaction

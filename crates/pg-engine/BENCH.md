@@ -2115,6 +2115,20 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## Concurrent index validation reads only the changed rows (2026-12-18, agent 351)
+
+`bench/cicw.sh`: reindex.sh's table ri (300,000 rows) plus a row (id 0, k = -1). The index is on
+cw(k), a plpgsql IMMUTABLE function that takes a shared advisory lock only for -1. The build stops on
+its first row, after its snapshot, while a session holding the lock inserts 3,000 rows and commits.
+Three runs a cell. User instructions of the server's cgroup, from the statement until quiet, the
+writer's inserts included alike. n115 = cand/a351-60 (base), n116 = it + this. B/N/N/B, measured
+11:17:43–11:28:25 UTC with no train.
+
+| cell | n115 [range] | n116 [range] | n116 / n115 |
+|---|---:|---:|---:|
+| CIC on cw(k), 3,000 rows written during the build | 28,308.3 M [27,917, 28,711] | 14,581.9 M [14,099, 15,091] | 0.515 |
+| CIC on k, no writes | 1,890.2 M [1,882, 1,907] | 1,893.6 M [1,886, 1,909] | 1.002 |
+
 ## A load's linked run written again with column blocks (2026-12-18, agent 351)
 
 b57 = origin `066ea0b2c9`, n115 = `3e8faece89` (the change on it; origin's later commits don't touch
