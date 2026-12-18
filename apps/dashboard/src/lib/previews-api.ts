@@ -901,6 +901,10 @@ export interface PreviewSettings {
   bypass_issuers?: { issuer: string; audience?: string; subject?: string; claims?: Record<string, string> }[];
   /** Feature flags a reviewer sets for their own view from the page's toolbar. */
   flags?: { name: string; options: string[] }[];
+  /** Where the app takes an OAuth provider's answer on the preview's own host, after roll's stable callback hands it on (unset: `/api/auth/callback/google`). */
+  oauth_callback_path?: string | null;
+  /** roll's, not a rule: the project's stable OAuth redirect URI to register with the provider (docs/previews.md, "OAuth callbacks"); a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`. Ignored when sent back. */
+  oauth_redirect_uri?: string;
   /** Variables for a family of branches: a branch glob → `{name: value}`, over `env`. */
   env_for: Record<string, Record<string, string>>;
   /** Wake the change's services as soon as a new head is deployed (a warm first visit). */

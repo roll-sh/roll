@@ -133,6 +133,13 @@ impl EnvSource for Engine {
         for other in services.iter().filter(|x| !replay && !x.worker) {
             set(&mut env, &format!("ROLL_PREVIEW_URL_{}", env_suffix(&other.name)), other.url.clone());
         }
+        // The project's stable OAuth callback (docs/previews.md, "OAuth callbacks"), which roll's
+        // proxy hands a provider's answer back from: a trusted preview's web services only, never a
+        // fork's (whatever its roll.toml says) nor a run on a copy of its data.
+        env.retain(|(k, _)| k != "ROLL_OAUTH_REDIRECT_URI");
+        if r.trusted && !spec.worker && !earlier.is_some_and(crate::on_a_copy) {
+            set(&mut env, "ROLL_OAUTH_REDIRECT_URI", self.oauth_redirect_uri(&r.project_id));
+        }
         // The key that opens them to it (`x-roll-preview-key`; the runtime's gate): its own
         // preview's only, never a name its repo or rules chose, and out of what the preview shows.
         env.retain(|(k, _)| k != "ROLL_PREVIEW_KEY");
@@ -194,6 +201,11 @@ impl EnvSource for Engine {
 }
 
 impl Engine {
+    /// The project's stable OAuth redirect URI on roll's preview domain ([`crate::oauth`]).
+    pub fn oauth_redirect_uri(&self, project: &str) -> String {
+        crate::oauth::redirect_uri(|h| self.cfg.url(h), project)
+    }
+
     /// The sign-in a browser run takes first (`checks.login`: screenshots, `try`), and why there's
     /// none when the project has one: a fork's preview signs in with nothing (its code would get
     /// what's typed), and one whose variables can't be read is taken signed out.

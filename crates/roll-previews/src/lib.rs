@@ -36,6 +36,7 @@ pub mod mail;
 pub mod mask;
 pub mod names;
 pub mod notes;
+pub mod oauth;
 pub mod openapi;
 pub mod page;
 pub mod runtime;

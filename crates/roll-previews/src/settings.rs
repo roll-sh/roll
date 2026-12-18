@@ -159,6 +159,11 @@ pub struct Settings {
     /// fork's preview. At most [`MAX_BYPASS_ISSUERS`]. Empty: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bypass_issuers: Vec<BypassIssuer>,
+    /// Where a trusted preview's app takes a provider's OAuth answer on its own host, after roll's
+    /// stable callback hands it on (docs/previews.md, "OAuth callbacks"). None:
+    /// [`crate::oauth::DEFAULT_APP_PATH`] (Auth.js's Google callback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_callback_path: Option<String>,
     /// Wake the change's services as soon as a new head is deployed, so the first visit (often
     /// the pull request comment's link) doesn't wait for a cold start.
     pub warm: bool,
@@ -1404,6 +1409,7 @@ impl Default for Settings {
             flags: Vec::new(),
             oidc_audiences: Vec::new(),
             bypass_issuers: Vec::new(),
+            oauth_callback_path: None,
             warm: true,
             crons: false,
             seed: None,
@@ -1974,6 +1980,9 @@ impl Settings {
         let auds = &self.oidc_audiences;
         if auds.len() > 5 || auds.iter().enumerate().any(|(i, a)| a.is_empty() || a.len() > 256 || a.chars().any(|c| c.is_control() || c.is_whitespace()) || auds[..i].contains(a)) {
             return bad("oidc_audiences: at most 5 different audiences, each 1-256 characters with no spaces (sts.amazonaws.com)".into());
+        }
+        if let Some(p) = &self.oauth_callback_path {
+            crate::oauth::check_app_path(p).map_err(Error::BadRequest)?;
         }
         for (i, b) in self.bypass_issuers.iter().enumerate() {
             let usage = || format!("bypass_issuers: at most {MAX_BYPASS_ISSUERS}, each an issuer (an https:// URL of at most 512 characters, the token's iss), an audience (1-256 characters, the token's aud; roll-previews by default) and a subject (the token's sub, or a pattern of it with *; left out only for {GITHUB_ACTIONS}, where it's the preview's own repo), each issuer and subject once");

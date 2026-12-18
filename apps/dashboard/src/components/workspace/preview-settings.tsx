@@ -695,6 +695,16 @@ function Form({
           <TrustedCi own={ownRepos} onOwn={setOwnRepos} rows={issuerRows} onRows={setIssuerRows} error={issuersError} />
         )}
         <Hooks projectId={projectId} />
+        {saved.oauth_redirect_uri && <OauthCallback uri={saved.oauth_redirect_uri} />}
+        <Field label="Your app's OAuth callback" note="Where roll hands a provider's answer on, on the preview's own host. Empty: /api/auth/callback/google (Auth.js).">
+          <input
+            value={s.oauth_callback_path ?? ""}
+            onChange={(e) => set("oauth_callback_path", e.target.value.trim() || null)}
+            placeholder="/api/auth/callback/google"
+            className={`${field} h-8 w-full font-mono text-[12px]`}
+            spellCheck={false}
+          />
+        </Field>
         <Field group label="Mail" note="Previews run on copies of production's people. Caught: their services send mail to roll, where it's listed on the preview and goes no further (mail providers' API keys are removed).">
           <Choice value={s.mail ?? "catch"} options={["catch", "deliver"]} onChange={(v) => set("mail", v)} labels={{ catch: "Caught by roll", deliver: "Delivered" }} />
         </Field>
@@ -1214,6 +1224,25 @@ function Hooks({ projectId }: { projectId: string }) {
 
 /** A setting: one control's label around it, or (`group`) several controls' own labels named
  *  together. A label around labels names every control inside it after the whole field. */
+/** The project's stable OAuth redirect URI (docs/previews.md, "OAuth callbacks"), to register once with the provider. */
+function OauthCallback({ uri }: { uri: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <Field group label="Sign in with Google" note="Add this redirect URI to your OAuth app once (Google, GitHub, any provider). Trusted previews get it as ROLL_OAUTH_REDIRECT_URI: use it as your app's redirect URI.">
+      <span className="flex items-center gap-2">
+        <code className={`${field} flex h-8 min-w-0 flex-1 items-center break-all font-mono text-[12px]`}>{uri}</code>
+        <button
+          type="button"
+          className="h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg"
+          onClick={() => copyPlain(uri).then(() => setCopied(true), () => setCopied(false))}
+        >
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </span>
+    </Field>
+  );
+}
+
 function Field({ label, note, group, children }: { label: string; note?: string; group?: boolean; children: ReactNode }) {
   const id = useId();
   const Tag = group ? "div" : "label";

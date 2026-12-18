@@ -4224,6 +4224,15 @@ impl Store {
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
     }
 
+    /// The MAC an OAuth `state` roll wrapped is signed with ([`crate::oauth`]): the store's key,
+    /// kept for that use alone.
+    pub(crate) fn oauth_mac(&self) -> Result<roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256>> {
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"oauth-state\n");
+        Ok(m)
+    }
+
     /// The key a preview's own services call each other with through its gate
     /// (`ROLL_PREVIEW_KEY`, sent as `x-roll-preview-key`), derived as its SMTP password is from its
     /// id, how often it was rebuilt and whether its code is the repo's own: nothing kept, another
