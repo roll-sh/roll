@@ -379,7 +379,8 @@ mod tests {
                         let data = crate::storage::row::encode_row(&row);
                         assert!(measure(&data, &all, &text, None, ctx, &mut cols).is_some());
                         assert_eq!(p.key_stored(&data, &cols), p.key(&row), "keys {a} {b:?} flags {flags}: {row:?}");
-                        assert!(p.key(&row).is_some());
+                        // (A numeric of over nineteen digits has no key, from either.)
+                        assert!(p.key(&row).is_some() || keys.iter().any(|k| matches!(k.expr, Expr::Col(_, T::Numeric(_)))));
                         n += 1;
                     }
                 }
