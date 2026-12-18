@@ -4,8 +4,12 @@
 //!
 //! The rows are chosen on the parent, in one `REPEATABLE READ READ ONLY` transaction (one
 //! snapshot, so a row and the rows it references are read as of one moment), by a login role
-//! made for this one subset that holds only `pg_read_all_data` and `BYPASSRLS` (row security
-//! would hide rows a kept row references). A `WHERE` from the rules, and any function or operator
+//! made for this one subset that is only a member of `roll_reader` (pg-control's
+//! `roles::READER_SQL`: `SELECT` on what the app's own roles own, never `pg_read_all_data`, which
+//! reads the catalogs' credentials) and holds `BYPASSRLS` (row security would hide rows a kept
+//! row references); no owner's rights, so a rule can't end the app's sessions either. What a
+//! superuser still owns in the app's schemas it reads too, rows only (a table, a materialized
+//! view, a sequence; never a view, whose query would run as the superuser). A `WHERE` from the rules, and any function or operator
 //! it or a foreign key's comparison reaches, runs with that role's rights only: a function that
 //! does `RESET ROLE` stays that role, and it can write nothing. A foreign key is followed with
 //! its own equality operators (`conpfeqop`, named with their schema), so a key of an extension's
@@ -317,6 +321,10 @@ SELECT format('%I.%I', sn.nspname, s.relname), format('%I.%I', tn.nspname, t.rel
  WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.deptype IN ('a', 'i')
    AND a.atttypid IN ('pg_catalog.int2'::pg_catalog.regtype, 'pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)";
 
+/// What a subset's reading role is a member of: `roll_reader` alone, made (and its grants kept)
+/// first.
+const READS: &str = "roll_reader";
+
 /// A role made for one subset: its name and password.
 struct Login {
     role: String,
@@ -340,12 +348,35 @@ impl Login {
         let params = params.iter().copied().chain((pg_version >= 17).then_some("event_triggers"));
         let grants: String = params.map(|p| format!("GRANT SET ON PARAMETER {p} TO {role}; ")).collect();
         let statement = statement.map(|d| format!("ALTER ROLE {role} SET statement_timeout = '{}ms'; ", d.as_millis().max(1))).unwrap_or_default();
+        // `roll_reader` is made, and given what the app's roles own, before a role joins it; a
+        // role holding a predefined one (or a superuser) by any path is refused after.
+        let reader = if rights.split(',').any(|r| r.trim() == READS) { pg_control::roles::READER_SQL } else { "" };
+        let checked = if rights == READS { format!("{}{}", superusers_rows(role), pg_control::roles::no_predefined_sql(role)) } else { String::new() };
         format!(
-            "{}CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS CONNECTION LIMIT 1 PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE {rights}; \
-             ALTER ROLE {role} SET idle_in_transaction_session_timeout = '5min'; ALTER ROLE {role} SET client_connection_check_interval = '{CONNECTION_CHECK}'; {statement}{grants}",
+            "{}{reader}CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS CONNECTION LIMIT 1 PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE {rights}; \
+             ALTER ROLE {role} SET idle_in_transaction_session_timeout = '5min'; ALTER ROLE {role} SET client_connection_check_interval = '{CONNECTION_CHECK}'; {statement}{grants}{checked}",
             drop_roles(role)
         )
     }
+}
+
+/// `SELECT`, for a subset's reading role `role`, on what a superuser still owns in the app's
+/// schemas that holds rows (a table, a materialized view, a sequence): a subset copies every
+/// table, and `roll_reader` reads only what the app's own roles own. Rows only: never a view or
+/// a foreign table, whose reading would run a superuser's query or login, and never an
+/// extension's member (the extension's to grant). Dropped with the role
+/// (`DROP OWNED BY`, [`drop_roles`]).
+fn superusers_rows(role: &str) -> String {
+    format!(
+        r"DO $roll_su$ DECLARE r record; BEGIN
+  FOR r IN SELECT c.oid::pg_catalog.regclass AS name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_catalog.pg_roles o ON o.oid = c.relowner
+            WHERE o.rolsuper AND c.relkind IN ('r', 'p', 'm', 'S') AND n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard')
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e') LOOP
+    EXECUTE pg_catalog.format('GRANT SELECT ON %s TO %I', r.name, '{role}');
+  END LOOP;
+END $roll_su$; "
+    )
 }
 
 /// On a compute, as the superuser: drops `this` and every subset's role whose hour is over, each
@@ -388,7 +419,7 @@ impl Branch<'_> {
 pub async fn copy(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), to: (&str, &str), rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<Copied> {
     let ((from_ep, from_uri), (to_ep, to_uri)) = (from, to);
     let (reader, writer) = (Login::new(), Login::new());
-    su.run(api, from_ep, &reader.make("pg_read_all_data", &[], pg_version, Some(limits().statement))).await.context("making the subset's reading role on the parent")?;
+    su.run(api, from_ep, &reader.make(READS, &[], pg_version, Some(limits().statement))).await.context("making the subset's reading role on the parent")?;
     let branch = Branch { api, su, ep: to_ep };
     let out = async {
         su.run(api, to_ep, &writer.make("pg_read_all_data, pg_write_all_data", &["session_replication_role"], pg_version, None)).await.context("making the subset's writing role on the branch")?;
@@ -549,7 +580,7 @@ async fn relation_keys(api: &Api, su: &Su, ep: &str, tables: &[CatalogTable], re
 /// catalog's statistics ([`STATS_SQL`], roll's own SQL as the superuser, [`NO_TRIGGERS`]), each
 /// relation a key among the foreign keys ([`relation_keys`]), and the planner's estimate
 /// of each `where` (`EXPLAIN`, never run), as a reading role made for it as a subset's is (only
-/// `pg_read_all_data`, so a function a `where` calls while it's planned has that role's rights,
+/// [`READS`], so a function a `where` calls while it's planned has that role's rights,
 /// for [`ESTIMATE_STATEMENT`] at most, and dropped after). A `where` that can't be planned says
 /// its SQLSTATE, never Postgres's message.
 pub async fn stats(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<roll_previews::subset::Stats> {
@@ -575,7 +606,7 @@ pub async fn stats(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), rule
     let mut planned: HashMap<String, Result<f64, String>> = HashMap::new();
     if !wheres.is_empty() {
         let reader = Login::new();
-        su.run(api, ep, &reader.make("pg_read_all_data", &[], pg_version, Some(ESTIMATE_STATEMENT))).await.context("making the estimate's reading role on the parent")?;
+        su.run(api, ep, &reader.make(READS, &[], pg_version, Some(ESTIMATE_STATEMENT))).await.context("making the estimate's reading role on the parent")?;
         let out = async {
             let r = connect(&as_role(uri, &reader)?, pg_version).await.context("reading the parent")?;
             // One statement each (a `where` holds no `;`), read-only, with only the catalog's names.
