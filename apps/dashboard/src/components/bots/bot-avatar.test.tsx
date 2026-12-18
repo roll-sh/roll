@@ -47,7 +47,7 @@ describe("BotAvatar", () => {
     expect(pic.querySelector("[data-eyes]")?.getAttribute("data-eyes")).toBe("shut");
     expect(eyeScaleY(pic)).toBeLessThan(0.5);
     expect(pic.querySelector("[data-part=head]")?.getAttribute("transform")).toMatch(/translate\(0 [\d.]+\)/);
-    expect(pic.querySelector("[data-ring]")?.getAttribute("data-ring")).toBe("failed");
+    expect(pic.querySelector("[data-dot]")?.getAttribute("data-dot")).toBe("failed");
 
     rerender(<BotAvatar owner="o" handle="ada" size={64} state="blocked" />);
     expect(eyeScaleY(pic)).toBeCloseTo(0.42, 2);

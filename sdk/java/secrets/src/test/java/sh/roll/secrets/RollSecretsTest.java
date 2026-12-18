@@ -803,6 +803,32 @@ class RollSecretsTest {
         }
     }
 
+    /** Read-your-writes across regions: a malformed or smaller {@code X-Roll-Seq} never replaces the newest. */
+    @Test
+    void aWritesSeqIsSentBackOnLaterReads() throws Exception {
+        List<String> answers = java.util.Arrays.asList("1" + "0".repeat(20), "7", "5", null);
+        List<String> sent = java.util.Collections.synchronizedList(new ArrayList<>());
+        try (FakeRolld rolld = new FakeRolld(r -> {
+            int n = sent.size();
+            sent.add(String.valueOf(r.header("X-Roll-Min-Seq")));
+            if (n < answers.size() && answers.get(n) != null) {
+                r.header("X-Roll-Seq", answers.get(n));
+            }
+            if (r.method.equals("PUT")) {
+                r.answer(200, Map.of("warnings", List.of(), "secret", Map.of("id", "sec_fake", "key", "A", "version", 1, "tags", List.of())));
+            } else {
+                r.answer(200, FakeRolld.values(Map.of(), List.of()));
+            }
+        })) {
+            RollSecrets c = RollSecrets.builder(k -> null).api(rolld.url()).token("rlt_fake").project("prj_a").build();
+            c.values("production");
+            c.set("production", "", "A", "fake-value");
+            c.values("production");
+            c.values("production");
+            assertEquals(List.of("null", "null", "7", "7"), sent);
+        }
+    }
+
     @Test
     void totpCodesMatchRfc6238ForSha1Sha256AndSha512() {
         // RFC 6238, Appendix B: each algorithm's own test seed, 8 digits, 30 s steps.

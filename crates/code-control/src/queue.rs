@@ -888,7 +888,15 @@ impl Code {
                 self.eject(&r, &e, &c, &format!("can't land: {why}"), None)?;
                 continue;
             }
-            let cs = self.store.resolve_or_404(repo_id, &c.head)?;
+            // Its commits, or (squashing) its one changeset, made once a head.
+            let cs = match self.land_tip(&r, &c, &self.signature(&Caller::Admin, None)).await {
+                Ok(cs) => cs,
+                Err(err @ Error::Coded(409, ..)) => {
+                    self.eject(&r, &e, &c, &format!("can't land: {err}"), None)?;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
             ready.push((e, c, cs));
         }
         if ready.is_empty() {
