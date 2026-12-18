@@ -330,8 +330,10 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert_ne!(upgrade(Some(DASHBOARD), Some(cookie.clone()), None).await, 403, "a session's WebSocket from the dashboard");
     // A public route is public with a session too: a plain form's POST (an unsubscribe page's
     // button, signed in on the API's site) carries no CSRF header and isn't refused for it.
-    let form = http.post(format!("{api}/v1/apps/unsubscribe?t=not-a-token")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body("List-Unsubscribe=One-Click").send().await.unwrap();
-    assert_eq!(form.status().as_u16(), 400, "the page for a bad token, not a CSRF refusal");
+    for page in ["/v1/apps/unsubscribe", "/v1/code/email/unsubscribe"] {
+        let form = http.post(format!("{api}{page}?t=not-a-token")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body("List-Unsubscribe=One-Click").send().await.unwrap();
+        assert_eq!(form.status().as_u16(), 400, "{page}: the page for a bad token, not a CSRF refusal");
+    }
     // Disabling the account cuts off what the person made in roll code too, not just the session:
     // a token minted with the session stops working at once.
     let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();

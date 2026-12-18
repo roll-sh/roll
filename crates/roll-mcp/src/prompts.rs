@@ -52,6 +52,7 @@ pub const FRONTED: &[&str] = &[
     "code_enqueue_change",
     "code_create_repo",
     "code_land",
+    "code_save_to_profile",
     "code_list_github_repos",
     "code_import_github_repo",
     "agents_list_machines",
@@ -72,9 +73,6 @@ pub const FRONTED: &[&str] = &[
 pub(crate) const PENDING: &[(&str, &str, &str)] = &[
     ("search_link_postgres", "feat/search-roll-postgres-connector", "2026-12-17"),
     ("search_get_postgres_link", "feat/search-roll-postgres-connector", "2026-12-17"),
-    ("code_save_to_profile", "feat/bots-personal-space", "2026-12-17"),
-    ("save_to_profile", "feat/bots-personal-space", "2026-12-17"),
-    ("read_my_profile", "feat/bots-personal-space", "2026-12-17"),
 ];
 
 /// How long a [`PENDING`] entry may wait for its branch.

@@ -1151,7 +1151,7 @@ impl Code {
         {
             return Err(Error::Conflict(format!("change {} does another work item", c.number)));
         }
-        self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref())?;
+        self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref(), by)?;
         if draft == Some(true) && c.state == ChangeState::Queued {
             self.queued_change_moved(r, c, false)?;
             self.db.set_change_state(&c.id, ChangeState::Open, None, None)?;
@@ -1416,7 +1416,11 @@ impl Code {
                 self.emit_work(&self.work_view(wi)?);
             }
         }
-        self.close_referenced(&c, by)
+        // It landed: an issue it couldn't close says so in the log, never as the landing's error.
+        if let Err(e) = self.close_referenced(&c, by) {
+            tracing::warn!(change = %c.id, error = %e, "closing the issues a landed change names");
+        }
+        Ok(())
     }
 
     pub fn report_check(&self, c: &Change, input: &Value) -> Result<Change> {
