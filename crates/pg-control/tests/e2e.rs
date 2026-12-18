@@ -742,11 +742,18 @@ async fn slow_queries_and_activity_are_the_databases_own_roles() {
     assert!(h.control.create_extension(&db.ep.id, "pg_stat_statements").await.unwrap());
     let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
     let a = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
-    a.batch_execute("SELECT 4242 AS app_marker; SELECT 'x' AS password; SELECT 'postgres://u:uri-s3cret@h/db' AS dsn").await.unwrap();
+    a.batch_execute(
+        "SELECT 4242 AS app_marker; SELECT 'x' AS password; SELECT 'postgres://u:uri-s3cret@h/db' AS dsn;
+         SELECT 'host=h sslpassword=ssl-s3cret' AS conninfo; SELECT 'PGPASSWORD=env-s3cret' AS env",
+    )
+    .await
+    .unwrap();
     c.batch_execute("SELECT 9191 AS operator_marker").await.unwrap();
     let out = format!("{:?}", h.control.slow_queries(&db.ep.id).await.unwrap().rows);
     assert!(out.contains("app_marker") && out.contains("[not shown: a statement that holds a password]"), "{out}");
-    assert!(!out.contains("AS password") && !out.contains("uri-s3cret") && !out.contains("operator_marker"), "{out}");
+    for hidden in ["AS password", "uri-s3cret", "ssl-s3cret", "env-s3cret", "operator_marker"] {
+        assert!(!out.contains(hidden), "{hidden}: {out}");
+    }
 
     // The app's session idle in a transaction, the superuser's running a literal.
     let app_pid: i32 = a.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
@@ -761,6 +768,8 @@ async fn slow_queries_and_activity_are_the_databases_own_roles() {
     assert_eq!(of(app_pid)[col("query")].as_deref(), Some("BEGIN; SELECT 'app-literal' AS seen"));
     assert_eq!(of(app_pid)[col("state")].as_deref(), Some("idle in transaction"));
     assert_eq!(of(op_pid)[col("query")].as_deref(), Some("[not shown: another role's statement]"));
+    // Nor where it connects from, or its application's name.
+    assert_eq!((of(op_pid)[col("client")].as_deref(), of(op_pid)[col("app")].as_deref()), (None, None));
     assert_eq!(of(op_pid)[col("state")].as_deref(), Some("active"));
     let idle = checks.rows.iter().find(|r| r[0].as_deref() == Some("idle in transaction")).unwrap_or_else(|| panic!("{:?}", checks.rows));
     assert_eq!((idle[1].as_deref(), idle[2].as_deref()), (Some("1"), Some("warn")), "{:?}", checks.rows);

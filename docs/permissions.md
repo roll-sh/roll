@@ -611,9 +611,13 @@ first, so they can't hide what runs, and anything that makes or changes credenti
       and sessions (the health checks' open transactions would all read as none). Every session
       is there, with its state, waits and blockers; a statement's text only for the database's
       own roles (its owners, a role that is a member of one or of `roll_reader`, roll's query
-      roles, and for slow queries a role dropped since: "roll's query"), never the superuser's
-      or another role's, and never one holding a password (the word, or a URI's
-      `user:password@`).
+      roles, and for slow queries a role dropped since: "a dropped role's query"), never the
+      superuser's or another role's, and never one that could hold a password (`password`
+      anywhere in it, any case, or a URI's `user:password@`). Where another role's session
+      connects from and its application name aren't shown either. Those statements are shown
+      as written, so a `read` caller sees the literals in the database's own sessions'
+      statements, values from rows its row security hides included: that text is what makes
+      the view useful, and it's the database's own roles' alone.
     - **Row security filters direct reads.** A view runs its query as its owner unless it's
       `security_invoker`, so a view an owner made shows `roll_reader` the rows the owner sees
       (all of them, unless the table forces row security): row security filters what read-only
