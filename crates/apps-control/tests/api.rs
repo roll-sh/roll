@@ -2435,6 +2435,10 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
         // a move onto another, its runtime config, a link that sets its variables.
         ("POST", format!("{prod}/data/copy"), json!({ "from_secret_ref": "roll://staging/X" })),
         ("POST", format!("{prod}/data/copy/job_x/cutover"), json!({})),
+        // Review 34: staging has no data of its own, so its copy's target is production's
+        // database too.
+        ("POST", format!("{envs}/staging/data/copy"), json!({ "from_var": "X" })),
+        ("POST", format!("{envs}/staging/data/copy/job_x/cutover"), json!({})),
         ("PUT", prod.clone(), json!({ "config": { "payments_api": "https://x.example" } })),
         ("PUT", format!("/v1/apps/services/{id}/links/service/svc_other"), json!({ "prefix": "" })),
     ] {
@@ -2443,6 +2447,9 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
         let (st, e) = as_deployer(method, uri.clone(), body).await;
         assert!(st == StatusCode::FORBIDDEN && e["error"].as_str().is_some_and(|m| m.contains("needs reveal on production as well as deploy")), "{method} {uri} with deploy but not reveal: {st} {e}");
     }
+    // A reference is checked as the copy reads it, trimmed (review 34, finding 4).
+    let (st, e) = call(&w.api, "POST", &format!("{prod}/data/copy"), Some(json!({ "from_secret_ref": " roll://pv-1/X " }))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e["error"].as_str().is_some_and(|m| m.contains("never takes a copy from a preview")), "{st} {e}");
     let (st, fresh) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() + 60_000).await;
     assert_eq!((st, fresh["API_KEY"].as_str()), (StatusCode::OK, Some("sk-very-secret")), "{fresh}");
     assert_eq!(call(&w.api, "PATCH", &base, Some(json!({"set": {"1BAD": "x"}}))).await.0, StatusCode::BAD_REQUEST);
@@ -4089,6 +4096,17 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     let url = v["DATABASE_URL"].as_str().unwrap_or_default().to_string();
     assert!(url.starts_with("postgres://branch:own@db.roll.test:5432/main?branch=roll-apps-"), "its branch's own login: {v}");
     assert_eq!((v.get("PG_URL"), v["BUCKET_URL"].as_str()), (None, Some("s3://assets")), "{v}");
+    // Its copy writes into its own branch, not production's database: a token that can't reveal
+    // production's values copies there as before (review 34, finding 1), stopping only where
+    // the copy itself does.
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
+    let mut r = Request::post(format!("{base}/staging/data/copy")).header("content-type", "application/json").body(Body::from(json!({"from_var": "X"}).to_string())).unwrap();
+    r.extensions_mut().insert(roll_auth::Grant { id: "tok_w".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false });
+    r.extensions_mut().insert(roll_auth::Operator);
+    let resp = w.api.clone().oneshot(r).await.unwrap();
+    let st = resp.status();
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or_default();
+    assert!(st != StatusCode::FORBIDDEN && st != StatusCode::INTERNAL_SERVER_ERROR, "{st} {e}");
     let (_, v) = call(&w.api, "GET", &format!("{base}/production/variables/values"), None).await;
     assert_eq!(v["DATABASE_URL"], "postgres://app:pw@db.roll.test:5432/main", "production keeps its own");
     assert!(v["PG_URL"].is_string(), "production's own: {v}");
@@ -5073,6 +5091,21 @@ async fn an_edge_function_runs_before_a_site_or_a_service() {
     let forged = next_path.rsplit_once('/').unwrap().0.to_string() + "/00000000000000000000000000000000";
     assert_eq!(get(format!("{forged}/index.html"), "127.0.0.1".into()).await.0, StatusCode::NOT_FOUND);
     assert_eq!(get("/assets/app.js".into(), h.clone()).await.1, "start()", "other paths are its files");
+    // Its functions service deleted and run again (review 34, finding 2): the new one is the
+    // site's, its edge paths go there.
+    let (_, all) = call(&w.api, "GET", "/v1/apps/services", None).await;
+    let old = all.as_array().unwrap_or_else(|| panic!("{all}")).iter().find(|s| s["name"] == "shop-functions").unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{old}"), None).await.0, StatusCode::NO_CONTENT);
+    functions_for("shop-functions-2", id.clone()).await;
+    let mut again = Value::Null;
+    for _ in 0..100 {
+        again = serde_json::from_str(&get("/admin/users".into(), h.clone()).await.1).unwrap_or(Value::Null);
+        if !again.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(again["path"].as_str(), Some("/.roll/edge/auth"), "{again}");
 
     // A server's middleware (Vercel's Routing Middleware): the same, before the service wakes.
     let (_, api) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "api", "source": {"kind": "upload"} }))).await;
@@ -12268,7 +12301,7 @@ async fn a_deleted_service_is_restored_or_goes_for_good() {
     assert_eq!(visit(&w, &url, "/").await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{web}"), None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{web}/environments/production/deploys"), None).await.0, StatusCode::NOT_FOUND);
-    let (_, list) = call(&w.api, "GET", &format!("/v1/apps/services?project={}", w.project), None).await;
+    let (_, list) = call(&w.api, "GET", "/v1/apps/services", None).await;
     assert!(list.as_array().unwrap().iter().all(|s| s["id"] != web.as_str()), "{list}");
     let (_, gone) = call(&w.api, "GET", &format!("/v1/apps/services?project={}&deleted=true", w.project), None).await;
     assert_eq!((gone[0]["id"].as_str(), gone[0]["purge_at"].as_i64().unwrap() - gone[0]["deleted_at"].as_i64().unwrap()), (Some(web.as_str()), 48 * 3600 * 1000), "{gone}");
