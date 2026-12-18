@@ -1,5 +1,6 @@
--- An index's idx_tup_read after a HOT update: the scan reads the chain's root entry once (18.6), its tuples counted as
--- the heap visits them, not again per version.
+-- An index's counts after HOT updates: the index scans read each chain's root entry once (18.6), and a range whose bound
+-- lies past the histogram has the planner read the column's actual end from the index (get_actual_variable_range),
+-- which pg_stat counts: a scan, its entry, and a heap fetch where the row's page isn't all-visible.
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
 CREATE TABLE a352h_t (id int PRIMARY KEY, k int, v int) WITH (fillfactor = 50, autovacuum_enabled = off);
