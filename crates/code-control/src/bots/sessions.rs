@@ -368,6 +368,9 @@ pub(crate) struct ChatAsk<'a> {
     pub message: &'a str,
     pub model: Option<String>,
     pub key: &'a str,
+    /// The routine that asks (a scheduled ask): its turn starts with what the routine holds
+    /// (`mcp_flow::hand_on`), handed in the write that queues it, before it can start.
+    pub routine: Option<&'a str>,
 }
 
 /// What [`chat_send`] did: the chat, its turn (a new one, or the one steered or asked before
@@ -436,6 +439,9 @@ pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, s
         params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t],
     )?;
     crate::mcp_flow::hand(c, &turn)?;
+    if let Some(routine) = a.routine {
+        crate::mcp_flow::hand_on(c, routine, &turn)?;
+    }
     c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -483,7 +489,7 @@ pub(crate) async fn chat_post(State(code): S, caller: Caller, via: crate::api::V
     let model = model_of(&b)?.or(bot.model.clone());
     let key = format!("chat:{}:{}:{key}", bot.id, a.by);
     let direct = Code::in_person(&caller, via);
-    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, direct, origin: "chat", message: &message, model, key: &key };
+    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, direct, origin: "chat", message: &message, model, key: &key, routine: None };
     let sent = chat_send(&code, &ask)?;
     let v = turns_json(&code, &sent.session, Some(&sent.turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {}", sent.turn)))?;
     Ok((if sent.new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))

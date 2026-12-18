@@ -108,6 +108,22 @@ pub const PUBLIC_BOT_FIELDS: &[&str] = &["handle", "display_name", "role", "avat
 pub fn lands_public_call(tool: &str, place: &str) -> String {
     format!("{tool}, whose text lands on {place}, anyone's to read")
 }
+
+/// The automation step kinds that keep what they're given inside roll (docs/code/automations.md):
+/// an agent's steps on the owner's own machines (their turns start untrusted and carry the
+/// automation's marks), a dashboard notice and a wait. Every other kind sends data out of roll
+/// (`webhook`, `agent.publish`, and every integration's: Slack, Discord, GitHub, Jira, Linear),
+/// and so does a kind roll doesn't know yet.
+pub const IN_ROLL_STEPS: &[&str] = &["agent.start", "agent.wait", "agent.message", "agent.respond", "agent.script", "agent.settle", "notify", "delay"];
+
+/// Where an automation's spec (the body of a `POST` or `PUT` of `…/automations`) sends data out of
+/// roll, for both flow guards (docs/mcp.md, "Flow guard"): its first step of a kind not in
+/// [`IN_ROLL_STEPS`], in words. It runs on its own trigger, every later run included, so saving it
+/// is sending. Only the steps' kinds are read, never their text.
+pub fn automation_sends_out(spec: &Value) -> Option<String> {
+    let mut kinds = spec.get("steps").and_then(Value::as_array)?.iter().map(|s| s.get("kind").and_then(Value::as_str).unwrap_or_default());
+    kinds.find(|k| !IN_ROLL_STEPS.contains(k)).map(|k| format!("an automation's {k} step, which sends what it's given out of roll on every run"))
+}
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 /// How long a client may keep a list (`ttlMs`): tools follow the caller's rights, which can
 /// change, so a minute.

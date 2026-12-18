@@ -244,7 +244,14 @@ impl apps_control::integrations::Resources for FakeResources {
         if sql.contains("FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace") || sql.contains("FROM pg_catalog.pg_attribute") {
             PG_CATALOG_READS.lock().push(format!("{} {ref} {sql}", who.as_kept()));
             let (columns, rows) = match sql.contains("pg_attribute") {
-                true => (vec!["attname".into(), "case".into()], vec![cells(&[Some("id"), Some("t")]), cells(&[Some("total"), Some("f")]), cells(&[Some("it's \"x\""), Some("f")])]),
+                true => (
+                    ["attname", "format_type", "case", "case", "nspname", "relname", "attname"].map(String::from).to_vec(),
+                    vec![
+                        cells(&[Some("id"), Some("bigint"), Some("f"), Some("t"), None, None, None]),
+                        cells(&[Some("total"), Some("numeric(10,2)"), Some("t"), Some("f"), None, None, None]),
+                        cells(&[Some("it's \"x\""), Some("integer"), Some("t"), Some("f"), Some("public"), Some("users"), Some("id")]),
+                    ],
+                ),
                 false => (vec!["nspname".into(), "relname".into(), "case".into(), "reltuples".into()], vec![cells(&[Some("public"), Some("users"), Some("table"), Some("3")]), cells(&[Some("sales"), Some("orders"), Some("view"), None])]),
             };
             return Ok(apps_control::integrations::PgRows { columns, rows, cut: false });
@@ -3501,6 +3508,15 @@ async fn a_linked_postgres_lists_its_tables_and_columns_as_the_caller() {
     assert!(PG_CATALOG_READS.lock().last().is_some_and(|r| r.starts_with("usr_ada main SELECT n.nspname")), "as Ada");
     let (st, c) = as_ada(format!("{base}/it's/columns?source=pg:main&schema=sales")).await;
     assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["id", "total", "it's \"x\""])), "{c}");
+    // Each with its type, nullability, key and the column a foreign key on it references.
+    assert_eq!(
+        c["fields"],
+        json!([
+            { "name": "id", "type": "bigint", "nullable": false, "primary_key": true },
+            { "name": "total", "type": "numeric(10,2)", "nullable": true, "primary_key": false },
+            { "name": "it's \"x\"", "type": "integer", "nullable": true, "primary_key": false, "references": { "schema": "public", "table": "users", "column": "id" } },
+        ])
+    );
     let read = PG_CATALOG_READS.lock().iter().rfind(|r| r.contains("pg_attribute")).cloned().unwrap();
     assert!(read.starts_with("usr_ada main ") && read.contains("decode('73616c6573', 'hex')") && read.contains("decode('69742773', 'hex')") && !read.contains("it's"), "{read}");
     assert_eq!(as_ada(format!("{base}?source=pg:orders")).await.0, StatusCode::NOT_FOUND, "a Postgres it doesn't link");
@@ -3533,8 +3549,25 @@ async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let field = col.replace('"', "&quot;");
-    let xml = format!("<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"name\">id</field>\n\t<field name=\"pk\">1</field>\n  </row>\n  <row>\n\t<field name=\"name\">{field}</field>\n  </row>\n</resultset>\n");
+    let nil = |n: &str| format!("\t<field name=\"{n}\" xsi:nil=\"true\" />\n");
+    let xml = format!(
+        "<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"name\">id</field>\n\t<field name=\"pk\">1</field>\n\t<field name=\"bin\">0</field>\n\t<field name=\"type\">int unsigned</field>\n\t<field name=\"nullable\">0</field>\n{}{}{}  </row>\n  <row>\n\t<field name=\"name\">{field}</field>\n\t<field name=\"pk\">0</field>\n\t<field name=\"bin\">0</field>\n\t<field name=\"type\">int</field>\n\t<field name=\"nullable\">1</field>\n\t<field name=\"rdb\">app</field>\n\t<field name=\"rtable\">users</field>\n\t<field name=\"rcol\">id</field>\n  </row>\n</resultset>\n",
+        nil("rdb"),
+        nil("rtable"),
+        nil("rcol")
+    );
     *w.fake.exec_answers.lock() = vec![("mysql -uroll_read".to_string(), ok(&xml))];
+    // Its columns: their types, keys and foreign keys, from the same read (README, "Data tab").
+    let (st, c) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/template/tables/users/columns?database=app"), None).await;
+    assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["id", col])), "{c}");
+    assert_eq!(
+        c["fields"],
+        json!([
+            { "name": "id", "type": "int unsigned", "nullable": false, "primary_key": true },
+            { "name": col, "type": "int", "nullable": true, "primary_key": false, "references": { "database": "app", "table": "users", "column": "id" } },
+        ])
+    );
+    assert!(sent(&w).contains("information_schema.key_column_usage"), "{}", sent(&w));
     let base = format!("/v1/apps/services/{id}/environments/production/template/query");
     let mut b = browse("users");
     b["database"] = json!("app");
@@ -3556,7 +3589,10 @@ async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    *w.fake.exec_answers.lock() = vec![("$objectToArray".to_string(), ok(&format!("\"id\"\n{}\n", json!(col)))), ("EJSON.parse(e.ROLL_QUERY)".to_string(), ok("{\"id\": 1}\n"))];
+    *w.fake.exec_answers.lock() = vec![("$objectToArray".to_string(), ok(&format!("[\"_id\",[\"objectId\"],false]\n[\"id\",[\"int\",\"double\"],true]\n{}\n", json!([col, ["string", "null"], false])))), ("EJSON.parse(e.ROLL_QUERY)".to_string(), ok("{\"id\": 1}\n"))];
+    // A collection's fields: the types its sampled documents hold, `_id` its key.
+    let (st, c) = call(&w.api, "GET", &format!("/v1/apps/services/{mid}/environments/production/template/tables/users/columns"), None).await;
+    assert_eq!((st, &c["fields"]), (StatusCode::OK, &json!([{ "name": "_id", "type": "objectId", "nullable": false, "primary_key": true }, { "name": "id", "type": "int|double", "nullable": true, "primary_key": false }, { "name": col, "type": "string", "nullable": true, "primary_key": false }])), "{c}");
     let (st, a) = call(&w.api, "POST", &format!("/v1/apps/services/{mid}/environments/production/template/query"), Some(json!({ "browse": browse("users") }))).await;
     assert_eq!((st, &a["rows"]), (StatusCode::OK, &json!([[1]])), "{a}");
     let q: Value = serde_json::from_str(&sent(&w)).unwrap();

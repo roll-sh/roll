@@ -353,7 +353,7 @@ const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
                            (SELECT name FROM owners WHERE owners.id = changes.ended_by), auto_land_by, \
-                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch";
+                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -393,6 +393,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         ended_at: r.get(27)?,
         ended_by: r.get(28)?,
         auto_land_by: r.get(29)?,
+        land_method: r.get(32)?,
         auto_land: r.get::<_, Option<String>>(30)?.map(|by| crate::model::AutoLand { by }),
         queue: None,
         blockers: Vec::new(),
@@ -738,6 +739,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // The branch a host's merge request is into when it isn't the default branch (NULL: the
     // default branch, as every change from before roll kept these is).
     ("changes", "base_branch", "TEXT"),
+    // How landing a change lands it (`squash`; none: its commits, rebased).
+    ("changes", "land_method", "TEXT"),
 ];
 
 /// An owner token as a request resolves it.
@@ -793,6 +796,7 @@ impl Db {
             crate::attachments::SCHEMA,
             crate::mail::SCHEMA,
             crate::closes::SCHEMA,
+            crate::squash::SCHEMA,
             crate::releases::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
@@ -1298,6 +1302,7 @@ impl Db {
             c.execute("DELETE FROM change_events WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM viewed_files WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_closes WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
+            c.execute("DELETE FROM change_squash WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM review_requests WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM changes WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;

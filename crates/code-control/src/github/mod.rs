@@ -427,9 +427,10 @@ pub(crate) fn set_import(code: &Code, repo_id: &str, state: &str, commits: usize
     if let Err(e) = code.db.set_import(repo_id, Some(&v)) {
         tracing::warn!(repo = repo_id, error = %e, "recording import progress");
     }
-    // A bot's import (docs/code/bots.md §4.6): its card and receipt follow the import live, on
-    // each start and end (not every progress tick).
+    // A flip, not each batch's progress: the start (nothing read yet), the end, a failure. A bot's
+    // import (docs/code/bots.md §4.6): its card and receipt follow it live too.
     if state != "importing" || commits == 0 {
+        code.import_state(repo_id, state, error);
         crate::bots::github::import_moved(code, repo_id);
     }
 }

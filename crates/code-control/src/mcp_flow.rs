@@ -81,6 +81,9 @@ pub enum Place {
     /// A bot turn's message to a teammate: its answer comes back into the sending turn's session,
     /// on that session's repo. Only a turn's own token sends one, so the gate has no such row.
     Turn,
+    /// An automation's spec, when one of its steps sends data out of roll
+    /// (`roll_auth::mcp::automation_sends_out`): it does on every run of its own trigger.
+    Steps,
 }
 
 /// Routes whose text lands somewhere anyone reads when the place is public (docs/mcp.md, "Flow
@@ -93,6 +96,8 @@ pub const LANDS: &[(&str, &str, Place)] = &[
     ("PATCH", "/v1/code/agents/{owner}/bots/{handle}", Place::BotProfile),
     ("PUT", "/v1/code/agents/{owner}/bots/{handle}", Place::BotProfile),
     ("POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges", Place::Turn),
+    ("POST", "/v1/code/agents/{owner}/automations", Place::Steps),
+    ("PUT", "/v1/code/agents/{owner}/automations/{id}", Place::Steps),
 ];
 
 /// A request's path parameters, when it's of `route` with `m`.
@@ -134,6 +139,16 @@ CREATE TABLE IF NOT EXISTS mcp_flow_handed (
     untrusted_at INTEGER,
     untrusted_what TEXT,
     private_at INTEGER,
+    private_what TEXT
+);
+-- The marks a routine or automation keeps for good, because a marked token made or changed it
+-- (`keep`), and the turns its runs ask: each run starts with them, as of its own start. A person
+-- saving it in their session clears them.
+CREATE TABLE IF NOT EXISTS mcp_flow_kept (
+    -- The routine's (bsc_…), automation's (aut_…) or turn's (btn_…) id.
+    id TEXT PRIMARY KEY,
+    -- What set each mark, as the token's mark said; NULL: not kept.
+    untrusted_what TEXT,
     private_what TEXT
 );
 "#;
@@ -257,13 +272,18 @@ pub(crate) fn hand(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
 }
 
 /// What `from` holds, handed on to `to`: a routine's marks to the turn it asks; a turn's, and its
-/// token's, to the turn that carries it on.
+/// token's, to the turn that carries it on. What `from` keeps for good ([`keep`]), `to` keeps too,
+/// and holds as of now.
 pub(crate) fn hand_on(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
+    let now = crate::db::now_ms();
     let mut m = Marks::read(c, Table::Handed, from)?;
     for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [from], |r| r.get::<_, String>(0))? {
         m.merge(&Marks::read(c, Table::Token, &hash)?);
     }
-    let m = m.live(crate::db::now_ms());
+    let kept = Kept::read(c, from)?;
+    kept.add_to(c, to)?;
+    m.merge(&kept.at(now));
+    let m = m.live(now);
     if m.is_empty() { Ok(()) } else { give(c, to, &m) }
 }
 
@@ -273,6 +293,110 @@ fn give(c: &Conn<'_>, id: &str, m: &Marks) -> code_sql::Result<()> {
         m.add_to(c, Table::Token, &hash)?;
     }
     Ok(())
+}
+
+/// The marks a routine, automation or turn keeps for good (`mcp_flow_kept`): what set each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub untrusted: Option<String>,
+    pub private: Option<String>,
+}
+
+impl Kept {
+    pub fn is_empty(&self) -> bool {
+        self.untrusted.is_none() && self.private.is_none()
+    }
+
+    /// What `id` keeps.
+    pub(crate) fn read(c: &Conn<'_>, id: &str) -> code_sql::Result<Kept> {
+        Ok(c.query_row("SELECT untrusted_what, private_what FROM mcp_flow_kept WHERE id = ?", [id], |r| Ok(Kept { untrusted: r.get(0)?, private: r.get(1)? })).optional()?.unwrap_or_default())
+    }
+
+    /// Add these to what `id` keeps (a mark it keeps already stays).
+    fn add_to(&self, c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        c.execute(
+            "INSERT INTO mcp_flow_kept (id, untrusted_what, private_what) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET \
+             untrusted_what = COALESCE(excluded.untrusted_what, mcp_flow_kept.untrusted_what), private_what = COALESCE(excluded.private_what, mcp_flow_kept.private_what)",
+            params![id, self.untrusted, self.private],
+        )?;
+        Ok(())
+    }
+
+    /// As marks set at `now`: a run's hour starts as it does.
+    fn at(&self, now: i64) -> Marks {
+        Marks { untrusted: self.untrusted.clone().map(|w| (now, w)), private: self.private.clone().map(|w| (now, w)) }
+    }
+
+    /// The routine's or automation's answer says so (`flow_marks`): `null` when it keeps none.
+    pub fn json(&self) -> Value {
+        if self.is_empty() {
+            return Value::Null;
+        }
+        let read = match (&self.untrusted, &self.private) {
+            (Some(u), Some(p)) => format!("outside text ({u}) and private data ({p})"),
+            (Some(u), None) => format!("outside text ({u})"),
+            (None, Some(p)) => format!("private data ({p})"),
+            (None, None) => String::new(),
+        };
+        serde_json::json!({
+            "untrusted": self.untrusted,
+            "private": self.private,
+            "why": format!("made or changed by a token that had read {read}: each run starts with that, until a person saves it in their signed-in session"),
+        })
+    }
+}
+
+/// In the write that makes or changes routine or automation `id` (docs/mcp.md, "Hand-offs carry
+/// the marks"): a request with live marks ([`handing`]) has it keep them for good, beside what
+/// it kept; a person's signed-in session (`person`) clears what it kept, as they've read it. A
+/// clean token's change keeps what was kept. A re-run writes the same again.
+pub(crate) fn keep(c: &Conn<'_>, id: &str, person: bool) -> code_sql::Result<()> {
+    if person {
+        c.execute("DELETE FROM mcp_flow_kept WHERE id = ?", [id])?;
+        return Ok(());
+    }
+    match HANDED.try_with(Marks::clone) {
+        Ok(m) => Kept { untrusted: m.untrusted.map(|(_, w)| w), private: m.private.map(|(_, w)| w) }.add_to(c, id),
+        Err(_) => Ok(()),
+    }
+}
+
+/// What routine or automation `id` keeps ([`keep`]), for its answer.
+pub(crate) fn kept(code: &Code, id: &str) -> Kept {
+    code.db.sql().read(|c| Kept::read(c, id)).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "reading what a routine or automation keeps");
+        // Failing closed: a run still reads them as it starts; the answer can't say.
+        Kept::default()
+    })
+}
+
+/// The marks an automation's own API request carries (`Code::automation_api`, its steps', chat
+/// answers' and steers'): what it keeps, as of now, so a bot turn or an agent grant the request
+/// starts starts with them ([`handing`] → [`hand`]).
+pub(crate) fn carried(code: &Code, automation: &str) -> code_sql::Result<Option<roll_auth::mcp::FlowMarks>> {
+    let k = code.db.sql().read(|c| Kept::read(c, automation))?;
+    if k.is_empty() {
+        return Ok(None);
+    }
+    let m = k.at(crate::db::now_ms());
+    Ok(Some(roll_auth::mcp::FlowMarks { untrusted: m.untrusted, private: m.private }))
+}
+
+/// Inside a request that might be marked ([`handing`]): an agent grant (`rlg_…`, by its token's
+/// hash) the request mints starts with its marks, for the rest of their hour, as a turn's token
+/// does.
+pub(crate) fn hand_token(code: &Code, hash: &str) -> code_sql::Result<()> {
+    let Ok(m) = HANDED.try_with(Marks::clone) else { return Ok(()) };
+    code.db.sql().write(|c| m.add_to(c, Table::Token, hash))
+}
+
+/// Whether turn `id` keeps outside text for good (a marked token made or changed the routine that
+/// asked it): its message is the routine's, and so data, not its maker's words.
+pub(crate) fn keeps_untrusted(code: &Code, id: &str) -> code_sql::Result<bool> {
+    Ok(code.db.sql().read(|c| Kept::read(c, id))?.untrusted.is_some())
 }
 
 /// The marks a bot's turn token starts with, set as it's made (docs/code/bots.md, "Turn tokens"):
@@ -285,6 +409,8 @@ pub(crate) fn start_turn(code: &Code, token: &str, turn: &str, session: &str, un
     let hash = crate::hash_token(token);
     code.db.sql().write(|c| {
         let mut m = Marks::read(c, Table::Handed, turn)?;
+        // What it keeps for good (its routine's), as of its own start.
+        m.merge(&Kept::read(c, turn)?.at(now));
         if inherits {
             let earlier = c.query(
                 "SELECT o.hash FROM owner_tokens o JOIN bot_turns e ON e.id = o.turn_id WHERE e.session_id = ? AND e.id <> ?",
@@ -569,6 +695,7 @@ impl<'a> Guard<'a> {
                 let sets = body.as_object().is_some_and(|b| roll_auth::mcp::PUBLIC_BOT_FIELDS.iter().any(|f| b.contains_key(*f)));
                 (sets && code.bot_is_public(&bot)).then(|| format!("public bot {bot}"))
             }
+            Place::Steps => roll_auth::mcp::automation_sends_out(body),
             Place::Turn => {
                 let caller = code.caller(Some(self.bearer)).ok()?;
                 let turn = caller.bot()?.turn.as_deref()?;
@@ -620,6 +747,12 @@ pub(crate) fn prune(code: &Code) -> crate::Result<()> {
     for table in ["mcp_flow_marks", "mcp_flow_handed"] {
         code.db.sql().execute(&format!("DELETE FROM {table} WHERE COALESCE(untrusted_at, 0) <= ? AND COALESCE(private_at, 0) <= ?"), params![ended, ended])?;
     }
+    // What a turn that ended, or a routine or automation that's gone, kept.
+    code.db.sql().execute(
+        "DELETE FROM mcp_flow_kept WHERE id IN (SELECT id FROM bot_turns WHERE ended_at IS NOT NULL) OR id IN (SELECT id FROM automations WHERE deleted_at IS NOT NULL) \
+         OR (id LIKE 'bsc!_%' ESCAPE '!' AND NOT EXISTS (SELECT 1 FROM bot_schedules s WHERE s.id = mcp_flow_kept.id))",
+        params![],
+    )?;
     Ok(())
 }
 

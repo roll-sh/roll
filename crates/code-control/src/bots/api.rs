@@ -1017,14 +1017,21 @@ fn access_json(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Vec<Value>>
     if let Some(me) = caller.bot().filter(|me| me.bot.id == bot.id) {
         return me.access.json(code, None);
     }
+    // A selection names repos one by one: only those the caller can read now are listed (a private
+    // repo's name is its readers'; docs/code/bots.md §4.5). Full access is per owner, already
+    // limited to the owners the caller reaches.
+    let readable = |rows: Vec<Value>| -> Vec<Value> {
+        rows.into_iter().filter(|v| v["repo"].as_str().and_then(|n| n.split_once('/')).is_some_and(|(o, r)| code.readable(caller, o, r).is_ok())).collect()
+    };
     if !bot.full_access && Code::manages(caller, &bot.owner_id) {
-        return super::access::Access::selected(code, bot)?.json(code, None);
+        return Ok(readable(super::access::Access::selected(code, bot)?.json(code, None)?));
     }
     let mut access = code.bot_caller_with(bot.clone(), None, None)?.access.clone();
     if caller.bot().is_none() {
         access.limit_to(Some(caller));
     }
-    access.json(code, caller.bot())
+    let rows = access.json(code, caller.bot())?;
+    Ok(if bot.full_access { rows } else { readable(rows) })
 }
 
 enum AccessInput {
