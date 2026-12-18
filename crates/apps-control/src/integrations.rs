@@ -628,6 +628,12 @@ pub trait PreviewShares: Send + Sync {
 #[async_trait]
 pub trait LinkMakers: Send + Sync {
     async fn reaches(&self, maker: &Acting, service: &str, env: &str, saved: &str) -> bool;
+    /// Whether `person` (`usr_…`) may deploy `service` in `env` now, as rolld's gate would decide
+    /// their own deploy there: what a person deployed gets the environment's variables only at
+    /// their rights now (docs/members.md). Default: yes (no one to ask).
+    async fn deploys(&self, _person: &str, _service: &str, _env: &str) -> bool {
+        true
+    }
 }
 
 /// A live share link.

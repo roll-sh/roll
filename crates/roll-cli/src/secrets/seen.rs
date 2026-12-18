@@ -77,13 +77,20 @@ pub fn min_seq(base: &str, path: &str) -> Option<String> {
     [&k, &outside].iter().filter_map(|k| all.get(*k)).filter(|(_, at)| now - at < KEEP_MS).map(|(s, _)| *s).max().map(|s| s.to_string())
 }
 
+/// How far behind the kept `seq` the home's answer may be (a minute of beats; a home node's answer
+/// may trail another's by a beat or two): further back, its beacon went back.
+const SEQ_BACK: u64 = 60;
+
 /// An answer to a request to `path` carried these headers: keep its `X-Roll-Seq` when it's newer.
+/// The home's answer (no `X-Roll-Region`) much further back replaces it: the home's beacon went
+/// back (a restore, a reset), and the kept one would send every read home.
 pub fn saw(base: &str, path: &str, headers: &reqwest::header::HeaderMap) {
     let Some(seq) = headers.get("x-roll-seq").and_then(|v| v.to_str().ok()).filter(|v| (1..=20).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()) else { return };
     let Some(k) = key(base, path) else { return };
+    let back = |kept: u64| !headers.contains_key("x-roll-region") && seq.saturating_add(SEQ_BACK) < kept;
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let all = seen.get_or_insert_with(load);
-    if all.get(&k).is_some_and(|(s, _)| *s >= seq) {
+    if all.get(&k).is_some_and(|(s, _)| *s >= seq && !back(*s)) {
         return;
     }
     // Another process may have kept newer ones since this one read the file.
@@ -92,7 +99,7 @@ pub fn saw(base: &str, path: &str, headers: &reqwest::header::HeaderMap) {
             all.insert(k, v);
         }
     }
-    if all.get(&k).is_none_or(|(s, _)| *s < seq) {
+    if all.get(&k).is_none_or(|(s, _)| *s < seq || back(*s)) {
         all.insert(k, (seq, now_ms()));
     }
     while all.len() > KEEP_MAX {

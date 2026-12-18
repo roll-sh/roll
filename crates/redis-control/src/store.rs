@@ -27,6 +27,11 @@ pub struct RedisDb {
     /// Unix seconds of the parent's state the branch started from.
     pub parent_at: Option<i64>,
     pub created_at: i64,
+    /// Changed, and its credentials read, only by its workspace project's admins and owners
+    /// (docs/members.md): a developer's default reaches what isn't protected. Set on create
+    /// (default off) and by an admin's `PATCH`; databases from before the mark are protected; a
+    /// branch never is.
+    pub protected: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -87,7 +92,7 @@ CREATE TABLE IF NOT EXISTS redis_usage (
 CREATE INDEX IF NOT EXISTS redis_usage_db ON redis_usage (db_id, at);
 "#;
 
-const DB_COLS: &str = "id, name, region, password, max_memory_mb, eviction_policy, durability, idle_timeout_s, history_retention_s, parent_id, parent_at, created_at";
+const DB_COLS: &str = "id, name, region, password, max_memory_mb, eviction_policy, durability, idle_timeout_s, history_retention_s, parent_id, parent_at, created_at, protected";
 const REPLICA_COLS: &str = "id, db_id, region, password, created_at";
 
 fn db_row(r: &Row) -> code_sql::Result<RedisDb> {
@@ -104,6 +109,7 @@ fn db_row(r: &Row) -> code_sql::Result<RedisDb> {
         parent_id: r.get(9)?,
         parent_at: r.get(10)?,
         created_at: r.get(11)?,
+        protected: r.get(12)?,
     })
 }
 
@@ -115,6 +121,9 @@ impl Store {
     /// The catalog on `db`, its tables created if they aren't there.
     pub fn open(db: Db) -> anyhow::Result<Self> {
         db.ensure_schema(SCHEMA)?;
+        // Databases from before members reached Redis are protected (fail closed: no member
+        // reached them then); a new one says ([`RedisDb::protected`]).
+        db.add_column("redis_databases", "protected", "INTEGER NOT NULL DEFAULT 1")?;
         Ok(Self { db })
     }
 
@@ -141,8 +150,8 @@ impl Store {
             let mut n = 0;
             for d in &dbs {
                 n += c.execute(
-                    &format!("INSERT INTO redis_databases ({DB_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT DO NOTHING"),
-                    params![d.id, d.name, d.region, d.password, d.max_memory_mb, d.eviction_policy, d.durability, d.idle_timeout_s, d.history_retention_s, d.parent_id, d.parent_at, d.created_at],
+                    &format!("INSERT INTO redis_databases ({DB_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT DO NOTHING"),
+                    params![d.id, d.name, d.region, d.password, d.max_memory_mb, d.eviction_policy, d.durability, d.idle_timeout_s, d.history_retention_s, d.parent_id, d.parent_at, d.created_at, d.protected],
                 )?;
             }
             for r in &replicas {
@@ -158,8 +167,8 @@ impl Store {
 
     pub fn insert_db(&self, d: &RedisDb) -> anyhow::Result<()> {
         self.db.execute(
-            &format!("INSERT INTO redis_databases ({DB_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
-            params![d.id, d.name, d.region, d.password, d.max_memory_mb, d.eviction_policy, d.durability, d.idle_timeout_s, d.history_retention_s, d.parent_id, d.parent_at, d.created_at],
+            &format!("INSERT INTO redis_databases ({DB_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
+            params![d.id, d.name, d.region, d.password, d.max_memory_mb, d.eviction_policy, d.durability, d.idle_timeout_s, d.history_retention_s, d.parent_id, d.parent_at, d.created_at, d.protected],
         )?;
         Ok(())
     }
@@ -167,8 +176,8 @@ impl Store {
     pub fn update_db(&self, d: &RedisDb) -> anyhow::Result<()> {
         self.db.execute(
             "UPDATE redis_databases SET name = ?2, password = ?3, max_memory_mb = ?4, eviction_policy = ?5, durability = ?6,
-             idle_timeout_s = ?7, history_retention_s = ?8 WHERE id = ?1",
-            params![d.id, d.name, d.password, d.max_memory_mb, d.eviction_policy, d.durability, d.idle_timeout_s, d.history_retention_s],
+             idle_timeout_s = ?7, history_retention_s = ?8, protected = ?9 WHERE id = ?1",
+            params![d.id, d.name, d.password, d.max_memory_mb, d.eviction_policy, d.durability, d.idle_timeout_s, d.history_retention_s, d.protected],
         )?;
         Ok(())
     }
@@ -183,6 +192,11 @@ impl Store {
 
     pub fn dbs(&self) -> anyhow::Result<Vec<RedisDb>> {
         Ok(self.db.query(&format!("SELECT {DB_COLS} FROM redis_databases ORDER BY created_at, id"), (), db_row)?)
+    }
+
+    /// Whether database `id` is protected ([`RedisDb::protected`]); `None`: no such database.
+    pub fn protected_of(&self, id: &str) -> anyhow::Result<Option<bool>> {
+        Ok(self.db.query_row("SELECT protected FROM redis_databases WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     }
 
     pub fn delete_db(&self, id: &str) -> anyhow::Result<()> {
@@ -262,6 +276,7 @@ mod tests {
             parent_id: None,
             parent_at: None,
             created_at: 1,
+            protected: false,
         };
         s.insert_db(&d).unwrap();
         assert!(s.insert_db(&d).is_err());

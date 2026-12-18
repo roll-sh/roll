@@ -2869,7 +2869,7 @@ async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_appr
             for r in asked.iter().filter(|r| r.env == "production") {
                 if !self.approved.swap(false, Ordering::SeqCst) {
                     let lasting = json!({ "registration": "preview", "name": r.rule, "environment": r.env, "paths": [r.folder], "to": "every trusted preview of the project" });
-                    return Err(roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code: "lasting_approval_required", why: "ask for it".into(), lasting: Some(lasting) })));
+                    return Err(roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code: "lasting_approval_required", why: "ask for it".into(), fields: [("lasting".to_string(), lasting)].into_iter().collect() })));
                 }
                 self.held.lock().push(r.rule.clone());
             }

@@ -382,6 +382,10 @@ export async function fromEnv(options: { getenv?: Getenv; fetch?: typeof fetch; 
  * when the values would, a watch that follows it, one key's record and stored value, and one key's
  * writes.
  */
+/** How far behind the kept `X-Roll-Seq` the home's answer may be (a minute of beats; a home node's
+ * answer may trail another's by a beat or two): further back, its beacon went back. */
+const SEQ_BACK = 60;
+
 export function createClient(options: ClientOptions) {
   return makeClient(options);
 }
@@ -404,7 +408,10 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
   const minSeq = (): Record<string, string> => (seq ? { "x-roll-min-seq": String(seq) } : {});
   const saw = (res: Response) => {
     const s = res.headers.get("x-roll-seq");
-    if (s && /^\d{1,15}$/.test(s)) seq = Math.max(seq, Number(s));
+    if (!s || !/^\d{1,15}$/.test(s)) return;
+    // The home's answer (no `X-Roll-Region`) much further back: its beacon went back (a restore,
+    // a reset), so the kept one would send every read home.
+    seq = !res.headers.has("x-roll-region") && Number(s) + SEQ_BACK < seq ? Number(s) : Math.max(seq, Number(s));
   };
 
   /** `send` with the client's token; a logged-in client's that the server refuses is renewed, then tried once more. */

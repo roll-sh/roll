@@ -4,6 +4,27 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-19 00:20 CET.** The eighty-ninth review is done (#2984 onward, cold, with previews' trust traced end to end). Every finding roll secrets owns is fixed on main; roll MCP's fleet hop is still theirs to land. Since #2999:
+- #3010 (SECURITY, the 89th's H1, pre-existing): a value's reference into an environment that asks for approved reveals (`${production.DB_URL}` written in staging), or a folder importing one of its folders, is lasting access (kinds `value-reference` and `import`). A person's new one needs a lasting approval for exactly that link, never a look, and is recorded in the write that makes it (`gated_links`). The resolver hands a value through such a link only while it's recorded, to every reader: people, runtimes, tokens, identities and the operator. Links already there when the protection is turned on, or on deploy for environments that already ask, are recorded as made before. Approvers see them on the lasting-access list.
+- #3009, the 89th's other findings:
+  - Medium: roll secrets itself asks, at every read of a trusted preview's environment, whether a rule still holds a lasting approval for what it reads in a gated environment, so a preview roll apps wakes from its kept template no longer keeps gated values for up to an hour. Previews' refusals carry `project`, and its rules form offers Ask for each waiting rule.
+  - Low:
+    - Approvals are spent inside the write that records a preview rule, after previews' conflict check. A kept rule its saver can't reveal is answered as waiting, not dropped.
+    - ACME's "not due" answer says nothing about the certificate, with `Retry-After` to the hour.
+    - The waiting-read cap counts an IPv6 client by its /64.
+    - Clients drop a kept seq once the home is a minute behind it.
+    - The home reuses its read seq for 100 ms.
+    - The CLI prints the ask hint for any product's refusal.
+- Open, roll MCP's: `fix/mcp-mark-fleet-hop` (the 88th's H1, the 89th's H2). Until it lands, an agent on a person's session forwarded across a fleet hop, or through roll code's own `/v1/code/mcp`, isn't marked as MCP in secrets.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. The ninetieth review (cold, read only): #3009 and #3010 together. Which ephemeral environments are trusted and with what base (a non-preview one based on a gated environment; previews' `preview` label, which a writer can remove). Every write path that moves a reference. `gated_links::drop_folder`'s `LIKE` with `_` in a folder (fails closed).
+3. Bound `roll://` references on the lasting-access list: the products that bind them report their bindings' makers (M).
+4. Read-your-writes for writes outside secrets' router (a new project token from roll-access, other products' in-process writes) and the dashboard (S).
+5. EST through a trusted TLS-terminating proxy, then SCEP and CMP for Intune and Jamf fleets (L).
+6. Serving reads through a home outage (L, after phase 3).
+
 **State, 2026-12-18 16:50 CET.** The eighty-eighth review is done (#2950 to #2976, read together). It found no new high in those PRs; its findings in older code are fixed on main, apart from roll MCP's half. Since #2977:
 - #2984: read-your-writes in the Go, Python, Java, .NET and Ruby clients (each keeps the newest `X-Roll-Seq` and sends it back; no surface change), and `x-roll-seq` exposed to browsers.
 - #2993, the 88th's fixes:

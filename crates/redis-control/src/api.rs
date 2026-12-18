@@ -46,8 +46,11 @@ pub fn router(control: Arc<Control>) -> Router {
         .with_state(control)
 }
 
-async fn info(State(c): State<AppState>) -> Json<Value> {
-    Json(json!({
+/// What roll Redis offers here. A person who isn't roll's admin (a project's member: their
+/// `SignedIn` without `Operator`) gets what's theirs to know: not the deployment's storage or how
+/// many databases (every tenant's) are loaded.
+async fn info(State(c): State<AppState>, ext: axum::http::Extensions) -> Json<Value> {
+    let mut v = json!({
         "redis_version": redis_engine::commands::server::REDIS_VERSION,
         "region": c.cfg.region,
         "resp": format!("{}:{}", c.cfg.public_host, c.cfg.resp_port),
@@ -57,7 +60,14 @@ async fn info(State(c): State<AppState>) -> Json<Value> {
         "defaults": c.cfg.defaults,
         "pricing": c.cfg.pricing,
         "loaded": c.node.loaded().len(),
-    }))
+    });
+    if ext.get::<roll_auth::SignedIn>().is_some() && !roll_auth::Operator::on(&ext)
+        && let Some(o) = v.as_object_mut()
+    {
+        o.remove("storage");
+        o.remove("loaded");
+    }
+    Json(v)
 }
 
 #[derive(Serialize)]

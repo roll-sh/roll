@@ -605,8 +605,10 @@ POST /v1/code/changes/{id}/land {bypass?, lane?, method?: "rebase" | "squash"} �
       `method` (kept as `Change.land_method` for its later landings, the queue's and auto-land's too; 400 for another word): `squash`
       lands it as one commit on its base (GitHub's "Squash and merge"): its head's files at every path its commits touched,
       `<title> (#<number>)` then its description the message, its last commit's author the author; made once a head, so the
-      queue lands the commit it tested. `rebase`: its commits as they are (the default). 409 `squash_too_long` past 250
-      commits over its base (the queue ejects it saying so)
+      queue lands the commit it tested (made again when its head, base, title or description changes); the other commits'
+      authors are `Co-authored-by` trailers; a branch that merged main squashes to its own changes. `rebase`: its commits
+      as they are (the default). 409 `squash_too_long` past 250 commits over its base, `nothing_to_squash` when they change
+      nothing (the queue ejects it saying so; auto-land goes off saying so)
 POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal", method?: "rebase" | "squash" /* as /land's */} → 202 {status: "queued", position, queue_id, change}    (422 with its blockers, `base_branch` among them for a change into another branch)
      409 if landed or closed; 422 {error, blockers}; enqueueing a queued change returns its entry as it is
 PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     writers; 400 without a lane, 409 if it isn't queued
@@ -1290,11 +1292,12 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
             duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
             blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
-            changes: string[], linked: {id, number, title, state}[] /* the same changes, named: those that do it, and those
-            whose title or body says they close it (GitHub's closing keywords: close, closes, closed, fix, fixes, fixed,
-            resolve, resolves, resolved, then `#12` or `owner/repo#12`, outside code; 20 at most a change). Landing such a
-            change closes the issue as done: one in another repo only while whoever landed it (else who opened it) can
-            write that repo then */,
+            changes: string[], linked: {id, number, title, state}[] /* the same changes, named: those of its own repo that do
+            it, and those whose description says they close it (GitHub's closing keywords: close, closes, closed, fix,
+            fixes, fixed, resolve, resolves, resolved, then `#12` or `owner/repo#12`, outside code and HTML comments; 20 at
+            most a change). Another repo's change never shows here. Landing such a change closes the issue as done: one in
+            another repo only while both whoever wrote those words and whoever landed it (else who opened it) can write
+            that repo then */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
