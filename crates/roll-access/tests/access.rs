@@ -204,11 +204,11 @@ fn postgres() -> Router {
         .route("/v1/storage/buckets/{name}", get(|| async { axum::Json(json!({ "name": "logs" })) }))
         .route("/v1/storage/buckets", get(|| async { axum::Json(json!([{ "name": "logs" }, { "name": "media" }])) }))
         .route("/v1/apps/services", post(|| async { axum::Json(json!({ "id": "svc_new" })) }))
-        .route("/v1/redis/databases", post(|| async { (StatusCode::CREATED, axum::Json(json!({ "id": "rds_new", "password": "fresh" }))) }))
+        .route("/v1/redis/databases", post(|| async { (StatusCode::CREATED, axum::Json(json!({ "id": "rds_new", "password": "fresh", "redis_url": "redis://default:fresh@rds-new:6379" }))) }))
         .route("/v1/redis/databases/{id}", delete(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/plan", post(|| async { axum::Json(json!({ "builder": "node" })) }))
         .route("/v1/apps/services/{id}", axum::routing::patch(|| async { axum::Json(json!({ "ok": true })) }))
-        .route("/v1/apps/services/{id}/links/{kind}/{ref}", axum::routing::put(|| async { axum::Json(json!({ "ok": true })) }))
+        .route("/v1/apps/services/{id}/links/{kind}/{ref}", axum::routing::put(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/services/{id}/environments/{env}", axum::routing::put(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/environments/{env}/redeploy", post(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/environments/{env}/volume/backups/{bid}/restore", post(|| async { axum::Json(json!({ "ok": true })) }))
@@ -6686,8 +6686,22 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     assert_eq!(s, StatusCode::CREATED, "{p}");
     let prj = p["id"].as_str().unwrap().to_string();
     let (s, r) = tool_call(&d, &t1, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache" })), &[("x-roll-project", &prj)]).await;
-    assert_eq!((s, r["password"].as_str()), (StatusCode::CREATED, Some("[redacted]")), "made, its password kept from a grant that only asks to reveal: {r}");
+    assert_eq!((s, r["password"].as_str(), r["redis_url"].as_str()), (StatusCode::CREATED, Some(roll_access::redact::HELD), Some(roll_access::redact::HELD)), "made, its credentials held back: {r}");
     heard.until(&format!("created {} redis rds_new {prj} /v1/redis/databases", g1.id)).await;
+    // A turn's grant that may reveal still sees no credential in an answer; what reveal is for (a
+    // link lending it to a service, in process) goes through.
+    let lends = serde_json::from_value::<roll_auth::scope::Scope>(json!([
+        { "product": "redis", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow" } },
+    ])).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_l".into(), rules: lends, ..Default::default() };
+    let (gl, tl) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", None).await.unwrap();
+    let (s, r) = tool_call(&d, &tl, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache2" })), &[("x-roll-project", &prj)]).await;
+    assert_eq!((s, r["password"].as_str(), r["redis_url"].as_str()), (StatusCode::CREATED, Some(roll_access::redact::HELD), Some(roll_access::redact::HELD)), "{r}");
+    assert!(!r.to_string().contains("fresh"), "{r}");
+    let (s, linked) = tool_call(&d, &tl, Method::PUT, "/v1/apps/services/svc_web/links/redis/rds_new", Some(json!({})), &[]).await;
+    assert_eq!((s, linked["grant"].as_str()), (StatusCode::OK, Some(gl.id.as_str())), "the link lends it: {linked}");
+
     // A turn in another space (an org's) asks before it makes anything in Ana's own.
     let (_, tx) = mint_in("usr_ana", "btn_x", "org_acme").await.unwrap();
     let (s, crossed) = tool_call(&d, &tx, Method::POST, "/v1/redis/databases", Some(json!({ "name": "elsewhere" })), &[("x-roll-project", &prj)]).await;

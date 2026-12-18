@@ -1291,7 +1291,16 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
 | `deploy` | allow where the product says the environment isn't protected (`unprotected`, never `production`), else ask | Shipping a preview or staging all day shouldn't ask; production is the person's yes. Only apps and previews deploy. |
 | `delete` | ask | The hardest to undo. |
 | `admin` | ask | Rotating credentials, policies: rare, and the person's call. |
-| `reveal` | ask while the turn holds no outside text; none after | Linking a database to a service hands its password to the service's code (`apps_link`, "lend redis rds_1 to service svc_x (value not shown)"): the person says yes, the bot never sees the value. Answers' credentials stay redacted as roll-access does for any grant that doesn't allow `reveal`. A turn that read outside text gets no `reveal` at all: it can't show or hand out a credential, asked or not. |
+| `reveal` | ask while the turn holds no outside text; none after | Linking a database to a service hands its password to the service's code (`apps_link`, "lend redis rds_1 to service svc_x (value not shown)"): the person says yes, the bot never sees the value. A turn that read outside text gets no `reveal` at all: it can't hand out a credential, asked or not. |
+
+**A credential never reaches the bot.** Whatever its grant may reveal, every answer a turn's grant
+gets has its credential fields (the catalogue's per row: a Postgres project's `connection_uri`,
+`app_connection_uri` and `password`, a Redis database's `redis_url`, `rest_token` and `password`,
+and the rest) replaced whole with `"<held by roll: use apps_link>"` (`redact::HELD`), at the gate,
+where answers already pass the catalogue (`evaluate.rs`, `redact::held`); no product does it on its
+own. A turn's answers are kept in its work log and the mirror, so a value it saw would be kept
+too. `reveal` stays what lets a link lend a credential to a service in process: the service gets
+`REDIS_URL`, the bot gets the marker.
 | making an org (`POST /v1/orgs`) | ask, whatever the rules say (`turns::ASKS`) | A new owner and new billing: a person's own act. |
 
 **Once the turn holds outside text** (its prompt did, or either credential read some since: an

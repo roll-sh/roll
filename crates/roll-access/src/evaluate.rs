@@ -1925,7 +1925,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A guardrail about the product takes its items out of a list, and its credentials out of an
     // answer, as a narrower rule would.
     let filter_list = matches!(row.target, Tgt::List { .. }) && (quiet_list || narrowed(&scope, row.product, action) || guard.about(row.product, action));
-    let redact_fields = !row.reveals.is_empty() && (scope.outcome(&target, Action::Reveal) != Outcome::Allow || !guard.keeps(&target, Action::Reveal));
+    // A bot's turn's grant never sees a credential in an answer, whatever it may reveal
+    // (crate::turns, docs/code/bots.md §5.14): `reveal` is what lets it lend one to a service in
+    // process (`apps_link`), and the turn's answers are kept in its work log.
+    let turn = crate::turns::is_turn(&ctx.grant.created_by);
+    let redact_fields = !row.reveals.is_empty() && (turn || scope.outcome(&target, Action::Reveal) != Outcome::Allow || !guard.keeps(&target, Action::Reveal));
     // A list's items are each their own resource: a token that may reveal some of them, not all of
     // the product's, sees credentials in only those (redact_fields can't tell, it judges the list).
     let redact_items = !redact_fields
@@ -2795,7 +2799,9 @@ async fn post_process(
         .await
         .unwrap_or(Value::Null);
     }
-    if redact_fields {
+    if redact_fields && crate::turns::is_turn(&ctx.grant.created_by) {
+        redact::held(&mut v, row.reveals);
+    } else if redact_fields {
         redact::fields(&mut v, row.reveals);
     }
     let out = serde_json::to_vec(&v).unwrap_or_default();
