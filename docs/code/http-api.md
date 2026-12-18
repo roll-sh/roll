@@ -601,8 +601,13 @@ ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the c
 PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
 POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
-POST /v1/code/changes/{id}/land {bypass?, lane?} → same bodies as /land (409 if landed or closed; 422 with the `base_branch` blocker for a change into another branch than the default one, `bypass` or not: its host merges it)
-POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal"} → 202 {status: "queued", position, queue_id, change}    (422 with its blockers, `base_branch` among them for a change into another branch)
+POST /v1/code/changes/{id}/land {bypass?, lane?, method?: "rebase" | "squash"} → same bodies as /land (409 if landed or closed; 422 with the `base_branch` blocker for a change into another branch than the default one, `bypass` or not: its host merges it)
+      `method` (kept as `Change.land_method` for its later landings, the queue's and auto-land's too; 400 for another word): `squash`
+      lands it as one commit on its base (GitHub's "Squash and merge"): its head's files at every path its commits touched,
+      `<title> (#<number>)` then its description the message, its last commit's author the author; made once a head, so the
+      queue lands the commit it tested. `rebase`: its commits as they are (the default). 409 `squash_too_long` past 250
+      commits over its base (the queue ejects it saying so)
+POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal", method?: "rebase" | "squash" /* as /land's */} → 202 {status: "queued", position, queue_id, change}    (422 with its blockers, `base_branch` among them for a change into another branch)
      409 if landed or closed; 422 {error, blockers}; enqueueing a queued change returns its entry as it is
 PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     writers; 400 without a lane, 409 if it isn't queued
      moves it to the other lane, keeping its place in time (`enqueued_at` and the entry id stay); its
@@ -633,7 +638,8 @@ PUT    /v1/code/changes/{id}/auto-land → Change     writers, people (403 `pers
      it's open with auto-land on (a push, a close or Turn off meanwhile wins). Only while that person may write the repo
      then: no longer, it goes off (`reason: "access"`); a conflict turns it off (`"conflict"`), and so does closing
      (`"closed"`). 409 for a landed or closed change, a merge-queue repo (Land queues it there) or a host's pull request
-     (auto-merge on the host). `Change.auto_land: {by}` while on; `auto_land` events on the timeline
+     (auto-merge on the host). `Change.auto_land: {by}` while on; `auto_land` events on the timeline. A body's
+     `method` ("rebase" | "squash") is how it lands, as /land's
 DELETE /v1/code/changes/{id}/auto-land → Change  writers: off
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
      /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's

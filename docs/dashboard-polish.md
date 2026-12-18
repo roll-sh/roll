@@ -3050,6 +3050,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   issue as done; another repo's only while whoever landed it (else who opened it) writes that repo
   then.
 
+## Squash and land (#TAG)
+
+- A pull request lands as one commit when asked (`method: "squash"` on Land, Add to queue or
+  auto-land; the pull request keeps it as `land_method`): `Store::squash` makes one changeset on its
+  base with its head's files at every path its commits touched, `<title> (#n)` and its description
+  the message, made once a head (`change_squash`) so the queue lands what it tested; the lander
+  rebases it like any change. The page has a Squash toggle beside Land ("Squash and land").
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3057,7 +3065,8 @@ Ranked by what a person notices first. The top item is in progress.
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
    - Pull request list: sort (recently updated, most commented); the filters are done.
    - Issue list: sort (newest, recently updated); the filters are done.
-   - A merge method per pull request or repo (squash, rebase, merge commit): the lander.
+   - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
+     lander fast-forwards merges only).
    - Assignees on pull requests; milestones; labels with colours from a repo catalogue.
    - Revert a landed pull request from its page; watch a repo; per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
