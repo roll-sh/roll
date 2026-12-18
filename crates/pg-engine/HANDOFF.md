@@ -27971,6 +27971,35 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## Expression columns in estimates, and a partial plan already in the group keys' order (agent 361)
+
+cand/a361-39, `sql/explain.rs`, `explain/parallel.rs`, `sql/costs.rs`: Left items of the section below, and
+the parallel GROUP BY difference agent 352 found.
+- `ROW(..)::composite` runs no cast of the row (`costs::row_cast`: the constructor takes the type, its
+  fields' casts are the items' own): one operator a row less, as 18.6.
+- A set operation's groups are estimated in each arm's own query, where an expression counts by the
+  columns it reads (`num_groups_as(.., own)`, `ColInfo::groups`): 18.6's 7 or 2,000 for roll's 200. Seen
+  from above a subquery that isn't pulled up, such a column is a Var without statistics
+  (`subquery_var_stats` clears `groups`): 18.6's 200 for roll's 7.
+- A hashed grouping over a subquery with OFFSET 0 names its key as the scan computes it, `(e + 1)`
+  (`input_computes` looks through the Limit that isn't a node).
+- A domain's column in `setop_unmerged` (told by the arms' table columns).
+- `partial_agg`: the cheapest partial plan already in the keys' order (a parallel index scan on them) is
+  grouped as it comes, `Partial GroupAggregate` under a Gather or a Gather Merge; roll put a Sort over it,
+  which left the hashed partial form cheaper, and with hashing off no partial aggregation.
+Plans differing from 18.6, shape / text, cand/a361-38 -> this (`~/.cache/a361/{pd1,pd3,gp1,pe1}.sql`): 23
+small set-operation plans 0/2 -> 0/0; 14 varchar/domain/converted 2/2 -> 0/0; 7 parallel GROUP BYs 6/6 ->
+0/1 (a range filter's row estimate); 14 of expression columns 0/10 -> 0/2. Goldens `a361_setop_estimates`,
+`a361_partial_groupagg` (18.6; no other golden moved); four mutants fail them (the row cast charged, an
+arm counted from above, a subquery's column counted by its Vars, the partial plan sorted again). Not
+measured: estimates and EXPLAIN text, no executor code; the one executed form that changes is a parallel
+GROUP BY over a partial plan in key order (Partial GroupAggregate for a Sort or a Partial HashAggregate).
+**Left.** A domain beside its base type (18.6 converts the domain's arm in a level of its own); a field
+selected from a ROW() constructor isn't folded to the field (cost 40 for 35, width 32 for 4); GROUP BY over a
+pulled-up subquery's expression costs one operator a group less than 18.6 (46.07 for 46.09); a window's
+PARTITION BY expression computed in the scan; a converted arm's alias numbers; agent 360's
+`debug_assert!(n > 0)` in `SetOpNode::next`.
+
 ## A set operation's plan as PostgreSQL makes it: widths, a LIMIT's form, unmerged keys (agent 361)
 
 cand/a361-38, `sql/explain.rs` (+ `explain/parallel.rs` `outdone`); the executor reads the form from it.
