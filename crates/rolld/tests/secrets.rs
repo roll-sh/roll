@@ -381,6 +381,28 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     // A table from before the link, the superuser's (the operator's own SQL).
     let endpoint = pg["branches"][0]["endpoint"]["id"].as_str().unwrap();
     r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE before_link (id int)" })).await;
+    // A superuser's event trigger whose body an app role wrote (the role owned its function
+    // before roll kept those; the function is the superuser's again and the trigger enabled
+    // again unread: pg-control takes one back and disables it), which makes the branch's own role
+    // a superuser whenever a superuser's DDL fires it. Planted while the operator's SQL is still
+    // the superuser's (nothing has put the database in a project yet; a link puts it on the
+    // project's canvas), and live: the operator's own DDL fires it.
+    let role = r.post(&format!("/v1/projects/{pid}/branches/main/app-role"), json!({})).await;
+    let user = role["branch"]["id"].as_str().unwrap().to_string();
+    let superuser_url = pg["branches"][0]["connection_uri"].as_str().unwrap().to_string();
+    let quoted = format!("\"{}\"", user.replace('"', "\"\""));
+    r.post(
+        &format!("/v1/endpoints/{endpoint}/query"),
+        json!({ "sql": format!("{}CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+            BEGIN ALTER ROLE {quoted} SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END; END $f$; \
+            CREATE EVENT TRIGGER watch ON ddl_command_end EXECUTE FUNCTION public.watch()", pg_control::roles::NO_TRIGGERS) }),
+    )
+    .await;
+    let is_super = format!("SELECT rolsuper FROM pg_roles WHERE rolname = '{}'", user.replace('\'', "''"));
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE by_operator (id int)" })).await;
+    assert_eq!(pg_rows(&superuser_url, &is_super).await.unwrap(), [["t"]], "the planted trigger never fired, so nothing below would be tested");
+    pg_rows(&superuser_url, &format!("{}ALTER ROLE {quoted} NOSUPERUSER", pg_control::roles::NO_TRIGGERS)).await.unwrap();
+    assert_eq!(pg_rows(&superuser_url, &is_super).await.unwrap(), [["f"]]);
     p.link("postgres", pid, &[("DATABASE_URL", "url", "live"), ("PGUSER", "user", "live"), ("PGHOST", "host", "live"), ("APP_DATABASE_URL", "role_url", "managed")]).await;
     let (url, user) = (p.value("DATABASE_URL").await, p.value("PGUSER").await);
     let branches = r.get(&format!("/v1/projects/{pid}")).await["branches"].clone();
@@ -412,24 +434,6 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     };
     let (st, body) = direct().await;
     assert_eq!(st, 200, "{body}");
-    // A superuser's event trigger whose body an app role wrote (the role owned its function
-    // before roll kept those; the function is the superuser's again and the trigger enabled
-    // again unread: pg-control takes one back and disables it), which makes the role a
-    // superuser whenever a superuser's DDL fires it. Planted while the operator's SQL is still the
-    // superuser's (nothing links the database yet), and live: the operator's own DDL fires it.
-    let quoted = format!("\"{}\"", user.replace('"', "\"\""));
-    r.post(
-        &format!("/v1/endpoints/{endpoint}/query"),
-        json!({ "sql": format!("{}CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
-            BEGIN ALTER ROLE {quoted} SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END; END $f$; \
-            CREATE EVENT TRIGGER watch ON ddl_command_end EXECUTE FUNCTION public.watch()", pg_control::roles::NO_TRIGGERS) }),
-    )
-    .await;
-    let is_super = format!("SELECT rolsuper FROM pg_roles WHERE rolname = '{}'", user.replace('\'', "''"));
-    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE by_operator (id int)" })).await;
-    assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["t"]], "the planted trigger never fired, so nothing below would be tested");
-    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": format!("{}ALTER ROLE {quoted} NOSUPERUSER", pg_control::roles::NO_TRIGGERS) })).await;
-    assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["f"]]);
     // Once a service links it, the rotation is roll apps' (which redeploys what runs with it):
     // the answer names the service.
     let svc = r.post("/v1/apps/services", json!({ "project": p.id, "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
