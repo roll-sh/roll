@@ -152,7 +152,7 @@ impl Link {
         self.repository_id.zip(self.repository_owner_id)
     }
 
-    fn matches(&self, full_name: &str) -> bool {
+    pub(crate) fn matches(&self, full_name: &str) -> bool {
         self.full_name().eq_ignore_ascii_case(full_name)
     }
 }
@@ -296,6 +296,9 @@ pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Res
     code.db.sql().ensure_schema(SCHEMA)?;
     code.db.sql().ensure_schema(inbox::SCHEMA)?;
     code.db.sql().ensure_schema(people::SCHEMA)?;
+    // A trip a bot's card started (docs/code/bots.md §4.6): newer than the table.
+    code.db.sql().add_column("github_oauth_states", "request_id", "TEXT")?;
+    code.db.sql().add_column("github_oauth_states", "started_by", "TEXT")?;
     let client = GitHub::with_options(config.clone(), opts.client.clone())?;
     let hub = Arc::new(Hub {
         client,
@@ -424,9 +427,11 @@ pub(crate) fn set_import(code: &Code, repo_id: &str, state: &str, commits: usize
     if let Err(e) = code.db.set_import(repo_id, Some(&v)) {
         tracing::warn!(repo = repo_id, error = %e, "recording import progress");
     }
-    // A flip, not each batch's progress: the start (nothing read yet), the end, a failure.
+    // A flip, not each batch's progress: the start (nothing read yet), the end, a failure. A bot's
+    // import (docs/code/bots.md §4.6): its card and receipt follow it live too.
     if state != "importing" || commits == 0 {
         code.import_state(repo_id, state, error);
+        crate::bots::github::import_moved(code, repo_id);
     }
 }
 

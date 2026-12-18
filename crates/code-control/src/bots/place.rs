@@ -165,7 +165,7 @@ fn keeps_access(bot: &BotRow, target: &str) -> bool {
 /// The card that asks where (`target` `None`) or asks to cross (`target` the other space), in the
 /// turn's session for its person: options `space:<owner name>` and `decline`. `what` says what's
 /// made ("the repo notes"), `data` how to make it ([`approved`] reads it).
-fn card(code: &Code, me: &BotCaller, place: &Place, target: Option<&str>, what: &str, data: Value) -> Result<(StatusCode, Json<Value>)> {
+pub(crate) fn card(code: &Code, me: &BotCaller, place: &Place, target: Option<&str>, what: &str, data: Value) -> Result<(StatusCode, Json<Value>)> {
     let turn = me.turn.as_deref().ok_or_else(|| Error::Coded(403, "not_a_turn", format!("@{} makes things only from one of its turns.", me.bot.handle)))?;
     let session: String = code.db.sql().query_row("SELECT session_id FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
     let label = |id: &str| match id == place.person {

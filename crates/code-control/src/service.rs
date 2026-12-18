@@ -359,6 +359,13 @@ impl Code {
     }
 
     pub async fn create_repo(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<RepoRow> {
+        self.create_repo_with(caller, input, None).await
+    }
+
+    /// [`Code::create_repo`]; a GitHub source is checked with the authorization kept under
+    /// `signin` (a person's own owner: a bot's import their card approved, docs/code/bots.md
+    /// §4.6) instead of the target owner's, and for the admin too.
+    pub(crate) async fn create_repo_with(self: &Arc<Self>, caller: &Caller, input: &Value, signin: Option<&str>) -> Result<RepoRow> {
         let s = |k: &str| input.get(k).and_then(Value::as_str);
         let owner_name = s("owner").ok_or_else(|| Error::Invalid("owner is required".into()))?;
         let owner = self.owner_or_404(owner_name)?;
@@ -390,8 +397,11 @@ impl Code {
                 // `api::github_installations`); anyone else only what their own GitHub
                 // authorization reaches (`github::people`).
                 let spec = crate::github::spec(&o["github"])?;
-                if *caller != Caller::Admin {
-                    crate::github::people::check_import(self, caller, &owner.id, &spec).await?;
+                match signin {
+                    Some(person) if Self::manages(caller, &owner.id) => crate::github::people::check_reach(self, person, &spec).await?,
+                    Some(_) => return Err(Error::Forbidden(format!("not allowed to connect repositories for {}", owner.name))),
+                    None if *caller != Caller::Admin => crate::github::people::check_import(self, caller, &owner.id, &spec).await?,
+                    None => {}
                 }
                 Some(crate::github::prepare(self, &spec).await?)
             }
