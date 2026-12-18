@@ -553,29 +553,16 @@ impl ExtSort {
             None => row,
         };
         let st = self.stored.as_mut().expect("a sort holding encoded rows");
-        let at = st.bytes.len();
-        st.push(tape as u32, 0, |b| crate::storage::row::encode_row_into(b, &row));
-        let data = &st.bytes[at + 8..];
-        // (A narrowed row's columns are all its own: no mask.)
-        let (types, mask) = match &self.kept_types {
-            Some(kept) => (&kept[..], None),
-            None => (&self.types[..], self.mask.as_deref()),
-        };
-        let key = match super::storedrow::measure(data, types, &st.text, mask, ctx, &mut st.cols) {
-            Some(_) => st.packer.key_stored(data, &st.cols),
-            None => None,
-        };
-        if let Some(key) = key {
-            *st.keys.last_mut().expect("pushed above") = key;
+        // (Its key from its values, `Packer::key_of_values`: the row was counted from them
+        // already, and its bytes aren't walked again to find the key's column.)
+        if let Some(key) = st.packer.key_of_values(&row) {
+            st.push(tape as u32, key, |b| crate::storage::row::encode_row_into(b, &row));
             self.run_pg += tape;
             if self.mem.put(tuplen) {
                 self.dump_held(ctx)?;
             }
             return Ok(());
         }
-        st.bytes.truncate(at);
-        st.ends.pop();
-        st.keys.pop();
         self.unstore()?;
         match &mut self.packed {
             Some(p) => p.push(row, &self.cols, tape as u32),

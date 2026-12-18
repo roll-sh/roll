@@ -353,6 +353,16 @@ impl Packer {
 }
 
 impl Packer {
+    /// `key`, for a sort that encodes the rows it is given (`ExtSort::put_encoded`). (A
+    /// function of its own: a second inlined caller of `key` changed how a merge's heap had
+    /// it inlined, round 45.)
+    #[inline(never)]
+    pub(super) fn key_of_values(&self, row: &[Value]) -> Option<u128> {
+        self.key(row)
+    }
+}
+
+impl Packer {
     /// `key` of a row as it is stored, its columns found already (`storedrow::measure`'s
     /// `cols` over `data`): the same number, from each key column's tag and bytes, no value
     /// made. None where `key` gives None (a value of another class than its column's, or
