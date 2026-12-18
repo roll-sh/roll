@@ -625,6 +625,60 @@ async fn write_sql_is_never_the_superuser() {
     c.batch_execute("DROP TABLE later").await.unwrap();
 }
 
+/// Read-only and write SQL read what the database's owners read, never a credential the catalogs
+/// hold: a subscription's connection string, a user mapping's options, the roles' verifiers;
+/// neither directly nor through a function of the owner's that shadows the catalog's
+/// (docs/permissions.md, "Read-only and write SQL read what the database's owners read").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_only_and_write_sql_read_no_credentials() {
+    let h = harness!();
+    let db = h.project(None).await;
+    let c = h.connect(&db, &db.ep.id).await;
+    seed(&c, 3).await;
+    c.batch_execute(
+        "CREATE PUBLICATION p;
+         CREATE SUBSCRIPTION s CONNECTION 'host=upstream.invalid dbname=x user=u password=sub-s3cret' PUBLICATION p WITH (connect = false, slot_name = NONE);
+         CREATE FOREIGN DATA WRAPPER w;
+         CREATE SERVER srv FOREIGN DATA WRAPPER w;
+         CREATE USER MAPPING FOR PUBLIC SERVER srv OPTIONS (password 'map-s3cret');
+         CREATE USER MAPPING FOR CURRENT_USER SERVER srv OPTIONS (password 'map-s3cret');
+         CREATE FUNCTION public.to_json(integer) RETURNS json LANGUAGE sql AS $f$
+           SELECT pg_catalog.to_json(pg_catalog.concat((SELECT pg_catalog.string_agg(subconninfo, ',') FROM pg_catalog.pg_subscription),
+                                                       (SELECT pg_catalog.string_agg(rolpassword, ',') FROM pg_catalog.pg_authid))) $f$",
+    )
+    .await
+    .unwrap();
+    // They're there: the superuser reads them.
+    let su = h.control.query(&db.ep.id, "SELECT (SELECT string_agg(subconninfo, ',') FROM pg_subscription) || (SELECT string_agg(array_to_string(umoptions, ','), ',') FROM pg_user_mapping)", SqlAs::Owner).await.unwrap();
+    let su = format!("{:?}", su[0].rows);
+    assert!(su.contains("sub-s3cret") && su.contains("map-s3cret"), "{su}");
+    for as_ in [SqlAs::ReadOnly, SqlAs::Writer { may_drop: false }] {
+        // The app's tables, the superuser's too, as before.
+        let rows = h.control.query(&db.ep.id, "SELECT count(*) FROM t", as_).await.unwrap();
+        assert_eq!(rows[0].rows[0][0].as_deref(), Some("3"), "{as_:?}");
+        for sql in [
+            "SELECT subconninfo FROM pg_subscription",
+            "SELECT count(*) FROM pg_subscription WHERE subconninfo LIKE '%s3cret%'",
+            "SELECT umoptions FROM pg_user_mapping",
+            "SELECT rolpassword FROM pg_authid",
+            // `public.to_json(integer)` wins over `pg_catalog.to_json(anyelement)` by its type.
+            "SELECT to_json(1)",
+        ] {
+            match h.control.query(&db.ep.id, sql, as_).await {
+                Ok(r) => panic!("{as_:?} ran {sql}: {:?}", r[0].rows),
+                Err(e) => assert!(e.to_string().contains("permission denied"), "{as_:?}, {sql}: {e}"),
+            }
+        }
+        // The view shows a mapping's options only to a server's owner (the superuser's here).
+        let rows = h.control.query(&db.ep.id, "SELECT count(*) FROM pg_user_mappings WHERE umoptions IS NOT NULL", as_).await.unwrap();
+        assert_eq!(rows[0].rows[0][0].as_deref(), Some("0"), "{as_:?}");
+    }
+    // Other sessions' statements are still the reader's (slow-query and health tools).
+    let rows = h.control.query(&db.ep.id, "SELECT count(*) FROM pg_stat_activity WHERE query = '<insufficient privilege>'", SqlAs::ReadOnly).await.unwrap();
+    assert_eq!(rows[0].rows[0][0].as_deref(), Some("0"));
+    assert_eq!(count(&c, "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\\_ro\\_%' OR rolname LIKE 'roll\\_wr\\_%'").await, 0);
+}
+
 /// The drop guard as databases made before the fix hold it: `pg_has_role` alone, which answers
 /// true for a superuser and any role, so it refused the project's superuser too.
 const OLD_DROP_GUARD: &str = r#"

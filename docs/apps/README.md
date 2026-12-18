@@ -7940,8 +7940,8 @@ within `max_age` running nothing, an edit dropping it, and a run within the floo
   the same components. Every route above takes a `source`: `template` (the default, so nothing
   before changes) or `pg:<ref>`, a roll Postgres the service links. `POST …/template/query
   {query | saved, source: "pg:<ref>"}` runs the SQL through roll Postgres' own `POST
-  /v1/endpoints/{id}/query` with `read_only` (a role made for it holding only `pg_read_all_data`:
-  Postgres refuses a write, whatever the SQL does; one statement a call, a 400 saying so
+  /v1/endpoints/{id}/query` with `read_only` (a role made for it that reads what the database's owners
+  read: Postgres refuses a write, whatever the SQL does; one statement a call, a 400 saying so
   otherwise), in process and as the caller
   (`Resources::pg_read`: rolld calls the route through its gate as them, so roll-access decides it
   as their own request, `read` on the endpoint). It's never roll's superuser and never a second SQL

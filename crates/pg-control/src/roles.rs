@@ -514,8 +514,8 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
 ///   no proof matches, the same each time for a name, keyed by `roll_pooler_owner`'s own random
 ///   `rolpassword` (never a login: the role is `NOLOGIN`), so the pooler runs the whole exchange
 ///   and every refusal is the same one. Who may read `pg_authid` (a superuser, `pg_read_all_data`'s
-///   members: roll's read-only and writer query roles, which no tenant logs in as on the fleet) can
-///   tell that key, and so "no such role" from "refused", as they could read every verifier.
+///   members: roll secrets' Postgres link's roles; never roll's read-only and writer query roles,
+///   which read only what the app's owners read) can tell that key, and so "no such role" from "refused", as they could read every verifier.
 ///   Its iterations are 4,096, Postgres' default: a role a tenant gave another `scram_iterations`
 ///   can be told from a missing one by the count the exchange offers.
 ///

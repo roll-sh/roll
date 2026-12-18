@@ -834,8 +834,9 @@ impl Control {
 
     /// Run SQL on an endpoint (dashboard SQL editor, MCP). Wakes the compute if needed.
     ///
-    /// `read_only`: the SQL runs as a login role made for this one query, holding nothing but
-    /// `pg_read_all_data` (with `default_transaction_read_only` and a statement timeout), dropped
+    /// `read_only`: the SQL runs as a login role made for this one query, reading what the roles
+    /// owning the app's objects read and other sessions' statistics, nothing more
+    /// ([`SqlAs::ReadOnly`]; `default_transaction_read_only` and a statement timeout), dropped
     /// with anything it made when the query ends, even if the caller goes away. The SQL is one
     /// statement, in a read-only transaction roll opened and rolls back ([`read_only`]): Postgres
     /// itself refuses its writes, whatever the SQL does (`SET`, `COMMIT`, an owner's `SECURITY
@@ -1295,17 +1296,22 @@ fn decoy_name_ok(role: &str) -> bool {
 /// Who SQL on an endpoint runs as ([`Control::query`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlAs {
-    /// A role made for the query holding only `pg_read_all_data` and `pg_read_all_stats` (other
-    /// sessions' queries and `pg_stat_statements`' text, which slow-query and health tools read),
-    /// running one statement in a read-only transaction that's rolled back ([`read_only`]): Postgres
-    /// refuses its writes.
+    /// A role made for the query that is a member of the roles owning the app's objects, as
+    /// [`SqlAs::Writer`] is, and of `pg_read_all_stats` (other sessions' queries and
+    /// `pg_stat_statements`' text, which slow-query and health tools read), running one statement
+    /// in a read-only transaction that's rolled back ([`read_only`]): Postgres refuses its writes.
+    /// It reads what those owners read, never `pg_read_all_data`'s every table: a subscription's
+    /// `subconninfo`, user mappings' options and `pg_authid`'s verifiers are credentials no owner
+    /// reads (docs/permissions.md). So a function an owner wrote that the SQL calls (by name, or
+    /// one that shadows the catalog's by a closer argument type, whatever the path) runs with no
+    /// more than that owner's rights, and other sessions' statistics.
     ReadOnly,
     /// A role made for the query that is a member of the roles owning the app's objects (the
-    /// database's `roll_owner`, a branch's app role) and holds `pg_read_all_data` and
-    /// `pg_write_all_data`: rows and schema changes, never the superuser's powers (roles,
-    /// `COPY … PROGRAM`, the server's files). What it makes stays, owned by `roll_owner`. Without
-    /// `may_drop` it's a member of `roll_no_drop` too, and Postgres refuses its drops of tables,
-    /// columns, schemas and the like (deleting rows is a write).
+    /// database's `roll_owner`, which takes what the superuser owns there first, and a branch's
+    /// app role: `roles::OWNERS_SQL`) and of nothing else: rows and schema changes, never the
+    /// superuser's powers (roles, `COPY … PROGRAM`, the server's files). What it makes stays,
+    /// owned by `roll_owner`. Without `may_drop` it's a member of `roll_no_drop` too, and Postgres
+    /// refuses its drops of tables, columns, schemas and the like (deleting rows is a write).
     Writer { may_drop: bool },
     /// The project's superuser, for the operator's SQL and a grant's that may `admin` the
     /// endpoint. It's their SQL, so it runs under the database's own settings, which the
@@ -1564,54 +1570,44 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
     // text, and this one would be a live login for ten minutes.
     let verifier = crate::roles::scram_verifier(&pw);
     let until = chrono_like_in(600);
-    let role = match as_ {
-        SqlAs::ReadOnly => {
-            let role = format!("roll_ro_{}", crate::ids::random_string(16));
-            admin
-                .batch_execute(&format!(
-                    "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
-                     PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_read_all_stats; \
-                     ALTER ROLE {role} SET default_transaction_read_only = on; \
-                     ALTER ROLE {role} SET statement_timeout = '60s'; {}",
-                    crate::roles::FORGET_PASSWORDS
-                ))
-                .await
-                .map_err(|e| ControlError::Internal(anyhow::anyhow!("making the read-only role: {}", pg_error_text(&e))))?;
-            role
+    // The database's owner role takes what the superuser owns (roles.rs), then the query's role
+    // joins the roles that own the app's objects: their rights, never more. Never
+    // `pg_read_all_data`: it reads every table, the catalogs' too, so a subscription's
+    // `subconninfo`, user mappings' options and `pg_authid`'s verifiers, which no owner reads.
+    let ro = as_ == SqlAs::ReadOnly;
+    let role = format!("roll_{}_{}", if ro { "ro" } else { "wr" }, crate::ids::random_string(16));
+    let made = async {
+        admin.batch_execute(crate::roles::OWNER_SQL).await?;
+        let owners: Vec<String> = admin.query(crate::roles::OWNERS_SQL, &[]).await?.iter().map(|r| r.get(0)).collect();
+        let v16 = admin.query_one("SELECT current_setting('server_version_num')::int >= 160000", &[]).await?.get::<_, bool>(0);
+        // A reader sees other sessions' statements too (slow-query and health tools read them).
+        let stats = if ro { " IN ROLE pg_read_all_stats" } else { "" };
+        let mut sql = format!(
+            "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
+             PASSWORD '{verifier}' VALID UNTIL '{until}'{stats};"
+        );
+        for o in &owners {
+            let quoted = format!("\"{}\"", o.replace('"', "\"\""));
+            // On 16 and later it can't SET ROLE to them either: their rights, not their name.
+            sql.push_str(&format!(" GRANT {quoted} TO {role}{};", if v16 { " WITH INHERIT TRUE, SET FALSE" } else { "" }));
         }
-        _ => {
-            // The database's owner role takes what the superuser owns (roles.rs), then the
-            // writer joins the roles that own the app's objects: their rights, never more.
-            let role = format!("roll_wr_{}", crate::ids::random_string(16));
-            let made = async {
-                admin.batch_execute(crate::roles::OWNER_SQL).await?;
-                let owners: Vec<String> = admin.query(crate::roles::OWNERS_SQL, &[]).await?.iter().map(|r| r.get(0)).collect();
-                let v16 = admin.query_one("SELECT current_setting('server_version_num')::int >= 160000", &[]).await?.get::<_, bool>(0);
-                let mut sql = format!(
-                    "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
-                     PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_write_all_data;"
-                );
-                for o in &owners {
-                    let quoted = format!("\"{}\"", o.replace('"', "\"\""));
-                    // On 16 and later it can't SET ROLE to them either: their rights, not their name.
-                    sql.push_str(&format!(" GRANT {quoted} TO {role}{};", if v16 { " WITH INHERIT TRUE, SET FALSE" } else { "" }));
-                }
-                if as_ == (SqlAs::Writer { may_drop: false }) {
-                    sql.push_str(&format!(" GRANT roll_no_drop TO {role};"));
-                }
-                // Its verifier, a login for ten minutes, isn't left in pg_stat_statements.
-                sql.push(' ');
-                sql.push_str(crate::roles::FORGET_PASSWORDS);
-                admin.batch_execute(&sql).await
-            };
-            if let Err(e) = made.await {
-                let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).await;
-                close(admin, admin_conn, Some(notices)).await;
-                return Err(ControlError::Internal(anyhow::anyhow!("making the writer role: {}", pg_error_text(&e))));
-            }
-            role
+        if ro {
+            sql.push_str(&format!(" ALTER ROLE {role} SET default_transaction_read_only = on; ALTER ROLE {role} SET statement_timeout = '60s';"));
         }
+        if as_ == (SqlAs::Writer { may_drop: false }) {
+            sql.push_str(&format!(" GRANT roll_no_drop TO {role};"));
+        }
+        // Its verifier, a login for ten minutes, isn't left in pg_stat_statements.
+        sql.push(' ');
+        sql.push_str(crate::roles::FORGET_PASSWORDS);
+        admin.batch_execute(&sql).await
     };
+    if let Err(e) = made.await {
+        let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).await;
+        close(admin, admin_conn, Some(notices)).await;
+        let what = if ro { "read-only" } else { "writer" };
+        return Err(ControlError::Internal(anyhow::anyhow!("making the {what} role: {}", pg_error_text(&e))));
+    }
     let messages = match connect(conn(&role, &pw)).await {
         Ok((reader, reader_conn)) => {
             let m = if as_ == SqlAs::ReadOnly { read_only(&reader, sql, bound).await } else { simple(&reader, sql, bound).await };
