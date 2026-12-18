@@ -3073,6 +3073,15 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   previews'). One mail that can't be read no longer holds the rest; a setting lowered since a mail
   was queued holds it back.
 
+## Pull request assignees (#TAG)
+
+- A pull request has an assignee (GitHub's): `PATCH {assignee}` gives it to someone who reads the
+  repo (or null), a writer's only and never a bot's; someone else's assignment reaches theirs as an
+  `assigned` inbox row, and the timeline says `assigned`/`unassigned`. The list takes `assignee=`
+  (`@me`, `none`; the search box's `assignee:`, `no:assignee`), as does `list_changes`, and
+  `update_change` takes `assignee`. The page's sidebar has an Assignee part (the issue page's person
+  picker, "Assign to me").
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3082,7 +3091,7 @@ Ranked by what a person notices first. The top item is in progress.
    - Issue list: sort (newest, recently updated); the filters are done.
    - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
      lander fast-forwards merges only).
-   - Assignees on pull requests; milestones; labels with colours from a repo catalogue.
+   - Milestones; labels with colours from a repo catalogue.
    - Revert a landed pull request from its page; watch a repo; per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
