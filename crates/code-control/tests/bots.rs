@@ -4195,6 +4195,10 @@ struct Minted {
 #[derive(Default)]
 struct Platform {
     minted: Mutex<Vec<Minted>>,
+    /// Each mint's space (its namespace).
+    spaces: Mutex<Vec<Option<String>>>,
+    /// Owners' namespaces the test names (an org's `org_…`); anyone else's is `usr_<owner>`.
+    namespaces: Mutex<BTreeMap<String, String>>,
     retired: Mutex<Vec<String>>,
     rules: Mutex<BTreeMap<String, Value>>,
     /// Each grant's marks, as roll-access keeps them, by what set them.
@@ -4218,7 +4222,8 @@ impl code_control::Platform for Platform {
     fn owner_of(&self, account: &str) -> Option<String> {
         account.strip_prefix("usr_").map(String::from)
     }
-    async fn mint(&self, _name: &str, rules: &Value, _until: i64, user: Option<&str>, _bot: &str, attended: bool) -> Result<(String, String), String> {
+    async fn mint(&self, _name: &str, rules: &Value, _until: i64, user: Option<&str>, _bot: &str, attended: bool, space: Option<&str>) -> Result<(String, String), String> {
+        self.spaces.lock().unwrap().push(space.map(String::from));
         let mut m = self.minted.lock().unwrap();
         let n = m.len() + 1;
         m.push(Minted { grant: format!("tok_g{n}"), rules: rules.clone(), user: user.map(String::from), attended });
@@ -4275,6 +4280,17 @@ impl code_control::Platform for Platform {
     fn project_name(&self, id: &str) -> Option<String> {
         (id == "prj_shop").then(|| "Shop".into())
     }
+    fn project_owner(&self, id: &str) -> Option<String> {
+        // Shop is acme's (its namespace `org_acme`); anything else is nobody's here.
+        (id == "prj_shop").then(|| "org_acme".into())
+    }
+    fn namespace_of(&self, owner: &str) -> Option<String> {
+        Some(self.namespaces.lock().unwrap().get(owner).cloned().unwrap_or_else(|| format!("usr_{owner}")))
+    }
+    fn owner_of_namespace(&self, ns: &str) -> Option<String> {
+        let named = self.namespaces.lock().unwrap().iter().find(|(_, n)| *n == ns).map(|(o, _)| o.clone());
+        named.or_else(|| ns.strip_prefix("usr_").map(String::from))
+    }
 }
 
 /// The platform server a bot's start carries: (its grant's secret, its project header).
@@ -4300,6 +4316,7 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     let w = world().await;
     w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
     let p = Arc::new(Platform::default());
+    p.namespaces.lock().unwrap().insert(w.acme.clone(), "org_acme".into());
     w.a.code.set_platform(p.clone());
     let home = Home::start(&w, &w.a.serve().await).await;
     let ana = w.ids["ana"].clone();
@@ -4315,6 +4332,9 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert!(p.retired.lock().unwrap().is_empty(), "the try before's grant may be the one the provider holds");
     assert!(prompt.contains("## roll's platform") && prompt.contains("This roll runs: apps, redis, secrets, workspace.") && prompt.contains("goes in Shop (prj_shop)"), "{prompt}");
     let Minted { grant, rules, user, attended } = p.minted.lock().unwrap()[1].clone();
+    // An org bot's chat works in its org's space (§4.5): the grant is held there.
+    assert_eq!(p.spaces.lock().unwrap()[1].as_deref(), Some("org_acme"));
+    assert!(prompt.contains("You work in acme's space: changing anything outside its projects asks @ana with a card first"), "{prompt}");
     let tries = p.minted.lock().unwrap().iter().map(|m| m.grant.clone()).collect::<Vec<_>>();
     assert_eq!((user, attended), (Some(format!("usr_{ana}")), true), "the person's own");
     let redis = rules.as_array().unwrap().iter().find(|r| r["product"] == "redis" && r.get("unprotected").is_none()).cloned().unwrap();
@@ -4342,6 +4362,22 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!((s, a["state"].as_str()), (StatusCode::OK, Some("answered")), "{a}");
     assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{ana}"))]);
     assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::CONFLICT, "once");
+
+    // A change in another space is the placement card; Ana's own space is acme's bots' only while
+    // acme lets them do members' own work.
+    let cross = json!({ "id": "apr_2", "grant_id": grant, "summary": format!("other space (usr_{ana}): write redis (POST /v1/redis/databases, tool redis_create_database)"),
+        "product": "redis", "action": "write", "expires_at": (code_control::db::now() + 600) * 1000 });
+    w.a.code.platform_asked(&cross);
+    let v = w.chat_until("ana", "the crossing card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
+    let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap().clone();
+    assert!(card["title"].as_str().unwrap().starts_with("@rev wants to write redis") && card["title"].as_str().unwrap().ends_with("in your own space"), "{card}");
+    assert_eq!(card["options"][0]["id"], "space:ana", "{card}");
+    let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", card["id"].as_str().unwrap());
+    let (s, refused) = w.as_person("ana", "POST", &answer, Some(json!({ "option": "space:ana" }))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("personal_work_off")), "{refused}");
+    assert_eq!(w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "personal_work": true })), A).await.0, StatusCode::OK);
+    assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "space:ana" }))).await.0, StatusCode::OK);
+    assert_eq!(p.decided.lock().unwrap().last().cloned(), Some(("apr_2".to_string(), true, format!("usr_{ana}"))));
 
     // What it makes is a receipt linking the canvas, undone only while nothing uses it.
     w.a.code.platform_created(&grant, "redis", "redis", "rds_1", Some("cache"), Some("prj_shop"), Some("redis_create_database"), "/v1/redis/databases");

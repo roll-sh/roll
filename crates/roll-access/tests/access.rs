@@ -6669,10 +6669,12 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
         serde_json::from_value::<roll_auth::scope::Scope>(json!(["workspace", "redis", "secrets"].iter().map(|p| json!({ "product": p, "resources": "*", "actions": actions })).collect::<Vec<_>>())).unwrap()
     };
     let until = code_sql::now_ms() + 60_000;
-    let mint = |user: &'static str, turn: &str| {
+    // Each turn works in its person's own space, unless said otherwise (`mint_in`).
+    let mint_in = |user: &'static str, turn: &str, space: &'static str| {
         let new = roll_access::store::NewGrant { name: format!("bot @rev · {turn}"), rules: rules(true), ..Default::default() };
-        d.access.mint_turn(new, until, Some(user), "bot_rev")
+        d.access.mint_turn(new, until, Some(user), "bot_rev", Some(space))
     };
+    let mint = |user: &'static str, turn: &str| mint_in(user, turn, user);
     let (g1, t1) = mint("usr_ana", "btn_1").await.unwrap();
     assert_eq!((g1.kind, g1.user.as_deref()), ("workload", Some("usr_ana")), "a workload, her own");
     let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
@@ -6686,6 +6688,12 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     let (s, r) = tool_call(&d, &t1, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache" })), &[("x-roll-project", &prj)]).await;
     assert_eq!((s, r["password"].as_str()), (StatusCode::CREATED, Some("[redacted]")), "made, its password kept from a grant that only asks to reveal: {r}");
     heard.until(&format!("created {} redis rds_new {prj} /v1/redis/databases", g1.id)).await;
+    // A turn in another space (an org's) asks before it makes anything in Ana's own.
+    let (_, tx) = mint_in("usr_ana", "btn_x", "org_acme").await.unwrap();
+    let (s, crossed) = tool_call(&d, &tx, Method::POST, "/v1/redis/databases", Some(json!({ "name": "elsewhere" })), &[("x-roll-project", &prj)]).await;
+    assert_eq!((s, crossed["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{crossed}");
+    let a = d.access.store.approval(crossed["approval"].as_str().unwrap()).unwrap();
+    assert!(a.summary.starts_with("other space (usr_ana): "), "{}", a.summary);
     let (s, org) = tool_call(&d, &t1, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" })), &[]).await;
     assert_eq!((s, org["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "an org is its person's to make: {org}");
 
@@ -6727,5 +6735,5 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     assert!(refused["error"].as_str().unwrap().starts_with("redis isn't open to members on this roll yet"), "{refused}");
     let (s, _) = tool_call(&d, &tb, Method::GET, &format!("/v1/secrets/projects/{prj}/environments/development/secrets"), None, &[]).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "Ana's project isn't Bo's");
-    assert!(d.access.mint_turn(roll_access::store::NewGrant { name: "x".into(), rules: rules(true), ..Default::default() }, until, Some("usr_gone"), "bot_rev").await.is_err(), "nobody to act as");
+    assert!(d.access.mint_turn(roll_access::store::NewGrant { name: "x".into(), rules: rules(true), ..Default::default() }, until, Some("usr_gone"), "bot_rev", None).await.is_err(), "nobody to act as");
 }

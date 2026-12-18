@@ -581,15 +581,19 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     // sends again with the approval runs once (a later turn of the chat takes it over).
     if r.kind == "approval" && r.payload["data"]["for"] == "platform" {
         let Some(approval) = r.payload["data"]["approval"].as_str() else { return Err(not_found()) };
-        match option.as_deref() {
-            Some(o @ ("approve" | "decline")) => {
-                if r.shown_state() != "open" {
-                    return Err(Error::Coded(409, "answered", "This request was answered already.".into()));
-                }
-                super::platform::decide(&code, approval, o == "approve", &me)?;
-            }
-            _ => return Err(Error::Coded(400, "bad_option", "Approve it or decline it.".into())),
+        // A crossing's card (§4.5) is answered `space:<owner>` or `decline`, as a placement card is.
+        let yes = match option.as_deref() {
+            Some("decline") => false,
+            Some(o) if options.iter().any(|x| x == o) && (o == "approve" || o.starts_with("space:")) => true,
+            _ => return Err(Error::Coded(400, "bad_option", "Pick one of the card's answers.".into())),
+        };
+        if r.shown_state() != "open" {
+            return Err(Error::Coded(409, "answered", "This request was answered already.".into()));
         }
+        if yes {
+            super::platform::check_crossing(&code, &bot.id, &r.payload["data"])?;
+        }
+        super::platform::decide(&code, approval, yes, &me)?;
     }
     // A profile secret's card is `saved` only once the key is in the person's own project (§7.9).
     if r.kind == "approval" && r.payload["data"]["for"] == "profile_secret" && option.as_deref() == Some("saved") {

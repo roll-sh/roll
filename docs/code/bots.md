@@ -1313,9 +1313,25 @@ and new ones (`"*"`), unless the setting names some: then only those, and no new
 A routine's standing approvals (feat/bots-unattended-routines) add their rules at one place,
 `platform::standing_rules`, still within the person.
 
+**Its space** (§4.5, `bots::place`). A turn works in one space, its person's own or an org's, and
+its grant is held to it: it records the space's workspace namespace (a person's `usr_…`, an org's
+`org_…`; `grants.space`), and the evaluator turns a change (anything but `read` and `scan`) that
+lands outside it into an ask (`Access::turn_crossing`): a resource none of whose projects is the
+space's, a create in another space's project, or a new project (which is its person's own) from a
+turn in an org's space. Its approval's summary starts `other space (<namespace>): `, and roll code
+shows it as the placement card (`@rev wants to … in your own space`, options `space:<owner>` and
+`decline`), not a card of its own kind; the answer decides the approval as the person, and the org's
+rules are asked again first (`place::may_work_in`: a member's own bot in an org's space only while
+the org's `personal_bots` is on, an org's bot in a person's own space only while its
+`personal_work` is, 403 `personal_bots_off` / `personal_work_off` otherwise). A turn whose space
+the bot may not work in at all gets no platform. An org bot's chat with no place yet holds an empty
+namespace: everything it'd change asks where first. Reading isn't held by the space (the person's
+rights and the rules decide it). The operator's own turn has no space.
+
 **Where new things go.** The platform server's `X-Roll-Project` header is the turn's home project
 (`Platform::home_project`: a workspace project that holds the turn's repo and its person reaches;
-the setting's first project when it names some and that isn't one). roll's MCP server takes a
+the setting's first project when it names some and that isn't one), only when it's in the turn's
+space. roll's MCP server takes a
 connection's `X-Roll-Project` as the `workspace_project` of a tool that makes something when the
 call names none (docs/mcp.md, "Finding a resource"), so what the bot makes lands on that canvas.
 Personal vs org placement (feat/bots-personal-space) changes only `home_project`.

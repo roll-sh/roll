@@ -252,7 +252,13 @@ pub trait Platform: Send + Sync {
     /// A turn's grant (roll-access's `Access::mint_turn`): `rules` (a scope's JSON) until
     /// `until` (unix ms), the person's own (`user`; `None`: the operator's), for `bot`. Its id and
     /// secret. `attended`: someone waits on the turn (an unattended one's asks can wait longer).
-    async fn mint(&self, name: &str, rules: &serde_json::Value, until: i64, user: Option<&str>, bot: &str, attended: bool) -> Result<(String, String), String>;
+    /// `space`: the workspace namespace of the turn's space (its changes elsewhere ask), empty while
+    /// it has no place, `None` for no limit.
+    async fn mint(&self, name: &str, rules: &serde_json::Value, until: i64, user: Option<&str>, bot: &str, attended: bool, space: Option<&str>) -> Result<(String, String), String>;
+    /// The workspace namespace of a roll code owner: a person's `usr_…`, an org's `org_…`.
+    fn namespace_of(&self, owner_id: &str) -> Option<String>;
+    /// The roll code owner of a workspace namespace.
+    fn owner_of_namespace(&self, namespace: &str) -> Option<String>;
     /// The turn ended: its secret goes, and the grant with it unless a person's approval of it
     /// waits. `Err`: it couldn't be done now (tried again by the sweep).
     fn retire(&self, grant: &str) -> Result<(), String>;
@@ -281,6 +287,8 @@ pub trait Platform: Send + Sync {
     fn home_project(&self, repo: Option<(&str, &str)>, person: Option<&str>) -> Option<String>;
     /// A workspace project's name, for a receipt and the prompt.
     fn project_name(&self, id: &str) -> Option<String>;
+    /// A workspace project's namespace (`usr_…`, `org_…`).
+    fn project_owner(&self, id: &str) -> Option<String>;
 }
 
 /// The deployment's MCP policy (docs/permissions.md, "MCP policy"; docs/mcp.md, "Flow guard") as

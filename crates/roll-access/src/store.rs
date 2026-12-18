@@ -1498,6 +1498,10 @@ impl Store {
         if !db.has_column("grants", "chain")? {
             db.add_column("grants", "chain", "TEXT")?;
         }
+        // A bot's turn's grant: the namespace of the turn's space (crate::turns, `space`).
+        if !db.has_column("grants", "space")? {
+            db.add_column("grants", "space", "TEXT")?;
+        }
         db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_chain ON grants (chain) WHERE chain IS NOT NULL;")?;
         // Whether its person signed the client in themselves ([`Grant::consented`]). No default:
         // an OAuth grant without an answer is one [`Store::backfill_consented`] hasn't seen.

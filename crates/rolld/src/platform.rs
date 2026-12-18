@@ -35,11 +35,11 @@ impl code_control::Platform for BotPlatform {
         self.accounts.code_owner_id(account).ok().flatten()
     }
 
-    async fn mint(&self, name: &str, rules: &Value, until: i64, user: Option<&str>, bot: &str, _attended: bool) -> Result<(String, String), String> {
+    async fn mint(&self, name: &str, rules: &Value, until: i64, user: Option<&str>, bot: &str, _attended: bool, space: Option<&str>) -> Result<(String, String), String> {
         let rules: roll_auth::scope::Scope = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
         let new = roll_access::store::NewGrant { name: name.chars().take(80).collect(), rules, ..Default::default() };
         // An unattended turn's asks wait longer: feat/bots-unattended-routines' `set_parks` plugs in here.
-        let (g, secret) = self.access.mint_turn(new, until, user, bot).await.map_err(|e| e.to_string())?;
+        let (g, secret) = self.access.mint_turn(new, until, user, bot, space).await.map_err(|e| e.to_string())?;
         Ok((g.id, secret))
     }
 
@@ -146,6 +146,24 @@ impl code_control::Platform for BotPlatform {
 
     fn project_name(&self, id: &str) -> Option<String> {
         self.workspace.get(Scope::All, id).ok().map(|p| p.name)
+    }
+
+    fn project_owner(&self, id: &str) -> Option<String> {
+        self.workspace.get(Scope::All, id).ok().map(|p| p.owner)
+    }
+
+    fn namespace_of(&self, owner_id: &str) -> Option<String> {
+        if let Some(user) = self.accounts.user_of_code_owner(owner_id).ok().flatten() {
+            return Some(user);
+        }
+        self.workspace.orgs(Scope::All).ok()?.into_iter().find(|o| o.code_owner.as_deref() == Some(owner_id)).map(|o| o.id)
+    }
+
+    fn owner_of_namespace(&self, namespace: &str) -> Option<String> {
+        match namespace.starts_with("org_") {
+            true => self.workspace.org(Scope::All, namespace).ok()?.code_owner,
+            false => self.accounts.code_owner_id(namespace).ok().flatten(),
+        }
     }
 }
 

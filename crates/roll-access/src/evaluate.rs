@@ -1394,6 +1394,17 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if outcome == Outcome::Allow && crate::turns::is_turn(&ctx.grant.created_by) && crate::turns::ASKS.iter().any(|(m, r)| *m == ctx.method && *r == ctx.route) {
         outcome = Outcome::Ask;
     }
+    // A bot's turn works in its space (docs/code/bots.md §4.5, §5.14): a change it'd make in another
+    // asks its person (roll code shows the card as the placement card); reading isn't limited here.
+    let mut crossing: Option<String> = None;
+    if outcome == Outcome::Allow && crate::turns::is_turn(&ctx.grant.created_by) && !matches!(action, Action::Read | Action::Scan) {
+        let (a, g, t, user) = (access.clone(), ctx.grant.id.clone(), target.clone(), ctx.grant.user.clone());
+        let own_create = ctx.method == "POST" && ctx.route == "/v1/workspace/projects";
+        crossing = blocking(move || Ok(a.turn_crossing(&g, &t, user.as_deref(), own_create))).await.ok().flatten();
+        if crossing.is_some() {
+            outcome = Outcome::Ask;
+        }
+    }
     // A session never asks (its roles only allow); a list it can't see whole is filtered to what it
     // can (a person in no project sees an empty list); anything else it can't do is refused.
     if session {
@@ -1738,7 +1749,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
             let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
-            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
+            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), crossing: crossing.clone(), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -2342,6 +2353,8 @@ struct Asked<'a> {
     rule: Option<crate::decided::Decided>,
     /// Over a daily quota: the quota in words and as JSON (crate::store::Over).
     quota: Option<(String, Value)>,
+    /// A bot's turn's change in another space than its own (crate::turns): that space's namespace.
+    crossing: Option<String>,
     /// Why it asks (kept on the approval).
     because: crate::decided::AskedBecause,
 }
@@ -2361,7 +2374,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, unusual, quota, because } = req;
+    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, unusual, quota, crossing, because } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -2393,6 +2406,10 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             let summary = if flow.is_some() { format!("flow guard: {summary}") } else { summary };
             let summary = if quota.is_some() { format!("over quota: {summary}") } else { summary };
             let summary = if unusual.is_some() { format!("unusual: {summary}") } else { summary };
+            let summary = match &crossing {
+                Some(ns) => format!("{} ({ns}): {summary}", crate::turns::CROSSING),
+                None => summary,
+            };
             let why = flow.as_ref().map(|(w, _)| w.clone());
             let unusual_why = unusual.as_ref().map(|(w, _)| w.clone());
             let a = access.clone();
