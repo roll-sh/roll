@@ -27999,6 +27999,28 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A STABLE function's call is run by the planner for its estimate (agent 361)
+
+cand/a361-40. PostgreSQL 18.6's estimate_expression_value runs a call of constants that isn't VOLATILE to
+estimate the clause it is in; roll took a user function's call (a subquery, when it isn't inlined) for a
+value not known: `WHERE v = f()` 10 rows for 18.6's 900, no NOTICE under EXPLAIN where 18.6 raises one.
+- `ExecCtx::estimate_call` (`exec/mod.rs`): the call's plan run once for the planned statement, its value
+  kept with the call (`FnShow::est`); apart from `subq_cache`, so the statement's own run is another call.
+- `costs::Est::constant` asks it for a STABLE scalar call of constants that isn't inlined; a built-in call
+  over such a value is evaluated over the arguments' estimated values, not run again.
+- An error it raises fails the planning (`take_estimate_error`, `Binder::planned`), as 18.6's EXPLAIN does.
+- Only prepared, the call waits for the planning of the first execution (`defer_estimates`,
+  `Procs::deferred`): no NOTICE at PREPARE.
+Golden `a361_stable_estimates` (18.6): notices and rows under EXPLAIN (=, <, a constant argument, a SQL
+function reading a table, two clauses), never for a VOLATILE function or a call over a column, the
+transaction's own change read at planning, the error, and the calls of each EXECUTE (without a parameter 2
+then 1; with one 2 for six, then 1). Two mutants fail it. Not measured: one call a planned statement, only
+for statements with such a call.
+**Left.** 18.6 also runs a STABLE call inside a join clause over columns (`a.id = b.id + f()`) and in
+LIMIT f(); the same call derived onto a join's other side counts twice in 18.6; a STABLE call in a Seq
+Scan's filter runs once a row in 18.6's executor, once a statement in roll's (the executor's gap);
+`v = volatile_f()` estimates 5 rows for 18.6's 10 (var_eq_non_const; as before this change).
+
 ## Expression columns in estimates, and a partial plan already in the group keys' order (agent 361)
 
 cand/a361-39, `sql/explain.rs`, `explain/parallel.rs`, `sql/costs.rs`: Left items of the section below, and
