@@ -380,9 +380,12 @@ pub const PENDING_CLAIM_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// [`Apps::functions_service`]'s key in the names' cache: no service's name has a `#`.
 const FUNCTIONS_OF: &str = "#functions";
 
-pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral: bool) -> roll_auth::scope::Resource {
+/// A resource as rolld's gate would build it, for a second check inside one request. `protected`:
+/// [`Apps::env_protected`]'s answer for it (`None`: not known, which no rule limited to
+/// unprotected resources reaches).
+pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral: bool, protected: Option<bool>) -> roll_auth::scope::Resource {
     let environment = if ephemeral { "preview".to_string() } else { env.to_string() };
-    roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), environment: Some(environment), ..Default::default() }
+    roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), protected, environment: Some(environment), ..Default::default() }
 }
 
 /// What a request that changes the code production runs brings to [`Apps::check_production_code`]
@@ -1048,6 +1051,7 @@ impl Shown {
     }
 }
 
+#[derive(Default)]
 pub struct ResolvedVars {
     pub vars: Vec<(String, String)>,
     pub sources: HashMap<String, &'static str>,
@@ -2830,6 +2834,26 @@ impl Apps {
         self.hosts_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Whether `env` of `service` is protected to roll's rules ([`Store::env_protected`]): what
+    /// rolld's gate is told for a request naming it, and what apps' own second checks build their
+    /// resources with. `None` when it can't be read (no rule limited to unprotected resources
+    /// reaches it then).
+    pub fn env_protected(&self, service: &str, env: &str) -> Option<bool> {
+        self.store.env_protected(service, env).ok()
+    }
+
+    /// Whether `service` as a whole (its settings, its links: what production runs at its next
+    /// deploy) is protected: once it has a production environment. `None`: no such service, or it
+    /// can't be read.
+    pub fn service_protected(&self, service: &str) -> Option<bool> {
+        self.store.service_any(service).ok()?;
+        match self.store.environment(service, PRODUCTION) {
+            Ok(_) => Some(true),
+            Err(Error::NotFound(_)) => Some(false),
+            Err(_) => None,
+        }
+    }
+
     pub fn settings_changed(&self) {
         self.settings_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.hosts_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2972,7 +2996,8 @@ impl Apps {
             attack_mode: attack.mode,
             challenge_until: attack.until.filter(|u| *u > code_sql::now_ms()),
             credentials_ending: self.credentials_ending(&r.service, &r.name).await,
-            held_after: r.held_by.clone().filter(|h| h != crate::deploy::MANUAL_HOLD),
+            held_after: r.held_by.clone().filter(|h| h != crate::deploy::MANUAL_HOLD && h != crate::deploy::PROTECTED_HOLD),
+            held_why: (r.held_by.as_deref() == Some(crate::deploy::PROTECTED_HOLD)).then_some(crate::deploy::PROTECTED_HOLD_WHY),
             held: r.held_by.as_deref() == Some(crate::deploy::MANUAL_HOLD),
             pages: r.pages.clone(),
             allow_ips: r.allow_ips.clone(),
@@ -3052,23 +3077,24 @@ impl Apps {
     /// `GET …/environments/{env}/diff?from=`: how `env` differs from `from` (Railway's
     /// environment sync): its own variables' names missing here, extra here, or with another
     /// value (never a value; sealed ones can't be compared), and each setting that differs, with
-    /// the `PUT …/environments/{env}` body that makes it `from`'s. A grant reads `from` too, and
+    /// the `PUT …/environments/{env}` body that makes it `from`'s. The caller reads `from` too, and
     /// sees which values differ only with reveal on both (a value set here and compared would
-    /// tell `from`'s).
-    pub async fn environment_diff(self: &Arc<Self>, service: &str, env: &str, from: &str, grant: Option<&roll_auth::Grant>) -> Result<Value> {
+    /// tell `from`'s). `allows`: what the request's grants say, every one of them (a person's
+    /// token and the session it acts within: `api::may`); the operator's allows everything.
+    pub async fn environment_diff(self: &Arc<Self>, service: &str, env: &str, from: &str, allows: impl Fn(&roll_auth::scope::Resource, roll_auth::scope::Action) -> bool) -> Result<Value> {
         if from == env {
             return Err(Error::BadRequest("from is another environment".into()));
         }
         let (to_env, from_env) = (self.environment(service, env).await?, self.environment(service, from).await?);
-        let mut values = true;
-        if let Some(g) = grant {
+        let values;
+        {
             let sid = service.to_string();
             let project = self.db(move |s| s.service(&sid)).await?.project;
-            let on = |e: &str| roll_auth::scope::Resource { product: "apps".into(), id: Some(service.to_string()), project: Some(project.clone()), environment: Some(e.to_string()), ..Default::default() };
-            if g.allows(&on(from), roll_auth::scope::Action::Read) != roll_auth::scope::Outcome::Allow {
+            let on = |e: &str| roll_auth::scope::Resource { product: "apps".into(), id: Some(service.to_string()), project: Some(project.clone()), environment: Some(e.to_string()), protected: self.env_protected(service, e), ..Default::default() };
+            if !allows(&on(from), roll_auth::scope::Action::Read) {
                 return Err(Error::Forbidden(format!("comparing with {from} needs read on {from}")));
             }
-            values = [from, env].iter().all(|e| g.allows(&on(e), roll_auth::scope::Action::Reveal) == roll_auth::scope::Outcome::Allow);
+            values = [from, env].iter().all(|e| allows(&on(e), roll_auth::scope::Action::Reveal));
         }
         let (sid, e, f) = (service.to_string(), env.to_string(), from.to_string());
         let (here, there, sealed_here, sealed_there) = self.db(move |s| Ok((s.variables(&sid, &e)?, s.variables(&sid, &f)?, s.sealed_variables(&sid, &e)?, s.sealed_variables(&sid, &f)?))).await?;
@@ -4464,7 +4490,7 @@ impl Apps {
         // No CA kept for it here (a restart, a takeover): its interception CA's key lived only in
         // the node that made it, so the instances this adopts trust one no proxy can serve.
         let unknown_ca = row.egress.closed() && !self.intercept_cas.lock().contains_key(&closed_network_name(&svc.project, env));
-        let tpl = self.template(&svc, &row, &dep).await?;
+        let tpl = self.template_kept(&svc, &row, &dep).await?;
         live.adopt(Arc::new(tpl)).await;
         // So they're moved to the CA its proxy serves now (the same image, a new deployment);
         // marked, so the minute's check moves them again if this doesn't go live.
@@ -5255,7 +5281,7 @@ impl Apps {
             // A grant decides whenever there is one: rolld's gate puts the operator marker beside
             // an operator's token, narrowed by its rules, so the marker alone would read as all.
             if let Some(g) = who.grant {
-                let resource = roll_auth::scope::Resource { product: "apps".into(), id: Some(target.id.clone()), project: Some(project.to_string()), environment: Some(env.to_string()), ..Default::default() };
+                let resource = roll_auth::scope::Resource { product: "apps".into(), id: Some(target.id.clone()), project: Some(project.to_string()), environment: Some(env.to_string()), protected: self.env_protected(&target.id, env), ..Default::default() };
                 if g.allows(&resource, roll_auth::scope::Action::Reveal) != roll_auth::scope::Outcome::Allow {
                     return Err(Error::Forbidden(format!("a reference to {name}'s variables needs reveal on {name}")));
                 }
@@ -5411,7 +5437,7 @@ impl Apps {
     /// rule there.
     pub async fn check_production_code(self: &Arc<Self>, project: &str, service: &str, gate: ProductionCode<'_>) -> Result<()> {
         gate.fresh?;
-        if !(gate.reveals)(&gate_resource(project, Some(service), PRODUCTION, false)) {
+        if !(gate.reveals)(&gate_resource(project, Some(service), PRODUCTION, false, Some(true))) {
             return Err(Error::Forbidden(format!("{} needs reveal on production as well as deploy: it can choose what runs there, and that runs with every production value", gate.what)));
         }
         self.check_secret_reveal_if_there(service, PRODUCTION, gate.who).await
@@ -5694,7 +5720,7 @@ impl Apps {
     /// promote copy `env`'s image elsewhere.
     pub async fn allowed_on(self: &Arc<Self>, service: &str, env: &str, allows: impl Fn(&roll_auth::scope::Resource) -> bool) -> Result<bool> {
         let (svc, row) = self.service_env(service, env).await?;
-        Ok(allows(&gate_resource(&svc.project, Some(service), env, row.ephemeral)))
+        Ok(allows(&gate_resource(&svc.project, Some(service), env, row.ephemeral, self.env_protected(service, env))))
     }
 
     /// `who`: whoever writes them, and whether they may deploy the service in `env` (`deploys`).

@@ -689,7 +689,7 @@ async fn create_service(State(apps): S, ext: Extensions, b: Bytes) -> R {
     }
     let mut b = b;
     let site = functions_for(&apps, &ext, &mut b).await?;
-    let deploys = b["project"].as_str().is_some_and(|p| may(&ext, &crate::gate_resource(p, None, crate::model::PRODUCTION, false), roll_auth::scope::Action::Deploy));
+    let deploys = b["project"].as_str().is_some_and(|p| may(&ext, &crate::gate_resource(p, None, crate::model::PRODUCTION, false, Some(true)), roll_auth::scope::Action::Deploy));
     let s = apps.create_service(b, actor(&ext), Some(asker(&ext)), deploys).await?;
     keep_functions_for(&apps, site, &s.id).await?;
     Ok((StatusCode::CREATED, Json(s)).into_response())
@@ -739,7 +739,7 @@ async fn create_project_service(State(apps): S, Path(project): Path<String>, ext
         return Err(Error::BadRequest("project in the body isn't the path's".into()));
     }
     crate::mcp_env::may_make(&ext, v["name"].as_str().unwrap_or_default())?;
-    let deploys = may(&ext, &crate::gate_resource(&project, None, crate::model::PRODUCTION, false), roll_auth::scope::Action::Deploy);
+    let deploys = may(&ext, &crate::gate_resource(&project, None, crate::model::PRODUCTION, false, Some(true)), roll_auth::scope::Action::Deploy);
     v["project"] = Value::String(project);
     let site = functions_for(&apps, &ext, &mut v).await?;
     let s = apps.create_service(v, actor(&ext), Some(asker(&ext)), deploys).await?;
@@ -1593,7 +1593,7 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     } else {
         apps.deploy(&id, &env, with_override(body(&b)?, &headers)?, By { trigger: Trigger::Manual, actor }, None, key).await?
     };
-    apps.note_deploy_person(&d.id, person(&ext)).await;
+    apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
 }
@@ -2265,7 +2265,7 @@ async fn redeploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: 
     };
     let moved = apps.move_variables(&id, &env, asker(&ext), actor(&ext), true).await?;
     let d = apps.redeploy(&id, &env, with_override(if b.is_empty() { json!({}) } else { body(&b)? }, &headers)?, actor(&ext), key).await?;
-    apps.note_deploy_person(&d.id, person(&ext)).await;
+    apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
 }
@@ -2460,7 +2460,7 @@ async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
         check_production_code(&apps, &ext, &id, "promoting another environment's image into production").await?;
     }
     let d = apps.promote(&id, &env, o, actor(&ext)).await?;
-    apps.note_deploy_person(&d.id, person(&ext)).await;
+    apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
@@ -2661,7 +2661,7 @@ struct DiffQuery {
 }
 
 async fn env_diff(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<DiffQuery>, ext: Extensions) -> R {
-    ok(apps.environment_diff(&id, &env, &q.from, roll_auth::Grant::on(&ext)).await?)
+    ok(apps.environment_diff(&id, &env, &q.from, |r, a| may(&ext, r, a)).await?)
 }
 
 async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
@@ -2671,6 +2671,11 @@ async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)
         let Value::String(from) = from else { return Err(Error::BadRequest("copy_from is another environment's name".into())) };
         if from == env {
             return Err(Error::BadRequest("copy_from is another environment".into()));
+        }
+        // Copying values is revealing them there: every grant the request carries must reveal in
+        // `from`, as apps judges its protection (the gate decided the target only).
+        if !apps.allowed_on(&id, &from, |r| may(&ext, r, roll_auth::scope::Action::Reveal)).await? {
+            return Err(Error::Forbidden(format!("copying {from}'s variables needs reveal on {from}")));
         }
         // Copying values is revealing them: production's, or a step-up environment's, ask a
         // fresh session as revealing them there does.

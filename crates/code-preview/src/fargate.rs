@@ -144,6 +144,10 @@ const CACHE_VOLUME: &str = "roll-cache";
 /// What caches are kept under, beside the builds: a name no build's key starts with
 /// ([`key_part`] writes no `.` but in `x.`).
 const CACHES: &str = "repo.caches";
+/// What the builds a project's previews share ([`BuildRef::shared`]) are kept under, beside each
+/// preview's own: `shared.builds/<project>/<key>/<service>/<revision>/…`, a name no preview's
+/// key starts with, as [`CACHES`] is.
+const SHARED: &str = "shared.builds";
 
 /// Keys for an endpoint of its own (tests, MinIO). `Debug` doesn't show them.
 #[derive(Clone)]
@@ -410,6 +414,18 @@ fn key_value(part: &str) -> Option<String> {
     match part.strip_prefix("x.") {
         Some(h) => String::from_utf8(hex::decode(h).ok()?).ok(),
         None => Some(part.to_string()),
+    }
+}
+
+/// The build a key under the builds' prefix is of, and its file's name: a preview's own
+/// (`<preview>/<service>/<revision>/<file>`) or one its project's previews share
+/// ([`SHARED`]). None for anything else kept there (a repo's cache, a key of no such shape).
+fn build_of_key(rest: &str) -> Option<(BuildRef, &str)> {
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts[..] {
+        [SHARED, project, key, service, revision, file] => Some((BuildRef { change: key_value(project)?, service: key_value(service)?, revision: key_value(revision)?, shared: Some(key_value(key)?) }, file)),
+        [change, service, revision, file] if change != SHARED && change != CACHES => Some((BuildRef { change: key_value(change)?, service: key_value(service)?, revision: key_value(revision)?, shared: None }, file)),
+        _ => None,
     }
 }
 
@@ -1008,9 +1024,14 @@ impl Fargate {
         }
     }
 
-    /// Where the builds of `of` are kept.
+    /// Where the builds of `of` are kept: a preview's own under its preview, one its project's
+    /// previews share under [`SHARED`], its project and its key.
     fn build_dir(&self, of: &BuildRef) -> String {
-        format!("{}{}/{}/{}/", self.cfg.builds_prefix, key_part(&of.change), key_part(&of.service), key_part(&of.revision))
+        let whose = match &of.shared {
+            None => key_part(&of.change),
+            Some(key) => format!("{SHARED}/{}/{}", key_part(&of.change), key_part(key)),
+        };
+        format!("{}{whose}/{}/{}/", self.cfg.builds_prefix, key_part(&of.service), key_part(&of.revision))
     }
 
     /// The kept builds under `prefix` (all of them, a preview's, one ref's), oldest first; none
@@ -1029,11 +1050,9 @@ impl Fargate {
             .into_iter()
             .filter_map(|m| {
                 let id = m.location.to_string();
-                let parts: Vec<&str> = id.strip_prefix(&self.cfg.builds_prefix)?.split('/').collect();
-                let [change, service, revision, file] = parts[..] else { return None };
+                let (of, file) = build_of_key(id.strip_prefix(&self.cfg.builds_prefix)?)?;
                 // When it was kept is in its name (to the millisecond), else the object's time.
                 let named = file.strip_suffix(".tgz")?.split_once('-').and_then(|(at, _)| at.parse::<u128>().ok());
-                let of = BuildRef { change: key_value(change)?, service: key_value(service)?, revision: key_value(revision)? };
                 Some(KeptBuild { id, of, current: true, bytes: m.size, made_ms: named.unwrap_or(m.last_modified.timestamp_millis().max(0) as u128) })
             })
             .collect();
@@ -1503,14 +1522,14 @@ impl Isolation for Fargate {
 
     async fn builds(&self, change: Option<&str>) -> Vec<KeptBuild> {
         match change {
-            Some(c) => self.kept(&format!("{}{}/", self.cfg.builds_prefix, key_part(c))).await.into_iter().filter(|b| b.of.change == c).collect(),
+            Some(c) => self.kept(&format!("{}{}/", self.cfg.builds_prefix, key_part(c))).await.into_iter().filter(|b| b.of.shared.is_none() && b.of.change == c).collect(),
             None => self.kept(&self.cfg.builds_prefix).await,
         }
     }
 
     /// Only a key [`Isolation::builds`] gave: a build's object under the builds' prefix.
     async fn remove_build(&self, id: &str) -> bool {
-        let shaped = id.strip_prefix(&self.cfg.builds_prefix).is_some_and(|rest| rest.split('/').count() == 4 && rest.ends_with(".tgz") && !rest.split('/').any(|p| p.is_empty() || p == "." || p == ".."));
+        let shaped = id.strip_prefix(&self.cfg.builds_prefix).is_some_and(|rest| build_of_key(rest).is_some() && rest.ends_with(".tgz") && !rest.split('/').any(|p| p.is_empty() || p == "." || p == ".."));
         if !shaped {
             return false;
         }

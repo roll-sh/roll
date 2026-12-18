@@ -1,4 +1,4 @@
-import type { Browse, BrowseFilter, BrowseOp, BrowseSort } from "./apps-api";
+import type { Browse, BrowseFilter, BrowseOp, BrowseSort, TemplateField } from "./apps-api";
 
 /** The rows a page of the Data tab's table browser holds. */
 export const PAGE = 100;
@@ -27,10 +27,60 @@ export const OPS: { op: BrowseOp; label: string }[] = [
   { op: "contains", label: "contains" },
   { op: "is_null", label: "is null" },
   { op: "not_null", label: "is not null" },
+  { op: "before", label: "before" },
+  { op: "after", label: "after" },
+  { op: "is_true", label: "is true" },
+  { op: "is_false", label: "is false" },
+  { op: "has_key", label: "has key" },
 ];
 
 /** Whether `op` compares with a value. */
-export const takesValue = (op: BrowseOp) => op !== "is_null" && op !== "not_null";
+export const takesValue = (op: BrowseOp) => !["is_null", "not_null", "is_true", "is_false"].includes(op);
+
+/** What a column holds, as its filters see it. */
+export type FieldKind = "bool" | "date" | "timestamp" | "json" | "number" | "text";
+
+const KINDS: [RegExp, FieldKind][] = [
+  [/^(bool|boolean|tinyint\(1\))$/, "bool"],
+  [/^date$/, "date"],
+  [/^(datetime|timestamp)\b/, "timestamp"],
+  [/^(jsonb?|object)$/, "json"],
+  [/^(tinyint|smallint|mediumint|int|integer|bigint|long|decimal|numeric|real|double|float|year)\b/, "number"],
+];
+
+/**
+ * A column's kind from its type (MySQL's `column_type`, Postgres' `format_type`, MongoDB's BSON
+ * types with `|` between, which must all be one kind): text when it's none of the others. A
+ * MongoDB `date` is a moment, a SQL one a day.
+ */
+export function kindOf(f: TemplateField, template?: string): FieldKind {
+  const kinds = f.type
+    .toLowerCase()
+    .split("|")
+    .map((t) => KINDS.find(([re]) => re.test(t.trim()))?.[1] ?? "text")
+    .map((k) => (k === "date" && template === "mongodb" ? "timestamp" : k));
+  return kinds.every((k) => k === kinds[0]) ? kinds[0] : "text";
+}
+
+const BY_KIND: Record<FieldKind, BrowseOp[]> = {
+  bool: ["is_true", "is_false"],
+  date: ["before", "after", "eq"],
+  timestamp: ["before", "after", "eq"],
+  json: ["has_key", "contains"],
+  number: ["eq", "ne", "lt", "gt"],
+  text: ["eq", "ne", "contains"],
+};
+
+/** The filters a column takes: by its kind (a nullable one's null checks too), or every one but the typed ones when its type isn't known. */
+export function opsFor(f: TemplateField | undefined, template?: string): BrowseOp[] {
+  if (!f) return ["eq", "ne", "lt", "gt", "contains", "is_null", "not_null"];
+  return [...BY_KIND[kindOf(f, template)], ...(f.nullable ? (["is_null", "not_null"] as const) : [])];
+}
+
+/** The view a foreign key's cell opens: the table it references, filtered to that value (on the same linked Postgres, if it's one's). */
+export function referencedView(v: TableView, ref: NonNullable<TemplateField["references"]>, value: string): TableView {
+  return { ...(v.pg ? { pg: v.pg } : {}), db: ref.schema ?? ref.database ?? v.db, table: ref.table, sort: [], filters: [{ column: ref.column, op: "eq", value }], page: 1 };
+}
 
 /** The view's search params (merged into the page's own): the table, then what isn't its default. */
 export function viewToSearch(v: TableView): Record<string, string> {

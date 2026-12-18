@@ -322,6 +322,8 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
         </button>
       ),
     });
+  if (env.held_why)
+    lines.push({ key: "held-why", danger: true, text: `Deploys are held: this environment ${env.held_why}.` });
   if (env.held_after)
     lines.push({
       key: "held",

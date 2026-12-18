@@ -66,7 +66,7 @@ impl Engine {
         }
         let r = self.store.row(id)?;
         let s = self.store.settings(&r.project_id)?;
-        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let untrusted = !self.secrets_trusted(&r, &s).await.map_err(|e| Error::Conflict(format!("its logs wait for what they must hide: {e:#}")))?;
         // The values as a start would get them, but no dynamic credential: a fresh one isn't what
         // the running service holds (a start's own are added as it starts, [`Engine::add_masks`]).
         // One a roll secrets from before `dynamic: false` issues anyway is ended at once.

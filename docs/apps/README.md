@@ -2258,6 +2258,19 @@ feature/roll-mcp), and every route is classifiable from its pattern alone:
 The product name is `apps`; the actions are `read`, `write`, `deploy`, `delete`, `reveal` and
 `admin`. The route table with each route's action is in http-api.md, "Routes and actions".
 
+roll apps is a member product (docs/members.md, "Built-in roles"): `/v1/apps` is a person's route
+at rolld's gate, and a project's members reach its services as their role there allows, decided by
+roll-access's rows like any token (a viewer reads; a developer deploys, writes and reveals in an
+environment that isn't protected, and changes a service's settings and links only while it has no
+production; an admin or owner does the rest, production's `deploy` included). Production is
+protected, a preview never is, and any other environment is while it has no data of its own on a
+service that links a resource with data (production's links reach it then). `/v1/apps` itself and
+its event feed (every service on the deployment), the deployment's `health`, roll previews'
+`views`, the GitHub App's installations, plans, imports and SSH stay the operator's. One function
+decides it (`Apps::env_protected`), asked by rolld's resolver and by apps' own second checks
+(`gate_resource` takes its answer), and a second check asks every grant a request carries (a
+person's token and the session it acts within: `api::may`), the environment diff's too.
+
 **Step-up** is roll secrets' (docs/secrets.md, "Step-up"): a signed-in person's session, an
 admin's too, must have signed in or confirmed it's them in the last two hours (roll accounts' sudo
 mode, `roll_auth::SignedIn::fresh_until`, resolved by rolld's gate on every request and never
@@ -7723,8 +7736,21 @@ proxy` reaches its management UI.
   print them tab-separated; the MCP tools are `apps_template_tables` and `apps_template_query`.
 - **The table browser.** A table opens on its first 100 rows. A click on a column's header sorts by
   it (ascending, descending, off; with Shift, a second and third column after it), the bar above
-  the grid adds filters (`=`, `≠`, `<`, `>`, contains, is null, is not null; every one must match),
-  and the pager moves 100 rows at a time ("rows 101–200"). The address keeps the table, its sort,
+  the grid adds filters (every one must match), and the pager moves 100 rows at a time ("rows
+  101–200 of ~12,400", the table's estimate from `…/tables` while nothing filters it). It knows the
+  table, as Supabase's table editor does: each header shows its column's type under its name (a key
+  beside a primary key's), from the columns read's `fields` (MySQL's `column_type`, Postgres'
+  `format_type`, the BSON types a collection's first 100 documents hold there). A filter offers what
+  its column's type takes: a date or timestamp `before` and `after` (a date input; the server reads
+  the date's digits and writes the literal itself, `DATE'…'`/`TIMESTAMP'…'` on MySQL, an untyped
+  constant on Postgres, a BSON date in UTC on MongoDB, and refuses anything else with a 400), a
+  boolean `is true` and `is false`, JSON `has key` (Postgres' `?` on the column as `jsonb`, MySQL's
+  `JSON_CONTAINS_PATH` with the key a JSON string in the path, MongoDB's `$exists`; a key with a
+  `.` or a leading `$` is a 400 there) and contains, text `=`, `≠` and contains, a number `=`, `≠`,
+  `<` and `>`, and a nullable one is null and is not null (a column whose type isn't known, every
+  one but the typed ones). A foreign key's cell is a link (`pg_constraint`, `KEY_COLUMN_USAGE`; one
+  column of a composite key filters on that column alone) that opens the table it references
+  filtered to that value (`=` on the referenced column), through the same address. The address keeps the table, its sort,
   filters and page (`?tab=data&table=…&db=…&sort=…&where=…&page=…`, `pg=<ref>` for a linked
   Postgres), so a view can be sent; Download (CSV or JSON) downloads the view from its first row.
   Pages hold still (review 33, finding 7): every read ends its order with the table's primary
@@ -7739,9 +7765,11 @@ proxy` reaches its management UI.
   (`{table, database | schema, sort, filters, offset}`) and roll builds the read
   (`apps-control/src/template_browse.rs`), every column one the table's columns read answers
   (else a 400), names quoted and values never SQL text (MySQL's hex literals, Postgres'
-  dollar-quoted constants, MongoDB's JSON strings), then runs it as a query from the box runs,
+  dollar-quoted constants, MongoDB's JSON strings; a date the digits the server read), then runs it
+  as a query from the box runs,
   with its bounds and audit (`browse: true`), never kept in anyone's history.
-  `roll apps data browse users --sort created_at:desc --where 'plan = pro' --page 2` reads the same.
+  `roll apps data browse users --sort created_at:desc --where 'plan = pro' --where 'created_at
+  after 2026-01-01' --page 2` reads the same (`before`, `after`, `has key`, `is true`, `is false`).
 - **How it runs:** as a backup's dump does, an exec in the environment's live instance, woken
   first as a shell's is (the tab says so where it reads), signed in as `roll_read`, never root. The reader's password and the query
   are in the exec's 0600 env file, the query on one line, reaching mysql on its stdin through the
@@ -7945,8 +7973,8 @@ within `max_age` running nothing, an edit dropping it, and a run within the floo
   the same components. Every route above takes a `source`: `template` (the default, so nothing
   before changes) or `pg:<ref>`, a roll Postgres the service links. `POST …/template/query
   {query | saved, source: "pg:<ref>"}` runs the SQL through roll Postgres' own `POST
-  /v1/endpoints/{id}/query` with `read_only` (a role made for it holding only `pg_read_all_data`:
-  Postgres refuses a write, whatever the SQL does; one statement a call, a 400 saying so
+  /v1/endpoints/{id}/query` with `read_only` (a role made for it that reads the app's tables, as
+  `roll_reader`: row-level security filters it, and Postgres refuses a write, whatever the SQL does; one statement a call, a 400 saying so
   otherwise), in process and as the caller
   (`Resources::pg_read`: rolld calls the route through its gate as them, so roll-access decides it
   as their own request, `read` on the endpoint). It's never roll's superuser and never a second SQL
@@ -8885,7 +8913,7 @@ checked untrimmed, a site's functions service that couldn't be replaced once del
 one-name check outside its write; all were fixed ("Permissions and MCP", "Functions in a static
 site"), and it put items 1–3 first.
 
-1. **The browser knows the table** (Supabase's table editor, Railway's data view, Northflank's addon browser). The columns read answers names, and since review 33 the primary key (for a page's tiebreak, never answered); answer each column's type and whether it's in the key, then use them: type-aware filters (dates as dates, booleans, `IS TRUE`, JSON contains), a foreign key's cell as a link to the row it names (`pg_constraint`, `KEY_COLUMN_USAGE`), the type under each header, and the table's row estimate (`…/tables` reads `rows`) beside "rows 101–200". A `citext` (or another type whose `=` isn't `pg_catalog`'s) then compares with its own operator; today it compares as text, case and all ("Data tab" says so). Read-only stays as decided. Review 34 asks it, as #2962 lands: MySQL's row estimate read fresh (`information_schema_stats_expiry = 0` in the session; it's a day old otherwise), `has_key` meaning one thing on every source (Postgres' `?` also matches an array's string, MongoDB's `0` an array's first element), a foreign key's link only where the reader can open the table (`has_table_privilege`), and `moment()` refusing a day its month doesn't have. *Why:* the next thing a Supabase user reaches for, and "of ~100" on a big table is the first thing they'd doubt.
+1. **The table browser's numbers and links are right** (review 34, finding 3 and nits 3–6, on #2962's browser). MySQL's row estimate read fresh (`information_schema_stats_expiry = 0` in the `MYSQL` client line's session; it's up to a day old otherwise, so "of ~100" shows on a table of thousands), `has_key` meaning one thing on every source (Postgres' `?` also matches a string in a top-level array, MongoDB's key `0` an array's first element; MySQL's neither), a foreign key's link only where the reader can open the table (`has_table_privilege` in the columns read; a plain cell otherwise), `moment()` refusing a day its month doesn't have (`2024-02-31` is the database's 400 today), and a `citext` column compared with its own `=` (or this item's wording dropped). *Why:* the first page a user opens, and "of ~100" on a big table is the first thing they'd doubt.
 2. **Staging gets its own data by default** (Railway's environments, Render's and Northflank's add-ons per environment, Supabase's branches). A new environment other than production and previews, of a service that links data, gets `data: "branch"` unless an admin chooses `none` (said in the dashboard). *Why:* today staging runs on production's database, so a staging migration that drops a column drops production's (review 34, product gap 1); it also takes the shared-database risk out of every door, not only the copy.
 3. **Tidy.**
    - *With roll MCP's owner:* whether an environment's public HTML (`snippets`, `pages`, `maintenance` in `PUT …/environments/{env}`) counts as text that lands outside, as the status page does, by body field like `admin_if_field`, or why it doesn't in docs/mcp.md (review 33, finding 8), and `Store::deploys_publicly(repo)` (a production that follows the repo with no access restriction) for its `public-repo` resolver (docs/mcp-next.md item 7; review 34, finding 5). The drain's `POST` is marked now, as its `PATCH` was.

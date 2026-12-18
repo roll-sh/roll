@@ -596,6 +596,8 @@ export type LandResult =
   /** It can't be queued or land yet (422). */
   | { status: "blocked"; error: string; blockers: Blocker[] };
 
+/** How a pull request lands: its commits as they are (rebased), or one commit (squash). */
+export type LandMethod = "rebase" | "squash";
 export type Lane = "urgent" | "normal";
 
 // ── changes, checks, previews ──
@@ -1198,6 +1200,9 @@ export interface Change {
   ended_by?: string;
   /** Auto-land on (GitHub's auto-merge): who turned it on; it lands as theirs once its checks pass. */
   auto_land?: { by: string };
+  /** `squash`: it lands as one commit, its title and number the message (GitHub's "Squash and
+   *  merge"); absent: its commits as they are. */
+  land_method?: "squash";
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;
@@ -2318,11 +2323,11 @@ export function createCodeApi(
         : call<Change>("GET", `${rp(repo)}/changes/${enc(String(ref))}`),
     revise: (id: string, body: { changeset: string } | WriteChangeset) => call<Change>("POST", `${ch(id)}/revise`, body),
     /** `bypass` (admin token) lands past the merge queue; it's audited. */
-    landChange: (id: string, opts: { bypass?: boolean; lane?: Lane } = {}) =>
-      land(`${ch(id)}/land`, opts.bypass || opts.lane ? opts : undefined),
+    landChange: (id: string, opts: { bypass?: boolean; lane?: Lane; method?: LandMethod } = {}) =>
+      land(`${ch(id)}/land`, opts.bypass || opts.lane || opts.method ? opts : undefined),
     updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string }) => call<Change>("PATCH", ch(id), patch),
     approveRun: (id: string) => call<Change>("POST", `${ch(id)}/approve-run`),
-    enqueue: (id: string, lane?: Lane) => land(`${ch(id)}/enqueue`, lane ? { lane } : {}),
+    enqueue: (id: string, lane?: Lane, method?: LandMethod) => land(`${ch(id)}/enqueue`, { ...(lane ? { lane } : {}), ...(method ? { method } : {}) }),
     /** Moves a queued change to the other lane, keeping its place in time. */
     moveLane: (id: string, lane: Lane) => call<Change>("PATCH", `${ch(id)}/enqueue`, { lane }),
     dequeue: (id: string) => call<Change>("DELETE", `${ch(id)}/enqueue`),
@@ -2562,17 +2567,19 @@ export function createCodeApi(
     /**
      * Where to send the browser to authorize the App; the answer also sets the cookie the
      * callback checks (sent with credentials). GitHub comes back to `returnTo` (a dashboard path)
-     * with `github=connected`, or `github=error&reason=state|denied|github|sealing`.
+     * with `github=connected`, or `github=error&reason=state|denied|github|sealing`. `request`: a
+     * bot's `github` card the trip answers (docs/code/bots.md §4.6): coming back wakes the bot.
      */
-    githubAuthorize: (owner: string, returnTo: string) =>
-      call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo }),
+    githubAuthorize: (owner: string, returnTo: string, request?: string) =>
+      call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo, ...(request ? { request } : {}) }),
     /**
      * Where to send the browser to install the App, or change what an installation reaches (the
      * same cookie as `githubAuthorize`). GitHub's setup redirect comes back to `returnTo` with
      * `github=installed`, or `github=requested` when an organisation's owners must approve it.
+     * `request`: a bot's card the trip answers (docs/code/bots.md §4.6), as for `githubAuthorize`.
      */
-    githubInstall: (owner: string, returnTo: string) =>
-      call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo }),
+    githubInstall: (owner: string, returnTo: string, request?: string) =>
+      call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo, ...(request ? { request } : {}) }),
     githubDisconnect: async (owner: string): Promise<void> => {
       await call<null>("DELETE", `/v1/code/github/me${qs({ owner })}`);
     },

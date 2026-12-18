@@ -287,3 +287,9 @@ PUT /v1/code/changes/{id}/subscription                                          
 DELETE /v1/code/changes/{id}/subscription                                       a person unsubscribing from a thread of their own inbox, in the dashboard
 PUT /v1/code/work/{id}/subscription                                             a person subscribing to a thread of their own inbox, in the dashboard
 DELETE /v1/code/work/{id}/subscription                                          a person unsubscribing from a thread of their own inbox, in the dashboard
+GET /v1/code/me/profile                                                         a person's own profile, read in the dashboard: a bot reads its person's with read_my_profile
+POST /v1/code/me/profile                                                        a person's, in their signed-in session: a bot saves for its person with save_to_profile, in their chat
+PUT /v1/code/me/profile/settings                                                a person's, in their signed-in session: who reads their preferences is never a token's call
+PATCH /v1/code/me/profile/{id}                                                  a person's, in their signed-in session: a token's edit would make its words the person's
+DELETE /v1/code/me/profile/{id}                                                 a person's own profile: a bot forgets for its person with forget_from_profile
+POST /v1/code/me/profile/{id}/confirm                                           a person's, in their signed-in session: a bot never confirms what it wrote for them

@@ -63,6 +63,10 @@ pub enum ControlError {
     /// Refused to this caller (HTTP 403): roll secrets wouldn't let them reveal a reference.
     #[error("{0}")]
     Forbidden(String),
+    /// Waits on another person's approval (HTTP 403 with its `code`, and a lasting one's
+    /// `lasting` and `project`, to ask with).
+    #[error("{0}")]
+    ApprovalRequired(Box<roll_auth::approval::Approval>),
     /// Too much of something runs at once (HTTP 429): try again later.
     #[error("{0}")]
     Busy(String),
@@ -2480,11 +2484,6 @@ impl Control {
     /// the check read. A write that fails after the rotation keeps the new password (search
     /// holds it sealed) and says how to store it again without rotating.
     pub async fn store_password(&self, id: &str, who: &crate::secret_refs::Who, to: &crate::secret_refs::StoreTo, rotate: bool) -> Result<(SearchCluster, i64)> {
-        let refused = |e: crate::secret_refs::Refused| match e {
-            crate::secret_refs::Refused::Forbidden(m) => ControlError::Forbidden(m),
-            crate::secret_refs::Refused::Invalid(m) => ControlError::Invalid(m),
-            crate::secret_refs::Refused::Conflict(m) => ControlError::Conflict(m),
-        };
         let _p = self.passwords.lock().await;
         let c = self.get(id).await?;
         if c.parent_id.is_some() {
@@ -2493,7 +2492,7 @@ impl Control {
         let (holder, secrets) = self.secret_refs.holder(&c.id, "").await.map_err(ControlError::Invalid)?;
         // The password to keep, checked by roll secrets as it is (its rules judge the real value).
         let value = if rotate { random_string(32) } else { c.password.clone() };
-        let target = secrets.store_target(who, &holder, to, &crate::secret_refs::Revealed::new(value.clone())).await.map_err(refused)?;
+        let target = secrets.store_target(who, &holder, to, &crate::secret_refs::Revealed::new(value.clone())).await.map_err(ControlError::from)?;
         let c = if rotate { self.rotate_password_to(&c.id, Some(&c.password), value).await? } else { c };
         let value = crate::secret_refs::Revealed::new(c.password.clone());
         match secrets.store(who, &holder, to, &target, value).await {
@@ -2515,7 +2514,7 @@ impl Control {
                     c.name
                 )))
             }
-            Err(e) => Err(refused(e)),
+            Err(e) => Err(ControlError::from(e)),
         }
     }
 
@@ -3207,11 +3206,7 @@ impl Control {
         if !refs.is_empty() {
             let (holder, secrets) = self.secret_refs.holder(&c.id, "").await.map_err(ControlError::Invalid)?;
             for r in refs {
-                let by = secrets.may_write(who, &holder, r).await.map_err(|e| match e {
-                    crate::secret_refs::Refused::Forbidden(m) => ControlError::Forbidden(format!("{r}: {m}")),
-                    crate::secret_refs::Refused::Invalid(m) => ControlError::Invalid(format!("{r}: {m}")),
-                    crate::secret_refs::Refused::Conflict(m) => ControlError::Conflict(format!("{r}: {m}")),
-                })?;
+                let by = secrets.may_write(who, &holder, r).await.map_err(|e| ControlError::from(e.about(r)))?;
                 maker = Some(by);
             }
         }
