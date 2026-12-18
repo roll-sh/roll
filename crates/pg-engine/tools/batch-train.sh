@@ -60,6 +60,9 @@
 # "threads N" (each test binary's threads, TRAIN_THREADS) and "pool N" (test binaries at once in
 # tests and in checked, TRAIN_POOL), read before each pass. A line that is missing leaves
 # heavy.sh's cap (its $LOCK.jobs, for every agent's heavy job) and one binary at a time.
+# Two more lines: "crash N" (the threads each crash stage runs its 30 seeds on, TRAIN_CRASH_JOBS;
+# missing: one seed after another) and "refs 1" (regress, isolation and pg_dump_tap one after
+# another, TRAIN_REF_POOL; missing: side by side).
 set -u
 BRANCH=docs/postgres-architecture-strategy
 H=${BT_HOME:-$HOME/.cache/pg-engine-train}
@@ -154,11 +157,14 @@ train() {
   cap() { awk -v k="$1" '$1 == k && $2 ~ /^[1-9][0-9]*$/ {print $2; exit}' "$H/caps" 2>/dev/null; }
   J=$(cap jobs) T=$(cap threads) PL=$(cap pool)
   [ -n "$J$T$PL" ] && log "caps: ${J:+jobs $J }${T:+threads $T }${PL:+pool $PL}"
+  CJ=$(cap crash) RF=$(cap refs)
+  [ -n "$CJ$RF" ] && log "caps: ${CJ:+crash $CJ }${RF:+refs $RF}"
   ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
   mkdir -p "$ICU"
   # (No heavy slot: agents' parked jobs hold them while a train runs, heavy.sh's header.)
   HEAVY_NO_SLOT=1 taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" PG_ICU_CACHE="$ICU" \
     ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
+    ${CJ:+TRAIN_CRASH_JOBS="$CJ"} ${RF:+TRAIN_REF_POOL="$RF"} \
     ${RP:+TRAIN_PORTS="$RP"} ${IREF:+TRAIN_ISO_REF="127.0.0.1:$IREF"} TRAIN_NO_CHECKOUT=1 CARGO_TARGET_DIR="$WT/target" \
     TRAIN_STAGES="${1:-build,clippy,tests,checked,crash,power,regress,iso,dump}" TRAIN_TESTS="${2:-}" \
     "${BT_TRAIN_SCRIPT:-$WT/crates/pg-engine/tools/verification-train.sh}" >>"$RUN/train.log" 2>&1

@@ -7,7 +7,7 @@
 #     tools/verification-train.sh
 #
 # (under `sg docker`). Each build is made once and its test binaries run directly by every stage
-# that needs them, seven lanes side by side from the end of the build (each lane's stages in order):
+# that needs them, side by side from the end of the build (each lane's stages in order):
 #   build    side by side: `--profile verify` (release without LTO) every test binary;
 #            crash_random again with `--features powerloss` (`--profile verify-power`: verify in
 #            a directory of its own, or cargo would hold it behind the verify build's lock);
@@ -16,7 +16,10 @@
 #   lane 1   tests: every crate test binary (verify)
 #   lane 2   checked: every crate test binary (verify-checked)
 #   lane 3   regress: the full regression suite on a private reference (0 newly differing);
-#            iso: isolation (1,647 / 1,648); dump: pg_dump_tap (14,609 passed)
+#            iso: isolation (1,647 / 1,648); dump: pg_dump_tap (14,609 passed): the three side
+#            by side, each with its own directory, engine port and containers (TRAIN_REF_POOL=1:
+#            one after another, as until agent 363, when the lane ended a train's test phase:
+#            15.1 minutes against regress's 11.9, 20261218-063403)
 #   lane 4   crash: crash_random seeds 1-30 x 4 rounds (crash-binary after it, TRAIN_ENGINE_BIN)
 #   lane 5   crash-power: seeds 1-30 x 4 with CRASH_POWER=1 (HANDOFF "Crash recovery", power loss)
 #   lane 6   crash-power-async: the same with CRASH_ASYNC=1
@@ -54,6 +57,9 @@
 #                  cargos build at once: verify, verify-checked and clippy)
 #   TRAIN_THREADS  each test binary's threads (default heavy.sh's cap, else 6: two crate-test
 #                  lanes on 12 CPUs)
+#   TRAIN_CRASH_JOBS  the threads each crash stage runs its 30 seeds on (crash_random's CRASH_JOBS;
+#                  default 1: one seed after another). The stages wait on fsyncs, not on CPUs
+#   TRAIN_REF_POOL 1: regress, isolation and pg_dump_tap one after another (default: at once)
 #   TRAIN_POOL     the test binaries tests and checked each run at once (default 1: one after
 #                  another, as cargo test does). More: the longest first (golden, parallel_scan,
 #                  ...), each with TRAIN_THREADS threads, so a lane has up to TRAIN_POOL x
@@ -234,25 +240,32 @@ lane3() {
   fi
   [ $rc = 0 ] || echo "containers: $(tail -1 "$D/containers.log")" >>"$D/status"
   . "$TOOLS/ref-suites.sh"
+  # A suite ($1, its status line's name $2) on engine port $3.
+  suite() { ref_suite "$1" "$3" "$IREF"; st "$2" "$([ $REF_OK = 1 ] && echo 0 || echo "$REF_RC") $REF_DETAIL"; }
+  if [ "${TRAIN_REF_POOL:-3}" = 1 ]; then
+    if want regress; then
+      [ -d "$D/pgr/src-repo" ] || echo "no $D/pgr/src-repo: the regress harness clones it" >>"$D/status"
+      suite regress regress "$RPORT"
+    fi
+    want iso && suite iso isolation "$IPORT"
+    want dump && suite dump dump "$DPORT"
+    return 0
+  fi
+  if want iso; then suite iso isolation "$IPORT" & fi
   if want regress; then
-    [ -d "$D/pgr/src-repo" ] || echo "no $D/pgr/src-repo: the regress harness clones it" >>"$D/status"
-    ref_suite regress "$RPORT" "$IREF"
-    st regress "$([ $REF_OK = 1 ] && echo 0 || echo "$REF_RC") $REF_DETAIL"
+    # (pg_dump_tap reads the PostgreSQL sources regress fetches when they are missing: after it then.)
+    if [ -d "$D/pgr/src-repo" ]; then suite regress regress "$RPORT" &
+    else echo "no $D/pgr/src-repo: the regress harness clones it" >>"$D/status"; suite regress regress "$RPORT"; fi
   fi
-  if want iso; then
-    ref_suite iso "$IPORT" "$IREF"
-    st isolation "$([ $REF_OK = 1 ] && echo 0 || echo "$REF_RC") $REF_DETAIL"
-  fi
-  if want dump; then
-    ref_suite dump "$DPORT" "$IREF"
-    st dump "$([ $REF_OK = 1 ] && echo 0 || echo "$REF_RC") $REF_DETAIL"
-  fi
+  if want dump; then suite dump dump "$DPORT" & fi
+  wait
 }
 
 # --- lane 1: release tests; lanes 4 to 6: the crash stages -------------------------------------
 lane1() { want tests && crate_tests tests "$D/bins"; }
 SEEDS=$(seq -s, 1 30)
 lane4() {
+  [ -n "${TRAIN_CRASH_JOBS:-}" ] && export CRASH_JOBS="$TRAIN_CRASH_JOBS"
   if want crash; then
     CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random >"$D/crash.log" 2>&1; rc=$?
     st crash "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash.log" crash_random "$D/crash.fails")")"
@@ -273,11 +286,13 @@ lane7() {
 }
 lane5() {
   [ $POWER = 1 ] || return 0
+  [ -n "${TRAIN_CRASH_JOBS:-}" ] && export CRASH_JOBS="$TRAIN_CRASH_JOBS"
   CRASH_POWER=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power.log" 2>&1; rc=$?
   st crash-power "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power.log" crash-power "$D/crash-power.fails")")"
 }
 lane6() {
   [ $POWER = 1 ] || return 0
+  [ -n "${TRAIN_CRASH_JOBS:-}" ] && export CRASH_JOBS="$TRAIN_CRASH_JOBS"
   CRASH_POWER=1 CRASH_ASYNC=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power-async.log" 2>&1; rc=$?
   st crash-power-async "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power-async.log" crash-power-async "$D/crash-power-async.fails")")"
 }

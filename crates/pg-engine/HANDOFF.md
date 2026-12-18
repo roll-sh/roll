@@ -44783,8 +44783,19 @@ with nothing compiled. quick-check also gives its build slot back once its build
 (`PG_ENGINE_SLOT_FD` of ~/.cache/pg-engine-slot.sh), touches a file in its target every 110 s
 (the cleanup timer above), and treats crates/pg-icu and crates/pg-snowball as the engine's.
 
+**The test phase's last lanes** (cand/a363-9). With the lanes level, a train's test phase ended
+on its reference chain and its seeded crash stages (20261218-063403: regress 11.9 min, isolation
+14.0, pg_dump_tap 15.1, crash 13.0, crash-power 15.1; tests 12.4, checked 13.4). The three
+reference suites now run side by side (`TRAIN_REF_POOL=1`, caps `refs 1`: one after another).
+`CRASH_JOBS=n` (crash_random; `TRAIN_CRASH_JOBS`, caps `crash N`, off without it) runs the
+seeds on n threads, each seed its own directory and child: 12 seeds x 4 rounds of the plain
+crash stage took 223 s on 1 thread, 120 s on 2, 110 s on 3 (they wait for fsyncs; box load
+46-65). Trains 20261218-063403 and -075309: 33.2 and 44.5 minutes (four candidates in the second,
+ICU built anew for the changed build.rs).
+
 **Left**: the engine's own compile time (its front end, until its metadata is written, is 254 s
 of a 461 s lib build at 8 jobs: no job count gets one engine build under 4 to 5 minutes, and a
-train makes five); CRASH_JOBS (crash_random's seeds on n threads: written, not measured, kept in
-`~/.cache/a363/patches`; the lanes are level at 17-18 minutes, so it gains little alone); the
+train makes five); the train's CPUs (it waits for one 43-46% of the time on 12 at nice 19: the
+rest of the gain is there, or in fewer engine builds, both decisions); a queue so that one train
+takes every ready candidate; the
 65 test binaries as one (7 minutes of links at 2 jobs, 2.5 at 6; tests would share a process).
