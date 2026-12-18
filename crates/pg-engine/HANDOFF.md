@@ -45123,6 +45123,14 @@ Before a head the suite now waits for a waiting measurement only while no batch 
 (the measurement waits for that too) and 10 minutes at most (cand/a363-16): it had stood its
 30 minutes for one that back-to-back gates kept out.
 
+**regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
+runs each `test:` line's files side by side on both servers. One run beside the schedule's
+order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files
+(rowsecurity 575, privileges 203, foreign_data 152): the first in each of those three is a
+CREATE ROLE / CREATE USER that works alone, the rest knock-on. It shows the engine under
+concurrent sessions' DDL, which nothing else in the pipeline does; ~/.cache/coord-unowned-gaps.md
+has the units.
+
 **A red batch, one pass** (cand/a363-10). A batch with a candidate at fault took the full pass,
 the flake check, log2(n) halving passes and one more on the rest, each a build of the engine.
 Before the halving batch-train.sh asks which candidate the failing tests point at (its changed
