@@ -6669,8 +6669,9 @@ async fn previews_of_one_revision_share_one_build_under_build_env_project() {
 #[tokio::test]
 async fn a_changed_project_variable_builds_the_shared_build_again() {
     use roll_previews::ports::Apps;
-    let rules = |base: &str| roll_previews::Settings::default().patched(&json!({ "enabled": true, "env": { "API_BASE": base } })).unwrap();
-    let e = env(json!({ "enabled": true, "env": { "API_BASE": "https://one.example" } }));
+    // A reference is roll secrets' to read into a preview's own environment: never a shared build's.
+    let rules = |base: &str| roll_previews::Settings::default().patched(&json!({ "enabled": true, "env": { "API_BASE": base, "SESSION_KEY": "roll://development/SESSION_KEY" } })).unwrap();
+    let e = env(json!({ "enabled": true, "env": { "API_BASE": "https://one.example", "SESSION_KEY": "roll://development/SESSION_KEY" } }));
     *e.code.build.lock() = Some("npm ci && npm run build".into());
     *e.code.build_for_project.lock() = true;
     e.code.open(change("chg_sv", 7));
@@ -6684,6 +6685,7 @@ async fn a_changed_project_variable_builds_the_shared_build_again() {
     let before = keys();
     assert_eq!((iso.prepared.lock().len(), before.len()), (1, 1), "the same variables: the same build");
     assert!(before[0].len() == 40 && before[0].bytes().all(|b| b.is_ascii_hexdigit()) && !before[0].contains("one"), "a digest: {before:?}");
+    assert!(!iso.job_envs.lock()[0].iter().any(|(k, _)| k == "SESSION_KEY"), "no reference in a shared build");
 
     e.engine.store.put_settings(&e.project, &rules("https://two.example")).unwrap();
     rt.sleep(&p.id, "web").await;
