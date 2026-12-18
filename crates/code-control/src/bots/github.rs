@@ -514,7 +514,7 @@ fn carry_on(code: &Code, c: &Conn<'_>, promised: &mut Promises, r: &RequestRow, 
         // Every carry-on is the person's own: their answer in their signed-in session
         // (`check_answer`, `person_decides`) or their verified trip back from GitHub. So it's their
         // direct chat turn, as an answer's words are (`requests::answer`).
-        let ask = ChatAsk { bot, person, asked_by: Some(person), principal: person, attended: true, direct: true, origin: "chat", message, model: bot.model.clone(), key: &key };
+        let ask = ChatAsk { bot, person, asked_by: Some(person), principal: person, attended: true, direct: true, origin: "chat", message, model: bot.model.clone(), key: &key, routine: None };
         let (turn, event) = queue_chat_turn(c, promised, &r.session, false, &ask)?;
         if let Some(repo) = works_in {
             c.execute("UPDATE bot_turns SET repo_id = ? WHERE id = ?", params![repo, turn])?;
