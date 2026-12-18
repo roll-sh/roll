@@ -96,8 +96,10 @@ fn breadth(path: &str, keys: Option<&[String]>) -> (u8, std::cmp::Reverse<usize>
 
 /// The registrations a lasting-access approval is for (docs/secrets.md, "Approved reveals"). A
 /// `bootstrap` (one more machine logs in as a workload identity) and a `promote` (a gated
-/// environment's values copied into another) are made once; a `backup` schedule is the project's.
-pub const REGISTRATIONS: &[&str] = &["sync", "identity", "reference", "hosts", "export", "gateway", "bootstrap", "backup", "promote"];
+/// environment's values copied into another) are made once; a `backup` schedule is the project's;
+/// a `preview` is one of roll previews' rules that a trusted preview reads the environment by
+/// (`crate::lasting::PreviewRead`).
+pub const REGISTRATIONS: &[&str] = &["sync", "identity", "reference", "hosts", "export", "gateway", "bootstrap", "backup", "promote", "preview"];
 
 /// Who may log in as a workload identity (an identity's lasting access, a bootstrap token's): its
 /// kind and what a login must show, as the identity holds them. Public parts only: the pinned keys
@@ -286,6 +288,7 @@ impl Lasting {
             "hosts" => format!("{} in {at} goes to {} through placeholders until it's unbound", self.name, self.to),
             "export" => format!("{at} is shared with {} until it's unshared", self.to),
             "gateway" => format!("gateway {} relays {}'s credentials as you until it's removed", self.name, self.environment),
+            "preview" => format!("{} reads {at}{keys} by its rule {} until it's turned off", self.to, self.name),
             other => format!("{other} {} reads {at}{keys} for {} until it's removed", self.name, self.to),
         }
     }

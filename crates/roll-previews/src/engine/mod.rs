@@ -1535,6 +1535,7 @@ mod env;
 pub(crate) use env::shared_build_env;
 mod kept;
 pub mod flows;
+mod lasting;
 mod main_on_change;
 mod masks;
 mod page_review;

@@ -1480,6 +1480,25 @@ pub fn references(s: &Settings) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// What the project's trusted previews read of roll secrets by these rules while
+/// `secrets.allow_production` is on (nothing while it's off: they resolve as untrusted then): the
+/// base they follow, then each reference into another environment (one into the base is the
+/// base's). `place`: a reference's environment and folder as roll secrets reads it (one it can't
+/// place was refused when saved, and isn't read).
+pub fn trusted_reads(s: &Settings, place: impl Fn(&str) -> Option<(String, String)>) -> Vec<crate::ports::Reads> {
+    if !s.secrets.allow_production {
+        return Vec::new();
+    }
+    let base = &s.secrets.base;
+    let mut out = vec![crate::ports::Reads { rule: "secrets.base".into(), env: base.clone(), folder: "/".into(), key: None }];
+    for (scope, name, reference) in references(s) {
+        let Some((env, folder)) = place(&reference).filter(|(env, _)| env != base) else { continue };
+        let key = reference.rsplit('/').next().map(str::to_string);
+        out.push(crate::ports::Reads { rule: format!("{scope}: {name}"), env, folder, key });
+    }
+    out
+}
+
 pub fn is_production(env: &str) -> bool {
     let e = env.to_ascii_lowercase();
     e.contains("prod") || e.split(['-', '_']).any(|w| matches!(w, "prd" | "live" | "main" | "master"))

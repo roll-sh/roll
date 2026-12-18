@@ -6,7 +6,8 @@
 //! made under, or none: made before approved reveals were turned on there, or while they were off. Turning the protection on
 //! revokes nothing (but pauses a person's backup schedule), so this list is what its approvers
 //! review. They act on a row through that registration's own route (pause a sync, disable an
-//! identity, unbind a key, unshare a folder, remove a gateway, stop the backups), audited as
+//! identity, unbind a key, unshare a folder, remove a gateway, stop the backups, turn roll previews'
+//! `secrets.allow_production` off), audited as
 //! always. Promotes made out of it under a lasting approval are listed too, as what happened
 //! (never active: a copy is made once). Names and places only, never a value, a credential or a
 //! URL's path.
@@ -14,6 +15,8 @@
 //! The approval a registration was made under is recorded in the registration's own write
 //! ([`Lasted::record`]), replacing what an earlier definition of it recorded. References a product
 //! bound (`roll://`, `Secrets::bind_ref`) are kept by that product, so they're not listed here.
+//! roll previews' rules are kept by previews too, but what they read a gated environment by is
+//! recorded here ([`PreviewRead`]), so they're listed, and a preview reads it only while that is.
 
 use crate::access::{Action, Caller, Scope};
 use crate::caller::Origin;
@@ -34,6 +37,17 @@ CREATE TABLE IF NOT EXISTS lasting_approvals (
     PRIMARY KEY (registration, registration_id, env_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS lasting_approvals_env ON lasting_approvals (env_id);
+CREATE TABLE IF NOT EXISTS preview_reads (
+    project_id TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    env_id TEXT NOT NULL,
+    lasting TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    made_by TEXT NOT NULL,
+    made_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, rule, env_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS preview_reads_env ON preview_reads (env_id);
 ";
 
 /// The most rows of each kind listed.
@@ -83,7 +97,7 @@ impl Lasted {
 pub struct LastingAccess {
     /// Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts: its route
     /// takes `lasting.paths[0]` and `lasting.name`); `<project>:<folder>` (export: the project
-    /// it's shared with is `lasting.to`).
+    /// it's shared with is `lasting.to`); roll previews' rule (preview: `lasting.name` too).
     pub id: String,
     /// What it is, as a lasting request names it: its kind, name, folders and keys, and where the
     /// values go (a sync's target by host, the hosts, the project) or what it may do.
@@ -105,6 +119,36 @@ pub struct LastingAccess {
     /// only, and no `lasting.bound`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+/// Who reads by a [`PreviewRead`]: every trusted preview of the project, while its rules have
+/// `secrets.allow_production`.
+const PREVIEWS_TO: &str = "every trusted preview of the project (secrets.allow_production)";
+const PREVIEW_WHAT: &str = "letting the project's trusted previews read this environment by a rule (secrets.allow_production)";
+
+/// One way roll previews' rules let a project's trusted previews read an environment while
+/// `secrets.allow_production` is on (docs/previews.md, "Secrets"): the base they follow (`rule`
+/// `secrets.base`, the folder `/`, every key) or one rule's `roll://` reference (`rule` its scope
+/// and name, its folder and key). Where the environment asks for approved reveals it's lasting
+/// access (`registration: "preview"`, `name` the rule), recorded here under `rule`: previews keeps
+/// its rules in a database of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewRead {
+    pub rule: String,
+    pub environment: String,
+    pub path: String,
+    pub key: Option<String>,
+}
+
+impl PreviewRead {
+    /// The registration it is, as a lasting request names it.
+    pub fn lasting(&self) -> Lasting {
+        Lasting::new("preview", self.rule.clone(), &self.environment, [self.path.clone()], self.key.clone().map(|k| vec![k]), PREVIEWS_TO)
+    }
+
+    fn scope<'a>(&'a self, project: &'a str) -> Scope<'a> {
+        Scope::at(project, &self.environment, &self.path)
+    }
 }
 
 /// A sync's id, kind, folder, keys, stored target, its sealed URLs, when and by whom it was made,
@@ -218,6 +262,13 @@ impl Secrets {
         if let Some((bucket, recipient, made_at, by, paused_at)) = schedule {
             out.push(Found { id: env.project_id.clone(), lasting: crate::backup_schedule::lasting(self.keys()?, slug, &bucket, &recipient), by, made_at, active: paused_at.is_none(), approval: None, problem: None });
         }
+        // roll previews' rules its trusted previews read it by, as saved (`PreviewRead`).
+        let previews: Vec<(String, String, String, i64)> =
+            c.query("SELECT rule, lasting, made_by, made_at FROM preview_reads WHERE env_id = ? ORDER BY made_at DESC LIMIT ?", params![env.id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        for (id, lasting, by, made_at) in previews {
+            let Ok(lasting) = serde_json::from_str::<Lasting>(&lasting) else { continue };
+            out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None });
+        }
         // Promotes out of it, each under its own approval, used once: what happened, not what reads.
         let promotes: Vec<(String, String, String, i64)> = c.query(
             "SELECT id, lasting, requested_by, used_at FROM reveal_requests WHERE env_id = ? AND kind = 'lasting' AND state = 'used' AND used_at IS NOT NULL AND lasting LIKE '%\"registration\":\"promote\"%' ORDER BY used_at DESC LIMIT ?",
@@ -233,6 +284,124 @@ impl Secrets {
         Ok(out)
     }
 }
+
+impl Secrets {
+    /// roll previews saving a project's rules as `caller` (docs/previews.md, "Secrets"). Each of
+    /// `asked` (read by trusted previews now and not before: `secrets.allow_production` turned on,
+    /// a new base, a new reference) needs reveal on its folder and, where its environment asks for
+    /// approved reveals, a lasting approval for exactly it (none for a caller who waits on no one:
+    /// the operator, an admin's session, a token with no person): every one is checked first,
+    /// using none, so one refused refuses them all and spends nothing; then each is used, and what
+    /// was saved, by whom and under which approval is recorded here. Each of `kept` (read before
+    /// too: the dashboard's form sends every rule back) is asked nothing, but one with no record
+    /// here is recorded when it passes now (an approval that's waiting for it is used); those still
+    /// without one are answered (their definitions, to ask with). What the project's other rules
+    /// recorded is dropped. previews' rules are in its own database, so this is recorded before
+    /// they're saved: if that save fails, a record names a rule no preview reads by, which opens
+    /// nothing (a preview reads by its rules as saved, [`Secrets::preview_reads_unheld`]); it shows
+    /// in the list until the project's next save drops it.
+    pub fn keep_preview_reads(&self, caller: &Caller, project: &str, asked: &[PreviewRead], kept: &[PreviewRead]) -> Result<Vec<Lasting>> {
+        // Who saved it: nothing to record, no one to name (a workload identity's login may still
+        // turn the rules off).
+        let by = if asked.is_empty() && kept.is_empty() { String::new() } else { self.maker_of(caller)? };
+        for r in asked {
+            if !caller.allows(Action::Reveal, &r.scope(project)) {
+                return Err(Error::Forbidden(format!("{}: letting trusted previews read {}:{} needs reveal there in roll secrets", r.rule, r.environment, r.path)));
+            }
+            caller.need_lasting_unspent(&r.scope(project), PREVIEW_WHAT, r.lasting())?;
+        }
+        let mut used = Vec::new();
+        for r in asked {
+            used.push((r, caller.need_lasting(&r.scope(project), PREVIEW_WHAT, r.lasting())?));
+        }
+        let mut waiting = Vec::new();
+        let unheld = self.unheld(project, kept)?;
+        for r in kept.iter().zip(unheld).filter_map(|(r, why)| why.map(|_| r)) {
+            if !caller.allows(Action::Reveal, &r.scope(project)) {
+                continue;
+            }
+            match caller.need_lasting(&r.scope(project), PREVIEW_WHAT, r.lasting()) {
+                Ok(l) => used.push((r, l)),
+                Err(Error::LastingApprovalRequired(_, ask)) => waiting.push(ask.lasting),
+                Err(Error::RevealApprovalRequired(_) | Error::StepUpRequired(_) | Error::Forbidden(_) | Error::NeedsSession(_)) => waiting.push(r.lasting()),
+                Err(e) => return Err(e),
+            }
+        }
+        let rules: Vec<&str> = asked.iter().chain(kept).map(|r| r.rule.as_str()).collect();
+        let now = self.db.now_ms()?;
+        let mac = self.keys()?;
+        self.db.write(|c| {
+            // Each rule dropped is audited in the environment it read, naming who saved the rules
+            // (an approver's "Turn off" among them), and each one recorded too.
+            let recorded: Vec<(String, String)> =
+                c.query("SELECT p.rule, e.slug FROM preview_reads p JOIN environments e ON e.id = p.env_id WHERE p.project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (rule, env) in recorded.iter().filter(|(rule, _)| !rules.contains(&rule.as_str()) || used.iter().any(|(r, _)| r.rule == *rule)) {
+                c.execute("DELETE FROM preview_reads WHERE project_id = ? AND rule = ?", [project, rule.as_str()])?;
+                c.execute("DELETE FROM lasting_approvals WHERE registration = 'preview' AND project_id = ? AND registration_id = ?", [project, rule.as_str()])?;
+                if !used.iter().any(|(r, _)| r.rule == *rule) {
+                    crate::audit::record(c, mac, project, caller, "preview_rule.drop", Some(env), None, &[], &format!("the project's trusted previews no longer read {env} by roll previews' rule {rule}"), now)?;
+                }
+            }
+            for (r, lasted) in &used {
+                lasted.record(c, project, "preview", &r.rule, None, now)?;
+                // Only where the environment asks: nowhere else is it waited on.
+                let env: Option<String> = c.query_row(GATED_ENV, [project, r.environment.as_str()], |x| x.get(0)).optional()?;
+                if let Some(env) = env {
+                    let l = r.lasting();
+                    c.execute(
+                        "INSERT INTO preview_reads (project_id, rule, env_id, lasting, digest, made_by, made_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        params![project, r.rule, env, crate::json(&l), l.digest(project), by, now],
+                    )?;
+                    crate::audit::record(c, mac, project, caller, "preview_rule.record", Some(&r.environment), Some(&r.path), r.key.as_slice(), &l.what(), now)?;
+                }
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok(waiting)
+    }
+
+    /// Whether `env` of `project` asks for approved reveals (docs/secrets.md, "Approved reveals"):
+    /// roll previews refuses a preview's own variable naming its keys, since only the project's
+    /// rules hold a lasting approval. Never cached.
+    pub fn asks_for_approved_reveals(&self, project: &str, env: &str) -> Result<bool> {
+        Ok(self.db.read(|c| c.query_row(GATED_ENV, [project, env], |x| x.get::<_, String>(0)).optional())?.is_some())
+    }
+
+    /// Why each of `reads` (a project's trusted previews' rules as saved) may not read its
+    /// environment now, if it may not: the environment asks for approved reveals and nothing
+    /// saved exactly that rule here since (rules from before it was asked, or dropped), or whoever
+    /// saved it may no longer reveal there. Its trusted previews then resolve as untrusted. Asked
+    /// at every start and wake, never cached. Names only.
+    pub fn preview_reads_unheld(&self, project: &str, reads: &[PreviewRead]) -> Result<Vec<String>> {
+        Ok(self.unheld(project, reads)?.into_iter().flatten().collect())
+    }
+
+    fn unheld(&self, project: &str, reads: &[PreviewRead]) -> Result<Vec<Option<String>>> {
+        let mut out = Vec::new();
+        for r in reads {
+            let digest = r.lasting().digest(project);
+            let kept: Option<Option<String>> = self.db.read(|c| {
+                let env: Option<String> = c.query_row(GATED_ENV, [project, r.environment.as_str()], |x| x.get(0)).optional()?;
+                let Some(env) = env else { return Ok(None) };
+                let by: Option<String> =
+                    c.query_row("SELECT made_by FROM preview_reads WHERE project_id = ? AND rule = ? AND env_id = ? AND digest = ?", params![project, r.rule, env, digest], |x| x.get(0)).optional()?;
+                Ok::<_, Error>(Some(by))
+            })?;
+            out.push(match kept {
+                None => None,
+                Some(None) => Some(format!("{}: {} asks for approved reveals, and no lasting approval for this rule is kept", r.rule, r.environment)),
+                Some(Some(by)) if !self.registration_reaches(&by, &[(Action::Reveal, r.scope(project))])? => {
+                    Some(format!("{}: {by}, who saved it, may no longer reveal {}:{}", r.rule, r.environment, r.path))
+                }
+                Some(Some(_)) => None,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// An environment of a project (`?`, its slug `?`) that asks for approved reveals: its id.
+const GATED_ENV: &str = "SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1";
 
 /// A share's id here: the project it's shared with and the folder.
 pub(crate) fn export_id(to: &str, path: &str) -> String {
