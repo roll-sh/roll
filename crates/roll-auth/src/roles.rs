@@ -31,6 +31,11 @@ pub mod decisions {
     pub const OPERATOR_PROJECTS_TAKE_MEMBERS: bool = true;
     /// D9: roll's admin accounts stay the operator in every project, whatever their membership.
     pub const ADMIN_IS_OPERATOR: bool = true;
+    /// Read-only Postgres SQL for a person who isn't roll's admin (a project's member, any role):
+    /// held until fix/pg-readonly-no-secrets is on main. Its role reads with `pg_read_all_data`,
+    /// which also reads subscriptions' and foreign servers' passwords, `pg_authid`'s SCRAM
+    /// verifiers and others' SQL in `pg_stat_activity`. Turning it on is this line.
+    pub const MEMBERS_READ_ONLY_SQL: bool = false;
 
     // Members v1.1 (docs/members-v1-1.md), D10–D18, each option (a).
 
@@ -126,7 +131,8 @@ const WHOLE: &[&str] = &["redis"];
 
 /// Member products a developer only reads, as a viewer: Postgres has no protection mark of its own
 /// yet (docs/members.md), so nothing tells a production database from another, and every one is
-/// its project's admins' to change.
+/// its project's admins' to change. Reading is its rows and settings, not SQL: members' read-only
+/// SQL waits on [`decisions::MEMBERS_READ_ONLY_SQL`].
 const READ_ONLY_FOR_DEVELOPERS: &[&str] = &["postgres"];
 
 /// The built-in roles (D1: `viewer`, `developer`, `admin`, `owner`), weakest first.
