@@ -187,6 +187,8 @@ pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, data: &Value) ->
         Some("delete") => super::api::remove(State(code.clone()), caller.clone(), path).await.map(|_| ()),
         Some("access") => super::api::set_access(State(code.clone()), caller.clone(), path, crate::api::Body(data["body"].clone())).await.map(|_| ()),
         Some("can_lead") => super::api::edit(State(code.clone()), caller.clone(), path, crate::api::Body(data["body"].clone())).await.map(|_| ()),
+        // A routine's approvals in advance, or confirming it after outside text (§5.12).
+        Some(a @ ("routine.standing" | "routine.confirm")) => super::schedules::card_approved(code, caller, &bot, a, &data["body"]).await,
         _ => Ok(()),
     }
 }

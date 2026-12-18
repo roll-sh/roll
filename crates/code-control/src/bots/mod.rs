@@ -381,6 +381,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     // person confirms it in their session; what made it so.
     ("bot_schedules", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_schedules", "untrusted_what", "TEXT"),
+    // A routine's revision: every change compares it and swaps.
+    ("bot_schedules", "rev", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// The longest instructions are (16 KiB).

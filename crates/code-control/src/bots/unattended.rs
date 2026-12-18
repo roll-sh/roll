@@ -237,7 +237,8 @@ pub(crate) async fn standing_from(code: &Arc<Code>, person: &str, v: &Value, exi
         if out.iter().any(|s| s.service == id && s.environment == environment && s.action == action) {
             continue;
         }
-        if let Some(kept) = existing.iter().find(|s| s.service == id && s.environment == environment && s.action == action) {
+        // The same yes, given by this person before, stays as it was (who, when).
+        if let Some(kept) = existing.iter().find(|s| s.service == id && s.environment == environment && s.action == action && s.by == person) {
             out.push(kept.clone());
             continue;
         }

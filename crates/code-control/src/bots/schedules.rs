@@ -82,9 +82,14 @@ struct Row {
     repo_id: Option<String>,
     /// Its maker's standing approvals (§5.12).
     standing: Vec<Standing>,
+    /// What a token that read outside text changed it after (§5.12): paused until its person
+    /// confirms it in their session.
+    untrusted: Option<String>,
+    /// Bumped by every change: a change compares it and swaps.
+    rev: i64,
 }
 
-const SELECT: &str = "SELECT s.id, s.bot_id, s.message, s.made_by, s.note, s.last_at, s.last_session, s.created_at, s.updated_at, a.spec, a.enabled, a.next_at, s.once, s.only_if, s.repo_id, s.standing \
+const SELECT: &str = "SELECT s.id, s.bot_id, s.message, s.made_by, s.note, s.last_at, s.last_session, s.created_at, s.updated_at, a.spec, a.enabled, a.next_at, s.once, s.only_if, s.repo_id, s.standing, s.untrusted, s.untrusted_what, s.rev \
      FROM bot_schedules s JOIN automations a ON a.id = 'aut_' || s.id";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
@@ -107,6 +112,8 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
         only_if: r.get(13)?,
         repo_id: r.get(14)?,
         standing: standing_of_column(&r.get::<_, String>(15)?),
+        untrusted: (r.get::<_, i64>(16)? != 0).then(|| r.get::<_, Option<String>>(17).ok().flatten().unwrap_or_default()),
+        rev: r.get(18)?,
     })
 }
 
@@ -114,8 +121,9 @@ fn one(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<Row>> {
     db.query_row(&format!("{SELECT} WHERE s.id = ?"), [id], row).optional()
 }
 
-/// `ScheduledAsk`.
-fn schedule_json(code: &Code, s: &Row) -> Result<Value> {
+/// `ScheduledAsk`. `waiting` (a card's title is its person's) only for whom `sees_waiting`: its
+/// maker and the bot's admins.
+fn schedule_json(code: &Code, s: &Row, sees_waiting: bool) -> Result<Value> {
     let last = match (&s.last_at, &s.last_session) {
         (Some(at), Some(session)) => json!({ "at": at, "session": session, "display": session_display(code, session)? }),
         _ => Value::Null,
@@ -127,7 +135,8 @@ fn schedule_json(code: &Code, s: &Row) -> Result<Value> {
         "only_if": Condition::from_column(s.only_if.as_deref()).map(|c| c.json()),
         "repo": s.repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()).map(|r| r.full_name()),
         "standing": s.standing.iter().map(|a| a.json(code)).collect::<Vec<_>>(),
-        "waiting": super::unattended::waiting_json(code, &s.id)?,
+        "waiting": if sees_waiting { super::unattended::waiting_json(code, &s.id)? } else { Value::Null },
+        "untrusted": s.untrusted.as_ref().map(|what| json!({ "what": what })),
     }))
 }
 
@@ -135,17 +144,22 @@ impl Code {
     /// Push a routine, whole, on its bot owner's agents stream (§9.2, `bot_routine`): made,
     /// changed, run, skipped, waiting on someone or done, the dashboard sees it at once. One that's
     /// gone is `{id, bot, deleted: true}`.
+    /// Its maker's own stream gets it whole; the owner's members' gets it without `waiting` (a
+    /// card's title is the maker's).
     pub(crate) fn push_routine(&self, id: &str) {
         let sql = self.db.sql();
-        let ev = match one(sql, id) {
-            Ok(Some(s)) => match (bot_by_id(sql, &s.bot_id), schedule_json(self, &s)) {
-                (Ok(Some(b)), Ok(v)) => Some((b.owner_id, v)),
-                _ => None,
-            },
-            _ => None,
+        let Ok(Some(s)) = one(sql, id) else { return };
+        let Ok(Some(b)) = bot_by_id(sql, &s.bot_id) else { return };
+        let send = |hub: &str, v: Value| {
+            let _ = self.agents.hub(hub).events.send(Arc::new(agent_proto::StreamEvent::BotRoutine { routine: Box::new(v) }));
         };
-        if let Some((owner, v)) = ev {
-            let _ = self.agents.hub(&owner).events.send(Arc::new(agent_proto::StreamEvent::BotRoutine { routine: Box::new(v) }));
+        if let Ok(v) = schedule_json(self, &s, true) {
+            send(&s.made_by, v);
+        }
+        if b.owner_id != s.made_by
+            && let Ok(v) = schedule_json(self, &s, false)
+        {
+            send(&b.owner_id, v);
         }
     }
 
@@ -255,17 +269,28 @@ fn repo_of(code: &Code, bot: &BotRow, person: &str, v: Option<&Value>) -> Result
     Ok(Some(Some(r.id)))
 }
 
-/// `standing` from a request (replacing the list), for its maker. A token that read outside text
-/// in the last hour adds none (§5.12): what it read never becomes the routine's standing permission.
-async fn standing_input(code: &Arc<Code>, person: &str, v: Option<&Value>, existing: &[Standing]) -> Result<Option<Vec<Standing>>> {
+/// What a request does to a routine's standing approvals (§5.12): `None` when it names none.
+/// Only a person in their signed-in session adds one (`Code::in_person`); a bot's turn asks its
+/// person with a card instead (`Ask`: the list it would be), and any other token is refused (403
+/// `needs_session`). Taking one away is anyone's who may change the routine.
+enum StandingChange {
+    Set(Vec<Standing>),
+    Ask { kept: Vec<Standing>, wanted: Value },
+}
+
+async fn standing_input(code: &Arc<Code>, caller: &Caller, via: crate::api::Via, person: &str, v: Option<&Value>, existing: &[Standing], bot_asks: bool) -> Result<Option<StandingChange>> {
     let Some(v) = v else { return Ok(None) };
     let list = standing_from(code, person, v, existing).await?;
-    if list.iter().any(|s| !existing.contains(s))
-        && let Some(what) = crate::mcp_flow::handed_untrusted()
-    {
-        return Err(Error::Coded(409, "flow_guard", format!("A routine's standing approvals are given by a person, never on words an agent just read: this token read outside text ({what}) in the last hour. Add it in the dashboard.")));
+    let adds = list.iter().any(|s| !existing.iter().any(|e| e.id == s.id));
+    if !adds || Code::in_person(caller, via) {
+        return Ok(Some(StandingChange::Set(list)));
     }
-    Ok(Some(list))
+    if bot_asks {
+        let kept = existing.iter().filter(|e| list.iter().any(|s| s.id == e.id)).cloned().collect();
+        return Ok(Some(StandingChange::Ask { kept, wanted: v.clone() }));
+    }
+    code.person_decides(caller, via, "Approving a routine's actions in advance", "/dashboard/bots")?;
+    Ok(Some(StandingChange::Set(list)))
 }
 
 /// The standing approvals in `new` that `old` didn't have.
@@ -321,11 +346,41 @@ async fn list(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
     let o = member_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
     let rows = code.db.sql().query(&format!("{SELECT} WHERE s.bot_id = ? ORDER BY s.created_at, s.id"), [b.id.as_str()], row)?;
-    Ok(Json(rows.iter().map(|s| schedule_json(&code, s)).collect::<Result<_>>()?))
+    // Whom a run waits on, and for what, is its maker's and the bot's admins' to see.
+    let me = code.bot_actor(&caller);
+    let admin = Code::manages(&caller, &o.id);
+    Ok(Json(rows.iter().map(|s| schedule_json(&code, s, admin || s.made_by == me)).collect::<Result<_>>()?))
 }
 
-/// `POST …/bots/{handle}/schedules` (`ScheduledAskInput` → `ScheduledAsk`).
-async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+/// Why a change from a token that read outside text in the last hour pauses the routine (§5.12):
+/// its words never run unattended until its person confirms them.
+fn paused_untrusted(code: &Code, person: &str, what: &str) -> String {
+    format!("Paused: changed by a token that read outside text ({what}); @{} confirms it in their session before it runs again.", code.owner_name_of(person))
+}
+
+/// The cards a bot's turn opens for its person about a routine (§5.12): the standing approvals it
+/// asked for (`routine.standing`), and confirming a change it made after reading outside text
+/// (`routine.confirm`). Each is done on their yes, in their session, through `PATCH`.
+fn routine_cards(code: &Code, a: &super::manage::Acting, bot: &BotRow, id: &str, message: &str, wanted: Option<&Value>, confirm: bool) -> Result<Vec<Value>> {
+    let mut asked = Vec::new();
+    let short = super::turn::first_line(message, 80);
+    if let Some(w) = wanted {
+        let what: Vec<String> = w.as_array().into_iter().flatten().map(|x| format!("{}'s {}", x["service"].as_str().unwrap_or("?"), x["environment"].as_str().unwrap_or("?"))).collect();
+        let title = format!("@{} asks you to approve in advance, for a routine (\"{short}\"): deploying {}", a.bot.handle, what.join(", "));
+        let (_, v) = super::manage::approval(code, a, bot, "routine.standing", title, json!({ "routine": id, "standing": w, "turn": a.turn.id }))?;
+        asked.push(v.0["approval"].clone());
+    }
+    if confirm {
+        let title = format!("@{} changed a routine (\"{short}\") after reading outside text: confirm it before it runs again", a.bot.handle);
+        let (_, v) = super::manage::approval(code, a, bot, "routine.confirm", title, json!({ "routine": id, "confirm": true }))?;
+        asked.push(v.0["approval"].clone());
+    }
+    Ok(asked)
+}
+
+/// `POST …/bots/{handle}/schedules` (`ScheduledAskInput` → `ScheduledAsk`, with `asked`: the cards
+/// a bot's turn opened for its person).
+async fn create(State(code): S, caller: Caller, via: crate::api::Via, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (o, bot, acting) = manager(&code, &caller, &owner, &handle)?;
     let by = maker(&code, &caller, acting.as_ref())?;
     let message = message_of(b.get("message"))?.ok_or_else(|| Error::Invalid("message is required".into()))?;
@@ -340,8 +395,15 @@ async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
     };
     let only_if = only_if_of(&code, &by, b.get("only_if")).await?.flatten();
     let repo = repo_of(&code, &bot, &by, b.get("repo"))?.flatten();
-    let standing = standing_input(&code, &by, b.get("standing"), &[]).await?.unwrap_or_default();
-    let enabled = bool_of(b.get("enabled"), "enabled")?.unwrap_or(true);
+    let (standing, wanted) = match standing_input(&code, &caller, via, &by, b.get("standing"), &[], acting.is_some()).await? {
+        None => (vec![], None),
+        Some(StandingChange::Set(l)) => (l, None),
+        Some(StandingChange::Ask { kept, wanted }) => (kept, Some(wanted)),
+    };
+    // Made by a token that read outside text: paused until its person confirms it (§5.12).
+    let untrusted = crate::mcp_flow::handed_untrusted();
+    let enabled = bool_of(b.get("enabled"), "enabled")?.unwrap_or(true) && untrusted.is_none();
+    let note = untrusted.as_deref().map(|w| paused_untrusted(&code, &by, w));
     let next = when(&cron, &timezone)?;
     let id = new_id("bsc");
     let actor = code.bot_actor(&caller);
@@ -356,16 +418,13 @@ async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
         }
         let t = now();
         c.execute(
-            "INSERT INTO bot_schedules (id, bot_id, message, made_by, created_at, updated_at, once, only_if, repo_id, standing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![id, bot.id, message, by, t, t, once as i64, only_if, repo, serde_json::to_string(&standing).unwrap_or_else(|_| "[]".into())],
+            "INSERT INTO bot_schedules (id, bot_id, message, made_by, created_at, updated_at, once, only_if, repo_id, standing, untrusted, untrusted_what, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, bot.id, message, by, t, t, once as i64, only_if, repo, serde_json::to_string(&standing).unwrap_or_else(|_| "[]".into()), untrusted.is_some() as i64, untrusted, note],
         )?;
         // Its turns start with what the token that made it read, for the rest of the hour.
         crate::mcp_flow::hand(c, &id)?;
         if let Some(a) = &acting {
             super::manage::receipt(c, a, "routine.created", &id, &routine_text(if once { "Made a one-off routine" } else { "Made a routine" }, &message), &json!({}))?;
-            for s in &standing {
-                super::manage::receipt(c, a, "routine.approved", &id, &format!("Approved in advance for a routine: {}", s.text()), &json!({ "standing": s.id }))?;
-            }
         }
         let ms = crate::db::now_ms();
         c.wake("roll_automations");
@@ -373,21 +432,30 @@ async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
             "INSERT INTO automations (id, owner_id, spec, enabled, source, revision, cursor, created_at, updated_at, created_by, next_at) VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, 'roll', ?)",
             params![automation_of(&id), bot.owner_id, spec(&bot.handle, &cron, &timezone).to_string(), enabled as i64, BOT_SOURCE, ms, ms, enabled.then_some(next)],
         )?;
-        audit(c, &o.id, Some(&bot.id), &actor, "schedule.add", &json!({ "schedule": id, "cron": cron, "timezone": timezone }))?;
+        audit(c, &o.id, Some(&bot.id), &actor, "schedule.add", &json!({ "schedule": id, "cron": cron, "timezone": timezone, "untrusted": untrusted.is_some() }))?;
         Ok(())
     })?;
+    let asked = match &acting {
+        Some(a) => routine_cards(&code, a, &bot, &id, &message, wanted.as_ref(), untrusted.is_some())?,
+        None => vec![],
+    };
     code.wake_automations(&bot.owner_id);
     if let Some(a) = &acting {
         code.push_bot_session(&a.turn.session);
     }
     code.push_routine(&id);
     let s = one(code.db.sql(), &id)?.ok_or_else(|| Error::NotFound(format!("schedule {id}")))?;
-    Ok((StatusCode::CREATED, Json(schedule_json(&code, &s)?)))
+    let mut v = schedule_json(&code, &s, true)?;
+    v["asked"] = json!(asked);
+    Ok((StatusCode::CREATED, Json(v)))
 }
 
-/// `PATCH …/schedules/{id}` (`Partial<ScheduledAskInput>` → `ScheduledAsk`). Turning it on again
-/// clears its note; whoever edits it becomes its maker (its runs act within their rights).
-async fn edit(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+/// `PATCH …/schedules/{id}` (`Partial<ScheduledAskInput>` → `ScheduledAsk`, with `asked`).
+/// Turning it on again clears its note; whoever edits it becomes its maker (its runs act within
+/// their rights), and its standing approvals another person gave go (§5.12). `confirm: true`, in
+/// its person's session, confirms a change made after reading outside text. A change compares the
+/// routine's revision and swaps it: one that raced another is 409 `stale`.
+async fn edit(State(code): S, caller: Caller, via: crate::api::Via, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let (o, bot, s, acting) = admin_schedule(&code, &caller, &owner, &handle, &id)?;
     let by = maker(&code, &caller, acting.as_ref())?;
     let message = message_of(b.get("message"))?.unwrap_or(s.message.clone());
@@ -399,39 +467,108 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(S
     };
     let only_if = only_if_of(&code, &by, b.get("only_if")).await?.unwrap_or(s.only_if.clone());
     let repo = repo_of(&code, &bot, &by, b.get("repo"))?.unwrap_or(s.repo_id.clone());
-    let standing = standing_input(&code, &by, b.get("standing"), &s.standing).await?.unwrap_or(s.standing.clone());
-    let enabled = bool_of(b.get("enabled"), "enabled")?.unwrap_or(s.enabled);
+    // A new maker's routine carries only the standing approvals they gave themselves.
+    let base: Vec<Standing> = s.standing.iter().filter(|x| x.by == by).cloned().collect();
+    let dropped: Vec<String> = s.standing.iter().filter(|x| x.by != by).map(Standing::text).collect();
+    let (standing, wanted) = match standing_input(&code, &caller, via, &by, b.get("standing"), &base, acting.is_some()).await? {
+        None => (base.clone(), None),
+        Some(StandingChange::Set(l)) => (l, None),
+        Some(StandingChange::Ask { kept, wanted }) => (kept, Some(wanted)),
+    };
+    let confirm = bool_of(b.get("confirm"), "confirm")?.unwrap_or(false);
+    if confirm {
+        code.person_decides(&caller, via, "Confirming a routine changed after reading outside text", "/dashboard/bots")?;
+    }
+    let untrusted = match crate::mcp_flow::handed_untrusted() {
+        Some(w) => Some(w),
+        None if confirm => None,
+        None => s.untrusted.clone(),
+    };
+    let enabled = bool_of(b.get("enabled"), "enabled")?.unwrap_or(s.enabled || (confirm && s.untrusted.is_some())) && untrusted.is_none();
+    let note = match (&untrusted, enabled) {
+        (Some(w), _) => Some(paused_untrusted(&code, &by, w)),
+        (None, true) => None,
+        (None, false) => s.note.clone(),
+    };
     let next = when(&cron, &timezone)?;
     let actor = code.bot_actor(&caller);
     let undo = json!({ "message": s.message, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled, "only_if": s.only_if, "once": s.once, "repo_id": s.repo_id, "standing": s.standing });
-    code.db.sql().write(|c| -> code_sql::Result<()> {
+    code.db.sql().write(|c| -> Result<()> {
         let t = now();
-        c.execute(
-            "UPDATE bot_schedules SET message = ?, made_by = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, note = CASE WHEN ? THEN NULL ELSE note END, updated_at = ? WHERE id = ?",
-            params![message, by, once as i64, only_if, repo, serde_json::to_string(&standing).unwrap_or_else(|_| "[]".into()), enabled, t, s.id],
+        let n = c.execute(
+            "UPDATE bot_schedules SET message = ?, made_by = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, untrusted = ?, untrusted_what = ?, note = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND rev = ?",
+            params![message, by, once as i64, only_if, repo, serde_json::to_string(&standing).unwrap_or_else(|_| "[]".into()), untrusted.is_some() as i64, untrusted, note, t, s.id, s.rev],
         )?;
+        if n != 1 {
+            return Err(Error::Coded(409, "stale", "The routine changed meanwhile: read it again and decide from what's there now.".into()));
+        }
         crate::mcp_flow::hand(c, &s.id)?;
         if let Some(a) = &acting {
             let verb = if !enabled && s.enabled { "Paused a routine" } else { "Changed a routine" };
-            super::manage::receipt(c, a, "routine.updated", &s.id, &routine_text(verb, &message), &undo)?;
-            for n in added(&s.standing, &standing) {
-                super::manage::receipt(c, a, "routine.approved", &s.id, &format!("Approved in advance for a routine: {}", n.text()), &json!({ "standing": n.id }))?;
+            let mut text = routine_text(verb, &message);
+            if !dropped.is_empty() {
+                text.push_str(&format!(" (its approvals in advance another person gave went: {})", dropped.join("; ")));
             }
+            super::manage::receipt(c, a, "routine.updated", &s.id, &text, &undo)?;
         }
         c.wake("roll_automations");
         c.execute(
             "UPDATE automations SET spec = ?, enabled = ?, next_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
             params![spec(&bot.handle, &cron, &timezone).to_string(), enabled as i64, enabled.then_some(next), crate::db::now_ms(), automation_of(&s.id)],
         )?;
-        audit(c, &o.id, Some(&bot.id), &actor, "schedule.edit", &json!({ "schedule": s.id, "cron": cron, "timezone": timezone, "enabled": enabled }))
+        audit(c, &o.id, Some(&bot.id), &actor, "schedule.edit", &json!({ "schedule": s.id, "cron": cron, "timezone": timezone, "enabled": enabled, "untrusted": untrusted.is_some(), "dropped": dropped }))?;
+        Ok(())
     })?;
+    let asked = match &acting {
+        Some(a) => routine_cards(&code, a, &bot, &id, &message, wanted.as_ref(), untrusted.is_some() && s.untrusted.is_none())?,
+        None => vec![],
+    };
     code.wake_automations(&bot.owner_id);
     if let Some(a) = &acting {
         code.push_bot_session(&a.turn.session);
     }
     code.push_routine(&id);
     let s = one(code.db.sql(), &id)?.ok_or_else(|| Error::NotFound(format!("schedule {id}")))?;
-    Ok(Json(schedule_json(&code, &s)?))
+    let mut v = schedule_json(&code, &s, true)?;
+    v["asked"] = json!(asked);
+    if !dropped.is_empty() {
+        v["dropped"] = json!(dropped);
+    }
+    Ok(Json(v))
+}
+
+/// A person's yes to a routine's card (`routine.standing`, `routine.confirm`; [`routine_cards`]):
+/// the change, through `PATCH` in their session. A standing approval it adds is a receipt on the
+/// turn that asked, with Undo.
+pub(crate) async fn card_approved(code: &Arc<Code>, caller: &Caller, bot: &BotRow, action: &str, body: &Value) -> Result<()> {
+    let Some(id) = body["routine"].as_str() else { return Ok(()) };
+    let owner = code.owner_name_of(&bot.owner_id);
+    let before = one(code.db.sql(), id)?.map(|s| s.standing).unwrap_or_default();
+    let patch = match action {
+        "routine.standing" => {
+            let mut wanted: Vec<Value> = before.iter().map(|s| json!({ "action": s.action, "service": s.service, "environment": s.environment })).collect();
+            wanted.extend(body["standing"].as_array().cloned().unwrap_or_default());
+            json!({ "standing": wanted })
+        }
+        _ => json!({ "confirm": true }),
+    };
+    let _ = edit(State(code.clone()), caller.clone(), crate::api::Via::Session, Path((owner, bot.handle.clone(), id.to_string())), Body(patch)).await?;
+    if action == "routine.standing"
+        && let Some(turn) = body["turn"].as_str()
+        && let Some(after) = one(code.db.sql(), id)?
+        && let Some(t) = super::turn::turn_by_id(code.db.sql(), turn)?
+    {
+        let asker: String = code.db.sql().query_row("SELECT bot_id FROM bot_sessions WHERE id = ?", [t.session.as_str()], |r| r.get(0))?;
+        let Some(asker) = bot_by_id(code.db.sql(), &asker)? else { return Ok(()) };
+        let a = super::manage::Acting { bot: asker, root: t.id.clone(), turn: t };
+        code.db.sql().write(|c| -> code_sql::Result<()> {
+            for n in added(&before, &after.standing) {
+                super::manage::receipt(c, &a, "routine.approved", id, &format!("Approved in advance for a routine: {}", n.text()), &json!({ "standing": n.id }))?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// Inside a write: a schedule and its automation gone (its runs cancelled).
@@ -505,6 +642,10 @@ impl Code {
         }
         let Some(s) = one(sql, id)? else { return Ok(Asked::Off("the scheduled ask was deleted".into())) };
         let Some(bot) = bot_by_id(sql, &s.bot_id)? else { return Ok(Asked::Off("its bot was deleted".into())) };
+        // Changed after reading outside text and not confirmed yet: it never runs (§5.12).
+        if let Some(what) = &s.untrusted {
+            return Ok(Asked::Off(paused_untrusted(self, &s.made_by, what)));
+        }
         let maker = self.person_caller(&s.made_by)?;
         let name = self.owner_name_of(&s.made_by);
         let off = match &maker {
@@ -665,8 +806,13 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
     }
     // A standing approval a turn added (§5.12): gone, the rest as they are.
     if kind == "routine.approved" {
-        let left: Vec<Standing> = s.standing.iter().filter(|a| undo["standing"].as_str() != Some(a.id.as_str())).cloned().collect();
-        code.db.sql().execute("UPDATE bot_schedules SET standing = ?, updated_at = ? WHERE id = ?", params![serde_json::to_string(&left).unwrap_or_else(|_| "[]".into()), now(), s.id])?;
+        // Read and written in one write: a change in between can't be lost.
+        code.db.sql().write(|c| -> code_sql::Result<()> {
+            let standing: String = c.query_row("SELECT standing FROM bot_schedules WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
+            let left: Vec<Standing> = standing_of_column(&standing).into_iter().filter(|a| undo["standing"].as_str() != Some(a.id.as_str())).collect();
+            c.execute("UPDATE bot_schedules SET standing = ?, updated_at = ?, rev = rev + 1 WHERE id = ?", params![serde_json::to_string(&left).unwrap_or_else(|_| "[]".into()), now(), s.id])?;
+            Ok(())
+        })?;
         code.push_routine(&s.id);
         return Ok(());
     }
@@ -676,7 +822,7 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
     let next = when(&cron, &timezone).ok();
     code.db.sql().write(|c| -> code_sql::Result<()> {
         c.execute(
-            "UPDATE bot_schedules SET message = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, updated_at = ? WHERE id = ?",
+            "UPDATE bot_schedules SET message = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, updated_at = ?, rev = rev + 1 WHERE id = ?",
             params![
                 undo["message"].as_str().unwrap_or(&s.message),
                 undo["once"].as_bool().unwrap_or(s.once) as i64,
