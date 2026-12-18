@@ -173,6 +173,11 @@ impl Branches {
     }
 
     async fn access(&self, parent: &str, name: &str) -> anyhow::Result<Access> {
+        self.access_if_any(parent, name).await?.ok_or_else(|| anyhow::anyhow!("the rules name no Neon project {parent} and its branch kept no key to reach it with"))
+    }
+
+    /// [`Self::access`], or none when nothing names a key for `parent` any more.
+    async fn access_if_any(&self, parent: &str, name: &str) -> anyhow::Result<Option<Access>> {
         let engine = self.engine.upgrade().ok_or_else(|| anyhow::anyhow!("previews are stopping"))?;
         let preview = preview_of(name).ok_or_else(|| anyhow::anyhow!("{name} isn't a preview's branch: Neon branches are only a preview's own"))?;
         engine.neon_access(&preview, parent).await
@@ -303,8 +308,11 @@ impl Brancher for Branches {
         if preview_of(name).is_none() {
             return Ok(None);
         }
-        let a = self.access(parent, name).await?;
-        self.named(&a, parent, name).await
+        // Never made with a key the rules still name or it kept: there's nothing roll could reach.
+        match self.access_if_any(parent, name).await? {
+            Some(a) => self.named(&a, parent, name).await,
+            None => Ok(None),
+        }
     }
 
     /// Neon branches are never copied (flows and replays say so), so there's no copy to find.
@@ -320,7 +328,8 @@ impl Engine {
     /// it into the rules, may now (`Reveal::read`: roll secrets' `resolve_as`, audited there),
     /// as the preview's repo, untrusted unless the project trusts its changes with production
     /// (as a sign-in's references are).
-    pub(crate) async fn neon_access(&self, preview: &str, parent: &str) -> anyhow::Result<Access> {
+    /// `None`: neither the rules nor the branch name a key for it.
+    pub(crate) async fn neon_access(&self, preview: &str, parent: &str) -> anyhow::Result<Option<Access>> {
         let api = self.neon.get().cloned().ok_or_else(|| anyhow::anyhow!("Neon isn't reachable from this node"))?;
         let reveal = self.reveal.get().cloned().ok_or_else(|| anyhow::anyhow!("a Neon key is read from roll secrets, which isn't on this node"))?;
         let r = self.store.row(preview)?;
@@ -334,7 +343,7 @@ impl Engine {
             }
             None => {
                 let kept = self.store.resources(preview)?.into_iter().find(|x| x.kind == Kind::Neon && x.parent == parent).and_then(|x| x.kept);
-                let kept: Kept = kept.and_then(|k| serde_json::from_str(&k).ok()).ok_or_else(|| anyhow::anyhow!("the rules name no Neon project {parent} and its branch kept no key to reach it with"))?;
+                let Some(kept) = kept.and_then(|k| serde_json::from_str::<Kept>(&k).ok()) else { return Ok(None) };
                 (kept.key, kept.by)
             }
         };
@@ -343,7 +352,7 @@ impl Engine {
         let key = tokio::task::spawn_blocking(move || reveal.read(&project, crate::canvas_resource(&repo), untrusted, &at, &writer))
             .await?
             .map_err(|why| anyhow::anyhow!("database.key: {why}"))?;
-        Ok(Access { api, key: Key(key), reference, by })
+        Ok(Some(Access { api, key: Key(key), reference, by }))
     }
 }
 

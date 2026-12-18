@@ -7108,7 +7108,7 @@ type Service = { name: string; repo: string; url: string; share_url: string | nu
                  worker?: true };  // a worker (`roll.toml` `worker = true`): url is "" and share_url null; left out otherwise
 type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch" | "schema" | "subset";
                   state: "pending" | "ready" | "resetting" | "failed" | "deleting"; error: string | null; bytes: number };
-type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
+type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search" | "neon"; // neon: a branch from Neon's API ("A database that isn't roll's"), never on a canvas
 type Activity = { at: number; message: string };
 type Job = { image: string; run: string; timeout_s?: number /* 600 */; memory_mb?: number /* 1024 */;
   base?: boolean /* the seed's only: run once into a seeded base previews branch from ("Seeded once, branched many"); false */;

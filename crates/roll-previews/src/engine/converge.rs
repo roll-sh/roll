@@ -815,8 +815,9 @@ impl Engine {
         // preview nobody converges any more lets it lapse.
         let trusted = s.secrets.allow_production && r.trusted;
         let expires_at = self.store.now_ms()? + SECRETS_ENV_MARGIN_MS;
-        // What it branched: roll secrets resolves nothing of those parents' (`followed`).
-        let branched: Vec<(Kind, String)> = self.store.resources(&r.id)?.into_iter().map(|x| (x.kind, x.parent)).collect();
+        // What it branched: roll secrets resolves nothing of those parents' (`followed`). An
+        // outside provider's branch isn't a resource roll secrets links to: not named.
+        let branched: Vec<(Kind, String)> = self.store.resources(&r.id)?.into_iter().filter(|x| x.kind != Kind::Neon).map(|x| (x.kind, x.parent)).collect();
         // The project's rules' references (checked when saved), where nothing overrode them, go to
         // roll secrets as references; everything else, whatever it looks like, as plain text.
         let own = self.store.vars(&r.id)?;
