@@ -4305,6 +4305,75 @@ fn for_code(e: Error) -> code_control::Error {
     }
 }
 
+/// A person's profile secrets for roll code (docs/code/bots.md §7.9): the person's own workspace
+/// project that holds them, made on first use in their namespace and kept by id, and whether a key
+/// is there. roll code never reads or writes a value through it.
+pub struct ProfileFor {
+    pub secrets: ForCode,
+    pub accounts: Arc<roll_accounts::Accounts>,
+}
+
+/// A project is the person's profile's only while it's in their namespace and they're its only
+/// member.
+fn profile_alone(ws: &roll_workspace::Workspace, project: &roll_workspace::Project, user: &str) -> anyhow::Result<bool> {
+    let members = ws.members(roll_workspace::Scope::All, &project.id, false)?;
+    Ok(project.owner == user && members.iter().all(|m| m.user == user))
+}
+
+#[async_trait::async_trait]
+impl code_control::ProfileSecrets for ProfileFor {
+    async fn ensure_project(&self, person: &str, known: Option<&str>, environment: &str) -> anyhow::Result<String> {
+        let (secrets, ws) = self.secrets.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let (accounts, person, known, environment) = (self.accounts.clone(), person.to_string(), known.map(str::to_string), environment.to_string());
+        tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+            let user = accounts.user_of_code_owner(&person)?.ok_or_else(|| code_control::Refused("this person has no account to keep a project in".into()))?;
+            let ensure_env = |id: &str| -> anyhow::Result<()> {
+                let e = roll_secrets::Ensure { name: Some("Profile".into()), ..Default::default() };
+                secrets.ensure_environment(id, &environment, e, &roll_secrets::Caller::operator())?;
+                Ok(())
+            };
+            if let Some(id) = known {
+                match ws.get(roll_workspace::Scope::All, &id) {
+                    Ok(p) if profile_alone(&ws, &p, &user)? => {
+                        ensure_env(&p.id)?;
+                        return Ok(p.id);
+                    }
+                    Ok(_) => return Err(code_control::Refused(format!("{id} isn't yours alone any more (another member or owner): nothing is written into it")).into()),
+                    Err(roll_workspace::Error::NotFound(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            for n in 1..=20 {
+                let name = if n == 1 { "profile".to_string() } else { format!("profile-{n}") };
+                match ws.create(&user, &name, "Your own profile's secrets: what you asked your bots to keep.", None) {
+                    Ok(p) => {
+                        ensure_env(&p.id)?;
+                        return Ok(p.id);
+                    }
+                    Err(roll_workspace::Error::Conflict(_)) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            anyhow::bail!("no free name for a profile project")
+        })
+        .await?
+    }
+
+    async fn has_key(&self, project: &str, environment: &str, key: &str) -> anyhow::Result<bool> {
+        let (secrets, _) = self.secrets.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let (project, environment, key) = (project.to_string(), environment.to_string(), key.to_string());
+        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            let op = roll_secrets::Caller::operator();
+            if !secrets.environments(&project, &op)?.iter().any(|e| e.slug == environment) {
+                return Ok(false);
+            }
+            let missing = secrets.keys_missing(&project, std::slice::from_ref(&key))?;
+            Ok(!missing.iter().any(|(k, envs)| *k == key && envs.contains(&environment)))
+        })
+        .await?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -5374,74 +5443,5 @@ mod tests {
         assert!(roll_secrets::Keyring::new(&key, None).is_ok());
         let wrong = kms.unwrap(&b64(b"other"), roll_secrets_wrap::DEPLOYMENT_KEY).await.unwrap_err();
         assert_eq!(wrong, "KMS couldn't decrypt the deployment key: InvalidCiphertextException");
-    }
-}
-
-/// A person's profile secrets for roll code (docs/code/bots.md §7.9): the person's own workspace
-/// project that holds them, made on first use in their namespace and kept by id, and whether a key
-/// is there. roll code never reads or writes a value through it.
-pub struct ProfileFor {
-    pub secrets: ForCode,
-    pub accounts: Arc<roll_accounts::Accounts>,
-}
-
-/// A project is the person's profile's only while it's in their namespace and they're its only
-/// member.
-fn profile_alone(ws: &roll_workspace::Workspace, project: &roll_workspace::Project, user: &str) -> anyhow::Result<bool> {
-    let members = ws.members(roll_workspace::Scope::All, &project.id, false)?;
-    Ok(project.owner == user && members.iter().all(|m| m.user == user))
-}
-
-#[async_trait::async_trait]
-impl code_control::ProfileSecrets for ProfileFor {
-    async fn ensure_project(&self, person: &str, known: Option<&str>, environment: &str) -> anyhow::Result<String> {
-        let (secrets, ws) = self.secrets.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
-        let (accounts, person, known, environment) = (self.accounts.clone(), person.to_string(), known.map(str::to_string), environment.to_string());
-        tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-            let user = accounts.user_of_code_owner(&person)?.ok_or_else(|| code_control::Refused("this person has no account to keep a project in".into()))?;
-            let ensure_env = |id: &str| -> anyhow::Result<()> {
-                let e = roll_secrets::Ensure { name: Some("Profile".into()), ..Default::default() };
-                secrets.ensure_environment(id, &environment, e, &roll_secrets::Caller::operator())?;
-                Ok(())
-            };
-            if let Some(id) = known {
-                match ws.get(roll_workspace::Scope::All, &id) {
-                    Ok(p) if profile_alone(&ws, &p, &user)? => {
-                        ensure_env(&p.id)?;
-                        return Ok(p.id);
-                    }
-                    Ok(_) => return Err(code_control::Refused(format!("{id} isn't yours alone any more (another member or owner): nothing is written into it")).into()),
-                    Err(roll_workspace::Error::NotFound(_)) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            for n in 1..=20 {
-                let name = if n == 1 { "profile".to_string() } else { format!("profile-{n}") };
-                match ws.create(&user, &name, "Your own profile's secrets: what you asked your bots to keep.", None) {
-                    Ok(p) => {
-                        ensure_env(&p.id)?;
-                        return Ok(p.id);
-                    }
-                    Err(roll_workspace::Error::Conflict(_)) => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            anyhow::bail!("no free name for a profile project")
-        })
-        .await?
-    }
-
-    async fn has_key(&self, project: &str, environment: &str, key: &str) -> anyhow::Result<bool> {
-        let (secrets, _) = self.secrets.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
-        let (project, environment, key) = (project.to_string(), environment.to_string(), key.to_string());
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let op = roll_secrets::Caller::operator();
-            if !secrets.environments(&project, &op)?.iter().any(|e| e.slug == environment) {
-                return Ok(false);
-            }
-            let missing = secrets.keys_missing(&project, std::slice::from_ref(&key))?;
-            Ok(!missing.iter().any(|(k, envs)| *k == key && envs.contains(&environment)))
-        })
-        .await?
     }
 }
