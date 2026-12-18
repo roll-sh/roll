@@ -813,6 +813,20 @@ fn constant(e: &Expr) -> Option<Option<Value>> {
     }
 }
 
+/// An expression over no column whose value isn't the statement's one value: it calls a
+/// VOLATILE function (a user's, not inlined, is a subquery).
+fn volatile_value(e: &Expr) -> bool {
+    let (mut vars, mut volatile) = (false, false);
+    e.walk(&mut |x| match x {
+        Expr::Col(..) | Expr::Agg(..) | Expr::Window(..) | Expr::Srf(..) | Expr::Grouping(..) => vars = true,
+        Expr::Call(d, ..) if d.volatility == 'v' => volatile = true,
+        Expr::Subquery(s) if s.func == Some('v') => volatile = true,
+        Expr::Subquery(s) if s.func.is_none() => vars = true,
+        _ => {}
+    });
+    volatile && !vars
+}
+
 impl Est<'_> {
     /// `constant`, a cast of a constant left to run (a custom plan's value through a stable
     /// input routine) evaluated as estimate_expression_value evaluates it; so is a call of a
@@ -1537,9 +1551,12 @@ impl Est<'_> {
 
     fn binary_op(&self, op: &str, l: &Expr, r: &Expr) -> f64 {
         let mut varonleft = true;
-        let (var, c, op) = match (self.var(l), self.constant(r)) {
+        // (get_restriction_variable takes any other side that reads none of the relation's
+        // columns: a VOLATILE call too, a value not known, var_eq_non_const.)
+        let other = |x: &Expr| self.constant(x).or_else(|| volatile_value(x).then_some(None));
+        let (var, c, op) = match (self.var(l), other(r)) {
             (Some(v), Some(c)) => (v, c, op),
-            _ => match (self.constant(l), self.var(r)) {
+            _ => match (other(l), self.var(r)) {
                 (Some(c), Some(v)) => {
                     varonleft = false;
                     (v, c, commute(op))

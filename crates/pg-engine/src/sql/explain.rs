@@ -4024,8 +4024,13 @@ fn assign_refnames_skip(
                 };
                 used.entry(name.clone()).or_insert(0);
                 out.insert(addr(input), name);
-                inputs.clear();
-                later_sub.push(&**bi);
+                // (A set operation's arm whose Subquery Scan shows, a converted one: its
+                // relations are named in plan order all the same, as setrefs reaches the
+                // arms' scans: `a` in "*SELECT* 1", `a_1` in the arm after it.)
+                if !inline_barriers.contains(&addr(input)) {
+                    inputs.clear();
+                    later_sub.push(&**bi);
+                }
             } else if sub_shown.is_none()
                 && let Plan::Barrier { input: bi, .. } = p
                 && !inline_barriers.contains(&addr(p))
@@ -14991,6 +14996,21 @@ impl Builder<'_, '_> {
             .filter(|g| !matches!(g, Expr::Col(..)))
             .map(costs::qual_cost)
             .sum();
+        // (And per group, in the grouping's own target list: a key a pulled-up subquery's
+        // select list computes is the expression there too, though the row's value comes
+        // from the projection below, which is charged for it already.)
+        let gexpr_out: f64 = gexpr
+            + match &**input {
+                Plan::Project { exprs, .. } => groups
+                    .iter()
+                    .filter_map(|g| match g {
+                        Expr::Col(j, _) => exprs.get(*j).filter(|e| !matches!(e, Expr::Col(..) | Expr::Const(..))),
+                        _ => None,
+                    })
+                    .map(costs::qual_cost)
+                    .sum(),
+                _ => 0.0,
+            };
         if gexpr > 0.0 {
             c.node.total_cost += c.node.rows * gexpr;
             for a in &mut ord_in {
@@ -16002,7 +16022,7 @@ impl Builder<'_, '_> {
             }
         }
         // (create_agg_path: the grouping target's group expressions, per group.)
-        n.total_cost += n.rows * gexpr;
+        n.total_cost += n.rows * gexpr_out;
         let mut cols = gcols;
         // (A single grouping key is unique in the output: examine_variable's isunique, as
         // many values as groups.)

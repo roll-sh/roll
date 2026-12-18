@@ -1383,6 +1383,19 @@ impl Binder<'_, '_> {
                     if let Expr::Row(items, _) = base {
                         return Ok(items.into_iter().nth(i).unwrap());
                     }
+                    // (`(ROW(..)::composite).f`: the constructor has the type and its fields
+                    // are converted to the columns' already, a RowExpr all the same, so the
+                    // field is that item: eval_const_expressions' FieldSelect of a RowExpr.)
+                    // (Not in a stored definition, which keeps the parse tree; nor of a
+                    // whole row converted to another row type, a ConvertRowtypeExpr.)
+                    if !self.deparse
+                        && let Expr::Cast(inner, _, DataType::Row(_), _) = &base
+                        && let Expr::Row(items, _) = &**inner
+                        && !is_whole_row(inner)
+                        && items.get(i).is_some_and(|c| c.ty() == ty)
+                    {
+                        return Ok(items[i].clone());
+                    }
                     // (eval_const_expressions: a field of a whole-row Var is the column, an
                     // outer join's null-extended row's included.)
                     if let Some(Expr::Row(items, _)) = nullable_whole_row(&base)
