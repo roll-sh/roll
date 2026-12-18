@@ -6933,6 +6933,15 @@ async fn a_changed_project_variable_builds_the_shared_build_again() {
         fn read(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, _: &str) -> Result<String, String> {
             Err("not read here".into())
         }
+        fn keep_lasting(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &[roll_previews::ports::Reads], _: &[roll_previews::ports::Reads]) -> roll_previews::Result<Vec<serde_json::Value>> {
+            Ok(Vec::new())
+        }
+        fn unheld(&self, _: &str, _: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn asks_approval(&self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
     }
     let _ = e.engine.reveal.set(Arc::new(Base));
     *e.code.build.lock() = Some("npm ci && npm run build".into());
