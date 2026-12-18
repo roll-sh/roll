@@ -1269,7 +1269,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // Its own MCP server's flow guard decides by roll-access's policy and catalogue.
         c.code.set_flow_policy(std::sync::Arc::new(access::CodeFlow(access.clone())));
         // Bots' turns reach roll's platform with a grant of their own (docs/code/bots.md §5.14).
-        c.code.set_platform(std::sync::Arc::new(platform::BotPlatform { access: access.clone(), accounts: platform_accounts.clone(), workspace: workspace.clone(), products: platform_products }));
+        c.code.set_platform(std::sync::Arc::new(platform::BotPlatform { access: access.clone(), accounts: platform_accounts.clone(), workspace: workspace.clone(), products: platform_products, apps: apps.as_ref().map(|a| a.apps.clone()) }));
         access.set_grant_events(std::sync::Arc::new(platform::BotGrantEvents(std::sync::Arc::downgrade(&c.code))));
         // Automations (bots' turns among them) start only now: a held turn read before the orgs
         // were plugged in saw its asker reach nothing and was refused.

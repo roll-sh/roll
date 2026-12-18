@@ -253,8 +253,15 @@ pub trait Platform: Send + Sync {
     /// `until` (unix ms), the person's own (`user`; `None`: the operator's), for `bot`. Its id and
     /// secret. `attended`: someone waits on the turn (an unattended one's asks can wait longer).
     async fn mint(&self, name: &str, rules: &serde_json::Value, until: i64, user: Option<&str>, bot: &str, attended: bool) -> Result<(String, String), String>;
-    /// The turn ended: its secret goes, and the grant with it unless a person's approval of it waits.
-    fn retire(&self, grant: &str);
+    /// The turn ended: its secret goes, and the grant with it unless a person's approval of it
+    /// waits. `Err`: it couldn't be done now (tried again by the sweep).
+    fn retire(&self, grant: &str) -> Result<(), String>;
+    /// Whether something uses a resource a turn made (a service links it, a project holds
+    /// resources): then its receipt has no Undo. `true` when it can't be told.
+    fn in_use(&self, product: &str, kind: &str, id: &str, name: Option<&str>) -> bool;
+    /// Whether `DELETE path` is `product`'s delete of one resource, as roll's permission catalogue
+    /// classifies it (a receipt's Undo).
+    fn deletes(&self, product: &str, path: &str) -> bool;
     /// A later turn's grant takes over earlier turns' approvals still waiting or just approved.
     fn rebind(&self, from: &[String], to: &str) -> Result<usize, String>;
     /// Its rules now (a scope's JSON): a turn that read outside text loses `reveal`.

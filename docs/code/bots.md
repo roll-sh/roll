@@ -677,8 +677,8 @@ token no longer makes it the org.
 Tokens:
 
 - Every turn gets its own token: an owner token named `agent:<handle>` with `bot_id`,
-  `turn_id` and `expires_at` = the turn's end + 10 minutes. It's deleted when the turn ends
-  or stops. It is the bot's MCP and API credential for that turn, through
+  `turn_id` and `expires_at` = the turn's end + 10 minutes (`TURN_TOKEN_GRACE_S`: its report
+  and the run's last calls), and the row is deleted a day after that. It is the bot's MCP and API credential for that turn, through
   `Code::automation_api` (`agents/automations/context.rs:302`). That already mints
   `agent:<run_as>` tokens, and it now also sets `bot_id` and `turn_id`.
 - A token named `agent:<x>` is refused when no bot `x` exists under the owner:
@@ -1106,7 +1106,9 @@ never reaches a child.
 - **The same credential.** A child runs on the bot's provider (another is refused
   `provider_unavailable`), with the bot's isolation and the same plan, pool endpoint or key as the
   turn: nothing new is minted.
-- **Depth 1, no roll tools.** A child has no MCP servers at all: it reads and edits the checkout and
+- **Depth 1, no roll tools.** A child is given no MCP servers at all (configuration, not isolation:
+  it runs as the same OS user as the turn, so what holds the turn's credentials is their own limits,
+  §5.14): it reads and edits the checkout and
   reports to the bot, and the bot comments, pushes and opens changes. It can't delegate further.
 - **At most** `agents_per_turn` live at once (an owner setting, 0 to 4, default 2; 0 turns it off;
   `AGENTS_MAX`, `AGENTS_DEFAULT` in `bots/credential.rs`, the daemon's own cap `BOT_AGENTS_MAX` =
@@ -1152,18 +1154,37 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
   both, so that turn has roll code alone.
 - **None for a lead planning a goal** (`planning_only`: it makes nothing), when the bot's setting
   is off, when the deployment runs none of its products, or when the person has no roll account.
+- **Always a person's, never the operator's by default.** A signed-in admin acts as the operator
+  in roll code (`Caller::Admin`), so a turn an admin asked for records the admin's own owner
+  (`bot_turn_people`, written by `mcp_flow::hand` from the request's `SignedIn`, carried on by
+  `hand_on` to routines' turns and carry-ons, and read for a failed check's turn from the session's
+  latest): its grant is theirs, re-checked on every request (an admin demoted is decided as a
+  member from then on). A turn whose principal is still the bare operator (`roll`) gets no platform,
+  except when the operator's own token asked and waits on it.
 - **A workload grant**: out of the token list, the checkup and the tokens' caps (a turn's grant
   isn't a token anyone keeps), it makes no token, exchanges none, asks for no access of its own and
   can't be changed except narrowed by roll code (`Store::narrow_turn`, only ever within what it
   had). Its name says whose it is (`bot @rev · btn_…`) and `created_by` names the bot (`bot:<id>`),
   so the audit log shows every request it made, as any token's.
+- **roll's MCP server's only.** Its secret has the MCP audience (`store::AUDIENCE_MCP`, RFC 8707):
+  on the API directly it's a 401 `invalid_token`. Whatever reads it off the provider's config (the
+  bot's own shell can) can't step around the server's guards, the flow guard first.
 - **It lives as the turn's token does**: until the turn's longest end plus the grace, and it's
-  retired when the turn ends or stops (`platform::end` from `end_turn`; a deleted bot's go with it):
-  its secret goes at once, so the bearer is a 401 on its next use. While a card of it still waits on
-  its person, the grant row stays, unusable, until the last such approval ends; with none it's
-  revoked. A dispatch tried again retires the last try's grant first.
-- **It never reaches a child agent** (§5.13): the daemon gives a bot's children no MCP server at
-  all, and `bot.start`'s `more_mcp` is the turn's alone.
+  retired when the turn ends or stops (`platform::end` from `end_turn`): its secret goes at once,
+  so the bearer is a 401 on its next use. While a card of it still waits on its person, the grant
+  row stays, unusable, until the last such approval ends; with none it's revoked. Every other way a
+  turn ends (a stop, a session closed after its failures, a sender's stop reaching its exchanges, a
+  deleted bot, a retirement roll-access couldn't do then) is caught by `platform::sweep`: it
+  retires every live grant whose turn has ended, after every session push and with roll code's
+  minute sweep, and a grant is marked retired only once roll-access did it.
+- **A dispatch tried again keeps the try before's grant.** A try that timed out may have reached
+  the home, whose provider then holds that grant; it stays live until the turn ends, and the next
+  try mints its own. (Reusing one grant across tries would mean keeping its secret in roll code's
+  database; at most a few grants with the same rules and the same end is the cheaper risk.)
+- **It never reaches a child agent through roll** (§5.13): the daemon gives a bot's children no
+  MCP server at all, and `bot.start`'s `more_mcp` is the turn's alone. That's configuration, not
+  isolation: a child runs as the same OS user and could read the provider's config. What holds it
+  is the grant itself (MCP only, within the person, ended with the turn).
 
 **Its rules** (`platform::rules`), per product the bot's setting reaches, in its projects:
 
@@ -1175,6 +1196,17 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
 | `delete` | ask | The hardest to undo. |
 | `admin` | ask | Rotating credentials, policies: rare, and the person's call. |
 | `reveal` | ask while the turn holds no outside text; none after | Linking a database to a service hands its password to the service's code (`apps_link`, "lend redis rds_1 to service svc_x (value not shown)"): the person says yes, the bot never sees the value. Answers' credentials stay redacted as roll-access does for any grant that doesn't allow `reveal`. A turn that read outside text gets no `reveal` at all: it can't show or hand out a credential, asked or not. |
+| making an org (`POST /v1/orgs`) | ask, whatever the rules say (`turns::ASKS`) | A new owner and new billing: a person's own act. |
+
+**Once the turn holds outside text** (its prompt did, or either credential read some since: an
+outsider's issue, an upstream's answer, a customer's rows), only `read` and `scan` stay allowed:
+`write`, `deploy`, `delete` and `admin` ask, and `reveal` is refused (`platform::rules` with
+`trusted` false, set by `narrow_turn`, never widened again for the turn). An outsider's issue that
+says "point staging at this image and deploy it" gets a card, not a deploy. The evaluator also
+holds every change of a turn's grant while its `untrusted` mark is live, whatever the policy's
+`flow_guard_acts` (`turns::FLOW_ACTS`: write, deploy, admin, delete), so the hold doesn't wait on
+the narrowing's write. A routine's standing approvals hold only while the turn reads no outside
+text.
 
 Products are `DEFAULT_PRODUCTS` (apps, nosql, observability, postgres, previews, queues, redis,
 search, secrets, storage, streams, tasks, workspace) as far as the deployment runs them. Never
@@ -1204,7 +1236,12 @@ set of marks:
   (`platform::handed`, `flush_marks`).
 - roll code's guard also reads the grant's live marks when a call starts, so neither side waits on
   the other's write.
-- A turn whose grant or token reads outside text loses `reveal` at once (`narrow_turn`).
+- A turn whose grant or token reads outside text has every change asked and no `reveal` at once
+  (`narrow_turn`).
+- Marks handed to a running turn's token (a steer by a marked token) reach its grant as soon as
+  that request's write is in (`mcp_flow::handing` flushes after it). One race is inherent: a roll
+  code read and a platform call the bot makes at the same moment are each checked against the marks
+  as they were when the call started; the next call sees both.
 
 That's the smallest bridge that keeps both guards' own state: roll-access keeps grants' marks on
 the grant's row, roll code keeps tokens' marks in control.db, and neither reads the other's
@@ -1212,20 +1249,25 @@ database. Each write is idempotent (a mark only moves later), so a mark written 
 nothing.
 
 **An `ask` is a card.** roll-access's `ask` is unchanged: the request waits up to its wait, then
-answers `approval_pending` with the approval. roll-access tells roll code of every new approval
+answers `approval_pending` with the approval. The card shows what the call is bound to as the
+approvals page does: its summary, why the flow guard asked (when it did), and the request's body
+with its secrets redacted by roll-access (`args`, fenced as the bot's words). roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
 `data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
 it). The card's options are `approve` and `decline`. The person's answer, in their signed-in session
 only (§4.2), decides the approval in roll-access as them (`Access::decide`: two-person rules and a
-fresh second factor hold as on the approvals page, whose refusals the answer returns). So:
+fresh second factor hold as on the approvals page, whose refusals the answer returns). A signed-in
+admin answering decides as themselves (their `usr_…`), never as the operator, so the audit log and
+two-person rules see who it was. So:
 
 - Approved while the call still waits, it runs at once, as the grant within the person.
 - Approved after, the bot sends it again with `approval` and it runs once.
 - When the turn ended first (an unattended one reports that it waits and stops), the session's next
-  turn's grant takes over the approvals still waiting or just approved of the session's earlier
-  grants (`Store::rebind_turn`), so the call sent again in that turn runs. The routines thread's
-  parked asks queue that turn.
+  turn of the same person takes over the approvals still waiting or just approved of that person's
+  earlier grants in the session (`Store::rebind_turn`, which refuses another person's grant whatever
+  it's asked), so the call sent again in that turn runs. The routines thread's parked asks queue
+  that turn.
 - Declined, nothing changes, and the call answers `denied`.
 - Decided anywhere else (the approvals page, chat, `roll mcp approve`), the card follows at once
   (`GrantEvents::decided` → `Code::platform_decided`), answered as that person decided.
@@ -1238,11 +1280,13 @@ creating → ready) is the workspace's and its product's, on their own live path
 **Receipts.** A create route a turn's grant called that answers its new resource's id is a receipt
 on the turn (`GrantEvents::created` → `Code::platform_created`): `Turn.actions` row
 `resource.created`, `target` `<product>:<id>`, "Made redis rds_1 in Shop", and `link` to its card
-on the project's canvas (`/dashboard/projects/{project}?resource={kind}:{id}`). Undo, where the
-product has a delete route for it (the create's path plus the id, which the catalogue calls a
-`delete`), is the person's own delete as them (`Code::as_person`): their rights decide, a product
-refuses a resource in use (409 `in_use`), and a gone one is undone. The dashboard asks before it
-sends.
+on the project's canvas (`/dashboard/projects/{project}?resource={kind}:{id}`). Undo is offered
+only while it's safe (`platform::undoable`): within 24 hours of the create, where the product has a
+delete route for it (the create's path plus the id, which the catalogue calls a `delete`), and while
+nothing uses it (no service links it by its id or name, a project holds nothing on its canvas;
+`Platform::in_use`, in use when it can't be told). Products delete what's linked without asking, so
+roll asks first. Undo is then the person's own delete as them (`Code::as_person`): their rights
+decide, and a gone one is undone. The dashboard asks before it sends.
 
 **The bot knows.** The prompt gets one block when the turn has the platform (`platform::prompt_block`,
 the same words for the same setting and project): the products this roll runs (anything else
@@ -1846,8 +1890,8 @@ it.
 | Endpoint keys | as today | as today | none |
 | Machine tokens `rlm_` | daemon memory and its config | the relay | sandboxes: see below |
 | Code grants `rlg_` (10 min, one repo, one ref) | the command frame → the git process's environment (`GIT_CONFIG_*` `http.extraHeader`, `core.hooksPath=/dev/null`) | git | sandboxes: see below |
-| The turn's API token (`agent:<handle>`, `turn_id`) | the provider process's MCP config | roll code's API, at the bot's ∩ the person's rights | new; deleted at the turn's end |
-| The turn's platform grant (`rlt_…`, a workload grant, §5.14) | the provider process's MCP config (`platform`), never a child's | roll's `/v1/mcp` and API, at the bot's setting ∩ the person's session now | new; its secret deleted at the turn's end |
+| The turn's API token (`agent:<handle>`, `turn_id`) | the provider process's MCP config | roll code's API, at the bot's ∩ the person's rights | new; works until 10 minutes after the turn's end (its report), deleted a day later |
+| The turn's platform grant (`rlt_…`, a workload grant, §5.14) | the provider process's MCP config (`platform`), never a child's config | roll's `/v1/mcp` only (its audience), at the bot's setting ∩ the person's session now | new; its secret deleted at the turn's end |
 
 **What changes for bots' sandboxes.** Today providers, terminals and the daemon run as one
 user in a sandbox (docs/code/agents.md:1522-1523). A prompt-injected agent can then read:

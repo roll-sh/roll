@@ -1432,6 +1432,8 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
         audit(c, &o_id, Some(&b.id), actor, "deleted", &json!({ "handle": b.handle }))?;
         Ok::<_, Error>(revoked)
     })?;
+    // A turn that started while it was being deleted: its grant goes now.
+    super::platform::sweep(code);
     if revoked {
         code.send_gateway_revokes(&o_id);
     }

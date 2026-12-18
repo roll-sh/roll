@@ -12,12 +12,28 @@
 //! turn's roll code token marked the same). roll code ignores what isn't a turn's.
 
 use crate::store::{self, NewGrant};
+use roll_auth::scope::Action;
 use crate::{Access, Error, Result};
 use code_sql::{OptionalExtension, params};
 use std::sync::Arc;
 
 /// What [`Access::mint_turn`] makes a turn's grant's `created_by` start with.
 pub const CREATED_BY: &str = "bot:";
+
+/// Whether a grant is a bot's turn's (its `created_by`).
+pub fn is_turn(created_by: &str) -> bool {
+    created_by.starts_with(CREATED_BY)
+}
+
+/// What the flow guard holds of a turn's grant while it holds outside text, besides the policy's
+/// `flow_guard_acts`: every change, so words a turn just read never make, change, ship or remove
+/// anything without its person (an outsider's issue repointing staging's image and deploying it).
+/// Reading goes on.
+pub const FLOW_ACTS: crate::Actions = crate::Actions::of(&[Action::Write, Action::Deploy, Action::Admin, Action::Delete]);
+
+/// Routes a turn's grant asks its person about whatever its rules allow: making an org is a new
+/// owner and new billing, a person's own act.
+pub const ASKS: &[(&str, &str)] = &[("POST", "/v1/orgs")];
 
 /// A resource a grant's request made (a create route answered it).
 #[derive(Clone, Debug)]
@@ -26,6 +42,8 @@ pub struct Made {
     /// The catalogue's kind for it (`redis`, `project`, `service`, …).
     pub kind: String,
     pub id: String,
+    /// Its name, when the answer says one (a link may name it so).
+    pub name: Option<String>,
     /// The workspace project it was made in (the gate's decision), if any.
     pub project: Option<String>,
     /// The MCP tool that made it, when a tool did.
@@ -114,7 +132,12 @@ impl store::Store {
                 params![id, new.name.trim(), rules, until, created_by, now, user],
             )?;
             store::name_rules(c, &id)?;
-            c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at) VALUES (?, ?, 'token', ?, ?)", params![crate::hash(&token), id, until, now])?;
+            // roll's MCP server's only (RFC 8707's audience): its secret on the API directly is a 401,
+            // so every call goes through the server's guards (the flow guard among them).
+            c.execute(
+                "INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at, audience) VALUES (?, ?, 'token', ?, ?, ?)",
+                params![crate::hash(&token), id, until, now, store::AUDIENCE_MCP],
+            )?;
             Ok::<_, Error>(())
         })?;
         Ok((self.get(&id)?, token))
@@ -165,21 +188,23 @@ impl store::Store {
     /// A later turn of the same conversation takes over what a person still has to answer, or has
     /// just answered, of earlier turns' grants (`from`, retired): those approvals become `to`'s, so
     /// the bot's call sent again with the approval runs once, for its new grant. The earlier grants
-    /// are then revoked. Only turns' grants. How many it took over.
+    /// are then revoked. Only turns' grants, and only the same person's: another person's
+    /// approvals are never `to`'s, whatever roll code asks. How many it took over.
     pub fn rebind_turn(&self, from: &[String], to: &str) -> Result<usize> {
         if from.is_empty() {
             return Ok(0);
         }
         let now = code_sql::now_ms();
         self.db.write(|c| {
-            let ok: Option<String> = c.query_row("SELECT created_by FROM grants WHERE id = ?", [to], |r| r.get(0)).optional()?;
-            if !ok.is_some_and(|b| b.starts_with(CREATED_BY)) {
+            let who = |id: &str| c.query_row("SELECT created_by, user_id FROM grants WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).optional();
+            let Some((by, user)) = who(to)?.filter(|(b, _)| is_turn(b)) else {
                 return Err(Error::BadRequest("only a turn's grant takes over a turn's approvals".into()));
-            }
+            };
+            let _ = by;
             let mut n = 0;
             for id in from.iter().filter(|f| f.as_str() != to) {
-                let turn: Option<String> = c.query_row("SELECT created_by FROM grants WHERE id = ?", [id.as_str()], |r| r.get(0)).optional()?;
-                if !turn.is_some_and(|b| b.starts_with(CREATED_BY)) {
+                // Another person's turn's grant: never.
+                if !who(id)?.is_some_and(|(b, u)| is_turn(&b) && u == user) {
                     continue;
                 }
                 n += c.execute("UPDATE approvals SET grant_id = ? WHERE grant_id = ? AND state IN ('pending', 'approved') AND expires_at > ?", params![to, id, now])?;

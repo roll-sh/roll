@@ -1389,6 +1389,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if asks_otherwise {
         outcome = Outcome::Ask;
     }
+    // A bot's turn's grant asks its person about what's a person's own act, whatever its rules say
+    // (making an org: crate::turns::ASKS).
+    if outcome == Outcome::Allow && crate::turns::is_turn(&ctx.grant.created_by) && crate::turns::ASKS.iter().any(|(m, r)| *m == ctx.method && *r == ctx.route) {
+        outcome = Outcome::Ask;
+    }
     // A session never asks (its roles only allow); a list it can't see whole is filtered to what it
     // can (a person in no project sees an empty list); anything else it can't do is refused.
     if session {
@@ -1496,7 +1501,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !decided_before
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
-        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), &ctx.grant.taint, policy.flow_guard_acts).await
+        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await
     {
         let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
         let (a, g, k) = (access.clone(), ctx.grant.id.clone(), key.clone());
@@ -2659,6 +2664,12 @@ pub async fn wait(access: &Arc<Access>, id: &str, max: std::time::Duration) -> c
     }
 }
 
+/// What the flow guard holds of `grant` while it holds outside text: the policy's acts, and for a
+/// bot's turn's grant every change (crate::turns::FLOW_ACTS).
+fn flow_acts(grant: &Grant, policy: crate::flow::Acts) -> crate::flow::Acts {
+    if crate::turns::is_turn(&grant.created_by) { crate::flow::Acts(policy.0.union(crate::turns::FLOW_ACTS)) } else { policy }
+}
+
 /// A create by a bot's turn's grant, for its receipt: the resource's kind, where its id is in the
 /// answer, and the project the gate made it in.
 struct Made {
@@ -2715,6 +2726,7 @@ async fn post_process(
             product: row.product.to_string(),
             kind: m.kind.to_string(),
             id: id.to_string(),
+            name: v.get("name").and_then(Value::as_str).map(str::to_string),
             project: m.project,
             tool: ctx.mcp.as_ref().map(|c| c.tool.to_string()),
             method: ctx.method.clone(),
