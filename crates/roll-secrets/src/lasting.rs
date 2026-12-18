@@ -306,16 +306,17 @@ impl Secrets {
     /// `asked` (read by trusted previews now and not before: `secrets.allow_production` turned on,
     /// a new base, a new reference) needs reveal on its folder and, where its environment asks for
     /// approved reveals, a lasting approval for exactly it (none for a caller who waits on no one:
-    /// the operator, an admin's session, a token with no person): every one is checked first,
-    /// using none, so one refused refuses them all and spends nothing; then each is used, and what
-    /// was saved, by whom and under which approval is recorded here. Each of `kept` (read before
-    /// too: the dashboard's form sends every rule back) is asked nothing, but one with no record
-    /// here is recorded when it passes now (an approval that's waiting for it is used); those still
-    /// without one are answered (their definitions, to ask with). What the project's other rules
-    /// recorded is dropped. previews' rules are in its own database, so this is recorded before
-    /// they're saved: if that save fails, a record names a rule no preview reads by, which opens
-    /// nothing (a preview reads by its rules as saved, [`Secrets::preview_reads_unheld`]); it shows
-    /// in the list until the project's next save drops it.
+    /// the operator, an admin's session): every one is checked first, using none, so one refused
+    /// refuses them all. Each of `kept` (read before too: the dashboard's form sends every rule
+    /// back) is asked nothing, but one with no record here is recorded when it passes now (an
+    /// approval that's waiting for it is used); those still without one are answered (their
+    /// definitions, to ask with), one whose saver may not reveal there too. Approvals are used in
+    /// the write that records what was saved, by whom and under which approval, so a save that
+    /// fails here spends none. What the project's other rules recorded is dropped. previews' rules
+    /// are in its own database, so this is recorded before they're saved: if that save fails, a
+    /// record names a rule no preview reads by, which opens nothing (a preview reads by its rules as
+    /// saved, [`Secrets::preview_reads_unheld`]); it shows in the list until the project's next
+    /// save drops it.
     pub fn keep_preview_reads(&self, caller: &Caller, project: &str, asked: &[PreviewRead], kept: &[PreviewRead]) -> Result<Vec<Lasting>> {
         // Who saved it: nothing to record, no one to name (a workload identity's login may still
         // turn the rules off).
@@ -326,18 +327,16 @@ impl Secrets {
             }
             caller.need_lasting_unspent(&r.scope(project), PREVIEW_WHAT, r.lasting())?;
         }
-        let mut used = Vec::new();
-        for r in asked {
-            used.push((r, caller.need_lasting(&r.scope(project), PREVIEW_WHAT, r.lasting())?));
-        }
         let mut waiting = Vec::new();
+        let mut passing = Vec::new();
         let unheld = self.unheld(project, kept)?;
         for r in kept.iter().zip(unheld).filter_map(|(r, why)| why.map(|_| r)) {
             if !caller.allows(Action::Reveal, &r.scope(project)) {
+                waiting.push(r.lasting());
                 continue;
             }
-            match caller.need_lasting(&r.scope(project), PREVIEW_WHAT, r.lasting()) {
-                Ok(l) => used.push((r, l)),
+            match caller.need_lasting_unspent(&r.scope(project), PREVIEW_WHAT, r.lasting()) {
+                Ok(()) => passing.push(r),
                 Err(Error::LastingApprovalRequired(_, ask)) => waiting.push(ask.lasting),
                 Err(Error::RevealApprovalRequired(_) | Error::StepUpRequired(_) | Error::Forbidden(_) | Error::NeedsSession(_)) => waiting.push(r.lasting()),
                 Err(e) => return Err(e),
@@ -346,7 +345,22 @@ impl Secrets {
         let rules: Vec<&str> = asked.iter().chain(kept).map(|r| r.rule.as_str()).collect();
         let now = self.db.now_ms()?;
         let mac = self.keys()?;
-        self.db.write(|c| {
+        let raced = self.db.write(|c| {
+            // Each approval used here, with what it pays for: an asked rule's refusal refuses the
+            // save; a kept one's (its approval used meanwhile) leaves it waiting.
+            let mut used: Vec<(&PreviewRead, Lasted)> = Vec::new();
+            let mut raced = Vec::new();
+            for (r, must) in asked.iter().map(|r| (r, true)).chain(passing.iter().map(|r| (*r, false))) {
+                let lasted = match caller.reveal_gate() {
+                    Some(g) => g.lasting_in(c, caller, project, &r.lasting(), now),
+                    None => Ok(Lasted::default()),
+                };
+                match lasted {
+                    Ok(l) => used.push((r, l)),
+                    Err(Error::LastingApprovalRequired(_, ask)) if !must => raced.push(ask.lasting),
+                    Err(e) => return Err(e),
+                }
+            }
             // Each rule dropped is audited in the environment it read, naming who saved the rules
             // (an approver's "Turn off" among them), and each one recorded too.
             let recorded: Vec<(String, String)> =
@@ -371,8 +385,9 @@ impl Secrets {
                     crate::audit::record(c, mac, project, caller, "preview_rule.record", Some(&r.environment), Some(&r.path), r.key.as_slice(), &l.what(), now)?;
                 }
             }
-            Ok::<_, Error>(())
+            Ok::<_, Error>(raced)
         })?;
+        waiting.extend(raced);
         Ok(waiting)
     }
 
@@ -387,7 +402,8 @@ impl Secrets {
     /// environment now, if it may not: the environment asks for approved reveals and nothing
     /// saved exactly that rule here since (rules from before it was asked, or dropped), or whoever
     /// saved it may no longer reveal there. Its trusted previews then resolve as untrusted. Asked
-    /// at every start and wake, never cached. Names only.
+    /// by previews at every start and converge, never cached (and by roll secrets at every read of
+    /// a preview's environment, [`Secrets::preview_env_unheld`]). Names only.
     pub fn preview_reads_unheld(&self, project: &str, reads: &[PreviewRead]) -> Result<Vec<String>> {
         Ok(self.unheld(project, reads)?.into_iter().flatten().collect())
     }
@@ -413,6 +429,69 @@ impl Secrets {
             });
         }
         Ok(out)
+    }
+}
+
+/// The label roll previews puts on each environment it ensures (`labels.preview`).
+const PREVIEW_LABEL: &str = "preview";
+
+impl Secrets {
+    /// Whether `env`, a trusted ephemeral environment of roll previews (its `preview` label), reads
+    /// an environment that asks for approved reveals by something no rule holds now: its base, or a
+    /// reference of its own keys (the rules' `roll://`, as previews writes them), with no record
+    /// here for that folder and key, or one whose maker may no longer reveal there. It then reads
+    /// as an untrusted one ([`Secrets::caller_for`]) at once, whatever previews last decided: a
+    /// preview roll apps wakes from its kept template is never re-ensured, so this is asked at every
+    /// read, never cached. Any other environment: false.
+    pub(crate) fn preview_env_unheld(&self, env: &envs::EnvRow) -> Result<bool> {
+        if env.kind != envs::Kind::Ephemeral || !env.trusted || !env.labels.contains_key(PREVIEW_LABEL) {
+            return Ok(false);
+        }
+        let project = env.project_id.as_str();
+        let dek = self.project(project)?;
+        // What it reads where reveals wait on approval (slug, id, folder, key), and what's kept.
+        type Read = (String, String, String, Option<String>);
+        let (reads, kept) = self.db.read(|c| {
+            let gated: Vec<(String, String)> = c.query(
+                "SELECT slug, id FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if gated.is_empty() {
+                return Ok::<_, Error>((Vec::new(), Vec::new()));
+            }
+            let base = gated.iter().find(|(_, id)| env.base_id.as_ref() == Some(id));
+            let mut reads: Vec<Read> = base.map(|(slug, id)| (slug.clone(), id.clone(), "/".to_string(), None)).into_iter().collect();
+            for row in crate::read::own_references(c, &env.id)? {
+                for display in row.references(&dek, project) {
+                    let Some(r) = crate::refs::refs(&format!("${{{display}}}")).into_iter().next() else { continue };
+                    let Some(target) = r.env.as_deref() else { continue };
+                    // The base's rule covers every key of it.
+                    if base.is_some_and(|(slug, _)| slug == target) {
+                        continue;
+                    }
+                    if let Some((slug, id)) = gated.iter().find(|(slug, _)| slug == target) {
+                        reads.push((slug.clone(), id.clone(), r.path.clone(), Some(r.key.clone())));
+                    }
+                }
+            }
+            if reads.is_empty() {
+                return Ok((reads, Vec::new()));
+            }
+            let kept: Vec<(String, String, String)> = c.query("SELECT env_id, lasting, made_by FROM preview_reads WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok((reads, kept))
+        })?;
+        for (slug, id, path, key) in &reads {
+            let keys = key.clone().map(|k| vec![k]);
+            let held = kept.iter().filter(|(env, ..)| env == id).find_map(|(_, lasting, by)| {
+                serde_json::from_str::<Lasting>(lasting).ok().filter(|l| l.paths.len() == 1 && l.paths[0] == *path && l.keys == keys).map(|_| by)
+            });
+            match held {
+                Some(by) if self.registration_reaches(by, &[(Action::Reveal, Scope::at(project, slug, path))])? => {}
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
     }
 }
 

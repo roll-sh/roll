@@ -546,6 +546,7 @@ async fn a_jobs_background_process_is_gone_with_its_container() {
 /// values the build was given (each variable back to the base image's value, or blank).
 /// An image that's only on this host (that kept build, by its name or any other) is never one a
 /// job's `image` runs: an image runs once it was pulled with no login.
+/// Kept as one its project's previews share, it's another image, named and labelled for its key.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     use code_preview::Isolation;
@@ -557,7 +558,7 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     std::fs::write(tree.path().join("src.txt"), "source\n").unwrap();
     let id = docker::random_suffix();
     let (build, run) = (format!("roll-check-kept-{id}"), format!("roll-check-from-{id}"));
-    let of = code_preview::BuildRef { change: format!("test-{id}"), service: "web".into(), revision: "r1".into() };
+    let of = code_preview::BuildRef::own(&format!("test-{id}"), "web", "r1");
     let image = docker::build_image(&of);
     assert_eq!(image, format!("roll-previews-build-test-{id}-web:r1"));
     // As a preview's containers are: on a network of its own.
@@ -587,6 +588,17 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     assert_eq!(docker.attach(&build, Arc::new(parking_lot::Mutex::new(docker::Tail::new(4096)))).await.unwrap(), 0);
     docker.keep_build(&build, &of).await.unwrap();
     assert!(docker.has_build(&of).await);
+    // Kept for its project's previews instead (`build_env = "project"`): an image named for its
+    // key, whole, and labelled as its project's and the repo's own code's, never as a preview's.
+    let key = format!("{id}5f0c2a9d41b7e3886a0d5f0c2a9d41b7");
+    let shared = code_preview::BuildRef { shared: Some(key.clone()), ..code_preview::BuildRef::own("prj_1", "web", "r1") };
+    let shared_image = docker::build_image(&shared);
+    assert_eq!(shared_image, format!("roll-previews-build-shared-{key}-web:r1"));
+    assert!(!docker.has_build(&shared).await, "a preview's own build isn't its project's");
+    docker.keep_build(&build, &shared).await.unwrap();
+    let labels = docker::docker(&["image", "inspect", "--format", "{{json .Config.Env}} [{{index .Config.Labels \"sh.roll.code.change\"}}] {{index .Config.Labels \"sh.roll.code.project\"}} {{index .Config.Labels \"sh.roll.code.shared\"}} {{index .Config.Labels \"sh.roll.code.trust\"}}", &shared_image]).await.unwrap();
+    assert!(!labels.contains("s3cr3t") && labels.ends_with(&format!(" [] prj_1 {key} repo")), "{labels}");
+    assert!(docker.has_build(&shared).await && docker.remove_build(&shared_image).await);
     docker.remove(&build).await;
     // An image that's only on this host is never a tenant's to run: not another preview's kept
     // build by its name, nor any other name no registry gives out with no login.

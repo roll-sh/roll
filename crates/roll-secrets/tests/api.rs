@@ -11078,9 +11078,18 @@ async fn lasting_access_waits_on_an_approval_for_exactly_that_registration() {
     let (_, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
     let row = list.as_array().unwrap().iter().find(|r| r["lasting"]["registration"] == "preview").unwrap_or_else(|| panic!("{list}"));
     assert_eq!((row["id"].as_str(), row["approval"].as_str(), row["person"].as_str()), (Some("secrets.base"), Some(preview.as_str()), Some("usr_ada")), "{row}");
-    // Saved without it (the rule turned off): dropped, so its previews read as untrusted again.
+    // A trusted preview's environment reads production while the rule holds.
+    api.ok(Method::PUT, "/environments/pv-1", Some(json!({ "base": "production", "labels": { "preview": "pv-1" }, "trusted": true }))).await;
+    let read = || {
+        let (s, p) = (api.secrets.clone(), api.project.clone());
+        tokio::task::spawn_blocking(move || s.values(&p, "pv-1", "/", true, Some("preview:pv-1/web"), &roll_secrets::Caller::consumer("preview:pv-1/web")).unwrap().values.contains_key("DB_URL"))
+    };
+    assert!(read().await.unwrap(), "held: the preview reads its base");
+    // Saved without it (the rule turned off): dropped, so its previews read as untrusted again,
+    // at once in roll secrets too (a preview roll apps wakes isn't ensured again first).
     assert!(api.secrets.keep_preview_reads(&ada, &api.project, &[], &[]).unwrap().is_empty());
     assert_eq!(api.secrets.preview_reads_unheld(&api.project, std::slice::from_ref(&base)).unwrap().len(), 1);
+    assert!(!read().await.unwrap(), "the environment still says trusted, and reads as untrusted");
 }
 
 /// References and imports into an environment that asks for approved reveals (docs/secrets.md,

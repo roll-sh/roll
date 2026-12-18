@@ -106,7 +106,7 @@ impl<'a> Waiting<'a> {
     /// already has as many waiting as it may. Counted before anyone is asked who the caller is, so
     /// one client can't hold every place.
     fn enter(waiters: &'a Mutex<Waiters>, client: Option<&str>) -> Option<Waiting<'a>> {
-        let client = client.unwrap_or_default().to_string();
+        let client = client.map(client_key).unwrap_or_default();
         let mut w = waiters.lock().unwrap_or_else(|e| e.into_inner());
         let theirs = w.by_client.get(&client).copied().unwrap_or(0);
         if w.all >= MIN_SEQ_WAITERS || theirs >= MIN_SEQ_WAITERS_PER_CLIENT {
@@ -115,6 +115,21 @@ impl<'a> Waiting<'a> {
         w.all += 1;
         w.by_client.insert(client.clone(), theirs + 1);
         Some(Waiting { waiters, client })
+    }
+}
+
+/// Whose share a client address counts against: an IPv6 address's /64 (one host holds a whole
+/// one), any other address itself (an IPv4-mapped one as its IPv4 address).
+fn client_key(addr: &str) -> String {
+    match addr.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        _ => addr.to_string(),
     }
 }
 
@@ -394,6 +409,11 @@ mod tests {
         drop(theirs);
         drop(other);
         assert!(Waiting::enter(&waiters, Some("203.0.113.9")).is_some());
+        // An IPv6 host has a whole /64: its addresses share one share.
+        let v6: Vec<_> = (0..MIN_SEQ_WAITERS_PER_CLIENT).map(|i| Waiting::enter(&waiters, Some(&format!("2001:db8:1:2::{i:x}"))).expect("its share")).collect();
+        assert!(Waiting::enter(&waiters, Some("2001:db8:1:2:ffff::1")).is_none(), "the same /64");
+        assert!(Waiting::enter(&waiters, Some("2001:db8:1:3::1")).is_some(), "another /64");
+        drop(v6);
         let w = waiters.lock().unwrap();
         assert_eq!((w.all, w.by_client.len()), (0, 0), "all given back");
     }
