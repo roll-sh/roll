@@ -1764,6 +1764,9 @@ static ROWS: &[Row] = &[
     // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
     // roll's own SQL: a schema change, never the superuser in the caller's hands.
     row("POST", "/v1/endpoints/{id}/extensions", "postgres", W, one(PG, "endpoint")),
+    // The slowest statements the database's own roles ran, with their text, read as roll's own
+    // SQL (read-only SQL's role can't see others' text in pg_stat_statements).
+    row("GET", "/v1/endpoints/{id}/slow-queries", "postgres", R, one(PG, "endpoint")),
     // ── Redis ──
     row("GET", "/v1/redis", "redis", R, Tgt::AnyGrant),
     row("GET", "/v1/redis/databases", "redis", R, list("id")).reveals(REDIS_SECRETS),

@@ -1662,20 +1662,26 @@ through its own context.
   so nothing has to remember it. Its SQL is search-control's (`roll_postgres::reader_sql`,
   `drop_reader_sql`), run as roll's own SQL (`SqlAs::Internal`: catalog names only, no trigger of
   the owner's fires, checked to be the superuser), never the console's `/query` (the operator's
-  `SqlAs::Owner`). It reads what the database's owners can and nothing more: it is a member
-  (their rights, never their name: `INHERIT TRUE, SET FALSE` from 16) of exactly the roles that own
-  the database's objects now (pg-control's `roles::OWNERS_SQL`, the set its writer role joins:
-  `roll_owner`, the branch's app role), re-granted at every login. Never `pg_read_all_data`: an
-  owner's view, row-security policy, type or function runs as the reader, and through
-  `pg_read_all_data` would read what only a superuser may (`pg_authid`'s verifiers,
-  `pg_subscription`'s connection strings, foreign servers' passwords) into the index; as a member
-  of the owners, the owner's code gains nothing by running as it. Its sessions' transactions are
-  read-only (`ALTER ROLE … SET default_transaction_read_only`, the connection's options, and every
-  sync transaction `READ ONLY`): with the owners' rights, that is what keeps it from writing, and
-  only a sync ever holds its login. Only the catalog's names resolve unqualified
-  (`search_path=pg_catalog,pg_temp` at connect and on the role), and every function and operator
-  the reader's own SQL names is `pg_catalog`'s (`OPERATOR(pg_catalog.…)`), so an owner's
-  `public.to_json(integer)` never stands in for Postgres' own; a linked query names its tables
+  `SqlAs::Owner`). It is a member of roll Postgres' fixed `roll_reader` role and of nothing else
+  (`INHERIT TRUE, SET FALSE` from 16; re-checked and re-granted at every login): `SELECT` on the
+  app schemas' tables, views and sequences and `USAGE` on those schemas, kept current by default
+  privileges (docs/permissions.md; rolld runs pg-control's `roles::READER_SQL` before every issue
+  and login, which makes the role if it's missing and grants it what the owners made since), so it
+  reads the app's tables under their row-security policies and nothing more. Never an owner's role: an owner may hold
+  `pg_read_all_data` itself (a roll secrets write link's role that came to own a table in a
+  migration), and owners write and signal. Never `pg_read_all_data`: an owner's view,
+  row-security policy, type or function runs as the reader, and a reader that could read what only
+  a superuser may (`pg_authid`'s verifiers, `pg_subscription`'s connection strings, foreign
+  servers' passwords) would hand it to them, into the index. A `roll_reader` that can
+  sign in, has an attribute or is a member by any path of a superuser or of a role that reads
+  everything, reads other sessions or signals them is refused, and nothing is changed. Its sessions'
+  transactions are read-only (`ALTER ROLE … SET default_transaction_read_only`, the connection's
+  options, and every sync transaction `READ ONLY`): with only `SELECT` it can't write the app's
+  tables, and read-only keeps a `SECURITY DEFINER` function anyone may call from writing for it.
+  Only the catalog's names resolve unqualified (`search_path=pg_catalog,pg_temp` at connect and on
+  the role), and every function and operator the reader's own SQL names is `pg_catalog`'s
+  (`OPERATOR(pg_catalog.…)`), so an owner's `public.to_json(integer)` never stands in for
+  Postgres' own; a linked query names its tables
   with their schema. It opens at most two sessions and is marked (`COMMENT ON ROLE …
   'roll:search-reader'`): a role of that name that isn't marked, has any attribute, or is a member
   by any path of a superuser, `pg_read_all_data`, `pg_write_all_data` or the server's file and

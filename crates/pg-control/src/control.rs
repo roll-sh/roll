@@ -834,8 +834,9 @@ impl Control {
 
     /// Run SQL on an endpoint (dashboard SQL editor, MCP). Wakes the compute if needed.
     ///
-    /// `read_only`: the SQL runs as a login role made for this one query, holding nothing but
-    /// `pg_read_all_data` (with `default_transaction_read_only` and a statement timeout), dropped
+    /// `read_only`: the SQL runs as a login role made for this one query, reading the app's
+    /// tables, views and sequences and nothing more
+    /// ([`SqlAs::ReadOnly`]; `default_transaction_read_only` and a statement timeout), dropped
     /// with anything it made when the query ends, even if the caller goes away. The SQL is one
     /// statement, in a read-only transaction roll opened and rolls back ([`read_only`]): Postgres
     /// itself refuses its writes, whatever the SQL does (`SET`, `COMMIT`, an owner's `SECURITY
@@ -976,6 +977,42 @@ impl Control {
         );
         let r = self.query(&ep.id, &sql, SqlAs::Internal).await?;
         Ok(r.iter().rev().find_map(|r| r.rows.first()?.first().cloned().flatten()).is_some_and(|v| v == "t"))
+    }
+
+    /// The 20 slowest statements by mean time that the database's own roles ran: its owners
+    /// ([`crate::roles::OWNERS_SQL`]: the app's role, `roll_owner`) and roll's query roles
+    /// (`read_only`'s and writers'). Read from `pg_stat_statements` as roll's own SQL, since its
+    /// text is shown only to the role that ran a statement or to `pg_read_all_stats`, which no
+    /// query role holds; never the superuser's or any other role's statements, and never one
+    /// that sets a password (`[not shown: …]`). The extension's own view, found through
+    /// `pg_extension` (its schema may be the app's, which can't replace an extension's member).
+    /// A conflict when the database hasn't made it (`POST …/extensions`).
+    pub async fn slow_queries(self: &Arc<Self>, endpoint_id: &str) -> Result<QueryResult> {
+        let ep = self.endpoint_or_404(endpoint_id)?;
+        let find = format!(
+            "{}SELECT x.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace x ON x.oid = e.extnamespace WHERE e.extname = 'pg_stat_statements'",
+            crate::roles::NO_TRIGGERS
+        );
+        let found = self.query(&ep.id, &find, SqlAs::Internal).await?;
+        let Some(schema) = found.iter().rev().find_map(|r| r.rows.first()?.first().cloned().flatten()) else {
+            return Err(ControlError::Conflict(
+                "pg_stat_statements isn't made in this database: make it once (POST /v1/endpoints/{id}/extensions {\"name\": \"pg_stat_statements\"}, the postgres_create_extension tool)".into(),
+            ));
+        };
+        let schema = format!("\"{}\"", schema.replace('"', "\"\""));
+        let sql = format!(
+            "{}SELECT CASE WHEN s.query ~* '\\mpassword\\M' THEN '[not shown: a statement that sets a password]' ELSE pg_catalog.left(s.query, 500) END AS query, \
+             s.calls, pg_catalog.round(s.mean_exec_time::numeric, 2) AS mean_ms, pg_catalog.round(s.total_exec_time::numeric, 2) AS total_ms, s.rows, \
+             pg_catalog.round((100.0 * s.shared_blks_hit / nullif(s.shared_blks_hit + s.shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
+             FROM {schema}.pg_stat_statements s JOIN pg_catalog.pg_roles u ON u.oid = s.userid \
+             WHERE s.dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AND s.query NOT LIKE '%pg_stat_statements%' \
+               AND (u.rolname LIKE 'roll\\_ro\\_%' OR u.rolname LIKE 'roll\\_wr\\_%' OR u.rolname IN ({})) \
+             ORDER BY s.mean_exec_time DESC LIMIT 20",
+            crate::roles::NO_TRIGGERS,
+            crate::roles::OWNERS_SQL
+        );
+        let mut out = self.query(&ep.id, &sql, SqlAs::Internal).await?;
+        Ok(out.pop().unwrap_or_default())
     }
 
     // ── decoy roles ──
@@ -1295,15 +1332,24 @@ fn decoy_name_ok(role: &str) -> bool {
 /// Who SQL on an endpoint runs as ([`Control::query`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlAs {
-    /// A role made for the query holding only `pg_read_all_data` and `pg_read_all_stats` (other
-    /// sessions' queries and `pg_stat_statements`' text, which slow-query and health tools read),
-    /// running one statement in a read-only transaction that's rolled back ([`read_only`]): Postgres
-    /// refuses its writes.
+    /// A role made for the query whose one membership is `roll_reader` ([`crate::roles::READER_SQL`]:
+    /// `USAGE` on the app's schemas, `SELECT` on what the database's owners own there), running
+    /// one statement in a read-only transaction that's rolled back ([`read_only`]): Postgres
+    /// refuses its writes. It holds no owner's rights, so row-level security filters what it
+    /// reads and it can't cancel or end the app's sessions, and no predefined role: no
+    /// `pg_read_all_data` (a subscription's `subconninfo`, user mappings' options, `pg_authid`'s
+    /// verifiers) and no `pg_read_all_stats` (other roles' statements). A function an owner wrote
+    /// that the SQL calls (by name, or one that shadows the catalog's by a closer argument type,
+    /// whatever the path) runs with these rights and no more. A read moves no owner and takes no
+    /// lock of the app's: a table the superuser still owns isn't readable until the next write
+    /// gives it to `roll_owner` (docs/permissions.md).
     ReadOnly,
     /// A role made for the query that is a member of the roles owning the app's objects (the
-    /// database's `roll_owner`, a branch's app role) and holds `pg_read_all_data` and
-    /// `pg_write_all_data`: rows and schema changes, never the superuser's powers (roles,
-    /// `COPY … PROGRAM`, the server's files). What it makes stays, owned by `roll_owner`. Without
+    /// database's `roll_owner`, which takes what the superuser owns there first, waiting a second
+    /// at most for each object's lock, and a branch's app role: `roles::OWNERS_SQL`) and of
+    /// nothing else, checked: never a predefined role, never more than an owner's rights. Rows
+    /// and schema changes, never the superuser's powers (roles, `COPY … PROGRAM`, the server's
+    /// files). What it makes stays, owned by `roll_owner`, and `roll_reader` reads it. Without
     /// `may_drop` it's a member of `roll_no_drop` too, and Postgres refuses its drops of tables,
     /// columns, schemas and the like (deleting rows is a write).
     Writer { may_drop: bool },
@@ -1564,54 +1610,94 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
     // text, and this one would be a live login for ten minutes.
     let verifier = crate::roles::scram_verifier(&pw);
     let until = chrono_like_in(600);
-    let role = match as_ {
-        SqlAs::ReadOnly => {
-            let role = format!("roll_ro_{}", crate::ids::random_string(16));
-            admin
-                .batch_execute(&format!(
-                    "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
-                     PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_read_all_stats; \
-                     ALTER ROLE {role} SET default_transaction_read_only = on; \
-                     ALTER ROLE {role} SET statement_timeout = '60s'; {}",
-                    crate::roles::FORGET_PASSWORDS
-                ))
-                .await
-                .map_err(|e| ControlError::Internal(anyhow::anyhow!("making the read-only role: {}", pg_error_text(&e))))?;
-            role
-        }
-        _ => {
-            // The database's owner role takes what the superuser owns (roles.rs), then the
-            // writer joins the roles that own the app's objects: their rights, never more.
-            let role = format!("roll_wr_{}", crate::ids::random_string(16));
-            let made = async {
-                admin.batch_execute(crate::roles::OWNER_SQL).await?;
-                let owners: Vec<String> = admin.query(crate::roles::OWNERS_SQL, &[]).await?.iter().map(|r| r.get(0)).collect();
-                let v16 = admin.query_one("SELECT current_setting('server_version_num')::int >= 160000", &[]).await?.get::<_, bool>(0);
-                let mut sql = format!(
-                    "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
-                     PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_write_all_data;"
-                );
-                for o in &owners {
-                    let quoted = format!("\"{}\"", o.replace('"', "\"\""));
-                    // On 16 and later it can't SET ROLE to them either: their rights, not their name.
-                    sql.push_str(&format!(" GRANT {quoted} TO {role}{};", if v16 { " WITH INHERIT TRUE, SET FALSE" } else { "" }));
-                }
-                if as_ == (SqlAs::Writer { may_drop: false }) {
-                    sql.push_str(&format!(" GRANT roll_no_drop TO {role};"));
-                }
-                // Its verifier, a login for ten minutes, isn't left in pg_stat_statements.
-                sql.push(' ');
-                sql.push_str(crate::roles::FORGET_PASSWORDS);
-                admin.batch_execute(&sql).await
-            };
-            if let Err(e) = made.await {
-                let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).await;
-                close(admin, admin_conn, Some(notices)).await;
-                return Err(ControlError::Internal(anyhow::anyhow!("making the writer role: {}", pg_error_text(&e))));
+    // Read-only SQL's role joins `roll_reader` alone ([`crate::roles::READER_SQL`]): `SELECT` on
+    // the app's tables, none of an owner's rights (row security filters it; it can't signal the
+    // app's sessions). A writer's joins the roles that own the app's objects, whose rights writes
+    // need ([`crate::roles::OWNERS_SQL`]), and nothing else. Neither ever holds a predefined role:
+    // `pg_read_all_data` reads every table, the catalogs' too (a subscription's `subconninfo`,
+    // user mappings' options, `pg_authid`'s verifiers), and `pg_read_all_stats` every session's
+    // statement. That's checked once the grants are made, whatever a role in between holds.
+    let ro = as_ == SqlAs::ReadOnly;
+    let role = format!("roll_{}_{}", if ro { "ro" } else { "wr" }, crate::ids::random_string(16));
+    let made = async {
+        if ro {
+            // Kept where roll sets a database up (a branch's role, a write); a database from
+            // before `roll_reader` gets it once, here. A read moves no owner and takes no lock.
+            let has = admin.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'roll_reader')", &[]).await?.get::<_, bool>(0);
+            if !has {
+                admin.batch_execute(crate::roles::READER_SQL).await?;
             }
-            role
+        } else {
+            admin.batch_execute(crate::roles::OWNER_SETUP_SQL).await?;
+            // An `ALTER … OWNER` waits on the app's open transactions, and the app's queries would
+            // queue behind it: a second for each lock, ten for all of them, then the write goes on
+            // without the moves (the next write tries again).
+            admin.batch_execute("SET lock_timeout = '1s'; SET statement_timeout = '10s'").await?;
+            let moved = admin.batch_execute(crate::roles::OWNER_MOVE_SQL).await;
+            admin.batch_execute("RESET lock_timeout; RESET statement_timeout").await?;
+            match moved {
+                Err(e) if matches!(e.code(), Some(c) if *c == tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE || *c == tokio_postgres::error::SqlState::QUERY_CANCELED) => {
+                    tracing::info!(error = %pg_error_text(&e), "a write went on without taking the superuser's objects");
+                }
+                moved => moved?,
+            }
+            admin.batch_execute(crate::roles::READER_SQL).await?;
         }
+        let v16 = admin.query_one("SELECT current_setting('server_version_num')::int >= 160000", &[]).await?.get::<_, bool>(0);
+        let mut sql = format!(
+            "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
+             PASSWORD '{verifier}' VALID UNTIL '{until}';"
+        );
+        // On 16 and later it can't SET ROLE to what it joins either: their rights, not their name.
+        let rights = if v16 { " WITH INHERIT TRUE, SET FALSE" } else { "" };
+        if ro {
+            sql.push_str(&format!(
+                " GRANT roll_reader TO {role}{rights}; ALTER ROLE {role} SET default_transaction_read_only = on; ALTER ROLE {role} SET statement_timeout = '60s';"
+            ));
+        } else {
+            let owners: Vec<String> = admin.query(crate::roles::OWNERS_SQL, &[]).await?.iter().map(|r| r.get(0)).collect();
+            for o in &owners {
+                let quoted = format!("\"{}\"", o.replace('"', "\"\""));
+                sql.push_str(&format!(" GRANT {quoted} TO {role}{rights};"));
+            }
+            // What it makes `roll_reader` reads, as what an owner makes.
+            for what in ["SELECT ON TABLES", "SELECT ON SEQUENCES", "USAGE ON SCHEMAS"] {
+                sql.push_str(&format!(" ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT {what} TO roll_reader;"));
+            }
+            if as_ == (SqlAs::Writer { may_drop: false }) {
+                sql.push_str(&format!(" GRANT roll_no_drop TO {role};"));
+            }
+        }
+        // Its verifier, a login for ten minutes, isn't left in pg_stat_statements.
+        sql.push(' ');
+        sql.push_str(crate::roles::FORGET_PASSWORDS);
+        admin.batch_execute(&sql).await?;
+        let beyond = if ro {
+            format!("SELECT r.rolname FROM pg_catalog.pg_roles r WHERE r.rolname NOT IN ('{role}', 'roll_reader') AND pg_catalog.pg_has_role('{role}', r.oid, 'USAGE')")
+        } else {
+            format!(
+                "SELECT r.rolname FROM pg_catalog.pg_roles r WHERE (r.rolsuper OR (r.rolname LIKE 'pg\\_%' AND r.rolname <> 'pg_database_owner')) \
+                 AND r.rolname <> '{role}' AND pg_catalog.pg_has_role('{role}', r.oid, 'USAGE')"
+            )
+        };
+        Ok(admin.query(&beyond, &[]).await?.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>())
     };
+    let refused = match made.await {
+        Ok(beyond) if beyond.is_empty() => None,
+        Ok(beyond) => Some(ControlError::Conflict(format!(
+            "roll won't run this SQL: its role would hold {} through the roles it joins, which is more than {}. A role that owns the app's objects is a member of it: revoke that",
+            beyond.join(", "),
+            if ro { "reading the app's tables" } else { "the database's owners hold" }
+        ))),
+        Err(e) => Some(ControlError::Internal(anyhow::anyhow!("making the {} role: {}", if ro { "read-only" } else { "writer" }, pg_error_text(&e)))),
+    };
+    if let Some(e) = refused {
+        // What it holds (a writer's default privileges) goes first, if it was made at all.
+        let _ = admin.batch_execute(&format!("DROP OWNED BY {role}")).await;
+        let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).await;
+        close(admin, admin_conn, Some(notices)).await;
+        return Err(e);
+    }
     let messages = match connect(conn(&role, &pw)).await {
         Ok((reader, reader_conn)) => {
             let m = if as_ == SqlAs::ReadOnly { read_only(&reader, sql, bound).await } else { simple(&reader, sql, bound).await };

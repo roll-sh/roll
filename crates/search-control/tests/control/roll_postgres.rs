@@ -13,8 +13,6 @@ const SUPERUSER: (&str, &str, &str) = ("roll", "pg-secret-7731", "shop");
 /// The database's owner role here, as a branch's app role is in roll Postgres: no superuser, it
 /// owns the app's schema, tables and functions.
 const OWNER: &str = "shop_owner";
-/// Who owns the database's objects (rolld passes pg-control's `roles::OWNERS_SQL`).
-const OWNERS: &str = "SELECT 'shop_owner'::name AS rolname";
 
 #[derive(Default)]
 struct Fake {
@@ -58,7 +56,7 @@ impl Databases for Fake {
         self.issued.lock().unwrap().push(role.to_string());
         if let Some(addr) = &self.pg {
             // rolld's own SQL for it, as the superuser.
-            superuser(addr).await.batch_execute(&search_control::roll_postgres::reader_sql(role, OWNERS, None)).await.map_err(|e| e.to_string())?;
+            superuser(addr).await.batch_execute(&format!("{}{}", pg_control::roles::READER_SQL, search_control::roll_postgres::reader_sql(role, None))).await.map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -66,7 +64,7 @@ impl Databases for Fake {
         let addr = self.pg.clone().ok_or("no Postgres here")?;
         let password = format!("pw{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         let until = (chrono::Utc::now() + chrono::Duration::seconds(120)).to_rfc3339();
-        superuser(&addr).await.batch_execute(&search_control::roll_postgres::reader_sql(role, OWNERS, Some((&password, &until)))).await.map_err(|e| e.to_string())?;
+        superuser(&addr).await.batch_execute(&format!("{}{}", pg_control::roles::READER_SQL, search_control::roll_postgres::reader_sql(role, Some((&password, &until))))).await.map_err(|e| e.to_string())?;
         *self.last.lock().unwrap() = Some((role.to_string(), password.clone()));
         Ok(Login { host: "127.0.0.1".into(), addr: addr.parse().unwrap(), user: role.into(), password, database: SUPERUSER.2.into(), options: String::new(), tls: false })
     }
@@ -188,9 +186,10 @@ async fn eventually(what: &str, mut ok: impl AsyncFnMut() -> bool) {
 
 /// A table is copied whole by the first sync, and its login ends with it; an incremental sync
 /// picks up a changed row, a new one and one committed late by `updated_at`; a full sync deletes
-/// rows gone since; the reader reads what the database's owner can and never writes; the owner's
-/// code (a `public.to_json(integer)`, a view over a function reading `pg_subscription` and
-/// `pg_authid`) gets nothing past what the owner may read; NULL keys, keys of several columns and
+/// rows gone since; the reader is `roll_reader`'s alone (never an owner's, even one holding
+/// `pg_read_all_data`) and never writes; the owner's code (a `public.to_json(integer)`, a view
+/// over a function reading `pg_subscription` and `pg_authid`) gets nothing past what the app's
+/// tables hold; NULL keys, keys of several columns and
 /// columns named as roll's fields are handled; an existing id, and an unlink of a connector whose
 /// configuration names another database, are refused; pausing, resuming and deleting work, and
 /// deleting drops the role; a maker who loses reveal on the database stops the next sync.
@@ -205,7 +204,8 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     let su = superuser(&addr).await;
     let schema = format!("rp{}", std::process::id());
     // The app's objects are its owner role's, as in roll Postgres; the owner may make functions in
-    // `public` too.
+    // `public` too. `roll_reader` is roll Postgres' own (`pg_control::roles::READER_SQL`, which the
+    // fake runs first at every issue and login, as rolld does).
     su.batch_execute(&format!(
         "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{OWNER}') THEN CREATE ROLE {OWNER} NOLOGIN; END IF; END $$; \
          GRANT CREATE ON SCHEMA public TO {OWNER}; \
@@ -248,26 +248,45 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     eventually("the sync's login ended", async || connect_as(&addr, &role, &password).await.is_err()).await;
     assert!(*f.closed.lock().unwrap() >= 2, "a login wasn't ended");
 
-    // The reader, signed in: its sessions are read-only, which alone keeps it from the owner's
-    // writes (it has the owner's rights); and it reads only what the owner can.
+    // An owner of the app's objects may hold `pg_read_all_data` itself (a roll secrets write link's
+    // role that came to own a table in a migration): the reader is never an owner's member, so it
+    // gains nothing from it.
+    su.batch_execute(&format!(
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rp_link_rw') THEN CREATE ROLE rp_link_rw NOLOGIN; END IF; END $$; \
+         GRANT pg_read_all_data TO rp_link_rw; GRANT USAGE, CREATE ON SCHEMA {schema} TO rp_link_rw; \
+         SET ROLE rp_link_rw; CREATE TABLE {schema}.migrated (id int PRIMARY KEY); RESET ROLE; \
+         CREATE FUNCTION {schema}.scribble() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ INSERT INTO {schema}.products (id, name, price) VALUES (77, 'x', 1) RETURNING 1 $$;"
+    ))
+    .await
+    .unwrap();
+    // The reader, signed in: a member of roll_reader and of nothing else, so it reads the app's
+    // tables and never what only a superuser may; it can't write them, and its sessions are
+    // read-only, which alone keeps a `SECURITY DEFINER` function anyone may call from writing.
     let login = f.login("prj_shop", "main", &role).await.unwrap();
     let reader = connect_as(&addr, &role, &login.password).await.unwrap();
     assert_eq!(reader.query_one("SHOW default_transaction_read_only", &[]).await.unwrap().get::<_, String>(0), "on");
     assert_eq!(reader.query_one("SHOW search_path", &[]).await.unwrap().get::<_, String>(0), "pg_catalog, pg_temp");
-    let err = reader.batch_execute(&format!("INSERT INTO {schema}.products (id, name, price) VALUES (9, 'x', 1)")).await.unwrap_err();
-    assert!(err.as_db_error().is_some_and(|d| d.message().contains("read-only")), "{err:?}");
+    let member = |r: &str| format!("SELECT pg_catalog.pg_has_role(current_user, '{r}', 'MEMBER')");
+    for (r, is) in [("roll_reader", true), (OWNER, false), ("rp_link_rw", false), ("pg_read_all_data", false)] {
+        assert_eq!(reader.query_one(&member(r), &[]).await.unwrap().get::<_, bool>(0), is, "member of {r}");
+    }
     assert_eq!(reader.query_one(&format!("SELECT count(*) FROM {schema}.products"), &[]).await.unwrap().get::<_, i64>(0), 3);
+    let err = reader.batch_execute(&format!("INSERT INTO {schema}.products (id, name, price) VALUES (9, 'x', 1)")).await.unwrap_err();
+    assert!(err.as_db_error().is_some_and(|d| d.message().contains("read-only") || d.message().contains("permission denied")), "{err:?}");
+    let err = reader.batch_execute(&format!("SELECT {schema}.scribble()")).await.unwrap_err();
+    assert!(err.as_db_error().is_some_and(|d| d.message().contains("read-only")), "default_transaction_read_only kept nothing from writing: {err:?}");
     for secret in ["SELECT rolpassword FROM pg_catalog.pg_authid LIMIT 1", "SELECT subconninfo FROM pg_catalog.pg_subscription LIMIT 1"] {
         assert!(reader.query(secret, &[]).await.is_err(), "the reader read {secret}");
     }
     drop(reader);
+    assert_eq!(su.query_one(&format!("SELECT count(*) FROM {schema}.products"), &[]).await.unwrap().get::<_, i64>(0), 3);
     f.close("prj_shop", "main", &role).await.unwrap();
     assert!(connect_as(&addr, &role, &login.password).await.is_err(), "a closed login signs in");
 
     // A role of a connector's kind of name that isn't a reader roll made: never taken over.
     let other = "roll_srch_ffffffffffffffff";
     su.batch_execute(&format!("DROP ROLE IF EXISTS {other}; CREATE ROLE {other} LOGIN PASSWORD 'mine' CREATEDB")).await.unwrap();
-    for sql in [search_control::roll_postgres::reader_sql(other, OWNERS, None), search_control::roll_postgres::close_reader_sql(other), search_control::roll_postgres::drop_reader_sql(other)] {
+    for sql in [search_control::roll_postgres::reader_sql(other, None), search_control::roll_postgres::close_reader_sql(other), search_control::roll_postgres::drop_reader_sql(other)] {
         let err = su.batch_execute(&sql).await.unwrap_err();
         assert!(format!("{err:?}").contains("not a reader"), "{err:?}");
     }
@@ -276,7 +295,7 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     // A failed login statement: Postgres' CONTEXT quotes it, verifier and all; its message (all
     // pg-control keeps, `code: message`) doesn't.
     let verifier = "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy";
-    let err = su.batch_execute(&search_control::roll_postgres::reader_sql(&role, OWNERS, Some((verifier, "not a time")))).await.unwrap_err();
+    let err = su.batch_execute(&search_control::roll_postgres::reader_sql(&role, Some((verifier, "not a time")))).await.unwrap_err();
     let db = err.as_db_error().unwrap();
     assert!(db.where_().is_some_and(|w| w.contains(verifier)), "the CONTEXT line no longer quotes the statement: {:?}", db.where_());
     assert!(!format!("{}: {}", db.code().code(), db.message()).contains(verifier), "{}", db.message());
@@ -312,7 +331,6 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
 
     // A linked query calling a function that writes (the superuser's, SECURITY DEFINER): the sync's
     // transaction is read-only, so it fails and writes nothing.
-    su.batch_execute(&format!("CREATE FUNCTION {schema}.scribble() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ INSERT INTO {schema}.products (id, name, price) VALUES (77, 'x', 1) RETURNING 1 $$")).await.unwrap();
     let (code, v) = link(json!({ "project": "shop", "query": format!("SELECT id, {schema}.scribble() AS s FROM {schema}.products"), "key_column": "id", "index_name": "content-scribble", "id": "scribble" })).await;
     assert_eq!(code, 201, "{v}");
     let j = e.pg_job_done(&id, "scribble").await;
@@ -442,5 +460,5 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     for cid in ["by-token", "ints", "pairs"] {
         e.call(reqwest::Method::DELETE, &format!("{path}/{cid}"), None).await;
     }
-    su.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP FUNCTION public.to_json(integer); DROP FUNCTION public.leak(); DROP FUNCTION public.leak_verifiers(); REVOKE CREATE ON SCHEMA public FROM {OWNER}")).await.unwrap();
+    su.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP FUNCTION public.to_json(integer); DROP FUNCTION public.leak(); DROP FUNCTION public.leak_verifiers(); REVOKE CREATE ON SCHEMA public FROM {OWNER}; DROP ROLE rp_link_rw")).await.unwrap();
 }

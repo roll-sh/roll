@@ -547,7 +547,7 @@ first, so they can't hide what runs, and anything that makes or changes credenti
 (`CREATE ROLE`, `GRANT`, `SUPERUSER`, …) is `admin`. The routes are:
 
 - Postgres SQL: `{"read_only": true}` is `read`, and the SQL runs as a role made for that one query
-  that holds only `pg_read_all_data`, in a transaction Postgres keeps read-only (on a branch's
+  that reads the app's tables and nothing more (`roll_reader`, below), in a transaction Postgres keeps read-only (on a branch's
   primary; a read replica refuses read-only SQL). The SQL is one statement a call: roll opens
   `BEGIN TRANSACTION READ ONLY` and takes its snapshot first, so `SET TRANSACTION READ WRITE` or
   `BEGIN READ WRITE` can no longer switch it to read-write. Postgres parses the SQL through the
@@ -558,13 +558,63 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   writes are refused. roll doesn't parse the SQL itself. Anything else is `write`, and a grant
   that may not `admin` the endpoint runs it as a role made for that one query too: a member of the
   roles that own the database's objects (its `roll_owner`, which takes what the project's superuser
-  owns there, and a branch's app role) holding `pg_read_all_data` and `pg_write_all_data`. It
+  owns there, and a branch's app role), and nothing else (below). It
   changes rows and schemas, tables the superuser made included, and what it makes stays
   (`roll_owner`'s); it can't make roles, run programs (`COPY … PROGRAM`) or read the server's
   files, however the SQL is written (dynamic SQL in a `DO` block too). The operator's SQL, and a
   grant's that may `admin` the endpoint (the gate's `roll_auth::Capable`, from the row's
   `capable(Admin)`), runs as the superuser on a self-hosted rolld. On a read replica, write SQL from
   such a grant is refused: send it `read_only`.
+  - **Read-only SQL reads the app's tables, write SQL as the database's owners, never more**
+    (decided 2026-12-18; until then both roles held `pg_read_all_data`, and the reader
+    `pg_read_all_stats`). `pg_read_all_data` reads every table, the catalogs too, so a `read`
+    grant read credentials it was never given: a subscription's `pg_subscription.subconninfo`
+    (the upstream's password), user mappings' options in `pg_user_mapping` (a foreign server's
+    password) and `pg_authid`'s verifiers, the superuser's included: a reveal without `reveal`.
+    `pg_read_all_stats` reads every session's statement in flight (`pg_stat_activity`, the
+    operator's literals included) and every role's in `pg_stat_statements`. Taking catalog
+    columns back from `pg_read_all_data` isn't possible: Postgres gives its members `SELECT` on
+    every table whatever a column's grants say, and a list of catalogs to keep from it would miss
+    the next one. So:
+    - **The read-only role** joins `roll_reader` and nothing else (`roles::READER_SQL`):
+      `USAGE` on the app's schemas and `SELECT` on the tables, views and sequences the database's
+      owners own there, no owner's rights and no predefined role. Each owner's default privileges
+      grant `roll_reader` what it makes from then on, and what's there is granted once, where roll
+      already sets a database up: a branch's role (`roles::ROLE_SQL`), every write, and a read on
+      a database that has no `roll_reader` yet. A read changes no owner and takes no lock of the
+      app's. Row-level security filters it as it filters any role that isn't the table's owner
+      (an owner, and a writer through it, reads every row unless the table forces it). It can't
+      cancel or end the app's sessions. A function the database's owner wrote that read-only SQL
+      reaches (by name, through a view, or one shadowing the catalog's by a closer argument
+      type, as `public.to_json(integer)` wins over `pg_catalog.to_json(anyelement)` whatever the
+      `search_path`) runs with these rights, so the session keeps the database's `search_path`
+      (the app's unqualified names resolve). What it doesn't read: a table the superuser still
+      owns (made through the superuser's own connection string, until the next write gives it to
+      `roll_owner` and grants it), one a role outside the owners owns, and other sessions'
+      statements (`postgres_activity` shows them `<insufficient privilege>`; the operator's SQL
+      console still sees them).
+    - **The writer** joins the roles that own the app's objects (`roles::OWNERS_SQL`), on 16 and
+      later their rights and not their name (`SET FALSE`). `OWNERS_SQL` skips a superuser, a role
+      that may make roles, databases or replication connections or bypass row security, and a
+      member (by any path) of a superuser or of any predefined role but `pg_database_owner`: a
+      roll secrets Postgres link's role holds `pg_read_all_data`, and once it ran a migration it
+      owns tables. After the grants, roll checks the role holds no predefined role but
+      `pg_database_owner` and refuses the SQL (409) if it does; it checks the reader holds nothing
+      but `roll_reader`. Before a write, roll's own SQL gives `roll_owner` what the superuser owns
+      in the app's schemas (`roles::OWNER_MOVE_SQL`), each `ALTER … OWNER` waiting a second at most
+      for the app's locks and ten seconds for all of them: past that the write goes on without
+      the moves, so the app's queries never queue behind them.
+    - **`postgres_slow_queries`** is `GET /v1/endpoints/{id}/slow-queries` (`read`): roll's own
+      SQL reads `pg_stat_statements` (the extension's own view) for the statements the
+      database's own roles ran (its owners and roll's query roles), with their text, since a
+      role without `pg_read_all_stats` sees only its own; never the superuser's or another
+      role's, and never one that sets a password.
+
+    `crates/pg-control/tests/e2e.rs` (`read_only_and_write_sql_read_no_credentials`) checks it:
+    a subscription's and a user mapping's passwords, `pg_authid`'s verifiers and another role's
+    statement in `pg_stat_activity`, directly, through an owner's shadowing function and through
+    an owner that holds `pg_read_all_data`; no predefined role in either query role; a read that
+    can't end the app's session, isn't held up by its lock, and is filtered by row-level security.
   - **A grant that may only read is told how to read** (decided 2026-12-05, gap review 8): SQL sent
     without `read_only` from a grant that may `read` the endpoint but not `write` it is refused
     with what would pass instead: the message names `roll db sql --read-only`, the

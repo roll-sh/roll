@@ -66,8 +66,8 @@ pub trait Databases: Send + Sync {
     /// Whether `maker` (`operator`, `usr_…`, `operator-token:<grant>`) may reveal project
     /// `project` (its id) now.
     async fn reaches(&self, maker: &str, project: &str) -> bool;
-    /// Makes `role` on the branch, again if it's there ([`reader_sql`]: what the database's owners
-    /// can read, read-only), unable to sign in.
+    /// Makes `role` on the branch, again if it's there ([`reader_sql`]: a member of
+    /// [`READER_GROUP`] only, read-only), unable to sign in.
     async fn issue(&self, project: &str, branch: &str, role: &str) -> std::result::Result<(), String>;
     /// A login of `role` for one sync: a new random password that can start a session for a
     /// couple of minutes (only the handshake checks it), ended by [`Self::close`] as the sync ends.
@@ -277,10 +277,17 @@ pub fn valid_role(role: &str) -> bool {
 /// word.
 pub const READER_MARK: &str = "roll:search-reader";
 
-/// The roles a reader's owners may never be members of (by any path), nor the reader itself: a
-/// superuser's powers, the server's files and programs, and every row of every table (an owner's
-/// code would read through the reader what the owner can't).
-const FORBIDDEN: &str = "'pg_read_all_data', 'pg_write_all_data', 'pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'";
+/// The role a connector's reader is a member of, and of nothing else: roll Postgres' fixed reader
+/// role (pg-control `roles::READER_SQL`, docs/permissions.md), which holds `SELECT` on the app
+/// schemas' tables, views and sequences and `USAGE` on those schemas, kept current by the owners'
+/// default privileges, and is a member of no owner and of no predefined role.
+pub const READER_GROUP: &str = "roll_reader";
+
+/// What neither a reader nor [`READER_GROUP`] may ever be a member of, by any path: a superuser's
+/// powers, the server's files and programs, every row of every table (`pg_authid`'s verifiers,
+/// `pg_subscription`'s connection strings among them), other sessions' statements, and signalling
+/// other sessions.
+const FORBIDDEN: &str = "'pg_read_all_data', 'pg_write_all_data', 'pg_read_all_stats', 'pg_monitor', 'pg_signal_backend', 'pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'";
 
 /// Raises unless the role in `r` is a reader roll made: marked, with no attribute, and a member
 /// (by any path) of no superuser and none of [`FORBIDDEN`].
@@ -298,29 +305,37 @@ fn reader_check() -> String {
 /// SQL on the branch (rolld: pg-control's `SqlAs::Internal`, catalog names only, no trigger of the
 /// owner's fires).
 ///
-/// It reads what the database's owners can, and no more: it's a member (their rights, never
-/// their name: `INHERIT TRUE, SET FALSE` from 16) of exactly the roles `owners` (a query answering
-/// `rolname`, rolld's pg-control `roles::OWNERS_SQL`, as its writer role is) names now, skipping
-/// any that is a superuser, has an attribute, or is a member of one of [`FORBIDDEN`]. Never
-/// `pg_read_all_data`: an owner's view, policy, type or function runs as the reader, and would
-/// read through it what only a superuser may (`pg_authid`, `pg_subscription`'s connection
-/// strings). Owners' code gains nothing by running as it.
+/// It is a member of [`READER_GROUP`] (its rights, never its name: `INHERIT TRUE, SET FALSE` from
+/// 16) and of nothing else, re-checked and re-granted at every login: it reads the app's tables,
+/// views and sequences, under their row-security policies, and nothing more. Never an owner role
+/// (an owner may hold `pg_read_all_data` itself, as a roll secrets write link's role that came to
+/// own a table does, and it writes and signals), and never `pg_read_all_data`: an owner's view,
+/// policy, type or function runs as the reader, so a reader that could read what only a superuser
+/// may would hand it to them. [`READER_GROUP`] is roll Postgres' (rolld runs its
+/// `roles::READER_SQL` first, which makes it and grants what's missing); one that holds any of
+/// [`FORBIDDEN`] or an attribute is refused, nothing changed.
 ///
 /// Its sessions' transactions are read-only (`default_transaction_read_only`, which a sync's own
-/// transactions are too), only the catalog's names resolve unqualified, it opens at most two
-/// sessions, and it is marked [`READER_MARK`]. With `login` (a SCRAM verifier, and when it stops
-/// working) it may sign in until then; without, it can't. A role of that name that isn't such a
-/// reader is refused, never changed. Plain Postgres (14 and later): nothing of an engine's own.
-pub fn reader_sql(role: &str, owners: &str, login: Option<(&str, &str)>) -> String {
-    debug_assert!(valid_role(role) && !owners.contains("$roll_owners$"));
+/// transactions are too; with only `SELECT` it can't write anyway, but a `SECURITY DEFINER`
+/// function anyone may call could), only the catalog's names resolve unqualified, it opens at most
+/// two sessions, and it is marked [`READER_MARK`]. With `login` (a SCRAM verifier, and when it
+/// stops working) it may sign in until then; without, it can't. A role of that name that isn't such
+/// a reader is refused, never changed. Plain Postgres (14 and later): nothing of an engine's own.
+pub fn reader_sql(role: &str, login: Option<(&str, &str)>) -> String {
+    debug_assert!(valid_role(role));
     let check = reader_check();
     let login = match login {
         Some((verifier, until)) => format!("EXECUTE pg_catalog.format('ALTER ROLE {role} LOGIN PASSWORD %L VALID UNTIL %L', '{}', '{}');", verifier.replace('\'', "''"), until.replace('\'', "''")),
         None => format!("EXECUTE 'ALTER ROLE {role} NOLOGIN PASSWORD NULL';"),
     };
     format!(
-        "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; o record; \
+        "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; g pg_catalog.pg_roles%ROWTYPE; o record; \
            v16 boolean := pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000; BEGIN \
+           SELECT * INTO g FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) '{READER_GROUP}'; \
+           IF g.rolsuper OR g.rolcreaterole OR g.rolcreatedb OR g.rolreplication OR g.rolbypassrls OR g.rolcanlogin \
+              OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles s WHERE (s.rolsuper OR s.rolname IN ({FORBIDDEN})) AND s.oid <> g.oid AND pg_catalog.pg_has_role(g.oid, s.oid, 'MEMBER')) THEN \
+             RAISE EXCEPTION '{READER_GROUP} reads more than the app''s tables: a connector won''t sign in through it' USING ERRCODE = 'insufficient_privilege'; \
+           END IF; \
            SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) '{role}'; \
            IF NOT FOUND THEN \
              EXECUTE 'CREATE ROLE {role} NOLOGIN CONNECTION LIMIT 2'; \
@@ -331,16 +346,11 @@ pub fn reader_sql(role: &str, owners: &str, login: Option<(&str, &str)>) -> Stri
            EXECUTE 'ALTER ROLE {role} INHERIT CONNECTION LIMIT 2'; \
            EXECUTE 'ALTER ROLE {role} SET default_transaction_read_only = on'; \
            EXECUTE 'ALTER ROLE {role} SET search_path = pg_catalog, pg_temp'; \
-           FOR o IN SELECT g.rolname FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles g ON g.oid OPERATOR(pg_catalog.=) m.roleid WHERE m.member OPERATOR(pg_catalog.=) r.oid LOOP \
+           FOR o IN SELECT x.rolname FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles x ON x.oid OPERATOR(pg_catalog.=) m.roleid WHERE m.member OPERATOR(pg_catalog.=) r.oid AND m.roleid OPERATOR(pg_catalog.<>) g.oid LOOP \
              EXECUTE pg_catalog.format('REVOKE %I FROM {role}', o.rolname); \
            END LOOP; \
-           FOR o IN EXECUTE $roll_owners$ {owners} $roll_owners$ LOOP \
-             CONTINUE WHEN o.rolname::pg_catalog.text LIKE 'pg\\_%' OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles x WHERE x.rolname OPERATOR(pg_catalog.=) o.rolname \
-               AND (x.rolsuper OR x.rolcreaterole OR x.rolcreatedb OR x.rolreplication OR x.rolbypassrls \
-                    OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles s WHERE (s.rolsuper OR s.rolname IN ({FORBIDDEN})) AND s.oid <> x.oid AND pg_catalog.pg_has_role(x.oid, s.oid, 'MEMBER')))); \
-             IF v16 THEN EXECUTE pg_catalog.format('GRANT %I TO {role} WITH INHERIT TRUE, SET FALSE', o.rolname); \
-             ELSE EXECUTE pg_catalog.format('GRANT %I TO {role}', o.rolname); END IF; \
-           END LOOP; \
+           IF v16 THEN EXECUTE 'GRANT {READER_GROUP} TO {role} WITH INHERIT TRUE, SET FALSE'; \
+           ELSE EXECUTE 'GRANT {READER_GROUP} TO {role}'; END IF; \
            {login} \
          END $roll_reader$;"
     )
