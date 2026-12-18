@@ -1709,8 +1709,8 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
 
 /// Postgres for a project's members, through the real gate and real computes (Docker: `pnpm
 /// test:pg` runs it): a database made in the project answers its admin no superuser login, a
-/// branch's answer neither; a viewer's and a developer's SQL that writes is refused; an admin's
-/// SQL isn't the superuser's.
+/// branch's answer neither; a viewer's and a developer's read-only SQL is held (members' read-only
+/// SQL waits on its fix), and their other SQL is refused; an admin's SQL isn't the superuser's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Docker"]
 async fn a_member_reaches_the_projects_postgres_as_their_role_allows() {
@@ -1771,8 +1771,10 @@ async fn a_member_reaches_the_projects_postgres_as_their_role_allows() {
     let id = db["id"].as_str().unwrap().to_string();
     let ep = db["branches"][0]["endpoint"]["id"].as_str().unwrap_or_else(|| panic!("{db}")).to_string();
     let sql = |who: usize, sql: &str, read_only: bool| does(who, M::POST, format!("/v1/endpoints/{ep}/query"), Some(serde_json::json!({ "sql": sql, "read_only": read_only })), None);
-    // A viewer's and a developer's SQL that writes is refused.
+    // A viewer's and a developer's read-only SQL is held for now; anything else is refused.
     for who in [cy, bob] {
+        let (s, v) = sql(who, "SELECT 1", true).await;
+        assert_eq!(s, 403, "{v}");
         assert_eq!(sql(who, "CREATE TABLE t (id int)", false).await.0, 403);
     }
     // An admin's SQL runs as the branch's own role, never the superuser.
