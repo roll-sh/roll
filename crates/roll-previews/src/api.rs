@@ -2469,6 +2469,15 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
         }
         let s = current.patched(&patch)?;
         let s = e.store.put_settings(&project, &s)?;
+        // What its previews read of roll secrets changed (a base moved, production allowed or
+        // not, an approver's "Turn off" among them): said in each one's activity, with who.
+        if s.secrets != current.secrets {
+            let (was, now) = (&current.secrets, &s.secrets);
+            let said = format!("secrets: base {} → {}, allow_production {} → {}, saved by {by}", was.base, now.base, was.allow_production, now.allow_production);
+            for r in e.store.rows(Some(&project))?.into_iter().filter(|r| r.desired == crate::Desired::Active) {
+                e.store.log(&r.id, &said)?;
+            }
+        }
         e.store.set_env_refs(&project, &crate::settings::references(&s), &by)?;
         // Whom its previews' placeholders are made by: a person or their token, never the operator.
         e.store.set_rules_maker(&project, Some(by.as_str()).filter(|b| *b != "operator"))?;

@@ -318,14 +318,20 @@ impl Secrets {
         }
         let rules: Vec<&str> = asked.iter().chain(kept).map(|r| r.rule.as_str()).collect();
         let now = self.db.now_ms()?;
+        let mac = self.keys()?;
         self.db.write(|c| {
-            let recorded: Vec<String> = c.query("SELECT DISTINCT rule FROM preview_reads WHERE project_id = ?", [project], |r| r.get(0))?;
-            for rule in recorded.iter().filter(|rule| !rules.contains(&rule.as_str())) {
+            // Each rule dropped is audited in the environment it read, naming who saved the rules
+            // (an approver's "Turn off" among them), and each one recorded too.
+            let recorded: Vec<(String, String)> =
+                c.query("SELECT p.rule, e.slug FROM preview_reads p JOIN environments e ON e.id = p.env_id WHERE p.project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (rule, env) in recorded.iter().filter(|(rule, _)| !rules.contains(&rule.as_str()) || used.iter().any(|(r, _)| r.rule == *rule)) {
                 c.execute("DELETE FROM preview_reads WHERE project_id = ? AND rule = ?", [project, rule.as_str()])?;
                 c.execute("DELETE FROM lasting_approvals WHERE registration = 'preview' AND project_id = ? AND registration_id = ?", [project, rule.as_str()])?;
+                if !used.iter().any(|(r, _)| r.rule == *rule) {
+                    crate::audit::record(c, mac, project, caller, "preview_rule.drop", Some(env), None, &[], &format!("the project's trusted previews no longer read {env} by roll previews' rule {rule}"), now)?;
+                }
             }
             for (r, lasted) in &used {
-                c.execute("DELETE FROM preview_reads WHERE project_id = ? AND rule = ?", [project, r.rule.as_str()])?;
                 lasted.record(c, project, "preview", &r.rule, None, now)?;
                 // Only where the environment asks: nowhere else is it waited on.
                 let env: Option<String> = c.query_row(GATED_ENV, [project, r.environment.as_str()], |x| x.get(0)).optional()?;
@@ -335,11 +341,19 @@ impl Secrets {
                         "INSERT INTO preview_reads (project_id, rule, env_id, lasting, digest, made_by, made_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                         params![project, r.rule, env, crate::json(&l), l.digest(project), by, now],
                     )?;
+                    crate::audit::record(c, mac, project, caller, "preview_rule.record", Some(&r.environment), Some(&r.path), r.key.as_slice(), &l.what(), now)?;
                 }
             }
             Ok::<_, Error>(())
         })?;
         Ok(waiting)
+    }
+
+    /// Whether `env` of `project` asks for approved reveals (docs/secrets.md, "Approved reveals"):
+    /// roll previews refuses a preview's own variable naming its keys, since only the project's
+    /// rules hold a lasting approval. Never cached.
+    pub fn asks_for_approved_reveals(&self, project: &str, env: &str) -> Result<bool> {
+        Ok(self.db.read(|c| c.query_row(GATED_ENV, [project, env], |x| x.get::<_, String>(0)).optional())?.is_some())
     }
 
     /// Why each of `reads` (a project's trusted previews' rules as saved) may not read its

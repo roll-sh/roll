@@ -2747,6 +2747,9 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
         fn unheld(&self, _: &str, _: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
             Ok(Vec::new())
         }
+        fn asks_approval(&self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
     }
     let e = env(json!({ "enabled": true }));
     let reveal = Arc::new(StagingOnly::default());
@@ -2875,6 +2878,9 @@ async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_appr
         fn unheld(&self, _: &str, reads: &[Reads]) -> Result<Vec<String>, String> {
             Ok(reads.iter().filter(|r| r.env == "production" && !self.held.lock().contains(&r.rule)).map(|r| format!("{}: production asks for approved reveals", r.rule)).collect())
         }
+        fn asks_approval(&self, _: &str, env: &str) -> Result<bool, String> {
+            Ok(env == "production")
+        }
     }
     let e = env(json!({ "enabled": true }));
     let reveal = Arc::new(Gated::default());
@@ -2903,8 +2909,11 @@ async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_appr
     let said = |p: &str| e.engine.store.activity(p).unwrap().into_iter().filter(|a| a.message.contains("secrets.base: production asks for approved reveals")).count();
     assert_eq!(said(&p.id), 1, "said once");
 
-    // Turning it on asks for the approval, and the refusal says what to ask for.
+    // Turning it on asks for the approval, and the refusal says what to ask for. Turning it off
+    // (an approver's "Turn off" moves a production base back) is said, with who.
     assert_eq!(put(json!({ "secrets": { "base": "development", "allow_production": false } })).await.0, 200);
+    let moved = e.engine.store.activity(&p.id).unwrap().into_iter().any(|a| a.message == "secrets: base production → development, allow_production true → false, saved by operator");
+    assert!(moved, "{:?}", e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect::<Vec<_>>());
     let (status, body) = put(json!({ "secrets": { "base": "production", "allow_production": true } })).await;
     assert_eq!((status, body["code"].as_str(), body["lasting"]["name"].as_str()), (403, Some("lasting_approval_required"), Some("secrets.base")), "{body}");
     reveal.approved.store(true, Ordering::SeqCst);
@@ -2914,6 +2923,27 @@ async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_appr
     e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
     e.engine.pass().await.unwrap();
     assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(true), "approved: trusted");
+
+    // A preview's own variable never names such an environment's keys (only the rules hold a
+    // lasting approval), and one stored before resolves its preview as untrusted, said once.
+    let operator = roll_previews::ports::Asker { operator: true, user: None, grant: None, mcp: false };
+    let own = std::collections::BTreeMap::from([("OWN".to_string(), Some("roll://production/KEY".to_string()))]);
+    let refused = e.engine.set_vars_as(&p.id, own, &operator).await.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("production asks for approved reveals") && refused.contains("rules"), "{refused}");
+    e.engine
+        .store
+        .update_vars(&p.id, |v| {
+            v.insert("OWN".into(), "roll://production/KEY".into());
+            Ok(())
+        })
+        .unwrap();
+    for _ in 0..2 {
+        e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
+        e.engine.pass().await.unwrap();
+    }
+    assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(false), "its own variable names production: untrusted");
+    let own_said = e.engine.store.activity(&p.id).unwrap().into_iter().filter(|a| a.message.contains("its own variable OWN names production's keys")).count();
+    assert_eq!(own_said, 1, "said once");
 }
 
 /// The page a change is about, said by someone who can push (`@roll preview open /checkout`, as

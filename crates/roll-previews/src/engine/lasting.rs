@@ -40,8 +40,22 @@ impl Engine {
         let unheld = match self.reveal.get().cloned() {
             Some(reveal) => {
                 let reads = trusted_reads(s, |reference| reveal.place(reference).ok());
-                let project = r.project_id.clone();
-                tokio::task::spawn_blocking(move || reveal.unheld(&project, &reads)).await?.map_err(|e| anyhow::anyhow!("reading the rules' lasting approvals in roll secrets: {e}"))?
+                // Its own variables' references (`set_vars_as` refuses one into an environment
+                // that asks; one stored before, or before the environment asked, is here).
+                let own: Vec<(String, String)> = self.store.vars(&r.id)?.into_iter().filter(|(_, v)| crate::settings::is_reference(v)).collect();
+                let (project, base) = (r.project_id.clone(), s.secrets.base.clone());
+                tokio::task::spawn_blocking(move || {
+                    let mut why = reveal.unheld(&project, &reads)?;
+                    for (k, v) in own {
+                        let Ok((env, _)) = reveal.place(&v) else { continue };
+                        if env != base && reveal.asks_approval(&project, &env)? {
+                            why.push(format!("its own variable {k} names {env}'s keys, and {env} asks for approved reveals: put it in the project's rules instead"));
+                        }
+                    }
+                    Ok::<_, String>(why)
+                })
+                .await?
+                .map_err(|e| anyhow::anyhow!("reading the rules' lasting approvals in roll secrets: {e}"))?
             }
             // No roll secrets here: nothing resolves.
             None => Vec::new(),

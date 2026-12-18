@@ -1345,6 +1345,9 @@ pub trait Reveal: Send + Sync {
     /// recorded, or whoever it was approved for may no longer reveal there. Asked at every start
     /// and wake, never cached; it reads a database (called off the async workers).
     fn unheld(&self, project: &str, reads: &[Reads]) -> std::result::Result<Vec<String>, String>;
+    /// Whether `env` of `project` asks for approved reveals: a preview's own variable never names
+    /// its keys (only the project's rules hold a lasting approval). It reads a database.
+    fn asks_approval(&self, project: &str, env: &str) -> std::result::Result<bool, String>;
 }
 
 /// A preview's interception (docs/previews.md, "Keys a preview never holds"): the hosts its

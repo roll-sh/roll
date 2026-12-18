@@ -2628,6 +2628,12 @@ impl Engine {
                 if env != base && !reveal.may_reveal(who, &r.project_id, &env, &folder) {
                     return Err(Error::Forbidden(format!("{k}: naming {env}'s keys needs reveal on {env} in roll secrets")));
                 }
+                // Only the project's rules hold a lasting approval (docs/previews.md, "Secrets").
+                if env != base && reveal.asks_approval(&r.project_id, &env).map_err(|e| Error::Internal(format!("roll secrets: {e}")))? {
+                    return Err(Error::Forbidden(format!(
+                        "{k}: {env} asks for approved reveals, so a preview's own variable can't name its keys: put it in the project's rules (env or env_for) instead, whose save takes a lasting approval"
+                    )));
+                }
             }
         }
         // Masked from now on, before its services (or roll apps) are given it.

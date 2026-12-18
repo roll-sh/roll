@@ -83,6 +83,10 @@ impl roll_previews::ports::Reveal for SecretsReveal {
     fn unheld(&self, project: &str, reads: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
         self.0.preview_reads_unheld(project, &reads.iter().map(preview_read).collect::<Vec<_>>()).map_err(|e| e.to_string())
     }
+
+    fn asks_approval(&self, project: &str, env: &str) -> Result<bool, String> {
+        self.0.asks_for_approved_reveals(project, env).map_err(|e| e.to_string())
+    }
 }
 
 fn preview_read(r: &roll_previews::ports::Reads) -> roll_secrets::lasting::PreviewRead {
