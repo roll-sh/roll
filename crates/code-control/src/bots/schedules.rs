@@ -17,7 +17,7 @@ use super::{BOT_SOURCE, BotRow, audit, bot_by_id};
 use crate::agents::automations::registry::{OwnerRef, StepKind, StepOutcome};
 use crate::agents::automations::schedule::Schedule;
 use crate::agents::automations::StepContext;
-use crate::api::Body;
+use crate::api::{Body, Via};
 use crate::db::now;
 use crate::model::Owner;
 use crate::{Caller, Code, Error, Result, new_id};
@@ -120,6 +120,7 @@ fn schedule_json(code: &Code, s: &Row) -> Result<Value> {
         "id": s.id, "bot": s.bot_id, "message": s.message, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled,
         "next_run_at": s.next_at.filter(|_| s.enabled).map(|ms| ms.div_euclid(1000)), "last": last, "note": s.note,
         "created_by": code.owner_name_of(&s.made_by), "created_at": s.created_at, "updated_at": s.updated_at, "once": s.once, "only_if": s.only_if,
+        "flow_marks": crate::mcp_flow::kept(code, &s.id).json(),
     }))
 }
 
@@ -247,8 +248,9 @@ async fn list(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
 }
 
 /// `POST …/bots/{handle}/schedules` (`ScheduledAskInput` → `ScheduledAsk`).
-async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+async fn create(State(code): S, caller: Caller, via: Via, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (o, bot, acting) = manager(&code, &caller, &owner, &handle)?;
+    let person = Code::in_person(&caller, via);
     let by = maker(&code, &caller, acting.as_ref())?;
     let message = message_of(b.get("message"))?.ok_or_else(|| Error::Invalid("message is required".into()))?;
     let at = b.get("at").filter(|v| !v.is_null()).map(|v| v.as_i64().ok_or_else(|| Error::Invalid("at is a time (Unix seconds)".into()))).transpose()?;
@@ -279,8 +281,10 @@ async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
             "INSERT INTO bot_schedules (id, bot_id, message, made_by, created_at, updated_at, once, only_if) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             params![id, bot.id, message, by, t, t, once as i64, only_if],
         )?;
-        // Its turns start with what the token that made it read, for the rest of the hour.
+        // Its turns start with what the token that made it read, for the rest of the hour, and
+        // with a marked token's marks on every run (docs/mcp.md, "Hand-offs carry the marks").
         crate::mcp_flow::hand(c, &id)?;
+        crate::mcp_flow::keep(c, &id, person)?;
         if let Some(a) = &acting {
             super::manage::receipt(c, a, "routine.created", &id, &routine_text(if once { "Made a one-off routine" } else { "Made a routine" }, &message), &json!({}))?;
         }
@@ -303,8 +307,9 @@ async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
 
 /// `PATCH …/schedules/{id}` (`Partial<ScheduledAskInput>` → `ScheduledAsk`). Turning it on again
 /// clears its note; whoever edits it becomes its maker (its runs act within their rights).
-async fn edit(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+async fn edit(State(code): S, caller: Caller, via: Via, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let (o, bot, s, acting) = admin_schedule(&code, &caller, &owner, &handle, &id)?;
+    let person = Code::in_person(&caller, via);
     let by = maker(&code, &caller, acting.as_ref())?;
     let message = message_of(b.get("message"))?.unwrap_or(s.message.clone());
     let at = b.get("at").filter(|v| !v.is_null()).map(|v| v.as_i64().ok_or_else(|| Error::Invalid("at is a time (Unix seconds)".into()))).transpose()?;
@@ -325,6 +330,7 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(S
             params![message, by, once as i64, only_if, enabled, t, s.id],
         )?;
         crate::mcp_flow::hand(c, &s.id)?;
+        crate::mcp_flow::keep(c, &s.id, person)?;
         if let Some(a) = &acting {
             let verb = if !enabled && s.enabled { "Paused a routine" } else { "Changed a routine" };
             super::manage::receipt(c, a, "routine.updated", &s.id, &routine_text(verb, &message), &undo)?;
@@ -350,6 +356,7 @@ pub(crate) fn drop_on(c: &Conn<'_>, owner_id: &str, id: &str) -> code_sql::Resul
     crate::agents::automations::engine::cancel_runs_of(c, owner_id, &a, "the scheduled ask was deleted")?;
     c.execute("UPDATE automations SET deleted_at = ?, next_at = NULL, enabled = 0 WHERE id = ?", params![crate::db::now_ms(), a])?;
     c.execute("DELETE FROM bot_schedules WHERE id = ?", [id])?;
+    c.execute("DELETE FROM mcp_flow_kept WHERE id = ?", [id])?;
     Ok(())
 }
 
@@ -453,11 +460,10 @@ impl Code {
             message: &s.message,
             model: bot.model.clone(),
             key,
+            routine: Some(&s.id),
         };
         let sent = chat_send(self, &ask)?;
         if sent.new {
-            // What the token that made or changed it had read, while it lasts (crate::mcp_flow::hand).
-            self.db.sql().write(|c| crate::mcp_flow::hand_on(c, &s.id, &sent.turn))?;
             self.db.sql().execute("UPDATE bot_schedules SET last_at = ?, last_session = ?, note = NULL WHERE id = ?", params![now(), sent.session, s.id])?;
             // A one-off has run: it turns itself off, saying so (no second scheduler: its cron line
             // names its minute, and this is its only firing).
@@ -549,6 +555,7 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
             params![undo["message"].as_str().unwrap_or(&s.message), undo["once"].as_bool().unwrap_or(s.once) as i64, undo["only_if"].as_str(), now(), s.id],
         )?;
         crate::mcp_flow::hand(c, &s.id)?;
+        crate::mcp_flow::keep(c, &s.id, false)?;
         c.wake("roll_automations");
         c.execute(
             "UPDATE automations SET spec = ?, enabled = ?, next_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
