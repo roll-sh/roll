@@ -2375,12 +2375,20 @@ fn strings(value: &[u8], lo: &[u8], hi: &[u8]) -> (f64, f64, f64) {
     (one(value), one(lo), one(hi))
 }
 
+/// `ROW(...)::composite`: the parser gives the row constructor the named type and converts
+/// each field to its column's (coerce_record_to_complex; the binder's field casts are in the
+/// constructor's items, costed where they are): no cast of the row itself runs.
+fn row_cast(x: &Expr, from: &DataType, to: &DataType) -> bool {
+    matches!((x, from, to), (Expr::Row(..), DataType::Row(_), DataType::Row(_)))
+}
+
 /// The operators and functions an expression runs per evaluation (cost_qual_eval: each is
 /// cpu_operator_cost times its procost, 1 for built-ins).
 pub fn ops(e: &Expr) -> usize {
     let mut n = 0;
     e.walk(&mut |x| match x {
         Expr::Call(..) => n += 1,
+        Expr::Cast(x, from, to, _) if row_cast(x, from, to) => {}
         Expr::Cast(_, from, to, _) => n += !relabels(from, to) as usize + length_coercion(from, to) as usize,
         Expr::InList(_, list, _) => n += list.len(),
         _ => {}
@@ -2460,6 +2468,7 @@ pub fn qual_cost(e: &Expr) -> f64 {
         Expr::Subquery(s) if s.call.as_ref().is_some_and(|c| !c.inline) => {
             n += s.call.as_ref().map_or(0.0, |c| c.cost)
         }
+        Expr::Cast(x, from, to, _) if row_cast(x, from, to) => {}
         // An I/O conversion (no pg_cast function) runs an output and an input function.
         Expr::Cast(_, from, to, _) if io_cast(from, to) => n += 2.0 + length_coercion(from, to) as u8 as f64,
         Expr::Cast(_, from, to, _) if !binary_coercible(from, to) => {

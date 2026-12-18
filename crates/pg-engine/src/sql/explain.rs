@@ -2249,10 +2249,18 @@ fn group_tlists(root: &Plan) -> GroupTlists {
 /// sets says nothing of them, one with DISTINCT or GROUP BY only that its sole such key is
 /// unique (as many values as the subquery's rows, get_variable_numdistinct's isunique);
 /// any other passes its columns' statistics on, none of them unique (isunique stays false).
-fn subquery_var_stats(input: &Plan, cols: &mut [ColInfo], rows: f64) {
+/// (A column the subquery computes is a Var without statistics from above: its
+/// `ColInfo::groups`, the Vars the expression reads, counts only in the subquery's own level.
+/// `arm`: a set operation's arm, "*SELECT* n", whose groups are estimated in its own query.)
+fn subquery_var_stats(input: &Plan, cols: &mut [ColInfo], rows: f64, arm: bool) {
     let Some(unique) = subquery_grouped_outputs(input, cols.len()) else {
-        for v in cols.iter_mut().filter_map(|c| c.var.as_mut()) {
-            v.sub = true;
+        for c in cols.iter_mut() {
+            if let Some(v) = c.var.as_mut() {
+                v.sub = true;
+            }
+            if !arm {
+                c.groups = None;
+            }
         }
         return;
     };
@@ -4581,12 +4589,21 @@ fn setop_types(arms: &[&Arc<Plan>]) -> Vec<DataType> {
 /// type sorts by another type's operator class (varchar by text's, a named composite by
 /// record's: make_pathkey_from_sortinfo relabels the key), and an arm whose target list had to
 /// be converted to the set operation's types (generate_setop_tlist's trivial_tlist: its
-/// Subquery Scan computes the columns). Domains, which sort by their base type's, aren't
-/// told apart here.
+/// Subquery Scan computes the columns). A domain's column is the third case of the first
+/// kind, told by the arms' table columns.
 fn setop_unmerged(types: &[DataType], built: &[&ExNode]) -> bool {
     types.iter().any(|t| matches!(t, DataType::Varchar(_)) || matches!(t, DataType::Row(rt) if rt.oid != 0))
         // (Shown as a Subquery Scan on "*SELECT* n": the scan the conversion is computed in.)
         || built.iter().any(|b| b.node_type == "Subquery Scan" && b.title.starts_with("Subquery Scan on \"*SELECT* "))
+        // (A domain, which sorts by its base type's operator class, stays the set operation's
+        // type where every arm's column is of that one domain: select_common_type.)
+        || (0..types.len()).any(|i| {
+            let domain = |b: &ExNode| {
+                let v = b.cols.get(i)?.var.as_ref().filter(|v| v.expr.is_none())?;
+                v.table.columns.get(v.col)?.domain
+            };
+            built.first().is_some_and(|f| domain(f).is_some() && built.iter().all(|b| domain(b) == domain(f)))
+        })
 }
 
 /// A non-ALL set operation's Append returns the set operation's own columns, Vars of no
@@ -6472,7 +6489,7 @@ impl Builder<'_, '_> {
                                     _ => ColInfo::default(),
                                 })
                                 .collect();
-                            subquery_var_stats(input, &mut node.cols, node.rows);
+                            subquery_var_stats(input, &mut node.cols, node.rows, alias.starts_with("*SELECT* "));
                         }
                         return Built { node, internal, exported };
                     }
@@ -6511,7 +6528,7 @@ impl Builder<'_, '_> {
                         b.node.order.truncate(*n);
                     }
                     if b.node.cols.len() == cols.len() {
-                        subquery_var_stats(input, &mut b.node.cols, b.node.rows);
+                        subquery_var_stats(input, &mut b.node.cols, b.node.rows, alias.starts_with("*SELECT* "));
                     }
                     return b;
                 };
@@ -6585,7 +6602,7 @@ impl Builder<'_, '_> {
                         .take(names.len())
                         .map(|&j| child_cols.get(j).cloned().unwrap_or_default())
                         .collect();
-                    subquery_var_stats(input, &mut b.node.cols, b.node.rows);
+                    subquery_var_stats(input, &mut b.node.cols, b.node.rows, alias.starts_with("*SELECT* "));
                     if let Some(a) = &mut b.node.alt {
                         a.cols = b.node.cols.clone();
                     }
@@ -9126,12 +9143,13 @@ impl Builder<'_, '_> {
                     let windowed = |p: &Plan, j: usize| {
                         matches!(p, Plan::Window { input: wi, .. } if j >= super::binder::plan_width(wi))
                     };
+                    // (And what a subquery's level that isn't shown computes: `input_computes`.)
                     let computed = |i: usize| match &**input {
                         Plan::Project { exprs, input: pin } => exprs.get(i).is_some_and(|e| match e {
-                            Expr::Col(j, _) => windowed(pin, *j),
+                            Expr::Col(j, _) => windowed(pin, *j) || input_computes(pin, *j),
                             _ => true,
                         }),
-                        p => windowed(p, i),
+                        p => windowed(p, i) || input_computes(p, i),
                     };
                     // (A key listed twice is one key: remove_redundant pathkeys.)
                     let dup = |i: usize| match &**input {
@@ -9828,8 +9846,8 @@ impl Builder<'_, '_> {
                 n.target.push(("Command", cmd.into(), false));
                 // generate_nonunion_paths: the inputs' group counts; INTERSECT puts the
                 // input with fewer groups on the left.
-                let lgroups = self.num_groups(&l.node.cols, l.node.rows);
-                let rgroups = self.num_groups(&r.node.cols, r.node.rows);
+                let lgroups = self.num_groups_as(&l.node.cols, l.node.rows, true);
+                let rgroups = self.num_groups_as(&r.node.cols, r.node.rows, true);
                 let exported = l.exported.clone();
                 let mut groups = lgroups;
                 // (A Sort over an input: the executor counts it as the input's plan node's
@@ -12086,6 +12104,14 @@ impl Builder<'_, '_> {
     /// estimate_num_groups: the product of the columns' distinct counts (a default for an
     /// expression), scaled down when the input is a filtered relation, at most the input.
     fn num_groups(&self, cols: &[ColInfo], in_rows: f64) -> f64 {
+        self.num_groups_as(cols, in_rows, false)
+    }
+
+    /// `own`: the columns are the level's own target list (a set operation's arm, estimated
+    /// in its own query: recurse_set_operations), so an expression counts by the Vars it
+    /// reads (`ColInfo::groups`); seen from a query above, a subquery's column that is an
+    /// expression is a Var without statistics.
+    fn num_groups_as(&self, cols: &[ColInfo], in_rows: f64, own: bool) -> f64 {
         if cols.is_empty() {
             return 1.0;
         }
@@ -12103,7 +12129,7 @@ impl Builder<'_, '_> {
                     }
                     super::extstat::add_unique(&mut vars, super::extstat::GroupVar::of(&cat, v))
                 }
-                None => total *= c.distinct.unwrap_or(costs::DEFAULT_NUM_DISTINCT),
+                None => total *= c.groups.filter(|_| own).or(c.distinct).unwrap_or(costs::DEFAULT_NUM_DISTINCT),
             }
         }
         // (estimate_num_groups scales a relation's distinct values to its own rows, rel->rows,
@@ -24093,6 +24119,14 @@ fn input_computes(p: &Plan, j: usize) -> bool {
             _ => true,
         }),
         Plan::Barrier { input, secure: false, .. } | Plan::Filter { input, .. } => input_computes(input, j),
+        // (limit_needed: no count and a constant zero offset make no Limit node, so the
+        // subquery's projection is the grouping's input.)
+        Plan::Limit {
+            input,
+            limit: None,
+            offset: None | Some(Expr::Const(crate::types::Value::Int8(0) | crate::types::Value::Null, _)),
+            with_ties: None,
+        } => input_computes(input, j),
         p => agg_result(p, j),
     }
 }

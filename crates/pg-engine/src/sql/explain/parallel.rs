@@ -977,7 +977,16 @@ impl Builder<'_, '_> {
             ph.total_cost += t;
             super::plan_partitions(&mut ph.details, parts);
             ph.output = partial_out.clone();
-            let si = sorted(self, part.clone());
+            // (The cheapest partial plan already in the keys' order, a parallel index scan on
+            // them: grouped as it comes, no Sort: make_ordered_path.)
+            let presorted = part.order.len() >= keys.len() && part.order[..keys.len()] == keys[..];
+            let si = if presorted {
+                let mut si = part.clone();
+                si.relationship = None;
+                si
+            } else {
+                sorted(self, part.clone())
+            };
             let mut ps = make("Sorted", "Partial", si);
             let sic = &ps.children[0];
             ps.rows = pgroups;
