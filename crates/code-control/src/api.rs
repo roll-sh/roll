@@ -1267,8 +1267,14 @@ async fn revise(State(code): S, caller: Caller, Path(id): Path<String>, Body(b):
 }
 
 async fn land_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
-    let (r, c) = code.writable_change(&caller, &id)?;
+    let (r, mut c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
+    // How it lands, from now on (`squash`, or `rebase`: its commits as they are).
+    if let Some(m) = b.get("method") {
+        let m = m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?;
+        code.set_land_method(&c, m)?;
+        c = code.change_or_404(&c.id)?;
+    }
     Ok(landed_or_queued(code.land_change(&r, &caller, &c, bypass(&b)?, lane(&b)?).await?))
 }
 

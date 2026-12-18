@@ -870,7 +870,7 @@ fn every_tool() -> Vec<Value> {
             "land",
             "Land",
             "Land a change, or edits directly. Returns status landed, queued (merge queue), blocked (with blockers) or conflict (with paths).",
-            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }) }),
+            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "A change: land its commits as they are (rebase), or as one commit with its title and number (squash); kept for its later landings" }) }),
             &[],
             false,
         ),
