@@ -1027,7 +1027,10 @@ fn access_json(code: &Code, caller: &Caller, bot_id: &str) -> Result<Vec<Value>>
             let Some(cap) = me.repos.get(&id) else { continue };
             permission = permission.min(*cap);
         }
-        if let Some(r) = code.db.repo_by_id(&id)? {
+        // Only repos the caller can read: a private repo's name is its readers'.
+        if let Some(r) = code.db.repo_by_id(&id)?
+            && code.readable(caller, &r.owner, &r.name).is_ok()
+        {
             access.push(json!({ "repo": r.full_name(), "level": level_name(permission) }));
         }
     }

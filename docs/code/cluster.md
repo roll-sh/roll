@@ -286,6 +286,9 @@ work through any node, and the cursor order the streams rely on is kept by one w
   or while the owner has sandboxes: their reconciler (docs/code/agents.md, "Sandboxes") runs on
   the holder, starts when it takes the lease, and stops when the lease is gone.
 - Tested by `cluster.rs::an_owners_agents_follow_their_lease`.
+- What a bot's turn or a person's own route pushes to a person's stream (their chats, their profile;
+  docs/code/bots.md §7.9) goes to the hub of the node that made the change: it's live only while
+  that person's `agents:<id>` lease is there, and otherwise read again when their stream reconnects.
 
 ## Work that isn't per repo
 
