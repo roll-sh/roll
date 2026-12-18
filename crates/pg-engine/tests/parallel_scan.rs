@@ -2682,6 +2682,13 @@ fn is_distinct_body() {
          CREATE TABLE du (id int, p dpt); INSERT INTO du SELECT i, ROW(i % 4, i)::dpt FROM generate_series(1, 20000) i",
     )
     .unwrap();
+    // (A composite column under the built-in record `=`: the row path too, agent 351's ask.)
+    s.query("CREATE TYPE dq AS (x int, y int); CREATE TABLE dv (id int, p dq)").unwrap();
+    s.query("INSERT INTO dv SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE ROW(i % 4, 1)::dq END FROM generate_series(1, 20000) i").unwrap();
+    let q = "SELECT count(*) FROM (SELECT id FROM dv WHERE p IS DISTINCT FROM ROW(2, 1)::dq OFFSET 0) x";
+    let before = started();
+    assert_eq!(out(&mut s, q), ["[Int8(16000)]"], "{q}");
+    assert_eq!(started(), before, "{q}: a record's `=` is no kernel");
     let q = "SELECT count(*) FROM (SELECT id FROM du WHERE p IS DISTINCT FROM ROW(2, 0)::dpt OFFSET 0) x";
     let before = started();
     assert_eq!(out(&mut s, q), ["[Int8(15000)]"], "{q}: by the user's `=`");
