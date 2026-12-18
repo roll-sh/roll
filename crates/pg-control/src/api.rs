@@ -505,6 +505,11 @@ async fn query(
     // an `ENABLE ALWAYS` trigger).
     use roll_auth::scope::Action;
     let may = |a: Action| grant.is_none() || capable.as_ref().is_some_and(|axum::Extension(c)| c.has(a));
+    if body.read_only && person(&ext) && !roll_auth::roles::decisions::MEMBERS_READ_ONLY_SQL {
+        return Err(ControlError::Forbidden(
+            "read-only SQL isn't open to project members yet: its role can read other roles' secrets (subscription and foreign-server passwords, password verifiers, others' SQL), so it waits on that fix; a project admin's SQL runs as the branch's own role".into(),
+        ));
+    }
     let as_ = if body.app_role {
         if body.read_only {
             return Err(ControlError::Invalid("read_only runs as a role that can only read, app_role as the branch's own role: send one".into()));
