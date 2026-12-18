@@ -133,8 +133,22 @@ assert sentinel.exists(), 'another job deleted the live cache'
                 step = (root / f"step-{n}").read_text().split()
                 assert step[0] == "0" and step[1:] and step[1].startswith(str(lock)), f"a chain went on after the train without a slot: {step}"
             assert slot_dirs() == [] and not list(root.glob("*/target/.heavy.slot.*")), "a slot was left behind"
+            # A job that leaves a process running (a harness's engine that was not stopped): the
+            # next job of the same worktree runs at once, not when that process ends.
+            leaver = launch(scripts[0], "sh", "-c", f"sleep 30 & echo $! >{root}/left.pid")
+            assert leaver.wait(timeout=10) == 0
+            left = int((root / "left.pid").read_text())
+            try:
+                after = launch(scripts[0], "touch", str(root / "after-left"))
+                try:
+                    assert after.wait(timeout=8) == 0 and (root / "after-left").exists()
+                except subprocess.TimeoutExpired:
+                    raise AssertionError("a job waited for the worktree lock a finished job's leftover process held")
+            finally:
+                os.kill(left, 15)
             print("PASS: cache protected; cross-worktree concurrency; waiter resumes; exit status; "
-                  "no slot for HEAVY_NO_SLOT=1; no slot while parked at the train guard")
+                  "no slot for HEAVY_NO_SLOT=1; no slot while parked at the train guard; "
+                  "a leftover process does not hold the worktree's lock")
         finally:
             release.touch()
             for process in processes:

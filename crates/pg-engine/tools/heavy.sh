@@ -101,4 +101,7 @@ if [ -n "$JOBS" ]; then
   : "${RUST_TEST_THREADS:=$JOBS}"
   export CARGO_BUILD_JOBS RUST_TEST_THREADS
 fi
-nice -n "${HEAVY_NICE:-19}" "$@"
+# (Without the worktree lock's descriptor: a process the job leaves running, a harness's engine
+# say, held the lock after the job, and the next job of this worktree waited for it for good:
+# a train's second pass stood 29 minutes on 2026-12-18. This script holds it until it ends.)
+nice -n "${HEAVY_NICE:-19}" "$@" 9>&-

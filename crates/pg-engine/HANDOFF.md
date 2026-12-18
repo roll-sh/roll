@@ -44815,6 +44815,16 @@ it and lands the rest; red, the halving goes on. tools/test-batch.py is batch-tr
 test: a scratch origin, candidate branches and a stand-in train, for a green batch, a flake, a
 suspect that is right (3 passes where the halving takes 5), one that is wrong, none, two.
 
+**A train that waited for its own leftover** (cand/a363-12). At box load 500 a regress run's
+engine took over 180 s to listen; the harness gave up and left it running (its guard was made
+after the wait). The retry's copy of the binary then failed (ETXTBSY: "copy roll-engine: Text
+file busy"), and the engine, which had inherited heavy.sh's lock on the worktree (fd 9), kept
+the batch's next pass waiting 29 minutes until it was killed by hand. heavy.sh runs its command
+without that descriptor; the three harnesses (regress, isolation, pg_dump) guard the engine
+from its spawn and copy the binary under another name, then rename it; tools/ref-suites.sh
+stops an engine a regress run left (the pid in its postmaster.pid, when it still runs that
+directory's binary) and says so in the pass's infra lines.
+
 **Left**: the engine's own compile time (its front end, until its metadata is written, is 254 s
 of a 461 s lib build at 8 jobs: no job count gets one engine build under 4 to 5 minutes, and a
 train makes five); the train's CPUs (it waits for one 43-46% of the time on 12 at nice 19: the

@@ -1344,6 +1344,16 @@ impl EngineProc {
             .stderr(logf)
             .spawn()
             .expect("start roll-engine");
+        // (Its guard from here on: a start that times out below stops the engine. Left
+        // running, it held the binary's copy, and the next run's copy failed: ETXTBSY.)
+        let me = EngineProc {
+            child,
+            bin: bin.to_path_buf(),
+            data: data.to_path_buf(),
+            log: log.to_path_buf(),
+            port,
+            files: files.to_path_buf(),
+        };
         // A loaded machine (parallel builds, a debug binary) can take well over 30s.
         let deadline = Instant::now() + Duration::from_secs(180);
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -1360,20 +1370,13 @@ impl EngineProc {
             files.join("postmaster.pid"),
             format!(
                 "{}\n{}\n{started}\n{port}\n\n127.0.0.1\n  {port}001         0\nready   \n",
-                child.id(),
+                me.child.id(),
                 data.display()
             ),
         )
         .unwrap();
         std::fs::create_dir_all(files.join("base")).unwrap();
-        EngineProc {
-            child,
-            bin: bin.to_path_buf(),
-            data: data.to_path_buf(),
-            log: log.to_path_buf(),
-            port,
-            files: files.to_path_buf(),
-        }
+        me
     }
 
     fn restart(&mut self) {
@@ -1834,7 +1837,10 @@ fn run_all(cfg: &Config, schedule: &[String]) {
     // waits for a heavy slot.)
     let bin = cfg.root.join("roll-engine.bin");
     let src = std::env::var("PGREGRESS_ENGINE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_roll-engine").to_string());
-    std::fs::copy(&src, &bin).expect("copy roll-engine");
+    // (Under another name, then renamed: a copy over a binary something still runs fails.)
+    let tmp = cfg.root.join("roll-engine.bin.new");
+    std::fs::copy(&src, &tmp).expect("copy roll-engine");
+    std::fs::rename(&tmp, &bin).expect("copy roll-engine");
     let mut engine = EngineProc::start(&bin, &data, &log, cfg.port, &cfg.root);
     let eng = Target::Engine(cfg.port);
 
