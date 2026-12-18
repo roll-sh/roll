@@ -166,6 +166,9 @@ pub struct Who {
     pub operator: bool,
     pub user: Option<roll_auth::SignedIn>,
     pub grant: Option<roll_auth::Grant>,
+    /// The request came through roll's MCP server ([`roll_auth::mcp::through_mcp_server`]): roll
+    /// secrets never lets it use a person's approved reveal.
+    pub mcp: bool,
 }
 
 pub struct Settings {
@@ -1865,7 +1868,7 @@ impl Gateway {
 
     /// Who a request is, for roll secrets.
     fn who(&self, ext: &Extensions) -> Who {
-        Who { operator: self.operator(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned() }
+        Who { operator: self.operator(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned(), mcp: roll_auth::mcp::through_mcp_server(ext) }
     }
 
     /// Whether a request is the operator's: its token, an admin's session, or a token the

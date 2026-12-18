@@ -4,7 +4,8 @@ import { viewerBots, type Profile, type ProfileEntry } from "@/lib/bots-api";
 import { onProfile } from "@/lib/bots-events";
 import { useBotStream } from "@/lib/bots-live";
 import { ago } from "@/lib/time";
-import { errorText, Failed, Rows, useLoad, useWho } from "./app-ui";
+import { errorText } from "@/lib/error-text";
+import { Failed, Rows, useLoad, useWho } from "./app-ui";
 
 /** `/dashboard/settings/profile`: the person's own, signed in; nobody else's page shows it. */
 export function ProfilePage() {

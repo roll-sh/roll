@@ -3,7 +3,7 @@ import { Switch } from "@/components/ui";
 import type { BotPatch, BotPlatformInput, BotRow } from "@/lib/bots-api";
 import { productWord } from "@/lib/bot-reach";
 import { useWorkspace } from "@/lib/workspace-store";
-import { errorText } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 
 /**
  * What a bot may use of roll beside its repos (docs/code/bots.md §5.14), as three rows: on or off,
