@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { ChevronDown, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DialogSheet } from "@/components/agents/ui/dialog";
+import { Switch } from "@/components/ui";
 import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@/components/agents/ui/menu";
 import { viewerBots, type BotColor } from "@/lib/bots-api";
 import { freeColor, botColor } from "@/lib/bot-color";
@@ -12,11 +13,10 @@ import { isExpandedPage, openTeammate, panelHref, type PanelView } from "@/lib/b
 import { addTeamBot, useTeam } from "@/lib/bots-team";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
-import { errorText } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { ColorRow, faceChoices, FaceRow } from "./look";
 import { setNewBotOpen, useNewBotOpen } from "./new-bot-open";
-import { readOwnerContext } from "./owner-context";
 
 /**
  * New bot (docs/code/bots.md §10.2): a small popup, one decision at a time. The face, large and
@@ -91,6 +91,7 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
   const [picked, setPicked] = useState<BotColor | null>(null);
   const color = picked ?? freeColor(taken, seed ?? "new");
   const [template, setTemplate] = useState<BotTemplate["id"]>("engineer");
+  const [fullAccess, setFullAccess] = useState(true);
   // Who it reports to, offered only when the owner has a manager and this one won't be one.
   const managers = team.bots.filter((b) => b.owner.toLowerCase() === owner.toLowerCase() && b.can_lead);
   const [lead, setLead] = useState<string | null>(null);
@@ -102,10 +103,6 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
   useEffect(() => {
     if (!handleEdited) setHandle(handleFrom(name));
   }, [name, handleEdited]);
-  // The owner's homes, providers and repos, read as the dialog opens (Create waits for them).
-  useEffect(() => {
-    if (place) void readOwnerContext(place.owner, place.org);
-  }, [place]);
   const problem = handle ? handleProblem(handle) : null;
   const ready = !!name.trim() && !!handle && !problem && !!place && !making;
 
@@ -114,13 +111,13 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
     setMaking(true);
     setError(null);
     try {
-      const ctx = await readOwnerContext(place.owner, place.org);
+      const options = await viewerBots.options(place.owner);
       const known = new Set(team.bots.filter((b) => b.owner.toLowerCase() === place.owner.toLowerCase()).map((b) => b.handle.toLowerCase()));
       const free = (h: string) => (known.has(h) ? Promise.resolve(false) : viewerBots.handleFree(place.owner, h).catch(() => true));
       const h = handleEdited ? handle : await uniqueHandle(handle, free);
       if (!h || (handleEdited && !(await free(h)))) throw new Error(`@${handle} is taken in ${place.owner}. Pick another handle.`);
-      const personal = place.org && !ctx?.options?.manage;
-      const bot = await viewerBots.create(place.owner, { ...newBotDraft({ name, handle: h, seed, color, role: "", template }, ctx?.options ?? null, personal), ...(reportsTo ? { reports_to: reportsTo } : {}) });
+      const personal = place.org && !options.manage;
+      const bot = await viewerBots.create(place.owner, { ...newBotDraft({ name, handle: h, seed, color, role: "", template, fullAccess }, options, personal), ...(reportsTo ? { reports_to: reportsTo } : {}) });
       addTeamBot(bot);
       onClose();
       onMade({ kind: "bot", owner: bot.owner, handle: bot.handle });
@@ -250,6 +247,17 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
             </div>
           </Field>
         )}
+        <label className="flex items-center justify-between gap-4">
+          <span>
+            <span className="block text-[13px] font-medium">Full access</span>
+            <span className="mt-0.5 block text-[12px] leading-snug text-muted">
+              {fullAccess
+                ? place?.org ? "All current and future repositories here, within each person’s permissions." : "All your current and future repositories, with the same read and write access as you."
+                : "Start with no repositories. You can choose them later in the bot’s profile."}
+            </span>
+          </span>
+          <Switch checked={fullAccess} onChange={setFullAccess} disabled={making} aria-label="Full access" />
+        </label>
       </div>
 
       {error && (

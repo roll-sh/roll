@@ -3,11 +3,12 @@
 //! stored on it:
 //!
 //! 1. a turn on a change or an issue: the subject's repo's owner;
-//! 2. a chat with a repo: that repo's owner;
-//! 3. a chat with none: where its person said this chat's things go (`bot_sessions.space`, set by
-//!    their answer to a "where" card); else a personal bot's chat is its person's own space, and an
-//!    org bot's unattended work is the org's; an org bot's attended chat with no repo is the one
-//!    case that's really two places, so nothing is guessed: the first thing it makes asks.
+//! 2. a chat: where its person said this chat's things go (`bot_sessions.space`, set by their
+//!    answer to a "where" card); else a personal bot's chat is its person's own space; an org
+//!    bot's unattended work is the org's; an org bot's attended chat where both places are allowed
+//!    is the one case that's really two places, so nothing is guessed: the first thing it makes
+//!    asks. A chat's repo never decides its space: it's picked within the space
+//!    (`sessions::chat_repo`, none when the space has none), or pinned for one turn.
 //!
 //! Something made in the turn's space goes ahead, within the person's rights. Anything made in the
 //! other space (the person named it, or the bot did) is a card to the person, done as them on their
@@ -31,7 +32,7 @@ use std::sync::Arc;
 pub(crate) struct Place {
     /// The owner new things go to (`own_…`); `None`: the person is asked.
     pub space: Option<String>,
-    /// Why, in a word: `subject`, `repo`, `chosen`, `operator`, `personal_bot`, `unattended`,
+    /// Why, in a word: `subject`, `chosen`, `operator`, `personal_bot`, `unattended`,
     /// `only_place`, `ask`.
     pub why: &'static str,
     /// The person the turn acts for (`own_…`).
@@ -64,16 +65,26 @@ pub(crate) fn of_turn(code: &Code, bot: &BotRow, turn: &str) -> Result<Place> {
     }
     choices.retain(|c| may_work_in(code, bot, c).is_ok());
     let at = |space: String, why| Place { space: Some(space), why, person: person.clone(), choices: choices.clone() };
-    Ok(match (kind.as_str(), repo.as_deref().and_then(repo_owner), chosen) {
+    let repo_owner = repo.as_deref().and_then(repo_owner);
+    // A subject decides first. A chat's space never comes from its repo (picked within its space,
+    // `sessions::chat_repo`, or pinned for one turn): the person's own choice, then a personal
+    // bot's chat is its person's own space, an org bot's work no one waits on is its org's.
+    Ok(match (kind.as_str(), repo_owner, chosen) {
         ("change" | "work", Some(o), _) => at(o, "subject"),
-        (_, Some(o), _) => at(o, "repo"),
-        (_, None, Some(c)) => at(c, "chosen"),
+        (_, _, Some(c)) => at(c, "chosen"),
         _ if person == OPERATOR => at(bot.owner_id.clone(), "operator"),
         _ if bot.personal() => at(person.clone(), "personal_bot"),
         _ if !attended => at(bot.owner_id.clone(), "unattended"),
         _ if choices.len() == 1 => at(choices[0].clone(), "only_place"),
         _ => Place { space: None, why: "ask", person: person.clone(), choices },
     })
+}
+
+/// Where a chat's checkout is picked before its person chose a place: a personal bot's person's
+/// own space, an org's bot's own org (its home, whether or not the chat has a place yet: new
+/// things still go by [`of_turn`]).
+pub(crate) fn chat_home(bot: &BotRow, principal: &str) -> String {
+    if bot.personal() && principal != OPERATOR { principal.to_string() } else { bot.owner_id.clone() }
 }
 
 /// A space as a person reads it: `{kind: "personal" | "org", owner}` (the owner's name).
@@ -187,9 +198,9 @@ fn card(code: &Code, me: &BotCaller, place: &Place, target: Option<&str>, what: 
             )
         }
     };
-    // How many fresh starts the chat had: a "where" answered after another one doesn't set its place.
-    let fresh = fresh_count(code, &session);
-    let payload = json!({ "title": title, "body": body, "options": options, "data": { "for": "place", "ask": target.is_none(), "data": data, "by": me.bot.id, "fresh": fresh } });
+    // The card's turn: a "where" answered after a fresh start that came after it doesn't set a place.
+    let seq: i64 = code.db.sql().query_row("SELECT seq FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
+    let payload = json!({ "title": title, "body": body, "options": options, "data": { "for": "place", "ask": target.is_none(), "data": data, "by": me.bot.id, "seq": seq } });
     let key = format!("place:{turn}:{}", super::exchanges::hash_of(&payload.to_string()));
     super::requests::approval(code, &session, turn, &place.person, &payload, None, &key)
 }
@@ -202,10 +213,10 @@ pub(crate) fn place_json(data: &Value) -> Value {
     json!({ "what": data["data"]["what"], "ask": data["ask"], "visibility": data["data"]["input"]["visibility"] })
 }
 
-/// How many fresh starts a chat had.
-fn fresh_count(code: &Code, session: &str) -> usize {
+/// The turn the chat's last fresh start came after (its marker's `after`; 0 for none).
+fn fresh_after(code: &Code, session: &str) -> i64 {
     let fresh: Option<String> = code.db.sql().query_row("SELECT fresh FROM bot_sessions WHERE id = ?", [session], |r| r.get(0)).optional().ok().flatten();
-    fresh.and_then(|f| serde_json::from_str::<Vec<Value>>(&f).ok()).map_or(0, |l| l.len())
+    fresh.and_then(|f| serde_json::from_str::<Vec<Value>>(&f).ok()).and_then(|l| l.last().and_then(|m| m["after"].as_i64())).unwrap_or(0)
 }
 
 /// A bot's turn makes a repo (`POST /v1/code/repos`; docs/code/bots.md §4.5): private unless it
@@ -227,9 +238,13 @@ pub(crate) async fn create_repo(code: &Arc<Code>, caller: &Caller, headers: &axu
     };
     let name = input.get("name").and_then(Value::as_str).unwrap_or_default();
     crate::names::repo(name).map_err(Error::Unprocessable)?;
+    // Private unless it says public: anything that isn't one of the two is a 400, so what the card
+    // shows is what's made.
     let mut input = input.clone();
-    if input.get("visibility").is_none_or(Value::is_null) {
-        input["visibility"] = json!("private");
+    match input.get("visibility") {
+        None | Some(Value::Null) => input["visibility"] = json!("private"),
+        Some(Value::String(v)) if v == "private" || v == "public" => {}
+        Some(v) => return Err(Error::Invalid(format!("visibility is \"private\" (the default) or \"public\", not {v}"))),
     }
     let untrusted = super::profile::turn_untrusted(code, me, headers)?.is_some();
     let (decision, target) = decide(code, &me.bot, &place, named.as_deref(), untrusted)?;
@@ -308,8 +323,10 @@ pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, session: &str, p
         }
         made = json!({ "repo": repo.full_name() });
     }
-    let fresh_then = data["fresh"].as_u64().unwrap_or(0) as usize;
-    if data["ask"] == true && fresh_count(code, session) == fresh_then {
+    // Only a card from after the chat's last fresh start sets its place (a fresh start marks the
+    // newest turn that had started: the card's own, or a later one).
+    let seq = data["seq"].as_i64().unwrap_or(0);
+    if data["ask"] == true && fresh_after(code, session) < seq {
         code.db.sql().execute("UPDATE bot_sessions SET space = ? WHERE id = ? AND subject_kind = 'chat'", params![target.id, session])?;
     }
     Ok(made)

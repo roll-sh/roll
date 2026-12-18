@@ -7,7 +7,7 @@ import { viewerBots, type BotAction, type Exchange, type LiveAgent } from "@/lib
 import { botAppHref, openTeammate, turnHref } from "@/lib/bots-panel";
 import { teamBot, useTeam } from "@/lib/bots-team";
 import { exchangeEnd, exchangeGoing, exchangeVerb, issueRefs, progressOf } from "@/lib/bot-together";
-import { errorText } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { Busy } from "./session-parts";
 

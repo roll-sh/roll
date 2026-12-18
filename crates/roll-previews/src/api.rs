@@ -3,6 +3,7 @@
 //! deploying and deleting happen in the engine.
 
 use crate::cost::Cost;
+use crate::engine::CodeWrite;
 use crate::{Engine, Error, Preview, State};
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::StatusCode;
@@ -28,6 +29,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/visual/accept", post(accept_visual))
         .route("/v1/previews/{id}/visual/refuse", post(refuse_visual))
         .route("/v1/previews/{id}/regressions/accept", post(accept_regressions))
+        .route("/v1/previews/{id}/sign-off", post(sign_off))
         .route("/v1/previews/{id}/approve", post(approve))
         .route("/v1/previews/{id}/visit", post(visit))
         .route("/v1/previews/{id}/env", get(vars).put(put_vars))
@@ -898,6 +900,21 @@ async fn accept_regressions(AxState(e): S, Path(id): Path<String>, who: Option<a
     e.accept_regressions(&id, &by, &aliases, person, writer.as_ref().map(|o| o.as_deref()), seen.as_deref()).await.map(Json)
 }
 
+/// `POST …/sign-off` `{head?}`: the caller signs off on a change's preview as a whole at its head
+/// (the `roll/sign-off` status; docs/previews.md, "A sign-off from the people you name"). A
+/// person's, signed in to roll and asked for it: a token (their own too), a bot and the operator
+/// never sign off.
+async fn sign_off(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<Preview>> {
+    check_id(&id)?;
+    let AcceptRegressionsBody { head: seen } = if b.is_empty() { AcceptRegressionsBody::default() } else { body::<AcceptRegressionsBody>(&b)? };
+    let (user, by) = match (who, grant) {
+        (Some(axum::Extension(u)), None) => (Some(u.user), u.handle),
+        (_, Some(axum::Extension(g))) => (None, format!("token:{}", g.name)),
+        (None, None) => (None, "operator".into()),
+    };
+    e.sign_off(&id, user.as_deref(), &by, seen.as_deref()).await.map(Json)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApproveBody {
@@ -1373,7 +1390,7 @@ async fn resolve_note(AxState(e): S, Path((id, note)): Path<(String, String)>, w
     check_id(&id)?;
     let row = e.store.row(&id)?;
     if row.change_id.is_some() {
-        writes_code(&row, grant.as_ref().map(|axum::Extension(g)| g), &ext, "resolving a note says so on its change")?;
+        writes_code(&e, &row, &ext, CodeWrite::Review, "resolving a note says so on its change").await?;
     }
     let by = match (who, grant) {
         (Some(axum::Extension(u)), None) => u.handle,
@@ -1432,7 +1449,7 @@ async fn replay(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extensi
 /// The note made a work item on its change's repo (the same one when asked again).
 async fn note_work(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions) -> crate::Result<Json<crate::notes::NoteWork>> {
     check_id(&id)?;
-    writes_code(&e.store.row(&id)?, grant.as_ref().map(|axum::Extension(g)| g), &ext, "making a work item")?;
+    writes_code(&e, &e.store.row(&id)?, &ext, CodeWrite::Work, "making a work item").await?;
     let by = match (who, grant) {
         (Some(axum::Extension(u)), None) => u.handle,
         (_, Some(axum::Extension(g))) => format!("token:{}", g.name),
@@ -1445,11 +1462,11 @@ async fn note_work(AxState(e): S, Path((id, note)): Path<(String, String)>, who:
 /// its change), each `{name, display_name, role, avatar, busy, hold?}`, or none with `why`: a
 /// caller who is nobody to comment as, a grant that doesn't write the repo's code, a preview of
 /// no change, a fork's.
-async fn askable(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions) -> crate::Result<Json<crate::engine::ask::Askable>> {
+async fn askable(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, ext: axum::http::Extensions) -> crate::Result<Json<crate::engine::ask::Askable>> {
     check_id(&id)?;
     let row = e.store.row(&id)?;
     let Some(axum::Extension(asker)) = who else { return Ok(Json(crate::engine::ask::Askable::nobody(roll_auth::person_only::COMMENTS))) };
-    if let Err(refused) = writes_code(&row, grant.as_ref().map(|axum::Extension(g)| g), &ext, "asking a bot comments on its change, which") {
+    if let Err(refused) = writes_code(&e, &row, &ext, CodeWrite::Comment, "asking a bot comments on its change, which").await {
         return Ok(Json(crate::engine::ask::Askable::nobody(refused.to_string())));
     }
     e.askable(&id, &asker).await.map(Json)
@@ -1460,24 +1477,28 @@ async fn askable(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extens
 /// (docs/previews.md, "Ask a bot"). Only a person: a session or their own token, never the
 /// operator's or a token with nobody behind it. 201 `{comment, bot, session, turn, url?}`; 200
 /// for a `key` asked before.
-async fn ask(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Response> {
+async fn ask(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Response> {
     check_id(&id)?;
     let ask: crate::engine::ask::Ask = body(&b)?;
     let row = e.store.row(&id)?;
     let Some(axum::Extension(asker)) = who else { return Err(Error::Forbidden(roll_auth::person_only::COMMENTS.into())) };
-    writes_code(&row, grant.as_ref().map(|axum::Extension(g)| g), &ext, "asking a bot comments on its change, which")?;
+    writes_code(&e, &row, &ext, CodeWrite::Comment, "asking a bot comments on its change, which").await?;
     let asked = e.ask_bot(&id, &asker, &ask).await?;
     Ok((if asked.again { StatusCode::OK } else { StatusCode::CREATED }, Json(asked)).into_response())
 }
 
-/// What writes roll code's repo of preview `row` from previews' routes (a work item, a review on
-/// its change) asks of the caller: a second product's resource, so the caller's grant (and a
-/// person's token's session) must write that repo's code too. `doing`: what, for the 403.
-fn writes_code(row: &crate::store::Row, grant: Option<&roll_auth::Grant>, ext: &axum::http::Extensions, doing: &str) -> crate::Result<()> {
-    use roll_auth::scope::{Action, Outcome, Resource};
-    let repo = Resource { product: "code".into(), id: Some(row.repo.clone()), project: Some(row.project_id.clone()), ..Default::default() };
-    let writes = |g: &roll_auth::Grant| g.allows(&repo, Action::Write) == Outcome::Allow;
-    if grant.is_some_and(|g| !writes(g)) || roll_auth::SessionGrant::on(ext).is_some_and(|g| !writes(g)) {
+/// What a previews route that writes into roll code for preview `row` (`what`: a comment or a
+/// review on its change, a work item on its repo) asks of a caller with a grant: a second
+/// product's resource, so the grant must be allowed roll code's own route for it too. rolld's gate
+/// decides that as it would the grant's own request there ([`Engine::grant_writes_code`]:
+/// roll-access, the one evaluator), never rules matched here, so previews and roll code can't
+/// disagree about who writes a repo. No grant is the operator or a person's session (`members`
+/// took its grant off): what's posted as a person, roll code asks of the person. `doing`: what,
+/// for the 403.
+async fn writes_code(e: &Engine, row: &crate::store::Row, ext: &axum::http::Extensions, what: CodeWrite, doing: &str) -> crate::Result<()> {
+    let Some(grant) = roll_auth::Grant::on(ext) else { return Ok(()) };
+    let agent = ext.get::<roll_auth::AgentCall>().is_some();
+    if !e.grant_writes_code(row, &grant.id, agent, what).await {
         return Err(Error::Forbidden(format!("{doing} writes {}'s code: this grant doesn't", row.repo)));
     }
     Ok(())
@@ -2385,6 +2406,9 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     })
     .await?;
     e.check_masks(&old, &new).await?;
+    // Whoever this save names to sign off is one of the project's own people (those named before
+    // stay: the form sends every rule back, and who they are is read again when they're asked).
+    e.check_sign_off_people(&project, new.sign_off_people.iter().filter(|h| !old.sign_off_people.contains(h)).cloned().collect()).await?;
     // A rule what runs the project's code here can't keep is refused, never saved to be ignored
     // (docs/previews.md, "What a runtime can keep"): one this save sets or makes unkeepable. One
     // saved before stays as it is (the form sends every rule back, and a project must still be
@@ -2756,7 +2780,7 @@ async fn unsubscribe_page(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> R
     match e.unsubscribe_what(&q.t) {
         None => bad_unsubscribe(),
         Some(crate::notes::Unsubscribe::Notes) => unsubscribe_html(StatusCode::OK, "Stop roll previews' mail about notes?", "You won't get mail about notes and replies on previews, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
-        Some(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "Stop mail about your failed previews and assigned notes?", "You won't get mail when a preview of your push fails or a note is assigned to you, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
+        Some(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "Stop mail about your failed previews, assigned notes and sign-offs?", "You won't get mail when a preview of your push fails, a note is assigned to you or a preview asks for your sign-off, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
     }
 }
 
@@ -2766,7 +2790,7 @@ async fn unsubscribe_page(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> R
 async fn unsubscribe(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> Response {
     match blocking(e, move |e| e.unsubscribe(&q.t)).await {
         Ok(crate::notes::Unsubscribe::Notes) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "roll previews' mail about notes won't reach you. Your previews mail settings in roll turn it back on.", None),
-        Ok(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "Mail about your pushes' failed previews and notes assigned to you won't reach you. Your previews mail settings in roll turn it back on.", None),
+        Ok(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "Mail about your pushes' failed previews, notes assigned to you and sign-offs asked of you won't reach you. Your previews mail settings in roll turn it back on.", None),
         Err(Error::BadRequest(_)) => bad_unsubscribe(),
         Err(e) => e.into_response(),
     }

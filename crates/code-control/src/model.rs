@@ -456,6 +456,12 @@ impl Preview {
         up.then(|| self.environment.as_ref().and_then(|e| e.head.as_deref()).unwrap_or(""))
     }
 
+    /// Whether `head` (a change's, `cs_…`) is the head `at` names ([`Preview::up_at`],
+    /// [`Preview::failed_at`]): roll previews names a changeset by its bare id.
+    pub fn is_head(at: &str, head: &str) -> bool {
+        !at.is_empty() && at.trim_start_matches("cs_") == head.trim_start_matches("cs_")
+    }
+
     /// The head it failed at: a preview environment `failed` (its retries stay failed), else roll
     /// code's own preview failing.
     pub fn failed_at(&self) -> Option<&str> {
@@ -558,6 +564,10 @@ pub struct PreviewEnvironment {
     /// When the preview goes (ms: its TTL, or a keep, running out), once that's close (a day ahead).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+    /// The changes the project's other repos run at in this preview, in place of their usual
+    /// heads (`@roll preview with acme/api#481`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<PreviewWith>,
     /// Earlier pushes still reachable (newest first): the service, the changeset it runs, its URL.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<PreviewEarlier>,
@@ -638,6 +648,10 @@ pub struct PreviewEnvironment {
     /// The `roll/visual` status (the project's `github.visual_review`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_review: Option<PreviewVisualReview>,
+    /// The `roll/sign-off` status (the project's `sign_off`): who it asks and who has signed off
+    /// on its preview at `head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_off: Option<PreviewSignOff>,
     /// The project's `notes` rule (`check`: the `roll/notes` status; `required`: also a blocker)
     /// and the notes on its preview's pages nobody resolved, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -652,6 +666,24 @@ pub struct PreviewEnvironment {
     /// Linear issue"). At most 3.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<String>,
+}
+
+/// A change's preview's sign-off under the project's `sign_off` rule (roll previews' "A sign-off
+/// from the people you name"): the people asked at `head`, by their roll handles, those who
+/// signed off there and those still to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewSignOff {
+    /// `pending` (its preview isn't up at `head` yet: nobody was asked), `nobody` (nobody named
+    /// can be asked: its author, or no longer the project's), `waiting` or `signed`.
+    pub state: String,
+    /// Required to land in roll (`Code::blockers`), not only a status.
+    #[serde(default)]
+    pub required: bool,
+    pub head: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
 }
 
 /// A change's preview's open notes under the project's `notes` rule: every note nobody resolved,
@@ -679,7 +711,7 @@ impl PreviewOpenNotes {
 
 /// The project's previews rules that can hold a change (`required`), by their blockers' kinds,
 /// in the order the blockers say them.
-pub const PREVIEW_RULES: [&str; 5] = ["visual", "notes", "release", "browser", "regressions"];
+pub const PREVIEW_RULES: [&str; 6] = ["visual", "notes", "release", "browser", "regressions", "sign_off"];
 
 impl PreviewEnvironment {
     /// The project's previews rules this environment carries as `required` ([`PREVIEW_RULES`]).
@@ -689,6 +721,7 @@ impl PreviewEnvironment {
             "notes" => self.open_notes.as_ref().is_some_and(|n| n.required),
             "release" => self.release_checks.as_deref() == Some("required"),
             "browser" => self.browser_checks_rule.as_deref() == Some("required"),
+            "sign_off" => self.sign_off.as_ref().is_some_and(|s| s.required),
             _ => self.regressions.as_deref() == Some("required"),
         };
         PREVIEW_RULES.into_iter().filter(|r| on(r)).collect()
@@ -727,6 +760,7 @@ impl PreviewHold {
             resources: Vec::new(),
             screenshot_url: None,
             diff_url: None,
+            with: Vec::new(),
             earlier: Vec::new(),
             pages: Vec::new(),
             notes: Vec::new(),
@@ -1188,6 +1222,20 @@ impl Default for PreviewGithub {
     }
 }
 
+/// Another change whose head some of a preview's services run (roll previews' `With`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewWith {
+    /// The services that run it (none yet, until its repo's are deployed).
+    pub services: Vec<String>,
+    /// The change as people call it (`acme/api#481`): a repo's name and a number.
+    pub change: String,
+    /// Its head: what those services run.
+    pub head: String,
+    /// Where the change is shown (its merge request on its host, else its page in roll).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewServiceLink {
     pub name: String,
@@ -1459,6 +1507,10 @@ pub struct Change {
     /// Who turned auto-land on, an owner id (whose landing it is).
     #[serde(skip)]
     pub auto_land_by: Option<String>,
+    /// How landing it lands it: `squash` (GitHub's "Squash and merge": one commit, its title and
+    /// number); none: its commits as they are, rebased onto the default branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub land_method: Option<String>,
     /// Its labels (a GitHub pull request's, or set with `PATCH`); roll previews reads
     /// `preview` and `no-preview`.
     #[serde(default)]

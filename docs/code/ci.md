@@ -261,6 +261,34 @@ says what's wrong where running cold would hide it. roll previews' seed runs
 and preview jobs start through the CLI path with the flags they always had (`Job::hardened`
 false).
 
+## A check on the change's preview
+
+A check that says `preview = true` runs on its change's preview environment (roll previews):
+the repo's own end-to-end tests, started by roll once the preview is up. The whole of it is in
+[previews.md](../previews.md#your-own-tests-on-the-preview); what it changes for a run:
+
+- **It waits before step 1.** Nothing of it starts until the change's preview is `ready` (or
+  `sleeping`) at the head the check is for, as the change's record says it: no room, no image,
+  no secret (`CheckRunner::await_preview`). The wait is bounded by the check's `timeout`, which
+  then bounds its run as any check's.
+- **Its job gets** `ROLL_PREVIEW_URL`, `ROLL_PREVIEW_URL_<NAME>` for each web service and, for a
+  tree that is the repo's own, `ROLL_PREVIEW_BYPASS`: a key for that preview and that run, made
+  after its secrets are read, masked in its output as a secret's value is, and ended when the
+  run ends. Code from outside the repo ([Trust](#trust)) gets the addresses and no key.
+- **It's a failure, not a run roll couldn't do,** when its preview failed at the head, no
+  preview is coming, or none came up within its `timeout`: the summary starts `not run:` and
+  says which. Nothing ran, so nothing is charged.
+- **A new head cancels it**, waiting or running (`cancelled`; its container removed, its key
+  ended; charged for the time its job had).
+- **Only a change's head runs it.** The merge queue's run, the post-merge run and a probe
+  settle it as `skipped` (only a change has a preview); no pass stands for it, none of its own
+  is kept, and it's never deferred ([ci-decisions.md](ci-decisions.md)).
+- **It runs on roll's own runner**, also for a repo with runners of its owner's
+  ([ci-runners.md](ci-runners.md)): its key isn't sent to another machine yet.
+
+It runs warm or cold as any check does; what it tests is behind the preview's URL, not in its
+workspace.
+
 ## When a check can't run
 
 A run reports facts (`code_control::Ran::outcome`):

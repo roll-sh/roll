@@ -223,6 +223,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
         .merge(crate::viewed::routes())
+        .merge(crate::attachments::routes())
+        .merge(crate::mail::routes())
         .merge(crate::auto_land::routes())
         .merge(crate::releases::routes())
         .merge(crate::archive::routes())
@@ -1238,9 +1240,18 @@ async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> 
     Ok(Json(code.approve_run(&r, &caller, &c)?))
 }
 
+/// A land or enqueue request's `method`: how the change lands from now on (`squash`, or `rebase`:
+/// its commits as they are). The change as it reads after.
+fn land_method(code: &Code, c: Change, b: &Value) -> Result<Change> {
+    let Some(m) = b.get("method") else { return Ok(c) };
+    code.set_land_method(&c, m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?)?;
+    code.change_or_404(&c.id)
+}
+
 async fn enqueue(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
+    let c = land_method(&code, c, &b)?;
     let lane = lane(&b)?;
     let v = code.enqueue(&r, &c, lane, &caller).await?;
     Ok(landed_or_queued(v))
@@ -1271,6 +1282,7 @@ async fn revise(State(code): S, caller: Caller, Path(id): Path<String>, Body(b):
 async fn land_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
+    let c = land_method(&code, c, &b)?;
     Ok(landed_or_queued(code.land_change(&r, &caller, &c, bypass(&b)?, lane(&b)?).await?))
 }
 

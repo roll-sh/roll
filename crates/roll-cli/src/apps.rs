@@ -4508,8 +4508,10 @@ pub enum DataCmd {
         /// Sort by a column, `col` or `col:desc`; again for a second and third.
         #[arg(long, value_name = "COL[:desc]")]
         sort: Vec<String>,
-        /// Keep the rows where `col OP value` (OP one of = != < > contains), `col is null` or `col
-        /// is not null`; again for more, every one must match (at most 10).
+        /// Keep the rows where `col OP value` (OP one of = != < > contains, `before` or `after` a
+        /// date YYYY-MM-DD[THH:MM[:SS]], or `has key` a JSON object's key), `col is null`, `col is
+        /// not null`, `col is true` or `col is false`; again for more, every one must match (at
+        /// most 10).
         #[arg(long = "where", value_name = "COL OP VALUE")]
         filters: Vec<String>,
         /// The page, 100 rows each.
@@ -4729,18 +4731,19 @@ fn sort_arg(s: &str) -> Value {
     }
 }
 
-/// `--where 'col OP value'` (OP `=`, `!=`, `<>`, `<`, `>` or `contains`), `col is null` or `col is
-/// not null` as a browse's filter: the leftmost operator splits it, the value is the rest after one space.
+/// `--where 'col OP value'` (OP `=`, `!=`, `<>`, `<`, `>`, `contains`, `before`, `after` or `has
+/// key`), `col is null`, `col is not null`, `col is true` or `col is false` as a browse's filter:
+/// the leftmost operator splits it, the value is the rest after one space.
 fn where_arg(w: &str) -> anyhow::Result<Value> {
     let lower = w.to_ascii_lowercase();
-    for (end, op) in [(" is not null", "not_null"), (" is null", "is_null")] {
+    for (end, op) in [(" is not null", "not_null"), (" is null", "is_null"), (" is true", "is_true"), (" is false", "is_false")] {
         if lower.trim_end().ends_with(end) {
             return Ok(json!({ "column": w.trim_end()[..w.trim_end().len() - end.len()].trim(), "op": op }));
         }
     }
-    let ops = [("!=", "ne"), ("<>", "ne"), ("=", "eq"), ("<", "lt"), (">", "gt"), (" contains ", "contains")];
+    let ops = [("!=", "ne"), ("<>", "ne"), ("=", "eq"), ("<", "lt"), (">", "gt"), (" contains ", "contains"), (" before ", "before"), (" after ", "after"), (" has key ", "has_key")];
     let found = ops.iter().filter_map(|(t, op)| lower.find(t).map(|i| (i, t.len(), *op))).min_by_key(|(i, len, _)| (*i, std::cmp::Reverse(*len)));
-    let Some((i, len, op)) = found else { anyhow::bail!("--where {w:?}: write it `col OP value` (OP = != < > contains), `col is null` or `col is not null`") };
+    let Some((i, len, op)) = found else { anyhow::bail!("--where {w:?}: write it `col OP value` (OP = != < > contains before after, or has key), `col is null`, `col is not null`, `col is true` or `col is false`") };
     let value = &w[i + len..];
     Ok(json!({ "column": w[..i].trim(), "op": op, "value": value.strip_prefix(' ').unwrap_or(value) }))
 }
@@ -8344,6 +8347,9 @@ mod tests {
         assert_eq!(super::where_arg("note contains a=b ").unwrap(), json!({ "column": "note", "op": "contains", "value": "a=b " }));
         assert_eq!(super::where_arg("age<>3").unwrap(), json!({ "column": "age", "op": "ne", "value": "3" }));
         assert_eq!(super::where_arg("deleted_at IS NOT NULL").unwrap(), json!({ "column": "deleted_at", "op": "not_null" }));
+        assert_eq!(super::where_arg("created_at before 2024-01-02T03:04").unwrap(), json!({ "column": "created_at", "op": "before", "value": "2024-01-02T03:04" }));
+        assert_eq!(super::where_arg("meta has key a=b").unwrap(), json!({ "column": "meta", "op": "has_key", "value": "a=b" }));
+        assert_eq!(super::where_arg("paid is TRUE").unwrap(), json!({ "column": "paid", "op": "is_true" }));
         assert!(super::where_arg("plan pro").is_err());
         assert_eq!(super::sort_arg("at:desc"), json!({ "column": "at", "desc": true }));
         assert_eq!(super::sort_arg("a:b"), json!({ "column": "a:b" }));

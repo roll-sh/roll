@@ -3,7 +3,7 @@
 
 use crate::freshness::{Freshness, Position, Refusal};
 use crate::spool::{MERGE_MAX_LAG, Mark, Writer};
-use crate::{BODY_MAX, CATCH_UP_EVERY, LOCAL_BODY_MAX, MIN_SEQ_AHEAD, MIN_SEQ_WAIT, MIN_SEQ_WAITERS, POLL_EVERY, READ_ONLY_HEADER, REGION_HEADER, SEQ_HEADER, STALE_HEADER, sign};
+use crate::{BODY_MAX, CATCH_UP_EVERY, LOCAL_BODY_MAX, MIN_SEQ_AHEAD, MIN_SEQ_WAIT, MIN_SEQ_WAITERS, MIN_SEQ_WAITERS_PER_CLIENT, POLL_EVERY, READ_ONLY_HEADER, REGION_HEADER, SEQ_HEADER, STALE_HEADER, sign};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -11,7 +11,7 @@ use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -83,26 +83,51 @@ pub struct Region {
     applied: tokio::sync::watch::Sender<u64>,
     /// Held by the one waiting read that reads the replica, with when it last did.
     reading: tokio::sync::Mutex<Option<tokio::time::Instant>>,
-    /// Reads waiting on the replica now ([`MIN_SEQ_WAITERS`] at most).
-    waiting: AtomicUsize,
+    /// Reads waiting on the replica now ([`MIN_SEQ_WAITERS`] at most), and by client address
+    /// ([`MIN_SEQ_WAITERS_PER_CLIENT`] each).
+    waiting: Mutex<Waiters>,
+}
+
+/// Reads waiting on the replica: all of them, and each client address's.
+#[derive(Default)]
+struct Waiters {
+    all: usize,
+    by_client: HashMap<String, usize>,
 }
 
 /// A read counted among [`Region::waiting`] until it's dropped.
-struct Waiting<'a>(&'a AtomicUsize);
+struct Waiting<'a> {
+    waiters: &'a Mutex<Waiters>,
+    client: String,
+}
 
-impl Waiting<'_> {
-    fn enter(n: &AtomicUsize) -> Option<Waiting<'_>> {
-        if n.fetch_add(1, Ordering::SeqCst) >= MIN_SEQ_WAITERS {
-            n.fetch_sub(1, Ordering::SeqCst);
+impl<'a> Waiting<'a> {
+    /// Counted in, unless the node or the client (`None`: an address nobody knows, one client)
+    /// already has as many waiting as it may. Counted before anyone is asked who the caller is, so
+    /// one client can't hold every place.
+    fn enter(waiters: &'a Mutex<Waiters>, client: Option<&str>) -> Option<Waiting<'a>> {
+        let client = client.unwrap_or_default().to_string();
+        let mut w = waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let theirs = w.by_client.get(&client).copied().unwrap_or(0);
+        if w.all >= MIN_SEQ_WAITERS || theirs >= MIN_SEQ_WAITERS_PER_CLIENT {
             return None;
         }
-        Some(Waiting(n))
+        w.all += 1;
+        w.by_client.insert(client.clone(), theirs + 1);
+        Some(Waiting { waiters, client })
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        w.all -= 1;
+        match w.by_client.get_mut(&self.client) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => {
+                w.by_client.remove(&self.client);
+            }
+        }
     }
 }
 
@@ -118,7 +143,7 @@ impl Region {
             spools: Vec::new(),
             applied: tokio::sync::watch::channel(0).0,
             reading: tokio::sync::Mutex::new(None),
-            waiting: AtomicUsize::new(0),
+            waiting: Mutex::new(Waiters::default()),
         }
     }
 
@@ -186,14 +211,14 @@ impl Region {
     }
 
     /// Whether the replica reaches `seq` within [`MIN_SEQ_WAIT`]. Never for a `seq` past what the
-    /// home could have given ([`MIN_SEQ_AHEAD`]), nor past [`MIN_SEQ_WAITERS`] reads waiting: those
-    /// go home at once. One waiting read at a time reads the replica, every [`CATCH_UP_EVERY`];
-    /// the others watch what it reads.
-    async fn catch_up(&self, seq: u64) -> bool {
+    /// home could have given ([`MIN_SEQ_AHEAD`]), nor past [`MIN_SEQ_WAITERS`] reads waiting or
+    /// [`MIN_SEQ_WAITERS_PER_CLIENT`] of `client`'s: those go home at once. One waiting read at a
+    /// time reads the replica, every [`CATCH_UP_EVERY`]; the others watch what it reads.
+    async fn catch_up(&self, seq: u64, client: Option<&str>) -> bool {
         if self.fresh().newest().is_none_or(|n| seq > n.saturating_add(MIN_SEQ_AHEAD)) {
             return false;
         }
-        let Some(_waiting) = Waiting::enter(&self.waiting) else { return false };
+        let Some(_waiting) = Waiting::enter(&self.waiting, client) else { return false };
         let deadline = tokio::time::Instant::now() + MIN_SEQ_WAIT;
         let mut applied = self.applied.subscribe();
         loop {
@@ -335,7 +360,7 @@ async fn serve(State((region, served)): State<(Arc<Region>, Classify)>, req: Req
     // The caller has seen the home at `min` (a write's answer): never an answer older than that.
     // The replica gets a moment to reach it; else the home answers.
     if let Some(min) = min.filter(|m| *m > at.seq) {
-        match region.catch_up(min).await.then(check) {
+        match region.catch_up(min, client.as_deref()).await.then(check) {
             Some(Ok(now)) if now.seq >= min => at = now,
             _ => return region.forward(Request::from_parts(parts, body), client).await,
         }
@@ -352,4 +377,24 @@ async fn serve(State((region, served)): State<(Arc<Region>, Classify)>, req: Req
         h.insert(REGION_HEADER, v);
     }
     answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `X-Roll-Min-Seq` waits before anyone has said who the caller is: one address holds at
+    /// most its share of the node's waiting places, and its place is free again once it's done.
+    #[test]
+    fn one_client_never_holds_every_waiting_place() {
+        let waiters = Mutex::new(Waiters::default());
+        let theirs: Vec<_> = (0..MIN_SEQ_WAITERS_PER_CLIENT).map(|_| Waiting::enter(&waiters, Some("203.0.113.9")).expect("its share")).collect();
+        assert!(Waiting::enter(&waiters, Some("203.0.113.9")).is_none(), "past its share it goes home at once");
+        let other = Waiting::enter(&waiters, Some("198.51.100.4")).expect("another address still waits");
+        drop(theirs);
+        drop(other);
+        assert!(Waiting::enter(&waiters, Some("203.0.113.9")).is_some());
+        let w = waiters.lock().unwrap();
+        assert_eq!((w.all, w.by_client.len()), (0, 0), "all given back");
+    }
 }

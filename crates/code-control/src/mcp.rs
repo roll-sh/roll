@@ -515,6 +515,16 @@ fn tool(name: &str, title: &str, description: &str, props: Value, required: &[&s
     })
 }
 
+fn bot_access_schema() -> Value {
+    json!({
+        "description": "An admin can choose {mode: 'full'} for current and future repositories. A list limits access to the named repositories. An empty list grants none.",
+        "anyOf": [
+            { "type": "object", "properties": { "mode": { "type": "string", "enum": ["full"] } }, "required": ["mode"], "additionalProperties": false },
+            { "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }
+        ]
+    })
+}
+
 fn files_schema() -> Value {
     json!({
         "type": "object",
@@ -865,7 +875,7 @@ fn every_tool() -> Vec<Value> {
             "land",
             "Land",
             "Land a change, or edits directly. Returns status landed, queued (merge queue), blocked (with blockers) or conflict (with paths).",
-            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }) }),
+            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "A change: land its commits as they are (rebase), or as one commit with its title and number (squash); kept for its later landings" }) }),
             &[],
             false,
         ),
@@ -1146,9 +1156,10 @@ fn every_tool() -> Vec<Value> {
         tool(
             "make_bot",
             "Make a bot",
-            "Make a bot for the owner, as its admins do, or (a bot, with its turn's token) for the person waiting on you when they manage the owner's bots: within their rights, at most 5 a turn. Only handle is required; roll fills in the rest (a home, a provider, a face and colour, what it may reach). A bot never chooses how a bot pays, a budget, an allow-list or a lead. Each one is a receipt on your turn the person can undo.",
+            "Make a bot for the owner. An admin's new bot defaults to Full access within each asker's rights. A bot can make up to 5 bots a turn for a waiting admin, limited to its own current repositories and levels. It cannot grant Full access, choose how a bot pays, set a budget or an allow-list, or make a lead. Each bot it makes has a receipt the person can undo.",
             json!({
                 "owner": s("Owner of the new bot"), "handle": s("Its handle (lowercase)"), "display_name": s("Its name"), "role": s("What it's for, in a line"),
+                "access": bot_access_schema(),
                 "instructions": s("What it's told on every turn (markdown)"), "reports_to": json!({ "type": ["string", "null"], "description": "The lead it reports to (its handle); a lead making a bot is its lead unless this says otherwise" }),
                 "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }),
             }),
@@ -1179,8 +1190,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "set_bot_access",
             "Set what a bot may reach",
-            "Replace the full list of repos a bot may reach and at what level (within the setter's own rights). From a bot this asks the person waiting on it and nothing happens until they say yes.",
-            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": json!({ "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }) }),
+            "Enable Full access or replace the entire list of selected repositories within the admin's rights. A bot can only propose an explicit list for the waiting person to approve. Never build that list from a bot's filtered view.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": bot_access_schema() }),
             &["owner", "bot", "access"],
             false,
         ),
@@ -1291,7 +1302,7 @@ fn every_tool() -> Vec<Value> {
             "enqueue_change",
             "Queue a change to land",
             "Put a change in its repo's merge queue (a queue repo lands only tested trees): its position and queue entry. A change something blocks answers status \"blocked\" with its blockers, not an error; queueing a queued change answers its entry.",
-            json!({ "change": change, "lane": json!({ "type": "string", "enum": ["urgent", "normal"], "description": "urgent goes before normal (default normal)" }) }),
+            json!({ "change": change, "lane": json!({ "type": "string", "enum": ["urgent", "normal"], "description": "urgent goes before normal (default normal)" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "Land its commits as they are (rebase), or as one commit with its title and number (squash)" }) }),
             &["change"],
             false,
         ),
@@ -1404,7 +1415,7 @@ fn every_tool() -> Vec<Value> {
                 "owner": s("The owner it goes under (a bot's turn: leave it out for the turn's own space)"),
                 "name": s("Its name: letters, digits, - and _"),
                 "description": s("One line on it"),
-                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "Default public: anyone can read it. private: only the owner can" }),
+                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "public: anyone can read it; private: only the owner can. Default public for a person's own call; a bot's turn defaults to private" }),
                 "default_branch": s("Default \"main\""),
             }),
             &["name"],

@@ -79,7 +79,7 @@ fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<
     if !Code::writes(caller, &r) {
         return Err(cannot_summon(format!("Asking @{} on {} takes write access to it.", bot.handle, r.full_name())));
     }
-    if !rights.repos.contains_key(&r.id) {
+    if rights.permission_on(&r).is_none() {
         return Err(cannot_summon(format!("@{} has no access to {}.", bot.handle, r.full_name())));
     }
     Ok((kind.to_string(), sid, r))
@@ -90,9 +90,19 @@ fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<
 /// roll's tools, with no checkout (§2.1).
 pub(crate) fn chat_repo(code: &Code, bot: &BotRow, principal: &str) -> Result<Option<RepoRow>> {
     let rights = code.bot_caller_with(bot.clone(), None, Some(principal.to_string()))?;
-    let mut repos: Vec<(RepoRow, crate::RepoPermission)> = rights.repos.iter().filter_map(|(id, p)| code.db.repo_by_id(id).ok().flatten().map(|r| (r, *p))).collect();
-    repos.sort_by(|(a, pa), (b, pb)| pb.cmp(pa).then_with(|| a.full_name().cmp(&b.full_name())));
-    Ok(repos.into_iter().next().map(|(r, _)| r))
+    // Its space first (docs/code/bots.md §4.5), then the best repo in it, or none: an org's repo
+    // comes into a person's chat only through a placement card or a subject, never because the
+    // bot's access reaches it.
+    let chosen: Option<String> = code
+        .db
+        .sql()
+        .query_row("SELECT space FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1", params![bot.id, principal], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let space = chosen.unwrap_or_else(|| super::place::chat_home(bot, principal));
+    let mut access = rights.access.clone();
+    access.within(&space);
+    access.checkout(code)
 }
 
 fn message_of(b: &Value) -> Result<String> {

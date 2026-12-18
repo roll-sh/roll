@@ -5718,9 +5718,7 @@ impl FakeSecrets {
 }
 
 fn refused(r: search_control::secret_refs::Refused) -> String {
-    match r {
-        search_control::secret_refs::Refused::Forbidden(m) | search_control::secret_refs::Refused::Invalid(m) | search_control::secret_refs::Refused::Conflict(m) => m,
-    }
+    r.message().to_string()
 }
 
 #[async_trait::async_trait]

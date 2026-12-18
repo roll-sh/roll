@@ -103,6 +103,10 @@ pub enum Error {
     /// `limit`…).
     #[error("{2}")]
     Code(u16, &'static str, String),
+    /// 403 waiting on another person's approval (roll secrets' approved reveals): its code and
+    /// what to ask with, beside the message.
+    #[error("{0}")]
+    ApprovalRequired(Box<roll_auth::approval::Approval>),
 }
 
 impl IntoResponse for Error {
@@ -125,6 +129,7 @@ impl IntoResponse for Error {
             Error::Db(code_sql::Error::ReadOnly(_)) => return crate::evaluate::to_home(),
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
             Error::Code(status, code, _) => (StatusCode::from_u16(*status).unwrap_or(StatusCode::FORBIDDEN), *code),
+            Error::ApprovalRequired(a) => return (StatusCode::FORBIDDEN, Json(a.body())).into_response(),
         };
         (status, Json(serde_json::json!({ "error": self.to_string(), "code": code }))).into_response()
     }

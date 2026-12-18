@@ -588,10 +588,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // roll code: same object storage; previews branch roll Postgres and Redis; checks and
     // sandboxes read roll secrets once it's open (below).
     let code_secrets = secrets::ForCode::default();
+    // …and get their key for a change's preview from roll previews once it's open (below).
+    let check_keys = previews::CheckKeys::default();
     let code = match on.on(Product::Code) {
         true => {
             let data = code_preview::RollData { postgres: postgres.as_ref().map(|p| p.control.clone()), redis: redis.as_ref().map(|r| r.control.clone()) };
-            Some(start_code(&args, &auth, &home, &storage, std::sync::Arc::new(data), code_secrets.clone()).await?)
+            Some(start_code(&args, &auth, &home, &storage, std::sync::Arc::new(data), code_secrets.clone(), check_keys.clone()).await?)
         }
         false => None,
     };
@@ -728,6 +730,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             let p = previews::start(&args, &home, c, workspace.clone(), cluster.clone(), on_products, apps.as_ref().map(|a| a.apps.clone()))?;
             router = router.merge(roll_previews::api::router(p.engine.clone()));
             previews_engine = Some(p.engine.clone());
+            check_keys.set(p.engine.store.clone());
             if let Some(internal) = p.internal {
                 router = router.merge(internal);
             }
@@ -742,6 +745,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    // roll code emails people what their inbox says (their settings choose), through their account.
+    if let Some(c) = &code {
+        c.code.set_mailbox(std::sync::Arc::new(code::AccountsMail(accounts.clone())));
+    }
     // roll apps emails a project's owner what needs them, through their account.
     if let Some(a) = &apps {
         a.apps.set_mailbox(std::sync::Arc::new(apps::AccountsMail(accounts.clone())));
@@ -1126,11 +1133,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlq_", move |token, why| secrets.cancel_leaked_value_request(token, why));
     }
     let mut secrets_router = roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::from_roll_mcp));
-    // The home of several regions: each write's answer carries the beacon `seq` after it, so the
-    // caller's reads in a read region wait for it (docs/secrets/multi-region.md, 4.8).
+    // The home of several regions: each write's answer carries the beacon `seq` of the beat after
+    // it, so the caller's reads in a read region wait for it (docs/secrets/multi-region.md, 4.8).
     if regions.as_ref().is_some_and(|r| r.is_home()) {
         let s = secrets.clone();
-        secrets_router = roll_region::stamp(secrets_router, std::sync::Arc::new(move || s.beacon_beat().map_err(|e| e.to_string())), roll_secrets::region::writes);
+        secrets_router = roll_region::stamp(secrets_router, std::sync::Arc::new(move || s.beacon().map_err(|e| e.to_string())), roll_secrets::region::writes);
     }
     router = router.merge(secrets_router).merge(gateways.router());
     // The home of several regions: its beacon, beaten once a second on one node, asked by the
@@ -1188,6 +1195,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let hooks = e.clone();
         access.on_leaked("rlb_", move |secret, _why| hooks.revoke_leaked_hook(secret));
         access.on_leaked("rpb_", move |secret, _why| e.revoke_leaked_bypass(secret));
+    }
+    // What previews writes into roll code for a grant (a bot asked, a note's work item) is the
+    // gate's to decide, as that grant's own request to roll code would be.
+    if let Some(e) = &previews_engine {
+        let _ = e.gate.set(std::sync::Arc::new(access::PreviewsGate(access.clone())));
     }
     // The audit log streamed to SIEMs (it needs ROLL_SECRET_KEY to keep each sink's secret).
     access::sinks(&access, args.deployment_key(), cluster.clone());
@@ -1703,6 +1715,7 @@ async fn start_code(
     storage: &StorageConfig,
     data: std::sync::Arc<dyn code_preview::DataBranches>,
     secrets: secrets::ForCode,
+    check_keys: previews::CheckKeys,
 ) -> anyhow::Result<CodeNode> {
     // Blobs are fsynced before a write returns (a local directory; S3 always is durable).
     let objects = pg_storage::Objects::new_durable(storage)?;
@@ -1821,7 +1834,8 @@ async fn start_code(
         }
         _ => code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency),
     }
-    .with_secrets(std::sync::Arc::new(secrets.clone()));
+    .with_secrets(std::sync::Arc::new(secrets.clone()))
+    .with_preview_keys(std::sync::Arc::new(check_keys));
     // What a run costs where it runs: AWS's rates on Fargate, the operator's on their own node.
     let runner = match code_preview::RunnerRates::from_lookup(isolation.name(), |k| std::env::var(k).ok())? {
         Some(r) => {

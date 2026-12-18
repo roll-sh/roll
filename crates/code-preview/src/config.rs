@@ -9,6 +9,11 @@
 //! needs = ["build"]      # after build; skipped when build failed
 //! reuse = true           # a pass on the same inputs may stand for a run
 //!
+//! [checks.e2e]           # your own tests on the change's preview (docs/previews.md)
+//! image = "mcr.microsoft.com/playwright:v1.49.0"
+//! run = "npx playwright test"
+//! preview = true         # once the preview is ready at this head, with ROLL_PREVIEW_URL
+//!
 //! [preview]
 //! image = "node:22"
 //! build = "npm ci && npm run build" # once per revision, kept and started from (optional)
@@ -140,6 +145,11 @@ pub struct CheckSpec {
     /// Every run cold (`fresh = true`): the tree copied in, nothing of the repo's blessed state
     /// seen or kept (docs/code/ci.md).
     pub fresh: bool,
+    /// `preview = true`: it runs on the change's preview (roll previews), once that is ready at
+    /// the head it checks, with `ROLL_PREVIEW_URL` and, for the repo's own code, a key for that
+    /// one run (docs/previews.md, "Your own tests on the preview"). Only a change has a preview:
+    /// roll CI settles it as skipped anywhere else (`code_control::ci::on_preview`).
+    pub preview: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -391,6 +401,7 @@ struct RawCheck {
     env: BTreeMap<String, String>,
     secrets: Option<String>,
     fresh: Option<bool>,
+    preview: Option<bool>,
     /// roll CI's keys, checked by `code_control::settings::ci` (read from the default branch).
     #[serde(rename = "paths")]
     _paths: Option<toml::Value>,
@@ -518,6 +529,7 @@ impl RollToml {
                     env: env(&at, c.env)?,
                     secrets: secrets(&at, c.secrets)?,
                     fresh: c.fresh.unwrap_or(false),
+                    preview: c.preview.unwrap_or(false),
                 },
             );
         }

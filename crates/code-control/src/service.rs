@@ -291,6 +291,16 @@ impl Code {
         }
     }
 
+    /// The change of `r` people call `#number`: the one its host's merge request `number` became,
+    /// else the change roll numbered so, when that one isn't a merge request's (which goes by its
+    /// host's number, never by roll's).
+    pub fn change_called(&self, r: &RepoRow, number: u64) -> Result<Option<crate::model::Change>> {
+        if let Some(id) = crate::hosts::ingest::change_by_number(self, &r.id, number)? {
+            return Ok(self.db.change(&id)?);
+        }
+        Ok(self.db.change_by_number(&r.id, number)?.filter(|c| c.github_pr.is_none()))
+    }
+
     pub fn can_read(caller: &Caller, r: &RepoRow) -> bool {
         match caller {
             // A review app reads the repos it's installed on (private ones too).
@@ -357,10 +367,11 @@ impl Code {
         }
         let name = names::repo(s("name").unwrap_or("")).map_err(Error::Unprocessable)?;
         let mut default_branch = names::branch(s("default_branch").unwrap_or("main")).map_err(Error::Invalid)?;
-        let mut visibility = match s("visibility") {
-            None | Some("public") => Visibility::Public,
-            Some("private") => Visibility::Private,
-            Some(v) => return Err(Error::Invalid(format!("visibility must be public or private, not {v}"))),
+        let mut visibility = match input.get("visibility") {
+            None | Some(Value::Null) => Visibility::Public,
+            Some(Value::String(v)) if v == "public" => Visibility::Public,
+            Some(Value::String(v)) if v == "private" => Visibility::Private,
+            Some(v) => return Err(Error::Invalid(format!("visibility must be \"public\" or \"private\", not {v}"))),
         };
         let mut host = None;
         let github = match input.get("source") {
@@ -522,6 +533,10 @@ impl Code {
         if let Err(e) = self.objects.delete_prefix(&crate::releases::assets_prefix(&r.id)).await {
             tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's release files");
         }
+        // Its comments' pictures, the same way.
+        if let Err(e) = self.objects.delete_prefix(&crate::attachments::prefix(&r.id)).await {
+            tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's pictures");
+        }
         // Its queue worker notices the repo is gone and stops.
         self.unsettle(&r.id);
         self.drop_worktrees(&r.id);
@@ -649,7 +664,7 @@ impl Code {
 
     // ── writing and landing ──
 
-    fn signature(&self, caller: &Caller, author: Option<&Value>) -> Signature {
+    pub(crate) fn signature(&self, caller: &Caller, author: Option<&Value>) -> Signature {
         let (name, email) = match author {
             Some(Value::String(n)) => (Some(n.as_str()), None),
             Some(v) => (v.get("name").and_then(Value::as_str), v.get("email").and_then(Value::as_str)),
@@ -893,7 +908,7 @@ impl Code {
         self.kick_auto_land(c);
     }
 
-    fn emit_work(&self, w: &WorkItem) {
+    pub(crate) fn emit_work(&self, w: &WorkItem) {
         self.emit(&w.repo_id, "work", serde_json::to_value(w).unwrap_or_default());
         if matches!(w.state, WorkState::Done | WorkState::Closed)
             && let Err(e) = self.blocker_finished(&w.id)
@@ -1332,9 +1347,11 @@ impl Code {
                 self.audit_review_bypass(r, caller, Some(&c.id), &head)?;
             }
         }
+        // Its commits, or (squashing) its one changeset.
+        let tip = self.land_tip(r, c, &self.signature(caller, None)).await?;
         self.db.set_change_state(&c.id, ChangeState::Queued, None, None)?;
         self.emit_change(&self.change_or_404(&c.id)?);
-        match self.land(r, None, head, Some(&c.id)).await {
+        match self.land(r, None, tip, Some(&c.id)).await {
             Ok(LandOutcome::Landed(l)) => {
                 self.landed_by(self.credit(caller).as_ref(), r, &l);
                 self.mark_landed(c, &l, crate::inbox::person(self, caller)?.as_deref())?;
@@ -1376,7 +1393,7 @@ impl Code {
                 self.emit_work(&self.work_view(wi)?);
             }
         }
-        Ok(())
+        self.close_referenced(&c, by)
     }
 
     pub fn report_check(&self, c: &Change, input: &Value) -> Result<Change> {
