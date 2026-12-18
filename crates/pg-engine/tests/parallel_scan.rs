@@ -2364,9 +2364,8 @@ fn seq_projected_body() {
     use pg_engine::exec::scan::SEQ_SKIPPED;
     for (q, unmade) in [
         ("SELECT * FROM sp OFFSET 19990", 19989),
-        // (A LIMIT with the OFFSET is the scan's own bound, `ScanPlan::limit`: its rows are
-        // made, as before. Left for the next candidate.)
-        ("SELECT id, k FROM sp LIMIT 4 OFFSET 12345", 0),
+        // (A LIMIT with the OFFSET is the scan's own bound too, `ScanPlan::limit`.)
+        ("SELECT id, k FROM sp LIMIT 4 OFFSET 12345", 12344),
         // (A system column is a value the projection makes: its rows are made.)
         ("SELECT ctid, t FROM sp OFFSET 19996", 0),
         ("SELECT k FROM sp OFFSET 30000", 19999),
