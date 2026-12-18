@@ -251,9 +251,7 @@ export type BotActionKind =
   /** A GitHub repository imported on the person's yes (§4.6): `target` is the new repo (`repo_…`); not undoable. */
   | "repo.imported"
   /** The turn's person's own profile (§7.9): only that person undoes these, never an admin. */
-  | "profile.saved" | "profile.forgotten"
-  /** A GitHub repository imported on the person's yes (§4.5): `target` is the new repo (`repo_…`); not undoable. */
-  | "repo.imported";
+  | "profile.saved" | "profile.forgotten";
 export interface BotAction {
   id: string;
   kind: BotActionKind;
@@ -588,8 +586,7 @@ export interface BotRequest {
     sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
     /** A placement card's outcome: what was made (`{repo: "owner/name"}`), or why nothing was. */
     place?: { made: { repo?: string } | null } | { error: string; code: string | null } | null;
-    /** An import's outcome (§4.6). */
-    /** `request`: a new connect card when the sign-in died before the yes. */
+    /** An import's outcome (§4.6); `request` is a new connect card when the sign-in died before the yes. */
     github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null; request?: string | null };
   } | null;
   answered_by: string | null;

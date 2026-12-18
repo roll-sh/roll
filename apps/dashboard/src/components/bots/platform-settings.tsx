@@ -52,10 +52,14 @@ export function PlatformForm({ bot: b, canChange, onSave }: { bot: BotRow; canCh
   };
   const projects = ws.projects;
   const picked = p.projects;
+  // The last picked project stays on: turning it off would widen to every project, which is
+  // "Every project"'s to do, said out loud.
+  const last = (id: string) => picked?.length === 1 && picked[0] === id;
   const toggleProject = (id: string) => {
+    if (last(id)) return;
     const was = picked ?? [];
     const next = was.includes(id) ? was.filter((y) => y !== id) : [...was, id];
-    void save({ projects: next.length ? next : null });
+    void save({ projects: next });
   };
   const shown = more ? projects : projects.slice(0, 8);
   const off = !canChange || busy;
@@ -86,7 +90,7 @@ export function PlatformForm({ bot: b, canChange, onSave }: { bot: BotRow; canCh
               Every project
             </Chip>
             {shown.map((x) => (
-              <Chip key={x.id} on={!!picked?.includes(x.id)} disabled={off} onClick={() => toggleProject(x.id)}>
+              <Chip key={x.id} on={!!picked?.includes(x.id)} disabled={off || last(x.id)} title={last(x.id) ? "Its only project. Choose Every project to widen." : undefined} onClick={() => toggleProject(x.id)}>
                 {x.name}
               </Chip>
             ))}
@@ -119,12 +123,13 @@ function Chips({ label, hint, children }: { label: string; hint: string | null; 
   );
 }
 
-function Chip({ on, disabled, onClick, children }: { on: boolean; disabled: boolean; onClick: () => void; children: ReactNode }) {
+function Chip({ on, disabled, title, onClick, children }: { on: boolean; disabled: boolean; title?: string; onClick: () => void; children: ReactNode }) {
   return (
     <button
       type="button"
       aria-pressed={on}
       disabled={disabled}
+      title={title}
       onClick={onClick}
       className={`inline-flex h-7 items-center rounded-full border px-2.5 text-[12.5px] transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-default max-sm:h-9 ${
         on ? "border-line-2 bg-fg/[0.07] text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"

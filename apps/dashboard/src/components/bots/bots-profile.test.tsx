@@ -89,7 +89,7 @@ it("lets the person pick one of their own repositories for an org's bot, and ans
   const answering = { request: r, text: "", setText: () => {}, busy: null, error: null, errorCode: null, answer: vi.fn(), onKey: () => {} };
   render(<GithubPickCard request={r} handle="rev" owner="acme" answering={answering} onPicked={picked} />);
   await userEvent.click(screen.getByRole("button", { name: "Choose…" }));
-  const list = await screen.findByRole("listbox", { name: "Your GitHub repositories" });
+  const list = await screen.findByRole("list", { name: "Your GitHub repositories" });
   await within(list).findByText("ada/shop");
   expect(within(list).queryByText("acme/readonly")).toBeNull();
   await userEvent.type(screen.getByRole("textbox", { name: "Find a repository" }), "sho");
@@ -97,4 +97,23 @@ it("lets the person pick one of their own repositories for an org's bot, and ans
   await userEvent.click(within(list).getByText("ada/shop"));
   expect(bots.answer).toHaveBeenCalledExactlyOnceWith("acme", "brq_pick", { option: "pick", text: "ada/shop" });
   await waitFor(() => expect(picked).toHaveBeenCalled());
+});
+
+it("closes the picker on Escape without closing the panel around it, and gives focus back to Choose", async () => {
+  const { RepoPicker } = await import("./github-cards");
+  const r = { ...request({ id: "brq_pick", kind: "github" }), github: { action: "pick" as const, reason: null, owner: "ada", repo: null } };
+  code.githubRepos.mockResolvedValue({ installations: [], repos: [], install_url: null, truncated: false });
+  // The teammate panel closes on an Escape nothing else took (teammate-host.tsx).
+  const panelCloses = vi.fn();
+  render(
+    <div onKeyDown={(e) => e.key === "Escape" && !e.defaultPrevented && panelCloses()}>
+      <RepoPicker request={r} owner="acme" />
+    </div>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Choose…" }));
+  await screen.findByRole("textbox", { name: "Find a repository" });
+  await userEvent.keyboard("{Escape}");
+  expect(screen.queryByRole("textbox", { name: "Find a repository" })).toBeNull();
+  expect(panelCloses).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Choose…" })).toHaveFocus();
 });

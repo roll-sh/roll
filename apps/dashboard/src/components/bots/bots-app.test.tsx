@@ -12,12 +12,17 @@ const confirmAccess = vi.hoisted(() => vi.fn());
 vi.mock("@/components/confirm-dialog", async (orig) => ({ ...(await orig()), confirmAction: confirmAccess }));
 // The owner's stream, as a handler the test calls.
 const stream = vi.hoisted(() => ({ on: null as null | ((ev: import("@/lib/bots-events").BotLiveEvent, owner: string) => void) }));
+vi.mock("@/lib/workspace-store", async (orig) => ({
+  ...(await orig()),
+  useWorkspace: () => ({ status: "ready", projects: [{ id: "prj_shop", name: "shop", description: "", icon: null, created_at: T0, resources: [] }, { id: "prj_docs", name: "docs", description: "", icon: null, created_at: T0, resources: [] }], inventory: new Map(), kinds: new Set(), spend: new Map(), staged: {} }),
+}));
 vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: (_: string[], on: typeof stream.on) => ((stream.on = on), true) }));
 
 const { InboxCard } = await import("./needs-you");
 const { Composer } = await import("./chat");
 const { Schedules } = await import("./schedules");
 const { ProfileBody, RepositoryAccess } = await import("./bot-settings");
+const { PlatformForm } = await import("./platform-settings");
 
 beforeEach(() => {
   for (const f of [bots.access, bots.setAccess, confirmAccess]) f.mockReset();
@@ -139,6 +144,22 @@ describe("Needs you", () => {
     expect(bots.answer).toHaveBeenCalledWith("acme", "brq_1", { option: "keep", text: null });
   });
 
+  it("never answers a card with its own buttons by a number key: 1 on a platform delete does nothing", async () => {
+    const del = request({
+      kind: "approval",
+      platform: { approval: "apr_1", tool: "redis_delete_database", product: "redis", action: "delete", resource: "rds_1" },
+      title: "@rev asks to: delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)",
+      body: "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)",
+      options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }],
+    });
+    render(<InboxCard item={{ ...item(), request: del }} now={T0 + 60} onAnswered={vi.fn()} />);
+    const card = screen.getByRole("article");
+    card.focus();
+    fireEvent.keyDown(card, { key: "1" });
+    expect(bots.answer).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Yes" })).toBeInTheDocument();
+  });
+
   it("answers a request with choices in words alone", async () => {
     bots.answer.mockResolvedValue(request({ state: "answered" }));
     const onAnswered = vi.fn();
@@ -235,4 +256,16 @@ describe("a bot's schedules", () => {
     act(() => stream.on!({ type: "bot_routine", routine: { id: "bsc_1", bot: "bot_rev", deleted: true } }, "acme"));
     expect(screen.queryByText("List the flaky tests")).toBeNull();
   });
+});
+
+it("keeps a bot to the one project picked: its chip can't widen it to every project", async () => {
+  const bot = { ...publicBot(), owner: "acme", handle: "rev", platform: { enabled: true, products: null, projects: ["prj_shop"], available: ["redis", "workspace"], reaches: ["redis", "workspace"] } } as unknown as BotRow;
+  const onSave = vi.fn().mockResolvedValue(undefined);
+  render(<PlatformForm bot={bot} canChange onSave={onSave} />);
+  const where = screen.getByRole("group", { name: "Where" });
+  const shop = within(where).getByRole("button", { name: "shop" });
+  expect(shop).toHaveAttribute("aria-pressed", "true");
+  expect(shop).toBeDisabled();
+  await userEvent.click(within(where).getByRole("button", { name: "docs" }));
+  expect(onSave).toHaveBeenLastCalledWith({ platform: { projects: ["prj_shop", "prj_docs"] } });
 });

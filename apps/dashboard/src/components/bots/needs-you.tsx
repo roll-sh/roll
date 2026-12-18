@@ -230,7 +230,7 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
             <span className="text-muted">{subjectWord}</span>
           )}
         </span>
-        <Tag>{KIND[r.kind]}</Tag>
+        <Tag>{KIND[r.kind] ?? "Request"}</Tag>
         <time dateTime={new Date(r.created_at * 1000).toISOString()} title={formatDateTime(r.created_at)} className="hidden shrink-0 text-[11.5px] text-subtle tabular-nums sm:inline">
           {ago(r.created_at, now)}
         </time>
@@ -257,7 +257,7 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
                     <ArrowUpRight className="size-3.5" />
                   </Link>
                 )}
-                {r.github && !r.place && (r.github.action === "pick" ? <RepoPicker request={{ ...r, github: r.github }} owner={item.owner} onPicked={() => onAnswered(item, "Picked a repository")} /> : r.github.action !== "import" && <ConnectGithubButton request={{ ...r, github: r.github }} />)}
+                {r.github && !r.place && (r.github.action === "pick" ? <RepoPicker request={{ ...r, github: r.github }} owner={item.owner} onPicked={() => onAnswered(item, "Picked a repository")} /> : (r.github.action === "connect" || r.github.action === "install") && <ConnectGithubButton request={{ ...r, github: r.github }} />)}
                 {!here && (
                   <Link href={session} className="ml-auto inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg max-sm:min-h-9">
                     {item.subject.kind === "chat" ? "Chat" : "Session"}

@@ -10,7 +10,7 @@ export function ImportProgress({ imp }: { imp: RepoImport }) {
   if (imp.state === "done")
     return (
       <span className="inline-flex items-center gap-1 text-muted">
-        <Check aria-hidden className="size-3.5" />
+        <Check aria-hidden strokeWidth={1.5} className="size-3.5" />
         Imported
       </span>
     );

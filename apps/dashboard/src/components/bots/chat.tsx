@@ -282,7 +282,8 @@ function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatCon
     const g = { ...r, github: r.github };
     if (r.github.action === "import") return <GithubImportCard request={g} handle={handle} answering={x} />;
     if (r.github.action === "pick") return <GithubPickCard request={g} handle={handle} owner={owner} answering={x} onPicked={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
-    return <GithubConnectCard request={g} handle={handle} answering={x} />;
+    if (r.github.action === "connect" || r.github.action === "install") return <GithubConnectCard request={g} handle={handle} answering={x} />;
+    // An action this dashboard doesn't know yet: the generic card below, its words and choices.
   }
   if (r.profile_secret) return <ProfileSecretCard request={{ ...r, profile_secret: r.profile_secret }} handle={handle} owner={owner} answering={x} onSaved={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
   return (
