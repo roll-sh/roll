@@ -326,8 +326,10 @@ impl Engine {
     /// rules name for that Neon project and branch now, else the one the branch was made with (the
     /// rules moved on since, and it's still to be deleted). Read by roll secrets as whoever wrote
     /// it into the rules, may now (`Reveal::read`: roll secrets' `resolve_as`, audited there),
-    /// as the preview's repo, untrusted unless the project trusts its changes with production
-    /// (as a sign-in's references are).
+    /// as the preview's repo, untrusted unless the preview's secrets read as trusted
+    /// ([`Engine::secrets_trusted`]: the project trusts its changes with production, and each
+    /// rule reading an environment that asks for approved reveals, `database.key` too, still
+    /// holds its lasting approval).
     /// `None`: neither the rules nor the branch name a key for it.
     pub(crate) async fn neon_access(&self, preview: &str, parent: &str) -> anyhow::Result<Option<Access>> {
         let api = self.neon.get().cloned().ok_or_else(|| anyhow::anyhow!("Neon isn't reachable from this node"))?;
@@ -347,7 +349,7 @@ impl Engine {
                 (kept.key, kept.by)
             }
         };
-        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let untrusted = !self.secrets_trusted(&r, &s).await?;
         let (project, repo, at, writer) = (r.project_id.clone(), r.repo.clone(), reference.clone(), by.clone());
         let key = tokio::task::spawn_blocking(move || reveal.read(&project, crate::canvas_resource(&repo), untrusted, &at, &writer))
             .await?

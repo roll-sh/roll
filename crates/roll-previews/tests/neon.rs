@@ -90,8 +90,12 @@ async fn neon() -> (String, Arc<Neon>) {
 
 /// roll secrets as previews see it: the operator may reveal the development environment, and the
 /// Neon key reads only as them. Every read is recorded (as which resource, whether untrusted).
+/// The rules named in `unheld` are those whose lasting approval roll secrets no longer holds.
 #[derive(Default)]
-struct Secrets(Mutex<Vec<(roll_workspace::Kind, bool)>>);
+struct Secrets {
+    reads: Mutex<Vec<(roll_workspace::Kind, bool)>>,
+    unheld: Mutex<Vec<String>>,
+}
 
 impl roll_previews::ports::Reveal for Secrets {
     fn may_reveal(&self, who: &roll_previews::ports::Asker<'_>, _: &str, env: &str, _: &str) -> bool {
@@ -105,7 +109,7 @@ impl roll_previews::ports::Reveal for Secrets {
         if maker == "operator" { Ok(()) } else { Err(format!("{maker} may not")) }
     }
     fn read(&self, _: &str, (kind, _): (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> Result<String, String> {
-        self.0.lock().push((kind, untrusted));
+        self.reads.lock().push((kind, untrusted));
         match (reference, maker) {
             (REFERENCE, "operator") => Ok(KEY.into()),
             _ => Err(format!("{maker} may not read {reference}")),
@@ -114,8 +118,9 @@ impl roll_previews::ports::Reveal for Secrets {
     fn keep_lasting(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &[roll_previews::ports::Reads], _: &[roll_previews::ports::Reads]) -> roll_previews::Result<Vec<Value>> {
         Ok(Vec::new())
     }
-    fn unheld(&self, _: &str, _: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
+    fn unheld(&self, _: &str, reads: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
+        let unheld = self.unheld.lock();
+        Ok(reads.iter().filter(|r| unheld.contains(&r.rule)).map(|r| format!("{}: {} asks for approved reveals", r.rule, r.env)).collect())
     }
     fn asks_approval(&self, _: &str, _: &str) -> Result<bool, String> {
         Ok(false)
@@ -173,7 +178,7 @@ async fn a_preview_gets_a_neon_branch_that_goes_with_it() {
     assert!(var("DATABASE_URL_PRJ_DB").is_some(), "roll's own Postgres beside it is suffixed: {vars:?}");
 
     // The key: read as the preview's repo, and nowhere after.
-    assert!(secrets.0.lock().iter().all(|(k, _)| *k == roll_workspace::Kind::Repo));
+    assert!(secrets.reads.lock().iter().all(|(k, _)| *k == roll_workspace::Kind::Repo));
     assert!(!vars.iter().any(|(_, v)| v.contains(KEY)), "not in its services' environment");
     let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect();
     assert!(said.iter().any(|m| m.contains("branched neon:wispy-pond-1/br-main-1")), "{said:?}");
@@ -254,12 +259,83 @@ async fn a_forks_preview_follows_the_fork_rule_for_neon() {
     e.engine.pass().await.unwrap();
     let fork = e.engine.store.row_by_change("chg_fk").unwrap().unwrap();
     assert!(!e.engine.store.resources(&fork.id).unwrap().iter().any(|r| r.kind == Kind::Neon), "no Neon branch for a fork by default");
-    assert!(n.branches.lock().is_empty() && secrets.0.lock().is_empty(), "nor the key read for it");
+    assert!(n.branches.lock().is_empty() && secrets.reads.lock().is_empty(), "nor the key read for it");
     let (status, body) = put_rules(&e, json!({ "data_forks": "same" })).await;
     assert_eq!(status, 200, "{body}");
     e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
     assert!(e.engine.store.resources(&fork.id).unwrap().iter().any(|r| r.kind == Kind::Neon && r.state == ResourceState::Ready));
     assert_eq!(n.branches.lock().len(), 1);
-    assert!(secrets.0.lock().iter().all(|(_, untrusted)| *untrusted), "read for a fork's preview as untrusted");
+    assert!(secrets.reads.lock().iter().all(|(_, untrusted)| *untrusted), "read for a fork's preview as untrusted");
+}
+
+/// The Neon key is read as trusted only as #2987's rule says a trusted preview's secrets are
+/// (docs/previews.md, "Secrets"): with production allowed and a trusted change, a key whose
+/// environment asks for approved reveals and whose rule (`database: key`) no longer holds its
+/// lasting approval in roll secrets is read as untrusted; held, as trusted.
+#[tokio::test]
+async fn a_neon_key_without_its_lasting_approval_is_read_untrusted() {
+    async fn reads(unheld: &[&str]) -> (Vec<bool>, Vec<String>) {
+        let (e, n, secrets) = neon_env().await;
+        // The key's environment isn't the base: it's one of the rules' reads of another environment.
+        let mut s = e.engine.store.settings(&e.project).unwrap();
+        (s.secrets.base, s.secrets.allow_production) = ("production".into(), true);
+        e.engine.store.put_settings(&e.project, &s).unwrap();
+        *secrets.unheld.lock() = unheld.iter().map(|r| r.to_string()).collect();
+        e.code.open(change("chg_1", 7));
+        e.engine.pass().await.unwrap();
+        e.engine.pass().await.unwrap();
+        let p = e.engine.store.row_by_change("chg_1").unwrap().unwrap();
+        assert!(p.trusted, "a trusted change's preview");
+        assert_eq!(n.branches.lock().len(), 1, "branched either way");
+        let said = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect();
+        (secrets.reads.lock().iter().map(|(_, untrusted)| *untrusted).collect(), said)
+    }
+    let (untrusted, said) = reads(&["database: key"]).await;
+    assert!(!untrusted.is_empty() && untrusted.iter().all(|u| *u), "no lasting approval for the key's rule: read untrusted ({untrusted:?})");
+    assert!(said.iter().any(|m| m.contains("resolve as untrusted") && m.contains("database: key")), "{said:?}");
+    let (untrusted, _) = reads(&[]).await;
+    assert!(!untrusted.is_empty() && untrusted.iter().all(|u| !*u), "held: read trusted ({untrusted:?})");
+}
+
+/// roll never deletes a Neon branch it didn't make: the branch it recorded, once Neon says it's
+/// named otherwise or is a branch of another parent, stays, and the preview's teardown says roll
+/// refused. Once it's the preview's own again, it goes with the preview.
+#[tokio::test]
+async fn a_neon_branch_that_isnt_the_previews_is_never_deleted() {
+    let (e, n, _) = neon_env().await;
+    e.code.open(change("chg_1", 7));
+    e.engine.pass().await.unwrap();
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_1").unwrap().unwrap();
+    let ours = n.branches.lock()[0].clone();
+    assert_eq!(ours.0, "br-made-0");
+    e.code.edit("chg_1", |c| c.open = false);
+    let refused = |set: (String, String)| {
+        *n.branches.lock() = vec![(ours.0.clone(), set.0.clone(), set.1.clone())];
+        let (e, n) = (&e, &n);
+        let id = p.id.clone();
+        async move {
+            for _ in 0..2 {
+                e.engine.store.update(&id, |row| row.next_at = 0).ok();
+                e.engine.pass().await.unwrap();
+            }
+            assert!(n.deleted.lock().is_empty() && n.branches.lock().len() == 1, "{set:?}: the branch stays");
+            e.engine.store.row(&id).expect("the preview waits").error.unwrap_or_default()
+        }
+    };
+    // Renamed in Neon since: someone else's branch now.
+    let error = refused(("production-copy".into(), ours.2.clone())).await;
+    assert!(error.contains("refusing to delete the Neon branch br-made-0") && error.contains("production-copy"), "{error}");
+    // The preview's name, but under another parent.
+    let error = refused((ours.1.clone(), "br-other-9".into())).await;
+    assert!(error.contains("refusing to delete the Neon branch br-made-0: it isn't a branch of br-main-1"), "{error}");
+    // Its own again: it goes with the preview.
+    *n.branches.lock() = vec![ours.clone()];
+    for _ in 0..2 {
+        e.engine.store.update(&p.id, |row| row.next_at = 0).ok();
+        e.engine.pass().await.unwrap();
+    }
+    assert!(e.engine.store.row(&p.id).is_err(), "the preview is gone");
+    assert_eq!(*n.deleted.lock(), vec![ours.0.clone()]);
 }

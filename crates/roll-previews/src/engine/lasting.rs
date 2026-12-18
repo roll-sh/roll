@@ -33,7 +33,7 @@ impl Engine {
     /// allow production, whose every read of an environment that asks for approved reveals still
     /// has its lasting approval in roll secrets (asked now, never cached). One that doesn't
     /// resolves as untrusted, said once in its activity.
-    pub(super) async fn secrets_trusted(&self, r: &Row, s: &Settings) -> anyhow::Result<bool> {
+    pub(crate) async fn secrets_trusted(&self, r: &Row, s: &Settings) -> anyhow::Result<bool> {
         if !(s.secrets.allow_production && r.trusted) {
             return Ok(false);
         }
