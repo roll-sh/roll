@@ -4484,6 +4484,9 @@ impl TxnState {
                 true => true,
                 false => {
                     let _catalog = self.db.with_xids(|x| x.register_snapshot_in(self.xmin_slot.as_ref(), Some(self.id)));
+                    // (The virtual transaction id's lock, which that wait sleeps on: 18.6's
+                    // backend has it from its transaction's start.)
+                    self.hold_own_xact_lock();
                     self.lock(&key, mode, policy, &what)?
                 }
             }
