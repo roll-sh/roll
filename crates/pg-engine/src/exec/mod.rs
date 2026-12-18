@@ -358,7 +358,10 @@ pub trait Node {
     /// sequential scan that reads its chunks on this thread (`Computed::whole`) says yes;
     /// its rows are then read through `next_stored_batch` alone. False: nothing was changed but
     /// what `Computed::whole` changes (`nodes::read_in_chunks` need not ask again).
-    fn stored_rows(&mut self, _ctx: &ExecCtx) -> Result<bool> {
+    /// `picked`: the reader takes out of each row the columns this node was opened to make
+    /// and no other (a projection that moves columns, `ProjectNode::stored_rows`), so a
+    /// column it wasn't asked for may be there as stored where a made row has a NULL.
+    fn stored_rows(&mut self, _picked: bool, _ctx: &ExecCtx) -> Result<bool> {
         Ok(false)
     }
 

@@ -3812,8 +3812,9 @@ pub static STORED_ROWS: crate::counter::Counter = crate::counter::Counter::new()
 pub static STORED_MADE: crate::counter::Counter = crate::counter::Counter::new();
 
 /// Whether a scan decoding by `d` can hand its rows on as they are stored
-/// (`run_rows_stored`): whole rows of the table and nothing done to them here.
-fn stores(d: &Decode) -> bool {
+/// (`run_rows_stored`): whole rows of the table and nothing done to them here. `picked`: its
+/// reader takes the columns read out of each row (`Node::stored_rows`), whichever they are.
+fn stores(d: &Decode, picked: bool) -> bool {
     d.spec.is_none()
         && d.stages.is_empty()
         && d.proj.is_none()
@@ -3827,7 +3828,7 @@ fn stores(d: &Decode) -> bool {
         // (Every column read: a row made for its reader has the others NULL, a column
         // block's made row too, a stored one has them all. A mask shorter than the table's
         // columns leaves the rest out.)
-        && d.need.as_ref().is_none_or(|n| n.len() >= d.missing.len() && n.iter().all(|&x| x))
+        && (picked || d.need.as_ref().is_none_or(|n| n.len() >= d.missing.len() && n.iter().all(|&x| x)))
 }
 
 /// One row of `run_rows_stored`: the stored row `bytes` under `key`, its out-of-line values
@@ -3835,16 +3836,20 @@ fn stores(d: &Decode) -> bool {
 /// header when it is of `width` columns (None). Some: it isn't (written before a column
 /// was added; or of 256 columns and more, its count's first byte not its width): the row
 /// with its values put back, for the caller to make.
+/// `need`: the columns read (`Decode::need`; None: all). Where its reader picks those out
+/// of the row (`stores`' `picked`) the others' out-of-line values are not read: their
+/// pointers stay.
 #[inline]
 fn stored_row<'a>(
     width: usize,
     key: &[u8],
     bytes: &'a [u8],
+    need: Option<&[bool]>,
     fetch: &mut dyn FnMut(&[u8]) -> Result<bytes::Bytes>,
     b: &mut super::StoredBatch,
 ) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
     let row = if crate::storage::toast::has_external(bytes) {
-        std::borrow::Cow::Owned(crate::storage::toast::splice(key, bytes, None, fetch)?)
+        std::borrow::Cow::Owned(crate::storage::toast::splice(key, bytes, need, fetch)?)
     } else {
         std::borrow::Cow::Borrowed(bytes)
     };
@@ -3869,6 +3874,9 @@ fn stored_row<'a>(
 #[inline(never)]
 fn run_rows_stored(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, stopped: &dyn Fn() -> bool, lazy: &mut LazyBuf) -> bool {
     let width = d.missing.len();
+    // (The columns read, where they aren't all of them: a reader that picks them out of
+    // each row, `stores`' `picked`.)
+    let need = d.need.as_ref().filter(|n| n.len() < width || n.iter().any(|&x| !x));
     let mut b = super::StoredBatch::default();
     let (mut over, mut n, mut made, mut err) = (0u32, 0u32, 0u64, None);
     let fill_passed = scan.passed();
@@ -3879,9 +3887,9 @@ fn run_rows_stored(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, stopped:
         }
         over += fill_passed.take() as u32;
         let put = r.and_then(|(key, bytes)| {
-            if let Some(row) = stored_row(width, key, bytes, &mut |k| lazy.fetch(k), &mut b)? {
+            if let Some(row) = stored_row(width, key, bytes, need.map(|n| &**n), &mut |k| lazy.fetch(k), &mut b)? {
                 made += 1;
-                crate::storage::row::encode_row_into(&mut b.bytes, &d.row_with(key, &row, None)?);
+                crate::storage::row::encode_row_into(&mut b.bytes, &d.row_with(key, &row, need)?);
                 b.ends.push(b.bytes.len() as u32);
             }
             Ok(())
@@ -5127,9 +5135,9 @@ impl ParScan {
 
     /// Before the scan's first row: its rows are to be read as they are stored
     /// (`next_stored`), when it runs on this thread and does nothing to a row but make it
-    /// (`stores`). False: nothing changed.
-    pub fn take_stored(&mut self) -> bool {
-        let fits = self.results.is_empty() && self.jobs.is_none() && self.inline.as_ref().is_some_and(|i| i.cur.is_none() && stores(&i.d));
+    /// (`stores`, `picked` as there). False: nothing changed.
+    pub fn take_stored(&mut self, picked: bool) -> bool {
+        let fits = self.results.is_empty() && self.jobs.is_none() && self.inline.as_ref().is_some_and(|i| i.cur.is_none() && stores(&i.d, picked));
         self.stored = fits;
         fits
     }
@@ -5391,6 +5399,7 @@ mod tests {
             4,
             &key,
             &stored,
+            None,
             &mut |k: &[u8]| {
                 asked.push(k.to_vec());
                 Ok(bytes::Bytes::from(big_bytes.clone()))
@@ -5405,13 +5414,13 @@ mod tests {
         let mut plain = vec![ROW_HEADER];
         put_varint(&mut plain, 9);
         plain.extend_from_slice(&encode_row(&small));
-        assert!(stored_row(4, &key, &plain, &mut nothing, &mut b).unwrap().is_none());
+        assert!(stored_row(4, &key, &plain, None, &mut nothing, &mut b).unwrap().is_none());
         let rows: Vec<&[u8]> = b.rows().collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(format!("{:?}", decode_row(rows[0]).unwrap()), format!("{vals:?}"));
         assert_eq!(format!("{:?}", decode_row(rows[1]).unwrap()), format!("{small:?}"));
         // (Of another width: given back whole, nothing appended.)
-        let back = stored_row(5, &key, &plain, &mut nothing, &mut b).unwrap();
+        let back = stored_row(5, &key, &plain, None, &mut nothing, &mut b).unwrap();
         assert_eq!(back.as_deref(), Some(&plain[..]));
         assert_eq!(b.ends.len(), 2);
     }
@@ -5444,13 +5453,15 @@ mod tests {
             ahead: None,
             proj: None,
         };
-        assert!(stores(&d(None)));
-        assert!(stores(&d(Some(&[true, true, true]))));
-        assert!(!stores(&d(Some(&[true, false, true]))), "a column unread");
-        assert!(!stores(&d(Some(&[true, true]))), "a mask of fewer columns than the table's");
-        assert!(!stores(&Decode { with_key: true, ..d(None) }));
-        assert!(!stores(&Decode { filtered: true, ..d(None) }));
-        assert!(!stores(&Decode { proj: Some(Box::from([0u32, 1])), ..d(None) }));
+        assert!(stores(&d(None), false));
+        assert!(stores(&d(Some(&[true, true, true])), false));
+        assert!(!stores(&d(Some(&[true, false, true])), false), "a column unread");
+        assert!(stores(&d(Some(&[true, false, true])), true), "a column unread, by a reader that picks its columns");
+        assert!(!stores(&d(Some(&[true, true])), false), "a mask of fewer columns than the table's");
+        assert!(!stores(&Decode { with_key: true, ..d(None) }, false));
+        assert!(!stores(&Decode { filtered: true, ..d(None) }, false));
+        assert!(!stores(&Decode { filtered: true, ..d(None) }, true));
+        assert!(!stores(&Decode { proj: Some(Box::from([0u32, 1])), ..d(None) }, false));
     }
 
     #[test]
