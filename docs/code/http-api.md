@@ -1283,7 +1283,11 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
             duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
             blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
-            changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
+            changes: string[], linked: {id, number, title, state}[] /* the same changes, named: those that do it, and those
+            whose title or body says they close it (GitHub's closing keywords: close, closes, closed, fix, fixes, fixed,
+            resolve, resolves, resolved, then `#12` or `owner/repo#12`, outside code; 20 at most a change). Landing such a
+            change closes the issue as done: one in another repo only while whoever landed it (else who opened it) can
+            write that repo then */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
