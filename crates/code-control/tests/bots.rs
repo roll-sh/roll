@@ -4179,6 +4179,9 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
 
 // ── roll's platform in a turn (§5.14) ──
 
+/// A grant's flow guard marks in the fake: (untrusted, private), each by what set it.
+type GrantMarks = (Option<String>, Option<String>);
+
 /// A grant roll code minted: its id, rules, person and whether someone waits on its turn.
 #[derive(Clone)]
 struct Minted {
@@ -4194,8 +4197,8 @@ struct Platform {
     minted: Mutex<Vec<Minted>>,
     retired: Mutex<Vec<String>>,
     rules: Mutex<BTreeMap<String, Value>>,
-    /// Each grant's marks, as roll-access keeps them: (untrusted, private) by what set them.
-    marks: Mutex<BTreeMap<String, (Option<String>, Option<String>)>>,
+    /// Each grant's marks, as roll-access keeps them, by what set them.
+    marks: Mutex<BTreeMap<String, GrantMarks>>,
     /// Whether what a turn made is in use now.
     in_use: AtomicBool,
     /// Retiring fails while this is set (roll-access didn't answer).
