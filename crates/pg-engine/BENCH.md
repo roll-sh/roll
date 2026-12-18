@@ -9636,6 +9636,46 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## The sequential scan a row at a time, levers B, C and D (2026-12-18, agent 362)
+
+`cand/a362-42` (HANDOFF, the section of the same name). Dist builds on origin `8d1a2b790d`: b79 lever A (origin), n82 B+C, n83 B+C+D; M user instructions a statement, 1,000,000 rows, workers off, a fresh server an arm, B N N' N' N B; no measurement overlapped a batch train. 18.6's figures are lever A's section's.
+
+| statement | b79 | n82 (B+C) | | n83 (+D) | | 18.6 |
+|---|---|---|---|---|---|---|
+| `SELECT k FROM a361g_t UNION ALL SELECT k + 20 … OFFSET` (agent 361's control) | 2,976.4, 2,976.5 | 2,157.6, 2,157.6 | -27.51% | 2,157.6, 2,157.9 | -27.51% | 1,148.0 |
+| `SELECT k FROM a361g_t OFFSET 999999` | 1,294.5, 1,294.5 | 885.1, 885.1 | -31.63% | 152.5, 152.5 | -88.22% | 511.9 |
+| `SELECT k + 20 … OFFSET` | 1,596.6, 1,596.6 | 1,187.2, 1,187.2 | -25.64% | 1,189.1, 1,189.3 | -25.51% | 566.0 |
+| `SELECT * FROM a361g_t OFFSET 999999` | 1,969.5, 1,969.5 | 1,561.1, 1,561.1 | -20.74% | 152.5, 152.5 | -92.26% | 305.9 |
+| `SELECT k FROM s32 OFFSET 999999` | 1,392.7, 1,392.7 | 928.0, 928.0 | -33.37% | 154.7, 154.7 | -88.89% | 510.5 |
+| `SELECT * FROM s32 OFFSET 999999` | 1,776.9, 1,776.9 | 1,313.2, 1,319.1 | -25.93% | 154.7, 154.8 | -91.29% | 304.6 |
+| sent: `SELECT k FROM a361g_t` | 1,717.9, 1,717.9 | 1,308.4, 1,308.4 | -23.83% | 1,308.4, 1,308.5 | -23.83% | 1,282.2 |
+| sent: `SELECT * FROM a361g_t` | 3,641.8, 3,641.8 | 3,233.3, 3,233.3 | -11.21% | 3,233.4, 3,233.5 | -11.21% | 2,873.8 |
+| sent: `SELECT * FROM s32` | 2,585.1, 2,585.1 | 2,121.3, 2,129.1 | -17.79% | 2,129.2, 2,129.2 | -17.64% | 2,103.1 |
+| `SELECT id, k FROM a361g_t LIMIT 5 OFFSET 500000` | 695.6, 695.6 | 474.2, 474.2 | -31.83% | 450.2, 450.2 | -35.28% | |
+| `SELECT k … WHERE k >= 0 OFFSET 999999` | 2,209.1, 2,209.1 | 2,212.1, 2,212.1 | +0.14% | 2,214.1, 2,214.2 | +0.23% | 619.9 |
+| `UPDATE s32 SET r = r + 1 WHERE k = 7` (rolled back) | 1,940.2, 1,940.2 | 1,944.1, 1,944.6 | +0.21% | 1,944.5, 1,944.6 | +0.22% | |
+| `DELETE FROM s32 WHERE k = 7` (rolled back) | 550.1, 550.1 | 550.1, 550.1 | -0.00% | 550.1, 550.1 | -0.01% | |
+| `SELECT count(k) FROM a361g_t` | 298.5, 298.6 | 298.5, 298.6 | +0.00% | 298.5, 298.6 | +0.01% | 573.0 |
+
+**In a store that writes column blocks** (ROLL_COLBLOCKS):
+
+| statement | b79 | n82 | | n83 | |
+|---|---|---|---|---|---|
+| `SELECT k … OFFSET` | 1,297.5 | 888.1 | -31.55% | 155.6 | -88.01% |
+| `SELECT * … OFFSET` | 1,974.0 | 1,565.5 | -20.69% | 157.0 | -92.05% |
+| `SELECT * FROM s32 OFFSET` | 2,152.7 | 1,688.9 | -21.54% | 530.6 | -75.35% |
+| sent: `SELECT k`; `SELECT *` | 1,720.9; 3,646.2 | 1,311.5; 3,237.9 | -23.79%; -11.20% | 1,311.5; 3,237.9 | -23.79%; -11.20% |
+| the filtered scan; the UPDATE | 2,212.1; 2,692.7 | 2,215.1; 2,696.8 | +0.14%; +0.15% | 2,217.2; 2,697.1 | +0.23%; +0.16% |
+
+**Off this path, and the row by an exact count:**
+
+| | b79 | n83 | |
+|---|---|---|---|
+| two int keys sorted, `… ORDER BY r, id OFFSET 999999`, 4MB; 1GB | 2,412.4; 2,194.7 | 2,404.4; 2,183.2 | -0.33%; -0.52% |
+| two of twelve columns sorted, 4MB; 1GB | 3,094.2; 2,269.5 | 3,090.1; 2,261.5 | -0.13%; -0.35% |
+| TPC-H SF1, the 22 (G), B N N B | 65.084, 65.112 | 65.077, 65.090 | -0.02%; every hash equal; q05 -0.25%, none else past 0.08% |
+| `SELECT a FROM pb OFFSET 99999`, instructions a row (Intel PT; lever A's from its own section, this hold's trace of it incomplete; n82) | 1,568.6 | 1,120.8 (B+C) | `emit` 222, `note_fetch` 32, `lazy_scan` 20, one `stored_tid` 59, one `tracked` 18 gone |
+
 ## The sequential scan a row at a time, lever A: the scan makes its projection's rows (2026-12-17, agent 362)
 
 `cand/a362-41` (HANDOFF, the section of the same name). Dist builds, user instructions a statement of the server, workers off, a fresh server an arm, A B A B: b74 origin `27b194979f`, n74 the change on it; b77 / n77 the same on origin `01e8173135`; PostgreSQL 18.6 from the reference container. `a361g_t`: 1,000,000 rows `(id int, k int, t text, f float8)`; `s32`: three int columns of it. No measurement overlapped a batch train.
