@@ -242,4 +242,8 @@ impl roll_workspace::Sessions for FeedSessions {
     fn session_live(&self, user: &str, session: &str) -> Result<bool, String> {
         self.0.session_live(user, session).map_err(|e| e.to_string())
     }
+
+    fn is_admin(&self, user: &str) -> Result<bool, String> {
+        self.0.user(user).map(|u| u.admin && !u.disabled).map_err(|e| e.to_string())
+    }
 }

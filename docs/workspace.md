@@ -412,16 +412,21 @@ written, never at the next poll. Code: `crates/roll-workspace/src/feed.rs`.
   a group, or through an org: as `GET …/projects/{id}`) and their grant reads (`R`,
   `Actor::allowed`). Before it hands anything over, and every 15 s, it asks again whether its
   session or token still works (roll accounts' `session_live`, roll-access's `try_grant` and
-  `try_within`) and reads the grant again (`try_session`, elevations included). One that doesn't
-  work any more gets `event: reset` with `{code: "credential"}` and the stream ends; the reconnect
-  is refused. The project set is read again for every event that can change it for this caller (a
+  `try_within`) and reads the grant again (`try_session`, elevations included); an admin's session
+  (which reads as the operator) is asked whether they're still one. One that doesn't work any more,
+  or no longer reads as it did, gets `event: reset` with `{code: "credential"}` and the stream ends;
+  the reconnect is decided again. What the grant allows of a project is asked of every event it
+  would hand over, so a token narrowed or an elevation over stops at once. The project set is read again for every event that can change it for this caller (a
   project made in their namespace or one of their orgs, their own `member.*` or `invite.accepted`,
   a role given to one of their groups, a transfer, a loss), and in full every minute (an org's base
   role or a group's members change with no project event). Someone taken out of a project gets the
   `member.removed` (or `member.deactivated`, or an org transfer's `member.removed` with
   `reason: "org_transfer"`) about themselves and nothing of the project after it; its members,
   groups' and org's people get its `project.deleted`. A token must still read a project to hear of
-  its loss; a session's rules were its memberships. An invite's `email` only for whoever manages the
+  its deletion; a person always hears of their own removal (a session's rules, and a person's
+  token's, were the memberships it took away). A deleted org project's `project.deleted` reaches only
+  the org's people who reached it (an admin or owner, or a member while the base project role isn't
+  `none`). An invite's `email` only for whoever manages the
   project. A move between projects names neither project to the other.
 - **Cursors are opaque.** `next` and each event's `cursor` (`w1…`) are a keyed permutation of
   `gseq` (four Feistel rounds of HMAC-SHA256 under a key kept in `feed_state`), so they say nothing
@@ -474,8 +479,9 @@ roll apps says `ready` from the one place production's active deployment changes
 `Store::switch_active` succeeds. A tell that's lost (a crash after the product's commit, before the
 tell) is the sweep's: the lease's holder asks the product about every resource `creating` for more
 than 10 minutes (`Workspace::probe`, each product's answer: roll code's `import_probe`, roll apps'
-`provisioning_probe`), clears the ones that are ready or gone, says the ones that failed, and asks
-again 10 minutes later about the rest. The dashboard lets a product's own word win over a
+`provisioning_probe`, where a canceled first deploy is a failure), clears the ones that are ready or
+gone (a `resource.state` event, so the card moves), says the ones that failed, and asks again 10
+minutes later about the rest (`asked`; when it started, `at`, stays). The dashboard lets a product's own word win over a
 `creating`: a card its product says is running (or failed) shows that.
 
 ### Parts of a resource

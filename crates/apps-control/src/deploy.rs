@@ -1289,6 +1289,7 @@ impl Apps {
             Ok(_) => match self.store.deployments(service, PRODUCTION, 1, None) {
                 Ok(d) => match d.first() {
                     Some(d) if d.status == DeployStatus::Failed => Probe::Failed(d.error.clone().unwrap_or_else(|| "its first deploy failed".into())),
+                    Some(d) if d.status == DeployStatus::Canceled => Probe::Failed("its first deploy was canceled".into()),
                     _ => Probe::Creating,
                 },
                 Err(_) => Probe::Unknown,

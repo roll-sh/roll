@@ -72,6 +72,8 @@ pub(crate) fn migrate(db: &code_sql::Db) -> Result<()> {
     db.add_column("project_events", "gseq", "INTEGER")?;
     db.ensure_schema(SCHEMA)?;
     db.ensure_schema(events::PROVISIONING_SCHEMA)?;
+    // When the sweep last asked its product about it (`at` stays when it started).
+    db.add_column("provisioning", "asked", "INTEGER")?;
     Ok(())
 }
 
@@ -130,6 +132,8 @@ impl Row {
 pub trait Sessions: Send + Sync {
     /// `Ok(false)`: signed out, revoked or expired. `Err`: couldn't tell (asked again later).
     fn session_live(&self, user: &str, session: &str) -> std::result::Result<bool, String>;
+    /// Whether `user` is an admin now (an admin's session reads as the operator).
+    fn is_admin(&self, user: &str) -> std::result::Result<bool, String>;
 }
 
 /// What a product says of a resource it's making ([`Workspace::probe`]).
@@ -152,8 +156,9 @@ pub type ProbeFn = Arc<dyn Fn(&str) -> Probe + Send + Sync>;
 pub enum Credential {
     /// The operator's own (no grant): always.
     Operator,
-    /// A signed-in person's session (an admin's too).
-    Session { user: String, session: String },
+    /// A signed-in person's session; `admin`: they were an admin when it opened (reading as the
+    /// operator), asked again as it reads.
+    Session { user: String, session: String, admin: bool },
     /// A token (`tok_…`), a person's or the operator's.
     Token { grant: String },
 }
@@ -172,9 +177,9 @@ impl Credential {
 /// Which projects a reader sees, read with its grant as it is now.
 #[derive(Clone, Debug)]
 enum Reach {
-    /// The operator's scope (every project), each project's answer remembered until the next
-    /// refresh: `(sees, manages)`.
-    All(HashMap<String, (bool, bool)>),
+    /// The operator's scope (every project): whether each project exists, remembered; what the
+    /// grant allows of it is asked every time.
+    All(HashMap<String, bool>),
     /// A person's: the projects they reach and their grant reads, and whether they manage each.
     Some(HashMap<String, bool>),
 }
@@ -212,11 +217,18 @@ impl Viewer {
     pub fn refresh(&mut self, ws: &Workspace) -> bool {
         match &self.credential {
             Credential::Operator => true,
-            Credential::Session { user, session } => {
-                if let Some(s) = ws.sessions.get()
-                    && let Ok(false) = s.session_live(user, session)
-                {
-                    return false;
+            Credential::Session { user, session, admin } => {
+                if let Some(s) = ws.sessions.get() {
+                    if let Ok(false) = s.session_live(user, session) {
+                        return false;
+                    }
+                    // An admin who isn't any more (or a person made one): what this stream reads
+                    // as changed, so it ends and the reconnect is decided again.
+                    if let Ok(now) = s.is_admin(user)
+                        && now != *admin
+                    {
+                        return false;
+                    }
                 }
                 // An admin acting as the operator has no rules of their own to read again.
                 if self.actor.user.is_none() {
@@ -289,11 +301,12 @@ impl Viewer {
     /// One project's answer, read again.
     fn recheck(&mut self, c: &Conn<'_>, project: &str) {
         let scope = self.actor.scope();
-        let sees = crate::owner_of(c, scope, project).is_ok() && self.actor.allowed(project, roll_auth::scope::Action::Read);
+        let exists = crate::owner_of(c, scope, project).is_ok();
+        let sees = exists && self.actor.allowed(project, roll_auth::scope::Action::Read);
         let manages = sees && self.actor.manages(project);
         match &mut self.reach {
             Reach::All(memo) => {
-                memo.insert(project.to_string(), (sees, manages));
+                memo.insert(project.to_string(), exists);
             }
             Reach::Some(map) => {
                 if sees {
@@ -305,18 +318,15 @@ impl Viewer {
         }
     }
 
-    /// Whether the reader sees `project` (and manages it), as last read.
+    /// Whether the reader sees `project` (and manages it): in what they reach as last read, and
+    /// what their grant allows as last refreshed (asked every time: a token narrowed or an elevation
+    /// over stops at once, never at the next full read).
     fn sees(&mut self, c: &Conn<'_>, project: &str) -> Option<bool> {
-        match &mut self.reach {
-            Reach::Some(map) => map.get(project).copied(),
-            Reach::All(memo) => {
-                if !memo.contains_key(project) {
-                    let sees = crate::owner_of(c, Scope::All, project).is_ok() && self.actor.allowed(project, roll_auth::scope::Action::Read);
-                    memo.insert(project.to_string(), (sees, sees && self.actor.manages(project)));
-                }
-                memo.get(project).and_then(|(s, m)| s.then_some(*m))
-            }
-        }
+        let reached = match &mut self.reach {
+            Reach::Some(map) => map.contains_key(project),
+            Reach::All(memo) => *memo.entry(project.to_string()).or_insert_with(|| crate::owner_of(c, Scope::All, project).is_ok()),
+        };
+        (reached && self.actor.allowed(project, roll_auth::scope::Action::Read)).then(|| self.actor.manages(project))
     }
 
     /// Whether the reader is known to reach `project`, with no read (the operator: always asked).
@@ -339,6 +349,11 @@ impl Viewer {
             "group.role_set" => s("group").is_some_and(|g| self.groups.contains(g)),
             _ => false,
         }
+    }
+
+    /// Whether `r` is the reader's own removal (or deactivation) from its project.
+    fn own_removal(&self, r: &Row) -> bool {
+        matches!(r.kind.as_str(), "member.removed" | "member.deactivated") && self.actor.user.is_some() && r.subject.as_deref() == self.actor.user.as_deref()
     }
 
     /// Whether `r` is about the reader losing its project (handed over even once it's lost).
@@ -508,23 +523,28 @@ impl Workspace {
     }
 
     /// Ask each product about the resources `creating` longer than [`STUCK_MS`] (a tell that was
-    /// lost: a crash between its commit and the tell): clear what's ready or gone, say what failed,
-    /// and wait another while on the rest. How many it settled.
+    /// lost: a crash between its commit and the tell): clear what's ready or gone (a
+    /// `resource.state` event, so its card moves), say what failed, and ask again a while later
+    /// about the rest (when it started stays as it was). How many it settled.
     pub fn sweep_provisioning(&self, now: i64) -> Result<usize> {
-        let stuck: Vec<(String, String)> = self.db.read(|c| c.query("SELECT kind, ref FROM provisioning WHERE state = 'creating' AND at < ? ORDER BY at LIMIT 100", [now - STUCK_MS], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        let stuck: Vec<(String, String)> = self.db.read(|c| {
+            c.query(
+                "SELECT kind, ref FROM provisioning WHERE state = 'creating' AND at < ?1 AND (asked IS NULL OR asked < ?1) ORDER BY at LIMIT 100",
+                [now - STUCK_MS],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })?;
         let mut settled = 0;
         for (kind, r#ref) in stuck {
             let Ok(k) = crate::Kind::parse(&kind) else { continue };
             let probe = self.probes.read().expect("probes").get(k.as_str()).cloned();
             let answer = probe.map_or(Probe::Unknown, |p| p(&r#ref));
             match answer {
-                Probe::Ready => self.provisioning(k, &r#ref, Provisioning::Ready, None)?,
+                // Gone: nothing to make any more; its card stops saying it's being made.
+                Probe::Ready | Probe::Gone => self.provisioning(k, &r#ref, Provisioning::Ready, None)?,
                 Probe::Failed(e) => self.provisioning(k, &r#ref, Provisioning::Failed, Some(&e))?,
-                Probe::Gone => {
-                    self.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM provisioning WHERE kind = ? AND ref = ? AND state = 'creating'", [kind.as_str(), r#ref.as_str()])?))?;
-                }
                 Probe::Creating | Probe::Unknown => {
-                    self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE provisioning SET at = ? WHERE kind = ? AND ref = ? AND state = 'creating'", params![now, kind, r#ref])?))?;
+                    self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE provisioning SET asked = ? WHERE kind = ? AND ref = ? AND state = 'creating'", params![now, kind, r#ref])?))?;
                     continue;
                 }
             }
@@ -632,7 +652,7 @@ impl Workspace {
                        (subject = ?3 AND kind IN ('member.removed', 'member.deactivated')) OR \
                        (kind = 'project.deleted' AND project_id IN ( \
                           SELECT project_id FROM deleted_members WHERE user_id = ?3 UNION \
-                          SELECT dp.id FROM deleted_projects dp JOIN org_members om ON om.org_id = dp.owner WHERE om.user_id = ?3 UNION \
+                          SELECT dp.id FROM deleted_projects dp JOIN org_members om ON om.org_id = dp.owner JOIN orgs o ON o.id = om.org_id WHERE om.user_id = ?3 AND (om.role <> 'member' OR o.base_project <> 'none') UNION \
                           SELECT dg.project_id FROM deleted_group_roles dg JOIN group_members gm ON gm.group_id = dg.group_id WHERE gm.user_id = ?3))) \
                      ORDER BY gseq LIMIT ?4"
                 ),
@@ -649,8 +669,10 @@ impl Workspace {
         for r in rows {
             match viewer.sees(c, &r.project) {
                 Some(manages) => out.push(viewer.event(self, r, manages)?),
-                // A token's must still read the project; a session's rules were its memberships.
-                None if viewer.loss(r) && (viewer.own_rules() || viewer.actor.allowed(&r.project, roll_auth::scope::Action::Read)) => out.push(viewer.event(self, r, false)?),
+                // Their own removal always (a session's rules were its memberships, a person's token
+                // acts within them); anything else of a project they lost only while their grant
+                // still reads it.
+                None if viewer.loss(r) && (viewer.own_rules() || viewer.own_removal(r) || viewer.actor.allowed(&r.project, roll_auth::scope::Action::Read)) => out.push(viewer.event(self, r, false)?),
                 None => {}
             }
         }
@@ -663,7 +685,6 @@ impl Workspace {
     /// fed by the node's reader. `Reset` first when the cursor can't be followed.
     pub fn stream(self: &Arc<Self>, mut viewer: Viewer, after: Option<String>) -> Result<LiveStream> {
         let rx = self.hub.tx.subscribe();
-        self.start_hub();
         let mut backlog = VecDeque::new();
         let cursor = self.db.read(|c| {
             viewer.reach_all(c)?;
@@ -678,11 +699,14 @@ impl Workspace {
                 Some(Err(e)) => return Err(e),
             })
         })?;
+        // The reader (re)starts from where this stream is, so what it reads next is what the
+        // stream needs next.
+        self.start_hub(cursor);
         let now = tokio::time::Instant::now();
         Ok(LiveStream { ws: self.clone(), viewer, cursor, rx, backlog, catch_up: true, ended: false, checked: now, reached: now })
     }
 
-    fn start_hub(self: &Arc<Self>) {
+    fn start_hub(self: &Arc<Self>, from: i64) {
         if self.hub.running.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -693,7 +717,8 @@ impl Workspace {
         let weak = Arc::downgrade(self);
         let mut worker = self.db.worker(FEED_CHANNEL);
         rt.spawn(async move {
-            let start = weak.upgrade().and_then(|ws| ws.db.read(|c| Self::head_row(c, FEED_HEAD)).ok()).unwrap_or(0);
+            let head = weak.upgrade().and_then(|ws| ws.db.read(|c| Self::head_row(c, FEED_HEAD)).ok()).unwrap_or(0);
+            let start = head.min(from);
             if let Some(ws) = weak.upgrade() {
                 ws.hub.high.store(start, Ordering::SeqCst);
             }
@@ -875,23 +900,22 @@ impl LiveStream {
         }
         let (ws, mut v) = (self.ws.clone(), self.viewer.clone());
         let (v, events) = tokio::task::spawn_blocking(move || {
+            // What it reached before this batch, under the grant as it was: its loss is handed
+            // over all the same (a session's rules were the membership the loss took away).
+            let before: HashSet<String> = recheck.iter().filter(|p| v.known(p) && v.actor.allowed(p, roll_auth::scope::Action::Read)).cloned().collect();
             if !v.refresh(&ws) {
                 return Ok::<_, Error>((v, None));
             }
             let events = ws.db.read(|c| {
-                // Who reached what before this batch: their loss is handed over all the same.
-                let before: HashMap<String, Option<bool>> = recheck.iter().map(|p| (p.clone(), v.sees(c, p))).collect();
                 for p in &recheck {
                     v.recheck(c, p);
                 }
                 let mut out = Vec::new();
                 for r in &fresh {
-                    let now = v.sees(c, &r.project);
-                    let was = before.get(&r.project).copied().unwrap_or(now);
-                    match (now, was) {
-                        (Some(m), _) => out.push(v.event(&ws, r, m)?),
-                        (None, Some(_)) if v.loss(r) => out.push(v.event(&ws, r, false)?),
-                        _ => {}
+                    match v.sees(c, &r.project) {
+                        Some(m) => out.push(v.event(&ws, r, m)?),
+                        None if before.contains(&r.project) && v.loss(r) => out.push(v.event(&ws, r, false)?),
+                        None => {}
                     }
                 }
                 Ok::<_, Error>(out)
@@ -926,8 +950,21 @@ mod tests {
         }
         assert_ne!(&ws.seal(1).unwrap()[..6], &ws.seal(2).unwrap()[..6]);
         assert_eq!(ws.unseal("w1zz").unwrap(), None);
-        // Ahead of the head (a restored database): start again from the head.
-        let ahead = ws.seal(1_000).unwrap();
-        assert!(matches!(ws.db.read(|c| ws.position(c, &ahead)), Err(Error::Resync(_))));
+        // Well-formed but outside what's kept: below the floor, or ahead of the head (a restored
+        // database). Start again from the head.
+        ws.db
+            .write(|c| {
+                for (row, at) in [(FEED_HEAD, 10), (FLOOR, 5)] {
+                    c.execute("INSERT INTO project_event_heads (project_id, seq) VALUES (?, ?) ON CONFLICT (project_id) DO UPDATE SET seq = excluded.seq", params![row, at])?;
+                }
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        let at = |n: i64| ws.db.read(|c| ws.position(c, &ws.seal(n).unwrap()));
+        assert_eq!(at(7).unwrap(), 7);
+        assert_eq!((at(5).unwrap(), at(10).unwrap()), (5, 10));
+        for n in [4, 11, 1_000] {
+            assert!(matches!(at(n), Err(Error::Resync(next)) if next == ws.seal(10).unwrap()), "{n}");
+        }
     }
 }

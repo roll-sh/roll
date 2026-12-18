@@ -316,7 +316,7 @@ impl Caller {
     fn viewer(&self) -> crate::Viewer {
         let credential = match (&self.person, &self.grant) {
             (_, Some(g)) if g.kind != roll_auth::GrantKind::Session => crate::Credential::Token { grant: g.id.to_string() },
-            (Some(p), _) => crate::Credential::Session { user: p.user.clone(), session: p.session.clone() },
+            (Some(p), _) => crate::Credential::Session { user: p.user.clone(), session: p.session.clone(), admin: p.admin },
             (None, _) => crate::Credential::Operator,
         };
         crate::Viewer::new(self.actor(), credential)
