@@ -6,6 +6,9 @@ import { expect, it, vi } from "vitest";
 const navigate = vi.fn();
 vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<typeof import("@tanstack/react-router")>()), useNavigate: () => navigate, useBlocker: () => {} }));
 vi.mock("@/components/link", () => ({ Link: ({ href, children }: { href: string; children: ReactNode }) => <a href={href}>{children}</a> }));
+// The editor's colours load the highlighter on mount (`import()`), which would outlive a test and
+// fail the run at teardown: these tests are about editing, so no colours.
+vi.mock("./editor-paint", async (orig) => ({ ...(await orig<typeof import("./editor-paint")>()), useEditorTokens: () => null }));
 vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig<typeof import("@/lib/viewer")>()), useViewer: () => ({ status: "signed_in" }), canChange: () => true }));
 
 const { codeApi } = await import("@/lib/code-api");

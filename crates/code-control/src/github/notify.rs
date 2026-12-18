@@ -325,9 +325,10 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
     let regressions = env.and_then(regressions_status);
     let browser = env.and_then(browser_checks_status);
     let notes = env.and_then(|e| e.open_notes.as_ref()).map(notes_status);
+    let sign_off = env.and_then(|e| e.sign_off.as_ref()).map(sign_off_status);
     // Statuses go out when they change for this head, not on every wake and sleep.
     let state_key = format!("pv-state:{}", c.id);
-    let state_now = format!("{sha}:{status:?}:{deploy:?}:{description}:{visual:?}:{speed:?}:{regressions:?}:{browser:?}:{notes:?}");
+    let state_now = format!("{sha}:{status:?}:{deploy:?}:{description}:{visual:?}:{speed:?}:{regressions:?}:{browser:?}:{notes:?}{}", sign_off.as_ref().map(|s| format!(":{s:?}")).unwrap_or_default());
     if mark(code, &state_key)?.as_deref() == Some(state_now.as_str()) {
         return Ok(());
     }
@@ -433,6 +434,13 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
         && let Some((state, why)) = &notes
     {
         hub.client.create_status(l.installation_id, &l.owner, &l.repo, &sha, state, "roll/notes", Some(why), log_url.as_deref()).await.map_err(gh)?;
+    }
+    // The people named sign off on its preview (Chromatic's UI Review, of the preview as a whole):
+    // pending until every one asked has, in roll.
+    if rules.status
+        && let Some((state, why)) = &sign_off
+    {
+        hub.client.create_status(l.installation_id, &l.owner, &l.repo, &sha, state, SIGN_OFF, Some(why), log_url.as_deref()).await.map_err(gh)?;
     }
     // The deployment: one per head, its status following the preview; the last one goes
     // inactive when the preview is removed.
@@ -688,6 +696,22 @@ fn notes_status(n: &crate::model::PreviewOpenNotes) -> (&'static str, String) {
     match n.open {
         0 => ("success", "Every note on the preview is resolved".into()),
         _ => ("pending", format!("{} on the preview: resolve them there", n.said())),
+    }
+}
+
+/// The status a sign-off posts.
+pub(crate) const SIGN_OFF: &str = "roll/sign-off";
+
+/// The `roll/sign-off` status, with the project's `sign_off` rule: pending until everyone asked
+/// has signed off on the preview at its head (counts only: a status is public, and its people are
+/// the project's).
+fn sign_off_status(s: &crate::model::PreviewSignOff) -> (&'static str, String) {
+    let (signed, asked) = (s.signed.len(), s.signed.len() + s.waiting.len());
+    match s.state.as_str() {
+        "signed" => ("success", format!("Signed off by everyone asked ({asked})")),
+        "waiting" => ("pending", format!("{signed} of {asked} signed off on the preview: the rest sign off in roll")),
+        "nobody" => ("pending", "Nobody named to sign off on the preview can: name someone other than its author".into()),
+        _ => ("pending", "They're asked to sign off once the preview is up at this head".into()),
     }
 }
 
@@ -1193,6 +1217,31 @@ fn earlier_line(earlier: &[crate::model::PreviewEarlier]) -> Option<String> {
     (!links.is_empty()).then(|| format!("\nEarlier pushes: {}.\n", links.join(", ")))
 }
 
+/// The comment's lines on the other changes its services run (`@roll preview with …`): which
+/// services, which change (linked where it's shown) and its head. Every word is checked here,
+/// where it's written: names and a number, a plain `https://` link or none.
+fn with_lines(with: &[crate::model::PreviewWith]) -> Option<String> {
+    let name = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric() || "-_./#".contains(*c)).take(210).collect::<String>();
+    let lines: Vec<String> = with
+        .iter()
+        .take(5)
+        .filter_map(|w| {
+            let change = name(&w.change);
+            let (repo, _) = change.split_once('#')?;
+            let head: String = w.head.strip_prefix("cs_").unwrap_or(&w.head).chars().filter(|c| c.is_ascii_alphanumeric()).take(10).collect();
+            let services: Vec<String> = w.services.iter().take(10).map(|s| format!("`{}`", name(s).replace(['/', '#'], ""))).collect();
+            let who = if services.is_empty() { format!("`{repo}`") } else { services.join(", ") };
+            let linked = match w.url.as_deref().filter(|u| u.starts_with("https://") && !u.contains([')', '(', ' ', '\n', '|', '<', '>'])) {
+                Some(url) => format!("[{change}]({url})"),
+                None => format!("`{change}`"),
+            };
+            let runs = if w.services.len() == 1 { "runs" } else { "run" };
+            Some(format!("{who} {runs} {linked} at `{head}`, until that change lands or closes (`@roll preview without {repo}` puts it back)."))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| format!("\n{}\n", lines.join("\n")))
+}
+
 /// The comment's warning that the preview is about to go (its TTL, or a keep, running out).
 fn expiry_line(ms: i64) -> Option<String> {
     let at = chrono::DateTime::from_timestamp_millis(ms)?;
@@ -1231,6 +1280,7 @@ pub(crate) fn preview_statuses(c: &Change) -> Vec<(&'static str, &'static str, S
         ("roll/regressions", regressions_status(e)),
         ("roll/browser-checks", browser_checks_status(e)),
         ("roll/notes", e.open_notes.as_ref().map(notes_status)),
+        (SIGN_OFF, e.sign_off.as_ref().map(sign_off_status)),
     ] {
         if let Some((state, why)) = found {
             out.push((context, state, why));
@@ -1363,6 +1413,9 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
                 "Costs about ${:.2} a month asleep and ${:.3} an hour in use. It sleeps when nobody visits; the first request wakes it.\n",
                 e.sleeping_usd_month, e.active_usd_hour
             ));
+            if let Some(lines) = with_lines(&e.with) {
+                out.push_str(&lines);
+            }
             if let Some(line) = earlier_line(&e.earlier) {
                 out.push_str(&line);
             }
@@ -1621,6 +1674,7 @@ mod preview_tests {
             rehearsal: None,
             screenshot_url: None,
             expires_at: None,
+            with: Vec::new(),
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
@@ -1644,6 +1698,7 @@ mod preview_tests {
             regressions_compared: false,
             base_branch: None,
             visual_review: None,
+            sign_off: None,
             notes: Vec::new(),
             issues: Vec::new(),
         };
@@ -1665,6 +1720,12 @@ mod preview_tests {
         let earlier = |url: &str| crate::model::PreviewEarlier { service: "web".into(), head: "cs_1a2b3c4d5e6f".into(), url: url.into(), own_data: true };
         assert_eq!(earlier_line(&[earlier("https://web-1a2b3c4d5e-pr7-shop.preview.roll.site")]).as_deref(), Some("\nEarlier pushes: [web at `1a2b3c4d5e`](https://web-1a2b3c4d5e-pr7-shop.preview.roll.site) (on its own data).\n"));
         assert_eq!(earlier_line(&[earlier("javascript:alert(1)"), earlier("https://x/a)b")]), None, "only plain links");
+        let with = |url: &str| crate::model::PreviewWith { services: vec!["api".into()], change: "acme/api#481".into(), head: "cs_9c1d2e3f4a5b6c".into(), url: Some(url.into()) };
+        assert_eq!(
+            with_lines(&[with("https://github.com/acme/api/pull/481")]).as_deref(),
+            Some("\n`api` runs [acme/api#481](https://github.com/acme/api/pull/481) at `9c1d2e3f4a`, until that change lands or closes (`@roll preview without acme/api` puts it back).\n")
+        );
+        assert!(with_lines(&[with("javascript:alert(1)")]).unwrap().contains("`api` runs `acme/api#481` at"), "only a plain link");
         let bc = |name: &str, state: &str| crate::model::PreviewBrowserCheck { service: "web".into(), name: name.into(), state: state.into() };
         assert_eq!(
             browser_checks_line(&[bc("checkout`](x)", "failed"), bc("home", "passed"), bc("search", "pending")]).as_deref(),
@@ -1681,6 +1742,11 @@ mod preview_tests {
         assert_eq!(browser_checks_status(&ruled), Some(("failure", "1 of 2 production browser checks failed".to_string())));
         ruled.browser_checks[1].state = "passed".into();
         assert_eq!(browser_checks_status(&ruled).map(|x| x.0), Some("success"));
+        // A sign-off waits, in counts (a status is public), until everyone asked has.
+        let sign = |state: &str, signed: &[&str], waiting: &[&str]| sign_off_status(&crate::model::PreviewSignOff { state: state.into(), required: true, head: "cs_1".into(), signed: signed.iter().map(|s| s.to_string()).collect(), waiting: waiting.iter().map(|s| s.to_string()).collect() });
+        assert_eq!(sign("waiting", &["ada"], &["bob"]), ("pending", "1 of 2 signed off on the preview: the rest sign off in roll".into()));
+        assert_eq!(sign("signed", &["ada", "bob"], &[]), ("success", "Signed off by everyone asked (2)".into()));
+        assert_eq!(sign("pending", &[], &[]).0, "pending");
         // Open notes keep `roll/notes` pending, saying how many came from outside the team.
         let open = |open, outside| notes_status(&crate::model::PreviewOpenNotes { required: false, open, outside });
         assert_eq!(open(3, 1), ("pending", "3 open notes (1 from outside the team) on the preview: resolve them there".to_string()));

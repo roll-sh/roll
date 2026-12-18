@@ -291,6 +291,16 @@ impl Code {
         }
     }
 
+    /// The change of `r` people call `#number`: the one its host's merge request `number` became,
+    /// else the change roll numbered so, when that one isn't a merge request's (which goes by its
+    /// host's number, never by roll's).
+    pub fn change_called(&self, r: &RepoRow, number: u64) -> Result<Option<crate::model::Change>> {
+        if let Some(id) = crate::hosts::ingest::change_by_number(self, &r.id, number)? {
+            return Ok(self.db.change(&id)?);
+        }
+        Ok(self.db.change_by_number(&r.id, number)?.filter(|c| c.github_pr.is_none()))
+    }
+
     pub fn can_read(caller: &Caller, r: &RepoRow) -> bool {
         match caller {
             // A review app reads the repos it's installed on (private ones too).
@@ -521,6 +531,10 @@ impl Code {
         // Its releases' files: every object under the repo's own prefix (no other repo's are there).
         if let Err(e) = self.objects.delete_prefix(&crate::releases::assets_prefix(&r.id)).await {
             tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's release files");
+        }
+        // Its comments' pictures, the same way.
+        if let Err(e) = self.objects.delete_prefix(&crate::attachments::prefix(&r.id)).await {
+            tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's pictures");
         }
         // Its queue worker notices the repo is gone and stops.
         self.unsettle(&r.id);

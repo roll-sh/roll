@@ -8,6 +8,8 @@ use crate::{Activity, Desired, Error, Kind, Mode, Preview, Resource, ResourceSta
 use code_sql::{Conn, Db, OptionalExtension, Target, params};
 
 mod reseal;
+mod sign_off;
+pub use sign_off::Named;
 pub use reseal::Resealed;
 
 const SCHEMA: &str = "
@@ -332,6 +334,28 @@ CREATE TABLE IF NOT EXISTS note_assign (
     by TEXT NOT NULL,
     at INTEGER NOT NULL,
     PRIMARY KEY (preview_id, review_id)
+);
+-- Who a change's preview asks to sign off (docs/previews.md, a sign-off from the people you
+-- name), as its head `head` was read: one row a named handle. `state`: `asked` (`account`,
+-- a `usr_…` whose own role opened the project's previews then), `author` (the change's own: never
+-- asked), `gone` (no member whose role opens them). `signed_at`: when they signed off at `head`.
+-- Rows of an earlier head count for nothing, and go when the next head is asked.
+CREATE TABLE IF NOT EXISTS sign_offs (
+    preview_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    head TEXT NOT NULL,
+    account TEXT,
+    state TEXT NOT NULL,
+    signed_at INTEGER,
+    PRIMARY KEY (preview_id, handle)
+);
+-- The people a change adds to its project's (`@roll preview sign-off @a`), by handle.
+CREATE TABLE IF NOT EXISTS sign_off_named (
+    preview_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (preview_id, handle)
 );
 CREATE TABLE IF NOT EXISTS resolved_notes (
     preview_id TEXT NOT NULL,
@@ -2646,7 +2670,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "browser_runs", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "note_assign", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "browser_runs", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "note_assign", "sign_offs", "sign_off_named", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -6962,6 +6986,7 @@ impl Store {
         // What the run at the screenshot's head left out of what the change touched.
         let untaken = self.runtime_fact::<crate::SkippedAt>(&r.id, "skipped")?.filter(|s| f.head.as_deref() == Some(s.head.as_str())).map_or(0, |s| s.skipped.touched_stories);
         let visual_review = self.visual_review(&r, settings.visual_review, settings.checks.visual_threshold, base_change.as_ref(), &pages, first_unstable, f.head, untaken)?;
+        let sign_off = self.sign_off_view(&r, settings.sign_off, &settings.sign_off_people)?;
         let page_speed = f.speed.map(|now| crate::PageSpeedView { now: now.without_shapes(), before: f.prev_speed.map(crate::PageSpeed::without_shapes) });
         // What the holder read against main's, for this head only (a push reads it again), and
         // whether it compared at this head at all (errors; routes too with traces).
@@ -6971,6 +6996,7 @@ impl Store {
         let skipped = self.runtime_fact::<crate::SkippedAt>(&r.id, "skipped")?.filter(|f| f.head == r.build() && !f.skipped.is_empty()).map(|f| f.skipped);
         let slower_routes = if settings.traces { self.runtime_fact::<crate::SlowerRoutes>(&r.id, "slower_routes")?.filter(|f| f.head == r.head) } else { None };
         let base_branch = if r.change_id.is_some() { self.runtime_fact::<String>(&r.id, crate::BASE_BRANCH)? } else { None };
+        let with: Vec<crate::With> = self.runtime_fact(&r.id, crate::WITH)?.unwrap_or_default();
         let compared_at = |kind: &str| -> Result<bool> { Ok(self.runtime_fact::<String>(&r.id, kind)?.as_deref() == Some(r.head.as_str())) };
         let regressions_compared = compared_at("compared_errors")? && (!settings.traces || compared_at("compared_routes")?);
         // Its own proxy's record (with the keys it holds), and roll apps' counts for its services there.
@@ -7101,6 +7127,7 @@ impl Store {
             base_change,
             pages,
             visual_review,
+            sign_off,
             page_links,
             slower_routes,
             new_errors,
@@ -7112,6 +7139,7 @@ impl Store {
             regressions_accepted,
             regressions_compared,
             base_branch,
+            with,
             intercepted,
             notes: None,
             waiting: None,

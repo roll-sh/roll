@@ -39,6 +39,7 @@ import { AiReviewHeader } from "./ai";
 import { Markdown } from "./markdown";
 import { Ago, ReviewerAvatar, ReviewerName, SuggestionView } from "./thread";
 import { ReviewTextarea } from "./review-text";
+import { uploading } from "@/lib/comment-pictures";
 
 const toneCls: Record<Tone, string> = { ok: "text-ok", danger: "text-danger", accent: "text-accent", muted: "text-muted" };
 
@@ -496,7 +497,7 @@ function MarkdownField({
           value={value}
           onValue={onChange}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && onSubmitKey) {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && onSubmitKey && !uploading(value)) {
               e.preventDefault();
               onSubmitKey();
             } else if (e.key === "Escape" && onEscape) onEscape();
@@ -568,7 +569,7 @@ export function LineComposer({
         onEscape={cancel}
       />
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" onClick={() => add(body)} disabled={!body.trim()} className={primary}>
+        <button type="button" onClick={() => add(body)} disabled={!body.trim() || uploading(body)} className={primary}>
           {hasPending ? "Add to review" : "Start a review"}
         </button>
         <button
@@ -576,7 +577,7 @@ export function LineComposer({
           onClick={async () => {
             if (await onPostNow(body)) setBody("");
           }}
-          disabled={!body.trim() || busy !== null}
+          disabled={!body.trim() || busy !== null || uploading(body)}
           className={btn}
         >
           {busy === "thread" ? <span className="shimmer">Posting…</span> : "Comment now"}
@@ -632,7 +633,7 @@ export function DraftCard({
               onEdit(body);
               setEditing(false);
             }}
-            disabled={!body.trim()}
+            disabled={!body.trim() || uploading(body)}
             className={btn}
           >
             Save
@@ -676,7 +677,7 @@ export const ReviewComposer = forwardRef<
   // Outdated drafts stay listed (to copy) but aren't sent.
   const n = pending.comments.filter((d) => !d.outdated).length;
   const all = pending.comments.length;
-  const ok = canSubmit(verdict, pending.body, n) && (writer || verdict === "comment");
+  const ok = canSubmit(verdict, pending.body, n) && (writer || verdict === "comment") && !uploading(pending.body);
   const label = verdict === "approve" ? `Approve rev ${change.revision}` : verdict === "request_changes" ? "Request changes" : "Submit review";
   return (
     <div id="review-composer" className="scroll-mt-36 space-y-3">

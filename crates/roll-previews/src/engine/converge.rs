@@ -930,7 +930,9 @@ impl Engine {
         }
         self.store.mark_step(&r.id, &r.head, "setup")?;
 
-        // 4. Services: the change's repo at its head, every other repo at its default head.
+        // 4. Services: the change's repo at its head, every other repo at the head of the change
+        // it was paired with (`@roll preview with …`), else its branch of the same name, else its
+        // default head.
         // From roll apps' catalog when the project has services there, else the repos'
         // `roll.toml`.
         // Only repos the project stands for (`Workspace::trusts`): they run with its secrets.
@@ -944,7 +946,8 @@ impl Engine {
                 // Another Git URL service of the project: its own (production's) build.
                 Ok(Some(String::new()))
             } else {
-                self.head_for(&repo, r.branch.as_deref(), None).await
+                // Another repo of the project: the change it was paired with, else its usual head.
+                self.other_head(r, &repo, None).await
             }
         };
         match self.apps.catalog(&r.project_id).await.map_err(|e| anyhow::anyhow!("reading the project's services: {e:#}"))? {
@@ -2758,6 +2761,8 @@ impl Engine {
         // Who speaks for a Git URL service's branch as of now: another project's preview of it
         // stays on its own sheet (`report_on_git`).
         let _ = self.refresh_voice(&row);
+        // Up at a head: the people named to sign off are asked there, before it's said.
+        self.ask_sign_off(&row, &s).await;
         if let Ok(mut p) = self.store.view(row) {
             // A review kept from where a browser ran (the deployment's runtime changed since) is
             // required of no change where none runs now: no new head could be compared.

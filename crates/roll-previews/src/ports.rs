@@ -782,6 +782,17 @@ pub trait Source: Send + Sync {
     async fn open_changes(&self, repo: &str) -> anyhow::Result<Vec<ChangeInfo>>;
     /// A change by id, whatever its state (`None`: deleted).
     async fn change(&self, id: &str) -> anyhow::Result<Option<ChangeInfo>>;
+    /// The change of `repo` people call `#number`: the one its host's merge request `number`
+    /// became, else the change roll numbered so that isn't a merge request's. Whatever its state
+    /// (`None`: no such change).
+    async fn change_called(&self, _repo: &str, _number: i64) -> anyhow::Result<Option<ChangeInfo>> {
+        Ok(None)
+    }
+    /// Where change `id` is shown: its merge request on its host, else its page in roll (`None`:
+    /// not known here).
+    async fn change_url(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// Whether `a` and `b` (`owner/name`) are one repo: a canvas keeps the name a repo was put on
     /// it by, and a change has the repo's name now.
     fn same_repo(&self, a: &str, b: &str) -> bool {

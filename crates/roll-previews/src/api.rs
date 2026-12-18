@@ -29,6 +29,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/visual/accept", post(accept_visual))
         .route("/v1/previews/{id}/visual/refuse", post(refuse_visual))
         .route("/v1/previews/{id}/regressions/accept", post(accept_regressions))
+        .route("/v1/previews/{id}/sign-off", post(sign_off))
         .route("/v1/previews/{id}/approve", post(approve))
         .route("/v1/previews/{id}/visit", post(visit))
         .route("/v1/previews/{id}/env", get(vars).put(put_vars))
@@ -897,6 +898,21 @@ async fn accept_regressions(AxState(e): S, Path(id): Path<String>, who: Option<a
     let person = person && by != "operator";
     let writer = signed.filter(|u| !u.admin).map(|u| u.code_owner);
     e.accept_regressions(&id, &by, &aliases, person, writer.as_ref().map(|o| o.as_deref()), seen.as_deref()).await.map(Json)
+}
+
+/// `POST …/sign-off` `{head?}`: the caller signs off on a change's preview as a whole at its head
+/// (the `roll/sign-off` status; docs/previews.md, "A sign-off from the people you name"). A
+/// person's, signed in to roll and asked for it: a token (their own too), a bot and the operator
+/// never sign off.
+async fn sign_off(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<Preview>> {
+    check_id(&id)?;
+    let AcceptRegressionsBody { head: seen } = if b.is_empty() { AcceptRegressionsBody::default() } else { body::<AcceptRegressionsBody>(&b)? };
+    let (user, by) = match (who, grant) {
+        (Some(axum::Extension(u)), None) => (Some(u.user), u.handle),
+        (_, Some(axum::Extension(g))) => (None, format!("token:{}", g.name)),
+        (None, None) => (None, "operator".into()),
+    };
+    e.sign_off(&id, user.as_deref(), &by, seen.as_deref()).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -2390,6 +2406,9 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     })
     .await?;
     e.check_masks(&old, &new).await?;
+    // Whoever this save names to sign off is one of the project's own people (those named before
+    // stay: the form sends every rule back, and who they are is read again when they're asked).
+    e.check_sign_off_people(&project, new.sign_off_people.iter().filter(|h| !old.sign_off_people.contains(h)).cloned().collect()).await?;
     // A rule what runs the project's code here can't keep is refused, never saved to be ignored
     // (docs/previews.md, "What a runtime can keep"): one this save sets or makes unkeepable. One
     // saved before stays as it is (the form sends every rule back, and a project must still be
@@ -2761,7 +2780,7 @@ async fn unsubscribe_page(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> R
     match e.unsubscribe_what(&q.t) {
         None => bad_unsubscribe(),
         Some(crate::notes::Unsubscribe::Notes) => unsubscribe_html(StatusCode::OK, "Stop roll previews' mail about notes?", "You won't get mail about notes and replies on previews, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
-        Some(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "Stop mail about your failed previews and assigned notes?", "You won't get mail when a preview of your push fails or a note is assigned to you, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
+        Some(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "Stop mail about your failed previews, assigned notes and sign-offs?", "You won't get mail when a preview of your push fails, a note is assigned to you or a preview asks for your sign-off, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
     }
 }
 
@@ -2771,7 +2790,7 @@ async fn unsubscribe_page(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> R
 async fn unsubscribe(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> Response {
     match blocking(e, move |e| e.unsubscribe(&q.t)).await {
         Ok(crate::notes::Unsubscribe::Notes) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "roll previews' mail about notes won't reach you. Your previews mail settings in roll turn it back on.", None),
-        Ok(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "Mail about your pushes' failed previews and notes assigned to you won't reach you. Your previews mail settings in roll turn it back on.", None),
+        Ok(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "Mail about your pushes' failed previews, notes assigned to you and sign-offs asked of you won't reach you. Your previews mail settings in roll turn it back on.", None),
         Err(Error::BadRequest(_)) => bad_unsubscribe(),
         Err(e) => e.into_response(),
     }

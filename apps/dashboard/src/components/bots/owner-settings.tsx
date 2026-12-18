@@ -11,7 +11,8 @@ import { effectiveDefault, gatewayOf, type BotForCredential } from "@/lib/bot-cr
 import { providerName } from "@/lib/bot-state";
 import { useOrgs } from "@/lib/org-scope";
 import { ago } from "@/lib/time";
-import { ChoiceList, errorText, Failed, field, FirstRun, H1, LEAD, NoBotsHere, Rows, SavedNote, Section, sheet, solid, Tabs, Tag, useLoad, useWho, type ChoiceOption } from "./app-ui";
+import { ChoiceList, Failed, field, FirstRun, H1, LEAD, NoBotsHere, Rows, SavedNote, Section, sheet, solid, Tabs, Tag, useLoad, useWho, type ChoiceOption } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { AuditLog, Group } from "./bot-settings";
 import { BotsCrumb } from "./expanded";
 import { useNow } from "./clock";
