@@ -3142,6 +3142,8 @@ impl Planner<'_, '_> {
 
     /// An index path costed over quals `all`, its clause positions made `rel`'s.
     fn rebase(&self, rel: &Rel, all: &[Expr], mut p: IPath) -> IPath {
+        let own: Vec<&Expr> = p.clauses.iter().filter_map(|c| all.get(c.qual)).collect();
+        let rows = self.bitmap_arm_rows(rel, &own);
         for c in &mut p.clauses {
             let q = &all[c.qual];
             c.qual = rel
@@ -3150,8 +3152,26 @@ impl Planner<'_, '_> {
                 .position(|x| x.same_as(q))
                 .unwrap_or(usize::MAX);
         }
-        p.rows = rel.rows;
+        p.rows = rows;
         p
+    }
+
+    /// The rows of an index path in a bitmap tree, whose clauses are `own`: an IndexPath's
+    /// rows are its own parameterization's. In a scan a nested loop parameterizes, a path
+    /// whose clauses read no outer value isn't parameterized (param_info NULL): its rows are
+    /// the relation's under its restriction clauses alone, baserel->rows, which
+    /// cost_bitmap_tree_node charges 0.1 operator a row of; any other has the scan's.
+    fn bitmap_arm_rows(&self, rel: &Rel, own: &[&Expr]) -> f64 {
+        let outer = |e: &Expr| {
+            let mut found = false;
+            e.walk(&mut |x| found |= matches!(x, Expr::Outer(..)));
+            found
+        };
+        if !rel.quals.iter().any(outer) || own.iter().any(|e| outer(e)) {
+            return rel.rows;
+        }
+        let base: Vec<Expr> = rel.quals.iter().filter(|q| !outer(q)).cloned().collect();
+        costs::clamp_rows(rel.size.tuples * self.sel(rel, &base))
     }
 
 
@@ -4805,7 +4825,11 @@ impl Planner<'_, '_> {
             BitmapQual::Index { index, quals, .. } => {
                 let ix = rel.indexes.iter().position(|i| i.ix.oid == index.oid)?;
                 let cs = iclauses(&rel.indexes[ix], quals, rel);
-                BPath::Index(self.index_path(rel, ix, cs, Vec::new(), false, false))
+                let own: Vec<&Expr> = quals.iter().map(|q| &q.orig).collect();
+                let rows = self.bitmap_arm_rows(rel, &own);
+                let mut p = self.index_path(rel, ix, cs, Vec::new(), false, false);
+                p.rows = rows;
+                BPath::Index(p)
             }
             BitmapQual::And(l) => {
                 self.bitmap_and(l.iter().map(|x| self.bpath(rel, x)).collect::<Option<_>>()?)
