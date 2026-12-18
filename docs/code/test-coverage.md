@@ -2325,6 +2325,7 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 | a routine's list follows `bot_routine` live: a parked run says who it waits on and links the chat, a removed one goes | `src/components/bots/bots-app.test.tsx` ("follows its runs live") |
 | a profile secret's value goes only to the person's own roll secrets, and the card is answered `saved` with no value | `src/components/bots/bots-profile.test.tsx` ("puts a profile secret's value into the person's own secrets") |
 | the person forgets what a bot kept for them with one press (`/dashboard/settings/profile`) | `src/components/bots/bots-profile.test.tsx` ("forgets what a bot kept") |
+| what a bot asked to remember waits for the person: Keep confirms it (`…/me/profile/{id}/confirm`) | `src/components/bots/bots-profile.test.tsx` ("keeps what a bot asked to remember") |
 | Connect GitHub on a bot's card sends the person to GitHub with the card's id and the chat as the way back | `src/components/bots/bots-profile.test.tsx` ("sends the person to GitHub with the card") |
 | a bot's change that waits for the person (deleting a bot, its access, leading) is told from a provider's approval by roll's own words and says what will change | `src/lib/bot-together.test.ts` |
 | the teammate panel: a link to a bot opens it beside the page without leaving it, and it stays open on that bot across pages; Escape closes it | `src/components/bots/teammate-host.test.tsx` ("opens on a bot from a link") |
