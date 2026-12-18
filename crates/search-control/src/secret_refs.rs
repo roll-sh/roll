@@ -41,11 +41,14 @@ pub struct Who {
     pub operator: bool,
     pub user: Option<roll_auth::SignedIn>,
     pub grant: Option<roll_auth::Grant>,
+    /// The request came through roll's MCP server ([`roll_auth::mcp::through_mcp_server`]): roll
+    /// secrets never lets it use a person's approved reveal.
+    pub mcp: bool,
 }
 
 impl Who {
     pub fn of(ext: &axum::http::Extensions) -> Who {
-        Who { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned() }
+        Who { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned(), mcp: roll_auth::mcp::through_mcp_server(ext) }
     }
 }
 

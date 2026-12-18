@@ -302,6 +302,16 @@ const ENDED: &str = "ended_at = CASE WHEN ? IN ('landed', 'closed') THEN CASE WH
 /// `ended_by` beside it (three parameters: the new state twice, who): kept with `ended_at`.
 const ENDED_BY: &str = "ended_by = CASE WHEN ? IN ('landed', 'closed') THEN CASE WHEN state = ? AND ended_at IS NOT NULL THEN ended_by ELSE ? END ELSE NULL END";
 
+/// A list's title search: the title holds every word of `q` (any case, in any order, at most
+/// 10 words; `%` and `_` match themselves), as GitHub's search box does once its qualifiers are out.
+fn title_words(sql: &mut String, args: &mut Vec<code_sql::Value>, q: Option<&str>) {
+    for word in q.unwrap_or("").split_whitespace().take(10) {
+        let escaped = word.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
+        args.push(code_sql::Value::Text(format!("%{escaped}%")));
+    }
+}
+
 /// What a repo's work list narrows to (`GET …/work`); unset fields don't narrow.
 #[derive(Default)]
 pub struct WorkFilter<'a> {
@@ -781,6 +791,7 @@ impl Db {
             crate::reactions::SCHEMA,
             crate::viewed::SCHEMA,
             crate::attachments::SCHEMA,
+            crate::mail::SCHEMA,
             crate::releases::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
@@ -1394,16 +1405,15 @@ impl Db {
             sql.push_str(" AND number < ?");
             args.push(code_sql::Value::Int(before));
         }
-        if let Some(q) = f.q.map(str::trim).filter(|q| !q.is_empty()) {
-            // The words as typed: `%` and `_` match themselves.
-            let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-            sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
-            args.push(code_sql::Value::Text(format!("%{escaped}%")));
-        }
+        title_words(&mut sql, &mut args, f.q);
         if let Some(author) = f.author {
-            // Whoever the list shows: the author roll recorded, or the account on its host.
-            sql.push_str(" AND (LOWER(author) = LOWER(?) OR LOWER(COALESCE(host_author, '')) = LOWER(?) OR LOWER(COALESCE(github_author, '')) = LOWER(?))");
-            args.extend([text(author), text(author), text(author)]);
+            // Whoever the list shows (the author roll recorded, or the account on its host), or the
+            // person who opened it (a push's commits can carry another name than theirs).
+            sql.push_str(
+                " AND (LOWER(author) = LOWER(?) OR LOWER(COALESCE(host_author, '')) = LOWER(?) OR LOWER(COALESCE(github_author, '')) = LOWER(?) \
+                 OR opened_by IN (SELECT id FROM owners WHERE LOWER(name) = LOWER(?)))",
+            );
+            args.extend([text(author), text(author), text(author), text(author)]);
         }
         if let Some(label) = f.label {
             sql.push_str(match self.sql.backend() {
@@ -2054,11 +2064,7 @@ impl Db {
             sql.push_str(" AND number < ?");
             args.push(code_sql::Value::Int(before));
         }
-        if let Some(q) = f.q.map(str::trim).filter(|q| !q.is_empty()) {
-            let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-            sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
-            args.push(code_sql::Value::Text(format!("%{escaped}%")));
-        }
+        title_words(&mut sql, &mut args, f.q);
         let finished = !f.states.is_empty() && f.states.iter().all(|s| matches!(s, WorkState::Done | WorkState::Closed));
         sql.push_str(if finished {
             " ORDER BY number DESC"

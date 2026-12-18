@@ -147,14 +147,20 @@ describe("Markdown in the dashboard: links", () => {
 
   it("shows roll's own pictures and leaves any other image a link", () => {
     const mine = apiUrl("/v1/code/repos/acme/web/attachments/att_1x");
-    const root = render(<Markdown source={`![shot](${mine}) ![tracker](https://evil.dev/p.png) ![odd](${mine}?x=1)`} />).container;
+    const root = render(<Markdown source={`![shot](${mine}) ![tracker](https://evil.dev/p.png) ![odd](${mine}?x=1) [![ci](${mine})](https://ci.dev/run)`} />).container;
     const imgs = [...root.querySelectorAll("img")];
-    expect(imgs.map((i) => [i.getAttribute("src"), i.getAttribute("alt")])).toEqual([[mine, "shot"]]);
+    expect(imgs.map((i) => [i.getAttribute("src"), i.getAttribute("alt")])).toEqual([
+      [mine, "shot"],
+      [mine, "ci"],
+    ]);
     expect([...root.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
       ["", mine],
       ["tracker", "https://evil.dev/p.png"],
       ["odd", `${mine}?x=1`],
+      ["", "https://ci.dev/run"],
     ]);
+    // A linked picture is one link, never a link in a link.
+    expect(root.querySelector("a a")).toBeNull();
   });
 });
 

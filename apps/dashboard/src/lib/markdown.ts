@@ -235,6 +235,17 @@ export function parseInline(src: string): Inline[] {
         continue;
       }
     }
+    if (ch === "[" && rest[1] === "!") {
+      // A linked picture (`[![CI](badge)](link)`): the picture inside the link.
+      const m = /^\[!\[([^\]\n]*)\]\((https?:\/\/[^)\s]+)\)\]\(([^)\s]+)\)/.exec(rest);
+      const href = m && safeHref(m[3]);
+      if (m && href) {
+        flush();
+        out.push({ t: "link", href, c: [{ t: "img", src: m[2], alt: m[1] }] });
+        i += m[0].length;
+        continue;
+      }
+    }
     if (ch === "[") {
       const m = /^\[([^\]\n]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/.exec(rest);
       if (m) {

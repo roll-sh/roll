@@ -2907,6 +2907,11 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
     row("POST", "/v1/previews/{id}/visual/refuse", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
+    // Signing off on a change's preview is asked of the people the project names, each one of
+    // its members whose own role opens its previews (reveal: what opening one is; previews then
+    // asks whether they're named, and never its author): their standing role and their own
+    // signed-in session, never a token's (an elevation does the work, it doesn't decide for others).
+    row("POST", "/v1/previews/{id}/sign-off", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing().session_only("signing off on a preview", "/dashboard/previews?view=waiting"),
     // Letting a fork's pull request run with the project's data (a Git URL service's preview,
     // roll code's `approve-run`): a person's call, as accepting a visual change is.
     row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
@@ -2929,6 +2934,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/me/changes", "code", R, list("repo")),
     row("GET", "/v1/code/me/work", "code", R, list("repo")),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
+    // A person's email setting: theirs alone (`not_a_person` for a token with no person).
+    row("GET", "/v1/code/me/email", "code", R, Tgt::Product),
+    row("PUT", "/v1/code/me/email", "code", W, Tgt::Product).refuses_without_person(person_only::EMAIL),
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/unread", "code", W, Tgt::Product),
@@ -3545,6 +3553,8 @@ mod tests {
         assert_eq!(action("GET", "/v1/previews/{id}/env", "/v1/previews/pv_1/env"), Some(Action::Reveal), "a preview's variables have their values");
         assert_eq!(action("GET", "/v1/previews/{id}/qr.png", "/v1/previews/pv_1/qr.png"), Some(Action::Reveal), "a QR code is the share link's token");
         assert_eq!(action("POST", "/v1/previews/{id}/visual/accept", "/v1/previews/pv_1/visual/accept"), Some(Action::Admin));
+        // A sign-off is a named member's (reveal: whoever opens the project's previews), never an admin's alone.
+        assert_eq!(action("POST", "/v1/previews/{id}/sign-off", "/v1/previews/pv_1/sign-off"), Some(Action::Reveal));
         // An apps shell runs any command with the environment's variables: admin, outside production
         // too, all of a session (closing one included). Waking an environment starts compute: write.
         for (m, p) in [("POST", "/v1/apps/services/{s}/environments/{e}/shell/sessions/{sh}/resize"), ("DELETE", "/v1/apps/services/{s}/environments/{e}/shell/sessions/{sh}")] {

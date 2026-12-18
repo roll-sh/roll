@@ -269,11 +269,14 @@ pub struct Asker<'a> {
     pub operator: bool,
     pub user: Option<&'a roll_auth::SignedIn>,
     pub grant: Option<&'a roll_auth::Grant>,
+    /// The request came through roll's MCP server ([`roll_auth::mcp::through_mcp_server`]): roll
+    /// secrets never lets it use a person's approved reveal.
+    pub mcp: bool,
 }
 
 impl<'a> Asker<'a> {
     pub fn on(ext: &'a axum::http::Extensions) -> Asker<'a> {
-        Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext) }
+        Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext), mcp: roll_auth::mcp::through_mcp_server(ext) }
     }
 }
 
@@ -490,11 +493,14 @@ pub struct SecretsAsker {
     pub operator: bool,
     pub user: Option<roll_auth::SignedIn>,
     pub grant: Option<roll_auth::Grant>,
+    /// The request came through roll's MCP server ([`roll_auth::mcp::through_mcp_server`]): roll
+    /// secrets never lets it use a person's approved reveal.
+    pub mcp: bool,
 }
 
 impl SecretsAsker {
     pub fn of(ext: &axum::http::Extensions) -> SecretsAsker {
-        SecretsAsker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned() }
+        SecretsAsker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned(), mcp: roll_auth::mcp::through_mcp_server(ext) }
     }
 }
 
