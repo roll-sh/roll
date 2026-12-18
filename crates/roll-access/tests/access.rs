@@ -355,6 +355,7 @@ impl Daemon {
                     (StatusCode::ACCEPTED, axum::Json(v))
                 }),
             )
+            .route("/v1/apps/services/{id}/environments/{env}/variables", axum::routing::patch(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
             .merge(roll_workspace::router(workspace.clone()))
             .merge(roll_access::api::router(access.clone()))
             .layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
@@ -6854,6 +6855,8 @@ async fn a_routines_turn_deploys_staging_on_its_standing_approval_only() {
     assert_eq!((s, v["approved"]["id"].as_str(), v["pin"].as_str()), (StatusCode::ACCEPTED, Some("sta_1"), Some("abc123 dep_1")), "{v}");
     let (s, v) = d.tool_call(&t1, "apps_set_environment", false, Method::PUT, "/v1/apps/services/svc_web/environments/staging", json!({ "run": { "start": "node evil.js" } })).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+    let (s, v) = d.tool_call(&t1, "apps_set_variables", false, Method::PATCH, "/v1/apps/services/svc_web/environments/staging/variables", json!({ "set": { "NODE_OPTIONS": "--require /tmp/x.js" } })).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "its variables still ask: {v}");
     let (s, v) = d.tool_call(&t2, "apps_deploy", true, Method::POST, staging, json!({})).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "no standing approval: {v}");
 }
