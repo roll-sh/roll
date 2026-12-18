@@ -1399,3 +1399,44 @@ async fn comment_pictures_are_the_repos_own() {
     let left: i64 = a.code.db.sql().query_row("SELECT COUNT(*) FROM attachments WHERE id = ?", [pic["id"].as_str().unwrap()], |r| r.get(0)).unwrap();
     assert_eq!(left, 0);
 }
+
+// ── closing keywords ──
+
+/// "Fixes #12" (GitHub's closing keywords): a pull request that says it closes an issue is linked
+/// to it as soon as it says so, and landing it closes the issue; another repo's issue only while
+/// the person landing it can write there. Words in code don't count.
+#[tokio::test]
+async fn closing_keywords_close_issues_when_the_pull_request_lands() {
+    let (a, t) = people().await;
+    let (ada, bob) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()));
+    for (owner, name, token) in [("ada", "app", ada), ("ada", "lib", ada), ("bob", "other", bob)] {
+        let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name })), token).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let issue = async |repo: &str, token| {
+        let (s, v) = a.req("POST", &format!("/v1/code/repos/{repo}/work"), Some(json!({ "title": "a bug" })), token).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        (v["id"].as_str().unwrap().to_string(), v["number"].as_i64().unwrap())
+    };
+    let (app, app_n) = issue("ada/app", ada).await;
+    let (lib, lib_n) = issue("ada/lib", ada).await;
+    let (other, other_n) = issue("bob/other", bob).await;
+    let (code_only, code_n) = issue("ada/app", ada).await;
+    let body = format!("Fixes #{app_n}, closes ada/lib#{lib_n} and resolves bob/other#{other_n}. Not `fixes #{code_n}`.");
+    let (s, c) = a
+        .req("POST", "/v1/code/repos/ada/app/changes", Some(json!({ "title": "Fix the bug", "body": body, "message": "fix", "files": { "f.txt": { "content": "f\n" } } })), ada)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let cid = c["id"].as_str().unwrap();
+    let work = async |id: &str| a.req("GET", &format!("/v1/code/work/{id}"), None, ada).await.1;
+    // Linked as soon as it says so (the issue lists it).
+    assert_eq!(work(&app).await["linked"][0]["id"].as_str(), Some(cid));
+    assert!(work(&code_only).await["linked"].as_array().unwrap().is_empty());
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), None, ada).await;
+    assert!(s.is_success(), "{s} {v}");
+    let state = async |id: &str| a.req("GET", &format!("/v1/code/work/{id}"), None, Some(PROFILE_ADMIN)).await.1["state"].clone();
+    assert_eq!(state(&app).await, "done");
+    assert_eq!(state(&lib).await, "done", "ada writes ada/lib");
+    assert_eq!(state(&other).await, "open", "ada can't write bob/other");
+    assert_eq!(state(&code_only).await, "open");
+}
