@@ -3013,18 +3013,19 @@ fn passed_rows_with_computed_values_inner() {
     // Parallel Hash whose inner side is pa's parallel scan, the keys computed in its workers
     // after each row's columns, as TPC-H q16's part under its hash build.)
     s.query("SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0").unwrap();
-    // (The value computed over pa's rows in the workers is the hash key, p.id; the filter passes
-    // rows over every kind of its kernels, a NULL brand among them. The output's expressions,
-    // over a column only the filter reads besides (size) and a concatenation with a NULL brand,
-    // are the executor's over the rows the hash join gives.)
+    // (The value computed over pa's rows in the workers is the hash key, p.id; the filter is
+    // q16's on part, every term a batch kernel (`<>`, NOT LIKE, IN; a NULL brand dropped). The
+    // output's expressions, over a column only the filter reads besides (size) and a
+    // concatenation, are the executor's over the rows the hash join gives.)
     let q = "SELECT p.brand, p.typ, p.size * 7 + 1 AS s7, p.brand || '/' || p.typ AS bt, count(DISTINCT ps.sk) \
              FROM ps JOIN pa p ON p.id = ps.pk \
-             WHERE p.brand IS DISTINCT FROM 'B5' AND p.typ NOT LIKE 'T1%' AND p.size IN (1, 3, 5, 7, 9) \
+             WHERE p.brand <> 'B5' AND p.typ NOT LIKE 'T1%' AND p.size IN (1, 3, 5, 7, 9) \
              GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC, 1, 2, 3, 4";
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial = out(&mut s, q);
-    // (A row's type fixes its brand and size: 15 types pass the filter, and the NULL brands.)
-    assert!(serial.len() > 10, "{}", serial.len());
+    // (A row's type fixes its brand and size: of the 15 types of sizes 1, 3, 5, 7 and 9, T1 and
+    // T101 to T109 are LIKE 'T1%' and T5 and T55 of brand B5.)
+    assert_eq!(serial.len(), 7);
     s.query("SET max_parallel_workers_per_gather = 2").unwrap();
     let mut passed = Vec::new();
     for run in 0..3 {
