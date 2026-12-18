@@ -728,10 +728,12 @@ async fn read_only_and_write_sql_read_no_credentials() {
     assert_eq!(count(&c, "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\\_ro\\_%' OR rolname LIKE 'roll\\_wr\\_%'").await, 0);
 }
 
-/// `postgres_slow_queries` (`GET …/slow-queries`): the statements the database's own roles ran
-/// with their text, read as roll's own SQL; never the superuser's, never one setting a password.
+/// `postgres_slow_queries` (`GET …/slow-queries`) and `postgres_activity` (`GET …/activity`): read
+/// as roll's own SQL, every session there, a statement's text only the database's own roles',
+/// never the superuser's and never one holding a password; the health checks see every
+/// transaction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn slow_queries_are_the_databases_own_roles() {
+async fn slow_queries_and_activity_are_the_databases_own_roles() {
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -740,12 +742,30 @@ async fn slow_queries_are_the_databases_own_roles() {
     assert!(h.control.create_extension(&db.ep.id, "pg_stat_statements").await.unwrap());
     let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
     let a = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
-    a.batch_execute("SELECT 4242 AS app_marker; SELECT 'x' AS password").await.unwrap();
+    a.batch_execute("SELECT 4242 AS app_marker; SELECT 'x' AS password; SELECT 'postgres://u:uri-s3cret@h/db' AS dsn").await.unwrap();
     c.batch_execute("SELECT 9191 AS operator_marker").await.unwrap();
     let out = format!("{:?}", h.control.slow_queries(&db.ep.id).await.unwrap().rows);
-    assert!(out.contains("app_marker"), "{out}");
-    assert!(out.contains("[not shown: a statement that sets a password]") && !out.contains("AS password"), "{out}");
-    assert!(!out.contains("operator_marker"), "{out}");
+    assert!(out.contains("app_marker") && out.contains("[not shown: a statement that holds a password]"), "{out}");
+    assert!(!out.contains("AS password") && !out.contains("uri-s3cret") && !out.contains("operator_marker"), "{out}");
+
+    // The app's session idle in a transaction, the superuser's running a literal.
+    let app_pid: i32 = a.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    a.batch_execute("BEGIN; SELECT 'app-literal' AS seen").await.unwrap();
+    let op = h.connect(&db, &db.ep.id).await;
+    let op_pid: i32 = op.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    let running = tokio::spawn(async move { op.batch_execute("SELECT pg_sleep(30), 'op-literal-s3cret'").await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (sessions, checks) = h.control.activity(&db.ep.id).await.unwrap();
+    let col = |name: &str| sessions.columns.iter().position(|c| c == name).unwrap();
+    let of = |pid: i32| sessions.rows.iter().find(|r| r[col("pid")].as_deref() == Some(&pid.to_string())).cloned().unwrap_or_else(|| panic!("no session {pid}: {:?}", sessions.rows));
+    assert_eq!(of(app_pid)[col("query")].as_deref(), Some("BEGIN; SELECT 'app-literal' AS seen"));
+    assert_eq!(of(app_pid)[col("state")].as_deref(), Some("idle in transaction"));
+    assert_eq!(of(op_pid)[col("query")].as_deref(), Some("[not shown: another role's statement]"));
+    assert_eq!(of(op_pid)[col("state")].as_deref(), Some("active"));
+    let idle = checks.rows.iter().find(|r| r[0].as_deref() == Some("idle in transaction")).unwrap_or_else(|| panic!("{:?}", checks.rows));
+    assert_eq!((idle[1].as_deref(), idle[2].as_deref()), (Some("1"), Some("warn")), "{:?}", checks.rows);
+    running.abort();
+    a.batch_execute("COMMIT").await.unwrap();
 }
 
 /// The drop guard as databases made before the fix hold it: `pg_has_role` alone, which answers

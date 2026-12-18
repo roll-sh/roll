@@ -56,7 +56,8 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/endpoints/{id}/suspend", post(suspend_endpoint))
         .route("/v1/endpoints/{id}/query", post(query))
         .route("/v1/endpoints/{id}/extensions", post(create_extension))
-        .route("/v1/endpoints/{id}/slow-queries", get(slow_queries));
+        .route("/v1/endpoints/{id}/slow-queries", get(slow_queries))
+        .route("/v1/endpoints/{id}/activity", get(activity));
     public.route("/internal/wal/{branch}/{file}", get(internal_wal)).with_state(control)
 }
 
@@ -542,6 +543,13 @@ async fn create_extension(State(c): State<AppState>, Path(id): Path<String>, Jso
 async fn slow_queries(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     let r = c.slow_queries(&id).await?;
     Ok(Json(json!({ "columns": r.columns, "rows": r.rows })))
+}
+
+/// The database's sessions and health checks (`Control::activity`): `read`, every session's
+/// state and waits, and the text of what the database's own roles run.
+async fn activity(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let (sessions, checks) = c.activity(&id).await?;
+    Ok(Json(json!({ "columns": sessions.columns, "rows": sessions.rows, "checks": { "columns": checks.columns, "rows": checks.rows } })))
 }
 
 #[derive(Deserialize)]
