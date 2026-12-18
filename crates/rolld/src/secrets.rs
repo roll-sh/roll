@@ -1162,9 +1162,11 @@ impl Postgres {
 
     /// A data copy's role on the link's branch, by the name it was given before it exists
     /// ([`postgres_copy_handle`]), not made yet: the endpoint it goes on, the SQL that makes it,
-    /// and its connection string. As a `write` lease's role for rows (the predefined roles,
-    /// create in `public`), and it may create in the database too (schemas, trusted
-    /// extensions), as loading a dump needs. Never a member of the branch's own role: what it
+    /// and its connection string. It writes rows anywhere (`pg_write_all_data`, which reads
+    /// nothing), reads the app's tables as `roll_reader` does (never `pg_read_all_data`, which
+    /// reads the catalogs' credentials: a subscription's connection string, `pg_authid`), creates
+    /// in `public` and in the database (schemas, trusted extensions), as loading a dump needs,
+    /// and `roll_reader` reads what it makes. Never a member of the branch's own role: what it
     /// makes goes to `roll_owner` when it ends, and the tables already there aren't a copy's.
     fn copy_role_sql(&self, r#ref: &str, role: &str, ttl_minutes: u64) -> roll_secrets::Result<(String, String, String)> {
         let b = self.branch(r#ref, &copy_link(r#ref))?;
@@ -1177,9 +1179,11 @@ impl Postgres {
         let url = role_url(&b, role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
         let sql = format!(
-            "CREATE ROLE {role} LOGIN PASSWORD '{}' VALID UNTIL '{until}'; GRANT pg_read_all_data, pg_write_all_data TO {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT CREATE ON DATABASE \"{}\" TO {role};",
+            "{} CREATE ROLE {role} LOGIN PASSWORD '{}' VALID UNTIL '{until}'; GRANT roll_reader, pg_write_all_data TO {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT CREATE ON DATABASE \"{}\" TO {role}; {}",
+            pg_control::roles::READER_SQL,
             pg_control::roles::scram_verifier(&password),
             db.replace('"', "\"\""),
+            pg_control::roles::reader_reads_sql(role),
         );
         Ok((endpoint, sql, url))
     }
@@ -1463,25 +1467,30 @@ impl LinkProvider for Postgres {
             Some(m) => format!("VALID UNTIL '{}'", chrono::Utc::now().checked_add_signed(chrono::Duration::minutes(m as i64 + 5)).unwrap_or_else(chrono::Utc::now).to_rfc3339()),
             None => String::new(),
         };
-        // Rows are the predefined roles', whoever owns the table (the branch's role, a role
-        // before this one, a writer query). Changing a table is its owner's: a role that may
-        // write has the branch's role's rights too (and through it `roll_owner`'s, which takes
-        // what revoked roles made), so a migration alters tables it didn't make. Its rights,
-        // not its name (`SET FALSE`): what this role makes is its own until it's revoked.
-        // A role that only reads needs no owner: the branch's own role isn't made (or asked to
-        // take the superuser's tables) for it.
+        // Never a predefined role (checked once the grants are made): `pg_read_all_data` reads
+        // the catalogs' credentials (a subscription's connection string, user mappings' options,
+        // `pg_authid`'s verifiers), and `pg_write_all_data` would make it a role no writer may
+        // join once a migration made it an owner.
+        // A role that may write has the branch's role's rights (and through it `roll_owner`'s,
+        // which takes what revoked roles made): it reads and writes the app's tables, and a
+        // migration alters tables it didn't make. Its rights, not its name (`SET FALSE`): what
+        // this role makes is its own until it's revoked, and `roll_reader` reads it.
+        // A role that only reads is `roll_reader`'s (`pg_control::roles::READER_SQL`): `SELECT`
+        // on what the app's roles own, row security as theirs, no owner's rights. The branch's
+        // own role isn't made (or asked to take the superuser's tables) for it, so a table the
+        // superuser still owns isn't readable until it is.
         let grants = match pg_writes(link)? {
-            false => "GRANT pg_read_all_data TO {r};".to_string(),
+            false => format!("{} GRANT roll_reader TO {{r}};", pg_control::roles::READER_SQL),
             true => {
                 let owner = url_part(&self.app_uri(r#ref, &b, true)?, "user")?;
                 let owner = format!("\"{}\"", owner.expose().replace('"', "\"\""));
-                format!("GRANT pg_read_all_data, pg_write_all_data TO {{r}}; GRANT ALL ON SCHEMA public TO {{r}}; GRANT {owner} TO {{r}} WITH INHERIT TRUE, SET FALSE;")
+                format!("{} GRANT ALL ON SCHEMA public TO {{r}}; GRANT {owner} TO {{r}} WITH INHERIT TRUE, SET FALSE; {}", pg_control::roles::READER_SQL, pg_control::roles::reader_reads_sql("{r}"))
             }
         }
         .replace("{r}", &role);
         let url = role_url(&b, &role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
-        let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", pg_control::roles::scram_verifier(&password));
+        let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants} {}", pg_control::roles::scram_verifier(&password), pg_control::roles::no_predefined_sql(&role));
         self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
         let parts = BTreeMap::from([
             ("role_url".to_string(), Value::new(url)),

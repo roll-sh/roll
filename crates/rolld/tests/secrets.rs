@@ -607,6 +607,11 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
     .await;
     let (app_url, reports_url) = (p.value("APP_DATABASE_URL").await, p.value("REPORTS_DATABASE_URL").await);
     assert!(pg_connects(&app_url, Duration::from_secs(30)).await && pg_connects(&reports_url, Duration::from_secs(30)).await);
+    // Neither link's role holds a predefined role: the roles' verifiers stay the superuser's.
+    for url in [&app_url, &reports_url] {
+        let read = pg_rows(url, "SELECT rolpassword FROM pg_authid").await.unwrap_err().to_string();
+        assert!(read.contains("permission denied") || read.contains("db error"), "{read}");
+    }
 
     // A service linked to the new database, deployed (the copy runs on its network).
     let start = "mkdir -p /tmp/w; httpd -f -p $PORT -h /tmp/w";

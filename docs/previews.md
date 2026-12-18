@@ -2707,9 +2707,13 @@ rotation"), `unopened` how many no key here opens.
     brings nothing down. A child naming a table it has no foreign key to fails the branch.
   - The rows are chosen on the parent (the branch the structure came from, never another) in one
     `REPEATABLE READ READ ONLY` transaction, so a row and what it references are read as of one
-    moment, by a login role made for this subset alone that holds only `pg_read_all_data` and
-    `BYPASSRLS` (row security would hide rows a kept row references), valid for an hour and
-    dropped after. A `where` (the project's rules: the operator's or a maintainer's, never the
+    moment, by a login role made for this subset alone that is only a member of `roll_reader`
+    (`SELECT` on what the app's own roles own: [permissions.md](permissions.md), "Postgres SQL";
+    never `pg_read_all_data`, which reads the catalogs' credentials) and holds `BYPASSRLS` (row
+    security would hide rows a kept row references), checked to hold no predefined role, valid
+    for an hour and dropped after. It holds no owner's rights, so a rule can't end the app's
+    sessions; a table the superuser still owns on the parent isn't the app's yet, and the
+    subset fails on it. A `where` (the project's rules: the operator's or a maintainer's, never the
     change's) runs as that role: a function of the app's it calls, `RESET ROLE` or not, has
     that role's rights and writes nothing. Names other than the table's columns go in full
     (`public.f(id)`): only the catalog's resolve. The transaction holds the parent's oldest
@@ -2806,7 +2810,7 @@ rotation"), `unopened` how many no key here opens.
     roll's own superuser SQL (`pg_class.reltuples`, or the activity statistics' live rows for a
     table never analyzed; a key's first column's `n_distinct` and `null_frac`; whether an index
     leads with a key's columns). A `where` is only planned (`EXPLAIN`, its plan's rows), as a
-    reading role made for the estimate as a subset's is (only `pg_read_all_data`, its statements
+    reading role made for the estimate as a subset's is (only `roll_reader`, its statements
     5 s at most, dropped after); one that can't be planned in time is counted whole and named,
     with its SQLSTATE. The saved `relations` are keys to it as to the subset, read from the same
     catalog the same way (whether an index leads with the referencing columns, their first one's
