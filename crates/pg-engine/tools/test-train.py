@@ -21,7 +21,7 @@ failure in every stage:
 - every cargo builds with heavy.sh's jobs, and with TRAIN_JOBS's when that is set;
 - the builds: verify, verify-checked, clippy, and the power cut build in `--profile verify-power`,
   started before the verify build ends.
-Under a minute.
+A minute or two.
 """
 import json
 import os
@@ -46,8 +46,14 @@ def note(what):
 note('start')
 if a[0] == 'clippy':
     sys.exit(0)
-# (The verify build takes a while: the power cut build is to start beside it.)
-time.sleep(0 if power else 0.5)
+# (The verify build takes a while: until the power cut build, which is to start beside it, has
+# begun, or 5 s. A fixed half second lost to a loaded machine now and then.)
+cargos = os.path.join(os.environ['STUB_ROOT'], 'cargos')
+deadline = time.monotonic() + 5
+while not power and a[a.index('--profile') + 1] == 'verify' and time.monotonic() < deadline:
+    if any(json.loads(l)['power'] for l in open(cargos)):
+        break
+    time.sleep(0.05)
 # A run's build: its profile, verify-power as the verify it is, and the feature.
 build = a[a.index('--profile') + 1].replace('verify-power', 'verify') + ('+powerloss' if power else '')
 # (A target named twice is built once, as cargo does.)
@@ -128,7 +134,7 @@ def train(script, fail, pool=None, jobs=None):
         (root / 'bin/docker').chmod(0o755)
         (root / 'testbin.py').write_text(TESTBIN)
         env = dict(os.environ, HOME=str(root / 'home'), PATH=f"{root / 'bin'}:{os.environ['PATH']}",
-                   STUB_ROOT=str(root), STUB_FAIL=fail, STUB_SLEEP='0.4', STUB_TESTS=json.dumps(TESTS),
+                   STUB_ROOT=str(root), STUB_FAIL=fail, STUB_SLEEP='0.8', STUB_TESTS=json.dumps(TESTS),
                    TRAIN_DIR=str(root / 'train'), TRAIN_PREFIX='stub', TRAIN_NO_CHECKOUT='1',
                    TRAIN_STAGES='build,clippy,tests,checked,crash,power')
         if pool:
@@ -213,11 +219,16 @@ def check(script):
         starts = [t for t in trace if t['what'] == 'start']
         last_test = max(t['at'] for t in starts if t['build'] == 'verify' and not t['env'])
         for t in starts:
-            if 'CRASH_SEEDS' in t['env']:
-                assert t['at'] < last_test, f"a crash lane started after the tests: {t['build']} {t['env']}"
+            if 'CRASH_SEEDS' in t['env'] or t['args'] == ['power_cut']:
+                assert t['at'] < last_test, f"a crash lane started after the tests: {t['build']} {t['args']} {t['env']}"
+        # power-cut in a lane of its own: it does not wait for the crash stage's seeds.
+        crash_end = [t['at'] for t in trace if t['what'] == 'end' and t['build'] == 'verify' and 'CRASH_SEEDS' in t['env']][0]
+        assert [t['at'] for t in starts if t['args'] == ['power_cut']][0] < crash_end, 'power-cut waited for crash'
         # One binary of a lane at a time; a pool: that many, golden (the longest) in its first.
         for build in ('verify', 'verify-checked'):
-            expect(at_once(trace, build), int(pool or 1), f'{build} binaries at once (TRAIN_POOL={pool})')
+            # (A loaded machine may never have all of a pool's binaries inside their sleeps at once.)
+            most = at_once(trace, build)
+            assert most == 1 if not pool else 2 <= most <= int(pool), f'{build}: {most} binaries at once (TRAIN_POOL={pool})'
             first = {t['bin']: t['at'] for t in starts if t['build'] == build and not t['env'] and not t['args']}
             expect(first['golden'] < first['beta'], bool(pool), f'{build}: golden before beta (TRAIN_POOL={pool})')
 

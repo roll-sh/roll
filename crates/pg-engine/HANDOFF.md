@@ -44556,6 +44556,17 @@ Cargo.toml has `[profile.verify-power]` (verify, another directory) and verifica
 starts that build with the others; with TRAIN_PGO_PROFDATA it stays the dist build it was.
 quick-check's power cut build is unchanged (`$QC_PROFILE`, beside its tests).
 
+**Measured on trains** (all stages 0 each time; times from the first stage line to "done").
+20261217-184004 and -201145, before: 81 and 107 min (build 33 and 48, test phase 47.7 and 57).
+-224952, the crash stages beside the tests: test phase 29.9 min (crash 12.5, crash-power 13.1,
+tests 27.6, checked 29.9); build 49.7 at 2 jobs; 87 min with 7 waiting for a heavy slot.
+20261218-003103, also caps `jobs 6`, `threads 4`, `pool 2` and the power cut build beside the
+others: build 25.9 min (dependencies and ICU cold 8.1, lib 11.0, lib tests 16.5, power cut lib
+done at 19.5), test phase 21.0 (tests 16.0, checked 17.9, crash 16.7, crash-power 17.4, dump
+18.8, power-cut 21.0 behind crash in its lane); 47 min. It used 6.7 and 5.0 CPUs and waited
+for a CPU 46% and 43% of the time, 34.2 GB at its peak: the caps are about what 12 CPUs at
+nice 19 give on this machine. power-cut then got a lane of its own (cand/a363-6).
+
 **A heavy slot is for work, not for waiting** (cand/a363-5). Train 20261217-224952 stood 9
 minutes before its first stage: batch-train.sh ran it under heavy.sh, all six slots were held by
 agents' chains parked at their train guards, and the chains waited for the train. heavy.sh:

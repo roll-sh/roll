@@ -7,7 +7,7 @@
 #     tools/verification-train.sh
 #
 # (under `sg docker`). Each build is made once and its test binaries run directly by every stage
-# that needs them, six lanes side by side from the end of the build (each lane's stages in order):
+# that needs them, seven lanes side by side from the end of the build (each lane's stages in order):
 #   build    side by side: `--profile verify` (release without LTO) every test binary;
 #            crash_random again with `--features powerloss` (`--profile verify-power`: verify in
 #            a directory of its own, or cargo would hold it behind the verify build's lock);
@@ -17,13 +17,15 @@
 #   lane 2   checked: every crate test binary (verify-checked)
 #   lane 3   regress: the full regression suite on a private reference (0 newly differing);
 #            iso: isolation (1,647 / 1,648); dump: pg_dump_tap (14,609 passed)
-#   lane 4   crash: crash_random seeds 1-30 x 4 rounds (crash-binary after it, TRAIN_ENGINE_BIN);
-#            power-cut: the power_cut tests
+#   lane 4   crash: crash_random seeds 1-30 x 4 rounds (crash-binary after it, TRAIN_ENGINE_BIN)
 #   lane 5   crash-power: seeds 1-30 x 4 with CRASH_POWER=1 (HANDOFF "Crash recovery", power loss)
 #   lane 6   crash-power-async: the same with CRASH_ASYNC=1
-# (Lanes 4 to 6 ran after lane 1's tests until agent 363: 24 minutes at the end of a train, with
+#   lane 7   power-cut: the power_cut tests
+# (Lanes 4 to 7 ran after lane 1's tests until agent 363: 24 minutes at the end of a train, with
 # nothing else of it running. Each crash run has a directory of its own and its kills come at
-# seeded points of its own steps, so they share nothing with the other lanes but the CPUs.)
+# seeded points of its own steps, so they share nothing with the other lanes but the CPUs and
+# the disk. power-cut ran after crash in lane 4 at first, and ended a train's tests 3 minutes
+# after every other lane, 20261218-003103.)
 # Results in $TRAIN_DIR/status, one line a stage as it ends: "<stage> <exit> <detail> <time>" (then
 # "done 0"); the detail of a failed stage says why (the failing tests, the newly differing units,
 # "engine did not start", a panic's message). Logs in $TRAIN_DIR/<stage>.log, the tests' per
@@ -262,11 +264,12 @@ lane4() {
     done
     st crash-binary "$rc $([ $rc = 0 ] && echo "seeds 1-3 x 7 rounds" || grep -m1 'FAILED' "$D/crash-binary.log" | cut -c1-300)"
   fi
-  if [ $POWER = 1 ]; then
-    run crash_random@power power_cut >"$D/power-cut.log" 2>&1; rc=$?
-    [ $rc = 0 ] || python3 -I "$TOOLS/train-why.py" libtest crash_random@power "$D/power-cut.log" "$D/power-cut.fails"
-    st power-cut "$rc $(grep -o '[0-9]* passed' "$D/power-cut.log" | tail -1)$([ $rc = 0 ] || echo "; $(cut -f1 "$D/power-cut.fails" | paste -sd' ' -)")"
-  fi
+}
+lane7() {
+  [ $POWER = 1 ] || return 0
+  run crash_random@power power_cut >"$D/power-cut.log" 2>&1; rc=$?
+  [ $rc = 0 ] || python3 -I "$TOOLS/train-why.py" libtest crash_random@power "$D/power-cut.log" "$D/power-cut.fails"
+  st power-cut "$rc $(grep -o '[0-9]* passed' "$D/power-cut.log" | tail -1)$([ $rc = 0 ] || echo "; $(cut -f1 "$D/power-cut.fails" | paste -sd' ' -)")"
 }
 lane5() {
   [ $POWER = 1 ] || return 0
@@ -284,7 +287,8 @@ if want checked; then crate_tests checked "$D/bins-checked" & L2=$!; fi
 lane4 & L4=$!
 lane5 & L5=$!
 lane6 & L6=$!
+lane7 & L7=$!
 lane1
 want checked && wait "$L2"
-wait "$L3" "$L4" "$L5" "$L6"
+wait "$L3" "$L4" "$L5" "$L6" "$L7"
 st done 0
