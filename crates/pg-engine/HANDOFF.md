@@ -45033,6 +45033,17 @@ this user's ~37 units by weight (100 each), whatever `nice` says inside one. Cap
 `weight N` (the gate's unit, systemd CPUWeight) and `fullweight N` (the full suite's) set them
 (cand/a363-13); nothing changes without the lines.
 
+**regress, the reference ahead** (cand/a363-14). With the gate's unit at CPU weight 800 its
+tests' binaries got 10% faster and regress none (662-676 s): regress ran each of its 230 files
+on the reference, then on the engine, 151 s + 507 s. The harness (tests/harness/regress.rs) now
+runs the schedule on the reference on a thread of its own, ahead, and the engine takes each
+file when the reference's output of it is there (`PGREGRESS_SERIAL=1`: as before). Same build
+and containers, one run after the other, box load 49-64: 726 s serial, 481 s ahead; both
+51,148 / 51,150 with 0 newly differing, results.tsv identical but for its date line.
+What bounds the gate after it: the tests stage at `pool 2` (its binaries' times add up to
+1,287 s: 645 s; `pool 3`: about 430 s, parallel_scan's own 411 s) and regress's engine side
+(spgist.sql 44 s against the reference's 1, alter_table 29 against 3, indexing 17 against 2).
+
 **A red batch, one pass** (cand/a363-10). A batch with a candidate at fault took the full pass,
 the flake check, log2(n) halving passes and one more on the rest, each a build of the engine.
 Before the halving batch-train.sh asks which candidate the failing tests point at (its changed
