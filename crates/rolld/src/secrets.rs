@@ -710,7 +710,7 @@ pub fn store(args: &crate::Args, home: &Path) -> anyhow::Result<(code_sql::Targe
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt) -> anyhow::Result<Arc<Secrets>> {
+pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt, pg_sql: Option<PgSql>) -> anyhow::Result<Arc<Secrets>> {
     let (target, pg) = store(args, home)?;
     let (keyring, key_source) = keyring(args, home, matches!(target, code_sql::Target::Postgres { .. }));
     if let Err(why) = &keyring {
@@ -721,7 +721,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     // Syncs' webhooks go to private addresses only where roll code's may (local development).
     let allow_private = args.code_webhook_allow_private.unwrap_or(open);
     let guard = people.search.clone().map(|search| Arc::new(SearchGuard { workspace: workspace.clone(), search }));
-    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, Some(apps)), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
+    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, Some(apps), pg_sql), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
         // Grants are looked up when a sync made by one pushes; identities' logins mint workload tokens.
         grants: Some(access.clone() as Arc<dyn roll_auth::Grants>),
         workloads: Some(Arc::new(Workloads(access.clone()))),
@@ -1009,9 +1009,9 @@ pub enum AppsAt {
 }
 
 /// The link providers of every product rolld serves.
-fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<AppsAt>) -> Links {
+fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<AppsAt>, pg: Option<PgSql>) -> Links {
     let mut l = Links::default();
-    l.register(Arc::new(Postgres(api.clone(), apps)));
+    l.register(Arc::new(Postgres(api.clone(), apps, pg)));
     l.register(Arc::new(Redis(api.clone())));
     l.register(Arc::new(Stream(api.clone())));
     l.register(Arc::new(Bucket(api.clone())));
@@ -1110,10 +1110,37 @@ fn bucket_permission(link: &Link) -> roll_secrets::Result<&str> {
 /// none of the roles that run programs or read the server's files) or a role made for the link.
 /// Rotating a live link re-passwords the branch's role ([`LinkProvider::rotate_source`]), through
 /// roll apps when one of its services holds it. `.1`: where roll apps runs (`None`: a provider
-/// that never rotates, a data copy's).
-struct Postgres(Api, Option<AppsAt>);
+/// that never rotates, a data copy's). `.2`: roll Postgres' own SQL on this node
+/// (`SqlAs::Internal`, [`PgSql`]), which a role link's roles are made, renewed and dropped with;
+/// `None` where roll Postgres doesn't run here.
+struct Postgres(Api, Option<AppsAt>, Option<PgSql>);
+
+/// roll's own SQL on one endpoint as the project's superuser, through pg-control's
+/// `SqlAs::Internal` in process: its session resolves only the catalog's names and fires no
+/// trigger of the owner's. Never the console's query route: that's the operator's SQL, which on a
+/// project with members runs as the branch's own role (docs/members.md), and roll's would fail
+/// there. `None` when the endpoint is gone.
+pub type PgSql = Arc<dyn Fn(&str, &str) -> roll_secrets::Result<Option<Rows>> + Send + Sync>;
+
+/// [`PgSql`] on this node's roll Postgres. Made on the runtime, called from a blocking thread.
+pub fn pg_sql(c: Arc<pg_control::Control>) -> PgSql {
+    let rt = tokio::runtime::Handle::current();
+    Arc::new(move |endpoint: &str, sql: &str| match rt.block_on(c.query(endpoint, sql, pg_control::SqlAs::Internal)) {
+        Ok(results) => Ok(Some(results.into_iter().flat_map(|r| r.rows).collect())),
+        Err(pg_control::control::ControlError::NotFound(_)) => Ok(None),
+        Err(e) => Err(Error::Link(e.to_string())),
+    })
+}
 
 impl Postgres {
+    /// roll's own SQL on `endpoint` ([`PgSql`]).
+    fn sql(&self, endpoint: &str, sql: &str) -> roll_secrets::Result<Option<Rows>> {
+        match &self.2 {
+            Some(f) => f(endpoint, sql),
+            None => Err(Error::Link("roll Postgres doesn't run on this node: a role link's roles are made where it does".into())),
+        }
+    }
+
     fn branch(&self, project: &str, link: &Link) -> roll_secrets::Result<Json> {
         Self::branch_of(&self.0.call(Method::GET, &format!("/v1/projects/{}", enc(project)), None)?, project, link)
     }
@@ -1234,7 +1261,7 @@ const COPY_SESSION: &str = "SET search_path = pg_catalog, pg_temp; SET session_r
 /// signs in to this database as, which [`postgres_end_copy_role`] lets change what the copy
 /// made). Nothing is made here.
 pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> roll_secrets::Result<Json> {
-    let b = Postgres(api.clone(), None).branch(r#ref, &copy_link(r#ref))?;
+    let b = Postgres(api.clone(), None, None).branch(r#ref, &copy_link(r#ref))?;
     let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?;
     Ok(json!({ "role": format!("roll_{}", random(12)), "endpoint": endpoint, "app_roles": app_roles.iter().filter(|r| plain_role(r)).take(8).collect::<Vec<_>>() }))
 }
@@ -1245,7 +1272,7 @@ pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> rol
 /// [`postgres_end_copy_role`]). Its connection string.
 pub fn postgres_copy_role(api: &Api, internal: Internal, r#ref: &str, handle: &Json, ttl_minutes: u64) -> roll_secrets::Result<Value> {
     let (role, endpoint) = copy_handle(handle)?;
-    let (made_on, sql, url) = Postgres(api.clone(), None).copy_role_sql(r#ref, role, ttl_minutes)?;
+    let (made_on, sql, url) = Postgres(api.clone(), None, None).copy_role_sql(r#ref, role, ttl_minutes)?;
     // Made only where the handle says, or its end would look for it somewhere else.
     if made_on != endpoint {
         return Err(Error::Link(format!("postgres {ref}'s endpoint changed before the copy's role was made")));
@@ -1495,7 +1522,7 @@ impl LinkProvider for Postgres {
         let url = role_url(&b, &role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
         let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", pg_control::roles::scram_verifier(&password));
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
+        self.sql(&endpoint, &sql)?.ok_or_else(|| Error::Link(format!("postgres {ref}'s endpoint is gone")))?;
         let parts = BTreeMap::from([
             ("role_url".to_string(), Value::new(url)),
             ("role_user".to_string(), Value::new(role.clone())),
@@ -1527,7 +1554,7 @@ impl LinkProvider for Postgres {
             Held::Role(role, endpoint) => (role, endpoint),
         };
         let at = chrono::DateTime::from_timestamp_millis(until + 5 * 60_000).ok_or_else(|| Error::BadRequest("a time out of range".into()))?.to_rfc3339();
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": format!("{CATALOG_ONLY} ALTER ROLE {role} VALID UNTIL '{at}'") }))).map(|_| ())
+        self.sql(endpoint, &format!("{CATALOG_ONLY} ALTER ROLE {role} VALID UNTIL '{at}'"))?.map(drop).ok_or_else(|| Error::Link(format!("postgres {ref}: the lease's endpoint is gone, and its role with it")))
     }
     /// Ends the role's sessions and drops it. What it made (tables from a migration) is given to
     /// the database's owner role first, so revoking a credential never drops data. Never to the
@@ -1551,7 +1578,8 @@ impl LinkProvider for Postgres {
              SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'; \
              DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN {OWNER_ROLE} EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$;"
         );
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| false)
+        // An endpoint that's gone took the role with it.
+        self.sql(endpoint, &sql).map(|rows| rows.is_none())
     }
     /// A new password for the link's branch's own role, which `url`, `user` and `password` then
     /// read, asked as the caller (roll-access decides it on the product, as their own request).
@@ -4359,7 +4387,7 @@ mod tests {
         let opts = roll_secrets::Options {
             keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
             key_source: roll_secrets::KeySource::Env,
-            links: super::links(super::Api::default(), None, None),
+            links: super::links(super::Api::default(), None, None, None),
             syncs: Default::default(),
             open: true,
             trust_forwarded_for: false,
@@ -4539,7 +4567,7 @@ mod tests {
         let opts = roll_secrets::Options {
             keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
             key_source: roll_secrets::KeySource::Env,
-            links: super::links(api, None, None),
+            links: super::links(api, None, None, None),
             syncs: Default::default(),
             open: true,
             trust_forwarded_for: false,

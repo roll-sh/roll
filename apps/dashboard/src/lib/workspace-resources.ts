@@ -555,7 +555,7 @@ export function suggestName(kind: ResourceKind, project: string, taken: Set<stri
 }
 
 /** Creates the resource in its product and returns its ref. `projectId`: the project it's made
- * from, for a product whose creates a member's role there decides (Redis, search). */
+ * from, for a product whose creates a member's role there decides (Postgres, Redis, search). */
 /** A new API key for a tasks tenant other than `default` (with the node's admin token): its
  * `token` is shown once. Such a tenant's API takes only its own keys. */
 export const tenantKey = (tenant: string) =>
@@ -564,7 +564,7 @@ export const tenantKey = (tenant: string) =>
 export async function createResource(kind: ResourceKind, name: string, projectId?: string): Promise<string> {
   switch (kind) {
     case "postgres":
-      return (await api.createProject(name)).id;
+      return (await api.createProject(name, undefined, projectId)).id;
     case "redis":
       return (await redisDatabasesApi.create(name, {}, projectId)).id;
     case "stream":

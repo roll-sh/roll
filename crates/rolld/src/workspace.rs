@@ -233,3 +233,44 @@ impl roll_accounts::scim_groups::Directory for Directory {
         self.0.forget_connection_groups(conn).map(|_| ()).map_err(dir_error)
     }
 }
+
+/// Whether a roll Postgres project counts as homed for pg-control's SQL as the branch's own role
+/// (`pg_control::Control::set_homed`, docs/members.md): it has a home in a workspace project, sits
+/// on any project's canvas, or a roll apps service links it (`linked`: `Some` when this node can
+/// say, `None` when it can't). In doubt (a read that fails, links nobody here can see) it is:
+/// then the operator's SQL runs without the superuser, which is only ever narrower.
+pub fn postgres_homed(workspace: Arc<roll_workspace::Workspace>, linked: impl Fn(&str) -> Option<bool> + Send + Sync + 'static) -> pg_control::control::HomedFn {
+    Box::new(move |id| {
+        let home = workspace.home_of(roll_workspace::Kind::Postgres, id).map(|h| h.is_some());
+        let placed = workspace.projects_of("postgres", id).map(|p| !p.is_empty());
+        match (home, placed) {
+            (Ok(false), Ok(false)) => linked(id).unwrap_or(true),
+            _ => true,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    /// A Postgres project is homed (the operator's SQL there isn't the superuser's) when it has a
+    /// home, sits on a canvas, or a service links it, and whenever that can't be told.
+    #[test]
+    fn a_postgres_project_is_homed_by_a_home_a_canvas_or_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), Default::default()).unwrap());
+        let project = ws.create("", "shop", "", None).unwrap().id;
+        ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Postgres, "prj_placed", 0.0, 0.0).unwrap();
+        ws.set_home(&roll_workspace::Actor::operator(), &project, roll_workspace::Kind::Postgres, "prj_homed", false).unwrap();
+        let homed = super::postgres_homed(ws, |id| match id {
+            "prj_linked" => Some(true),
+            "prj_unknown" => None,
+            _ => Some(false),
+        });
+        for id in ["prj_placed", "prj_homed", "prj_linked", "prj_unknown"] {
+            assert!(homed(id), "{id}");
+        }
+        assert!(!homed("prj_alone"), "on no canvas, at home nowhere and linked by nothing: the operator's");
+    }
+}
