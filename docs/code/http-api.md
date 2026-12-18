@@ -223,7 +223,7 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "
           installation_id?: number /* GitHub only */}
 GET    /v1/code/repos?owner=&topic= → Repo[]    `topic`: only the repos filed under it (any case; a word that isn't a
        topic lists nothing), among the ones the caller reads
-POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts)
+POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts). A bot's turn (bots.md §4.5) makes only an empty repo: `owner` left out is the turn's own space (its subject's repo's owner, its chat's repo's or chosen place, its person's own space for a personal bot); naming the other space, an org bot's chat with no place yet, or a turn holding outside text (its row or its token's live flow-guard mark), answers 202 `{approval: BotRequest}` (`place: {what, ask, visibility}`, options `space:<owner>` and `decline`), made as the person on their answer, which the card keeps (`answer.place`: `{made}` or `{error, code}`); 403 `not_your_space` (an org other than the bot's own, or than one its person is in for a personal bot), `personal_bots_off`, `personal_work_off`, `beyond_your_rights`. Private unless `visibility` is `"public"`; a `visibility` that isn't `"public"` or `"private"` is a 400 here and for anyone's call. The bot keeps write access to what it made only where `PUT …/access` would allow it (an org's bot: its own org's repos).
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?,
                                       topics?: string[]} → Repo
@@ -601,8 +601,13 @@ ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the c
 PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
 POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
-POST /v1/code/changes/{id}/land {bypass?, lane?} → same bodies as /land (409 if landed or closed; 422 with the `base_branch` blocker for a change into another branch than the default one, `bypass` or not: its host merges it)
-POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal"} → 202 {status: "queued", position, queue_id, change}    (422 with its blockers, `base_branch` among them for a change into another branch)
+POST /v1/code/changes/{id}/land {bypass?, lane?, method?: "rebase" | "squash"} → same bodies as /land (409 if landed or closed; 422 with the `base_branch` blocker for a change into another branch than the default one, `bypass` or not: its host merges it)
+      `method` (kept as `Change.land_method` for its later landings, the queue's and auto-land's too; 400 for another word): `squash`
+      lands it as one commit on its base (GitHub's "Squash and merge"): its head's files at every path its commits touched,
+      `<title> (#<number>)` then its description the message, its last commit's author the author; made once a head, so the
+      queue lands the commit it tested. `rebase`: its commits as they are (the default). 409 `squash_too_long` past 250
+      commits over its base (the queue ejects it saying so)
+POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal", method?: "rebase" | "squash" /* as /land's */} → 202 {status: "queued", position, queue_id, change}    (422 with its blockers, `base_branch` among them for a change into another branch)
      409 if landed or closed; 422 {error, blockers}; enqueueing a queued change returns its entry as it is
 PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     writers; 400 without a lane, 409 if it isn't queued
      moves it to the other lane, keeping its place in time (`enqueued_at` and the entry id stay); its
@@ -633,7 +638,8 @@ PUT    /v1/code/changes/{id}/auto-land → Change     writers, people (403 `pers
      it's open with auto-land on (a push, a close or Turn off meanwhile wins). Only while that person may write the repo
      then: no longer, it goes off (`reason: "access"`); a conflict turns it off (`"conflict"`), and so does closing
      (`"closed"`). 409 for a landed or closed change, a merge-queue repo (Land queues it there) or a host's pull request
-     (auto-merge on the host). `Change.auto_land: {by}` while on; `auto_land` events on the timeline
+     (auto-merge on the host). `Change.auto_land: {by}` while on; `auto_land` events on the timeline. A body's
+     `method` ("rebase" | "squash") is how it lands, as /land's
 DELETE /v1/code/changes/{id}/auto-land → Change  writers: off
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
      /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
@@ -1455,7 +1461,33 @@ POST   /v1/code/agents/{owner}/bots/{handle}/exchanges {to /* a handle, or owner
        answers read here aren't brought back.
 POST   /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo → BotAction
        the person the turn worked for, or an admin (404 others; 403 a bot): undoes it exactly. 409 `undone`, `in_use` (a
-       bot it made has worked since), `not_undoable`
+       bot it made has worked since), `not_undoable`. A receipt on the person's own profile (`profile.saved`,
+       `profile.forgotten`) is the person's alone: 404 for the owner's admins too.
+GET    /v1/code/agents/{owner}/bots/{handle}/profile → BotProfileRead
+       the bot's own turn only, for the person it works for (403 `not_a_turn` for anyone else: its admins, another bot, the
+       person's own token; 404 a turn for no person). In their own signed-in chat with it (`in_chat`): their confirmed
+       `preferences` (empty, `preferences_off: true`, when they keep them from bots that aren't theirs, or it's another
+       person's own bot) and `notes`; elsewhere nothing (`preferences: []`, `notes: null`). bots.md §7.9
+POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note", text} → 201 {status: "waiting_on_person", entry: ProfileEntry (pending), action, approval: BotRequest}
+       the entry loads nowhere until the person answers its card (`profile_confirm`) `confirm`, or confirms it on their page.
+       {kind: "secret", name} → 202 {status: "waiting_on_person", approval: BotRequest}: a card (`profile_secret: {name, project,
+       environment, command}`) naming the person's own profile project (made on first use, kept by id); its `saved` answer is a
+       409 `not_saved` until the key is there. A body with `text` or `value`, or a name past 64, is a 400. Only in the person's
+       own chat (403 `not_your_chat`), from a turn that holds nothing untrusted, by its row or its token's live flow-guard mark
+       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). 409 `no_secrets` (no roll secrets), `profile_project`
+       (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
+       person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
+       with Undo, and no row in the owner's audit log unless it was refused.
+DELETE /v1/code/agents/{owner}/bots/{handle}/profile/{id} → {status: "forgotten", action}
+       as POST: forgotten, undoable for 7 days. 404 not the person's.
+GET    /v1/code/me/profile → Profile                                  the person (any credential of theirs that isn't a bot's or an
+       agent's; the operator: 404, it isn't a person; an org's token: 403)
+POST   /v1/code/me/profile {kind: "preference" | "note", text} → 201 ProfileEntry   the person, in their session (403 `needs_session`)
+PATCH  /v1/code/me/profile/{id} {text} → ProfileEntry                the person, in their session; the source becomes them
+DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs)
+PUT    /v1/code/me/profile/settings {other_bots: boolean} → Profile   the person, in their session
+POST   /v1/code/me/profile/{id}/confirm → ProfileEntry                the person, in their session: a bot's pending write kept (it loads
+       from now on), its card withdrawn
 GET    /v1/code/agents/{owner}/bots/{handle}/audit?before= → AuditEntry[]             admin; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/usage?month=2026-12 → BotUsage            member; the month's turns that ran (this month by default; 400 a bad month)
 GET    /v1/code/agents/{owner}/bots/{handle}/chat?before=&limit= → Chat
@@ -2123,6 +2155,11 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
                                               own stream gets it with their `chat` too
        event: bot_request      (no id)        data: {type: "bot_request", item: InboxItem}   each request of that session, as Needs you shows it
                                               neither replays: `GET …/bots` and `GET /v1/code/bots/inbox` read them again after a reconnect
+       event: profile          (no id)        data: {type: "profile", profile: Profile}   the person's own profile, whole, after any change
+                                              (theirs, a bot's save, confirm or forget, an undo): only on their own stream, and only to them in
+                                              their own signed-in session (never a token that reads it for them); `GET /v1/code/me/profile`
+                                              reads it again after a reconnect. A bot's placement card and its receipts ride the chat's
+                                              `bot_session` and `bot_request` as any request and receipt do
        Load /state, then open /events?after=<state.cursor>: a snapshot plus everything with a newer
        cursor is complete. A reconnect with Last-Event-ID (EventSource sends it) first gets what
        changed since, from the mirror (each record once, at its newest), then goes on live; cursors

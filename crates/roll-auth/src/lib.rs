@@ -33,6 +33,7 @@
 //! whatever the route and whether or not the operator's token is set, so a token's limits hold
 //! everywhere. It sends allowed requests on with [`Operator`] and a [`Grant`] in their extensions.
 
+pub mod approval;
 pub mod audit;
 pub mod credentials;
 pub mod dpop;
@@ -243,8 +244,11 @@ impl IndexScope {
 }
 
 /// In a request a person's own token made, beside its [`Grant`]: the person's session grant as it
-/// is now (docs/members.md, "Evaluation"). The token reaches only what both allow, so a product's
-/// second check asks both.
+/// is now (docs/members.md, "Evaluation"). On a member product (`roles::MEMBER_PRODUCTS`) the token
+/// reaches only what both allow, so such a product's second check about its own resources asks
+/// both. Its rules name nothing else: it has none for another product (roll code, roll apps), and
+/// the gate never holds a token within it there, so a check about another product's resource
+/// asks the gate instead (roll-access's `Access::acting_may`), never this grant.
 #[derive(Clone, Debug)]
 pub struct SessionGrant(pub Grant);
 

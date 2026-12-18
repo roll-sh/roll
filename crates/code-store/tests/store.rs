@@ -6,7 +6,7 @@
 mod common;
 
 use bytes::Bytes;
-use code_store::{ConflictKind, Edit, Expect, Kind, LandError, Mode, NewChangeset, Oid, RepoPath};
+use code_store::{ChangesetId, ConflictKind, Edit, Expect, Kind, LandError, Mode, NewChangeset, Oid, RepoPath};
 use common::*;
 
 const REPO: &str = "repo_more";
@@ -267,4 +267,40 @@ async fn stats_feeds_and_concurrent_refs() {
     assert_eq!(rate.iter().map(|(_, n)| n).sum::<u64>(), 40);
     assert_eq!(store.queue_depth(REPO), 0, "nothing waiting once landings return");
     assert_eq!(store.stats("repo_two").unwrap().landed_total, 1);
+}
+
+/// Squash (GitHub's "Squash and merge"): a branch's commits, a merge of main among them, become one
+/// changeset on its base holding what its head has at every path they touched (a file added and
+/// removed again leaves nothing), and it lands on a moved main like any change. A branch that
+/// changes nothing squashes to its base.
+#[tokio::test]
+async fn a_branch_squashes_to_one_changeset_with_its_heads_files() {
+    let (_d, store, root) = setup().await;
+    let c1 = commit(&store, REPO, Some(root), "one", vec![write("a", "1\n"), write("cfg", "b\n")]).await;
+    let m1 = commit(&store, REPO, Some(root), "main moves", vec![write("m", "m\n")]).await;
+    store.land(REPO, "main", m1).await.unwrap();
+    let merged = store
+        .create_changeset(REPO, NewChangeset { base: Some(c1), other_parents: vec![m1], author: sig(), committer: None, message: "merge main".into(), edits: vec![write("m", "m\n")] })
+        .await
+        .unwrap();
+    let c2 = commit(&store, REPO, Some(merged), "two", vec![write("a", "2\n"), delete("logo.bin"), write("t", "t\n")]).await;
+    let head = commit(&store, REPO, Some(c2), "three", vec![delete("t")]).await;
+
+    let squashed = store.squash(REPO, &head, &root, sig(), &sig(), "Squashed (#1)\n".into()).await.unwrap().unwrap();
+    let cs = store.changeset(REPO, &squashed).unwrap().unwrap();
+    assert_eq!(cs.parents, vec![root]);
+    assert_eq!(String::from_utf8_lossy(&cs.message), "Squashed (#1)\n");
+    let files: Vec<String> = cs.files.keys().map(|p| p.to_string()).collect();
+    assert_eq!(files, ["a", "cfg", "logo.bin", "m"], "t came and went");
+    let at = |rev: &ChangesetId| rev.to_string();
+    for path in ["a", "cfg", "m", "logo.bin", "t", "run.sh"] {
+        assert_eq!(read(&store, REPO, &at(&squashed), path).await, read(&store, REPO, &at(&head), path).await, "{path}");
+    }
+    // Main already has `m`: landing takes the rest.
+    let landed = store.land(REPO, "main", squashed).await.unwrap();
+    let tip = store.get_ref(REPO, "main").unwrap().unwrap();
+    assert_eq!(store.changeset(REPO, &tip).unwrap().unwrap().parents, vec![m1], "{landed:?}");
+    assert_eq!(read(&store, REPO, "main", "a").await.as_deref(), Some("2\n"));
+    // Nothing to squash: the base itself.
+    assert_eq!(store.squash(REPO, &root, &root, sig(), &sig(), "x".into()).await.unwrap(), Ok(root));
 }

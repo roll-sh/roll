@@ -589,6 +589,26 @@ impl Engine {
         }
     }
 
+    /// Whether grant `grant` (its id; `agent`: asked through roll's MCP server) may make the write
+    /// into roll code that a previews route makes for it on preview `r`'s change: roll code's own
+    /// route for `what`, decided by rolld's gate as that request would be
+    /// ([`crate::ports::Gate`]). The change's repo is named as roll code names it now. A preview
+    /// of no change writes nothing there (the routes say so themselves); with no gate to ask, no
+    /// grant does.
+    pub async fn grant_writes_code(&self, r: &Row, grant: &str, agent: bool, what: CodeWrite) -> bool {
+        let Some(change) = r.change_id.as_deref() else { return true };
+        let Some(gate) = self.gate.get() else { return false };
+        let path = match what {
+            CodeWrite::Comment => format!("/v1/code/changes/{change}/comments"),
+            CodeWrite::Review => format!("/v1/code/changes/{change}/reviews"),
+            CodeWrite::Work => {
+                let repo = self.source.change(change).await.ok().flatten().map_or_else(|| r.repo.clone(), |c| c.repo);
+                format!("/v1/code/repos/{repo}/work")
+            }
+        };
+        gate.may(grant, agent, "POST", &path).await
+    }
+
     /// `POST …/{id}/notes/{note}/work`: the note made a work item on its change's repo (roll
     /// code's issues, which an agent can claim; Vercel Comments' "Create issue"), labelled
     /// `preview-feedback`, its words as they are (a guest's marked as someone's outside the team,
@@ -3166,3 +3186,15 @@ mod tests {
     }
 }
 
+
+/// What a previews route writes into roll code for its caller, named by roll code's own route
+/// for it ([`Engine::grant_writes_code`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeWrite {
+    /// A comment on the preview's change (asking a bot): `POST /v1/code/changes/{id}/comments`.
+    Comment,
+    /// A review on it (a resolved note is said there): `POST /v1/code/changes/{id}/reviews`.
+    Review,
+    /// A work item on its repo: `POST /v1/code/repos/{owner}/{repo}/work`.
+    Work,
+}

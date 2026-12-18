@@ -6794,7 +6794,11 @@ service's: "Notes on every preview", below).
     refuses the token first). An agent's token (`agent:<name>`) never asks on someone's behalf:
     it's roll code's own credential, which rolld's gate doesn't take on previews' routes at all,
     and a bot's turn has roll code's MCP only. A token must write the repo's code as well as the
-    preview (`writes_code`, as a note's work item).
+    preview (`writes_code`, as a note's work item): rolld's gate decides that as it would the
+    token's own comment on the change (`POST /v1/code/changes/{id}/comments`, through
+    `Access::acting_may`), so previews and roll code never disagree about it. A person's own
+    token is held within their session on the preview, as on every project product; roll code
+    isn't one, so there the token's rules decide and roll code asks the person.
   - **What the bot is given.** A bot reads its asker's comment as its asker's words, not as
     data (docs/code/bots.md §7.1), and its turn's credential opens no route of previews'. So the
     comment is all of its context, and roll chooses what goes in it:

@@ -39,8 +39,12 @@ struct Mock {
     review_comments: Mutex<HashMap<u64, Vec<Value>>>,
     /// Refuse APPROVE / REQUEST_CHANGES reviews (as GitHub does for some Apps) while set.
     reject_verdicts: std::sync::atomic::AtomicBool,
-    /// Collaborator permissions by login (anyone else: 404, as GitHub answers for strangers).
+    /// Collaborator permissions by login (anyone else: 404, as GitHub answers for strangers), and
+    /// per repository (`owner/repo`, login), read first.
     perms: Mutex<HashMap<String, String>>,
+    repo_perms: Mutex<HashMap<(String, String), String>>,
+    /// Repositories GitHub has besides acme/app (`owner/repo`; their git under `git/owner/repo.git`).
+    more_repos: Mutex<Vec<String>>,
     /// Review comments that start a thread (REST ids), for GraphQL's `reviewThreads`.
     thread_roots: Mutex<Vec<u64>>,
     /// Pickers: labels made through roll, the list pages read (`path?page=n`), GitHub's rate
@@ -98,8 +102,17 @@ async fn installation_repos(State(m): S) -> Json<Value> {
     Json(json!({ "total_count": 1, "repositories": [repo_json(&m)] }))
 }
 
-async fn repo(State(m): S) -> Json<Value> {
+async fn repo(State(m): S, Path((o, n)): Path<(String, String)>) -> Json<Value> {
     let mut r = repo_json(&m);
+    let full = format!("{o}/{n}");
+    if m.more_repos.lock().contains(&full) {
+        let base = m.base.lock().clone();
+        r["id"] = json!(2 + m.more_repos.lock().iter().position(|x| *x == full).unwrap());
+        r["name"] = json!(n);
+        r["full_name"] = json!(full);
+        r["clone_url"] = json!(format!("{base}/git/{full}.git"));
+        r["html_url"] = json!(format!("{base}/{full}"));
+    }
     r["permissions"] = json!({ "admin": false, "push": !m.read_only.load(Ordering::SeqCst), "pull": true });
     Json(r)
 }
@@ -350,8 +363,9 @@ async fn reply_pr_comment(State(m): S, Path((o, r, n, cid)): Path<(String, Strin
     Json(json!({ "id": id, "in_reply_to_id": cid, "body": b["body"], "user": { "login": "roll-test[bot]", "type": "Bot" } }))
 }
 
-async fn permission(State(m): S, Path((_o, _r, user)): Path<(String, String, String)>) -> Response {
-    match m.perms.lock().get(&user) {
+async fn permission(State(m): S, Path((o, r, user)): Path<(String, String, String)>) -> Response {
+    let p = m.repo_perms.lock().get(&(format!("{o}/{r}"), user.clone())).cloned();
+    match p.or_else(|| m.perms.lock().get(&user).cloned()) {
         Some(p) => Json(json!({ "permission": p, "user": { "login": user } })).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found" }))).into_response(),
     }
@@ -1427,6 +1441,19 @@ async fn roll_commands_from_github_comments() {
     }
     let vouched: Vec<String> = backend.0.lock()[2..].iter().map(|x| x.2.clone()).collect();
     assert_eq!(vouched, ["with acme/app: can_push=true", "with acme/app: can_push=false", "with acme/native: can_push=false", "with acme/nowhere: can_push=false"]);
+    // GitHub is asked about the other repo, never the one the comment is on: a writer of acme/app
+    // who only reads acme/lib can't push there, and can once GitHub says they write there too.
+    g.gh.repo("acme", "lib").await;
+    git(home, &w, &["push", "-q", &format!("{}/git/acme/lib.git", g.base), "main", "feature"]);
+    g.mock.more_repos.lock().push("acme/lib".into());
+    a.ok("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "lib", "source": { "github": { "installation_id": INSTALLATION, "owner": "acme", "repo": "lib" } } }))).await;
+    for (n, perm) in ["read", "write"].into_iter().enumerate() {
+        g.mock.repo_perms.lock().insert(("acme/lib".into(), "octo".into()), perm.into());
+        hook(&a, "issue_comment", &format!("ic-l{n}"), &from(940 + n as u64, "MEMBER", "@roll preview with acme/lib#3"), SECRET).await;
+        until("the pairing reaching the backend", || async { backend.0.lock().len() == 7 + n }).await;
+    }
+    let vouched: Vec<String> = backend.0.lock()[6..].iter().map(|x| x.2.clone()).collect();
+    assert_eq!(vouched, ["with acme/lib: can_push=false", "with acme/lib: can_push=true"]);
     // Learnings from the conversation.
     hook(&a, "issue_comment", "ic-9", &convo("created", 908, "octo", "@roll don't flag TODO comments", &issue), SECRET).await;
     until("the learning", || async { a.ok("GET", "/v1/code/repos/acme/app/learnings", None).await.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("TODO")) }).await;
