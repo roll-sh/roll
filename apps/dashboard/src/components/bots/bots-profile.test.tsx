@@ -67,7 +67,7 @@ it("sends the person to GitHub with the card, so coming back to this chat wakes 
   };
   code.githubAuthorize.mockResolvedValue({ url: "https://github.com/login/oauth/authorize?state=s" });
   window.history.pushState({}, "", "/dashboard/bots/acme/scribe");
-  const answering = { request: r, text: "", setText: () => {}, busy: null, error: null, answer: vi.fn(), onKey: () => {} };
+  const answering = { request: r, text: "", setText: () => {}, busy: null, error: null, errorCode: null, answer: vi.fn(), onKey: () => {} };
   render(<GithubConnectCard request={r} handle="scribe" answering={answering} />);
   await userEvent.click(screen.getByRole("button", { name: "Connect GitHub" }));
   await waitFor(() => expect(trip.leaveFor).toHaveBeenCalled());
@@ -86,7 +86,7 @@ it("lets the person pick one of their own repositories for an org's bot, and ans
   code.githubRepos.mockResolvedValue({ installations: [], repos: [repo("ada/shop", true), repo("ada/docs", true), repo("acme/readonly", false)], install_url: null, truncated: false });
   bots.answer.mockResolvedValue({ ...r, state: "answered", answer: { option: "pick", text: "ada/shop" } });
   const picked = vi.fn();
-  const answering = { request: r, text: "", setText: () => {}, busy: null, error: null, answer: vi.fn(), onKey: () => {} };
+  const answering = { request: r, text: "", setText: () => {}, busy: null, error: null, errorCode: null, answer: vi.fn(), onKey: () => {} };
   render(<GithubPickCard request={r} handle="rev" owner="acme" answering={answering} onPicked={picked} />);
   await userEvent.click(screen.getByRole("button", { name: "Choose…" }));
   const list = await screen.findByRole("listbox", { name: "Your GitHub repositories" });

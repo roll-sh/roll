@@ -1,7 +1,8 @@
 import { Box, KeyRound } from "lucide-react";
 import type { CSSProperties } from "react";
+import { Link } from "@/components/link";
 import type { BotRequest, PlatformAsk } from "@/lib/bots-api";
-import { askLine, askText, type AskLine } from "@/lib/bot-platform";
+import { approvalHref, askLine, askText, type AskLine } from "@/lib/bot-platform";
 import { Busy } from "./session-parts";
 import type { Answering } from "./request-answer";
 
@@ -9,20 +10,34 @@ import type { Answering } from "./request-answer";
  * A bot's call on roll's platform that asks its person (docs/code/bots.md §5.14): one line saying
  * what and where ("Create Redis cache in project Shop"), Yes and No. The call's route and tool are
  * the line's tooltip, never on the surface; a lend says the value isn't shown, to the bot or here.
+ * Its arguments are on the approvals page, linked when it matters: the bot read something from
+ * outside first, or deciding it takes a fresh second factor.
  */
 
 type Asking = BotRequest & { platform: PlatformAsk };
 export const isPlatformAsk = (r: BotRequest): r is Asking => !!r.platform;
 
+/** "It read something from outside first", with the approval's details a click away. */
+function Outside({ approval }: { approval: string }) {
+  return (
+    <p className="mt-1 pl-[22px] text-[12px] text-subtle">
+      It read something from outside first, so this one asks you.{" "}
+      <Link href={approvalHref(approval)} className="text-muted underline-offset-2 hover:text-fg hover:underline">
+        Details
+      </Link>
+    </p>
+  );
+}
 
 /** The line itself, names in mono and the project in the foreground. */
 export function AskWords({ line: a, className = "" }: { line: AskLine; className?: string }) {
-  const Icon = a.verb === "Lend" || a.verb === "Show the credentials of" ? KeyRound : Box;
+  const Icon = a.hidden || /password/.test(a.verb) ? KeyRound : Box;
   return (
     <p className={`flex min-w-0 items-baseline gap-2 ${className}`} title={a.call ?? undefined}>
-      <Icon aria-hidden className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
+      <Icon aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
       <span className="min-w-0 text-pretty wrap-anywhere">
-        {a.verb} {a.thing}
+        {a.verb}
+        {a.thing && ` ${a.thing}`}
         {a.name && <> <code className="rounded bg-fg/[0.06] px-1 py-px font-mono text-[0.9em]">{a.name}</code></>}
         {a.to && <> {a.to}</>}
         {a.project && (
@@ -42,12 +57,12 @@ export function PlatformWords({ request: r, size }: { request: Asking; size: "ca
   return (
     <>
       <AskWords line={a} className={`${size === "card" ? "text-[14px]" : "text-[13.5px]"} font-medium text-fg`} />
-      {a.outside && <p className="mt-1 pl-[22px] text-[12px] text-subtle">It read something from outside first, so this one asks you.</p>}
+      {a.outside && <Outside approval={r.platform.approval} />}
     </>
   );
 }
 
-/** Yes and No in the chat, the bot's line beside them. Delete's Yes is the one in danger. */
+/** Yes and No in the chat, the bot's line beside them. A delete's or a password's Yes is the one in danger. */
 export function PlatformCard({ request: r, handle, answering: x }: { request: Asking; handle: string; answering: Answering }) {
   const a = askLine(r);
   const yes = r.options.find((o) => o.id === "approve");
@@ -68,17 +83,25 @@ export function PlatformCard({ request: r, handle, answering: x }: { request: As
               type="button"
               disabled={x.busy !== null}
               onClick={() => void x.answer(yes.id, "Yes")}
-              className={`${button} ${a.verb === "Delete" ? "border border-danger/40 text-danger hover:border-danger/70" : "bg-fg text-bg hover:opacity-90"}`}
+              className={`${button} ${a.danger ? "border border-danger/40 text-danger hover:border-danger/70" : "bg-fg text-bg hover:opacity-90"}`}
             >
               {x.busy === yes.id ? <Busy on>Yes</Busy> : "Yes"}
             </button>
           )}
         </div>
       </div>
-      {a.outside && <p className="mt-1 pl-[22px] text-[12px] text-subtle">It read something from outside first, so this one asks you.</p>}
+      {a.outside && <Outside approval={r.platform.approval} />}
       {x.error && (
         <p role="alert" className="mt-1.5 pl-[22px] text-[12px] text-danger">
           {x.error}
+          {x.errorCode === "fresh_factor_required" && (
+            <>
+              {" "}
+              <Link href={approvalHref(r.platform.approval)} className="text-fg/85 underline-offset-2 hover:underline">
+                Decide it on the approvals page
+              </Link>
+            </>
+          )}
         </p>
       )}
     </div>

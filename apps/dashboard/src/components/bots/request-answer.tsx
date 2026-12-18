@@ -40,6 +40,8 @@ export interface Answering {
   /** The option being sent, `"text"` for words alone, or null. */
   busy: string | null;
   error: string | null;
+  /** The refusal's code, when the server gave one (`fresh_factor_required`: decide it on the approvals page). */
+  errorCode: string | null;
   answer: (option: string | null, said: string) => Promise<void>;
   /** A choice's number key on the focused card. */
   onKey: (e: KeyboardEvent<HTMLElement>) => void;
@@ -79,34 +81,44 @@ export function confirmedAnswer(requests: readonly BotRequest[] | undefined, id:
   return saved?.state === "answered" && (saved.thread_request || saved.answer?.turn) && answerText(saved) === text ? saved : null;
 }
 
+/** Cards answered only by their own buttons: never a number key or a bare option. */
+const ownButtons = (r: BotRequest) => !!(r.sandbox || r.platform || r.profile_secret || r.github || r.place || r.profile_confirm);
+
+/** What a choice says, on its button and in the record of the answer: a call's is Yes or No. */
+export const choiceLabel = (r: BotRequest, o: BotRequest["options"][number]) => (r.platform ? (o.id === "approve" ? "Yes" : o.id === "decline" ? "No" : o.label) : o.label);
+
 /** Answering `r` as `owner`'s bot: `onAnswered` gets what was sent, in words ("Approve", "Keep it: “why”"). */
 export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: string, saved: BotRequest) => void, onFailed?: () => void): Answering {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const answer = async (option: string | null, said: string) => {
     if (busy) return;
     const words = text.trim() || null;
     setBusy(option ?? "text");
     setError(null);
+    setErrorCode(null);
     try {
       const saved = await submitAnswer(owner, r, option ? { option, text: words } : { text: words });
       onAnswered(sandboxOutcome(saved) ?? (words && option ? `${said}: “${words}”` : said), saved);
     } catch (e) {
       onFailed?.();
       setError(answerError(e));
+      setErrorCode(e instanceof ApiError ? ((e.body as { code?: string } | null)?.code ?? null) : null);
       setBusy(null);
     }
   };
   const onKey = (e: KeyboardEvent<HTMLElement>) => {
-    if (r.sandbox || e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;
+    // A card whose answers are its own buttons (a yes to a call, a secret, a pick) never takes a key.
+    if (ownButtons(r) || e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;
     const n = Number(e.key);
     const o = Number.isInteger(n) && n >= 1 ? r.options[n - 1] : undefined;
     if (!o) return;
     e.preventDefault();
-    void answer(o.id, o.label);
+    void answer(o.id, choiceLabel(r, o));
   };
-  return { request: r, text, setText, busy, error, answer, onKey };
+  return { request: r, text, setText, busy, error, errorCode, answer, onKey };
 }
 
 /**
@@ -184,8 +196,7 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
   // A bot's change to bots is a yes or a no: Approve is the one press, and Decline ends nothing.
   const manage = !!manageOf(r) || !!r.sandbox || !!r.platform || !!r.place || !!r.profile_secret || !!r.profile_confirm || !!r.github;
   const approval = r.kind === "approval" && !manage;
-  // A platform card is a yes or a no to one call.
-  const label = (o: BotRequest["options"][number]) => (r.platform ? (o.id === "approve" ? "Yes" : o.id === "decline" ? "No" : o.label) : o.label);
+  const label = (o: BotRequest["options"][number]) => choiceLabel(r, o);
   const button = (o: BotRequest["options"][number], i: number) => {
     const stop = (approval && o.id === "cancel") || (r.sandbox === "delete" && o.id === "approve");
     return (
@@ -200,7 +211,7 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
         }`}
       >
         {x.busy === o.id ? <Busy on>{label(o)}…</Busy> : label(o)}
-        {keys && !r.sandbox && r.options.length > 1 && i < 9 && (
+        {keys && !ownButtons(r) && r.options.length > 1 && i < 9 && (
           <kbd aria-hidden className={`hidden font-mono text-[10.5px] font-normal opacity-0 transition-opacity duration-150 group-focus-within/card:opacity-60 sm:inline ${o.primary ? "text-bg" : "text-subtle"}`}>
             {i + 1}
           </kbd>

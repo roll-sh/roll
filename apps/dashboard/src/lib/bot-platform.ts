@@ -2,9 +2,9 @@ import type { BotAction, BotRequest, PlatformAsk } from "./bots-api";
 
 /**
  * A bot's work on roll's platform in plain words (docs/code/bots.md §5.14): the one line of a card
- * that asks ("Create Redis cache in project Shop"), a receipt's ("Made Redis rds_1 in Shop"), and
- * (the setting's are `lib/bot-reach.ts`). No route, tool or rule name reaches the surface: the
- * call's machinery stays in a tooltip.
+ * that asks ("Create Redis cache in project Shop") and a receipt's ("Made Redis rds_1 in Shop"); the
+ * setting's are `lib/bot-reach.ts`. No route, tool or rule name reaches the surface: the call's
+ * machinery stays in a tooltip, and its arguments on the approvals page.
  */
 
 /** What a product's thing is called in a sentence. */
@@ -33,7 +33,7 @@ const thing = (product: string) => THING[product] ?? product;
 export interface AskLine {
   /** "Create", "Delete", "Lend"… */
   verb: string;
-  /** "Redis", "service"… */
+  /** "Redis", "service"…; empty when the verb is the whole line (an action the card doesn't know). */
   thing: string;
   /** The name it gives or the id it acts on; null when the call names none. */
   name: string | null;
@@ -45,9 +45,14 @@ export interface AskLine {
   hidden: boolean;
   /** The call itself, for a tooltip: "DELETE /v1/redis/databases/{id}, tool redis_delete_database". */
   call: string | null;
-  /** It read something from outside before it asked (the card says so once). */
+  /** It read something from outside before it asked (the card says so once, and links the details). */
   outside: boolean;
+  /** Deleting, or handing out a credential: Yes is the danger button. */
+  danger: boolean;
 }
+
+/** Where the person reads an approval's arguments and decides it (`components/access/waiting.tsx`). */
+export const approvalHref = (approval: string) => `/dashboard/access/approvals?id=${encodeURIComponent(approval)}`;
 
 /** roll-access's summary ends with the call: "(DELETE /v1/redis/databases/{id}, tool redis_delete_database)". */
 const CALL = /\s*\(((GET|POST|PUT|PATCH|DELETE) [^)]*)\)\s*$/;
@@ -59,9 +64,10 @@ export function askLine(r: Pick<BotRequest, "title" | "body"> & { platform: Plat
   const summary = (r.body.split("\n")[0] || r.title.replace(/^@\S+ asks to: /, "")).trim();
   const call = CALL.exec(summary);
   const method = call?.[2] ?? null;
-  const base = { name: p.name ?? p.resource, to: null, project: null, hidden: false, call: call?.[1] ?? null, outside: /flow guard asks because/.test(r.body) };
+  const base = { name: p.name ?? p.resource, to: null, project: null, hidden: false, call: call?.[1] ?? null, outside: p.outside === true, danger: p.action === "delete" || p.action === "reveal" };
   const lend = LEND.exec(summary);
   if (lend) return { ...base, verb: "Lend", thing: thing(lend[1]), name: lend[2], to: `to service ${lend[3]}`, hidden: true };
+  const bot = /^@(\S+) asks to:/.exec(r.title)?.[1];
   const what = thing(p.product);
   const env = p.environment ? (p.environment === "production" ? "production" : `${p.environment}`) : null;
   switch (p.action) {
@@ -72,17 +78,23 @@ export function askLine(r: Pick<BotRequest, "title" | "body"> & { platform: Plat
     case "deploy":
       return { ...base, verb: "Deploy", thing: what, to: env ? `to ${env}` : null };
     case "reveal":
-      return { ...base, verb: "Show the credentials of", thing: what, hidden: false };
+      return { ...base, verb: bot ? `Give @${bot} the password of` : "Show the password of", thing: what };
     case "admin":
       return { ...base, verb: "Change who can use", thing: what };
-    default:
+    case "read":
+    case "scan":
       return { ...base, verb: "Read", thing: what };
+    default: {
+      // An action this card doesn't word: the server's own line, without its route.
+      const words = summary.replace(CALL, "").trim();
+      return { ...base, verb: words ? words[0].toUpperCase() + words.slice(1) : "Do this", thing: "", name: null };
+    }
   }
 }
 
 /** The line as one string ("Lend Redis rds_1 to service svc_web, value not shown"), for a label or a record. */
 export function askText(a: AskLine): string {
-  return [a.verb, a.thing, a.name, a.to, a.project && `in project ${a.project}`].filter(Boolean).join(" ") + (a.hidden ? ", value not shown" : "");
+  return [a.verb, a.thing || null, a.name, a.to, a.project && `in project ${a.project}`].filter(Boolean).join(" ") + (a.hidden ? ", value not shown" : "");
 }
 
 /** How an answered card ends, in the chat where it was. */

@@ -510,6 +510,12 @@ export interface PlatformAsk {
   project?: string | null;
   /** The environment it's about (a deploy's). */
   environment?: string | null;
+  /**
+   * The turn read outside text before it asked (roll-access's flow guard held the call): the card
+   * says so and links the approval's details. Not sent yet: #2975's card data is to carry it
+   * (`data.outside`, from the approval's `flow`); until then the card shows nothing for it.
+   */
+  outside?: boolean;
 }
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked" | "github";
 /**
