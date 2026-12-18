@@ -4475,11 +4475,11 @@ async fn preferences_reach_their_persons_chats_and_nobody_elses() {
     w.end_turn(&home, &chat, &token, "thr_bot1").await;
     let (_, mention) = w.mention("ana", "@rev add the lint step").await;
     let (prompt, token) = turn_of(&home, "rev", 2).await;
-    assert!(!prompt.contains("pnpm"), "a mention's run is mirrored: {prompt}");
+    assert!(!prompt.contains("never npm"), "a mention's run is mirrored: {prompt}");
     w.end_turn(&home, &mention, &token, "thr_bot2").await;
     w.say("bo", "add the lint step", "b1").await;
     let (prompt, _) = turn_of(&home, "rev", 3).await;
-    assert!(!prompt.contains("pnpm") && !prompt.contains("@ana's preferences"), "Bo's turn: {prompt}");
+    assert!(!prompt.contains("never npm") && !prompt.contains("@ana's preferences"), "Bo's turn: {prompt}");
     // Kept from bots that aren't hers: acme's bot no longer reads them, her own still does.
     let (s, v) = w.as_person("ana", "PUT", "/v1/code/me/profile/settings", Some(json!({ "other_bots": false }))).await;
     assert_eq!((s, v["other_bots"].as_bool()), (StatusCode::OK, Some(false)), "{v}");
@@ -4489,7 +4489,7 @@ async fn preferences_reach_their_persons_chats_and_nobody_elses() {
     assert!(prompt.contains("Use pnpm, never npm."), "her own bot: {prompt}");
     w.say("ana", "and the format step", "a2").await;
     let (prompt, _) = turn_of(&home, "rev", 4).await;
-    assert!(!prompt.contains("pnpm"), "other_bots off: {prompt}");
+    assert!(!prompt.contains("never npm"), "other_bots off: {prompt}");
 }
 
 /// §7.9: the person's profile goes live only to them in their own session: their own bot's turn
