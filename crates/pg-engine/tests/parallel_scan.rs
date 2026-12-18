@@ -3018,7 +3018,8 @@ fn passed_rows_with_computed_values_inner() {
              GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC, 1, 2, 3, 4";
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial = out(&mut s, q);
-    assert!(serial.len() > 100, "{}", serial.len());
+    // (A row's type fixes its brand and size: 15 types pass the filter, and the NULL brands.)
+    assert!(serial.len() > 10, "{}", serial.len());
     s.query("SET max_parallel_workers_per_gather = 2").unwrap();
     let mut passed = Vec::new();
     for run in 0..3 {
