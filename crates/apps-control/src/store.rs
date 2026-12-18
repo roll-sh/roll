@@ -2137,6 +2137,9 @@ impl Store {
         db.add_column("deployments", "build_key", "TEXT")?;
         // A failed deployment's explanation from a model (`explain::Explanation` as JSON).
         db.add_column("deployments", "explanation", "TEXT")?;
+        // Whether the environment was protected when its person deployed it (none: not known, an
+        // older deployment): only one made before it became protected is ever held for them.
+        db.add_column("deploy_people", "protected_at_deploy", "INTEGER")?;
         // An ECR login's kind and region (`basic` logins have neither).
         db.add_column("registry_auth", "kind", "TEXT")?;
         db.add_column("registry_auth", "region", "TEXT")?;
@@ -8017,9 +8020,17 @@ impl Store {
         Ok(f.and_then(|f| serde_json::from_str(&f).ok()))
     }
 
-    pub fn set_deploy_person(&self, deployment: &str, person: &str) -> Result<()> {
-        self.execute("INSERT INTO deploy_people (deployment, person) VALUES (?, ?) ON CONFLICT (deployment) DO UPDATE SET person = excluded.person", params![deployment, person])?;
+    pub fn set_deploy_person(&self, deployment: &str, person: &str, protected_at_deploy: Option<bool>) -> Result<()> {
+        self.execute(
+            "INSERT INTO deploy_people (deployment, person, protected_at_deploy) VALUES (?, ?, ?) ON CONFLICT (deployment) DO UPDATE SET person = excluded.person, protected_at_deploy = excluded.protected_at_deploy",
+            params![deployment, person, protected_at_deploy],
+        )?;
         Ok(())
+    }
+
+    /// Who deployed `deployment` as a person, and whether its environment was protected then.
+    pub fn deploy_maker(&self, deployment: &str) -> Result<Option<(String, Option<bool>)>> {
+        Ok(self.db.query_row("SELECT person, protected_at_deploy FROM deploy_people WHERE deployment = ?", [deployment], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
     pub fn deploy_person(&self, deployment: &str) -> Result<Option<String>> {

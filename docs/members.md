@@ -159,11 +159,15 @@ an admin). A service itself (its settings, its links, a deploy hook: what produc
 next deploy) is protected once it has a production environment. A copy of variables
 (`copy_from`, `variables_from`) is a reveal where they come from, judged by that environment's
 own protection (roll-access's `copy_outcome`, and apps' own second check of every grant). What a
-person deployed gets an environment's variables only while they may deploy it now: an
-environment that became protected under a developer's deployment (a link made production's
-credentials reach it) is held instead at its next start, a restart or a takeover (`held_why`:
-"needs an admin to redeploy after a link made this environment protected"), and an admin's
-redeploy lifts it (`Apps::maker_deploys`). What apps
+person deployed gets an environment's variables only while they may deploy it now, in the one
+case where that changes: an environment that became protected after a developer deployed it (a
+link made production's credentials reach it) is held (`held_why`: "needs an admin to redeploy
+after a link made this environment protected"), and an admin's redeploy lifts it
+(`Apps::maker_deploys`). The hold keeps the instances already running and starts none: a
+restart or a takeover keeps them, made of none of the environment's variables. A deployment
+records whether its environment was protected when its person made it (`protected_at_deploy`),
+and one that already was is never held: production deployed by an admin who was demoted since
+goes on. What apps
 keeps per project (notifications, the status page, limits, signing, domains) is its admins'.
 
 | | viewer | developer | admin and owner |

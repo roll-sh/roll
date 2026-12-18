@@ -1593,7 +1593,7 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     } else {
         apps.deploy(&id, &env, with_override(body(&b)?, &headers)?, By { trigger: Trigger::Manual, actor }, None, key).await?
     };
-    apps.note_deploy_person(&d.id, person(&ext)).await;
+    apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
 }
@@ -2265,7 +2265,7 @@ async fn redeploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: 
     };
     let moved = apps.move_variables(&id, &env, asker(&ext), actor(&ext), true).await?;
     let d = apps.redeploy(&id, &env, with_override(if b.is_empty() { json!({}) } else { body(&b)? }, &headers)?, actor(&ext), key).await?;
-    apps.note_deploy_person(&d.id, person(&ext)).await;
+    apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
 }
@@ -2460,7 +2460,7 @@ async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
         check_production_code(&apps, &ext, &id, "promoting another environment's image into production").await?;
     }
     let d = apps.promote(&id, &env, o, actor(&ext)).await?;
-    apps.note_deploy_person(&d.id, person(&ext)).await;
+    apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }

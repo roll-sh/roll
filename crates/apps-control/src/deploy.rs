@@ -11,7 +11,7 @@ use crate::logs::{LogSink, Stream};
 use crate::model::*;
 use crate::runtime::{BuildJob, InstanceSpec};
 use crate::store::{EnvRow, GitOf, NewDeployment, ServiceRow, Switch};
-use crate::{Apps, Code, Error, PENDING_CLAIM_TTL, Result, closed_network_name, fingerprint, lease_key, network_name, volume_name};
+use crate::{Apps, Code, Error, PENDING_CLAIM_TTL, ResolvedVars, Result, closed_network_name, fingerprint, lease_key, network_name, volume_name};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -922,20 +922,21 @@ impl Apps {
         self.db(move |s| s.deploy_person(&d)).await.ok().flatten()
     }
 
-    /// Who started `dep`, as a person, kept for its approvals.
     /// What a person deployed gets an environment's variables only while they may deploy it now
-    /// (docs/members.md: what a person made acts later at their rights now): an environment that
-    /// became protected under a developer's deployment (a link reaches it with production's
-    /// credentials) never hands them to it at a restart, a takeover or a later start. The
+    /// (docs/members.md: what a person made acts later at their rights now), for the one case
+    /// that matters: an environment that *became* protected under a developer's deployment (a
+    /// link reaches it with production's credentials) never hands them to it at a new start. The
     /// environment is held instead ([`PROTECTED_HOLD`]), saying so, until an admin redeploys.
-    /// An environment that isn't protected, a deployment no person made (a push, a hook, roll's
-    /// own) and the operator's go on.
+    /// Never held: an environment that isn't protected now, one that already was when its person
+    /// deployed it (a demoted admin's production goes on), a deployment no person made (a push,
+    /// a hook, roll's own) and the operator's. A hold stops no running instance
+    /// ([`Apps::template_kept`]).
     pub(crate) async fn maker_deploys(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<()> {
         if self.env_protected(&svc.id, &env.name) == Some(false) {
             return Ok(());
         }
         let d = dep.id.clone();
-        let Some(person) = self.db(move |s| s.deploy_person(&d)).await?.filter(|p| p.starts_with("usr_")) else { return Ok(()) };
+        let Some((person, Some(false))) = self.db(move |s| s.deploy_maker(&d)).await?.filter(|(p, _)| p.starts_with("usr_")) else { return Ok(()) };
         let Some(makers) = self.link_makers() else { return Ok(()) };
         if makers.deploys(&person, &svc.id, &env.name).await {
             return Ok(());
@@ -948,10 +949,12 @@ impl Apps {
         Err(Error::Conflict(format!("{} isn't started: this environment {PROTECTED_HOLD_WHY}", dep.id)))
     }
 
-    pub async fn note_deploy_person(self: &Arc<Self>, dep: &str, person: Option<String>) {
+    /// Who started `dep`, as a person, kept for its approvals, with whether `env` of `service`
+    /// was protected as they did ([`Apps::maker_deploys`]).
+    pub async fn note_deploy_person(self: &Arc<Self>, service: &str, env: &str, dep: &str, person: Option<String>) {
         let Some(p) = person else { return };
-        let d = dep.to_string();
-        let _ = self.db(move |s| s.set_deploy_person(&d, &p)).await;
+        let (d, protected) = (dep.to_string(), self.env_protected(service, env));
+        let _ = self.db(move |s| s.set_deploy_person(&d, &p, protected)).await;
     }
 
     /// Under the environment's `approvals`, a person's deploy waits at `ready` for them: whether
@@ -2647,6 +2650,18 @@ impl Apps {
 
     /// What a deployment's instances are made from.
     pub async fn template(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
+        // Boxed: the futures that wait on it are deep enough already.
+        Box::pin(self.template_as(svc, env, dep, false)).await
+    }
+
+    /// [`Self::template`] for a deployment's instances already running (a restart, a takeover):
+    /// one held for its maker ([`Self::maker_deploys`]) keeps them, made of none of the
+    /// environment's variables, and starts no other ([`Template::held`]).
+    pub(crate) async fn template_kept(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
+        Box::pin(self.template_as(svc, env, dep, true)).await
+    }
+
+    async fn template_as(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment, kept: bool) -> Result<Template> {
         let image = dep.image.clone().ok_or_else(|| Error::Internal(format!("{} has no image", dep.id)))?;
         let mut run = dep.run.clone();
         if run.kind == RunType::Web && run.port.is_none() {
@@ -2654,10 +2669,14 @@ impl Apps {
         }
         let mut probe = svc.clone();
         probe.run.port = run.port;
-        self.maker_deploys(svc, env, dep).await?;
+        let held = match self.maker_deploys(svc, env, dep).await {
+            Ok(()) => false,
+            Err(Error::Conflict(_)) if kept => true,
+            Err(e) => return Err(e),
+        };
         // When its variables are read: a link's credential current then is what it holds.
         let before = self.db(|s| s.now()).await?;
-        let resolved = self.resolve_vars(&probe, env, &dep.id).await?;
+        let resolved = if held { ResolvedVars::default() } else { self.resolve_vars(&probe, env, &dep.id).await? };
         let built = (before, self.db(|s| s.now()).await?);
         resolved.check_refs()?;
         // Its secret values never reach any of the environment's logs, whoever prints them: its
@@ -2862,7 +2881,7 @@ impl Apps {
             _ => Vec::new(),
         };
         let edge_service: String = format!("{}-fn", svc.name).chars().take(40).collect();
-        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts, built })
+        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts, built, held })
     }
 
     // ── the owner's background work ──

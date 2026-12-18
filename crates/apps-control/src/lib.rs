@@ -1051,6 +1051,7 @@ impl Shown {
     }
 }
 
+#[derive(Default)]
 pub struct ResolvedVars {
     pub vars: Vec<(String, String)>,
     pub sources: HashMap<String, &'static str>,
@@ -4489,7 +4490,7 @@ impl Apps {
         // No CA kept for it here (a restart, a takeover): its interception CA's key lived only in
         // the node that made it, so the instances this adopts trust one no proxy can serve.
         let unknown_ca = row.egress.closed() && !self.intercept_cas.lock().contains_key(&closed_network_name(&svc.project, env));
-        let tpl = self.template(&svc, &row, &dep).await?;
+        let tpl = self.template_kept(&svc, &row, &dep).await?;
         live.adopt(Arc::new(tpl)).await;
         // So they're moved to the CA its proxy serves now (the same image, a new deployment);
         // marked, so the minute's check moves them again if this doesn't go live.
