@@ -47,6 +47,7 @@ impl IntoResponse for ControlError {
             ControlError::Conflict(_) => StatusCode::CONFLICT,
             ControlError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
+            ControlError::ApprovalRequired(a) => return (StatusCode::FORBIDDEN, Json(a.body())).into_response(),
             ControlError::Busy(_) => StatusCode::TOO_MANY_REQUESTS,
             ControlError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::NotReset { pending, .. } => {

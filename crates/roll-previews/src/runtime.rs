@@ -114,6 +114,14 @@ struct Built {
     new: bool,
 }
 
+/// Which build a start of a service with `build` runs from ([`Runtime::build_of`]), and, when
+/// it's one its project's previews share, the only variables that build is given. (No `Debug`:
+/// they're values.)
+struct BuildOf {
+    of: BuildRef,
+    shared_env: Option<Vec<(String, String)>>,
+}
+
 /// How long keeping a finished build may take (its files packed and uploaded, where that's what
 /// keeping is), past [`RuntimeConfig::build_timeout`].
 const KEEP_TIME: Duration = Duration::from_secs(20 * 60);
@@ -526,7 +534,21 @@ pub fn container_name(host: &str) -> String {
 /// `web@<revision>` and a run on a copy `web@flows` share `web`'s).
 pub fn build_ref(preview: &str, service: &str, revision: &str) -> BuildRef {
     let base = service.split('@').next().unwrap_or(service);
-    BuildRef { change: preview.to_string(), service: base.to_string(), revision: revision.to_string() }
+    BuildRef::own(preview, base, revision)
+}
+
+/// The variables that send a job's requests through its preview's egress proxy, the one way out
+/// of a closed network: the same for every preview.
+fn egress_proxy_env() -> Vec<(String, String)> {
+    let proxy = format!("http://{EGRESS_ALIAS}:3128");
+    let mut env: Vec<(String, String)> = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"].into_iter().map(|k| (k.to_string(), proxy.clone())).collect();
+    env.extend(["NO_PROXY", "no_proxy"].into_iter().map(|k| (k.to_string(), "host.docker.internal,localhost,127.0.0.1".to_string())));
+    env
+}
+
+/// A revision as the activity shows it.
+fn short_revision(revision: &str) -> String {
+    revision.strip_prefix("cs_").unwrap_or(revision).chars().take(10).collect()
 }
 
 /// The end of a job's output: its last `n` lines.
@@ -1264,15 +1286,27 @@ impl Runtime {
         if let Some(n) = closed.cloned().filter(|_| !t.egress_hosts.is_empty()) {
             self.egress_proxy(preview, &n.name, &t.egress_hosts).await?;
             self.trust_intercept_ca(preview, &mut job);
-            let proxy = format!("http://{EGRESS_ALIAS}:3128");
-            for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-                job.env.push((k.into(), proxy.clone()));
-            }
-            for k in ["NO_PROXY", "no_proxy"] {
-                job.env.push((k.into(), "host.docker.internal,localhost,127.0.0.1".into()));
-            }
+            job.env.extend(egress_proxy_env());
         }
         Ok((t, job))
+    }
+
+    /// The build a start of `service` runs from: the preview's own, or, for a service whose repo
+    /// says its build reads only the project's variables (`build_env = "project"`), the one
+    /// every preview of the project's own code shares at this revision, keyed by those
+    /// variables ([`Store::shared_build_key`]: a variable changed is another build).
+    ///
+    /// Code from outside the repo (a fork's) never shares, either way: it builds its preview's
+    /// own, as without the key, so nothing it built is what the repo's own previews start from,
+    /// and nothing they built is what it starts from.
+    fn build_of(&self, preview: &str, service: &str, t: &Target) -> anyhow::Result<BuildOf> {
+        let own = build_ref(preview, service, &t.revision);
+        if !t.spec.build_for_project || t.untrusted {
+            return Ok(BuildOf { of: own, shared_env: None });
+        }
+        let env = crate::engine::shared_build_env(&t.spec, &self.store.settings(&t.project)?, &t.repo, &t.revision);
+        let key = self.store.shared_build_key(&t.project, &t.repo, &own.service, t.spec.dir.as_deref(), &env)?;
+        Ok(BuildOf { of: BuildRef { change: t.project.clone(), shared: Some(key), ..own }, shared_env: Some(env) })
     }
 
     /// Make the service's container (from its kept build when there's one, else with the tree
@@ -1338,7 +1372,7 @@ impl Runtime {
     /// the tree and the service doesn't say its build stays there, or this build can't be kept.
     #[allow(clippy::too_many_arguments)]
     async fn built(&self, preview: &str, service: &str, live: &Live, t: &Target, job: &mut Job, build: &str, stops: u64) -> anyhow::Result<Option<Built>> {
-        let of = build_ref(preview, service, &t.revision);
+        let BuildOf { of, shared_env } = self.build_of(preview, service, t)?;
         let never = match self.iso.can().builds {
             Keeps::Nothing => Some("this runtime keeps no build"),
             // Only the tree is kept here: what a build installed anywhere else would be missing
@@ -1358,12 +1392,17 @@ impl Runtime {
                 Some(why) => Ok(Err(why)),
                 None => match self.iso.has_build(&of).await {
                     true => Ok(Ok(false)),
-                    false => self.build(preview, live, t, job, build, &of, stops).await.map(|kept| kept.map(|()| true)),
+                    false => self.build(preview, live, t, job, build, &of, shared_env, stops).await.map(|kept| kept.map(|()| true)),
                 },
             }
         };
         drop(one);
         self.builds.lock().retain(|_, l| Arc::strong_count(l) > 1);
+        // Another preview's build (or an earlier start's): said once, so a preview with no
+        // `build:<service>` job of its own at this revision says where its build is from.
+        if of.shared.is_some() && matches!(made, Ok(Ok(false))) && self.told_rebuilds.lock().insert((preview.to_string(), of.service.clone(), format!("shared:{}", of.revision))) {
+            let _ = self.store.log(preview, &format!("{} runs from the build of {} its project's previews share (roll.toml: build_env = \"project\")", of.service, short_revision(&of.revision)));
+        }
         match made? {
             Ok(new) => Ok(Some(Built { of, new })),
             Err(why) => {
@@ -1386,15 +1425,20 @@ impl Runtime {
     /// and environment) and keep what it left as `of`. Its output is kept as the preview's
     /// `build:<service>` job at the head the start was at, its time counted as a job's.
     ///
+    /// A build its project's previews share gets `shared_env` in place of the start's
+    /// environment, and with it only what the runtime itself adds alike for every preview (the
+    /// way out of a closed network): no value of this preview's is there for it to keep.
+    ///
     /// A build that fails fails the start. One that succeeds and isn't kept doesn't: `Ok(Err(why))`,
     /// and the start builds in its own task as a runtime that keeps nothing would. When it's what
     /// the build left that can't be kept ([`Unkeepable`]), its revision is remembered, so the next
     /// wake doesn't pay for a build task that keeps nothing again.
     #[allow(clippy::too_many_arguments)]
-    async fn build(&self, preview: &str, live: &Live, t: &Target, job: &Job, build: &str, of: &BuildRef, stops: u64) -> anyhow::Result<Result<(), String>> {
+    async fn build(&self, preview: &str, live: &Live, t: &Target, job: &Job, build: &str, of: &BuildRef, shared_env: Option<Vec<(String, String)>>, stops: u64) -> anyhow::Result<Result<(), String>> {
         let engine = self.engine()?;
         let base = of.service.as_str();
-        let b = Job {
+        let shared = shared_env.is_some();
+        let mut b = Job {
             name: format!("{}-build", job.name),
             run: code_preview::config::in_dir(t.spec.dir.as_deref(), build),
             port: None,
@@ -1404,10 +1448,17 @@ impl Runtime {
             deadline: self.cfg.build_timeout + KEEP_TIME,
             ..job.clone()
         };
+        if let Some(env) = shared_env {
+            let reach = |v: &str| reach_local(&self.iso.reach(v), self.iso.name() == "docker");
+            b.env = env.into_iter().map(|(k, v)| (k, reach(&v))).collect();
+            if b.network.as_ref().is_some_and(|n| n.closed) && !t.egress_hosts.is_empty() {
+                b.env.extend(egress_proxy_env());
+            }
+        }
         self.iso.remove(&b.name).await;
         let head = live.head.lock().clone().unwrap_or_else(|| t.revision.clone());
-        let short: String = t.revision.strip_prefix("cs_").unwrap_or(&t.revision).chars().take(10).collect();
-        let _ = self.store.log(preview, &format!("building {base} at {short}: {}", build.lines().next().unwrap_or("")));
+        let short = short_revision(&t.revision);
+        let _ = self.store.log(preview, &format!("building {base} at {short}{}: {}", if shared { " for the project's previews" } else { "" }, build.lines().next().unwrap_or("")));
         let (kept, watch) = engine.build_started(preview, base);
         let started = Instant::now();
         let (ran, out) = self.build_in(&b, t, watch, live, stops).await;
@@ -1618,11 +1669,25 @@ impl Runtime {
     }
 
     /// A preview's kept builds, all of them or one service's (it went, or the preview moved
-    /// away from the node that keeps them).
+    /// away from the node that keeps them). Its own only: one its project's previews share isn't
+    /// a preview's to drop ([`Runtime::drop_shared_builds`], the sweep).
     async fn drop_builds(&self, preview: &str, service: Option<&str>) {
         for b in self.iso.builds(Some(preview)).await {
             if service.is_none_or(|s| b.of.service == s) {
                 self.iso.remove_build(&b.id).await;
+            }
+        }
+    }
+
+    /// `preview`'s `service` goes: the builds of it its project's previews share go too, each
+    /// one only when no other preview of the project still runs its revision or keeps it as an
+    /// earlier push (a store that can't be read keeps it; the sweep looks again).
+    async fn drop_shared_builds(&self, preview: &str, service: &str) {
+        let Ok(project) = self.store.row(preview).map(|r| r.project_id) else { return };
+        for b in self.iso.builds(None).await {
+            if b.of.shared.is_some() && b.of.change == project && b.of.service == service && matches!(self.store.project_runs(&project, service, &b.of.revision, Some(preview)), Ok(false)) {
+                self.iso.remove_build(&b.id).await;
+                self.unkeepable.lock().remove(&b.of);
             }
         }
     }
@@ -1635,13 +1700,34 @@ impl Runtime {
     /// Only what the store says nothing runs from goes (a store that can't be read keeps it), and
     /// an image a container still uses stays (it's never forced).
     ///
+    /// A build a project's previews share ([`BuildRef::shared`]) stays while a preview of the
+    /// project's own code runs its revision or keeps it as an earlier push, and only the newest
+    /// of its service and revision: one made for other variables (they changed since) is what no
+    /// start asks for any more. It counts once, to its project.
+    ///
     /// Repos' package caches the isolation keeps as objects (Fargate) are weighed with them: one
     /// goes when no preview has a service of its repo any more, or a newer save replaced it, and
     /// what's left counts toward the cap as a build of its repo's project would.
     async fn prune_builds(&self) {
         // (project, when it was kept, bytes, id, a cache's).
         let mut left: Vec<(String, u128, u64, String, bool)> = Vec::new();
-        for b in self.iso.builds(None).await {
+        let all = self.iso.builds(None).await;
+        // The newest shared build of each project's service and revision: what starts use.
+        let mut newest: HashMap<(String, String, String), (u128, String)> = HashMap::new();
+        for b in all.iter().filter(|b| b.current && b.of.shared.is_some()) {
+            let at = newest.entry((b.of.change.clone(), b.of.service.clone(), b.of.revision.clone())).or_default();
+            *at = (b.made_ms, b.id.clone()).max(std::mem::take(at));
+        }
+        for b in all {
+            if b.of.shared.is_some() {
+                let (project, service, revision) = (&b.of.change, &b.of.service, &b.of.revision);
+                let kept = b.current && newest.get(&(project.clone(), service.clone(), revision.clone())).is_some_and(|(_, id)| *id == b.id) && !matches!(self.store.project_runs(project, service, revision, None), Ok(false));
+                if !kept && self.iso.remove_build(&b.id).await {
+                    continue;
+                }
+                left.push((project.clone(), b.made_ms, b.bytes, b.id, false));
+                continue;
+            }
             let (preview, service, revision) = (&b.of.change, &b.of.service, &b.of.revision);
             let kept = b.current
                 && match self.store.row(preview) {
@@ -4007,7 +4093,10 @@ impl Apps for Runtime {
         // copy's) with the push it belonged to.
         if self.iso.can().builds != Keeps::Nothing {
             match service.contains('@') {
-                false => self.drop_builds(preview, Some(service)).await,
+                false => {
+                    self.drop_builds(preview, Some(service)).await;
+                    self.drop_shared_builds(preview, service).await;
+                }
                 true => self.prune_builds().await,
             }
         }

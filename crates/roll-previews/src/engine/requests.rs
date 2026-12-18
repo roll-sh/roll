@@ -2612,7 +2612,7 @@ impl Engine {
     /// (Vercel's branch-scoped variables, Railway's per-environment ones). Its services redeploy
     /// with them. roll's own (`ROLL_*`, `PORT`) and its branches' are refused: those always win.
     pub async fn set_vars(&self, id: &str, changes: BTreeMap<String, Option<String>>) -> Result<BTreeMap<String, String>> {
-        self.set_vars_as(id, changes, &crate::ports::Asker { operator: true, user: None, grant: None }).await
+        self.set_vars_as(id, changes, &crate::ports::Asker { operator: true, user: None, grant: None, mcp: false }).await
     }
 
     /// [`Engine::set_vars`] by `who`: a value that's a reference to another environment's key
@@ -2647,6 +2647,12 @@ impl Engine {
                 let base = self.store.settings(&r.project_id)?.secrets.base;
                 if env != base && !reveal.may_reveal(who, &r.project_id, &env, &folder) {
                     return Err(Error::Forbidden(format!("{k}: naming {env}'s keys needs reveal on {env} in roll secrets")));
+                }
+                // Only the project's rules hold a lasting approval (docs/previews.md, "Secrets").
+                if env != base && reveal.asks_approval(&r.project_id, &env).map_err(|e| Error::Internal(format!("roll secrets: {e}")))? {
+                    return Err(Error::Forbidden(format!(
+                        "{k}: {env} asks for approved reveals, so a preview's own variable can't name its keys: put it in the project's rules (env or env_for) instead, whose save takes a lasting approval"
+                    )));
                 }
             }
         }

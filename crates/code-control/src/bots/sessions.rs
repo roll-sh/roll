@@ -90,7 +90,19 @@ fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<
 /// roll's tools, with no checkout (§2.1).
 pub(crate) fn chat_repo(code: &Code, bot: &BotRow, principal: &str) -> Result<Option<RepoRow>> {
     let rights = code.bot_caller_with(bot.clone(), None, Some(principal.to_string()))?;
-    rights.access.checkout(code)
+    // Its space first (docs/code/bots.md §4.5), then the best repo in it, or none: an org's repo
+    // comes into a person's chat only through a placement card or a subject, never because the
+    // bot's access reaches it.
+    let chosen: Option<String> = code
+        .db
+        .sql()
+        .query_row("SELECT space FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1", params![bot.id, principal], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let space = chosen.unwrap_or_else(|| super::place::chat_home(bot, principal));
+    let mut access = rights.access.clone();
+    access.within(&space);
+    access.checkout(code)
 }
 
 fn message_of(b: &Value) -> Result<String> {
@@ -356,6 +368,9 @@ pub(crate) struct ChatAsk<'a> {
     pub message: &'a str,
     pub model: Option<String>,
     pub key: &'a str,
+    /// The routine that asks (a scheduled ask): its turn starts with what the routine holds
+    /// (`mcp_flow::hand_on`), handed in the write that queues it, before it can start.
+    pub routine: Option<&'a str>,
 }
 
 /// What [`chat_send`] did: the chat, its turn (a new one, or the one steered or asked before
@@ -424,6 +439,9 @@ pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, s
         params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t],
     )?;
     crate::mcp_flow::hand(c, &turn)?;
+    if let Some(routine) = a.routine {
+        crate::mcp_flow::hand_on(c, routine, &turn)?;
+    }
     c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -471,7 +489,7 @@ pub(crate) async fn chat_post(State(code): S, caller: Caller, via: crate::api::V
     let model = model_of(&b)?.or(bot.model.clone());
     let key = format!("chat:{}:{}:{key}", bot.id, a.by);
     let direct = Code::in_person(&caller, via);
-    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, direct, origin: "chat", message: &message, model, key: &key };
+    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, direct, origin: "chat", message: &message, model, key: &key, routine: None };
     let sent = chat_send(&code, &ask)?;
     let v = turns_json(&code, &sent.session, Some(&sent.turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {}", sent.turn)))?;
     Ok((if sent.new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))
@@ -516,7 +534,7 @@ pub(crate) async fn chat_fresh(State(code): S, caller: Caller, Path((owner, hand
             }
             list.push(json!({ "at": now(), "after": after }));
             let list = list.split_off(list.len().saturating_sub(FRESH_KEPT));
-            c.execute("UPDATE bot_sessions SET fresh = ?, updated_at = ? WHERE id = ?", params![Value::Array(list).to_string(), now(), s])?;
+            c.execute("UPDATE bot_sessions SET fresh = ?, space = NULL, updated_at = ? WHERE id = ?", params![Value::Array(list).to_string(), now(), s])?;
             Ok(true)
         })?;
         if marked {

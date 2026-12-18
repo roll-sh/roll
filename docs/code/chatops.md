@@ -91,6 +91,13 @@ policy and cluster routing are the API's. An automation that runs as an agent ca
 answer approvals, because `request.respond` is the owner's. Command ids come from the action's key,
 so a retried action sends the same command once.
 
+An automation saved by a token that had read outside text or private data keeps those flow guard
+marks for good (docs/mcp.md, "Hand-offs carry the marks"), and its answers and steers carry them
+on their API requests as of now, as its steps' do: a bot turn they start or message, or an agent
+grant they mint, starts with them. A person saving the automation in their signed-in session clears
+them. With an outside step (`slack.*`, `discord.*`, `github.*`, `webhook`, …) an agent can't save
+one while both marks are live: `/v1/mcp` asks, `/v1/code/mcp` refuses.
+
 ## Bindings and cards
 
 - `chat_threads` binds a chat thread (Slack's `thread_ts`, or Discord's status message) to an

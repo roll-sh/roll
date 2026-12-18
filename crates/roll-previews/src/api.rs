@@ -251,11 +251,18 @@ impl IntoResponse for Error {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) => StatusCode::CONFLICT,
-            Error::Forbidden(_) => StatusCode::FORBIDDEN,
+            Error::Forbidden(_) | Error::ApprovalRequired(_) => StatusCode::FORBIDDEN,
             Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        let mut answer = json!({ "error": self.to_string() });
+        if let Error::ApprovalRequired(a) = &self {
+            answer["code"] = json!(a.code);
+            if let Some(l) = &a.lasting {
+                answer["lasting"] = l.clone();
+            }
+        }
+        (status, Json(answer)).into_response()
     }
 }
 
@@ -2459,6 +2466,13 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
             return Err(Error::Forbidden(format!("{scope}: {name}: naming {env}'s keys needs reveal on {env} in roll secrets")));
         }
     }
+    // What the rules let trusted previews read of an environment that asks for approved reveals
+    // is lasting access: an approval for exactly that, used and recorded in roll secrets first
+    // (docs/previews.md, "Secrets"). What they read before too asks nothing.
+    let waiting = e.keep_lasting(&who, &project, &old, &new)?;
+    if !waiting.is_empty() {
+        warnings.push(format!("secrets.allow_production: {} of these rules wait on a lasting approval in roll secrets (lasting_needed), so trusted previews resolve as untrusted until one is approved and the rules are saved again", waiting.len()));
+    }
     let by = who.principal();
     let oauth_uri = e.oauth_redirect_uri(&project);
     let s = blocking(e.clone(), move |e| {
@@ -2469,6 +2483,15 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
         }
         let s = current.patched(&patch)?;
         let s = e.store.put_settings(&project, &s)?;
+        // What its previews read of roll secrets changed (a base moved, production allowed or
+        // not, an approver's "Turn off" among them): said in each one's activity, with who.
+        if s.secrets != current.secrets {
+            let (was, now) = (&current.secrets, &s.secrets);
+            let said = format!("secrets: base {} → {}, allow_production {} → {}, saved by {by}", was.base, now.base, was.allow_production, now.allow_production);
+            for r in e.store.rows(Some(&project))?.into_iter().filter(|r| r.desired == crate::Desired::Active) {
+                e.store.log(&r.id, &said)?;
+            }
+        }
         e.store.set_env_refs(&project, &crate::settings::references(&s), &by)?;
         // Whom its previews' placeholders are made by: a person or their token, never the operator.
         e.store.set_rules_maker(&project, Some(by.as_str()).filter(|b| *b != "operator"))?;
@@ -2483,6 +2506,9 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     answer["oauth_redirect_uri"] = json!(oauth_uri);
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
+    }
+    if !waiting.is_empty() {
+        answer["lasting_needed"] = json!(waiting);
     }
     Ok(Json(answer))
 }

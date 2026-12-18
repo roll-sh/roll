@@ -330,15 +330,17 @@ pub(super) fn still_inventoried(c: &code_sql::Conn<'_>, ca: &str, identifier: &s
 
 /// Whether `device` (its [`device_key`]) may get another certificate through the inventory now: no
 /// more than [`DEVICE_ISSUES_PER_DAY`] a day, and only once its newest unrevoked one has used half
-/// its life. Read before signing and again in the write that issues.
-pub(super) fn due(c: &code_sql::Conn<'_>, ca: &str, device: &str, now: i64) -> Result<()> {
-    let day: i64 = c.query_row(
-        "SELECT COUNT(*) FROM acme_certs a JOIN ca_certs k ON k.ca_id = a.ca_id AND k.serial = a.serial WHERE a.ca_id = ? AND a.device = ? AND k.issued_at > ?",
+/// its life. Read before signing and again in the write that issues. When it may not: why, and
+/// when it may (milliseconds), for the answer's `Retry-After`.
+pub(super) fn due(c: &code_sql::Conn<'_>, ca: &str, device: &str, now: i64) -> Result<Option<(String, i64)>> {
+    let (day, oldest): (i64, Option<i64>) = c.query_row(
+        "SELECT COUNT(*), MIN(k.issued_at) FROM acme_certs a JOIN ca_certs k ON k.ca_id = a.ca_id AND k.serial = a.serial WHERE a.ca_id = ? AND a.device = ? AND k.issued_at > ?",
         params![ca, device, now - DAY_MS],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if day >= DEVICE_ISSUES_PER_DAY {
-        return Err(Error::TooMany(format!("{device} got {DEVICE_ISSUES_PER_DAY} certificates through the device inventory in the last day: that's the most; try again tomorrow")));
+        let at = oldest.unwrap_or(now) + DAY_MS;
+        return Ok(Some((format!("{device} got {DEVICE_ISSUES_PER_DAY} certificates through the device inventory in the last day: that's the most; try again from {}", super::rfc3339(at)), at)));
     }
     let newest: Option<(String, i64, i64)> = c
         .query_row(
@@ -351,9 +353,9 @@ pub(super) fn due(c: &code_sql::Conn<'_>, ca: &str, device: &str, now: i64) -> R
     if let Some((serial, issued_at, not_after)) = newest {
         let half = issued_at + (not_after - issued_at) / 2;
         if now < half {
-            return Err(Error::TooMany(format!("{device}'s certificate {serial} has more than half its life left: renew it from {}", super::rfc3339(half))));
+            return Ok(Some((format!("{device}'s certificate {serial} has more than half its life left: renew it from {}", super::rfc3339(half)), half)));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
