@@ -332,8 +332,11 @@ compared between machines.
 `X-Roll-Min-Seq: N` (4.8) is answered from the replica only once the replica has reached `N`,
 so a client never gets an answer older than one it already had:
 
-- The node waits up to 1 s for it. One waiting read at a time reads the replica's beacon, every
-  50 ms; the others watch what it reads. A node holds at most 256 waiting reads.
+- The node waits up to 1.5 s for it (a write's `seq` is the next beat's, up to a second later,
+  plus the replica's lag). One waiting read at a time reads the replica's beacon, every 50 ms; the
+  others watch what it reads. A node holds at most 256 waiting reads, and at most 8 from one
+  client address: the wait comes before anyone has said who the caller is, so past those a read
+  goes to the home at once.
 - If the replica doesn't reach `N` in that time, the read goes to the home as it came, as a read
   the replica can't answer does.
 - A `seq` the home can't have given yet (more than 2^20 past the newest this node has seen) goes
@@ -566,11 +569,16 @@ The spool is roll-region's, so roll-access spools its own grant-use rows the sam
   or an answer that isn't roll's never moves. After a minute they try the preferred region again.
 - **Read-your-writes and monotonic reads.** The answers carry `X-Roll-Seq`:
   - A write's answer at the home: once the write has answered (so it has committed), the home
-    bumps the beacon and answers the new `seq`. Any replica that has that `seq` has the write,
-    and the next read needn't wait for the next beat. The home bumps after every successful
-    request of roll secrets that isn't a read (`roll_secrets::region::writes`: not a `GET`, not a
-    route a region answers itself, and not a `POST` that changes nothing read back, such as
-    transit's operations or a diff). A login is a write: its grant is read back in a region.
+    reads the beacon and answers the `seq` of the next beat, one past it. That beat commits after
+    the write, and a replica applies the home's commits in order, so any replica that has it has
+    the write. Nothing is written for it: one more write per request would contend on the
+    beacon's one row across the home's nodes and double a single node's fsyncs. A read waits up to
+    a beat for it (above). The home does this for every successful request of roll secrets that
+    isn't a read (`roll_secrets::region::writes`: not a `GET`, not a route a region answers
+    itself, and not a `POST` that changes nothing read back, such as transit's operations or a
+    diff). A login is a write: its grant is read back in a region.
+  - A read's answer at the home: the `seq` the beacon is at, so a client that moves to a read
+    region doesn't read older than the last beat before that read.
   - A local answer in a read region: the `seq` its replica had reached.
 
   Clients send the highest they've seen for a project as `X-Roll-Min-Seq` (4.2), so a write is
@@ -581,9 +589,12 @@ The spool is roll-region's, so roll-access spools its own grant-use rows the sam
     the process and in `~/.config/roll/seq.json` for 2 minutes (past a minute, any region that
     answers from its replica has them), so `roll secrets set` then `roll run` in CI reads the new
     value near any region.
-  - `packages/secrets` keeps the newest per client.
-  - The Go, Python, Java, .NET and Ruby clients don't send it yet (phase 4). Their surfaces don't
-    change: the token is the client's own bookkeeping.
+  - The runtime clients (`packages/secrets`, Go, Python, Java, .NET and Ruby) keep the newest per
+    client, in memory only. Their surfaces don't change: the token is the client's own bookkeeping.
+    A header that isn't 1 to 20 digits (at most 2^64 - 1) is ignored, and a smaller one never
+    replaces it.
+  - rolld's CORS exposes `X-Roll-Seq` and allows `X-Roll-Min-Seq`, so a browser client does the
+    same.
 - **Fallback file.** The fallback file is still the last resort, used after every region has
   failed.
 - **Shared test vectors.** The cases go in `sdk/testdata/region-failover.json`, checked by
@@ -704,8 +715,6 @@ picks exactly where the replica stops.
 
 - **Touches:**
   - `/v1/info`'s `regions`;
-  - `X-Roll-Min-Seq` in the Go, Python, Java, .NET and Ruby clients (rolld, `roll` and
-    `packages/secrets` have it already: 4.8);
   - `crates/roll-cli` (the login's list, failover, `roll run --fallback` after every region);
   - `packages/secrets`, `sdk/go/secrets`, `sdk/python/roll_secrets`, `sdk/java/secrets`,
     `sdk/dotnet/secrets` and `sdk/ruby/roll_secrets`;

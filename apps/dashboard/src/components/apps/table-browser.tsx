@@ -1,7 +1,7 @@
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Download, ListFilter, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Download, KeyRound, ListFilter, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { appsApi, type BrowseFilter, type BrowseOp, type TemplateQuery } from "@/lib/apps-api";
-import { browseOf, MAX_FILTERS, OPS, PAGE, sortedBy, type TableView, takesValue } from "@/lib/apps-browse";
+import { appsApi, type BrowseFilter, type BrowseOp, type TemplateField, type TemplateQuery } from "@/lib/apps-api";
+import { browseOf, kindOf, MAX_FILTERS, OPS, opsFor, PAGE, referencedView, sortedBy, type TableView, takesValue } from "@/lib/apps-browse";
 import { btn, input, panel } from "../ui";
 import { message } from "./shared";
 
@@ -15,17 +15,20 @@ const opLabel = (op: BrowseOp) => OPS.find((o) => o.op === op)?.label ?? op;
 
 /**
  * One table a page at a time (Supabase's table editor, Railway's data view; README "Data tab"):
- * a header's click sorts by it (Shift: beside the others), the bar above adds filters, the pager
- * moves 100 rows. It sends `browse` and roll builds the read; read-only, as the tab is. The view
- * is `view`, kept in the URL by whoever holds it (`onView`).
+ * each header shows its column's type and sorts by it on a click (Shift: beside the others), the
+ * bar above adds filters that suit each type, a foreign key's cell opens the row it references,
+ * and the pager moves 100 rows (of `estimate`, the table's, while nothing filters it). It sends
+ * `browse` and roll builds the read; read-only, as the tab is. The view is `view`, kept in the URL
+ * by whoever holds it (`onView`).
  */
-export function TableBrowser({ service, env, source, view, onView }: { service: string; env: string; source?: `pg:${string}`; view: TableView; onView: (v: TableView) => void }) {
+export function TableBrowser({ service, env, source, view, onView, estimate }: { service: string; env: string; source?: `pg:${string}`; view: TableView; onView: (v: TableView) => void; estimate?: number | null }) {
   const [answer, setAnswer] = useState<TemplateQuery | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [columns, setColumns] = useState<string[]>([]);
+  const [fields, setFields] = useState<Map<string, TemplateField>>(new Map());
   // A collection's fields are those its first 100 documents have (README "Data tab").
-  const [sampled, setSampled] = useState(false);
+  const [template, setTemplate] = useState<string>();
   const last = useRef(0);
   const ask = JSON.stringify(browseOf(view));
   useEffect(() => {
@@ -45,13 +48,15 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
       },
     );
   }, [service, env, source, ask]);
-  // The table's columns for the filter's picker (a page with no rows names none).
+  // The table's columns for the filter's picker (a page with no rows names none), and what each is.
   useEffect(() => {
     setColumns([]);
+    setFields(new Map());
     appsApi.templateColumns(service, env, view.table, source ? { source, schema: view.db } : { database: view.db }).then(
       (c) => {
         setColumns(c.columns);
-        setSampled(c.template === "mongodb");
+        setFields(new Map((c.fields ?? []).map((f) => [f.name, f])));
+        setTemplate(c.template);
       },
       () => setColumns([]),
     );
@@ -93,7 +98,7 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
             </button>
           </span>
         ))}
-        {view.filters.length < MAX_FILTERS && <AddFilter columns={picks} sampled={sampled} onAdd={(f) => filtered([...view.filters, f])} />}
+        {view.filters.length < MAX_FILTERS && <AddFilter columns={picks} fields={fields} template={template} onAdd={(f) => filtered([...view.filters, f])} />}
         <span className="ml-auto flex items-center gap-2">
           {(["csv", "json"] as const).map((f) => (
             <button key={f} type="button" className={btn} onClick={() => void download(f)} aria-label={`Download this view as ${f.toUpperCase()}`} title="This view from its first row, up to 50,000 rows">
@@ -111,17 +116,26 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
                 {shown.map((c) => {
                   const at = view.sort.findIndex((s) => s.column === c);
                   const s = at >= 0 ? view.sort[at] : null;
+                  const f = fields.get(c);
                   return (
-                    <th key={c} scope="col" aria-sort={s ? (s.desc ? "descending" : "ascending") : "none"} className="whitespace-nowrap p-0 text-left font-normal">
+                    <th key={c} scope="col" aria-sort={s ? (s.desc ? "descending" : "ascending") : "none"} className="whitespace-nowrap p-0 text-left align-top font-normal">
                       <button
                         type="button"
                         title="Sort by it (Shift: beside the others)"
                         onClick={(e) => onView(sortedBy(view, c, e.shiftKey))}
-                        className={`inline-flex w-full items-center gap-1 px-3 py-2 transition-colors ${s ? "text-fg" : "text-muted hover:text-fg"}`}
+                        className={`flex w-full flex-col items-start px-3 py-2 transition-colors ${s ? "text-fg" : "text-muted hover:text-fg"}`}
                       >
-                        {c}
-                        {s && (s.desc ? <ArrowDown className="size-3.5" strokeWidth={1.5} /> : <ArrowUp className="size-3.5" strokeWidth={1.5} />)}
-                        {s && view.sort.length > 1 && <span className="text-[10.5px] tabular-nums text-subtle">{at + 1}</span>}
+                        <span className="inline-flex items-center gap-1">
+                          {f?.primary_key && <KeyRound className="size-3.5 text-subtle" strokeWidth={1.5} aria-label="primary key" />}
+                          {c}
+                          {s && (s.desc ? <ArrowDown className="size-3.5" strokeWidth={1.5} /> : <ArrowUp className="size-3.5" strokeWidth={1.5} />)}
+                          {s && view.sort.length > 1 && <span className="text-[10.5px] tabular-nums text-subtle">{at + 1}</span>}
+                        </span>
+                        {f?.type && (
+                          <span aria-hidden className="max-w-[16rem] truncate text-[10.5px] text-subtle">
+                            {f.type}
+                          </span>
+                        )}
                       </button>
                     </th>
                   );
@@ -133,9 +147,18 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
                 <tr key={i} className="border-b border-line last:border-0">
                   {r.map((v, j) => {
                     const t = cell(v);
+                    const ref = fields.get(shown[j])?.references;
                     return (
                       <td key={j} title={t ?? undefined} className="max-w-[28rem] truncate px-3 py-1.5 align-top">
-                        {t === null ? <span className="text-subtle">NULL</span> : t}
+                        {t === null ? (
+                          <span className="text-subtle">NULL</span>
+                        ) : ref ? (
+                          <button type="button" className="max-w-full truncate text-left text-accent hover:underline" title={`Open ${ref.table} where ${ref.column} = ${t}`} onClick={() => onView(referencedView(view, ref, t))}>
+                            {t}
+                          </button>
+                        ) : (
+                          t
+                        )}
                       </td>
                     );
                   })}
@@ -151,6 +174,7 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
       <div className="flex items-center gap-3 border-t border-line px-3 py-2 text-[12px] text-subtle">
         <span className="tabular-nums">
           {n > 0 ? `rows ${(first + 1).toLocaleString()}–${(first + n).toLocaleString()}` : `page ${view.page}`}
+          {n > 0 && estimate != null && view.filters.length === 0 && ` of ~${Math.max(estimate, first + n).toLocaleString()}`}
           {answer?.cut === "bytes" && ", cut at 1 MiB of output"}
           {answer && ` · ${answer.took_ms} ms`}
         </span>
@@ -167,12 +191,17 @@ export function TableBrowser({ service, env, source, view, onView }: { service: 
   );
 }
 
-/** "Filter" and its picker (a `pop`): a column, how it compares, and a value where one's needed. */
-function AddFilter({ columns, sampled, onAdd }: { columns: string[]; sampled: boolean; onAdd: (f: BrowseFilter) => void }) {
+/** "Filter" and its picker (a `pop`): a column, how it compares (as its type allows), and a value where one's needed (a date's in a date input). */
+function AddFilter({ columns, fields, template, onAdd }: { columns: string[]; fields: Map<string, TemplateField>; template?: string; onAdd: (f: BrowseFilter) => void }) {
   const [open, setOpen] = useState(false);
   const [column, setColumn] = useState("");
-  const [op, setOp] = useState<BrowseOp>("eq");
+  const [picked, setOp] = useState<BrowseOp>("eq");
   const [value, setValue] = useState("");
+  const field = fields.get(column);
+  const ops = opsFor(field, template);
+  // A column of another type keeps no operator it doesn't take.
+  const op = ops.includes(picked) ? picked : ops[0];
+  const kind = field && kindOf(field, template);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -213,7 +242,17 @@ function AddFilter({ columns, sampled, onAdd }: { columns: string[]; sampled: bo
           }}
         >
           <div className="flex gap-1.5">
-            <select aria-label="Column" className={`${select} min-w-0 flex-1 font-mono`} value={column} onChange={(e) => setColumn(e.target.value)}>
+            <select
+              aria-label="Column"
+              className={`${select} min-w-0 flex-1 font-mono`}
+              value={column}
+              onChange={(e) => {
+                setColumn(e.target.value);
+                // Its type's first way to compare (a date's `before`), and no value of the old kind.
+                setOp(opsFor(fields.get(e.target.value), template)[0]);
+                setValue("");
+              }}
+            >
               {columns.map((c) => (
                 <option key={c} value={c}>
                   {c}
@@ -221,16 +260,29 @@ function AddFilter({ columns, sampled, onAdd }: { columns: string[]; sampled: bo
               ))}
             </select>
             <select aria-label="Compare" className={select} value={op} onChange={(e) => setOp(e.target.value as BrowseOp)}>
-              {OPS.map((o) => (
-                <option key={o.op} value={o.op}>
-                  {o.label}
+              {ops.map((o) => (
+                <option key={o} value={o}>
+                  {opLabel(o)}
                 </option>
               ))}
             </select>
           </div>
-          {takesValue(op) && <input autoFocus aria-label="Value" className={`${input} py-1 font-mono text-[12px]`} value={value} onChange={(e) => setValue(e.target.value)} placeholder="Value" maxLength={4096} />}
+          {takesValue(op) && (
+            <input
+              key={kind === "date" || kind === "timestamp" ? kind : "text"}
+              autoFocus
+              aria-label={op === "has_key" ? "Key" : "Value"}
+              type={kind === "date" ? "date" : kind === "timestamp" ? "datetime-local" : "text"}
+              step={kind === "timestamp" ? 1 : undefined}
+              className={`${input} py-1 font-mono text-[12px]`}
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              placeholder={op === "has_key" ? "Key" : "Value"}
+              maxLength={4096}
+            />
+          )}
           <div className="flex items-center gap-2">
-            <span className="mr-auto text-[11px] text-subtle">Every filter must match.{sampled && " Fields of its first 100 documents."}</span>
+            <span className="mr-auto text-[11px] text-subtle">Every filter must match.{template === "mongodb" && " Fields of its first 100 documents."}</span>
             <button type="submit" className={btn} disabled={!column}>
               Add filter
             </button>

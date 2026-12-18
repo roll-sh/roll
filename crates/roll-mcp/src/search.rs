@@ -700,12 +700,8 @@ mod finds {
             .into_iter()
             .map(|mut t| {
                 let name = t["name"].as_str().unwrap_or_default().to_string();
-                let (new, product) = match name.as_str() {
-                    n if n.contains("_agent_") => (format!("agents_{}", n.replacen("_agent_", "_", 1)), "agents"),
-                    "search_code" => ("code_search".into(), "code"),
-                    "search" | "fetch" => (name.clone(), "code"),
-                    n => (format!("code_{n}"), "code"),
-                };
+                let new = crate::prompts::fronted_name(&name);
+                let product = if new.starts_with("agents_") { "agents" } else { "code" };
                 t["name"] = new.into();
                 t["_meta"] = serde_json::json!({ "roll/product": product });
                 t

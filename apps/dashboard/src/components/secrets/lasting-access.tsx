@@ -1,5 +1,6 @@
-import { ArrowRightLeft, ChevronRight, Fingerprint, Globe, HardDrive, KeyRound, Network, Send, Share2, type LucideIcon } from "lucide-react";
+import { ArrowRightLeft, ChevronRight, Eye, Fingerprint, Globe, HardDrive, KeyRound, Network, Send, Share2, type LucideIcon } from "lucide-react";
 import { useState } from "react";
+import { isProduction, previewsApi } from "@/lib/previews-api";
 import { SecretsError, type Environment, type LastingAccess } from "@/lib/secrets-api";
 import { actorLabel } from "@/lib/secrets-people";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -7,7 +8,7 @@ import { usePeople } from "./people";
 import { useSecrets } from "./secrets-page";
 import { ago, ErrorNote, errorText, ghost, useLoad } from "./ui";
 
-const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe, bootstrap: KeyRound, backup: HardDrive, promote: ArrowRightLeft };
+const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe, bootstrap: KeyRound, backup: HardDrive, promote: ArrowRightLeft, preview: Eye };
 
 /**
  * "Reads as people" (docs/secrets.md, "Reviewing lasting access"): what reads a protected
@@ -43,7 +44,7 @@ export function LastingAccessList({ env }: { env: Environment }) {
 }
 
 function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; onDone: () => void }) {
-  const { api } = useSecrets();
+  const { api, project } = useSecrets();
   const { dir, me } = usePeople();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,6 +76,16 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
         return { label: "Remove", ask: `Remove gateway ${r.lasting.name}? Its link closes and its token is revoked.`, run: () => api.deleteGateway(r.id) };
       case "backup":
         return r.active ? { label: "Stop", ask: "Stop the project's scheduled backups? The backups already made stay in the bucket.", run: () => api.deleteBackupSchedule() } : null;
+      // roll previews' rule: its trusted previews read here only while it allows production.
+      case "preview":
+        return {
+          label: "Turn off",
+          ask: "Turn off secrets.allow_production in this project's preview rules? Its previews then resolve as untrusted (a base named for production goes back to development), and turning it on again asks for a lasting approval here.",
+          run: async () => {
+            const { secrets } = await previewsApi.settings(project.id);
+            await previewsApi.putSettings(project.id, { secrets: { allow_production: false, base: isProduction(secrets.base) ? "development" : secrets.base } });
+          },
+        };
       default:
         return null;
     }
@@ -106,6 +117,7 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
               <span title="Made before approved reveals were turned on here, or while they were off: no one approved it">no approval</span>
             )}
           </div>
+          {r.problem && <div className="text-[11.5px] text-danger">{r.problem}</div>}
         </div>
         {action && (
           <button type="button" className={ghost} disabled={busy} onClick={act}>

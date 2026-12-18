@@ -11062,6 +11062,25 @@ async fn lasting_access_waits_on_an_approval_for_exactly_that_registration() {
     let (s, made) = api.as_member("ada", Method::POST, "/identities", Some(identity)).await;
     assert!(s.is_success(), "{made}");
     assert_eq!(api.as_member("ada", Method::GET, &format!("{requests}/{look}"), None).await.1["state"], "approved", "a look is never used by lasting access");
+
+    // roll previews' rule that lets the project's trusted previews read production (its base,
+    // with `secrets.allow_production`): saved by her, it waits on its own approval, which is
+    // recorded and listed; until then its previews read as untrusted.
+    let signed = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_ada".into() };
+    let ada = api.secrets.caller_of(false, Some(&signed), Some(&api.gate.elevate(session_of(&api.ws, "usr_ada")))).unwrap();
+    let base = roll_secrets::lasting::PreviewRead { rule: "secrets.base".into(), environment: "production".into(), path: "/".into(), key: None };
+    let Err(roll_secrets::Error::LastingApprovalRequired(_, for_preview)) = api.secrets.keep_preview_reads(&ada, &api.project, std::slice::from_ref(&base), &[]) else { panic!("a preview's rule waits on lasting access") };
+    assert_eq!((for_preview.lasting.registration.as_str(), for_preview.lasting.name.as_str()), ("preview", "secrets.base"));
+    assert_eq!(api.secrets.preview_reads_unheld(&api.project, std::slice::from_ref(&base)).unwrap().len(), 1, "its previews read as untrusted");
+    let preview = approved(json!({ "kind": "lasting", "lasting": for_preview.lasting, "reason": "trusted previews follow production" })).await;
+    assert!(api.secrets.keep_preview_reads(&ada, &api.project, std::slice::from_ref(&base), &[]).unwrap().is_empty());
+    assert!(api.secrets.preview_reads_unheld(&api.project, std::slice::from_ref(&base)).unwrap().is_empty(), "held now");
+    let (_, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
+    let row = list.as_array().unwrap().iter().find(|r| r["lasting"]["registration"] == "preview").unwrap_or_else(|| panic!("{list}"));
+    assert_eq!((row["id"].as_str(), row["approval"].as_str(), row["person"].as_str()), (Some("secrets.base"), Some(preview.as_str()), Some("usr_ada")), "{row}");
+    // Saved without it (the rule turned off): dropped, so its previews read as untrusted again.
+    assert!(api.secrets.keep_preview_reads(&ada, &api.project, &[], &[]).unwrap().is_empty());
+    assert_eq!(api.secrets.preview_reads_unheld(&api.project, std::slice::from_ref(&base)).unwrap().len(), 1);
 }
 
 /// A promote copies a value where it lives (docs/secrets.md, "Approved reveals", "Copies out of

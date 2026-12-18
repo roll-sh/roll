@@ -1474,12 +1474,25 @@ export interface TemplateTables {
   cut: boolean;
 }
 
-/** A table's columns, or the fields a collection's first 100 documents have (`GET …/template/tables/{table}/columns`): the Data tab editor's completion. */
+/** A table's columns, or the fields a collection's first 100 documents have (`GET …/template/tables/{table}/columns`): the Data tab editor's completion, and what its table browser knows of each. */
 export interface TemplateColumns {
   template: ServiceTemplate | "postgres";
+  /** `fields`' names. */
   columns: string[];
+  /** Absent from servers before them. */
+  fields?: TemplateField[];
   /** More than 1,000: the first ones. */
   cut: boolean;
+}
+
+/** One column as its table's catalog says: its type as the database writes it (MySQL's `column_type`, Postgres' `format_type`, the BSON types a collection's sampled documents hold there, `|` between). */
+export interface TemplateField {
+  name: string;
+  type: string;
+  nullable: boolean;
+  primary_key: boolean;
+  /** What a foreign key on it references: a MySQL's `database` or a Postgres' `schema`, its table and column. */
+  references?: { database?: string; schema?: string; table: string; column: string };
 }
 
 /** One read's answer (`POST …/template/query`): MySQL's and a linked Postgres' values are strings or null, MongoDB's relaxed Extended JSON. */
@@ -1547,8 +1560,8 @@ export interface QueryLink {
 
 /** What `POST …/template/query` runs: a query, or a saved one by its id. */
 /** `source`: where it runs, the template database by default or `pg:<ref>`, a roll Postgres the service links. */
-/** What a browse filter keeps: `eq`, `ne`, `lt`, `gt` and `contains` compare with `value`. */
-export type BrowseOp = "eq" | "ne" | "lt" | "gt" | "contains" | "is_null" | "not_null";
+/** What a browse filter keeps: `eq`, `ne`, `lt`, `gt`, `contains`, `before` and `after` (a date, `YYYY-MM-DD[THH:MM[:SS]]`) compare with `value`; `has_key` looks for the key `value` in a JSON object. */
+export type BrowseOp = "eq" | "ne" | "lt" | "gt" | "contains" | "is_null" | "not_null" | "before" | "after" | "is_true" | "is_false" | "has_key";
 export interface BrowseFilter {
   column: string;
   op: BrowseOp;

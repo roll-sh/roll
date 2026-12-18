@@ -458,7 +458,7 @@ impl code_control::PreviewBackend for Wakes {
     async fn delete(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn act(&self, _: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str) -> anyhow::Result<String> {
+    async fn act(&self, _: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str, _: &dyn code_control::ext::Commenter) -> anyhow::Result<String> {
         assert_eq!(action, code_control::ext::PreviewAction::Wake);
         Ok(format!("Woken, as asked by {by}."))
     }

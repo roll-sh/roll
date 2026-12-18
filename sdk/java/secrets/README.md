@@ -99,5 +99,9 @@ either box, each only with a key of its curve (docs/secrets.md, "Sealed boxes").
 comes back with `SealKey.fromP256(scalar, publicKey)`: the JDK can't derive the public key, so it
 is given and checked.
 
+Across regions, a client reads its own writes: it keeps the newest `X-Roll-Seq` an answer carried
+and sends it back as `X-Roll-Min-Seq`, so a read region never answers older than what this client
+wrote or read (docs/secrets/multi-region.md, 4.8).
+
 Tests: `mvn -B -q test` here (CI's `java` job), or without Java installed:
 `docker run --rm -v "$PWD":/src -w /src maven:3.9-eclipse-temurin-17 mvn -B -q test`.
