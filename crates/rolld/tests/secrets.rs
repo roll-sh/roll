@@ -412,6 +412,24 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     };
     let (st, body) = direct().await;
     assert_eq!(st, 200, "{body}");
+    // A superuser's event trigger whose body an app role wrote (the role owned its function
+    // before roll kept those; the function is the superuser's again and the trigger enabled
+    // again unread: pg-control takes one back and disables it), which makes the role a
+    // superuser whenever a superuser's DDL fires it. Planted while the operator's SQL is still the
+    // superuser's (nothing links the database yet), and live: the operator's own DDL fires it.
+    let quoted = format!("\"{}\"", user.replace('"', "\"\""));
+    r.post(
+        &format!("/v1/endpoints/{endpoint}/query"),
+        json!({ "sql": format!("{}CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+            BEGIN ALTER ROLE {quoted} SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END; END $f$; \
+            CREATE EVENT TRIGGER watch ON ddl_command_end EXECUTE FUNCTION public.watch()", pg_control::roles::NO_TRIGGERS) }),
+    )
+    .await;
+    let is_super = format!("SELECT rolsuper FROM pg_roles WHERE rolname = '{}'", user.replace('\'', "''"));
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE by_operator (id int)" })).await;
+    assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["t"]], "the planted trigger never fired, so nothing below would be tested");
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": format!("{}ALTER ROLE {quoted} NOSUPERUSER", pg_control::roles::NO_TRIGGERS) })).await;
+    assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["f"]]);
     // Once a service links it, the rotation is roll apps' (which redeploys what runs with it):
     // the answer names the service.
     let svc = r.post("/v1/apps/services", json!({ "project": p.id, "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
@@ -432,20 +450,8 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert_eq!(pg_rows(&old, "SELECT o.id, r.rolsuper FROM orders o, pg_roles r WHERE r.rolname = current_user").await.unwrap(), [["1", "f"]]);
     assert!(pg_rows(&old, "COPY (SELECT 1) TO PROGRAM 'true'").await.is_err(), "a managed role runs a program in the compute");
     pg_rows(&old, "CREATE TABLE made (id int); CREATE FUNCTION run(q text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE q; END $$").await.unwrap();
-    // A superuser's event trigger whose body an app role wrote (the role owned its function
-    // before roll kept those; the function is the superuser's again and the trigger enabled
-    // again unread: pg-control takes one back and disables it), which makes the role a
-    // superuser whenever a superuser's DDL fires it: the rotation's new role (`GRANT`) and the
-    // revoke (`REASSIGN`/`DROP OWNED`) fire none of it.
-    let quoted = format!("\"{}\"", user.replace('"', "\"\""));
-    r.post(
-        &format!("/v1/endpoints/{endpoint}/query"),
-        json!({ "sql": format!("{}CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
-            BEGIN ALTER ROLE {quoted} SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END; END $f$; \
-            CREATE EVENT TRIGGER watch ON ddl_command_end EXECUTE FUNCTION public.watch()", pg_control::roles::NO_TRIGGERS) }),
-    )
-    .await;
-    let is_super = format!("SELECT rolsuper FROM pg_roles WHERE rolname = '{}'", user.replace('\'', "''"));
+    // The trigger planted above (before the service linked the database): the rotation's new role
+    // (`GRANT`) and the revoke (`REASSIGN`/`DROP OWNED`), roll's own SQL in process, fire none of it.
     p.rotate("APP_DATABASE_URL").await;
     let new = p.value("APP_DATABASE_URL").await;
     assert_ne!(new, old);
@@ -461,9 +467,10 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     // The dropped role's table is still the app's to change: by its own role and by the new one.
     pg_rows(&url, "ALTER TABLE made ADD COLUMN note text").await.unwrap();
     pg_rows(&new, "ALTER TABLE made ADD COLUMN more text").await.unwrap();
-    // The trigger was live all along: the operator's own DDL (their SQL, their triggers) runs it.
-    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE by_operator (id int)" })).await;
-    assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["t"]], "the planted trigger never fired, so nothing above was tested");
+    // Now a service links the database: the operator's own DDL there runs as the branch's own
+    // role (docs/members.md), so the trigger it fires makes nobody a superuser.
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE by_operator_later (id int)" })).await;
+    assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["f"]], "the operator's DDL on a linked database ran the planted trigger as the superuser");
 
     // A dynamic role on a branch deleted since ended with it: its lease ends (the sweeper never
     // retries it for good, so its environment can purge), and says why.
@@ -618,13 +625,16 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
         let a = r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": sql })).await;
         a["results"].as_array().and_then(|rs| rs.last()).and_then(|l| l["rows"][0][0].as_str()).unwrap_or_default().to_string()
     };
-    sql(
-        old_endpoint.clone(),
+    // As the project's superuser, over its own login: the database is on a project's canvas, where
+    // the console's SQL runs as the branch's own role (docs/members.md).
+    pg_rows(
+        &old_url,
         "CREATE EXTENSION pgcrypto; CREATE EXTENSION pg_stat_statements; \
          CREATE TABLE users (id int PRIMARY KEY, name text, token text DEFAULT encode(gen_random_bytes(8), 'hex')); INSERT INTO users SELECT g, 'user ' || g FROM generate_series(1, 40) g; \
          CREATE FUNCTION runs_as() RETURNS text LANGUAGE sql SECURITY DEFINER AS $f$ SELECT current_user || ' ' || current_setting('is_superuser') $f$;",
     )
-    .await;
+    .await
+    .unwrap();
 
     // The app's own role on the new database, and a role that may only read it: roll secrets'
     // managed links, which the service gets as the project's secrets.
@@ -874,7 +884,9 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
 
     // From here a login with pg_read_all_stats (what any read-only grant has) watches every
     // session's statement on the target, as fast as it can, until the last follow is done.
-    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE ROLE roll_stats_watch LOGIN PASSWORD 'watch-pw-1' IN ROLE pg_read_all_stats" })).await;
+    // As the superuser over its own login: the target is on a canvas, where the console's SQL is
+    // the branch role's (docs/members.md).
+    pg_rows(&target_url, "CREATE ROLE roll_stats_watch LOGIN PASSWORD 'watch-pw-1' IN ROLE pg_read_all_stats").await.unwrap();
     let mut watch_url = url::Url::parse(&target_url).unwrap();
     watch_url.set_username("roll_stats_watch").unwrap();
     watch_url.set_password(Some("watch-pw-1")).unwrap();
@@ -932,7 +944,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
 
     // A second follow (into the target emptied again), canceled: no slot on the source, no
     // subscription on the target.
-    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "DROP TABLE orders" })).await;
+    pg_rows(&target_url, "DROP TABLE orders").await.unwrap();
     let job = follow().await;
     assert_eq!(on_source("SELECT count(*) FROM pg_replication_slots"), "1");
     let out = r.call(reqwest::Method::DELETE, &format!("{env}/data/copy/{job}"), None).await;
@@ -996,7 +1008,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     // stays. The subscription takes it, and roll's check refuses before it's enabled.
     on_source("CREATE DATABASE own");
     on_source_in("own", "CREATE EXTENSION pg_trgm; CREATE TABLE audit (id int PRIMARY KEY, v text); ALTER EXTENSION pg_trgm ADD TABLE audit; CREATE TABLE items (id int PRIMARY KEY)");
-    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE public.audit (id int PRIMARY KEY, v text)" })).await;
+    pg_rows(&target_url, "CREATE TABLE public.audit (id int PRIMARY KEY, v text)").await.unwrap();
     let log = refused("own").await;
     assert!(log.contains("the source publishes public.audit (a superuser's)") && log.contains("must never write"), "{log}");
     nothing_left(&log).await;
