@@ -512,6 +512,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
                           sign_off?: {state: 'pending' | 'nobody' | 'waiting' | 'signed', required: boolean, head, signed?: string[], waiting?: string[]} /* the project's sign_off rule (roll previews' "A sign-off from the people you name"): the roll/sign-off status, who signed off on its preview at head and who is still asked, by roll handle */,
                           open_notes?: {required: boolean, open: number, outside: number} /* the project's notes rule: the roll/notes status, pending while open > 0; required also a blocker; outside: of them, from outside the team */,
+                          with?: [{services: string[], change, head, url?}] /* the changes the project's other repos run at in it (`@roll preview with acme/api#481`): the services that run it, the change as it's called (`acme/api#481`), its head, where it's shown */,
                           earlier?: [{service, head, url, own_data}] /* earlier pushes still reachable, newest first; own_data: on its own copy of the data, as its head left it (else the preview's) */,
                           visual_change?: {since, percent, phone_percent?} /* how much the first service's page changed since the screenshot at an earlier head */,
                           page_speed?: {ttfb_ms, fcp_ms: number | null, load_ms, bytes, before_load_ms: number | null} /* how fast that page loaded, timed with its screenshot */,
@@ -1283,7 +1284,11 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
             duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
             blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
-            changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
+            changes: string[], linked: {id, number, title, state}[] /* the same changes, named: those that do it, and those
+            whose title or body says they close it (GitHub's closing keywords: close, closes, closed, fix, fixes, fixed,
+            resolve, resolves, resolved, then `#12` or `owner/repo#12`, outside code; 20 at most a change). Landing such a
+            change closes the issue as done: one in another repo only while whoever landed it (else who opened it) can
+            write that repo then */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}

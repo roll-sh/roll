@@ -627,6 +627,19 @@ pub trait GitReport: Send + Sync {
     async fn comment(&self, service: &str, repo: &str, number: u64, body: &str, existing: Option<u64>) -> anyhow::Result<Option<u64>>;
 }
 
+/// rolld's gate, asked what it would decide for a request to another product (rolld:
+/// roll-access's `Access::acting_may`, the one evaluator). What a previews route that writes into
+/// roll code asks before it does, so previews keeps no rule of its own about who writes a repo:
+/// the catalogue's row for roll code's route says the action, the gate resolves the repo, and a
+/// person's token is held within their session exactly where the gate holds it.
+#[async_trait]
+pub trait Gate: Send + Sync {
+    /// Whether grant `grant` (its id), as it's stored now, may make `method path` itself: allowed
+    /// outright (an `ask` is a no). `agent`: the request it's asked for was an agent's
+    /// (`roll_auth::AgentCall`), so the policy's agent rules hold this too.
+    async fn may(&self, grant: &str, agent: bool, method: &str, path: &str) -> bool;
+}
+
 /// A pull request of a Git URL service's repository, as roll apps hands it on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GitPull {
@@ -769,6 +782,17 @@ pub trait Source: Send + Sync {
     async fn open_changes(&self, repo: &str) -> anyhow::Result<Vec<ChangeInfo>>;
     /// A change by id, whatever its state (`None`: deleted).
     async fn change(&self, id: &str) -> anyhow::Result<Option<ChangeInfo>>;
+    /// The change of `repo` people call `#number`: the one its host's merge request `number`
+    /// became, else the change roll numbered so that isn't a merge request's. Whatever its state
+    /// (`None`: no such change).
+    async fn change_called(&self, _repo: &str, _number: i64) -> anyhow::Result<Option<ChangeInfo>> {
+        Ok(None)
+    }
+    /// Where change `id` is shown: its merge request on its host, else its page in roll (`None`:
+    /// not known here).
+    async fn change_url(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// Whether `a` and `b` (`owner/name`) are one repo: a canvas keeps the name a repo was put on
     /// it by, and a change has the repo's name now.
     fn same_repo(&self, a: &str, b: &str) -> bool {

@@ -175,6 +175,8 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   from the project's other repos run at their own branch of the same name when they have one (a
   feature split across a front end and a back end previews as one, as Signadot, Bunnyshell and
   Qovery do), else at their default branch's head, and are redeployed only when that head moves.
+  A repo paired with another change runs that change's head instead ("Another change's service
+  in this preview", below).
   This is Railway's "focused" environment, done the cheap way. Data
   branches stay (they hold the preview's own writes) unless the change resets them.
   - With `ignore_paths` set, a push whose every changed path (since the head the services run)
@@ -260,7 +262,7 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   someone who can write to the repo comments, in the pull request's conversation, an inline
   review comment or any of the change's threads in roll, `@roll preview redeploy` (build and deploy it again), `reset` (its
   data branched again from the parents), `wake`, `sleep`, `keep [hours]` (past its TTL, 24 when
-  not said, at most 720), `open /path` (the page the change is about, below) or `sign-off @handle …` (who else signs off on its preview, "A sign-off from the people you name"); roll answers where it was asked with what it did, and the preview's
+  not said, at most 720), `open /path` (the page the change is about, below) `sign-off @handle …` (who else signs off on its preview, "A sign-off from the people you name") or `with owner/repo#n` and `without owner/repo` (another change's service here, below); roll answers where it was asked with what it did, and the preview's
   activity names who asked ("@octo asked for its data reset from the pull request"). Readers and
   strangers get nothing, as with every `@roll` command (roll code's GitHub permission check).
 - **The page a change is about** (Netlify's `@netlify /path`): a change that touches one page says
@@ -313,6 +315,64 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   - **Tests:** `engine.rs::a_writers_comment_sets_the_page_and_the_comment_links_to_it`,
     `a_page_off_the_preview_or_from_outside_is_refused`,
     `the_page_a_change_is_about_is_taken_first`.
+- **Another change's service in this preview** (Signadot's route groups): a feature split across
+  two repos whose branches aren't named alike, or one change tried against several of another
+  repo's, previews as one when someone says which.
+  - **The command.** `@roll preview with acme/api#481`, where the other `@roll preview` commands
+    are read, on this change. From then on the project's other repo `acme/api` runs here at the
+    head of its change #481, in place of its usual head (its branch of this change's name when
+    it has one, else its default branch). `#481` is the change as people call it: its host's
+    merge request of that number, else the change roll numbered so that isn't a merge request's
+    (GitLab's `acme/api!481` reads the same). One change per repo: saying it again for the same
+    repo replaces it, and a project of three repos can pair two.
+  - **Who can ask.** Someone who can push to this change's repo, as for every `@roll preview`
+    command, and to the other repo too. roll code vouches for them there
+    (`code_control::ext::Commenter`, `hosts::commands::Who`), read when they ask:
+    - in a thread in roll, their own rights in roll code on the other repo (write);
+    - on GitHub, a comment whose association says inside (`OWNER`, `MEMBER`, `COLLABORATOR`)
+      from a login GitHub says can write to the other repo's GitHub repository;
+    - on another host, the same account on the same host (its kind and address), where that
+      host says it can push to the other repo.
+
+    An account on one host is nobody on another, so a repo that isn't on the commenter's host
+    (or is only in roll) is one roll can't vouch for them on from there: refused, and the answer
+    says a thread in roll works.
+  - **What it's checked against** (`engine/with.rs`'s `pair`, the one place), in this order,
+    nothing of the other repo read before the first two hold:
+    1. the other repo is on this preview's project's canvas and the project stands for it
+       (`Workspace::trusts`: anyone may put any repo on their own canvas), and it isn't the
+       change's own repo;
+    2. whoever asked can push to it;
+    3. `#481` is an open change of it whose code is the repo's own. **Never a fork's head,
+       approved or not**: an approval is a writer of that repo letting it run in that change's
+       own preview; here it would run with this project's data and secrets on a decision nobody
+       made for this project.
+
+    Each refusal is answered where it was asked, saying which ("I couldn't: `acme/api#482` is
+    code from outside `acme/api` (a fork's), which never runs in another change's preview,
+    approved or not"), and nothing is kept. A fork's own change (this one) still pairs only once
+    a writer approved its head, as it runs any command.
+  - **Following it.** Each discovery reads that change again (`follow_with`): a push there moves
+    the head, and the repo's services are redeployed here at it (nudged by the push, as a branch
+    of the same name is). When that change lands, closes or is deleted, when its code stops being
+    its repo's own, or when the project stops standing for its repo, the pairing ends: the repo
+    is back at its usual head, and the preview's activity says so ("acme/api runs at its usual
+    head again: it ran acme/api#481's, and that change landed or closed"). A pairing is the
+    preview's: it stays across this change's pushes and goes with the preview.
+  - **Whose word it runs on.** The asker's rights are read when they ask, not again later: the
+    code that runs is a branch writers of the other repo pushed, in a project that stands for
+    that repo, which is what a branch of the same name already runs here without anyone asking.
+    What's read again every time is what could turn it into outside code.
+  - **Taking it back.** `@roll preview without acme/api`, from someone who can push to this
+    change's repo (nothing of the other repo is read, so no more is asked of them).
+  - **Where it shows.** The record's `with` (one per repo: the change, its numbers, the head it
+    follows, where it's shown, who asked; `GET /v1/previews/{id}`). The pull request's comment has a line per pairing ("`api` runs
+    [acme/api#481](…) at `9c1d2e3f4a`, until that change lands or closes"), the change's summary
+    in roll code carries the same (`preview.environment.with`), and the dashboard's sheet says it
+    under each of that repo's services, linked to the change.
+  - **Tests:** `engine.rs::a_writer_of_both_repos_runs_another_changes_service_in_the_preview`,
+    `pairing_with_a_fork_a_repo_you_cant_push_to_or_one_outside_the_project_is_refused`; roll
+    code's side in `github.rs::roll_commands_from_github_comments`.
 - **Watch paths** (Railway's watch paths, Render's per-service build filters): a `roll.toml`
   service lists the paths whose change rebuilds it (`[preview] watch = ["web/**",
   "package.json"]`, gitignore-style as `paths` reads them; at most 50, no `!negation`). A push to
@@ -6658,7 +6718,11 @@ service's: "Notes on every preview", below).
     refuses the token first). An agent's token (`agent:<name>`) never asks on someone's behalf:
     it's roll code's own credential, which rolld's gate doesn't take on previews' routes at all,
     and a bot's turn has roll code's MCP only. A token must write the repo's code as well as the
-    preview (`writes_code`, as a note's work item).
+    preview (`writes_code`, as a note's work item): rolld's gate decides that as it would the
+    token's own comment on the change (`POST /v1/code/changes/{id}/comments`, through
+    `Access::acting_may`), so previews and roll code never disagree about it. A person's own
+    token is held within their session on the preview, as on every project product; roll code
+    isn't one, so there the token's rules decide and roll code asks the person.
   - **What the bot is given.** A bot reads its asker's comment as its asker's words, not as
     data (docs/code/bots.md §7.1), and its turn's credential opens no route of previews'. So the
     comment is all of its context, and roll chooses what goes in it:
@@ -7006,6 +7070,8 @@ type Preview = {
   regressions_accepted?: { head: string; by: string; at: number } | null;
   regressions_compared?: boolean;     // compared with main's preview at its head (errors; routes too with traces)
   base_branch?: string;               // the branch its change is into, when that isn't its repo's default branch: compared with that branch's preview when the project has one, else main's ("Pull requests into another branch")
+  with?: { repo: string; change: string; number: number; merge_request?: number; head: string; url?: string; by: string; at: number }[];
+                                      // the changes its project's other repos run at here, in place of their usual heads, one per repo (`@roll preview with acme/api#481`): a service whose `repo` is one of these runs that `head`; `number` is roll's, `merge_request` its host's (what it's called by); followed until that change lands or closes ("Another change's service in this preview")
   timeline?: { head: string; started_at: number; steps: { step: "data" | "copies" | "setup" | "deploy" | "checks" | "ready"; at: number }[] };
                                       // how its head came up: each step once, when it first finished
   waiting?: { review: boolean; assigned: number; mentions: number; sign_off?: true }; // what of it waits on the caller: only on GET /v1/previews?for=me's rows
@@ -8598,6 +8664,11 @@ who signs off (its members whose role opens its previews; a change adds to them 
 signs off from roll, never its author and never a token, and `roll/sign-off` passes, and a
 `required` one stops holding the change, once every one asked has at that head ("A sign-off from
 the people you name").
+Then another change's service in this preview: `@roll preview with acme/api#481`, from someone
+who can push to both repos, runs the project's other repo at that change's head here and follows
+it as it's pushed, until it lands or closes or `@roll preview without acme/api` is said; only a
+repo the project stands for, and never a fork's head, approved or not; the comment and the sheet
+say which head of which change each service runs ("Another change's service in this preview").
 
 1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
@@ -8619,13 +8690,10 @@ the people you name").
 6. **Sign in with Google in a preview**: one stable callback host per project, registered once with
     the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
     only, never a fork's.
-7. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
-   repo's service at that change's head here, for writers of both repos, never a fork's head
-   (Signadot's route groups).
-8. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+7. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-9. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+8. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

@@ -356,9 +356,13 @@ pub fn date_value(ctx: &QueryCtx, f: &FieldInfo, v: &Value, format: Option<&str>
 /// epoch milliseconds there, whatever the field's own format (9.5.5: `range lte 2000` reads
 /// what is at or before 2000 ms on a `yyyy-MM-dd` field and on an `epoch_second` one, where
 /// the string `"2000"` is a year, or fails), unless the query gives a `format`: then the
-/// number is read as that format's text.
+/// number is read as that format's text. OpenSearch 3.9 always reads it as the format's text
+/// (`DateFieldType.parseToLong` takes `value.toString()`): `gte: 2019` on a default date
+/// field is the year 2019 (`os_date_numeric_query_value.json`, field_caps/30_filter).
 fn date_query_value(ctx: &QueryCtx, f: &FieldInfo, v: &Value, format: Option<&str>, zone: Option<&Zone>, round_up: bool) -> EsResult<i64> {
-    if let (Value::Num(n), None) = (v, format) {
+    if let (Value::Num(n), None) = (v, format)
+        && !crate::opensearch::active()
+    {
         let ms = match n {
             Number::Float(d) => *d as i64,
             other => other.as_i64().unwrap_or_else(|| other.as_f64() as i64),
