@@ -25,9 +25,12 @@ import { InstructionsEditor } from "./instructions-editor";
 import { predict, type OwnerContext } from "./owner-context";
 import { useNow } from "./clock";
 import { Schedules } from "./schedules";
+import { PlatformForm } from "./platform-settings";
+import { platformLine } from "@/lib/bot-reach";
+import { useWorkspace } from "@/lib/workspace-store";
 
 /** The profile's groups a link may open (`?settings=model`); the bot page's route has the same list. */
-export const SETTINGS_GROUPS = ["look", "work", "memory", "model", "pays", "access", "schedules", "team", "activity", "advanced"] as const;
+export const SETTINGS_GROUPS = ["look", "work", "memory", "model", "pays", "access", "platform", "schedules", "team", "activity", "advanced"] as const;
 export type SettingsGroup = (typeof SETTINGS_GROUPS)[number];
 
 /**
@@ -48,9 +51,11 @@ export function ProfileBody({ bot: b, ctx, viewer, onChanged, open: first = null
   // Read again as the group folds, in case one was added or switched there.
   const routines = useLoad(() => viewerBots.schedules(b.owner, b.handle), [b.owner, b.handle, open === "schedules"]);
   const decision = predict(b, ctx, viewer);
+  const projects = useWorkspace().projects;
+  const projectName = (id: string) => projects.find((x) => x.id === id)?.name ?? "One project";
   const limit = b.budget.monthly_usd ?? KEY_MONTHLY_USD;
-  const g = (id: SettingsGroup, title: string, value: ReactNode, children: ReactNode) => (
-    <Group id={id} title={title} value={value} open={open === id} onToggle={() => toggle(id)}>
+  const g = (id: SettingsGroup, title: string, value: ReactNode, children: ReactNode, wide = false) => (
+    <Group id={id} title={title} value={value} open={open === id} onToggle={() => toggle(id)} wide={wide}>
       {children}
     </Group>
   );
@@ -63,6 +68,7 @@ export function ProfileBody({ bot: b, ctx, viewer, onChanged, open: first = null
         {g("model", "Model", `${modelLabel(b, ctx?.options?.homes)}${b.effort ? `, ${b.effort}` : ""} · ${b.home.label}`, <ModelForm bot={b} ctx={ctx} onSave={patch} />)}
         {g("pays", "Who pays", decision?.kind === "run" ? upper(runsOn(decision.credential, null).replace(/^runs on /, "")) : "Nothing yet", ctx ? <RunsOnForm bot={b} ctx={ctx} onSave={patch} /> : <Rows n={3} />)}
         {g("access", "Access", mode === "full" ? "Full access" : "Selected repositories", <AccessForm bot={b} cur={access} />)}
+        {g("platform", "What it can use", platformLine(b.platform, projectName), <PlatformForm bot={b} canChange={!!ctx?.options?.manage || b.personal} onSave={patch} />, true)}
         {g("schedules", "Routines", routines.status === "ready" ? routinesLine(routines.data ?? []) : "…", <Schedules bot={b} manage={!!ctx?.options?.manage} bare />)}
         {g("team", "Team", teamLine(b), <TeamForm bot={b} manage={!!ctx?.options?.manage} onChanged={onChanged} />)}
         {g("activity", "Activity", "Who changed what", <AuditLog owner={b.owner} handle={b.handle} />)}
@@ -885,6 +891,7 @@ const BOT_FIELD: Record<string, string> = {
   home: "where it runs",
   allow: "what it may do",
   fix_checks: "whether failed checks wake it",
+  github_signin: "whether it uses its person's GitHub sign-in",
   budget: "its budget",
 };
 

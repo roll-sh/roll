@@ -520,7 +520,10 @@ impl Host {
         // (both are `roll`; a bot delegates through roll code, docs/code/bots.md §6), and none of
         // the checkout's own config (§7.1).
         if let Some(bot) = &rt.private.bot {
-            cfg.mcp = vec![crate::provider::McpServer { name: bot.mcp.name.clone(), url: bot.mcp.url.clone(), headers: bot.mcp.headers.clone().into_iter().collect() }];
+            // And its other servers (roll's platform MCP with the turn's grant, §5.14), never a
+            // child's: an agent it starts gets none (below).
+            let server = |m: &BotMcp| crate::provider::McpServer { name: m.name.clone(), url: m.url.clone(), headers: m.headers.clone().into_iter().collect() };
+            cfg.mcp = std::iter::once(&bot.mcp).chain(bot.more_mcp.iter().filter(|m| m.name != bot.mcp.name && m.name != crate::mcp::BOT_SERVER_NAME)).map(server).collect();
             // Agents it may start (docs/code/bots.md, "Agents a bot starts"): this daemon's
             // orchestrator, as `agents` beside roll code's `roll`.
             if bot.agents > 0 {

@@ -4293,6 +4293,388 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     assert_eq!(state, "landed");
 }
 
+// ── routines that run unattended to the end (§5.12) ──
+
+/// roll apps and roll-access as a routine reads them as its maker: acme's service `svc_web`
+/// (`web`) has `staging`, `production` and `gated` (which asks for approvals); its environments'
+/// `attention` is what the test sets.
+#[derive(Default)]
+struct FakeApps {
+    attention: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl code_control::AppsReach for FakeApps {
+    async fn environment(&self, _person: &str, service: &str, env: &str) -> Result<Value, String> {
+        if service != "svc_web" || !["staging", "production", "gated"].contains(&env) {
+            return Err("not found".into());
+        }
+        Ok(json!({ "name": env, "attention": *self.attention.lock().unwrap(), "approvals": if env == "gated" { 1 } else { 0 }, "ephemeral": false }))
+    }
+
+    async fn service(&self, _person: &str, service: &str) -> Result<Value, String> {
+        (service == "svc_web").then(|| json!({ "id": "svc_web", "name": "web" })).ok_or_else(|| "not found".to_string())
+    }
+
+    async fn check(&self, _person: &str, _rules: &Value, _method: &str, _path: &str) -> Result<String, String> {
+        Ok("allow".into())
+    }
+}
+
+/// acme's agents stream (`GET /v1/code/agents/acme/events`) as its admin reads it.
+struct Stream {
+    body: axum::body::BodyDataStream,
+    buf: String,
+}
+
+impl Stream {
+    async fn open(w: &World) -> Stream {
+        let req = axum::http::Request::get("/v1/code/agents/acme/events").header("authorization", format!("Bearer {}", A.unwrap())).body(axum::body::Body::empty()).unwrap();
+        let resp = w.a.send(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        Stream { body: resp.into_body().into_data_stream(), buf: String::new() }
+    }
+
+    /// The next `bot_routine` event for which `f` holds.
+    async fn routine_until(&mut self, f: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            if let Some(end) = self.buf.find("\n\n") {
+                let block: String = self.buf.drain(..end + 2).collect();
+                if let Some(d) = block.lines().find_map(|l| l.strip_prefix("data:"))
+                    && let Ok(agent_proto::StreamEvent::BotRoutine { routine }) = serde_json::from_str(d.trim())
+                    && f(&routine)
+                {
+                    return *routine;
+                }
+                continue;
+            }
+            let chunk = tokio::time::timeout(PATIENCE, self.body.next()).await.expect("a routine's event in time").expect("open").unwrap();
+            self.buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+}
+
+impl World {
+    /// Fire routine `id` now, as its cron would.
+    fn fire(&self, id: &str) {
+        self.a.code.db.sql().execute("UPDATE automations SET next_at = ? WHERE id = ?", code_sql::params![code_control::db::now_ms(), format!("aut_{id}")]).unwrap();
+    }
+
+    /// acme/rev's routine `id` as Ana lists it, once `f` holds.
+    async fn routine_until(&self, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let (_, list) = self.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/schedules", None).await;
+            if let Some(r) = list.as_array().and_then(|l| l.iter().find(|r| r["id"] == id)).filter(|r| f(r)) {
+                return r.clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{what}: {list}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// §5.12: a routine names its repo, and its turns check out that one, not the chat's best (rev
+/// writes acme/web, so a chat works there); one the bot can't reach for its maker is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_with_a_repo_checks_out_that_repo() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let (s, v) = w.as_person("ana", "POST", path, Some(json!({ "message": "Tidy notes.", "cron": "0 9 * * *", "repo": "ana/notes" }))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("no_access")), "{v}");
+    let (s, r) = w.as_person("ana", "POST", path, Some(json!({ "message": "Check the infra repo's alerts.", "cron": "0 9 * * *", "repo": "acme/infra" }))).await;
+    assert_eq!((s, r["repo"].as_str()), (StatusCode::CREATED, Some("acme/infra")), "{r}");
+    let (s, t) = w.as_person("ana", "POST", &format!("{path}/{}/run", r["id"].as_str().unwrap()), Some(json!({ "key": "now-1" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let (_, start) = home.nth("bot.start", 1).await;
+    let Command::BotStart { project, title, .. } = &start else { panic!("{start:?}") };
+    assert_eq!((project.as_ref().map(|p| p.0.as_str()), title.as_str()), (Some("prj_infra"), "@rev with @ana"), "its own repo's checkout");
+}
+
+/// §5.12: `only_if: service_failing` reads the roll apps environment as the routine's maker before
+/// the model runs: a healthy night asks nothing and says so; a failed deploy asks the bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_failing_skips_a_healthy_night() {
+    let w = world().await;
+    let apps = Arc::new(FakeApps::default());
+    w.a.code.set_apps_reach(apps.clone());
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let unknown = json!({ "message": "Fix staging.", "cron": "0 3 * * *", "only_if": { "kind": "service_failing", "service": "svc_nope", "environment": "staging" } });
+    assert_eq!(w.as_person("ana", "POST", path, Some(unknown)).await.1["code"].as_str(), Some("unknown_service"));
+    let body = json!({ "message": "If staging is failing, open a fix.", "cron": "0 3 * * *", "only_if": { "kind": "service_failing", "service": "svc_web", "environment": "staging" } });
+    let (s, r) = w.as_person("ana", "POST", path, Some(body)).await;
+    assert_eq!((s, r["only_if"]["kind"].as_str()), (StatusCode::CREATED, Some("service_failing")), "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    // The dashboard hears of the skip on the agents stream, with no reload.
+    let mut stream = Stream::open(&w).await;
+    w.fire(&id);
+    let live = stream.routine_until(|r| r["id"] == id.as_str() && r["note"] == "Skipped: svc_web's staging is healthy.").await;
+    assert_eq!(live["only_if"]["service"].as_str(), Some("svc_web"), "{live}");
+    assert!(home.sent("bot.start").is_empty(), "no model on a healthy night");
+    apps.attention.lock().unwrap().push("deploy_failed");
+    w.fire(&id);
+    let (_, start) = home.nth("bot.start", 1).await;
+    let Command::BotStart { prompt, .. } = &start else { panic!("{start:?}") };
+    assert!(prompt.contains("If staging is failing, open a fix."), "{prompt}");
+}
+
+/// §5.12: a routine carries its maker's standing approvals, each a service's deploy to an
+/// environment that isn't production or protected; each run's grant gets exactly those as `allow`
+/// rules, checked again as it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routines_standing_approvals_never_reach_production() {
+    let w = world().await;
+    let apps = Arc::new(FakeApps::default());
+    w.a.code.set_apps_reach(apps.clone());
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let with = |env: &str, action: &str| json!({ "message": "Redeploy staging when it fails.", "cron": "0 3 * * *", "standing": [{ "action": action, "service": "svc_web", "environment": env }] });
+    for (env, action) in [("production", "deploy"), ("gated", "deploy"), ("staging", "delete")] {
+        let (s, v) = w.as_person("ana", "POST", path, Some(with(env, action))).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("not_standing")), "{env} {action}: {v}");
+    }
+    let (s, r) = w.as_person("ana", "POST", path, Some(with("staging", "deploy"))).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    assert_eq!((r["standing"][0]["service_name"].as_str(), r["standing"][0]["environment"].as_str(), r["standing"][0]["by"].as_str()), (Some("web"), Some("staging"), Some("ana")), "{r}");
+    let id = r["id"].as_str().unwrap();
+    let (_, t) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
+    home.nth("bot.start", 1).await;
+    let rules = code_control::bots::unattended::rules_for_turn(&w.a.code, t["id"].as_str().unwrap()).await.unwrap();
+    let standing = json!({ "product": "apps", "resources": [{ "id": "svc_web" }], "environments": ["staging"], "actions": { "write": "allow" } });
+    assert_eq!(serde_json::to_value(&rules).unwrap(), json!([standing]));
+    // The run's platform grant carries it, beside the bot's own reach.
+    let minted = p.minted.lock().unwrap()[0].rules.clone();
+    assert!(minted.as_array().unwrap().contains(&standing), "{minted}");
+    // A turn of the chat that isn't the routine's carries none.
+    w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "hi", "key": "c1" }))).await;
+    let chat = w.chat_until("ana", "Ana's own turn", |v| v["turns"].as_array().is_some_and(|t| t.len() == 2)).await;
+    let mine = chat["turns"].as_array().unwrap().iter().find(|t| t["origin"] == "chat").unwrap()["id"].as_str().unwrap().to_string();
+    assert!(code_control::bots::unattended::rules_for_turn(&w.a.code, &mine).await.unwrap().is_empty());
+}
+
+/// §5.12, "Parked asks": a routine's turn that meets an ask with no one there ends parked, its
+/// card waiting in its maker's chat ("Waiting on @ana: …"); the routine's next firing skips while
+/// it waits; Ana's yes queues the carry-on (durably, through `bot_inbox`), which continues the
+/// conversation and makes the call again with the approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ask_parks_and_resumes_on_yes() {
+    let w = world().await;
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let (_, r) = w.as_person("ana", "POST", path, Some(json!({ "message": "Redeploy staging if it's failing.", "cron": "0 3 * * *" }))).await;
+    let id = r["id"].as_str().unwrap().to_string();
+    let (_, t) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
+    let chat = t["session"].as_str().unwrap().to_string();
+    let (_, start) = home.nth("bot.start", 1).await;
+    let (_, _, _, _, token) = started(&(String::new(), start));
+    // No one waits on a routine's turn: its platform grant parks.
+    let Minted { grant, attended, .. } = p.minted.lock().unwrap()[0].clone();
+    assert!(!attended, "an unattended turn's grant");
+    // Its deploy asked: a card for Ana, as long as the parked approval waits.
+    w.a.code.platform_asked(&json!({ "id": "apr_test", "grant_id": grant, "summary": "deploy web to staging", "product": "apps", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
+    let v = w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
+    let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Waiting for Ana's yes to deploy staging." })).await, StatusCode::NO_CONTENT);
+    let v = w.chat_until("ana", "the turn parked", |v| v["turns"][0]["reason"] == "parked").await;
+    assert_eq!((v["turns"][0]["state"].as_str(), v["turns"][0]["reason_text"].as_str()), (Some("done"), Some("Waiting on @ana: deploy web to staging")), "{v}");
+    let r = w.routine_until(&id, "the routine says whom it waits on", |r| r["waiting"]["on"] == "ana").await;
+    assert_eq!((r["waiting"]["request"].as_str(), r["waiting"]["what"].as_str()), (Some(card.as_str()), Some("deploy web to staging")), "{r}");
+    w.fire(&id);
+    w.routine_until(&id, "the next firing waits", |r| r["note"] == "Skipped: the last run waits on @ana.").await;
+    let (s, answered) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{card}/answer"), Some(json!({ "option": "approve" }))).await;
+    assert_eq!((s, answered["parked"].as_bool()), (StatusCode::OK, Some(true)), "{answered}");
+    assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_test".to_string(), true, format!("usr_{}", w.ids["ana"]))], "decided as Ana");
+    let next = answered["answer"]["turn"].as_str().expect("the carry-on").to_string();
+    let inbox: i64 = w.a.code.db.sql().query_row("SELECT COUNT(*) FROM bot_inbox WHERE key = ?", [format!("resume:{card}")], |r| r.get(0)).unwrap();
+    assert_eq!(inbox, 1, "its wake-up is durable");
+    let (_, start) = home.nth("bot.start", 2).await;
+    let Command::BotStart { prompt, thread, .. } = &start else { panic!("{start:?}") };
+    assert!(prompt.contains("approval apr_test") && prompt.contains("@ana approved"), "{prompt}");
+    assert_eq!(thread.as_ref().map(|t| t.0.as_str()), Some("thr_bot1"), "it goes on in the parked turn's conversation");
+    let v = w.chat_until("ana", "the carry-on", |v| v["turns"].as_array().unwrap().iter().any(|t| t["id"] == next.as_str() && t["origin"] == "carry_on")).await;
+    assert!(v["turns"].as_array().unwrap().iter().any(|t| t["id"] == next.as_str() && t["attended"] == false), "{v}");
+}
+
+// ── roll's platform in a turn (§5.14) ──
+
+/// A grant roll code minted: its id, rules, person and whether someone waits on its turn.
+#[derive(Clone)]
+struct Minted {
+    grant: String,
+    rules: Value,
+    user: Option<String>,
+    attended: bool,
+}
+
+/// rolld's side of roll's platform, faked: what roll code asked of it.
+#[derive(Default)]
+struct Platform {
+    minted: Mutex<Vec<Minted>>,
+    retired: Mutex<Vec<String>>,
+    rules: Mutex<BTreeMap<String, Value>>,
+    decided: Mutex<Vec<(String, bool, String)>>,
+    rebound: Mutex<Vec<(Vec<String>, String)>>,
+}
+
+#[async_trait::async_trait]
+impl code_control::Platform for Platform {
+    fn products(&self) -> Vec<String> {
+        ["apps", "redis", "secrets", "workspace"].map(String::from).to_vec()
+    }
+    fn account_of(&self, owner: &str) -> Option<String> {
+        Some(format!("usr_{owner}"))
+    }
+    fn owner_of(&self, account: &str) -> Option<String> {
+        account.strip_prefix("usr_").map(String::from)
+    }
+    async fn mint(&self, _name: &str, rules: &Value, _until: i64, user: Option<&str>, _bot: &str, attended: bool) -> Result<(String, String), String> {
+        let mut m = self.minted.lock().unwrap();
+        let n = m.len() + 1;
+        m.push(Minted { grant: format!("tok_g{n}"), rules: rules.clone(), user: user.map(String::from), attended });
+        self.rules.lock().unwrap().insert(format!("tok_g{n}"), rules.clone());
+        Ok((format!("tok_g{n}"), format!("rlt_secret{n}")))
+    }
+    fn retire(&self, grant: &str) {
+        self.retired.lock().unwrap().push(grant.into());
+    }
+    fn rebind(&self, from: &[String], to: &str) -> Result<usize, String> {
+        self.rebound.lock().unwrap().push((from.to_vec(), to.into()));
+        Ok(from.len())
+    }
+    fn set_rules(&self, grant: &str, rules: &Value) -> Result<(), String> {
+        self.rules.lock().unwrap().insert(grant.into(), rules.clone());
+        Ok(())
+    }
+    fn mark(&self, _grant: &str, _untrusted: Option<&str>, _private: Option<&str>) {}
+    fn marks(&self, _grant: &str) -> (code_control::Marked, code_control::Marked) {
+        (None, None)
+    }
+    fn decide(&self, id: &str, approve: bool, by: &str) -> Result<Value, (u16, String, String)> {
+        self.decided.lock().unwrap().push((id.into(), approve, by.into()));
+        Ok(json!({ "id": id, "state": if approve { "approved" } else { "denied" } }))
+    }
+    fn approval(&self, id: &str) -> Option<Value> {
+        let decided = self.decided.lock().unwrap().iter().any(|(a, ..)| a == id);
+        Some(json!({ "id": id, "state": if decided { "approved" } else { "pending" } }))
+    }
+    fn home_project(&self, _repo: Option<(&str, &str)>, _person: Option<&str>) -> Option<String> {
+        Some("prj_shop".into())
+    }
+    fn project_name(&self, id: &str) -> Option<String> {
+        (id == "prj_shop").then(|| "Shop".into())
+    }
+}
+
+/// The platform server a bot's start carries: (its grant's secret, its project header).
+fn platform_of(c: &(String, Command)) -> Option<(String, Option<String>)> {
+    let Command::BotStart { more_mcp, .. } = &c.1 else { panic!("not a bot.start: {:?}", c.1) };
+    let p = more_mcp.iter().find(|m| m.name == "platform")?;
+    assert!(p.url.ends_with("/v1/mcp"), "{}", p.url);
+    Some((p.headers["Authorization"].strip_prefix("Bearer ").unwrap().to_string(), p.headers.get("X-Roll-Project").cloned()))
+}
+
+/// Whether a scope's JSON lets anything reveal.
+fn reveals(rules: &Value) -> bool {
+    rules.as_array().unwrap().iter().any(|r| r["actions"].get("reveal").is_some())
+}
+
+/// §5.14: a turn gets roll's platform beside roll code: a grant of its person's (minted as it
+/// starts, with the setting's products as far as the deployment runs them: creating allowed,
+/// deleting asked), as a second MCP server whose project is the turn's, told in its prompt. An
+/// `ask` is a card in the chat that the person's yes decides in roll-access as them; what it makes
+/// is a receipt linking the canvas; outside text either credential read takes `reveal` from the
+/// grant and marks the other; the grant ends with the turn. A turn that read outside text from the
+/// start has no `reveal`, and the bot's setting turns it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_reaches_rolls_platform_within_its_person() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
+    let home = Home::start(&w, &w.a.serve().await).await;
+    let ana = w.ids["ana"].clone();
+
+    let (chat, first) = w.say("ana", "Make a Redis for the shop", "p1").await;
+    let start = home.nth("bot.start", 1).await;
+    let (_, _, prompt, _, token) = started(&start);
+    let (secret, project) = platform_of(&start).expect("a platform server");
+    assert_eq!((secret.as_str(), project.as_deref()), ("rlt_secret1", Some("prj_shop")));
+    assert!(prompt.contains("## roll's platform") && prompt.contains("This roll runs: apps, redis, secrets, workspace.") && prompt.contains("goes in Shop (prj_shop)"), "{prompt}");
+    let Minted { grant, rules, user, attended } = p.minted.lock().unwrap()[0].clone();
+    assert_eq!((user, attended), (Some(format!("usr_{ana}")), true), "the person's own");
+    let redis = rules.as_array().unwrap().iter().find(|r| r["product"] == "redis" && r.get("unprotected").is_none()).cloned().unwrap();
+    assert_eq!((&redis["actions"]["write"], &redis["actions"]["delete"], &redis["actions"]["reveal"]), (&json!("allow"), &json!("ask"), &json!("ask")), "{rules}");
+    assert!(!rules.to_string().contains("\"code\"") && !rules.to_string().contains("\"access\""), "never roll code or access: {rules}");
+
+    // An ask is a card in the chat; Ana's yes decides it as her, once.
+    w.a.code.platform_asked(&json!({ "id": "apr_1", "grant_id": grant, "summary": "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    let v = w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
+    let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap().clone();
+    assert!(card["title"].as_str().unwrap().starts_with("@rev asks to: delete redis rds_1"), "{card}");
+    let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", card["id"].as_str().unwrap());
+    assert_eq!(w.a.req("POST", &answer, Some(json!({ "option": "approve" })), Some(&token)).await.0, StatusCode::FORBIDDEN, "a bot answers nothing");
+    let (s, a) = w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await;
+    assert_eq!((s, a["state"].as_str()), (StatusCode::OK, Some("answered")), "{a}");
+    assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{ana}"))]);
+    assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::CONFLICT, "once");
+
+    // What it makes is a receipt linking the canvas.
+    w.a.code.platform_created(&grant, "redis", "redis", "rds_1", Some("prj_shop"), Some("redis_create_database"), "/v1/redis/databases");
+    let t = w.turn_until("ana", &first, "the receipt", |t| t["actions"].as_array().is_some_and(|l| !l.is_empty())).await;
+    let r = &t["actions"][0];
+    assert_eq!((r["kind"].as_str(), r["text"].as_str(), r["link"].as_str()), (Some("resource.created"), Some("Made redis rds_1 in Shop"), Some("/dashboard/projects/prj_shop?resource=redis:rds_1")), "{t}");
+
+    // Outside text read through the platform: no more reveal, and the roll code token marked too.
+    w.a.code.platform_marked(&grant, true, "postgres_query, data from the user's systems");
+    assert!(!reveals(&p.rules.lock().unwrap()[&grant]), "reveal gone");
+    let refused = mcp_call(&w.a, &token, "delete_bot", json!({ "owner": "acme", "bot": "rev" })).await;
+    assert!(refused.to_string().contains("postgres_query, data from the user's systems"), "{refused}");
+
+    // The grant ends with the turn.
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Made it." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.turn_until("ana", &first, "done", |t| t["state"] == "done").await;
+    assert_eq!(p.retired.lock().unwrap().clone(), vec![grant.clone()]);
+
+    // Her next turn takes over what the earlier one's cards wait on.
+    let (_, second) = w.say("ana", "And a second one", "p2").await;
+    let start = home.nth("bot.start", 2).await;
+    let (_, _, _, _, token2) = started(&start);
+    let (secret2, _) = platform_of(&start).unwrap();
+    assert_eq!(secret2, "rlt_secret2");
+    assert_eq!(p.rebound.lock().unwrap().last().cloned(), Some((vec![grant.clone()], "tok_g2".to_string())));
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "platform": { "enabled": false } })), Some(&token2)).await.0, StatusCode::FORBIDDEN, "its reach is a person's to set");
+    assert_eq!(w.report(&chat, &token2, json!({ "status": "done", "summary": "Made it." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 2, "completed");
+    w.turn_until("ana", &second, "done", |t| t["state"] == "done").await;
+
+    // Off: no platform server, no block.
+    let (s, b) = w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "platform": { "enabled": false } })), A).await;
+    assert_eq!((s, b["platform"]["enabled"].as_bool(), b["platform"]["available"].clone()), (StatusCode::OK, Some(false), json!(["apps", "redis", "secrets", "workspace"])), "{b}");
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "platform": { "products": ["access"] } })), A).await.0, StatusCode::BAD_REQUEST);
+    w.say("ana", "One more", "p3").await;
+    let start = home.nth("bot.start", 3).await;
+    assert!(platform_of(&start).is_none() && !started(&start).2.contains("## roll's platform"), "off");
+}
+
 // ── where things go, and the person's own profile (docs/code/bots.md §4.5, §7.9) ──
 
 /// The `n`th `bot.start` of `@handle` on `home`, whatever its checkout: its prompt and token.
@@ -4345,7 +4727,9 @@ impl World {
     /// Ana's own bot `helper`, on her own machine (connected here).
     async fn helper(&self, url: &str) -> Home {
         let ana = Home::connect(self, url, "ana").await;
-        let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine } });
+        // No repos (since #2961 a bot made without a list has Full access, and a chat with a repo is
+        // that repo's owner's space): its chat has no repo, so its space is Ana's own.
+        let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine }, "access": [] });
         let (s, v) = self.as_person("ana", "POST", "/v1/code/agents/ana/bots", Some(body)).await;
         assert_eq!((s, v["personal"].as_bool()), (StatusCode::CREATED, Some(true)), "{v}");
         ana

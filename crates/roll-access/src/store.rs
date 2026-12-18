@@ -1304,7 +1304,7 @@ pub fn parse_ip_allow(list: &[String]) -> Result<Vec<ipnet::IpNet>> {
         .collect()
 }
 
-fn check_name(name: &str) -> Result<()> {
+pub(crate) fn check_name(name: &str) -> Result<()> {
     match name.trim().chars().count() {
         // Agents read names (`roll://access/me`, approvals): one line of plain text.
         // Invisible characters too: a name reaches consent screens and agents' instructions.
@@ -1378,6 +1378,9 @@ impl Store {
         // (docs/permissions.md, "When a client changes").
         db.add_column("oauth_clients", "facts", "TEXT")?;
         db.add_column("grants", "client_facts", "TEXT")?;
+        // An unattended agent's grant (a bot's routine turn): its asks are parked (docs/permissions.md,
+        // "Parked asks"). Set only in process (`Store::set_parks`), never from a request.
+        db.add_column("grants", "parks", "INTEGER NOT NULL DEFAULT 0")?;
         // An access token a machine client asked to be read-only (`scope=read-only`): its grant's
         // rules narrowed to reading wherever the secret is looked up.
         db.add_column("grant_secrets", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
@@ -2245,6 +2248,20 @@ impl Store {
 
     // ── approvals ──
 
+    /// Whether a grant's asks are parked (docs/permissions.md, "Parked asks"): an unattended
+    /// agent's, which no one is watching when it asks.
+    pub fn parks(&self, grant: &str) -> Result<bool> {
+        Ok(self.db.read(|c| c.query_row("SELECT parks FROM grants WHERE id = ?", [grant], |r| r.get::<_, i64>(0)).optional())?.unwrap_or(0) != 0)
+    }
+
+    /// Mark a grant as an unattended agent's (in process only: roll code's bot turns, for a turn no
+    /// person waits on): its asks wait [`crate::flow::PARKED_WAIT_MS`] for their person, and an
+    /// approved one runs within [`crate::flow::PARKED_RUN_MS`].
+    pub fn set_parks(&self, grant: &str) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE grants SET parks = 1 WHERE id = ?", [grant]).map(|_| ()))?;
+        Ok(())
+    }
+
     pub fn ask(&self, a: Ask<'_>) -> Result<Approval> {
         let id = new_id("apr");
         self.db.write(|c| insert_approval(c, &id, &a, code_sql::now_ms()))?;
@@ -2456,10 +2473,13 @@ impl Store {
             }
             let proved = (!proved.is_empty()).then(|| serde_json::to_string(&proved).unwrap_or_default());
             if enough(&who) {
-                // An approved request may run within the next ten minutes, once.
+                // An approved request may run within the next ten minutes, once; a parked one (an
+                // unattended agent's) within the hour its carry-on needs to start.
+                let parks: i64 = c.query_row("SELECT parks FROM grants WHERE id = ?", [&grant_id], |r| r.get(0)).optional()?.unwrap_or(0);
+                let ttl = if parks != 0 { crate::flow::PARKED_RUN_MS } else { APPROVAL_TTL_MS };
                 c.execute(
                     "UPDATE approvals SET state = 'approved', decided_at = ?, decided_by = ?, approved_by = ?, fresh_factors = ?, expires_at = ?, decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals) WHERE id = ?",
-                    params![now, by, list, proved, now + APPROVAL_TTL_MS, id],
+                    params![now, by, list, proved, now + ttl, id],
                 )?;
                 if let Some((rule, for_ms, gated)) = grants {
                     let temp: Option<Option<String>> = c.query_row("SELECT temp_rules FROM grants WHERE id = ? AND revoked_at IS NULL", [&grant_id], |r| r.get(0)).optional()?;

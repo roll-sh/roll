@@ -503,6 +503,22 @@ fn boolean(desc: &str) -> Value {
     json!({ "type": "boolean", "description": desc })
 }
 
+/// A routine's `only_if` (docs/code/bots.md §5.12).
+fn routine_only_if() -> Value {
+    json!({ "oneOf": [
+        { "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] },
+        { "type": "object", "properties": { "kind": { "type": "string", "enum": ["service_failing"] }, "service": { "type": "string" }, "environment": { "type": "string" } }, "required": ["kind", "service", "environment"], "additionalProperties": false }
+    ] })
+}
+
+/// A routine's standing approvals (docs/code/bots.md §5.12).
+fn routine_standing() -> Value {
+    json!({ "type": "array", "maxItems": 5, "description": "Its maker's yes in advance: a service's deploy to an environment that isn't production or protected; replaces the list", "items": {
+        "type": "object", "properties": { "action": { "type": "string", "enum": ["deploy"] }, "service": { "type": "string" }, "environment": { "type": "string" } },
+        "required": ["action", "service", "environment"], "additionalProperties": false
+    } })
+}
+
 fn tool(name: &str, title: &str, description: &str, props: Value, required: &[&str], read_only: bool) -> Value {
     json!({
         "name": name,
@@ -544,7 +560,19 @@ fn files_schema() -> Value {
 /// agent's turns and automations) or a branch's remote (publishing an agent's work).
 /// Tools whose effect can't be undone: clients ask a person first.
 const DESTRUCTIVE: [&str; 7] = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot", "stop_agent_sandbox", "update_agent_sandbox", "delete_agent_sandbox"];
-const OPEN_WORLD: [&str; 9] = ["request_ai_review", "create_agent_thread", "send_agent_message", "respond_agent_request", "claim_agent_work", "run_agent_automation", "retry_agent_automation_run", "enable_agent_automation", "publish_agent_thread"];
+const OPEN_WORLD: [&str; 11] = [
+    "request_ai_review",
+    "create_agent_thread",
+    "send_agent_message",
+    "respond_agent_request",
+    "claim_agent_work",
+    "run_agent_automation",
+    "retry_agent_automation_run",
+    "enable_agent_automation",
+    "publish_agent_thread",
+    "list_github_repos",
+    "import_github_repo",
+];
 
 /// The routes each tool calls, as `(tool, method, route)` in the router's pattern: a lookup it
 /// makes on the way (a repo's default branch, `owner/repo#N`, a machine's or automation's name) is
@@ -609,6 +637,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("make_routine", "POST", "/v1/code/agents/{owner}/bots/{handle}/schedules"),
     ("change_routine", "PATCH", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
     ("remove_routine", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
+    ("list_github_repos", "GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos"),
+    ("import_github_repo", "POST", "/v1/code/agents/{owner}/bots/{handle}/github/import"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -1184,6 +1214,30 @@ fn every_tool() -> Vec<Value> {
             &["owner", "bot"],
             false,
         ),
+        tool(
+            "list_github_repos",
+            "List your person's GitHub repositories",
+            "A bot's turn: the GitHub repositories the turn's person can reach through their own sign-in to roll's GitHub app (each with installation_id, can_import and connected_repo), newest push first. Their sign-in is used for this call only and never given to you. status \"connect_github\" means they haven't connected GitHub (or it expired): a card asks them in your chat, and you're woken once they have; say so in your report.",
+            json!({ "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"), "query": s("Only repositories whose owner/name contains this") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "import_github_repo",
+            "Import a GitHub repository",
+            "A bot's turn: ask your person to import one of their GitHub repositories into a roll code owner they manage, with their own GitHub sign-in, and give you access to it. Their card does both on one yes (status \"awaiting_approval\"); then you're woken in the new repo. status \"connect_github\" or \"install_app\": a card asks them to connect GitHub or install roll's app there first. \"already_imported\": it's in roll already (ask for access with set_bot_access).",
+            json!({
+                "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"),
+                "repo": s("The GitHub repository, \"owner/name\""),
+                "installation_id": int("Its installation_id, from list_github_repos"),
+                "into": s("The roll code owner to import into (default: yours)"),
+                "name": s("Its name in roll (default: its name on GitHub)"),
+                "level": json!({ "type": "string", "enum": ["write", "read"], "description": "Your access to it (default write; at most your person's)" }),
+                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "Default: as on GitHub" }),
+            }),
+            &["owner", "bot", "repo", "installation_id"],
+            false,
+        ),
         tool("get_bot_access", "Get a bot's repository access", "The repositories and levels granted to this bot. A calling bot sees the intersection with its own current rights and those of the person who asked.", json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }), &["owner", "bot"], true),
         tool(
             "set_bot_access",
@@ -1228,11 +1282,12 @@ fn every_tool() -> Vec<Value> {
         tool(
             "make_routine",
             "Make a routine",
-            "Have a bot ask itself something on a schedule, unattended, within its maker's rights. Its admins make one; a bot's turn makes one for the person waiting on it when they manage the owner's bots (at most 5 of theirs on one bot, 20 in all; never more often than every 15 minutes). cron repeats (with timezone); at (Unix seconds) runs once then turns itself off. only_if skips a firing without asking the model: default_branch_moved (since its last run) or open_changes (in the bot's repo).",
+            "Have a bot ask itself something on a schedule, unattended, within its maker's rights. Its admins make one; a bot's turn makes one for the person waiting on it when they manage the owner's bots (at most 5 of theirs on one bot, 20 in all; never more often than every 15 minutes). cron repeats (with timezone); at (Unix seconds) runs once then turns itself off. only_if skips a firing without asking the model: default_branch_moved (since its last run), open_changes (in its repo), or {kind: service_failing, service, environment} (that roll apps environment has a crash loop or a failed deploy, read as its maker). repo pins the repo its turns check out. standing is its maker's yes given in advance, only to a service's deploy to an environment that isn't production or protected (each a receipt they can undo; never added after reading outside text).",
             json!({
                 "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "message": s("What it asks (markdown)"),
                 "cron": s("When it repeats (five fields)"), "timezone": s("IANA timezone for cron (default UTC)"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
-                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }),
+                "only_if": routine_only_if(), "repo": s("The repo its turns check out (owner/name); the bot must reach it for the routine's maker. null clears it"),
+                "standing": routine_standing(),
             }),
             &["owner", "bot", "message"],
             false,
@@ -1240,11 +1295,12 @@ fn every_tool() -> Vec<Value> {
         tool(
             "change_routine",
             "Change a routine",
-            "Change a bot's routine (message, cron, timezone, at, only_if, enabled). A bot's turn changes only its person's own routines; a receipt they can undo.",
+            "Change a bot's routine (message, cron, timezone, at, only_if, repo, standing, enabled; standing replaces the list). A bot's turn changes only its person's own routines; a receipt they can undo.",
             json!({
                 "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "id": s("The routine's id"), "message": s("What it asks"),
                 "cron": s("When it repeats"), "timezone": s("IANA timezone"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
-                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }), "enabled": json!({ "type": "boolean" }),
+                "only_if": routine_only_if(), "repo": s("The repo its turns check out (owner/name); the bot must reach it for the routine's maker. null clears it"),
+                "standing": routine_standing(), "enabled": json!({ "type": "boolean" }),
             }),
             &["owner", "bot", "id"],
             false,
@@ -2469,6 +2525,16 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 "resume_bot" => c.post(&format!("{base}/resume"), json!({})).await,
                 "list_routines" => c.get(&format!("{base}/schedules")).await,
                 _ => c.post(&format!("{base}/schedules"), body).await,
+            })
+        }
+        "list_github_repos" | "import_github_repo" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            let base = format!("/v1/code/agents/{}/bots/{}/github", seg(owner), seg(bot));
+            pass(if name == "list_github_repos" {
+                c.get(&format!("{base}/repos{}", query(&[("q", opt(args, "query"))]))).await
+            } else {
+                c.post(&format!("{base}/import"), body_of(args, &["owner", "bot"])).await
             })
         }
         "change_routine" | "remove_routine" => {

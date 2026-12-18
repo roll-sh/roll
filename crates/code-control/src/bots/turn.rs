@@ -113,6 +113,7 @@ pub(crate) fn step_info(kind: &str, title: &str, description: &str, output: &[&s
 // ── the turn's records ──
 
 /// A turn's row, as the steps read it.
+#[derive(Clone)]
 pub(crate) struct TurnRow {
     pub id: String,
     pub session: String,
@@ -635,6 +636,8 @@ impl Code {
     /// requests, and the bot's record with their `chat` summary. The owner's stream gets the
     /// bot's record without `chat` (each reader's own; absent means keep yours).
     pub(crate) fn push_bot_session(&self, session: &str) {
+        // Marks handed to running turns' tokens reach their grants on roll's platform (§5.14).
+        super::platform::flush_marks(self);
         let Ok(Some((owner, v))) = super::api::session_value(self, session) else { return };
         let bot = v["bot"].as_str().and_then(|b| bot_by_id(self.db.sql(), b).ok().flatten());
         let person = (v["subject"]["kind"] == "chat").then(|| self.db.sql().query_row("SELECT subject_id FROM bot_sessions WHERE id = ?", [session], |r| r.get::<_, String>(0)).ok()).flatten();
@@ -667,6 +670,13 @@ impl Code {
     /// closed after [`FAILS_CLOSE`] failures in a row. Nothing when it has ended already.
     pub(crate) fn end_turn(&self, turn: &str, end: End) -> Result<()> {
         let Some((t, s, bot)) = load(self, turn)? else { return Ok(()) };
+        // An unattended turn that leaves an ask open parks on it (§5.12, "Parked asks"): its yes
+        // carries the turn on, so it ends waiting, not failed.
+        let parked = super::unattended::parks(self, &t.id, t.attended, &t.principal, end.state)?;
+        let end = match &parked {
+            Some((_, text)) => End { state: "done", reason: Some(super::unattended::PARKED.into()), tracking: text.clone(), reason_text: Some(text.clone()), answer: end.answer, carry_on: None },
+            None => end,
+        };
         // A stopped turn says what it kept, as a report's `changed` (§5.9), unless it reported.
         let stopped = (end.state == "stopped").then(|| json!({ "status": "failed", "summary": end.tracking, "changed": kept_changed(self, &s, &bot.id), "left": [] }).to_string());
         // The agents it started outlive it in its record (§5.13), as private as the turn.
@@ -692,6 +702,9 @@ impl Code {
             }
             // The provider's own questions end with its run.
             kept.extend(super::requests::withdraw_thread(c, &mut promised, &t.id)?);
+            if let Some((card, _)) = &parked {
+                super::unattended::park_on(c, &t.id, &s.id, card)?;
+            }
             // Asked from chat: the report goes back to the thread.
             crate::chatops::bots::queue_report(c, &t.id)?;
             c.execute("UPDATE owner_tokens SET expires_at = ? WHERE turn_id = ? AND (expires_at IS NULL OR expires_at > ?)", params![at + TURN_TOKEN_GRACE_S, t.id, at + TURN_TOKEN_GRACE_S])?;
@@ -730,8 +743,8 @@ impl Code {
             if let Some(l) = &end.carry_on {
                 let next = new_id("btn");
                 let n = c.execute(
-                    "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at, chat_thread) \
-                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, ?, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ?, chat_thread \
+                    "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at, chat_thread, routine) \
+                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, ?, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ?, chat_thread, routine \
                      FROM bot_turns WHERE id = ? AND EXISTS (SELECT 1 FROM bot_sessions WHERE id = ? AND open = 1) ON CONFLICT (key) DO NOTHING",
                     params![next, s.id, s.id, format!("carry_on:{}", t.id), CARRY_ON_ORIGIN, CARRY_ON, l.reason, l.waiting, l.resume_at, at, t.id, s.id],
                 )?;
@@ -752,11 +765,15 @@ impl Code {
             )?;
             Ok(Some((kept, promised, moved)))
         })?;
+        // Its grant on roll's platform ends with it (§5.14).
+        super::platform::end(self, &t.id);
         if let Some((kept, mut promised, moved)) = done {
             emit_comments(self, &mut promised, kept);
             super::exchanges::after(self, moved);
             // A chat report, sent at once rather than at the worker's next pass.
             crate::chatops::bots::send_reports(self, &t.id);
+            // A routine's run ended (done, failed, or waiting on someone): its routine says so live.
+            self.push_routine_of(&t.id);
             self.wake_automations(&bot.owner_id);
             self.push_bot_session(&s.id);
             // A plan's session ended: one waiting for it may start (§6.6, 8).
@@ -1050,10 +1067,34 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         code.hold_until(&t, &s, &reason, &text, Some(resume_at)).map_err(retry)?;
         return Ok(StepOutcome::Wait { after: Duration::from_secs((resume_at - now()).clamp(0, 3600) as u64 + 1) });
     }
-    // A chat works in the bot's best repo within its asker's rights now, or in none (§2.1).
+    // A chat works in the bot's best repo within its asker's rights now, or in none (§2.1); a
+    // routine's turn in its routine's repo, when it names one (§5.12).
     let chat = s.subject_kind == "chat";
     if chat {
-        let r = super::sessions::chat_repo(code, &bot, &t.principal).map_err(retry)?.map(|r| r.id);
+        // A turn roll queued for one repo (an import's next turn, §4.6) works there while the bot
+        // reaches it; else the best one.
+        let wanted: Option<String> = code.db.sql().query_row("SELECT repo_id FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().map_err(retry)?.flatten();
+        let reaches = |id: &str| {
+            let repo = code.db.repo_by_id(id).ok().flatten();
+            repo.is_some_and(|r| code.bot_caller_with(bot.clone(), None, Some(t.principal.clone())).is_ok_and(|b| b.permission_on(&r).is_some()))
+        };
+        let r = match wanted.filter(|w| reaches(w)) {
+            Some(w) => Some(w),
+            None => {
+                let routine_repo: Option<String> = code
+                    .db
+                    .sql()
+                    .query_row("SELECT s.repo_id FROM bot_turns t JOIN bot_schedules s ON s.id = t.routine WHERE t.id = ?", [t.id.as_str()], |r| r.get(0))
+                    .optional()
+                    .map_err(retry)?
+                    .flatten();
+                match code.routine_repo(&bot, &(routine_repo, t.principal.clone())) {
+                    Ok(r) => r.map(|r| r.id),
+                    Err(Error::Forbidden(why) | Error::NotFound(why)) => return refused(code, &t, "no_access", why),
+                    Err(e) => return Err(retry(e)),
+                }
+            }
+        };
         if s.repo_id != r {
             code.db.sql().execute("UPDATE bot_sessions SET repo_id = ? WHERE id = ?", params![r, s.id]).map_err(retry)?;
             s.repo_id = r;
@@ -1231,8 +1272,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
     // setting, read now. A turn with no checkout starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
+    // roll's platform for the turn (docs/code/bots.md §5.14), decided before its prompt says so.
+    let platform = super::platform::plan(code, &bot, &t.principal, rights.planning_only(), repo.as_ref()).map_err(retry)?;
     let ask = super::prompt::Ask {
         agents,
+        platform: platform.as_ref(),
         rights: &rights,
         bot: &bot,
         chat_with: chat_with.as_deref(),
@@ -1270,7 +1314,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // `untrusted` when the turn is, `private` for teammates' replies (transcripts, as
     // `teammate_replies` answers them), what the requests that started it handed it, and the
     // marks of the turns it goes on from. A summoned bot that reads a private repo is held then.
-    let token = code.mint_turn_token(&t.id, now() + TURN_MAX.as_secs() as i64 + TURN_TOKEN_GRACE_S).map_err(retry)?;
+    let token_until = now() + TURN_MAX.as_secs() as i64 + TURN_TOKEN_GRACE_S;
+    let token = code.mint_turn_token(&t.id, token_until).map_err(retry)?;
     let untrusted = match held {
         Some(what) => Some(format!("the turn's prompt: {what}")),
         None => {
@@ -1280,6 +1325,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     let replies = (t.origin == super::exchanges::REPLIES_ORIGIN).then_some("the turn's prompt: teammates' replies");
     crate::mcp_flow::start_turn(code, &token, &t.id, &s.id, untrusted.as_deref(), replies, inherits).map_err(retry)?;
+    // Its grant on roll's platform, with the token's marks (§5.14). Never a child's (§5.13).
+    let more_mcp: Vec<BotMcp> = match &platform {
+        Some(p) => super::platform::start(code, p, &bot, &t, &token, token_until).await.into_iter().collect(),
+        None => Vec::new(),
+    };
     let base = continuing.as_deref().map_or(0, |th| runs_of(code, &m.id, th).iter().map(|r| r.ordinal).max().unwrap_or(0));
     let title = match crate::bots::api::subject_of(code, &s.subject_kind, &s.subject_id).ok().flatten() {
         Some((r, v)) => format!("@{} on {}#{}", bot.handle, r.full_name(), v["number"]),
@@ -1298,6 +1348,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         thread: continuing.map(ThreadId),
         branch: branch.clone(),
         mcp: BotMcp { name: "roll".into(), url: format!("{api}/v1/code/mcp"), headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]) },
+        more_mcp,
         isolated: true,
         pool,
         gateway: gateway.map(Box::new),

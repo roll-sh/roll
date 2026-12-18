@@ -245,6 +245,48 @@ pub trait GrantReach: Send + Sync {
     fn reads(&self, ext: &axum::http::Extensions, repo: &str) -> bool;
 }
 
+/// A flow guard mark: when it was set (unix ms) and by what; `None`: not live.
+pub type Marked = Option<(i64, String)>;
+
+/// roll's platform for a bot's turn (docs/code/bots.md §5.14): roll-access's grants, the
+/// deployment's products and the workspace, as rolld plugs them in ([`crate::Code::set_platform`]).
+/// Without it, a bot's turn has roll code's MCP server alone.
+#[async_trait]
+pub trait Platform: Send + Sync {
+    /// The products a bot's grant may name that this deployment serves (`roll_auth::scope`'s
+    /// names), sorted.
+    fn products(&self) -> Vec<String>;
+    /// The roll account (`usr_…`) of a person's roll code owner (`own_…`); `None`: none.
+    fn account_of(&self, owner_id: &str) -> Option<String>;
+    /// The roll code owner (`own_…`) of a roll account (`usr_…`); `None`: none.
+    fn owner_of(&self, account: &str) -> Option<String>;
+    /// A turn's grant (roll-access's `Access::mint_turn`): `rules` (a scope's JSON) until
+    /// `until` (unix ms), the person's own (`user`; `None`: the operator's), for `bot`. Its id and
+    /// secret. `attended`: someone waits on the turn (an unattended one's asks can wait longer).
+    async fn mint(&self, name: &str, rules: &serde_json::Value, until: i64, user: Option<&str>, bot: &str, attended: bool) -> Result<(String, String), String>;
+    /// The turn ended: its secret goes, and the grant with it unless a person's approval of it waits.
+    fn retire(&self, grant: &str);
+    /// A later turn's grant takes over earlier turns' approvals still waiting or just approved.
+    fn rebind(&self, from: &[String], to: &str) -> Result<usize, String>;
+    /// Its rules now (a scope's JSON): a turn that read outside text loses `reveal`.
+    fn set_rules(&self, grant: &str, rules: &serde_json::Value) -> Result<(), String>;
+    /// The flow guard's marks on the grant: `untrusted` and `private`, each by what.
+    fn mark(&self, grant: &str, untrusted: Option<&str>, private: Option<&str>);
+    /// Its live marks (`untrusted`, `private`).
+    fn marks(&self, grant: &str) -> (Marked, Marked);
+    /// Decide approval `id` as the person `by` (`usr_…`, or `operator`). The approval as roll-access
+    /// answers it, or (status, code, message).
+    fn decide(&self, id: &str, approve: bool, by: &str) -> Result<serde_json::Value, (u16, String, String)>;
+    /// An approval as it is now.
+    fn approval(&self, id: &str) -> Option<serde_json::Value>;
+    /// The workspace project a turn's new resources go in when the bot names none (the
+    /// `X-Roll-Project` of its platform MCP server): its repo's project (`repo`: id and full name),
+    /// for `person` (`usr_…`). `None`: none.
+    fn home_project(&self, repo: Option<(&str, &str)>, person: Option<&str>) -> Option<String>;
+    /// A workspace project's name, for a receipt and the prompt.
+    fn project_name(&self, id: &str) -> Option<String>;
+}
+
 /// The deployment's MCP policy (docs/permissions.md, "MCP policy"; docs/mcp.md, "Flow guard") as
 /// roll-access's policy and permission catalogue decide it, for roll code's own MCP server
 /// (`crate::mcp_flow`, `crate::mcp_policy`): rolld plugs it in ([`crate::Code::set_flow_policy`]),
@@ -341,6 +383,21 @@ pub struct PushScan {
     pub principal: String,
     pub pusher: Option<String>,
     pub r#ref: String,
+}
+
+/// roll apps and roll-access as a bot's routine reads them (docs/code/bots.md §5.12, "Unattended to
+/// the end"), always as the routine's maker, now. Without one plugged in ([`crate::Code::set_apps_reach`]),
+/// roll asks through rolld's gate as that person ([`crate::Code::as_person`]); tests plug in a fake.
+#[async_trait]
+pub trait AppsReach: Send + Sync {
+    /// `GET /v1/apps/services/{service}/environments/{env}` as `person` (`own_…`): the
+    /// `Environment`, or why they can't read it.
+    async fn environment(&self, person: &str, service: &str, env: &str) -> std::result::Result<serde_json::Value, String>;
+    /// `GET /v1/apps/services/{service}` as `person`: the `Service`, or why they can't read it.
+    async fn service(&self, person: &str, service: &str) -> std::result::Result<serde_json::Value, String>;
+    /// How roll-access decides `rules` for a request of `person`'s (`POST /v1/access/check` with
+    /// those rules, held within their session): `allow`, `ask` or `deny`.
+    async fn check(&self, person: &str, rules: &serde_json::Value, method: &str, path: &str) -> std::result::Result<String, String>;
 }
 
 /// roll previews' way in for a check that runs on its change's preview (`preview = true` in

@@ -260,6 +260,12 @@ pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: N
     HANDED.scope(marks, next.run(req)).await
 }
 
+/// What this write request's token read from outside in the last hour ([`handing`]), when it did:
+/// a routine's standing approvals are never added on its word (docs/code/bots.md §5.12).
+pub(crate) fn handed_untrusted() -> Option<String> {
+    HANDED.try_with(|m| m.clone().live(crate::db::now_ms()).untrusted.map(|(_, what)| what)).ok().flatten()
+}
+
 /// Hand this request's token's live marks ([`handing`]) to `id`, a bot's turn or routine the
 /// request starts or messages (docs/mcp.md, "Flow guard"): kept for the token the turn gets, and
 /// added at once to a token the turn already has (a running turn a message steers). Called in the
@@ -292,7 +298,58 @@ fn give(c: &Conn<'_>, id: &str, m: &Marks) -> code_sql::Result<()> {
     for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [id], |r| r.get::<_, String>(0))? {
         m.add_to(c, Table::Token, &hash)?;
     }
-    Ok(())
+    // A running turn's grant on roll's platform gets them too, once this write is in.
+    crate::bots::platform::handed(c, id)
+}
+
+/// A token's live marks: each one's time and what set it (`untrusted`, `private`).
+pub(crate) type Pair = Option<(i64, String)>;
+
+/// A turn token's live marks, by the token.
+pub(crate) fn token_marks(code: &Code, token: &str) -> (Pair, Pair) {
+    marks_of_hash(code, &crate::hash_token(token))
+}
+
+/// A token's live marks, by its hash.
+pub(crate) fn marks_of_hash(code: &Code, hash: &str) -> (Pair, Pair) {
+    let m = code.db.sql().read(|c| Marks::read(c, Table::Token, hash)).unwrap_or_default().live(crate::db::now_ms());
+    (m.untrusted, m.private)
+}
+
+/// Set marks on a turn's roll code tokens (its grant on roll's platform was marked: one set of marks
+/// across both credentials, docs/code/bots.md §5.14).
+pub(crate) fn mark_turn(code: &Code, turn: &str, untrusted: Option<&str>, private: Option<&str>) {
+    let now = crate::db::now_ms();
+    let m = Marks { untrusted: untrusted.map(|w| (now, w.to_string())), private: private.map(|w| (now, w.to_string())) };
+    let r = code.db.sql().write(|c| {
+        for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [turn], |r| r.get::<_, String>(0))? {
+            m.add_to(c, Table::Token, &hash)?;
+        }
+        Ok::<_, crate::Error>(())
+    });
+    if let Err(e) = r {
+        tracing::warn!(error = %e, turn, "marking a turn's token from its platform grant");
+    }
+}
+
+/// The live marks of the platform grant of the turn `token_hash` is a token of, when it has one:
+/// what the turn's platform calls read counts for its roll code calls too.
+fn grant_marks(code: &Code, token_hash: &str) -> Marks {
+    let Some(p) = code.platform.get() else { return Marks::default() };
+    let grant: Option<String> = code
+        .db
+        .sql()
+        .query_row(
+            "SELECT g.grant_id FROM owner_tokens o JOIN bot_platform_grants g ON g.turn_id = o.turn_id WHERE o.hash = ? AND g.retired_at IS NULL",
+            [token_hash],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(grant) = grant else { return Marks::default() };
+    let (untrusted, private) = p.marks(&grant);
+    Marks { untrusted, private }
 }
 
 /// The marks a routine, automation or turn keeps for good (`mcp_flow_kept`): what set each.
@@ -625,7 +682,9 @@ impl<'a> Guard<'a> {
     /// The guard of a call of `tool` with `bearer` (one read of its marks).
     pub(crate) fn start(code: &'a Code, bearer: &'a str, tool: &'a str, definition: Option<&Value>) -> crate::Result<Guard<'a>> {
         let token = crate::hash_token(bearer);
-        let marks = code.db.sql().read(|c| Marks::read(c, Table::Token, &token))?;
+        let mut marks = code.db.sql().read(|c| Marks::read(c, Table::Token, &token))?;
+        // A bot's turn: what its platform calls read too.
+        marks.merge(&grant_marks(code, &token));
         let a = definition.map(|d| &d["annotations"]);
         let egress = a.is_some_and(|a| a["openWorldHint"] == true && a["readOnlyHint"] != true);
         let read_only = a.is_some_and(|a| a["readOnlyHint"] == true);
@@ -736,6 +795,12 @@ impl<'a> Guard<'a> {
                  ON CONFLICT (token_hash) DO UPDATE SET private_at = excluded.private_at, private_what = excluded.private_what",
                 params![self.token, now, self.tool],
             )?;
+        }
+        // A bot's turn: its grant on roll's platform is marked the same (docs/code/bots.md §5.14).
+        let turn: Option<String> = sql.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?;
+        if let Some(turn) = turn {
+            let what = if TRANSCRIPTS.contains(&self.tool) { format!("{}, data from the user's systems", self.tool) } else { format!("{}, text by someone outside", self.tool) };
+            crate::bots::platform::token_marked(self.code, &turn, untrusted.then_some(what.as_str()), private.then_some(self.tool));
         }
         Ok(true)
     }

@@ -467,6 +467,11 @@ fn commands() -> Vec<Command> {
                 url: "https://roll.sh/v1/code/mcp".into(),
                 headers: std::collections::BTreeMap::from([("Authorization".into(), "Bearer rlo_example".into())]),
             },
+            more_mcp: vec![BotMcp {
+                name: "platform".into(),
+                url: "https://roll.sh/v1/mcp".into(),
+                headers: std::collections::BTreeMap::from([("Authorization".into(), "Bearer rlt_example".into()), ("X-Roll-Project".into(), "prj_shop".into())]),
+            }],
             isolated: true,
             pool: Some(BotPool { base_url: "http://10.0.0.5:8317".into(), client: "mch_home".into(), sealed: sealed() }),
             gateway: None,
@@ -484,6 +489,7 @@ fn commands() -> Vec<Command> {
             thread: None,
             branch: String::new(),
             mcp: BotMcp { name: "roll".into(), url: "https://roll.sh/v1/code/mcp".into(), headers: std::collections::BTreeMap::new() },
+            more_mcp: Vec::new(),
             isolated: true,
             pool: None,
             gateway: Some(Box::new(BotGateway { base_url: "http://127.0.0.1:41234".into(), client: "gwc_rev".into(), sealed: Some(sealed()) })),
@@ -1579,6 +1585,7 @@ fn stream() -> Vec<StreamEvent> {
         StreamEvent::BotSession { session: Box::new(serde_json::json!({ "id": "bss_1", "bot": "bot_1", "handle": "rev", "live": { "step": { "id": "nod_1", "kind": "test", "arg": "cargo test", "count": null, "result": null, "status": "running", "started_at": 1_700_000_000, "ended_at": null, "output": null, "lines": null }, "plan": [] } })) },
         StreamEvent::Bot { bot: Box::new(serde_json::json!({ "id": "bot_1", "owner": "acme", "handle": "rev", "state": "active", "busy": 1, "display": "blocked", "waiting": { "reason": "plan_paced", "resume_at": 1_700_000_600 } })) },
         StreamEvent::BotRequest { item: Box::new(serde_json::json!({ "owner": "acme", "bot": { "id": "bot_1", "handle": "rev" }, "request": { "id": "brq_1", "session": "bss_1", "kind": "question", "state": "open" }, "subject": { "kind": "chat", "id": "bss_1" } })) },
+        StreamEvent::BotRoutine { routine: Box::new(serde_json::json!({ "id": "bsc_1", "bot": "bot_1", "note": "Skipped: web's staging is healthy.", "updated_at": 1_700_000_000 })) },
         StreamEvent::Profile { profile: Box::new(serde_json::json!({ "preferences": [{ "id": "ppf_1", "kind": "preference", "text": "I prefer pnpm", "source": { "kind": "person" }, "created_at": 1_700_000_000, "updated_at": 1_700_000_000 }], "notes": [], "other_bots": true })) },
     ]
 }
@@ -1586,7 +1593,7 @@ fn stream() -> Vec<StreamEvent> {
 fn covered_stream(e: &StreamEvent) {
     match e {
         StreamEvent::Entity(_) | StreamEvent::Machine { .. } | StreamEvent::MachineRemoved { .. } | StreamEvent::Delta { .. } | StreamEvent::Canvas { .. } | StreamEvent::Settings { .. } => {}
-        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } | StreamEvent::Profile { .. } => {}
+        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } | StreamEvent::BotRoutine { .. } | StreamEvent::Profile { .. } => {}
     }
 }
 

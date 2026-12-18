@@ -1359,7 +1359,12 @@ Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        waiting: {reason, text, resume_at: number | null /* s; the dashboard words it */} | null /* its oldest held turn's */,
        chat?: ChatSummary | null /* the caller's own chat with it: null before they wrote to it (and for a caller who
                                    can't chat: an org's token); absent in a `bot` event that isn't the caller's own */,
-       reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */}
+       reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */,
+       platform: BotPlatform}
+BotPlatform = {enabled, products: string[] | null /* null: every one in available */, projects: string[] | null /* prj_…, at most 20;
+                 null: every project its person reaches (and new ones) */, available: string[] /* what this deployment runs that a bot
+                 may reach */, reaches: string[] /* what its turns reach now: empty when off or no platform here */}
+               /* a bot's reach into roll's platform (bots.md §5.14): its turns' `platform` MCP server, a grant within the turn's person */
 ChatSummary = {id /* bss_…: the chat */, active: boolean /* has an unfinished turn, even while waiting */,
                display: DisplayState, updated_at, as_of /* as Bot.as_of */,
                last: {text /* the first line, plain, ≤ 200 characters */, at, from: "bot" | "me" | "roll" | "asked" | "answered",
@@ -1374,12 +1379,16 @@ ChatSummary = {id /* bss_…: the chat */, active: boolean /* has an unfinished 
 BotCreate = {handle, display_name? /* left out or empty: the handle in words, capitalised ("doc-writer" → "Doc writer") */, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
              endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access?: BotAccessInput, budget?,
              reports_to?: string | null /* a lead of the owner; a lead's turn making a bot: that lead unless said */}
-BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
+BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?,
+            platform?: {enabled?, products?: string[] | null, projects?: string[] | null}
+            /* platform: an admin's or the person's (a bot's turn: 403 not_yours_to_change); 400 bad_product outside its list (never
+               access, agents, code, mcp or packages) */
             /* reports_to: 400 when it names no lead of the owner, 400 `cycle` when that lead reports (through its leads) to this
                bot, 400 `too_deep` past 8 leads up; a bot that stops leading, or is deleted, leaves its team with none */
 BotAction = {id /* bac_… */, kind: "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created"
-             | "routine.updated" | "routine.removed", target /* bot_… or bsc_… */, text /* roll's one line: "Made @ivy" */, at,
-             undone_at: number | null, undoable}
+             | "routine.updated" | "routine.removed" | "resource.created", target /* bot_…, bsc_…, or <product>:<id> for what it made on
+             roll's platform */, text /* roll's one line: "Made @ivy" */, at, undone_at: number | null, undoable,
+             link: string | null /* resource.created: its card on its project's canvas */}
 Exchange  = {id /* bex_… */, bot /* the receiver's handle */, owner, from /* the sender's handle */, mode: "ask" | "work" | "tell", message,
              state: "sent" | "running" | "answered" | "stopped" | "stalled" | "failed", reply: string | null /* the receiving turn's report's
              first lines, at most 4,000 characters; roll's words for a stall or a failure */, turn: string | null /* the receiving turn */,
@@ -1414,6 +1423,29 @@ POST   /v1/code/agents/{owner}/bots/{handle}/estop {on} → Bot   on: a member (
 GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member. An admin sees the configured selection. Other readers see only the intersection with their rights.
        ?view=settings → BotAccessSettings                                            Same permissions. Includes the mode even when no repos are available.
 PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccessInput → BotAccess[]      admin. 403 `beyond_your_rights`. A bot's turn can propose a list only → 202 {approval}
+GET    /v1/code/agents/{owner}/bots/{handle}/github/repos?q= → {status: "ok", installations, repos, install_url, truncated}
+       | {status: "pick_in_chat", request: BotRequest} | {status: "ask_in_chat", reason: "not_in_chat" | "untrusted" | "not_reachable"}
+       | {status: "connect_github", reason: "not_connected" | "expired", request: BotRequest}
+       the bot's own turn only (docs/code/bots.md §4.6), read with the turn's person's own GitHub authorization on this call.
+       The whole list (`GET /v1/code/github/me/repos`' answer, only rows they can push to, a row's `connected_repo` only when
+       they read it) only in their own attended chat with their own bot, from a turn holding nothing untrusted; an org's bot
+       there gets a picker card (`pick_in_chat`). Anywhere else `q` must be one exact `owner/name` they can push to (that row
+       only), else `ask_in_chat`. No sign-in, or one GitHub refused with its refresh: a `github` card for them in the turn's
+       session (the same card when asked again in the turn), never an error. 403 `not_a_bot` (any other caller), `not_yours` (another bot's), `not_a_turn`, `github_off` (the bot's
+       `github_signin` is off), `no_person` (the operator's turn), `not_your_signin` (a personal bot for anyone but its
+       person); 404 without people's GitHub authorization on this server
+POST   /v1/code/agents/{owner}/bots/{handle}/github/import {repo: "owner/name", installation_id, into?, name?, level?: "write" | "read", visibility?: "private"}
+       → 202 {status: "awaiting_approval", request: BotRequest} | 202 {status: "connect_github" | "install_app", reason, request}
+       | 200 {status: "already_imported", repo: string | null}
+       the same callers. Checks the person's sign-in first (push access, through an installation they reach; nothing, not
+       even `already_imported`, is answered before it), that they manage `into` (default: the turn's space,
+       docs/code/bots.md §4.5; an org's bot only its own org, 403 `outside_its_org`), then opens one card showing the
+       visibility it gets (private when asked, else as on GitHub; `"public"` is 400 `bad_visibility`): into the turn's own
+       space an `approval` card ("Import acme/app as ada/app (private) and give @scribe write"); anywhere else, with no place
+       yet, or from a turn holding outside text, the placement card (`place`, options `space:<owner>`). Nothing is imported
+       before the person's yes, and everything is checked again at it. 403 `beyond_your_rights`, `not_your_space`,
+       `personal_bots_off`, `personal_work_off` (§4.5), `no_push` (they only read it on GitHub);
+       409 `name_taken`; 400 a bad `repo`, `level` or `visibility`, no `installation_id`
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions → Instructions              member
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions/{rev} → InstructionsRevision member; 404 no such revision
 PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → Instructions
@@ -1684,6 +1716,10 @@ BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, aut
 BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" | "approval" | "credential" | "blocked" | …, for_user: string | null,
                thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
                sandbox: "create" | "start" | "stop" | "update" | "delete" | null /* sandbox approval below */,
+               platform: {approval /* apr_… */, tool, product, action, resource, name /* a make's */, project /* a make's, by name */,
+                         environment, outside?: boolean /* the turn read outside text first (the flow guard's ask); not sent
+                         yet, #2975's card data is to carry it */} | null /* a call on roll's platform that asked its
+                         person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
                         lead: boolean | null /* can_lead: true to lead goals, false to stop; null otherwise */} | null
@@ -1726,6 +1762,12 @@ POST /v1/code/agents/{owner}/bots/requests/{id}/answer {option?, text?} → BotR
      `answered` once the daemon took it. 503 `home_offline` (nothing sent, it stays open), 503 `not_sent` (the home
      didn't answer in time: the same answer again is the same command, run once), 400 `bad_option` (an approval needs one
      of its options), 409 `answered` (it was answered on the thread already), 409 `home_gone`.
+     A card about a person's GitHub sign-in (`github` set; docs/code/bots.md §4.6) is answered only by that person (403
+     `not_your_signin`, an admin too). A `github` card's `done` or `decline` is the bot's next turn; a picker card's `pick`
+     takes `text: "owner/name"` (400 `bad_pick`) and the bot's next turn reads only that name. An import's `approve`
+     imports the repository with their own authorization (read again), gives the bot `bot_access` at the least of the asked
+     level and theirs, records `repo.imported` on the turn and in the audit, and queues the bot's next turn in the new repo;
+     what happened is `answer.github` (`{repo, level}` or `{error}`); `decline` is the bot's next turn.
 GET  /v1/code/bots/inbox → InboxItem[]                                          signed in: the open requests the caller may answer, across owners, newest first (200)
 GET  /v1/code/bots/digest?date=YYYY-MM-DD → Digest                              a signed-in person: their day (UTC; today when no date) across their own owner and their
                                                                                 orgs: each running goal they can read, and the bots' sessions that moved that day
@@ -2966,10 +3008,15 @@ GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the A
 GET    /v1/code/github/me?owner= → {connected: false, enabled: boolean}
                                  | {connected: true, enabled: true, login, id, avatar_url: string | null,
                                     expires_at: number | null /* unix s: the refresh token's expiry (it lapses unless used); null: never */}
-POST   /v1/code/github/me/authorize {owner, return_to} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
+POST   /v1/code/github/me/authorize {owner, return_to, request?} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
+                                 `request`: a bot's `github` card the trip answers (docs/code/bots.md §4.6): an open one for `owner`'s own person
+                                 (404 otherwise), only from that person's own signed-in session (403 `not_your_signin` for the admin, the
+                                 operator or any token). Coming back with roll's state verified (a token kept, or an install through the
+                                 setup URL) answers it as them and queues the bot's next turn in one write; a way back without the state
+                                 answers nothing.
                                  also sets the cookie roll_github_oauth (HttpOnly, SameSite=Lax, Secure on https, Path=/v1/code/github, 10 min);
                                  send it with credentials. 400 a return_to that isn't a dashboard path (/…, not //… or /\…)
-POST   /v1/code/github/me/install {owner, return_to} → {url}   /* GitHub's install page ({web}/apps/{slug}/installations/new?state=…): install the
+POST   /v1/code/github/me/install {owner, return_to, request?} → {url}   /* GitHub's install page ({web}/apps/{slug}/installations/new?state=…): install the
                                  App, or change what an installation reaches; back through the setup URL to return_to */
                                  the same cookie and trip as authorize; needs only the App (404 without it), not its client id and secret. Same callers.
 GET    /v1/code/github/callback?code=&state=   no caller: GitHub's redirect. The state is single-use, lives 10 minutes and must come with the

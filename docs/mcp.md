@@ -297,6 +297,12 @@ audit's `?grant=`), an approval (`/dashboard/access/approvals?id=`, read without
 or a virtual host's queues. Any origin works (roll cloud, a local dashboard): only the path and the
 query are read.
 
+**A connection's project.** A tool that makes something takes `workspace_project` (the
+`X-Roll-Project` its request carries: where the new resource goes, and what a project-scoped token
+is decided by). A connection that sends its own `X-Roll-Project` header has that as the default:
+a call that names no `workspace_project` carries the connection's. A roll code bot's turn connects
+so (docs/code/bots.md §5.14), with its turn's project, so what the bot makes lands on that canvas.
+
 ### Reaching outside roll
 
 A tool that has roll reach an address the caller chose says so with MCP's `openWorldHint: true`
@@ -896,6 +902,32 @@ are read for it only for whether they make something public (`visibility`), neve
 
   A fronted roll code tool on such a route carries `_meta["roll/lands"]`, so it keeps its
   `approval` argument too.
+- **A service's own deploy isn't egress** (decided 2026-12-17, bots' unattended routines). roll
+  apps' deploy (`apps_deploy`) is open-world: it builds and runs code that reaches outside roll.
+  But a deploy whose code nobody's agent wrote sends nothing the agent read. So the call isn't
+  counted as sending data out when all of these hold (`Row::own_deploy`, `flow::OWN_DEPLOY_FIELDS`):
+  - the environment isn't `production`;
+  - its body has only `no_traffic`, `no_cache` and `closed`. No `revision`, `image` or
+    `message`, so it deploys the head of the branch the environment follows, and the agent's
+    words go nowhere;
+  - rolld's `apps-own-deploy` resolver says the environment isn't a preview's, asks for no
+    approvals (`approvals`), follows no tags, and follows its roll code repo's default branch.
+    Only what was landed is there, and a bot's change lands only once a person approved it
+    (docs/code/bots.md §4.3). An image, upload or Git URL service never qualifies;
+  - every source of the grant's private mark in the hour is that service. A roll apps tool about
+    one service (any route under `/v1/apps/services/{service}`) marks with the source
+    `apps:<service>`, as the call named it, not `roll` (`flow::service_source`). Reading staging's
+    logs and redeploying staging is the case this is for. A token that also read a Postgres
+    table, a private repo's files or another service has another source, and the deploy asks as
+    before.
+
+  It's the same reasoning as an upstream's read: what an agent read goes back to where it came
+  from, and here not even that goes. The `untrusted` mark doesn't change it, since the call
+  carries no text. Anything that can't be checked (an unknown service, a name in one call and an
+  id in the other, a resolver that fails) is an ordinary deploy, and the flow guard asks.
+  Deploying the bot's own branch (`revision`) is agent-written code going live, so the guard
+  still asks. For a routine that's a parked card (docs/code/bots.md §5.12). A routine's standing
+  approvals are rules, and never pass the guard.
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
   API's and isn't guarded.
 

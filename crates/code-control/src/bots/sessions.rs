@@ -368,8 +368,8 @@ pub(crate) struct ChatAsk<'a> {
     pub message: &'a str,
     pub model: Option<String>,
     pub key: &'a str,
-    /// The routine that asks (a scheduled ask): its turn starts with what the routine holds
-    /// (`mcp_flow::hand_on`), handed in the write that queues it, before it can start.
+    /// The routine it runs for (§5.12): its repo, its standing approvals; its turn starts with what
+    /// the routine holds (`mcp_flow::hand_on`), handed in the write that queues it, before it can start.
     pub routine: Option<&'a str>,
 }
 
@@ -435,8 +435,8 @@ pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, s
     }
     let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session], |r| r.get(0))?;
     c.execute(
-        "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, direct_chat, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-        params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t],
+        "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, direct_chat, message, model, state, created_at, routine) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+        params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t, a.routine],
     )?;
     crate::mcp_flow::hand(c, &turn)?;
     if let Some(routine) = a.routine {

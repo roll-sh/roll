@@ -418,10 +418,21 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     let options: Vec<Value> = p["options"].as_array().cloned().unwrap_or_default().into_iter().map(|o| json!({ "id": o["id"], "label": o["label"], "primary": o["primary"].as_bool().unwrap_or(false) })).collect();
     let thread_request = (p["data"]["for"] == "thread").then(|| p["data"]["request"].clone());
     let sandbox = (p["data"]["for"] == "sandbox").then(|| p["data"]["operation"]["action"].clone());
+    let platform = (p["data"]["for"] == "platform").then(|| {
+        let d = &p["data"];
+        json!({ "approval": d["approval"], "tool": d["tool"], "product": d["product"], "action": d["action"], "resource": d["resource"], "name": d["name"], "project": d["project"], "environment": d["environment"] })
+    });
     let answer = r.answer.as_ref().map(|a| {
         let mut v = json!({ "option": a["option"], "text": a["text"] });
         if sandbox.is_some() {
             v["sandbox"] = a["sandbox"].clone();
+        }
+        if !a["github"].is_null() {
+            v["github"] = a["github"].clone();
+            // The import's progress, live: importing → done, or error with why (§4.6).
+            if let Some(repo) = a["github"]["repo"].as_str().and_then(|n| n.split_once('/')).and_then(|(o, n)| code.find_repo_following(o, n).ok()) {
+                v["github"]["import"] = super::github::import_of(code, &repo.id);
+            }
         }
         // What a placement card's answer came to (§4.5): `{made}` or `{error}`.
         if p["data"]["for"] == "place" && !a["place"].is_null() {
@@ -430,15 +441,18 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         if r.kind == "question" && thread_request.is_none() {
             v["turn"] = json!(r.answer_turn);
         }
+        if p["data"]["parked"] == true {
+            v["turn"] = code.db.sql().query_row("SELECT id FROM bot_turns WHERE key = ?", [format!("resume:{}", r.id)], |x| x.get::<_, String>(0)).optional().ok().flatten().map_or(Value::Null, Value::from);
+        }
         v
     });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
         "place": super::place::place_json(&p["data"]), "profile_secret": super::profile::secret_json(&p["data"]),
         "profile_confirm": super::profile::confirm_json(&p["data"]),
-        "sandbox": sandbox, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
+        "sandbox": sandbox, "platform": platform, "github": super::github::request_github(code, &p["data"]), "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
-        "state": r.shown_state(), "answer": answer,
+        "state": r.shown_state(), "answer": answer, "parked": p["data"]["parked"] == true,
         "answered_by": r.answered_by.as_deref().map(|u| code.owner_name_of(u)), "deadline": r.deadline, "on_deadline": r.on_deadline,
         "created_at": r.created_at, "answered_at": r.answered_at,
     })
@@ -555,6 +569,8 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             _ => return Err(Error::Coded(400, "bad_option", "Choose the sandbox action or decline it.".into())),
         }
     }
+    // A card about a person's GitHub sign-in is theirs alone to answer (§4.6).
+    super::github::check_answer(&code, &caller, &r, option.as_deref(), text.as_deref())?;
     if text.as_ref().is_some_and(|t| t.len() > 16 << 10) {
         return Err(Error::Coded(413, "too_large", "An answer is at most 16 KiB.".into()));
     }
@@ -572,6 +588,21 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         _ => {}
     }
     let me = caller_id(&caller).ok_or(Error::Unauthorized)?;
+    // A call on roll's platform that asked (§5.14): the person decides its approval in roll-access,
+    // as themselves, before the card says so. Approved, a call still waiting runs now; one the bot
+    // sends again with the approval runs once (a later turn of the chat takes it over).
+    if r.kind == "approval" && r.payload["data"]["for"] == "platform" {
+        let Some(approval) = r.payload["data"]["approval"].as_str() else { return Err(not_found()) };
+        match option.as_deref() {
+            Some(o @ ("approve" | "decline")) => {
+                if r.shown_state() != "open" {
+                    return Err(Error::Coded(409, "answered", "This request was answered already.".into()));
+                }
+                super::platform::decide(&code, approval, o == "approve", &me)?;
+            }
+            _ => return Err(Error::Coded(400, "bad_option", "Approve it or decline it.".into())),
+        }
+    }
     // A profile secret's card is `saved` only once the key is in the person's own project (§7.9).
     if r.kind == "approval" && r.payload["data"]["for"] == "profile_secret" && option.as_deref() == Some("saved") {
         super::profile::check_saved(&code, r.for_user.as_deref().unwrap_or(&me), &r.payload["data"]).await?;
@@ -675,7 +706,16 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // outcome, so answering it doesn't start another model turn.
             // A bot's write to the person's profile (§7.9): kept or dropped in this same write.
             ("approval", "profile_confirm") => super::profile::answer_confirm(c, cur.for_user.as_deref().unwrap_or(&me), &cur.payload["data"], option.as_deref())?,
-            ("approval", "manage" | "sandbox" | "place" | "profile_secret") => {}
+            // A platform card's answer was decided in roll-access above: the bot's call (waiting, or
+            // sent again) runs or is refused there. A turn that ended is carried on by its own
+            // owner (§5.12, "Parked asks": after this match, a parked turn's yes carries it on).
+            ("approval", "manage" | "sandbox" | "platform" | "profile_secret") => {}
+            // A placement card (§4.6) is applied after this write; one for a GitHub import (§4.6)
+            // that the person declined is the bot's next turn now.
+            ("approval", "place") if super::github::import_data(&cur.payload["data"]).is_none() => {}
+            // Using the person's GitHub sign-in (§4.6): a declined import, or a connect card's
+            // answer, is the bot's next turn now; an approved import's comes once it's done.
+            ("approval", "github_import" | "place") | ("github", _) => kept.extend(super::github::answered_on(&code, c, &mut promised, &cur, repo.as_ref(), option.as_deref(), text.as_deref())?),
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();
@@ -715,12 +755,17 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                 }
             }
         }
+        if cur.kind == "approval" && purpose == super::unattended::PLATFORM {
+            let yes = matches!(option.as_deref(), Some("approve" | "accept" | "allow"));
+            kept.extend(super::unattended::answered(c, &code, &mut promised, &bot, &cur, yes, &me)?);
+        }
         // Its event first. A failed action rolls back the answer with it.
         let mut all: Vec<Kept> = super::events::request(c, &mut promised, &cur.session, "answered", &cur.id)?.into_iter().collect();
         all.extend(kept);
         Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept: all, promised, expired: false })
     })?;
     let Answered { owner, session, kept, mut promised, expired } = done;
+    let platform_turn = r.turn.clone().filter(|_| r.payload["data"]["for"] == super::unattended::PLATFORM);
     emit_comments(&code, &mut promised, kept);
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
@@ -731,8 +776,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     }
     // A placement card (§4.5): made where the person chose, as them. The card keeps what it came to
     // (`answer.place`: what was made, or why nothing was), and the chat's place is set only when
-    // something was made.
-    if !expired && r.kind == "approval" && r.payload["data"]["for"] == "place"
+    // something was made. One for a GitHub import (§4.6) is the import's: below.
+    let place_import = r.kind == "approval" && r.payload["data"]["for"] == "place" && super::github::import_data(&r.payload["data"]).is_some();
+    if !expired && !place_import && r.kind == "approval" && r.payload["data"]["for"] == "place"
         && let Some(opt) = option.as_deref().filter(|o| o.starts_with("space:"))
     {
         let outcome = match super::place::approved(&code, &caller, &r.session, &r.payload, opt).await {
@@ -742,7 +788,21 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         let answer = json!({ "option": option, "text": text, "place": outcome });
         code.db.sql().execute("UPDATE bot_requests SET answer = ? WHERE id = ? AND state = 'answered'", params![answer.to_string(), r.id])?;
     }
-    if !expired && sandbox && option.as_deref() == Some("approve") {
+    // A GitHub import (§4.6): its own card's yes, or a placement card's (into the space chosen).
+    let import_into = match option.as_deref() {
+        Some("approve") if r.payload["data"]["for"] == "github_import" => Some(None),
+        Some(o) if place_import => o.strip_prefix("space:").map(|owner| code.owner_or_404(owner).ok().map(|o| o.id)),
+        _ => None,
+    };
+    if !expired && let Some(into) = import_into {
+        // Like a sandbox's: the outcome is kept on the card even if the person's request goes away.
+        let code2 = code.clone();
+        let (caller2, r2) = (caller.clone(), by_id(&code, &id)?.ok_or_else(not_found)?);
+        let outcome = tokio::spawn(async move { super::github::approved(&code2, &caller2, &r2, into.as_deref()).await }).await.map_err(|_| Error::Unavailable("Couldn't confirm the import.".into()))?;
+        let answer = json!({ "option": option, "text": text, "github": outcome });
+        code.db.sql().execute("UPDATE bot_requests SET answer = ? WHERE id = ? AND state = 'answered'", params![answer.to_string(), id])?;
+        code.push_bot_session(&r.session);
+    } else if !expired && sandbox && option.as_deref() == Some("approve") {
         // A person can close the panel while the backend is responding. Keep the outcome
         // on the card even if their HTTP request goes away. Never retry a claimed operation.
         let code = code.clone();
@@ -762,6 +822,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         code.push_bot_session(&session);
     }
     code.wake_automations(&owner);
+    // A parked routine's card answered: its routine stops waiting (or says it was declined), live.
+    if let Some(t) = &platform_turn {
+        code.push_routine_of(t);
+    }
     if expired {
         return Err(Error::Coded(410, "expired", "This request expired before it was answered.".into()));
     }

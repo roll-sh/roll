@@ -5,11 +5,12 @@ import { ApiError } from "@/lib/code-call";
 import { viewerBots, type BotRequest, type RequestAnswer } from "@/lib/bots-api";
 import { approvalOf, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
 import { manageOf, manageTitle } from "@/lib/bot-together";
-import { TeammateHead } from "./chat-together";
+import { TeammateHead } from "./teammate-head";
 import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
 import { afterManage, putTeamAnswer } from "@/lib/bots-team";
+import { isPlatformAsk, PlatformWords } from "./platform-card";
 
 /**
  * A bot's request answered in place, the one way everywhere it shows (Needs you, the session, the
@@ -39,6 +40,8 @@ export interface Answering {
   /** The option being sent, `"text"` for words alone, or null. */
   busy: string | null;
   error: string | null;
+  /** The refusal's code, when the server gave one (`fresh_factor_required`: decide it on the approvals page). */
+  errorCode: string | null;
   answer: (option: string | null, said: string) => Promise<void>;
   /** A choice's number key on the focused card. */
   onKey: (e: KeyboardEvent<HTMLElement>) => void;
@@ -78,34 +81,44 @@ export function confirmedAnswer(requests: readonly BotRequest[] | undefined, id:
   return saved?.state === "answered" && (saved.thread_request || saved.answer?.turn) && answerText(saved) === text ? saved : null;
 }
 
+/** Cards answered only by their own buttons: never a number key or a bare option. */
+const ownButtons = (r: BotRequest) => !!(r.sandbox || r.platform || r.profile_secret || r.github || r.place || r.profile_confirm);
+
+/** What a choice says, on its button and in the record of the answer: a call's is Yes or No. */
+export const choiceLabel = (r: BotRequest, o: BotRequest["options"][number]) => (r.platform ? (o.id === "approve" ? "Yes" : o.id === "decline" ? "No" : o.label) : o.label);
+
 /** Answering `r` as `owner`'s bot: `onAnswered` gets what was sent, in words ("Approve", "Keep it: “why”"). */
 export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: string, saved: BotRequest) => void, onFailed?: () => void): Answering {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const answer = async (option: string | null, said: string) => {
     if (busy) return;
     const words = text.trim() || null;
     setBusy(option ?? "text");
     setError(null);
+    setErrorCode(null);
     try {
       const saved = await submitAnswer(owner, r, option ? { option, text: words } : { text: words });
       onAnswered(sandboxOutcome(saved) ?? (words && option ? `${said}: “${words}”` : said), saved);
     } catch (e) {
       onFailed?.();
       setError(answerError(e));
+      setErrorCode(e instanceof ApiError ? ((e.body as { code?: string } | null)?.code ?? null) : null);
       setBusy(null);
     }
   };
   const onKey = (e: KeyboardEvent<HTMLElement>) => {
-    if (r.sandbox || e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;
+    // A card whose answers are its own buttons (a yes to a call, a secret, a pick) never takes a key.
+    if (ownButtons(r) || e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;
     const n = Number(e.key);
     const o = Number.isInteger(n) && n >= 1 ? r.options[n - 1] : undefined;
     if (!o) return;
     e.preventDefault();
-    void answer(o.id, o.label);
+    void answer(o.id, choiceLabel(r, o));
   };
-  return { request: r, text, setText, busy, error, answer, onKey };
+  return { request: r, text, setText, busy, error, errorCode, answer, onKey };
 }
 
 /**
@@ -116,6 +129,7 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
  */
 export function RequestWords({ request: r, handle, owner, size = "card" }: { request: BotRequest; handle: string; owner?: string; size?: "card" | "inline" }) {
   const head = size === "card" ? "text-[14px] leading-snug" : "text-[13.5px]";
+  if (isPlatformAsk(r)) return <PlatformWords request={r} size={size} />;
   if (r.sandbox)
     return (
       <>
@@ -180,8 +194,9 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
   const r = x.request;
   const h = size === "card" ? "h-8 px-3" : "h-7 px-2.5";
   // A bot's change to bots is a yes or a no: Approve is the one press, and Decline ends nothing.
-  const manage = !!manageOf(r) || !!r.sandbox;
+  const manage = !!manageOf(r) || !!r.sandbox || !!r.platform || !!r.place || !!r.profile_secret || !!r.profile_confirm || !!r.github;
   const approval = r.kind === "approval" && !manage;
+  const label = (o: BotRequest["options"][number]) => choiceLabel(r, o);
   const button = (o: BotRequest["options"][number], i: number) => {
     const stop = (approval && o.id === "cancel") || (r.sandbox === "delete" && o.id === "approve");
     return (
@@ -189,14 +204,14 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
         key={o.id}
         type="button"
         disabled={x.busy !== null}
-        onClick={() => void x.answer(o.id, o.label)}
+        onClick={() => void x.answer(o.id, label(o))}
         title={approval && o.id === "decline" ? "It doesn't run this, and tries another way" : approval && stop ? "It doesn't run this, and its turn ends" : undefined}
         className={`inline-flex ${h} items-center gap-2 rounded-lg text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 max-sm:min-h-9 ${
           stop ? "border border-danger/40 text-danger hover:border-danger/70" : o.primary || (manage && o.id === "approve") ? "bg-fg text-bg hover:opacity-90" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
         }`}
       >
-        {x.busy === o.id ? <Busy on>{o.label}…</Busy> : o.label}
-        {keys && !r.sandbox && r.options.length > 1 && i < 9 && (
+        {x.busy === o.id ? <Busy on>{label(o)}…</Busy> : label(o)}
+        {keys && !ownButtons(r) && r.options.length > 1 && i < 9 && (
           <kbd aria-hidden className={`hidden font-mono text-[10.5px] font-normal opacity-0 transition-opacity duration-150 group-focus-within/card:opacity-60 sm:inline ${o.primary ? "text-bg" : "text-subtle"}`}>
             {i + 1}
           </kbd>
@@ -204,7 +219,8 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
       </button>
     );
   };
-  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => !approval || !DENIALS.has(o.id));
+  // A profile secret is saved from its own field, and a pick from the picker, never by a bare button.
+  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved") && !(r.github?.action === "pick" && o.id === "pick"));
   const no = approval ? r.options.map((o, i) => [o, i] as const).filter(([o]) => DENIALS.has(o.id)) : [];
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -228,8 +244,8 @@ export function DenialNote({ request: r }: { request: BotRequest }) {
 /** The line for words: an answer on its own, or a note with a choice (an approval's or whose plan pays). */
 export function RequestWordsBox({ answering: x, handle, className = "" }: { answering: Answering; handle: string; className?: string }) {
   const r = x.request;
-  // A yes or a no to a bot's change to bots takes no words.
-  if (manageOf(r) || r.sandbox)
+  // A yes or a no to a bot's change to bots, a sandbox or a platform call takes no words.
+  if (manageOf(r) || r.sandbox || r.platform || r.place || r.profile_secret || r.profile_confirm || r.github)
     return x.error ? (
       <p role="alert" className="mt-2 text-[12px] text-danger">
         {x.error}

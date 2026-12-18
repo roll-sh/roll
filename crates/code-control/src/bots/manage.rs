@@ -39,7 +39,7 @@ pub const OTHERS_FIELDS: [&str; 7] = ["display_name", "avatar", "role", "instruc
 /// The most bots one person's ask makes (its whole chain).
 pub const CREATES_PER_TURN: i64 = 5;
 /// The receipts' kinds that undo exactly.
-pub const UNDOABLE: [&str; 9] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated", "profile.saved", "profile.forgotten"];
+pub const UNDOABLE: [&str; 11] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated", "routine.approved", "resource.created", "profile.saved", "profile.forgotten"];
 
 pub(crate) const SCHEMA: &str = r#"
 -- What a bot's turn changed (bots.md §4.4): a receipt on the turn, with what undoes it.
@@ -166,7 +166,7 @@ pub(crate) fn check_creates(c: &Conn<'_>, a: &Acting) -> Result<()> {
 
 /// What a bot can't put in a new bot: settings that are a person's.
 pub(crate) fn check_create_input(a: &Acting, b: &Value) -> Result<()> {
-    for k in ["credential", "endpoint_id", "teammates", "allow", "budget"] {
+    for k in ["credential", "endpoint_id", "teammates", "allow", "budget", "github_signin"] {
         if b.get(k).is_some_and(|v| !v.is_null()) {
             return Err(refuse("not_yours_to_change", format!("@{} makes a bot with the owner's defaults for who pays and what it may spend: {k} is a person's to set.", a.bot.handle)));
         }
@@ -230,17 +230,28 @@ pub(crate) fn actions_of(code: &Code, turn: &str) -> Vec<Value> {
     code.db
         .sql()
         .query(
-            "SELECT id, kind, target, text, at, undone_at FROM bot_actions WHERE turn_id = ? ORDER BY seq",
+            "SELECT id, kind, target, text, at, undone_at, link, undo FROM bot_actions WHERE turn_id = ? ORDER BY seq",
             [turn],
             |r| {
                 let kind: String = r.get(1)?;
+                // A resource the platform made undoes only where its product has a delete route.
+                let undoable = UNDOABLE.contains(&kind.as_str()) && (kind != "resource.created" || parse_json(&r.get::<_, String>(7)?, json!({}))["delete"].is_string());
                 Ok(json!({
-                    "id": r.get::<_, String>(0)?, "undoable": UNDOABLE.contains(&kind.as_str()), "kind": kind, "target": r.get::<_, String>(2)?, "text": r.get::<_, String>(3)?,
-                    "at": r.get::<_, i64>(4)?, "undone_at": r.get::<_, Option<i64>>(5)?,
+                    "id": r.get::<_, String>(0)?, "undoable": undoable, "kind": kind, "target": r.get::<_, String>(2)?, "text": r.get::<_, String>(3)?,
+                    "at": r.get::<_, i64>(4)?, "undone_at": r.get::<_, Option<i64>>(5)?, "link": r.get::<_, Option<String>>(6)?,
                 }))
             },
         )
         .unwrap_or_default()
+        .into_iter()
+        .map(|mut a: Value| {
+            // An imported repo's progress, live (§4.6).
+            if a["kind"] == "repo.imported" {
+                a["import"] = super::github::import_of(code, a["target"].as_str().unwrap_or_default());
+            }
+            a
+        })
+        .collect()
 }
 
 /// `POST /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo` (→ `BotAction`): the person the
@@ -305,7 +316,9 @@ pub(crate) async fn undo(State(code): S, caller: Caller, via: crate::api::Via, P
                 code.send_gateway_revokes(&o.id);
             }
         }
-        "routine.created" | "routine.updated" => super::schedules::undo(&code, &kind, &target, &undo)?,
+        "routine.created" | "routine.updated" | "routine.approved" => super::schedules::undo(&code, &kind, &target, &undo)?,
+        // What the bot made on roll's platform (§5.14): the person's own delete, as them.
+        "resource.created" => super::platform::undo(&code, &me, &undo).await?,
         "profile.saved" | "profile.forgotten" => super::profile::undo(&code, &principal, &kind, &target)?,
         _ => {}
     }

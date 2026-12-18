@@ -122,7 +122,25 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // about the service, in the projects on both sides (either side's admin).
         let a = apps.clone();
         r.in_projects_fn("apps-transfer", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.to_project.clone(), vec![t.to_project])));
-        r.in_projects_fn("apps-transfer-sides", move |tid: &str| apps.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
+        let a = apps.clone();
+        r.in_projects_fn("apps-transfer-sides", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
+        // The flow guard's (roll_access::flow, "A service's own deploy"): `<service>/<env>` when a
+        // deploy of the environment's own branch puts only what people landed live: a roll code
+        // repo's service, the environment no preview, not production, asking for no approvals,
+        // following no tags, and following the repo's default branch (a bot's change lands there
+        // only once a person approved it). Anything it can't read isn't.
+        let code = p.code.cloned();
+        r.by_fn("apps-own-deploy", move |key: &str| {
+            let (service, env) = key.split_once('/')?;
+            let (svc, deleted) = apps.store.service_any(service).ok()?;
+            let e = apps.store.environment(&svc.id, env).ok()?;
+            let apps_control::model::Source::Repo { repo, .. } = &svc.source else { return None };
+            if deleted.is_some() || e.ephemeral || e.name == roll_auth::scope::PRODUCTION || e.approvals > 0 || e.follow_tag {
+                return None;
+            }
+            let default = code.as_ref()?.default_branch_of(repo)?;
+            e.branch.as_deref().is_none_or(|b| b == default).then(|| key.to_string())
+        });
     }
     r
 }
