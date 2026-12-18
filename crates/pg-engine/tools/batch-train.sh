@@ -101,28 +101,17 @@ until mkdir "$LOCK" 2>/dev/null; do
 done
 echo $$ >"$LOCK/pid"; echo "$RUN" >"$LOCK/run"
 WT=$H/wt TD=$H/train
-# What stays of the build after a batch (header).
+# What stays of the build after a batch (header; tools/build-prune.sh).
 prune() {
   [ -n "${BT_KEEP_TARGET:-}" ] && return
   # (The newest ICU4C build stays.)
   ls -dt "$H"/icu4c/*/ 2>/dev/null | tail -n +2 | while read -r d; do rm -rf "$d"; done
   [ -d "$WT/target" ] || return 0
-  if [ "${BT_KEEP_DEPS:-1}" != 0 ] && (
-    cd "$WT" && export CARGO_TARGET_DIR="$WT/target" &&
-    for prof in dev verify verify-checked verify-power; do
-      [ -d "$WT/target/$(echo $prof | sed 's/^dev$/debug/')" ] || continue
-      cargo clean -q -p pg-engine -p pg-icu -p pg-snowball -p crossbeam-skiplist --profile $prof || exit 1
-    done
-  ) >>"$RUN/log" 2>&1; then
-    # (The shipped build's, TRAIN_PGO_PROFDATA: its flags name a profile file, nothing to keep.)
-    rm -rf "$WT/target/dist" "$WT/target/tmp" "$WT"/target/*/incremental "$WT"/target/*/examples
-    # No library or test binary of pg-engine is left (dependencies leave no executable in deps/
-    # but a proc macro's .so), and the rest is within the cap.
-    if [ -z "$(find "$WT/target" -name 'libpg_engine*' -o -name 'pg_engine-*' | head -1)" ] &&
-      [ -z "$(find "$WT"/target/*/deps -maxdepth 1 -type f -perm -u+x ! -name '*.so' 2>/dev/null | head -1)" ] &&
-      [ "$(du -sm "$WT/target" | cut -f1)" -le "${BT_DEPS_MAX_MB:-4096}" ]; then return; fi
+  if [ "${BT_KEEP_DEPS:-1}" != 0 ]; then
+    BUILD_PRUNE_ROOT="$WT" BUILD_PRUNE_MAX_MB="${BT_DEPS_MAX_MB:-4096}" "$(dirname "$SELF")/build-prune.sh" "$WT/target" >>"$RUN/log" 2>&1
+  else
+    rm -rf "$WT/target"
   fi
-  rm -rf "$WT/target"
 }
 trap 'prune; rm -rf "$LOCK"' EXIT
 : >"$RUN/result.part"
