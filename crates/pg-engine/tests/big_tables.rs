@@ -2094,7 +2094,10 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
 /// `deferred_keys`) binds its keys at its first read, before deciding on parallel workers: a
 /// wide range (90% of the rows) reads with workers, a narrow one (20 rows) without, as the
 /// range-size check decides for a scan whose keys were bound as it opened, a constant key's
-/// wide range the control (agent 356's review).
+/// wide range the control (agent 356's review). The range's size is measured from storage:
+/// a file's blocks whole, a memtable's entries exact (`Store::range_at_least`), so the rows are
+/// flushed and compacted first, the same files whatever the background did (a train under
+/// load once had the narrow range in a file, a block past the old 8 kB threshold).
 #[test]
 fn deferred_keys_bind_before_the_parallel_decision() {
     use pg_engine::exec::scan::PAR_INDEX_WORKERS;
@@ -2114,10 +2117,14 @@ fn deferred_keys_bind_before_the_parallel_decision() {
              SET enable_seqscan = off;
              SET enable_bitmapscan = off;
              SET enable_indexonlyscan = off;
-             SET min_parallel_index_scan_size = '8kB'",
+             SET min_parallel_index_scan_size = '128kB'",
         );
-        // (min_parallel_index_scan_size at a page: the wide range is past it, the narrow one
-        // isn't; at its default this table's ranges all read too little for workers.)
+        let store = s.state.db.store.clone();
+        store.flush_memtables().unwrap();
+        store.compact().unwrap();
+        // (min_parallel_index_scan_size at 128 kB: the wide range's blocks are past it, the
+        // narrow one's one or two blocks aren't (four times their stored bytes); at its default this
+        // table's ranges all read too little for workers.)
         let workers = || PAR_INDEX_WORKERS.with(|c| c.get());
         let before = workers();
         assert_eq!(rows(&mut s, "SELECT count(*), sum(id) FROM pd WHERE v < 900").concat(), "[Int8(18000), Int8(179111000)]");
