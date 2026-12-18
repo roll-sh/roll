@@ -31405,6 +31405,22 @@ gm 413 -> 196 M (18.6: 202), dm / gn -49%; with 2 workers few rows reach this pa
 compared, a span one byte short fail; the seq gate removed and the span kept across `take` survive (`get_mut` on the
 taken part's words finds nothing). Reviews: 356 (parscan.rs), 362 (partial.rs).
 
+## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
+
+A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
+catalog snapshot's xmin while it waits, so a CIC's WaitForOlderSnapshots waits for it: the LOCK gets "deadlock detected"
+and the index ends valid. roll let both finish. `Txn::lock_relation`: a snapshotless statement whose lock is taken
+registers the catalog xmin and takes its own transaction lock (what that wait sleeps on; a transaction's first lock had
+none), then waits. Permutation `s2lock s1cicwait s4begin s4lock s2unlock s4commit s1check` in `roll-cic-phases` (agent
+351's spec; reviewed by 351); mutant m1 (neither) makes it differ. `a352_ios_runs` shows its parallel plans again (18.6).
+
+**Left.** (1) "idx_tup_read after a HOT update" is the planner's get_actual_variable_range probe, which 18.6 counts in
+pg_stat. Counting it in `scan::column_end_by_index` (branch `work-a352-38-stat`, golden `a352_hot_reads`, reviewed by
+356) matches a plain range but adds 4-10 scans in `a361_join_search`, `a360_nestloop_batches` and
+`a360_subplan_lookups`. 18.6 probes only in ineq_histogram_selectivity and caches nothing; roll caches per `Planner` and
+also probes for merge-join ranges and in each subquery's planner. The probe call sites have to match first (agent 361's
+planner). (2) From a352-37: skip the span compare/copy when every row starts a group (GROUP BY id +0.6%).
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
