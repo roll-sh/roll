@@ -1591,7 +1591,8 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
         let message = headers.get("x-roll-message").and_then(|v| v.to_str().ok()).map(|m| percent_encoding::percent_decode_str(m).decode_utf8_lossy().into_owned()).unwrap_or_default();
         apps.deploy(&id, &env, json!({ "message": message, "image_upload": true, "override": over }), By { trigger: Trigger::Upload, actor }, Some(b), key).await?
     } else {
-        let body = own_deploy_pinned(&apps, &id, &env, &headers, body(&b)?, true).await?;
+        // Boxed: what it checks is a deep future, and a deploy's handler is deep already.
+        let body = Box::pin(own_deploy_pinned(&apps, &id, &env, &headers, body(&b)?, true)).await?;
         apps.deploy(&id, &env, with_override(body, &headers)?, By { trigger: Trigger::Manual, actor }, None, key).await?
     };
     apps.note_deploy_person(&d.id, person(&ext)).await;
@@ -2257,7 +2258,7 @@ fn recorded_maker(ext: &Extensions) -> Option<String> {
 async fn own_deploy_pinned(apps: &Arc<Apps>, id: &str, env: &str, headers: &HeaderMap, mut body: Value, deploy: bool) -> crate::Result<Value> {
     let Some(pin) = headers.get(roll_auth::OWN_DEPLOY_HEADER).and_then(|v| v.to_str().ok()) else { return Ok(body) };
     let (sha, active) = pin.split_once(' ').ok_or_else(|| Error::BadRequest("a malformed own-deploy pin".into()))?;
-    let state = apps.own_deploy_state(id, env).await.map_err(|why| Error::Refused(crate::Code::Stale, format!("what roll checked for this deploy moved: {why}; call it again")))?;
+    let state = Box::pin(apps.own_deploy_state(id, env)).await.map_err(|why| Error::Refused(crate::Code::Stale, format!("what roll checked for this deploy moved: {why}; call it again")))?;
     if state.active != active {
         return Err(Error::Refused(crate::Code::Stale, format!("another deployment went live in {env} after roll checked this deploy; call it again")));
     }
@@ -2285,7 +2286,7 @@ async fn redeploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: 
         None => None,
     };
     let moved = apps.move_variables(&id, &env, asker(&ext), actor(&ext), true).await?;
-    let body = own_deploy_pinned(&apps, &id, &env, &headers, if b.is_empty() { json!({}) } else { body(&b)? }, false).await?;
+    let body = Box::pin(own_deploy_pinned(&apps, &id, &env, &headers, if b.is_empty() { json!({}) } else { body(&b)? }, false)).await?;
     let d = apps.redeploy(&id, &env, with_override(body, &headers)?, actor(&ext), key).await?;
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
