@@ -367,10 +367,11 @@ impl Code {
         }
         let name = names::repo(s("name").unwrap_or("")).map_err(Error::Unprocessable)?;
         let mut default_branch = names::branch(s("default_branch").unwrap_or("main")).map_err(Error::Invalid)?;
-        let mut visibility = match s("visibility") {
-            None | Some("public") => Visibility::Public,
-            Some("private") => Visibility::Private,
-            Some(v) => return Err(Error::Invalid(format!("visibility must be public or private, not {v}"))),
+        let mut visibility = match input.get("visibility") {
+            None | Some(Value::Null) => Visibility::Public,
+            Some(Value::String(v)) if v == "public" => Visibility::Public,
+            Some(Value::String(v)) if v == "private" => Visibility::Private,
+            Some(v) => return Err(Error::Invalid(format!("visibility must be \"public\" or \"private\", not {v}"))),
         };
         let mut host = None;
         let github = match input.get("source") {

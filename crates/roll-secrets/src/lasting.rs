@@ -115,6 +115,10 @@ pub struct LastingAccess {
     pub approval: Option<String>,
     /// It reads now: a paused sync or a disabled identity doesn't.
     pub active: bool,
+    /// Why it can't be shown in full (a sync whose sealed URLs don't open: its target by host
+    /// only, and no `lasting.bound`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// Who reads by a [`PreviewRead`]: every trusted preview of the project, while its rules have
@@ -160,6 +164,8 @@ struct Found {
     active: bool,
     /// The approval it was made under, when it's not recorded in `lasting_approvals` (a promote's).
     approval: Option<String>,
+    /// [`LastingAccess::problem`].
+    problem: Option<String>,
 }
 
 impl Secrets {
@@ -192,7 +198,7 @@ impl Secrets {
             }
             let Some(person) = makers[&f.by].clone() else { continue };
             let approval = f.approval.clone().or_else(|| approvals.get(&(f.lasting.registration.clone(), f.id.clone())).cloned());
-            out.push(LastingAccess { what: f.lasting.what(), id: f.id, lasting: f.lasting, maker: f.by, person, made_at: f.made_at, approval, active: f.active });
+            out.push(LastingAccess { what: f.lasting.what(), id: f.id, lasting: f.lasting, maker: f.by, person, made_at: f.made_at, approval, active: f.active, problem: f.problem });
         }
         out.sort_by(|a, b| (a.approval.is_some(), std::cmp::Reverse(a.made_at), &a.id).cmp(&(b.approval.is_some(), std::cmp::Reverse(b.made_at), &b.id)));
         Ok(out)
@@ -210,12 +216,17 @@ impl Secrets {
         for (id, kind, path, keys, target, urls, made_at, by, paused_at) in syncs {
             let keys: Option<Vec<String>> = keys.map(|k| from_json(&k));
             // Its URLs opened as the sync's own routes do: `bound` digests the target as made, as
-            // the request that made it did.
+            // the request that made it did. One whose URLs don't open is still listed, by host,
+            // with no `bound` (it would digest another target) and saying so.
             let mut target: serde_json::Value = serde_json::from_str(&target).unwrap_or_default();
-            if let Some(sealed) = &urls {
-                crate::syncs::open_urls_into(dek, &env.project_id, &id, sealed, &mut target)?;
-            }
-            out.push(Found { lasting: self.sync_lasting_of(&kind, slug, &path, &keys, &target)?, id, by, made_at, active: paused_at.is_none(), approval: None });
+            let opened = urls.as_ref().map_or(Ok(()), |sealed| crate::syncs::open_urls_into(dek, &env.project_id, &id, sealed, &mut target));
+            let mut lasting = self.sync_lasting_of(&kind, slug, &path, &keys, &target)?;
+            let problem = opened.err().map(|e| {
+                tracing::warn!(sync = %id, error = %e, "a sync's sealed URLs don't open");
+                lasting.bound = None;
+                "its target's sealed URLs don't open, so it's shown by host only".to_string()
+            });
+            out.push(Found { lasting, id, by, made_at, active: paused_at.is_none(), approval: None, problem });
         }
         for (i, jwks) in crate::identities::of_project(c, &env.project_id, LIST_MAX)? {
             let here = i.environments.as_ref().is_none_or(|e| e.iter().any(|e| e == slug));
@@ -225,7 +236,7 @@ impl Secrets {
                 None if here && i.actions.contains(&Action::Reveal) => crate::caller::identity_definition(&i.name, slug, &i.paths, &i.actions, i.trust(jwks.as_deref())),
                 None => continue,
             };
-            out.push(Found { lasting, id: i.id, by: i.created_by, made_at: i.created_at, active: i.disabled_at.is_none(), approval: None });
+            out.push(Found { lasting, id: i.id, by: i.created_by, made_at: i.created_at, active: i.disabled_at.is_none(), approval: None, problem: None });
         }
         let hosts: Vec<(String, String, String, String, String, i64)> = c.query(
             "SELECT h.secret_id, s.key, s.path, h.binding, h.set_by, h.set_at FROM key_hosts h JOIN secrets s ON s.id = h.secret_id WHERE s.env_id = ? ORDER BY h.set_at DESC LIMIT ?",
@@ -234,22 +245,22 @@ impl Secrets {
         )?;
         for (id, key, path, binding, by, made_at) in hosts {
             let to = serde_json::from_str::<crate::placeholders::Hosts>(&binding).map(|h| h.hosts.join(", ")).unwrap_or_default();
-            out.push(Found { lasting: Lasting::new("hosts", key.clone(), slug, [path], Some(vec![key]), to), id, by, made_at, active: true, approval: None });
+            out.push(Found { lasting: Lasting::new("hosts", key.clone(), slug, [path], Some(vec![key]), to), id, by, made_at, active: true, approval: None, problem: None });
         }
         let exports: Vec<(String, String, i64, String)> =
             c.query("SELECT path, to_project, created_at, created_by FROM exports WHERE env_id = ? ORDER BY created_at DESC LIMIT ?", params![env.id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         for (path, to, made_at, by) in exports {
-            out.push(Found { id: export_id(&to, &path), lasting: Lasting::new("export", path.clone(), slug, [path], None, to), by, made_at, active: true, approval: None });
+            out.push(Found { id: export_id(&to, &path), lasting: Lasting::new("export", path.clone(), slug, [path], None, to), by, made_at, active: true, approval: None, problem: None });
         }
         let gateways: Vec<(String, String, i64, String)> =
             c.query("SELECT id, name, created_at, created_by FROM gateways WHERE project_id = ? ORDER BY created_at DESC LIMIT ?", params![env.project_id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         for (id, name, made_at, by) in gateways {
-            out.push(Found { lasting: Lasting::new("gateway", name.clone(), slug, ["/".to_string()], None, name), id, by, made_at, active: true, approval: None });
+            out.push(Found { lasting: Lasting::new("gateway", name.clone(), slug, ["/".to_string()], None, name), id, by, made_at, active: true, approval: None, problem: None });
         }
         let schedule: Option<(String, String, i64, String, Option<i64>)> =
             c.query_row("SELECT bucket, recipient, created_at, created_by, paused_at FROM backup_schedules WHERE project_id = ?", [&env.project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
         if let Some((bucket, recipient, made_at, by, paused_at)) = schedule {
-            out.push(Found { id: env.project_id.clone(), lasting: crate::backup_schedule::lasting(self.keys()?, slug, &bucket, &recipient), by, made_at, active: paused_at.is_none(), approval: None });
+            out.push(Found { id: env.project_id.clone(), lasting: crate::backup_schedule::lasting(self.keys()?, slug, &bucket, &recipient), by, made_at, active: paused_at.is_none(), approval: None, problem: None });
         }
         // roll previews' rules its trusted previews read it by, as saved (`PreviewRead`).
         let previews: Vec<(String, String, String, i64)> =
@@ -267,7 +278,7 @@ impl Secrets {
         for (id, lasting, by, used_at) in promotes {
             let Ok(lasting) = serde_json::from_str::<Lasting>(&lasting) else { continue };
             if lasting.registration == "promote" {
-                out.push(Found { approval: Some(id.clone()), id, lasting, by, made_at: used_at, active: false });
+                out.push(Found { approval: Some(id.clone()), id, lasting, by, made_at: used_at, active: false, problem: None });
             }
         }
         Ok(out)
