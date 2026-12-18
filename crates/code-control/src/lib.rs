@@ -32,6 +32,7 @@ pub mod viewed;
 pub mod attachments;
 pub mod mail;
 pub mod closes;
+pub mod squash;
 pub(crate) mod auto_land;
 pub mod releases;
 mod secret_leaks;
