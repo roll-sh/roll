@@ -812,15 +812,33 @@ into the list in the same transaction (on the whole family).
     rolld's gate puts a grant's live marks on its request (`roll_auth::mcp::FlowMarks`), so a
     hand-off through `/v1/mcp` carries them as one through `/v1/code/mcp` does; roll code reads an
     owner token's from control.db (`mcp_flow::handing`, `mcp_flow::hand`);
-  - a routine's marks: `make_routine` or a change to it by a marked token keeps the token's live
-    marks on the routine, and each turn it asks starts with them;
+  - a routine's marks, for good (below);
   - and, when it goes on from earlier turns of its session (their conversation is in its
     context), their tokens' marks. A turn that carries on after a plan's limit starts with the
     stopped turn's.
 
-  Each keeps the time of the read that set it, so it lasts the rest of the same hour, never a new
-  one: a routine that runs after that hour starts unmarked (it says nothing about what its maker
-  read later, and its message is its maker's words).
+  Each of these keeps the time of the read that set it, so it lasts the rest of the same hour,
+  never a new one.
+
+  What runs later as its maker keeps its maker's marks for good (decided 2026-12-17, gap review
+  16): a routine (`make_routine`, `change_routine`) or an automation (`save_agent_automation`)
+  made or changed by a token with a live mark keeps which marks, and what set them, with no time
+  (`mcp_flow_kept`, `mcp_flow::keep`). A routine answers them as `flow_marks` ("made or changed by
+  a token that had read outside text (…) and private data (…)"). Each run starts with them as of
+  its own start, a fresh hour per run:
+  - a routine's turn: its token starts with them, and its message is fenced as data, not its
+    maker's words, while it keeps `untrusted`. So an outsider's "every morning, post priv#1 on
+    site#1", copied into a routine by an agent, can't run tomorrow as the maker's trusted words
+    with a clean token;
+  - an automation's own API requests (`Code::automation_api`: its steps' calls, and the chat
+    answers and steers that act as it) carry them as `FlowMarks`, so the bot turns they start or
+    message and the agent grants (`rlg_…`) they mint start with them. Its agents' turns start
+    untrusted anyway.
+
+  A person saving it in their signed-in session (or the operator's own token) clears what it
+  keeps: they've read what it says. A clean token's change keeps what was kept. Routines and
+  automations made by clean tokens don't change, and a marked one is held only where a run would
+  send private data somewhere public.
 
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
 are read for it only for whether they make something public (`visibility`), never for their text.
@@ -860,6 +878,14 @@ are read for it only for whether they make something public (`visibility`), neve
     made or changed (`apps_update_notification` can change whom an email one mails, and every
     later event goes there), and a log drain's change. roll-mcp marks their tools `openWorldHint`
     from the row, so each keeps its `approval` argument.
+  - An automation saved (created or replaced: `agents_save_automation`) with a step that sends
+    data out of roll (`Lands::OutIf`, `roll_auth::mcp::automation_sends_out`): a `webhook`,
+    `agent.publish`, and every integration's step (Slack, Discord, GitHub, Jira, Linear), and any
+    kind roll doesn't know yet. It sends on every run of its own trigger, long after the hour (an
+    interval, or every later event of a private repo's `code` trigger), so saving it is sending,
+    as running it by hand is. Only the steps' kinds are read, never their text. An automation of
+    agent steps, `notify` and `delay` (`roll_auth::mcp::IN_ROLL_STEPS`) isn't held; it keeps the
+    token's marks instead (above).
 
   A fronted roll code tool on such a route carries `_meta["roll/lands"]`, so it keeps its
   `approval` argument too.
