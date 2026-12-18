@@ -86,6 +86,7 @@ mod purge;
 mod requests;
 pub mod reveal_requests;
 pub mod lasting;
+mod gated_links;
 mod required;
 mod shares;
 pub mod value_requests;
@@ -711,6 +712,10 @@ impl Secrets {
         db.add_column("reveal_requests", "digest", "TEXT")?;
         // The lasting approval each registration was made under (lasting.rs).
         db.ensure_schema(lasting::SCHEMA)?;
+        // Value references and imports into an environment that asks for approved reveals
+        // (gated_links.rs): those already there when it came are recorded as made before.
+        db.ensure_schema(gated_links::SCHEMA)?;
+        db.migrate("secrets-gated-links-before", |c| gated_links::record_before_everywhere(c).map_err(|e| code_sql::Error::Other(e.to_string())))?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;

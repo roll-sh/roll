@@ -2,7 +2,8 @@
 //! access"): every registration that reads it later as its maker, where that maker is a person or a
 //! token of theirs. Syncs, workload identities whose rule reveals there or that log a gateway in
 //! (with who may log in as each), keys bound to hosts, folders shared with other projects, the
-//! project's gateways, and its backup schedule. Each is listed with the lasting approval it was
+//! project's gateways, its backup schedule, and the values and folders of the project's other
+//! environments that reference or import it (`crate::gated_links`). Each is listed with the lasting approval it was
 //! made under, or none: made before approved reveals were turned on there, or while they were off. Turning the protection on
 //! revokes nothing (but pauses a person's backup schedule), so this list is what its approvers
 //! review. They act on a row through that registration's own route (pause a sync, disable an
@@ -97,7 +98,9 @@ impl Lasted {
 pub struct LastingAccess {
     /// Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts: its route
     /// takes `lasting.paths[0]` and `lasting.name`); `<project>:<folder>` (export: the project
-    /// it's shared with is `lasting.to`); roll previews' rule (preview: `lasting.name` too).
+    /// it's shared with is `lasting.to`); roll previews' rule (preview: `lasting.name` too); a
+    /// link's `lnk_…` (value-reference: the key `lasting.name` in the folder `lasting.to`,
+    /// `<environment>:<folder>`, references it; import: that folder imports it).
     pub id: String,
     /// What it is, as a lasting request names it: its kind, name, folders and keys, and where the
     /// values go (a sync's target by host, the hosts, the project) or what it may do.
@@ -267,6 +270,12 @@ impl Secrets {
             c.query("SELECT rule, lasting, made_by, made_at FROM preview_reads WHERE env_id = ? ORDER BY made_at DESC LIMIT ?", params![env.id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         for (id, lasting, by, made_at) in previews {
             let Ok(lasting) = serde_json::from_str::<Lasting>(&lasting) else { continue };
+            out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None });
+        }
+        // Values and folders of the project's other environments that reference or import it
+        // (gated_links.rs): stopped by changing the value (`lasting.name` its key, in
+        // `lasting.to`'s folder) or removing the import.
+        for (id, lasting, by, made_at) in crate::gated_links::into(c, env, LIST_MAX)? {
             out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None });
         }
         // Promotes out of it, each under its own approval, used once: what happened, not what reads.
