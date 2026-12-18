@@ -659,9 +659,9 @@ pub async fn probe(target: &Target, src: &Source) -> Result<(), String> {
             .map_err(|e| format!("reading the columns of [{}.{t}] failed: {}", src.schema, db_error(e)))?;
             let cols: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
             if cols.is_empty() {
-                return Err(format!("[{}.{t}] doesn't exist, or the database's owner can't read it", src.schema));
+                return Err(format!("[{}.{t}] doesn't exist", src.schema));
             }
-            // Readable as the reader (its owner's rights), not just listed.
+            // Readable as the reader (`roll_reader`'s rights), not just listed.
             let from = format!("{}.{}", ident(&src.schema), ident(t));
             timed(conn.client.prepare(&format!("SELECT 1 FROM {from} t LIMIT 0"))).await?.map_err(|e| format!("[{}.{t}] can't be read: {}", src.schema, db_error(e)))?;
             (format!("{}.{t}", src.schema), cols)

@@ -932,8 +932,8 @@ pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::s
 /// Postgres"), on roll Postgres' existing interface only: its catalog (projects, branches, their
 /// primary endpoints), its own SQL in process (`SqlAs::Internal`: catalog names only, no trigger of
 /// the owner's fires, checked to be the superuser) for the connector's reader role
-/// (`search_control::roll_postgres::reader_sql`, a member of the roles pg-control's
-/// `roles::OWNERS_SQL` names, as its writer role is), and its connection strings. roll-access says
+/// (`search_control::roll_postgres::reader_sql`, a member of roll Postgres' fixed `roll_reader`
+/// role and of nothing else), and its connection strings. roll-access says
 /// whether the connector's maker may still reveal the database, on every sync
 /// (`search_control::roll_postgres::Databases`).
 pub struct PostgresForSearch {
@@ -981,7 +981,7 @@ async fn login_at(uri: &str, role: &str, password: String) -> Result<search_cont
 /// neither tracked nor logged, a failed one's text included), then the reader given `verifier`
 /// until `until`.
 fn login_sql(role: &str, verifier: &str, until: &str) -> (&'static str, String) {
-    (pg_control::roles::QUIET, search_control::roll_postgres::reader_sql(role, pg_control::roles::OWNERS_SQL, Some((verifier, until))))
+    (pg_control::roles::QUIET, search_control::roll_postgres::reader_sql(role, Some((verifier, until))))
 }
 
 impl PostgresForSearch {
@@ -1023,7 +1023,7 @@ impl search_control::roll_postgres::Databases for PostgresForSearch {
 
     async fn issue(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {
         let (_, ep) = self.endpoint(project, branch, role)?.ok_or("the database's branch is gone")?;
-        let sql = search_control::roll_postgres::reader_sql(role, pg_control::roles::OWNERS_SQL, None);
+        let sql = search_control::roll_postgres::reader_sql(role, None);
         self.control.query(&ep.id, &sql, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| format!("making the connector's role failed: {e}"))
     }
 
@@ -1083,7 +1083,7 @@ mod postgres_for_search_tests {
     }
 
     /// A login's SQL runs after QUIET (nothing of it tracked or logged), gives the verifier, never
-    /// the password, and makes the reader a member of the database's owners, never of
+    /// the password, and makes the reader a member of `roll_reader` only, never an owner role or
     /// `pg_read_all_data`.
     #[test]
     fn a_login_is_quiet_and_sends_only_the_verifier() {
@@ -1091,7 +1091,7 @@ mod postgres_for_search_tests {
         let (first, sql) = login_sql("roll_srch_0123456789abcdef", &verifier, "2026-12-18T00:02:00Z");
         assert_eq!(first, pg_control::roles::QUIET);
         assert!(sql.contains(&verifier) && !sql.contains("the-password"));
-        assert!(sql.contains(pg_control::roles::OWNERS_SQL), "the reader's owners are pg-control's");
-        assert!(!sql.contains("GRANT pg_read_all_data"));
+        assert!(sql.contains("GRANT roll_reader TO roll_srch_0123456789abcdef"), "{sql}");
+        assert!(!sql.contains("GRANT pg_read_all_data") && !sql.contains("OWNERS"), "{sql}");
     }
 }
