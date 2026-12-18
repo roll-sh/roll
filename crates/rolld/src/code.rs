@@ -106,3 +106,23 @@ impl CodeArgs {
         Duration::from_secs(self.cluster.drain_timeout_s.or(self.code_drain_timeout_s).unwrap_or(30))
     }
 }
+
+/// roll code's email to people (their inbox, as their settings choose): roll-accounts' mailer, to
+/// the account behind the roll code owner, at its own address only.
+pub struct AccountsMail(pub std::sync::Arc<roll_accounts::Accounts>);
+
+#[async_trait::async_trait]
+impl code_control::mail::Mailbox for AccountsMail {
+    fn on(&self) -> bool {
+        self.0.mail_available()
+    }
+
+    async fn send(&self, owner_id: &str, subject: &str, text: &str, unsubscribe: &str) -> anyhow::Result<()> {
+        let accounts = self.0.clone();
+        let owner = owner_id.to_string();
+        let user = tokio::task::spawn_blocking(move || accounts.user_of_code_owner(&owner)).await?.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let user = user.ok_or_else(|| anyhow::anyhow!("no account owns this roll code owner"))?;
+        let list = format!("<{unsubscribe}>");
+        self.0.mail_user_with(&user, subject, text, &[("List-Unsubscribe", &list), ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")]).await
+    }
+}

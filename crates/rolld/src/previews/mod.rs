@@ -29,6 +29,33 @@ pub use secrets::{PreviewIssuer, Secrets, SecretsIntercepts, SecretsReveal};
 pub use services::{RollApps, Services};
 
 /// Which products run here (an adapter for each).
+/// roll previews' keys for roll code's checks on a change's preview
+/// ([`code_control::PreviewKeys`]; docs/previews.md, "Your own tests on the preview"), set once
+/// previews' store is open (it opens after roll code starts). The store is every node's, so the
+/// node that runs a check mints for a preview another node holds.
+#[derive(Clone, Default)]
+pub struct CheckKeys(Arc<std::sync::OnceLock<Arc<Store>>>);
+
+impl CheckKeys {
+    pub fn set(&self, store: Arc<Store>) {
+        let _ = self.0.set(store);
+    }
+}
+
+impl code_control::PreviewKeys for CheckKeys {
+    fn mint(&self, preview: &str, ttl: Duration) -> anyhow::Result<Option<String>> {
+        let store = self.0.get().ok_or_else(|| anyhow::anyhow!("roll previews is starting"))?;
+        let until = store.now_ms().map_err(|e| anyhow::anyhow!("{e}"))? + ttl.as_millis() as i64;
+        store.check_key(preview, until).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn end(&self, key: &str) {
+        if let Some(store) = self.0.get() {
+            store.end_browser_key(key);
+        }
+    }
+}
+
 pub struct Products {
     /// This node's roll Postgres, whose superuser SQL previews runs in process ([`data::Su`]).
     pub postgres: Option<Arc<pg_control::Control>>,

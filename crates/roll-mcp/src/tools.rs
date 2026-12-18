@@ -2099,7 +2099,7 @@ static TOOLS: &[Tool] = &[
     t("apps_verify_preview_domain", "Check a preview domain", "Check a project's preview domain's DNS now: active once it checks out, else pending with what DNS answered.", "apps", "POST", "/v1/apps/projects/{project}/preview-domain/verify", &[req("project", "Workspace project")]).open_world(),
     t("apps_remove_preview_domain", "Remove a preview domain", "Remove a project's preview domain: its names answer nothing after.", "apps", "DELETE", "/v1/apps/projects/{project}/preview-domain", &[req("project", "Workspace project")]),
     // ── previews (roll previews) ──
-    t("previews_list", "List previews", "Preview environments with their counts and states (checks, visual review, pages); previews_get has one preview's issues, broken links and diffs.", "previews", "GET", "/v1/previews", &[q("project", Ty::Str, "Workspace project"), q("state", Ty::Choice(&["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"]), "Only previews in this state"), q("notes", Ty::Choice(&["open", "unanswered"]), "Only previews with open notes on their pages (unanswered: with notes nobody has answered); each row's notes says how many"), q("by", Ty::Choice(&["me"]), "me: only the previews of your own changes (you authored the change, or made the preview by hand), in the projects you're on; a person's token only"), q("for", Ty::Choice(&["me"]), "me: only the previews with something waiting on you, each row's waiting saying what (review: its change asks you for a review; assigned and mentions: open notes assigned to you or that mention you), in the projects you're on; a person's token only")]),
+    t("previews_list", "List previews", "Preview environments with their counts and states (checks, visual review, pages); previews_get has one preview's issues, broken links and diffs.", "previews", "GET", "/v1/previews", &[q("project", Ty::Str, "Workspace project"), q("state", Ty::Choice(&["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"]), "Only previews in this state"), q("notes", Ty::Choice(&["open", "unanswered"]), "Only previews with open notes on their pages (unanswered: with notes nobody has answered); each row's notes says how many"), q("by", Ty::Choice(&["me"]), "me: only the previews of your own changes (you authored the change, or made the preview by hand), in the projects you're on; a person's token only"), q("for", Ty::Choice(&["me"]), "me: only the previews with something waiting on you, each row's waiting saying what (review: its change asks you for a review; assigned and mentions: open notes assigned to you or that mention you; sign_off: it asks you to sign off at its latest push), in the projects you're on; a person's token only")]),
     t(
         "previews_get",
         "Get a preview",
@@ -3201,7 +3201,7 @@ mod tests {
         // regressions' gates, real mail and the jobs (which run with the preview's secrets) stay a
         // person's, so the closed schema refuses them (no-field.txt says so per field).
         let rules = all().iter().find(|t| t.name == "previews_set_rules").unwrap();
-        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "notes", "mail", "github", "checks", "seed", "release", "teardown"] {
+        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "notes", "sign_off", "sign_off_people", "mail", "github", "checks", "seed", "release", "teardown"] {
             assert!(rules.request(&json!({ "project": "prj_a", field: "x" })).is_err(), "previews_set_rules takes {field}");
         }
         assert!(rules.request(&json!({ "project": "prj_a", "ttl_hours": 24 })).is_ok());
@@ -3325,7 +3325,10 @@ mod tests {
                 let looks = w.split_once('_').is_some_and(|(p, rest)| products.contains(&p) && !rest.is_empty() && !rest.starts_with('_'));
                 // A tool's argument as its product spells it (`search_after`) isn't a tool.
                 let argument = all().iter().any(|t| t.params.iter().any(|p| p.name == w));
-                if looks && !argument && !names.iter().any(|n| n == w) && !not_tools.contains(&w) {
+                // Another branch's tool a workflow names ahead of it (prompts::PENDING, held by
+                // `every_tool_a_workflow_names_exists`).
+                let pending = crate::prompts::PENDING.iter().any(|(n, ..)| *n == w);
+                if looks && !argument && !pending && !names.iter().any(|n| n == w) && !not_tools.contains(&w) {
                     dangling.push(format!("{whose}: {w}"));
                 }
             }

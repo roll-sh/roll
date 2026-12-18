@@ -1544,6 +1544,8 @@ pub use masks::ErrorMasks;
 pub use requests::{NoteRecording, NotesFilter, error_span};
 mod requests;
 mod sessions;
+mod sign_off;
+mod with;
 pub use sessions::{Funnel, SESSIONS_SCANNED, SessionsPage};
 
 #[cfg(test)]

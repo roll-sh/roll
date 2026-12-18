@@ -225,6 +225,75 @@ async fn a_bots_rights_are_the_least_of_its_own_and_its_askers() {
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("active")), "{v}");
 }
 
+/// Full access tracks membership, repo creation and the org's opt-out even for existing tokens.
+/// An explicit selection (including none) stays put until an admin changes the mode.
+#[tokio::test]
+async fn full_access_follows_current_repos_and_rights() {
+    let w = world().await;
+    let bot = "/v1/code/agents/bo/bots/pal";
+    let access = &format!("{bot}/access");
+    let settings = &format!("{access}?view=settings");
+    let full = || Some(json!({ "mode": "full" }));
+    let work = || Some(json!({ "title": "a new issue" }));
+    w.reach.by_user.lock().unwrap().remove("usr_bo");
+    let (s, made) = w.as_person("bo", "POST", "/v1/code/agents/bo/bots", Some(json!({ "handle": "pal" }))).await;
+    assert_eq!((s, made["access_mode"].as_str()), (StatusCode::CREATED, Some("full")), "{made}");
+    let token = w.token("bo", "agent:pal").await;
+    let t = Some(token.as_str());
+    assert_eq!(w.a.req("GET", access, None, t).await.1, json!([]));
+    for (owner, name) in [("bo", "notes"), ("acme", "api")] {
+        let body = json!({ "owner": owner, "name": name, "visibility": "private" });
+        assert_eq!(w.a.req("POST", "/v1/code/repos", Some(body), A).await.0, StatusCode::CREATED);
+    }
+    let own = json!([{ "repo": "bo/notes", "level": "write" }]);
+    assert_eq!(w.a.req("GET", access, None, t).await.1, own);
+    assert_eq!(w.a.req("POST", "/v1/code/repos/bo/notes/work", work(), t).await.0, StatusCode::CREATED);
+    assert_eq!(w.a.req("GET", "/v1/code/repos/ana/notes", None, t).await.0, StatusCode::NOT_FOUND);
+    w.set("bo", RepoPermission::Read);
+    let read = w.as_person("bo", "GET", settings, None).await.1;
+    assert_eq!(read["mode"], "full");
+    assert_eq!(read["manage"], true);
+    assert_eq!(read["repos"][0], json!({ "repo": "acme/api", "level": "read" }));
+    assert_eq!(read["repos"], w.a.req("GET", access, None, t).await.1);
+    assert_eq!(w.a.req("POST", "/v1/code/repos/acme/api/work", work(), t).await.0, StatusCode::FORBIDDEN);
+    w.set("bo", RepoPermission::Write);
+    assert_eq!(w.a.req("POST", "/v1/code/repos/acme/api/work", work(), t).await.0, StatusCode::CREATED);
+    w.settings(json!({ "personal_bots": false })).await;
+    assert_eq!(w.a.req("GET", access, None, t).await.1, own);
+    assert_eq!(w.a.req("GET", "/v1/code/repos/acme/api", None, t).await.0, StatusCode::NOT_FOUND);
+    w.settings(json!({ "personal_bots": true })).await;
+    assert_eq!(w.a.req("GET", "/v1/code/repos/acme/api", None, t).await.0, StatusCode::OK);
+    w.reach.by_user.lock().unwrap().remove("usr_bo");
+    assert_eq!(w.a.req("GET", access, None, t).await.1, own);
+
+    assert_eq!(w.as_person("bo", "PUT", access, Some(json!([]))).await.1, json!([]));
+    w.set("bo", RepoPermission::Write);
+    let restricted = w.as_person("bo", "GET", settings, None).await.1;
+    assert_eq!(restricted["mode"], "selected");
+    assert_eq!(restricted["available"].as_array().unwrap().len(), 4);
+    assert_eq!(w.a.req("GET", access, None, t).await.1, json!([]));
+    assert_eq!(w.as_person("bo", "PUT", access, Some(json!({ "mode": "full", "repos": [] }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(w.as_person("bo", "PUT", access, full()).await.0, StatusCode::OK);
+    assert_eq!(w.a.req("GET", access, None, t).await.1, restricted["available"]);
+
+    // An org bot never acquires the asker's own repos. The same turn loses write immediately.
+    let org_access = "/v1/code/agents/acme/bots/rev/access";
+    assert_eq!(w.as_person("bo", "PUT", org_access, full()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.a.req("PUT", org_access, full(), A).await.0, StatusCode::OK);
+    let (_, turn) = w.chat("bo", "check").await;
+    let token = w.a.code.mint_turn_token(&turn, i64::MAX).unwrap();
+    let t = Some(token.as_str());
+    assert_eq!(w.a.req("GET", "/v1/code/repos/bo/notes", None, t).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.a.req("POST", "/v1/code/repos/acme/api/work", work(), t).await.0, StatusCode::CREATED);
+    w.set("bo", RepoPermission::Read);
+    assert_eq!(w.a.req("POST", "/v1/code/repos/acme/api/work", work(), t).await.0, StatusCode::FORBIDDEN);
+    let effective = w.a.req("GET", org_access, None, t).await.1;
+    assert_eq!(effective.as_array().unwrap().len(), 3);
+    assert!(effective.as_array().unwrap().iter().all(|r| r["level"] == "read"));
+    w.reach.by_user.lock().unwrap().remove("usr_bo");
+    assert_eq!(w.a.req("GET", org_access, None, t).await.1, json!([]));
+}
+
 /// §4.1: a token named `agent:<x>` is a bot's: made only when the bot exists (400 `no_bot`),
 /// following it when it's renamed, and gone with it.
 #[tokio::test]
@@ -1017,27 +1086,48 @@ async fn starting_fresh_begins_a_new_conversation() {
 #[tokio::test]
 async fn a_bot_with_no_repo_still_answers_its_chat() {
     let w = world().await;
+    w.admin("ana", true);
     w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
     let url = w.a.serve().await;
     let home = Home::start(&w, &url).await;
-    let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([])), A).await;
+    let access = "/v1/code/agents/acme/bots/rev/access";
+    let (s, v) = w.as_person("ana", "PUT", access, Some(json!([]))).await;
     assert!(s.is_success(), "{v}");
     let (chat, first) = w.say("ana", "what can you do?", "n1").await;
     let c = home.nth("bot.start", 1).await;
     let Command::BotStart { project, branch, lead, prompt, mcp, .. } = &c.1 else { panic!("not a bot.start: {:?}", c.1) };
     assert!(*lead && project.is_none() && branch.is_empty(), "no checkout: {:?}", c.1);
     assert!(prompt.contains("## No repo in this chat") && !prompt.contains("acme/web") && !prompt.contains("## Remembering"), "{prompt}");
+    assert!(
+        prompt.contains("/dashboard/bots/acme/rev?settings=access"),
+        "{prompt}"
+    );
     let token = mcp.headers["Authorization"].strip_prefix("Bearer ").unwrap().to_string();
+    let (_, effective) = w.a.req("GET", access, None, Some(&token)).await;
+    assert_eq!(effective, json!([]));
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "I talk, plan and use roll's tools." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot1", 1, "completed");
     w.turn_until("ana", &first, "the first done", |t| t["state"] == "done").await;
-    let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([{ "repo": "acme/web", "level": "write" }])), A).await;
+    let grant = json!([{ "repo": "acme/infra", "level": "write" }, { "repo": "acme/web", "level": "write" }]);
+    let (s, v) = w.as_person("ana", "PUT", access, Some(json!({ "mode": "full" }))).await;
     assert!(s.is_success(), "{v}");
+    w.admin("ana", false);
     let (same, _) = w.say("ana", "now fix the retry test", "n2").await;
     assert_eq!(same, chat, "one chat");
-    let (_, thread, prompt, branch, _) = started(&home.nth("bot.start", 2).await);
+    let Command::BotStart { thread, project, branch, prompt, mcp, .. } = home.nth("bot.start", 2).await.1 else { unreachable!() };
     assert_eq!(thread, None, "a new conversation, in a checkout");
+    assert_eq!(project.unwrap().as_str(), "prj_infra", "the first writable repo by name");
+    let token = mcp.headers["Authorization"].strip_prefix("Bearer ").unwrap();
+    assert!(prompt.contains("Full access") && prompt.contains("acme/infra"), "{prompt}");
     assert!(branch.starts_with("bot/rev/") && !prompt.contains("No repo in this chat") && prompt.contains("I talk, plan"), "{branch}: {prompt}");
+    assert!(
+        !prompt.contains("?settings=access"),
+        "a member can't manage this bot: {prompt}"
+    );
+    let (_, effective) = w.a.req("GET", access, None, Some(token)).await;
+    assert_eq!(effective, grant);
+    let issue = json!({ "title": "Check the retry loop" });
+    assert_eq!(w.a.req("POST", "/v1/code/repos/acme/web/work", Some(issue), Some(token)).await.0, StatusCode::CREATED);
 }
 
 /// A denied checkout must neither copy code onto the person's machine nor prevent a reply.
@@ -3345,8 +3435,12 @@ async fn a_bot_changes_bots_within_its_persons_rights() {
     }
     let (s, e) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "pay", "credential": "owner_plan" })), tk).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_yours_to_change")), "{e}");
+    let body = json!({ "handle": "escape", "access": { "mode": "full" } });
+    assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots", Some(body), tk).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!({ "mode": "full" })), tk).await.0, StatusCode::BAD_REQUEST);
     for h in ["ivy", "jay"] {
         let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": h, "role": "Writes the docs" })), tk).await;
+        assert_eq!(v["access_mode"], "selected");
         assert_eq!((s, v["provider"].as_str(), v["home"]["kind"].as_str(), v["avatar"]["seed"].as_str()), (StatusCode::CREATED, Some("claude"), Some("machine"), Some(h)), "defaults on the server: {v}");
     }
     let (_, access) = w.a.req("GET", "/v1/code/agents/acme/bots/ivy/access", None, A).await;
@@ -3855,6 +3949,15 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     assert_eq!(titles("bo", "author=ANA").await, ["docs are stale"]);
     assert!(titles("bo", "assignee=BO&author=ana").await.is_empty());
     assert!(!titles("bo", "assignee=none").await.contains(&"flaky test".to_string()));
+    // A pull request ana opened with another author's name on it (a push's commits can carry
+    // one): her "Yours" still lists it.
+    let (s, opened) = w
+        .as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "named otherwise", "base": "main", "message": "m", "files": { "n.txt": { "content": "n\n" } }, "author": "Ana Lovelace" })))
+        .await;
+    assert_eq!((s, opened["author"].as_str()), (StatusCode::CREATED, Some("Ana Lovelace")), "{opened}");
+    let (_, mine) = w.as_person("ana", "GET", "/v1/code/repos/acme/web/changes?author=@me", None).await;
+    assert!(mine.as_array().unwrap().iter().any(|c| c["number"] == opened["number"]), "{mine}");
+    w.a.req("POST", &format!("/v1/code/changes/{}/close", opened["id"].as_str().unwrap()), None, A).await;
 
     // A page at a time (`before` and `before_id`, the last row's): every row once, none skipped.
     let all = inbox("bo", "?all=true").await.1;
@@ -4168,4 +4271,86 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(state, "landed");
+}
+
+/// Mail as the inbox's fake mailbox sends it: (the person's owner id, subject, text, the
+/// one-click link).
+#[derive(Default)]
+struct Mailed(Mutex<Vec<(String, String, String, String)>>);
+
+#[async_trait::async_trait]
+impl code_control::mail::Mailbox for Mailed {
+    fn on(&self) -> bool {
+        true
+    }
+    async fn send(&self, owner_id: &str, subject: &str, text: &str, unsubscribe: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push((owner_id.into(), subject.into(), text.into(), unsubscribe.into()));
+        Ok(())
+    }
+}
+
+/// Email follows the inbox (GitHub's notification emails): what writes a person's row queues
+/// their mail, one per pull request or issue per window, to them alone and only while they read
+/// the repo; their setting chooses what (off, participating, all), and one click on a mail's link
+/// stops it.
+#[tokio::test]
+async fn email_follows_the_inbox_as_each_person_chooses() {
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(str::to_string);
+        c.mail_window_ms = 0;
+    }))
+    .await;
+    let mailed = Arc::new(Mailed::default());
+    w.a.code.set_mailbox(mailed.clone());
+    let take = || std::mem::take(&mut *mailed.0.lock().unwrap());
+    let change = w.change("acme/web").await;
+    let say = |body: &'static str| {
+        let (w, change) = (&w, change.clone());
+        async move {
+            let (s, v) = w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": body }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{v}");
+        }
+    };
+
+    // Two mentions in a window: one mail, to bo alone (ana is never told of her own words).
+    say("@bo can you look?").await;
+    say("@bo and this too").await;
+    assert_eq!(w.a.code.send_mail().await.unwrap(), 1);
+    let sent = take();
+    let (to, subject, text, link) = &sent[0];
+    assert_eq!(to, &w.ids["bo"]);
+    assert!(subject.starts_with("[acme/web] c (#"), "{subject}");
+    assert!(text.starts_with("Ana mentioned you in pull request #") && text.contains("(1 more since)") && text.contains("> @bo can you look?"), "{text}");
+    assert!(text.contains(link.as_str()) && link.contains("/v1/code/email/unsubscribe?t="), "{text}");
+    assert_eq!(w.a.code.send_mail().await.unwrap(), 0, "sent once");
+
+    // The setting: a person's own (participating until they choose), off sends nothing.
+    let (s, v) = w.as_person("bo", "GET", "/v1/code/me/email", None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({ "level": "participating", "available": true })));
+    assert_eq!(w.as_person("bo", "PUT", "/v1/code/me/email", Some(json!({ "level": "loud" }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, v) = w.a.req("PUT", "/v1/code/me/email", Some(json!({ "level": "off" })), A).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_a_person")), "{v}");
+    w.as_person("bo", "PUT", "/v1/code/me/email", Some(json!({ "level": "off" }))).await;
+    say("@bo still there?").await;
+    assert_eq!(w.a.code.send_mail().await.unwrap(), 0);
+
+    // One click on a mail's link turns it off; a link roll didn't sign does nothing.
+    w.as_person("bo", "PUT", "/v1/code/me/email", Some(json!({ "level": "all" }))).await;
+    say("@bo one more").await;
+    w.a.code.send_mail().await.unwrap();
+    let (_, _, _, link) = take().pop().unwrap();
+    let path = &link[link.find("/v1/").unwrap()..];
+    let (s, page) = w.a.raw("GET", path, None, None).await;
+    assert!(s == StatusCode::OK && String::from_utf8_lossy(&page).contains("Unsubscribe"));
+    assert_eq!(w.a.raw("POST", &format!("{path}0"), None, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/me/email", None).await.1["level"], "all");
+    assert_eq!(w.a.raw("POST", path, None, None).await.0, StatusCode::OK);
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/me/email", None).await.1["level"], "off");
+
+    // Someone who no longer reads the repo gets nothing of it.
+    w.as_person("bo", "PUT", "/v1/code/me/email", Some(json!({ "level": "participating" }))).await;
+    say("@bo last one").await;
+    w.reach.by_user.lock().unwrap().remove("usr_bo");
+    assert_eq!(w.a.code.send_mail().await.unwrap(), 0);
+    assert!(take().is_empty());
 }

@@ -223,6 +223,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
         .merge(crate::viewed::routes())
+        .merge(crate::attachments::routes())
+        .merge(crate::mail::routes())
         .merge(crate::auto_land::routes())
         .merge(crate::releases::routes())
         .merge(crate::archive::routes())
