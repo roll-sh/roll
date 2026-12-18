@@ -663,16 +663,27 @@ impl roll_access::ApprovalChat for ChatCards {
 }
 
 /// roll code's MCP tools, fronted by `/v1/mcp` under product-prefixed names (`code_…`, `agents_…`).
-/// roll-access's answer for roll code's searches across repos: whether the request's grant (and a
-/// person's session grant beside it) may read a repo, resolved as the gate's list filter resolves
-/// each item (`Access::resource` with the product as the kind: the repo's workspace projects too).
+/// roll-access's answer for roll code's searches across repos: which repos the request's grant may
+/// read, decided as the gate's filter of the answer decides each of its items (`post_process`): the
+/// grant's rules as the gate handed them on and the policy's guardrails for this caller, each repo
+/// resolved as `Access::resource` resolves it (the product as the kind: its workspace projects too).
+/// Never the person's session grant beside a token of theirs: the gate holds a token within it only
+/// on a member product, and roll code isn't one (its rules hold none for roll code, so asking it
+/// emptied every search a person's token made).
 pub struct CodeReach(pub Arc<Access>);
 
 impl code_control::GrantReach for CodeReach {
-    fn reads(&self, ext: &axum::http::Extensions, repo: &str) -> bool {
-        let r = self.0.resource("code", "code", repo);
-        let ok = |g: &roll_auth::Grant| g.allows(&r, roll_auth::scope::Action::Read) == roll_auth::scope::Outcome::Allow;
-        roll_auth::Grant::on(ext).is_none_or(ok) && roll_auth::SessionGrant::on(ext).is_none_or(ok)
+    fn reader(&self, ext: &axum::http::Extensions) -> Option<Box<dyn Fn(&str) -> bool + Send + Sync>> {
+        use roll_auth::scope::{Action, Outcome, Target};
+        let grant = roll_auth::Grant::on(ext)?.scope.clone();
+        let policy = self.0.policy_now();
+        let admin = ext.get::<roll_auth::SignedIn>().is_some_and(|p| p.admin);
+        let guard = roll_access::guardrails::Guard::new(&policy, ext.get::<roll_auth::AgentCall>().is_some(), policy.exempt_admins && admin);
+        let access = self.0.clone();
+        Some(Box::new(move |repo: &str| {
+            let t = Target::One(access.resource("code", "code", repo));
+            guard.keeps(&t, Action::Read) && grant.outcome(&t, Action::Read) == Outcome::Allow
+        }))
     }
 }
 

@@ -560,8 +560,8 @@ struct SearchQuery {
 async fn search_documents(State(code): S, caller: Caller, ext: axum::http::Extensions, Q(q): Q<SearchQuery>) -> Result<Json<Value>> {
     // A scoped grant (the operator's caller here, narrowed by the gate) keeps only the repos it may
     // read before the page is cut.
-    let reach = code.grant_reach.get().filter(|_| roll_auth::Grant::on(&ext).is_some()).cloned();
-    let reads = |repo: &str| reach.as_ref().is_none_or(|r| r.reads(&ext, repo));
+    let reader = code.grant_reach.get().and_then(|r| r.reader(&ext));
+    let reads = |repo: &str| reader.as_ref().is_none_or(|r| r(repo));
     Ok(Json(code.search_documents(&caller, &q.q, q.kinds.as_deref(), q.limit.unwrap_or(20), &reads).await?))
 }
 
