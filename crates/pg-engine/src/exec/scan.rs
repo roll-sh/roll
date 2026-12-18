@@ -9425,7 +9425,9 @@ impl ScanNode {
             && let Some(f) = &self.plan.filter
             && let Some(implied) = implied_conjuncts(&self.plan)
         {
-            let whole = self.filter_row(key, bytes, f, ctx)?;
+            // (An index-only scan's row is made from its index entry, `bytes` being the entry's:
+            // the conjuncts its key range applies read only the index's columns, which it has.)
+            let whole = if self.ios_cols.is_some() { row.clone() } else { self.filter_row(key, bytes, f, ctx)? };
             for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(c, i)| i && !key_runs(c)) {
                 assert!(eval_bool(c, &whole, ctx).unwrap_or(true), "a row outside its index range");
             }
