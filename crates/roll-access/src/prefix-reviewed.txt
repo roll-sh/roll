@@ -368,8 +368,6 @@ PUT /v1/code/changes/{id}/viewed
 DELETE /v1/code/changes/{id}/viewed
 GET /v1/code/repos/{owner}/{repo}/attachments/{id}
 DELETE /v1/code/repos/{owner}/{repo}/attachments/{id}
-GET /v1/code/email/unsubscribe
-POST /v1/code/email/unsubscribe
 GET /v1/code/work/{id}/mute
 PUT /v1/code/work/{id}/mute
 DELETE /v1/code/work/{id}/mute
