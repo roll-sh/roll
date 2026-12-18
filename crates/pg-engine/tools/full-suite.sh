@@ -90,6 +90,17 @@ trap 'rm -f "$F/running"; rm -rf "$LOCK"' EXIT
 ident() { echo "$1 $(sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f20)"; }
 G="-c user.name=pg-engine-full-suite -c user.email=full-suite@localhost"
 rep() { echo "$*" >>"$RD/report"; }
+# git fetch, again when it fails (another fetch of this repository holds a ref's lock for a
+# moment: the gate's): FS_FETCH_TRIES times (6), FS_FETCH_WAIT seconds apart (10). A suite that
+# gave up at the first failure left the landed head unjudged until the next landing.
+fetch() {
+  n=1
+  until git "$@"; do
+    [ "$n" -lt "${FS_FETCH_TRIES:-6}" ] || return 1
+    log "fetch failed ($n): again in ${FS_FETCH_WAIT:-10} s"
+    n=$((n + 1)); sleep "${FS_FETCH_WAIT:-10}"
+  done
+}
 cap() { awk -v k="$1" '$1 == k && $2 ~ /^[1-9][0-9]*$/ {print $2; exit}' "$H/caps" 2>/dev/null; }
 
 # Run the train's stages $1 (tests $2) on the worktree as it is: status in $TD/status, the
@@ -237,7 +248,7 @@ push_revert() {
     fi
     return
   fi
-  git -C "$WT" fetch -q origin "$BRANCH"
+  fetch -C "$WT" fetch -q origin "$BRANCH"
   now=$(git -C "$WT" rev-parse "origin/$BRANCH")
   if [ "$now" != "$HEAD_O" ]; then
     ON=$now
@@ -305,10 +316,11 @@ judge() {
   n=$(wc -l <"$U")
   if [ "$n" = 0 ]; then VERDICT="red: needs a look: nothing landed since the last green head $(echo "$LAST" | cut -c1-9)"; return; fi
   rep "landed since the last green head $(echo "$LAST" | cut -c1-9): $(cut -d' ' -f1 "$U" | paste -sd' ' -)"
-  culprit=
+  culprit= tried=
   sus=$(suspect)
   if [ -n "$sus" ] && [ "$n" -gt 1 ]; then
     rep "suspect $(sed -n "${sus}p" "$U" | cut -d' ' -f1): the failing tests point at it"
+    tried=$sus
     try_revert "$sus" && culprit=$sus
   fi
   if [ -z "$culprit" ]; then
@@ -322,18 +334,21 @@ judge() {
       if green; then lo=$mid; else hi=$mid; fi
       rep "up to $(sed -n "${mid}p" "$U" | cut -d' ' -f1) (pass $((PASS - 1))): $(green && echo green || echo "failing $(failing)")"
     done
-    if [ "$hi" != "${sus:-}" ]; then try_revert "$hi" && culprit=$hi; fi
+    # (Not the suspect's again when its revert was run above. With one candidate landed nothing
+    # was: the first red head, 7e25030a67 on 2026-12-18, had one candidate, the failing tests
+    # pointed at it, and its revert was never tried: "no candidate's revert makes it green".)
+    if [ "$hi" != "$tried" ]; then try_revert "$hi" && culprit=$hi; fi
   fi
   if [ -z "$culprit" ]; then VERDICT="red: needs a look: ${WHY:-no candidate's revert makes it green}"; return; fi
   # shellcheck disable=SC2046
   push_revert $(sed -n "${culprit}p" "$U")
 }
 
-git -C "$REPO" fetch -q origin || { log "fetch failed"; exit 1; }
+fetch -C "$REPO" fetch -q origin || { log "fetch failed"; exit 1; }
 [ -d "$WT" ] || git -C "$REPO" worktree add -q --detach "$WT" "origin/$BRANCH"
 while :; do
   rm -f "$F/again"
-  git -C "$WT" fetch -q origin "$BRANCH" || { log "fetch failed"; break; }
+  fetch -C "$WT" fetch -q origin "$BRANCH" || { log "fetch failed"; break; }
   HEAD_O=$(git -C "$WT" rev-parse "origin/$BRANCH")
   if [ "$HEAD_O" = "$(cat "$F/seen" 2>/dev/null)" ]; then
     [ -e "$F/again" ] && continue

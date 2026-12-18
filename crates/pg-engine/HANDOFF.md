@@ -45095,6 +45095,14 @@ What bounds the gate after it: the tests stage at `pool 2` (its binaries' times 
 1,287 s: 645 s; `pool 3`: about 430 s, parallel_scan's own 411 s) and regress's engine side
 (spgist.sql 44 s against the reference's 1, alter_table 29 against 3, indexing 17 against 2).
 
+**The first red head, and a revert that was not tried** (cand/a363-15). The full suite judged
+7e25030a67 red twice (checked golden: "a row outside its index range", cand/a360-37b, the one
+candidate landed since the green head) and said "no candidate's revert makes it green" without
+running any: with one candidate the suspect step is skipped, and the step after it skipped the
+candidate too because it was the suspect. It now skips only a suspect whose revert was run;
+tools/test-full.py has the case (one candidate, suspect or not). The suite's fetches are tried
+again when they fail (another fetch holding a ref's lock ended it before).
+
 **A red batch, one pass** (cand/a363-10). A batch with a candidate at fault took the full pass,
 the flake check, log2(n) halving passes and one more on the rest, each a build of the engine.
 Before the halving batch-train.sh asks which candidate the failing tests point at (its changed

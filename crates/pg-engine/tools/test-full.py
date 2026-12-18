@@ -15,7 +15,8 @@ checked once only while marks/flaky is.
   the failing stages passed twice on exactly that tree, the revert is pushed through push.sh
   (which refuses it without the review full-suite.sh writes), the tree is the head's without
   that candidate, and the suite then runs on the new head: green;
-- red, it points at nobody: halving, then the same;
+- red, it points at nobody: halving, then the same; one candidate landed, suspect or not: the same;
+- a fetch that fails (another fetch holds a lock) is tried again;
 - a failing crash stage points at the candidate that changed the store;
 - a revert that does not apply, a failing test the flake ledger knows, no green head recorded:
   nothing pushed, "needs a look", and the head is not judged again;
@@ -212,6 +213,19 @@ def check(script):
     expect((s.run(), len(s.passes())), (0, 1), 'the same head again: no pass')
     assert not (s.root / 'systemctl').exists(), 'something was asked of the unit without a "fullweight" line'
     s.close()
+    # A fetch that fails twice (another fetch held a lock): the suite tries again and judges the head.
+    s = Scratch(script, {'c1': [DOCS]})
+    (s.root / 'home/.local/bin/git').write_text('#!/bin/sh\ncase " $* " in *" fetch "*) n=$(cat "$STUB_ROOT/fetch-fails" 2>/dev/null || echo 0)\n'
+                                              '  [ "$n" -gt 0 ] && { echo $((n - 1)) >"$STUB_ROOT/fetch-fails"; echo "fatal: cannot lock ref" >&2; exit 128; } ;; esac\n'
+                                              'exec /usr/bin/git "$@"\n')
+    (s.root / 'home/.local/bin/git').chmod(0o755)
+    (s.root / 'fetch-fails').write_text('2\n')
+    head = s.origin()
+    expect((s.run(FS_FETCH_WAIT='0.2'), s.green(), s.out.count('fetch failed (')), (0, head[0], 2), 'two failed fetches: exit, the green head, the tries logged')
+    (s.root / 'fetch-fails').write_text('50\n')
+    s2 = len(s.passes())
+    expect((s.run(FS_FETCH_WAIT='0.1', FS_FETCH_TRIES='3'), len(s.passes())), (1, s2), 'a fetch that keeps failing: exit 1, no pass')
+    s.close()
     # "fullweight N" in the caps file: the unit's CPU weight.
     s = Scratch(script, {'c1': [DOCS]}, caps='fullweight 40\n')
     s.run(FS_UNIT='pg-engine-full-suite-x')
@@ -250,6 +264,21 @@ def check(script):
     sh(*GIT, 'push', '-q', '--force', str(s.root / 'origin.git'), f'{head}:refs/heads/{BRANCH}', cwd=wt)
     r = subprocess.run(['sh', 'crates/pg-engine/tools/push.sh'], cwd=wt, env=dict(s.env, PUSH_DRY='1'), capture_output=True, text=True)
     assert r.returncode != 0 and "takes back other commits' work" in r.stderr, f'the guard let the revert through without a review: {r.stdout}{r.stderr}'
+    s.close()
+
+    # One candidate landed since the green head, and the failing test points at it: reverted (the
+    # first real red head was this case, and its revert was not tried).
+    s = Scratch(script, {'bad': [ALPHA]})
+    head = s.origin()[0]
+    s.run()
+    new = s.origin()[0]
+    assert new != head, 'one candidate, the suspect: nothing was pushed:\n' + '\n'.join(s.result())
+    expect((s.marks(new), stages(s)), ([], [FULL, 'build,checked', 'build,checked', 'build,checked', FULL]), 'one candidate, the suspect: the tree after, the passes')
+    s.close()
+    # One candidate, and the failing test points at nobody: the same.
+    s = Scratch(script, {'bad': [DOCS]})
+    s.run()
+    expect((s.marks(s.origin()[0]), len(s.passes())), ([], 5), 'one candidate, no suspect: the tree after, the passes')
     s.close()
 
     # Red, it points at nobody: halving, then the revert.
