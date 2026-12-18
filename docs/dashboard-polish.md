@@ -3073,7 +3073,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   previews'). One mail that can't be read no longer holds the rest; a setting lowered since a mail
   was queued holds it back.
 
-## Pull request assignees (#TAG)
+## Pull request assignees (#3008)
 
 - A pull request has an assignee (GitHub's): `PATCH {assignee}` gives it to someone who reads the
   repo (or null), a writer's only and never a bot's; someone else's assignment reaches theirs as an
