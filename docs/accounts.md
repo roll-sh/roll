@@ -219,7 +219,7 @@ The gate (`roll_auth::check`) resolves the cookie, then:
 | --- | --- | --- | --- | --- | --- |
 | operator token | admin | all projects | all clusters | everything | everything |
 | admin user | admin (the gate adds `Operator`) | all projects | all clusters | everything | everything |
-| other user | their own owner (`Caller::Owner`, token name `session`) | the projects they're members of, as their role allows (docs/members.md); roll secrets, roll previews, Redis and roll apps too | their own clusters, and their projects' | their own account | `403` |
+| other user | their own owner (`Caller::Owner`, token name `session`) | the projects they're members of, as their role allows (docs/members.md); roll secrets, roll previews, Postgres, Redis and roll apps too | their own clusters, and their projects' | their own account | `403` |
 | anonymous | public repos | `401` | `401` | sign-in routes | `401` |
 
 A person's own tokens, and the MCP clients they connect, reach the same products
