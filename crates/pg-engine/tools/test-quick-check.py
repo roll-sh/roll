@@ -13,7 +13,8 @@ wire, wire_waits and the lib. Checked:
 - the lines printed: diff, ports, build, tests, regress, iso, dump, all;
 - a build that fails prints "qc build FAIL", exits 1 and starts no reference suite;
 - while a batch train runs (a stand-in for the units tools/train-wait.sh looks at) the build goes
-  on and ends, and no test binary and no reference suite starts until the train has gone.
+  on and ends, and no test binary and no reference suite starts until the train has gone; the
+  build line's seconds are the build's, not the build's and the wait's.
 Half a minute.
 """
 import json
@@ -69,8 +70,9 @@ REF_SUITES = r'''ref_suite() {
 
 def quick_check(script, build_fails=False, train=False):
     """Run `script` in a scratch checkout: its lines (times out), exit status, cargos, suites, runs
-    (with `train`: and when the stand-in train ended, a second after the build; it is there from
-    the start, or with train='late' from the moment the first reference suite began)."""
+    (with `train`: and when the stand-in train ended, 6 seconds after the build; it is there from
+    the start, or with train='late' from the moment the first reference suite began; and the
+    seconds of the build line)."""
     with tempfile.TemporaryDirectory(prefix='qc-check-') as d:
         root = Path(d)
         tools = root / 'co/crates/pg-engine/tools'
@@ -113,7 +115,7 @@ def quick_check(script, build_fails=False, train=False):
                 built = lambda: (root / 'cargos').exists() and '"end"' in (root / 'cargos').read_text()
                 while not built():
                     time.sleep(0.05)
-                time.sleep(1)
+                time.sleep(6 if train != 'late' else 1)
                 gone.append(time.time())
                 running.unlink()
             threading.Thread(target=end_train, daemon=True).start()
@@ -123,6 +125,7 @@ def quick_check(script, build_fails=False, train=False):
         lines = [re.sub(r' \d+s\b', ' Ns', plain(l)) for l in r.stdout.splitlines()]
         read = lambda n: (root / n).read_text().splitlines() if (root / n).exists() else []
         began = [float(l.split()[1]) for l in read('ran') + read('suites')]
+        gone += [int(m.group(1)) for l in r.stdout.splitlines() for m in [re.match(r'qc build ok (\d+)s ', l)] if m]
         return lines, r.returncode, [json.loads(l) for l in read('cargos')], read('suites'), sorted(l.split()[0] for l in read('ran')), (gone, began)
 
 
@@ -155,6 +158,8 @@ def check(script):
     lines, rc, cargos, suites, ran, (gone, began) = quick_check(script, train=True)
     expect((rc, ran, len(suites)), (0, ['golden', 'lib', 'wire', 'wire_waits'], 3), 'with a train: exit status, runs, suites')
     assert gone and min(began) > gone[0], f'a test or a suite ran while the train did ({min(began) - gone[0]:.2f} s)'
+    took = [c['at'] for c in cargos if c['what'] == 'end'][0] - [c['at'] for c in cargos if c['what'] == 'start'][0]
+    assert gone[1] <= took + 3, f"the build line says {gone[1]} s for a build of {took:.1f} s: the wait for the train is in it"
 
     # A train that starts once the first suite runs: the tests and the next suites wait for it.
     lines, rc, cargos, suites, ran, (gone, began) = quick_check(script, train='late')

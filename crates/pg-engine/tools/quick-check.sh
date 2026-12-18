@@ -235,7 +235,7 @@ if [ $REF = 1 ]; then
 fi
 if ! skip clippy; then
   tc=$(now)
-  setsid cargo clippy -p pg-engine --all-targets --message-format=short >"$D/clippy.log" 2>&1 &
+  setsid sh -c 'cargo clippy -p pg-engine --all-targets --message-format=short >"$0/clippy.log" 2>&1; rc=$?; date +%s >"$0/clippy.end"; exit $rc' "$D" &
   CLIPPY=$!; KILLGRPS="$KILLGRPS $CLIPPY"
 fi
 t=$(now)
@@ -258,9 +258,13 @@ for l in sys.stdin:
 # suites start when their three harnesses are linked, while the rest builds.
 HARN=
 [ $REF = 1 ] && HARN="--test pg_regress --test pg_isolation --test pg_dump"
-setsid cargo test --profile "$PROF" -p pg-engine --no-run --message-format=json-render-diagnostics $HARN $ARGS \
-  >"$D/build.json" 2>>"$D/build.log" &
+: >"$D/build.json"
+setsid sh -c 'd=$1; shift; cargo test "$@" >"$d/build.json" 2>>"$d/build.log"; rc=$?; date +%s >"$d/build.end"; exit $rc' sh "$D" \
+  --profile "$PROF" -p pg-engine --no-run --message-format=json-render-diagnostics $HARN $ARGS &
 BUILD=$!; KILLGRPS="$KILLGRPS $BUILD"
+# A step's start as `line` wants it, for a step that ended at $1 (a file with the time) and not
+# now: a wait for the train may lie between.
+ended() { echo $(( $2 + $(now) - $(cat "$1" 2>/dev/null || now) )); }
 # The binaries built so far.
 built() { artifacts "" <"$D/build.json" >"$D/bins"; }
 if [ $REF = 1 ]; then
@@ -304,7 +308,7 @@ if [ $CRASH = 1 ]; then
     --features powerloss --test crash_random >"$D/build-power.json" 2>"$D/build-power.log" ) &
   POWERB=$!; KILLGRPS="$KILLGRPS $POWERB"
 fi
-line build ok "$t" "profile $PROF, $(wc -l <"$D/bins") test binaries"
+line build ok "$(ended "$D/build.end" "$t")" "profile $PROF, $(wc -l <"$D/bins") test binaries"
 if [ -n "${QC_CHECKED:-}" ]; then
   setsid cargo test --profile verify-checked -p pg-engine --no-run --message-format=json-render-diagnostics \
     $ARGS >"$D/build-checked.json" 2>"$D/build-checked.log" &
@@ -345,7 +349,7 @@ else:
 PY
   NEW=$(wc -l <"$D/clippy-new.txt")
   [ "$NEW" = 0 ] || fail clippy "$tc" "$NEW new warning(s) in changed files ($D/clippy-new.txt): $(head -1 "$D/clippy-new.txt")"
-  line clippy ok "$tc" "$(grep -c ': warning: ' "$D/clippy.log") warnings, none new in changed files"
+  line clippy ok "$(ended "$D/clippy.end" "$tc")" "$(grep -c ': warning: ' "$D/clippy.log") warnings, none new in changed files"
 fi
 
 # --- crate tests and the crash stage -------------------------------------------------------
