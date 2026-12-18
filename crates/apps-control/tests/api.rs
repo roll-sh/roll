@@ -3371,6 +3371,9 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     *w.fake.exec_answers.lock() = answer(xml(&[&[("database", Some("app")), ("name", Some("users")), ("kind", Some("BASE TABLE")), ("rows", Some("3"))]]));
     let (st, t) = call(&w.api, "GET", &format!("{base}/tables"), None).await;
     assert_eq!((st, &t["tables"]), (StatusCode::OK, &json!([{ "database": "app", "name": "users", "kind": "table", "rows": 3 }])), "{t}");
+    // Its estimate is the server's now, not one MySQL kept for a day (review 34, finding 3).
+    let (_, command, _) = w.fake.commands_env.lock().last().cloned().unwrap();
+    assert!(command.contains("information_schema_stats_expiry = 0"), "{command}");
     *w.fake.exec_answers.lock() = answer(xml(&[&[("id", Some("1")), ("note", None)], &[("id", Some("2")), ("note", Some("NULL"))], &[("id", Some("3")), ("note", Some("x"))]]));
     let (st, q) = call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "query": "SELECT * FROM users WHERE note <> 'hunter2';", "limit": 2 }))).await;
     assert_eq!(st, StatusCode::OK, "{q}");

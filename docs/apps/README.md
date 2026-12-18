@@ -7732,20 +7732,28 @@ proxy` reaches its management UI.
 - **The table browser.** A table opens on its first 100 rows. A click on a column's header sorts by
   it (ascending, descending, off; with Shift, a second and third column after it), the bar above
   the grid adds filters (every one must match), and the pager moves 100 rows at a time ("rows
-  101–200 of ~12,400", the table's estimate from `…/tables` while nothing filters it). It knows the
+  101–200 of ~12,400", the table's estimate from `…/tables` while nothing filters it; MySQL's read
+  with `information_schema_stats_expiry = 0`, since MySQL otherwise keeps a table's count for a
+  day, review 34, finding 3). It knows the
   table, as Supabase's table editor does: each header shows its column's type under its name (a key
   beside a primary key's), from the columns read's `fields` (MySQL's `column_type`, Postgres'
   `format_type`, the BSON types a collection's first 100 documents hold there). A filter offers what
   its column's type takes: a date or timestamp `before` and `after` (a date input; the server reads
   the date's digits and writes the literal itself, `DATE'…'`/`TIMESTAMP'…'` on MySQL, an untyped
-  constant on Postgres, a BSON date in UTC on MongoDB, and refuses anything else with a 400), a
-  boolean `is true` and `is false`, JSON `has key` (Postgres' `?` on the column as `jsonb`, MySQL's
-  `JSON_CONTAINS_PATH` with the key a JSON string in the path, MongoDB's `$exists`; a key with a
-  `.` or a leading `$` is a 400 there) and contains, text `=`, `≠` and contains, a number `=`, `≠`,
+  constant on Postgres, a BSON date in UTC on MongoDB, and refuses anything else, a day its month
+  hasn't too, with a 400), a boolean `is true` and `is false`, JSON `has key` (a key at the top of
+  a JSON object: Postgres' `?` on the column as `jsonb` when it's an object, MySQL's
+  `JSON_CONTAINS_PATH` with the key a JSON string in the path, MongoDB's `$exists` on
+  `<field>.<key>`, where a key with a `.` or a leading `$` is a 400; an array, a string or a number
+  has no key, except on MongoDB, whose path steps into arrays: an array matches when one of its
+  objects has the key, or for a key of digits when it has that element) and contains, text `=`, `≠` and contains, a number `=`, `≠`,
   `<` and `>`, and a nullable one is null and is not null (a column whose type isn't known, every
   one but the typed ones). A foreign key's cell is a link (`pg_constraint`, `KEY_COLUMN_USAGE`; one
   column of a composite key filters on that column alone) that opens the table it references
-  filtered to that value (`=` on the referenced column), through the same address. The address keeps the table, its sort,
+  filtered to that value (`=` on the referenced column), through the same address; plain text
+  ("in <schema>.<table>, which this view can't open") when that table isn't in the tables list,
+  which holds only those the reader may read (MySQL's `information_schema`; a linked Postgres'
+  `has_table_privilege` and its schema's `USAGE`), unless the list was cut. The address keeps the table, its sort,
   filters and page (`?tab=data&table=…&db=…&sort=…&where=…&page=…`, `pg=<ref>` for a linked
   Postgres), so a view can be sent; Download (CSV or JSON) downloads the view from its first row.
   Pages hold still (review 33, finding 7): every read ends its order with the table's primary
