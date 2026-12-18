@@ -116,18 +116,13 @@ pub enum DeveloperDefault {
 
 /// The products whose routes are open to members (docs/members.md, "Phasing": v1 is workspace and
 /// secrets, v1.1 previews and search, then the MCP gateway's upstreams homed in a project, then
-/// Postgres, Redis and roll apps). Other products' routes keep answering a person as they did.
-pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search", "mcp", "postgres", "redis", "apps"];
+/// Redis and roll apps). Other products' routes keep answering a person as they did.
+pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search", "mcp", "redis", "apps"];
 
 /// Member products whose resources have no environments (a database is protected or not as a
 /// whole, its own mark): a developer's environments, when the membership names some, narrow
 /// nothing there, and their default (what isn't protected) is what they reach.
 const WHOLE: &[&str] = &["redis"];
-
-/// Member products a developer only reads, as a viewer: Postgres has no protection mark of its own
-/// yet (docs/members.md), so nothing tells a production database from another, and every one is
-/// its project's admins' to change.
-const READ_ONLY_FOR_DEVELOPERS: &[&str] = &["postgres"];
 
 /// The built-in roles (D1: `viewer`, `developer`, `admin`, `owner`), weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -214,7 +209,6 @@ pub fn rules(m: &Membership) -> Vec<Rule> {
         let viewer: &[Action] = if decisions::VIEWER_REVEALS { &[Action::Read, Action::Reveal] } else { &[Action::Read] };
         match m.role {
             Role::Viewer => out.push(on(product, p, viewer)),
-            Role::Developer if READ_ONLY_FOR_DEVELOPERS.contains(product) => out.push(on(product, p, viewer)),
             Role::Developer => {
                 out.push(on(product, p, viewer));
                 let full = on(product, p, &[Action::Read, Action::Write, Action::Reveal]);
@@ -368,8 +362,6 @@ mod tests {
             assert_eq!(weakest_allowed("redis", Action::Read), Some(Role::Viewer));
             assert_eq!(weakest_allowed("redis", Action::Reveal), Some(Role::Developer));
             assert_eq!(weakest_allowed("redis", Action::Delete), Some(Role::Admin), "deletes stay with admins");
-            assert_eq!(weakest_allowed("postgres", Action::Read), Some(Role::Viewer));
-            assert_eq!(weakest_allowed("postgres", Action::Write), Some(Role::Admin), "no mark tells production from the rest yet");
             assert_eq!(weakest_allowed("apps", Action::Write), Some(Role::Developer));
             assert_eq!(weakest_allowed("apps", Action::Deploy), Some(Role::Admin), "production deploys stay with admins");
         }

@@ -177,13 +177,7 @@ impl Control {
     /// password), since the proxy refuses the superuser's logins: a branch's own role signs in
     /// with its `app_connection_uri`.
     pub fn connection_uri(&self, project: &Project, endpoint_id: &str) -> String {
-        self.connection_uri_as(project, endpoint_id, self.config.tenant_superuser)
-    }
-
-    /// [`Control::connection_uri`], with the superuser's login only when `superuser` (a person
-    /// who isn't roll's admin never holds it: `api::superuser`).
-    pub fn connection_uri_as(&self, project: &Project, endpoint_id: &str, superuser: bool) -> String {
-        let login = if superuser && self.config.tenant_superuser { format!("{SUPERUSER}:{}@", project.password) } else { String::new() };
+        let login = if self.config.tenant_superuser { format!("{SUPERUSER}:{}@", project.password) } else { String::new() };
         match &self.config.public_domain {
             Some(domain) => format!("postgres://{login}{endpoint_id}.{domain}:{}/main?sslmode=require", self.config.public_port),
             None => format!("postgres://{login}{}:{}/main?options=endpoint%3D{endpoint_id}&sslmode=disable", self.config.public_host, self.config.public_port),

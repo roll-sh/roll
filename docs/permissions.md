@@ -601,11 +601,8 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `roll db branch`, `roll db replica` and the dashboard make it and show it). Write-only and read-only grants run as
   above either way. rolld decides it with `ROLL_POSTGRES_TENANT_SUPERUSER`: off by default behind
   the edge (`ROLL_EDGE=1`, roll's hosted fleet), on everywhere else; a self-hosted operator keeps
-  the superuser. A person who isn't roll's admin never holds it, on either (docs/members.md,
-  "Built-in roles"): with no `Operator` beside their `SignedIn`, an `admin` grant's write SQL runs
-  as the branch's own role and their answers carry no superuser login or password
-  (`"tenant_superuser": false` for them). `crates/pg-control/tests/e2e.rs`
-  (`tenants_hold_the_superuser_only_where_they_may`) checks all three.
+  the superuser. `crates/pg-control/tests/e2e.rs` (`tenants_hold_the_superuser_only_where_they_may`)
+  checks both.
 
   Decided 2026-12-02 with roll apps, and why. A self-hosted operator's SQL editor still fires the
   triggers of the app's own tables, because the operator and the app's owner are the same party
@@ -1420,8 +1417,8 @@ A signed-in person who isn't an admin (D9: roll's admin accounts stay the operat
 (`Authorizer::handle_session`), which builds `GrantKind::Session` from their memberships now (one
 indexed read in the workspace, never cached) and, on a **member product's** row (workspace and
 secrets in v1, previews and search in v1.1, `roll_auth::roles::MEMBER_PRODUCTS`), decides it as a
-token's: the row, the resource, the rules (and, since, the MCP gateway's upstreams, Postgres, Redis
-and roll apps). Making a project is the person's own
+token's: the row, the resource, the rules (and, since, the MCP gateway's upstreams, Redis and
+roll apps). Making a project is the person's own
 (`catalog::PERSON_OWN`), and so is a search cluster made without `X-Roll-Project`
 (`catalog::PERSON_OWN_UNPLACED`). Every other route goes on as it did.
 
