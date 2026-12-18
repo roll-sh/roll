@@ -2342,6 +2342,63 @@ fn seq_projected_body() {
     }
     assert!(!out(&mut s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT k FROM sp")[0].starts_with("ERROR"));
     assert_eq!(SEQ_PROJECTED.load(Relaxed), before, "scans that make whole rows");
+    // (`next` makes such a scan's rows itself, `ScanNode::plain_rows`: whole rows and system
+    // columns too, the same as `emit` makes them for the scan a filter keeps to it. A filter
+    // that turns rows away is still applied, and a locking scan still locks: another
+    // session's NOWAIT finds the row taken.)
+    for (cols, rest) in [("*", " OFFSET 19990"), ("ctid, k", " OFFSET 19990"), ("xmin = xmin, tableoid::regclass, t", " LIMIT 5 OFFSET 7000")] {
+        check(&mut s, &format!("SELECT {cols} FROM sp{rest}"), &format!("SELECT {cols} FROM sp WHERE id > 0{rest}"), 0);
+    }
+    assert_eq!(out(&mut s, "SELECT id FROM sp WHERE id % 4000 = 7"), ["[Int4(7)]", "[Int4(4007)]", "[Int4(8007)]", "[Int4(12007)]", "[Int4(16007)]"]);
+    let mut other = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    s.query("BEGIN").unwrap();
+    assert_eq!(out(&mut s, "SELECT id FROM sp LIMIT 3 FOR UPDATE").len(), 3);
+    let taken = out(&mut other, "SELECT id FROM sp WHERE id = 2 FOR UPDATE NOWAIT");
+    assert!(taken[0].starts_with("ERROR: could not obtain lock on row"), "a locking scan's rows are locked: {taken:?}");
+    s.query("COMMIT").unwrap();
+    assert_eq!(out(&mut other, "SELECT id FROM sp WHERE id = 2 FOR UPDATE NOWAIT"), ["[Int4(2)]"]);
+    // (An OFFSET's skipped rows are passed over unmade by such a scan, `ScanNode::skip_rows`,
+    // counted by `SEQ_SKIPPED`: the rows after them are the ones the scan that makes every
+    // row gives. Not a filtered scan's, nor rows an expression is evaluated over: those are
+    // made, as PostgreSQL makes them (a division by zero in a skipped row is raised).)
+    use pg_engine::exec::scan::SEQ_SKIPPED;
+    for (q, unmade) in [
+        ("SELECT * FROM sp OFFSET 19990", 19989),
+        // (A LIMIT with the OFFSET is the scan's own bound, `ScanPlan::limit`: its rows are
+        // made, as before. Left for the next candidate.)
+        ("SELECT id, k FROM sp LIMIT 4 OFFSET 12345", 0),
+        // (A system column is a value the projection makes: its rows are made.)
+        ("SELECT ctid, t FROM sp OFFSET 19996", 0),
+        ("SELECT k FROM sp OFFSET 30000", 19999),
+        ("SELECT k + 1 FROM sp OFFSET 19990", 0),
+        ("SELECT * FROM sp WHERE id > 0 OFFSET 19990", 0),
+    ] {
+        let before = SEQ_SKIPPED.load(Relaxed);
+        let got = out(&mut s, q);
+        assert_eq!(SEQ_SKIPPED.load(Relaxed) - before, unmade, "{q}: rows passed over unmade");
+        let made = match q.contains("WHERE") {
+            true => q.replace("WHERE id > 0", "WHERE id > -1"),
+            false => q.replace(" FROM sp", " FROM sp WHERE id > 0"),
+        };
+        assert_eq!(got, out(&mut s, &made), "{q}");
+    }
+    assert!(out(&mut s, "SELECT 1 / (id - 5) FROM sp OFFSET 100")[0].starts_with("ERROR: division by zero"));
+    // (Under EXPLAIN ANALYZE the scan returns the skipped rows, each counted: none passed
+    // over unmade. And a locking statement's OFFSET: the rows it skips are locked with the
+    // ones it gives, as PostgreSQL's LockRows under its Limit locks them; the rows it never
+    // reached are not.)
+    let before = SEQ_SKIPPED.load(Relaxed);
+    let plan = out(&mut s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM sp LIMIT 5 OFFSET 100");
+    assert!(plan.iter().any(|l| l.contains("Seq Scan on sp (actual rows=105.00 loops=1)")), "{plan:?}");
+    assert_eq!(SEQ_SKIPPED.load(Relaxed), before, "EXPLAIN ANALYZE counts the skipped rows one at a time");
+    let mut locker = engine.connect(3, "postgres", "postgres", "t").unwrap();
+    s.query("BEGIN").unwrap();
+    assert_eq!(out(&mut s, "SELECT id FROM sp LIMIT 2 OFFSET 3 FOR UPDATE"), ["[Int4(4)]", "[Int4(5)]"]);
+    for (id, locked) in [(1, true), (3, true), (4, true), (5, true), (7, false)] {
+        let got = out(&mut locker, &format!("SELECT id FROM sp WHERE id = {id} FOR UPDATE NOWAIT"));
+        assert_eq!(got[0].starts_with("ERROR: could not obtain lock on row"), locked, "row {id} under a locking OFFSET: {got:?}");
+    }
+    s.query("COMMIT").unwrap();
     // (A cursor read in parts; one a row is updated through, which reads its rows' keys.)
     let fetches = |s: &mut Session, q: &str| {
         s.query("BEGIN").unwrap();
@@ -2390,6 +2447,8 @@ fn seq_projected_body() {
         ("k", " OFFSET 2990", 1),
         ("id, k", " LIMIT 6 OFFSET 1000", 1),
         ("length(big), k", " OFFSET 2990", 1),
+        // (Whole rows of the tracked table, `next`'s own way against `emit`'s.)
+        ("*", " OFFSET 2994", 0),
         ("id, length(big)", " OFFSET 2990", 1),
         ("big", " LIMIT 1 OFFSET 4", 1),
     ] {

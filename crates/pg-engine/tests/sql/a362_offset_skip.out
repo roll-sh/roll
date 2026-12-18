@@ -1,0 +1,143 @@
+> CREATE TABLE a362_os (id int, k int, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a362_os SELECT i, i % 40, 'v' || i FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT * FROM a362_os OFFSET 2995
+id:int4 | k:int4 | t:text
+2996 | 36 | v2996
+2997 | 37 | v2997
+2998 | 38 | v2998
+2999 | 39 | v2999
+3000 | 0 | v3000
+-- SELECT 5
+
+> SELECT id, k FROM a362_os LIMIT 3 OFFSET 2000
+id:int4 | k:int4
+2001 | 1
+2002 | 2
+2003 | 3
+-- SELECT 3
+
+> SELECT t FROM a362_os LIMIT 2 OFFSET 1
+t:text
+v2
+v3
+-- SELECT 2
+
+> SELECT id FROM a362_os OFFSET 3000
+id:int4
+-- SELECT 0
+
+> SELECT id FROM a362_os OFFSET 5000
+id:int4
+-- SELECT 0
+
+> SELECT k + 1, id FROM a362_os OFFSET 2997
+?column?:int4 | id:int4
+39 | 2998
+40 | 2999
+1 | 3000
+-- SELECT 3
+
+> SELECT id FROM a362_os WHERE k = 7 OFFSET 70
+id:int4
+2807
+2847
+2887
+2927
+2967
+-- SELECT 5
+
+> SELECT generate_series(1, 2), id FROM a362_os OFFSET 5997
+generate_series:int4 | id:int4
+2 | 2999
+1 | 3000
+2 | 3000
+-- SELECT 3
+
+> SELECT id, generate_series(1, id % 3) FROM a362_os LIMIT 4 OFFSET 2990
+id:int4 | generate_series:int4
+2990 | 2
+2992 | 1
+2993 | 1
+2993 | 2
+-- SELECT 4
+
+> SELECT 1 / (id - 5) FROM a362_os OFFSET 100
+ERROR 22012: division by zero
+
+> SELECT 1 / (id - 500) FROM a362_os LIMIT 2 OFFSET 100
+?column?:int4
+0
+0
+-- SELECT 2
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a362_os OFFSET 2990
+QUERY PLAN:text
+Limit (actual rows=10.00 loops=1)
+  ->  Seq Scan on a362_os (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id, k FROM a362_os LIMIT 5 OFFSET 100
+QUERY PLAN:text
+Limit (actual rows=5.00 loops=1)
+  ->  Seq Scan on a362_os (actual rows=105.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k + 1 FROM a362_os OFFSET 2995
+QUERY PLAN:text
+Limit (actual rows=5.00 loops=1)
+  ->  Seq Scan on a362_os (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id FROM a362_os OFFSET 5000
+QUERY PLAN:text
+Limit (actual rows=0.00 loops=1)
+  ->  Seq Scan on a362_os (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> BEGIN
+-- BEGIN
+
+> SELECT id FROM a362_os LIMIT 2 OFFSET 3 FOR UPDATE
+id:int4
+4
+5
+-- SELECT 2
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id FROM a362_os LIMIT 2 OFFSET 3 FOR UPDATE
+QUERY PLAN:text
+Limit (actual rows=2.00 loops=1)
+  ->  LockRows (actual rows=5.00 loops=1)
+        ->  Seq Scan on a362_os (actual rows=5.00 loops=1)
+-- EXPLAIN
+
+> COMMIT
+-- COMMIT
+
+> BEGIN
+-- BEGIN
+
+> DECLARE a362_oc NO SCROLL CURSOR FOR SELECT id FROM a362_os OFFSET 2996
+-- DECLARE CURSOR
+
+> FETCH 2 FROM a362_oc
+id:int4
+2997
+2998
+-- FETCH 2
+
+> FETCH 5 FROM a362_oc
+id:int4
+2999
+3000
+-- FETCH 2
+
+> COMMIT
+-- COMMIT
+
