@@ -97,7 +97,7 @@ export function ProjectCard({ project: p, ws, lives }: { project: WorkspaceProje
   return (
     <Link
       href={`/dashboard/projects/${p.id}`}
-      className="group flex flex-col gap-3 rounded-xl border border-line-2 bg-sheet p-3 shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover"
+      className={`group flex flex-col gap-3 rounded-xl border ${ws.fresh?.has(p.id) ? "rise " : ""} border-line-2 bg-sheet p-3 shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover`}
     >
       <div className="flex items-center gap-2.5">
         <ProjectIcon project={p} className="size-8" />

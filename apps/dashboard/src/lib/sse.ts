@@ -50,6 +50,10 @@ export interface SseOptions {
   onOpen?: (open: boolean) => void;
   /** Delays between reconnects, in ms; the last one repeats. */
   backoff?: number[];
+  /** An answer that isn't worth trying again (a credential refused, a cap reached): no more
+   * reconnects, and `onStopped` hears why. */
+  stopOn?: (status: number) => boolean;
+  onStopped?: (status: number) => void;
   fetch?: typeof fetch;
 }
 
@@ -71,6 +75,11 @@ export function streamSse(url: string | (() => string), opts: SseOptions): () =>
       }
       try {
         const res = await doFetch(target, withSession({ headers: { accept: "text/event-stream", ...opts.headers?.() }, signal: ctrl.signal, cache: "no-store" }));
+        if (!res.ok && opts.stopOn?.(res.status)) {
+          opts.onOpen?.(false);
+          opts.onStopped?.(res.status);
+          return;
+        }
         if (!res.ok || !res.body) throw new Error(`${res.status}`);
         opts.onOpen?.(true);
         attempt = 0;

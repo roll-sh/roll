@@ -6,7 +6,7 @@ import { secretsApi } from "@/lib/secrets-api";
 import { toFix } from "@/lib/secrets-health";
 import type { Search } from "@/lib/search";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import { CARD_H, CARD_W, CREATABLE, freeSpot, GAP_X, KIND_BLURB, KIND_LABEL, mcpUpstream, missing, resourceKey, service as serviceView, spotAt, spotNear, suggestName, trafficLines, untangle, type ResourceView } from "@/lib/workspace-resources";
+import { CARD_H, CARD_W, CREATABLE, freeSpot, GAP_X, KIND_BLURB, KIND_LABEL, mcpUpstream, missing, resourceKey, service as serviceView, spotAt, spotNear, suggestName, trafficLines, untangle, withProvisioning, type ResourceView } from "@/lib/workspace-resources";
 import { saveSecretsSpot, secretsSpot, type SecretsSpot } from "@/lib/workspace-secrets-card";
 import { manages } from "@/lib/workspace-members";
 import { useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
@@ -194,6 +194,13 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const page = useRef<HTMLDivElement>(null);
 
   useEffect(() => setSelected(null), [project.id]);
+  // `?card=kind:ref` (a bot's receipt, a link from outside) opens that card, once it's here: a
+  // resource made a moment ago arrives on the live feed.
+  const askedCard = useLocation({ select: (l) => (l.search as { card?: string }).card });
+  const hasAsked = !!askedCard && project.resources.some((r) => resourceKey(r) === askedCard);
+  useEffect(() => {
+    if (askedCard && hasAsked) setSelected(askedCard);
+  }, [askedCard, hasAsked]);
 
   const resourceCards: Card[] = useMemo(() => {
     // In the order they were added: a card that covers an earlier one is drawn in the next free cell.
@@ -202,7 +209,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     return [
       ...placed.map((r, i): Card => {
         const key = resourceKey(r);
-        return { type: "placed", key, x: at[i].x, y: at[i].y, view: ws.inventory.get(key) ?? missing(r, ws.refused, ws.unread), addedAt: r.added_at };
+        // Still being made, or its making failed: said on the card over what its product says.
+        return { type: "placed", key, x: at[i].x, y: at[i].y, view: withProvisioning(ws.inventory.get(key), r) ?? missing(r, ws.refused, ws.unread), addedAt: r.added_at };
       }),
       ...staged.map((s): Card => ({ type: "staged", key: s.id, x: s.x, y: s.y, staged: s })),
     ];
