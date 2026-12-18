@@ -65,6 +65,9 @@
 //! - `PGREGRESS_SERIAL=1`: each file on the reference, then on the engine, then the next file.
 //!   By default the reference runs the schedule ahead on a thread of its own and the engine
 //!   follows file by file (the main suite; a contrib module's files run one side after the other).
+//! - `PGREGRESS_GROUPS=1` (an experiment): each `test:` line's files side by side on both
+//!   servers, as pg_regress runs the schedule. Not the suite's bar: the units' verdicts can
+//!   differ from the run in the schedule's order for reasons of concurrency alone.
 //! - `PGREGRESS_KEEP=1`: keep the reference's database, roles and tablespaces (and the engine's
 //!   data directory, `$PGREGRESS_DIR/enginedata`) at the end, e.g. to dump the regression
 //!   database as `tests/pg_dump.rs` does.
@@ -729,6 +732,16 @@ fn ensure_suite(cfg: &Config) {
 
 fn sh(cmd: &mut Command) -> bool {
     cmd.status().is_ok_and(|s| s.success())
+}
+
+/// The schedule's groups: a `test:` line's files, which pg_regress runs side by side.
+fn read_schedule_groups(path: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(path)
+        .expect("parallel_schedule")
+        .lines()
+        .filter_map(|l| l.strip_prefix("test:"))
+        .map(|l| l.split_whitespace().map(str::to_string).collect())
+        .collect()
 }
 
 fn read_schedule(path: &Path) -> Vec<String> {
@@ -1728,7 +1741,7 @@ fn last_marker(out: &str) -> Option<usize> {
 /// (output, statuses, resumes, restarted).
 fn run_engine_file(
     cfg: &Config,
-    engine: &mut EngineProc,
+    engine: &std::sync::Mutex<&mut EngineProc>,
     app: &str,
     text: &str,
     ref_out: &str,
@@ -1788,6 +1801,8 @@ fn run_engine_file(
         out.push_str(&o);
         statuses.push(st);
         // (Without running a statement in contrib mode: pg_stat_statements would count it.)
+        // (One file's check and restart at a time: PGREGRESS_GROUPS runs files side by side.)
+        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
         let alive = engine.child.try_wait().ok().flatten().is_none()
             && if contrib_mode() {
                 psql(cfg, &eng, db_name(), "pg_regress", b"\\echo alive\n", 20).1 == "ok"
@@ -1801,6 +1816,7 @@ fn run_engine_file(
             engine.restart();
             restarted = true;
         }
+        drop(engine);
         // The unit psql stopped in.
         let failed = last_marker(&out).map_or(0, |k| k + 1);
         let resumable = matches!(st, "timeout" | "connection lost") || !alive;
@@ -1863,7 +1879,42 @@ fn run_all(cfg: &Config, schedule: &[String]) {
     // it after a crash). Each side has its server, its database and its psql; one after the
     // other, a quarter of the suite's time was the engine waiting for the reference (151 s of
     // 658 in a train of 2026-12-18). PGREGRESS_SERIAL=1: one after the other, as before.
-    if std::env::var("PGREGRESS_SERIAL").is_ok_and(|v| v == "1") {
+    if std::env::var("PGREGRESS_GROUPS").is_ok_and(|v| v == "1") {
+        // An experiment (agent 363): each `test:` line's files side by side, on the reference
+        // and then on the engine, as pg_regress runs its parallel schedule. The engine is then
+        // seen under concurrent sessions, which the run in the schedule's order never shows; a
+        // panic in the engine's log is put down to every file of its group.
+        let wanted: BTreeSet<&String> = schedule.iter().collect();
+        let groups: Vec<Vec<String>> = read_schedule_groups(&cfg.src.join("parallel_schedule"))
+            .into_iter()
+            .map(|g| g.into_iter().filter(|t| wanted.contains(t)).collect::<Vec<_>>())
+            .filter(|g| !g.is_empty())
+            .collect();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<RefRun>>(2);
+        std::thread::scope(|scope| {
+            let (before, groups, log) = (&before, &groups, &log);
+            scope.spawn(move || {
+                for group in groups {
+                    let runs: Vec<RefRun> = std::thread::scope(|g| {
+                        let handles: Vec<_> = group.iter().map(|test| g.spawn(move || run_reference(cfg, test, before))).collect();
+                        handles.into_iter().filter_map(|h| h.join().unwrap()).collect()
+                    });
+                    if tx.send(runs).is_err() {
+                        break;
+                    }
+                }
+            });
+            let shared = std::sync::Mutex::new(&mut engine);
+            for runs in rx {
+                std::thread::scope(|g| {
+                    for r in runs {
+                        let shared = &shared;
+                        g.spawn(move || run_engine_shared(cfg, shared, log, r));
+                    }
+                });
+            }
+        });
+    } else if std::env::var("PGREGRESS_SERIAL").is_ok_and(|v| v == "1") {
         for test in schedule {
             run_test(cfg, &mut engine, &log, test, &before);
         }
@@ -2102,6 +2153,11 @@ fn run_reference(cfg: &Config, test: &str, before: &BTreeSet<String>) -> Option<
 
 /// The engine's half of `run_test`, and the file's line.
 fn run_engine(cfg: &Config, engine: &mut EngineProc, log: &Path, r: RefRun) {
+    run_engine_shared(cfg, &std::sync::Mutex::new(engine), log, r)
+}
+
+/// `run_engine` for an engine several files run on at once (PGREGRESS_GROUPS).
+fn run_engine_shared(cfg: &Config, engine: &std::sync::Mutex<&mut EngineProc>, log: &Path, r: RefRun) {
     let RefRun { test, app, text, ref_out, ref_st, ref_secs, ref_edited } = r;
     let log_start = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
     let t0 = Instant::now();
