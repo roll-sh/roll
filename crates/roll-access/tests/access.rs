@@ -6864,7 +6864,7 @@ async fn a_routines_turn_deploys_staging_on_its_standing_approval_only() {
     d.people.set_admin("usr_ana", true);
     let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "read": "allow", "write": "allow" } }])).unwrap();
     let until = code_sql::now_ms() + 60_000;
-    let mint = |turn: &str| d.access.mint_turn(roll_access::store::NewGrant { name: format!("bot @rev · {turn}"), rules: rules.clone(), ..Default::default() }, until, Some("usr_ana"), "bot_rev");
+    let mint = |turn: &str| d.access.mint_turn(roll_access::store::NewGrant { name: format!("bot @rev · {turn}"), rules: rules.clone(), ..Default::default() }, until, Some("usr_ana"), "bot_rev", None);
     let staging = "/v1/apps/services/svc_web/environments/staging/deploys";
     let (with, t1) = mint("btn_1").await.unwrap();
     let (without, t2) = mint("btn_2").await.unwrap();
