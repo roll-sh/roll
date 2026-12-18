@@ -45119,6 +45119,9 @@ running any: with one candidate the suspect step is skipped, and the step after 
 candidate too because it was the suspect. It now skips only a suspect whose revert was run;
 tools/test-full.py has the case (one candidate, suspect or not). The suite's fetches are tried
 again when they fail (another fetch holding a ref's lock ended it before).
+Before a head the suite now waits for a waiting measurement only while no batch train runs
+(the measurement waits for that too) and 10 minutes at most (cand/a363-16): it had stood its
+30 minutes for one that back-to-back gates kept out.
 
 **A red batch, one pass** (cand/a363-10). A batch with a candidate at fault took the full pass,
 the flake check, log2(n) halving passes and one more on the rest, each a build of the engine.

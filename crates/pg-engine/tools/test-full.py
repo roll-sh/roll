@@ -25,7 +25,8 @@ checked once only while marks/flaky is.
 - origin moves while the suite runs: the revert is made again on the new head and pushed;
 - one at a time: with the lock held by a live process it leaves word and goes;
 - measurements: the train is told to wait for them before crash and power stages
-  (TRAIN_MEASURE_YIELD), a waiting one goes before the suite's next head, and none starts
+  (TRAIN_MEASURE_YIELD), a waiting one goes before the suite's next head (not while a batch
+  train runs, and not for longer than FS_YIELD_MAX), and none starts
   (tools/train-wait.sh --measure) while the suite runs a head.
 About a minute.
 """
@@ -127,7 +128,7 @@ class Scratch:
                         FS_TRAIN_SCRIPT=str(root / 'train.sh'), FS_PREFIX='stub', FS_MIN_FREE_MB='0', FS_YIELD_STEP='0.2',
                         HEAVY_LOCK=str(root / 'heavy-lock'), HEAVY_MIN_FREE_GB='0', GIT_CONFIG_GLOBAL='/dev/null',
                         PG_ENGINE_MEASURE_DIR=str(root / 'measure'), TRAIN_WAIT_FULL=str(self.bt / 'full/running'),
-                        TRAIN_WAIT_BUSY='false', TRAIN_WAIT_SECONDS='0.2', TRAIN_WAIT_READINGS='1')
+                        TRAIN_WAIT_BUSY='false', TRAIN_WAIT_SECONDS='0.2', TRAIN_WAIT_READINGS='1', FS_GATE_BUSY='false')
         for k in ('FS_DRY', 'FS_YIELD_MAX', 'HEAVY_NO_SLOT', 'HEAVY_NICE', 'CARGO_TARGET_DIR', 'QC_MAP', 'QC_DIR', 'PUSH_REMOVAL_REVIEW', 'PUSH_DRY'):
             self.env.pop(k, None)
         self.script = tools / 'full-suite.sh'
@@ -354,6 +355,20 @@ def check(script):
     (s.bt / 'full/lock/pid').write_text(str(os.getpid()))
     expect((s.run(), s.passes(), (s.bt / 'full/again').exists()), (0, [], True), 'the lock held: exit, no pass, word left')
     s.close()
+
+    # A measurement waits but a batch train runs (it could not start anyway), or it waits past
+    # the limit: the suite starts its head.
+    for env, why in ((dict(FS_GATE_BUSY='true'), 'a batch train runs'), (dict(FS_YIELD_MAX='1'), 'the limit of 1 s')):
+        s = Scratch(script, {'c1': [DOCS]})
+        (s.root / 'measure').mkdir()
+        waiter = subprocess.Popen(['sleep', '5'])
+        (s.root / 'measure' / f'waiting.{waiter.pid}').write_text(f"{waiter.pid} {open(f'/proc/{waiter.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
+        t0 = time.time()
+        s.run(**env)
+        began = float(s.passes()[0][3].split()[-1])
+        waiter.kill(); waiter.wait()
+        assert began - t0 < 3.5, f'{why}: the suite still waited {began - t0:.1f} s for the measurement'
+        s.close()
 
     # Measurements: a waiting one goes first; none starts while the suite runs a head.
     s = Scratch(script, {'c1': [DOCS]})
