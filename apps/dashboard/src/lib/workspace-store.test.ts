@@ -2,10 +2,23 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 /** rolld as far as the workspace needs it: Redis, buckets and the workspace API. */
 function fakeRolld() {
+  // The live feed: a stream the test writes events into, and the URLs it was opened at.
+  const feed = {
+    urls: [] as string[],
+    controller: null as ReadableStreamDefaultController<Uint8Array> | null,
+    send(cursor: string, ev: { project: string; kind: string; data: Record<string, unknown> }) {
+      const line = JSON.stringify({ cursor, at: 5, ...ev, data: { actor: "usr_bot", ...ev.data } });
+      feed.controller?.enqueue(new TextEncoder().encode(`id: ${cursor}\ndata: ${line}\n\n`));
+    },
+  };
+  // A database a bot makes between the dashboard's read of the feed's head and its read of the
+  // projects: the projects it reads never have it, and the head after it is `c8`.
+  let headAfterProjects = false;
   const placed: { kind: string; ref: string; x: number; y: number }[] = [];
   const redis: { id: string; name: string }[] = [];
-  // A read of the projects can be held, to overlap a write.
+  // A read of the projects can be held, to overlap a write; so can Redis's list.
   let gate: Promise<void> | null = null;
+  let redisGate: Promise<void> | null = null;
   // What Redis's list answers: the databases, or a refusal (a member who isn't an admin) or a failure.
   let redisAnswer: 200 | 403 | 500 = 200;
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -14,7 +27,22 @@ function fakeRolld() {
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (path === "/v1/info") return json({ version: "t", node: "n", products: ["redis", "storage"] });
+    if (path === "/v1/workspace/feed") {
+      const accept = new Headers(init?.headers).get("accept") ?? "";
+      if (!accept.includes("text/event-stream")) return json({ events: [], next: headAfterProjects ? "c8" : "c7" });
+      feed.urls.push(input);
+      const from = new URL(input).searchParams.get("after");
+      const stream = new ReadableStream<Uint8Array>({
+        start: (c) => {
+          feed.controller = c;
+          // The stream from `c7` has what was written at `c8`.
+          if (from === "c7") feed.send("c8", { project: "prj_a", kind: "resource.placed", data: { kind: "redis", ref: "rdb_between", x: 600, y: 0, added_at: 4, moved: false, provisioning: null } });
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
     if (path === "/v1/workspace/projects") {
+      headAfterProjects = true;
       const now = placed.map((r) => ({ ...r, added_at: 1 }));
       await gate;
       return json([{ id: "prj_a", name: "shop", created_at: 1, resources: now }]);
@@ -31,6 +59,7 @@ function fakeRolld() {
       redis.push(db);
       return json(db, 201);
     }
+    if (path === "/v1/redis/databases") await redisGate;
     if (path === "/v1/redis/databases") return redisAnswer === 200 ? json(redis.map(redisDb)) : json({ error: "no", code: redisAnswer === 403 ? "operator_only" : undefined }, redisAnswer);
     if (path === "/v1/storage/buckets" && method === "POST") return json({ error: "a bucket named shop-files exists" }, 409);
     if (path === "/v1/storage/buckets") return json([]);
@@ -45,7 +74,15 @@ function fakeRolld() {
       release();
     };
   };
-  return { fetch, placed, redis, hold, answer: (s: 200 | 403 | 500) => (redisAnswer = s) };
+  const holdRedis = () => {
+    let release = () => {};
+    redisGate = new Promise((r) => (release = r));
+    return () => {
+      redisGate = null;
+      release();
+    };
+  };
+  return { fetch, placed, redis, hold, holdRedis, answer: (s: 200 | 403 | 500) => (redisAnswer = s), feed };
 }
 
 const redisDb = (d: { id: string; name: string }) => ({
@@ -112,6 +149,54 @@ describe("keeping up", () => {
     release();
     await read;
     expect(workspaceState().projects[0].resources.map((r) => r.x)).toEqual([300]);
+  });
+});
+
+describe("the live feed", () => {
+  it("puts a resource made through the API on its canvas as it's written, without a poll, from the head read before the projects", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    rolld.redis.push({ id: "rdb_between", name: "between" });
+    const { liveFeed, loadWorkspace, workspaceState, flushLive } = await import("./workspace-store");
+    await loadWorkspace();
+    liveFeed.follow();
+    await vi.waitFor(() => expect(rolld.feed.controller).not.toBeNull());
+    // The head was read before the projects: the stream starts there, and what was written in
+    // between (not in the projects read) arrives on it. Read after, it would be lost.
+    expect(rolld.feed.urls).toEqual(["http://127.0.0.1:7070/v1/workspace/feed?after=c7"]);
+    await vi.waitFor(() => expect(workspaceState().projects[0].resources.map((r) => r.ref)).toEqual(["rdb_between"]));
+    const reads = () => rolld.fetch.mock.calls.filter(([u]) => new URL(u).pathname === "/v1/workspace/projects").length;
+    const before = reads();
+
+    // A bot makes a cache through the API: rolld places it, and the feed says so.
+    rolld.redis.push({ id: "rdb_9", name: "sessions" });
+    rolld.feed.send("c9", { project: "prj_a", kind: "resource.placed", data: { kind: "redis", ref: "rdb_9", x: 40, y: 0, added_at: 5, moved: false, provisioning: null } });
+    await vi.waitFor(() => expect(workspaceState().projects[0].resources.map((r) => r.ref)).toEqual(["rdb_between", "rdb_9"]));
+    await flushLive();
+    // With its product's view (read for it, so the card never shows as missing), arriving.
+    expect(workspaceState().inventory.get("redis:rdb_9")?.name).toBe("sessions");
+    expect(workspaceState().fresh?.has("redis:rdb_9")).toBe(true);
+    expect(reads()).toBe(before);
+
+    // Taken off elsewhere: gone here too.
+    rolld.feed.send("c10", { project: "prj_a", kind: "resource.removed", data: { kind: "redis", ref: "rdb_9", reason: "removed" } });
+    await vi.waitFor(() => expect(workspaceState().projects[0].resources.map((r) => r.ref)).toEqual(["rdb_between"]));
+    liveFeed.stop();
+  });
+
+  it("applies flushes in the order their events came, even when the first waits on a product's list", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    const { liveFeed, loadWorkspace, workspaceState } = await import("./workspace-store");
+    await loadWorkspace();
+    rolld.redis.push({ id: "rdb_s", name: "slow" });
+    // Its view is read first (Redis's list held); the removal right after needs no read.
+    const release = rolld.holdRedis();
+    const first = liveFeed.push([{ cursor: "c8", project: "prj_a", at: 5, kind: "resource.placed", data: { actor: "usr_bot", kind: "redis", ref: "rdb_s", x: 0, y: 0, added_at: 5, moved: false, provisioning: null } }]);
+    const second = liveFeed.push([{ cursor: "c9", project: "prj_a", at: 6, kind: "resource.removed", data: { actor: "usr_bot", kind: "redis", ref: "rdb_s", reason: "removed" } }]);
+    release();
+    await Promise.all([first, second]);
+    expect(workspaceState().projects[0].resources).toEqual([]);
   });
 });
 

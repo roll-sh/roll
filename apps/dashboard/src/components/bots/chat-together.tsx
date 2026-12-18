@@ -1,4 +1,4 @@
-import { Bot as BotIcon, CalendarClock, Check, ChevronDown, Palette, Pause, Pencil, Play, Square, Target, Workflow, X } from "lucide-react";
+import { Bot as BotIcon, CalendarClock, Check, ChevronDown, FolderGit2, Palette, Pause, Pencil, Play, Square, Target, UserRound, Workflow, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
@@ -7,6 +7,7 @@ import { viewerBots, type BotAction, type Exchange, type LiveAgent } from "@/lib
 import { botAppHref, openTeammate, turnHref } from "@/lib/bots-panel";
 import { teamBot, useTeam } from "@/lib/bots-team";
 import { exchangeEnd, exchangeGoing, exchangeVerb, issueRefs, progressOf } from "@/lib/bot-together";
+import { useCardLink } from "@/lib/workspace-cards";
 import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { Busy } from "./session-parts";
@@ -133,6 +134,9 @@ const ACTION_ICON: Record<BotAction["kind"], typeof BotIcon> = {
   "routine.created": CalendarClock,
   "routine.updated": CalendarClock,
   "routine.removed": CalendarClock,
+  "repo.created": FolderGit2,
+  "profile.saved": UserRound,
+  "profile.forgotten": UserRound,
 };
 
 /**
@@ -158,6 +162,8 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
   const [undone, setUndone] = useState<number | null>(a.undone_at);
   const gone = undone ?? a.undone_at;
   const made = a.kind === "bot.created" && !gone ? team.bots.find((b) => b.id === a.target) : undefined;
+  // Something it made on a canvas: the receipt opens its card there (it arrives on the live feed).
+  const card = useCardLink(!made && !gone ? a.target : null);
   const Icon = ACTION_ICON[a.kind] ?? BotIcon;
   const undo = async () => {
     setBusy(true);
@@ -186,7 +192,15 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
           </span>
         )}
         <span className={`min-w-0 truncate ${gone ? "text-subtle line-through decoration-line-3" : "text-muted"}`}>
-          {made ? <ReceiptText text={a.text} handle={made.handle} owner={made.owner} /> : a.text}
+          {made ? (
+            <ReceiptText text={a.text} handle={made.handle} owner={made.owner} />
+          ) : card ? (
+            <Link href={card.href} className="underline-offset-2 hover:text-fg hover:underline">
+              {a.text}
+            </Link>
+          ) : (
+            a.text
+          )}
         </span>
         {gone ? (
           <span className="shrink-0 text-[11.5px] text-subtle">Undone</span>

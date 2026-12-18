@@ -42,7 +42,7 @@ GET /v1/apps/services/{id}/environments/{env}/files                            i
 PUT /v1/apps/services/{id}/environments/{env}/files                            interactive (a shell, files, a forward): an admin's, live
 DELETE /v1/apps/services/{id}/environments/{env}/hook                          answers or sets a credential (a deploy hook's secret)
 POST /v1/apps/services/{id}/environments/{env}/hook                            answers or sets a credential (a deploy hook's secret)
-GET /v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns  the Data tab editor's completion; an agent reads a table's columns with apps_template_query (DESCRIBE t, a find's columns, or a linked Postgres' information_schema.columns)
+GET /v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns  the Data tab editor's completion and its table browser's types and keys; an agent reads a table's columns, types and keys with apps_template_query (DESCRIBE t or information_schema.key_column_usage, a find's columns, or a linked Postgres' information_schema.columns and pg_constraint)
 POST /v1/apps/services/{id}/environments/{env}/template/queries/{q}/versions/{v}/restore no tool yet (apps_update_template_query with apps_template_query_version's text changes it the same way)
 GET /v1/apps/services/{id}/environments/{env}/template/history                 a person's call (their own recent Data tab queries, read and cleared only by them)
 DELETE /v1/apps/services/{id}/environments/{env}/template/history              a person's call (their own recent Data tab queries, read and cleared only by them)
@@ -311,6 +311,7 @@ POST /v1/access/approvals/{id}/approve                                         a
 GET /v1/access/elevations/{id}                                                 one elevation: access_elevations lists them, with the same fields
 GET /v1/workspace/projects/{id}/elevation-policy                               the dashboard's (a project's elevation policy, in its settings)
 PUT /v1/workspace/projects/{id}/elevation-policy                               a person's call: who may elevate in a project, and who approves, is its admins' (members v1.1)
+GET /v1/workspace/feed                                                         an MCP Events feed (workspace.change), mapped by roll MCP's feed table; the dashboard streams it
 GET /v1/workspace/projects/{id}/events                                         an MCP Events feed (workspace.event), mapped by roll MCP's feed table
 PUT /v1/workspace/projects/{id}/homes/{product}/{ref}                          an admin's: where a product's resource lives for the project (#501)
 GET /v1/workspace/projects/{id}/invites                                        a person's call: invites are a signed-in person's (#501)

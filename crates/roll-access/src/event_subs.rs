@@ -522,7 +522,8 @@ impl Access {
 /// One event's message id on one subscription: the same on every retry of it, a new secret too (a
 /// hash of the subscription and the event's position, so a receiver drops repeats), unique across
 /// them.
-pub fn event_msg_id(sub_id: &str, seq: i64) -> String {
+/// `seq`: the feed's position, its number or (an opaque feed's) its own cursor.
+pub fn event_msg_id(sub_id: &str, seq: &str) -> String {
     use base64::Engine;
     use roll_crypto::sha2::Digest;
     let mut mac = roll_crypto::sha2::Sha256::new();

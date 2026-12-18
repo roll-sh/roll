@@ -106,6 +106,10 @@ one (`roll-seal-v2-p256`), which a FIPS build of rolld needs (it refuses X25519)
 opens either box, each only with a key of its curve (docs/secrets.md, "Sealed boxes"). A saved
 P-256 key comes back with `RollSecrets::Seal.private_key(scalar, p256: true)`.
 
+Across regions, a client reads its own writes: it keeps the newest `X-Roll-Seq` an answer carried
+and sends it back as `X-Roll-Min-Seq`, so a read region never answers older than what this client
+wrote or read (docs/secrets/multi-region.md, 4.8).
+
 Tests: `rake` here (or `ruby -Ilib -Itest -e 'Dir["test/*_test.rb"].each { |f| require_relative f }'`;
 CI's `sdk` job), or without Ruby installed:
 `docker run --rm -v "$PWD":/src -w /src ruby:3.3-slim rake`.

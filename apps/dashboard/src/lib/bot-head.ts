@@ -190,7 +190,7 @@ function leave(m: Mover) {
 
 // ── a head ──
 
-/** The elements a head moves; any may be missing (an image has no eyes, a small face no mouth). */
+/** The elements a head moves; any may be missing (an uploaded image has no eyes). */
 export interface Parts {
   root: Element;
   head: SVGElement | null;
@@ -198,7 +198,6 @@ export interface Parts {
   features: SVGElement | null;
   eyes: SVGElement | null;
   eye: SVGElement[];
-  mouth: SVGElement[];
 }
 
 export interface HeadSpec {
@@ -211,7 +210,7 @@ export interface HeadSpec {
 }
 
 /** Spring rates (rad/s), critically damped: no overshoot, ever. The head comes round in about 300 ms, the eyes faster. */
-const RATE: Record<(typeof CHANNELS)[number], number> = { tilt: 13, x: 14, y: 14, lean: 13, turn: 13, pitch: 13, eyeX: 24, eyeY: 24, open: 26, mouth: 20 };
+const RATE: Record<(typeof CHANNELS)[number], number> = { tilt: 13, x: 14, y: 14, lean: 13, turn: 13, pitch: 13, eyeX: 24, eyeY: 24, open: 26 };
 
 function apply(parts: Parts, f: Frame, written: Map<Element, string>) {
   const set = (el: Element | null | undefined, v: string) => {
@@ -225,7 +224,6 @@ function apply(parts: Parts, f: Frame, written: Map<Element, string>) {
   set(parts.features, f.features);
   set(parts.eyes, f.eyes);
   parts.eye.forEach((el, i) => set(el, f.eye[i] ?? ""));
-  parts.mouth.forEach((el, i) => set(el, f.mouth[i] ?? ""));
 }
 
 /**
@@ -255,7 +253,7 @@ export class Head implements Mover {
     this.spec = spec;
     this.pose = restPose(spec.behaviour, spec.temperament);
     // The server drew the rest pose; this is the same, so nothing jumps.
-    for (const el of [parts.head, ...parts.shell, parts.features, parts.eyes, ...parts.eye, ...parts.mouth]) if (el) this.written.set(el, el.getAttribute("transform") ?? "");
+    for (const el of [parts.head, ...parts.shell, parts.features, parts.eyes, ...parts.eye]) if (el) this.written.set(el, el.getAttribute("transform") ?? "");
     this.setup(performance.now());
   }
 
@@ -373,7 +371,8 @@ export class Head implements Mover {
     const gs = (now - this.glance.at) / 1000;
     if (gs >= 0 && gs < 1.3) {
       const w = Math.min(1, gs / 0.15) * (1 - Math.max(0, (gs - 1) / 0.3));
-      p = { ...p, eyeX: p.eyeX + this.glance.dir * 0.7 * w, eyeY: p.eyeY - 0.1 * w, turn: p.turn + this.glance.dir * 0.16 * w };
+      const look = this.glance.dir * w;
+      p = { ...p, eyeX: 0.7 * look, eyeY: -0.22 * w, turn: 0.24 * look, tilt: 4 * look, y: p.y - 0.012 * w };
     }
     // A stationary pointer from before the turn mustn't pin a working bot's gaze.
     return this.attending() === "none" ? p : attend(p, this.pull, b);
@@ -395,7 +394,7 @@ export class Head implements Mover {
     }
     const goal = this.target(now);
     let still = true;
-    const pose = { ...this.pose, talk: goal.talk };
+    const pose = { ...this.pose };
     for (const k of CHANNELS) {
       const w = RATE[k];
       const x = this.pose[k] - goal[k];
@@ -418,7 +417,7 @@ export class Head implements Mover {
       else {
         const d = gesturePose(this.gesture.g, s, this.spec.temperament);
         shown = { ...pose };
-        for (const k of CHANNELS) if (d[k] != null) shown[k] = k === "open" ? Math.max(pose.open, d.open!) : pose[k] + d[k]!;
+        for (const k of CHANNELS) if (d[k] != null) shown[k] = pose[k] + d[k]!;
       }
     }
     const bs = (now - this.blink.at) / 1000;
