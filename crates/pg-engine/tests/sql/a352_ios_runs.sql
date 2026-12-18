@@ -64,8 +64,9 @@ SET max_parallel_workers_per_gather = 2;
 SET parallel_setup_cost = 0;
 SET parallel_tuple_cost = 0;
 SET min_parallel_index_scan_size = 0;
--- (18.6 plans a Partial GroupAggregate under the Gather Merge, roll a Partial HashAggregate and a Sort: not shown.)
+EXPLAIN (COSTS OFF) SELECT k, count(*) FROM a352i_l GROUP BY k ORDER BY k;
 SELECT k, count(*) FROM a352i_l GROUP BY k ORDER BY k;
+EXPLAIN (COSTS OFF) SELECT m, count(*), count(m) FROM a352i_t GROUP BY m ORDER BY m;
 SELECT m, count(*), count(m) FROM a352i_t GROUP BY m ORDER BY m;
 RESET ALL;
 DROP TABLE a352i_t, a352i_l, a352i_g;
