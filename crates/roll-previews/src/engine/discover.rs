@@ -449,14 +449,19 @@ impl Engine {
             if r.state == State::Ready {
                 self.read_browser_checks(&r, now).await;
             }
-            // A service from another repo of the project follows that repo's branch of the same name,
-            // else its default branch.
+            // The changes its other repos were paired with (`@roll preview with …`): followed, and
+            // let go of when they land or close.
+            if self.follow_with(&r, &repos).await? {
+                self.kick();
+            }
+            // A service from another repo of the project follows the change it was paired with,
+            // else that repo's branch of the same name, else its default branch.
             let mut stale = false;
             for svc in self.store.services(&r.id)? {
                 if svc.repo == r.repo || !heads.contains_key(&svc.repo) {
                     continue;
                 }
-                let want = self.head_for(&svc.repo, r.branch.as_deref(), heads.get(&svc.repo).cloned()).await?;
+                let want = self.other_head(&r, &svc.repo, heads.get(&svc.repo).cloned()).await?;
                 if want.is_some() && want.as_deref() != svc.revision.as_deref() {
                     stale = true;
                     break;

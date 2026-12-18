@@ -621,7 +621,8 @@ impl RevealGate {
     /// [`RevealGate::lasting`] inside the write that makes registration `l` (`l.environment` one
     /// environment): its approval used there, so the registration and every approval it uses
     /// happen together or not at all (a promote's change, or the change request it opens). Only
-    /// the database: the write may run it again.
+    /// the database: the write may run it again. A tool call through roll's MCP server is refused
+    /// where an approval would be spent, as [`RevealGate::lasting`] refuses it.
     pub(crate) fn lasting_in(&self, c: &Conn<'_>, caller: &Caller, project: &str, l: &Lasting, now: i64) -> Result<()> {
         let env_id: Option<String> = c
             .query_row(
@@ -631,6 +632,11 @@ impl RevealGate {
             )
             .optional()?;
         let Some(env_id) = env_id else { return Ok(()) };
+        // An approval is the person's to spend, never their agent's: refused here as
+        // [`RevealGate::lasting`] refuses it, whatever its callers checked first.
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("this registration ({})", l.what()), &l.environment));
+        }
         let id: Option<String> = c
             .query_row(
                 "SELECT id FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND kind = 'lasting' AND digest = ? AND state = 'approved' AND decided_at > ? ORDER BY decided_at LIMIT 1",
@@ -652,8 +658,27 @@ fn lasting_refusal(project: &str, l: &Lasting) -> Error {
         format!(
             "{what}: that's lasting access to {env}, whose protection asks for approved reveals, so it needs another person's approval for exactly this first (a look approval never pays for it): ask for it (POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests {{\"kind\": \"lasting\", \"lasting\": <this answer's lasting>, \"reason\"}}, `roll secrets -e {env} reveal-requests open --lasting '<it>'`, or the dashboard) and make it again once it's approved: an approval is good for this one, once, within an hour, from the session or token that asked"
         ),
-        Box::new(l.clone()),
+        Box::new(LastingAsk { project: project.to_string(), lasting: l.clone() }),
     )
+}
+
+/// What a `lasting_approval_required` refusal hands back: the registration as it is (sent back
+/// whole as a request's `lasting`) and the project whose environment asks, which another product's
+/// refusal doesn't say by its path.
+#[derive(Debug, Clone)]
+pub struct LastingAsk {
+    pub project: String,
+    pub lasting: Lasting,
+}
+
+impl LastingAsk {
+    /// The refusal's fields: `lasting` and `project`.
+    pub fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        m.insert("lasting".into(), serde_json::to_value(&self.lasting).unwrap_or_default());
+        m.insert("project".into(), serde_json::Value::String(self.project.clone()));
+        m
+    }
 }
 
 /// Asking to reveal (`POST …/reveal-requests`).

@@ -223,7 +223,7 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "
           installation_id?: number /* GitHub only */}
 GET    /v1/code/repos?owner=&topic= → Repo[]    `topic`: only the repos filed under it (any case; a word that isn't a
        topic lists nothing), among the ones the caller reads
-POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts)
+POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts). A bot's turn (bots.md §4.5) makes only an empty repo: `owner` left out is the turn's own space (its subject's repo's owner, its chat's repo's or chosen place, its person's own space for a personal bot); naming the other space, an org bot's chat with no place yet, or a turn holding outside text (its row or its token's live flow-guard mark), answers 202 `{approval: BotRequest}` (`place: {what, ask, visibility}`, options `space:<owner>` and `decline`), made as the person on their answer, which the card keeps (`answer.place`: `{made}` or `{error, code}`); 403 `not_your_space` (an org other than the bot's own, or than one its person is in for a personal bot), `personal_bots_off`, `personal_work_off`, `beyond_your_rights`. Private unless `visibility` is `"public"`; a `visibility` that isn't `"public"` or `"private"` is a 400 here and for anyone's call. The bot keeps write access to what it made only where `PUT …/access` would allow it (an org's bot: its own org's repos).
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?,
                                       topics?: string[]} → Repo
@@ -512,6 +512,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
                           sign_off?: {state: 'pending' | 'nobody' | 'waiting' | 'signed', required: boolean, head, signed?: string[], waiting?: string[]} /* the project's sign_off rule (roll previews' "A sign-off from the people you name"): the roll/sign-off status, who signed off on its preview at head and who is still asked, by roll handle */,
                           open_notes?: {required: boolean, open: number, outside: number} /* the project's notes rule: the roll/notes status, pending while open > 0; required also a blocker; outside: of them, from outside the team */,
+                          with?: [{services: string[], change, head, url?}] /* the changes the project's other repos run at in it (`@roll preview with acme/api#481`): the services that run it, the change as it's called (`acme/api#481`), its head, where it's shown */,
                           earlier?: [{service, head, url, own_data}] /* earlier pushes still reachable, newest first; own_data: on its own copy of the data, as its head left it (else the preview's) */,
                           visual_change?: {since, percent, phone_percent?} /* how much the first service's page changed since the screenshot at an earlier head */,
                           page_speed?: {ttfb_ms, fcp_ms: number | null, load_ms, bytes, before_load_ms: number | null} /* how fast that page loaded, timed with its screenshot */,
@@ -1283,7 +1284,11 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
             duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
             blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
-            changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
+            changes: string[], linked: {id, number, title, state}[] /* the same changes, named: those that do it, and those
+            whose title or body says they close it (GitHub's closing keywords: close, closes, closed, fix, fixes, fixed,
+            resolve, resolves, resolved, then `#12` or `owner/repo#12`, outside code; 20 at most a change). Landing such a
+            change closes the issue as done: one in another repo only while whoever landed it (else who opened it) can
+            write that repo then */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
@@ -1450,7 +1455,33 @@ POST   /v1/code/agents/{owner}/bots/{handle}/exchanges {to /* a handle, or owner
        answers read here aren't brought back.
 POST   /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo → BotAction
        the person the turn worked for, or an admin (404 others; 403 a bot): undoes it exactly. 409 `undone`, `in_use` (a
-       bot it made has worked since), `not_undoable`
+       bot it made has worked since), `not_undoable`. A receipt on the person's own profile (`profile.saved`,
+       `profile.forgotten`) is the person's alone: 404 for the owner's admins too.
+GET    /v1/code/agents/{owner}/bots/{handle}/profile → BotProfileRead
+       the bot's own turn only, for the person it works for (403 `not_a_turn` for anyone else: its admins, another bot, the
+       person's own token; 404 a turn for no person). In their own signed-in chat with it (`in_chat`): their confirmed
+       `preferences` (empty, `preferences_off: true`, when they keep them from bots that aren't theirs, or it's another
+       person's own bot) and `notes`; elsewhere nothing (`preferences: []`, `notes: null`). bots.md §7.9
+POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note", text} → 201 {status: "waiting_on_person", entry: ProfileEntry (pending), action, approval: BotRequest}
+       the entry loads nowhere until the person answers its card (`profile_confirm`) `confirm`, or confirms it on their page.
+       {kind: "secret", name} → 202 {status: "waiting_on_person", approval: BotRequest}: a card (`profile_secret: {name, project,
+       environment, command}`) naming the person's own profile project (made on first use, kept by id); its `saved` answer is a
+       409 `not_saved` until the key is there. A body with `text` or `value`, or a name past 64, is a 400. Only in the person's
+       own chat (403 `not_your_chat`), from a turn that holds nothing untrusted, by its row or its token's live flow-guard mark
+       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). 409 `no_secrets` (no roll secrets), `profile_project`
+       (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
+       person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
+       with Undo, and no row in the owner's audit log unless it was refused.
+DELETE /v1/code/agents/{owner}/bots/{handle}/profile/{id} → {status: "forgotten", action}
+       as POST: forgotten, undoable for 7 days. 404 not the person's.
+GET    /v1/code/me/profile → Profile                                  the person (any credential of theirs that isn't a bot's or an
+       agent's; the operator: 404, it isn't a person; an org's token: 403)
+POST   /v1/code/me/profile {kind: "preference" | "note", text} → 201 ProfileEntry   the person, in their session (403 `needs_session`)
+PATCH  /v1/code/me/profile/{id} {text} → ProfileEntry                the person, in their session; the source becomes them
+DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs)
+PUT    /v1/code/me/profile/settings {other_bots: boolean} → Profile   the person, in their session
+POST   /v1/code/me/profile/{id}/confirm → ProfileEntry                the person, in their session: a bot's pending write kept (it loads
+       from now on), its card withdrawn
 GET    /v1/code/agents/{owner}/bots/{handle}/audit?before= → AuditEntry[]             admin; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/usage?month=2026-12 → BotUsage            member; the month's turns that ran (this month by default; 400 a bad month)
 GET    /v1/code/agents/{owner}/bots/{handle}/chat?before=&limit= → Chat
@@ -2118,6 +2149,11 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
                                               own stream gets it with their `chat` too
        event: bot_request      (no id)        data: {type: "bot_request", item: InboxItem}   each request of that session, as Needs you shows it
                                               neither replays: `GET …/bots` and `GET /v1/code/bots/inbox` read them again after a reconnect
+       event: profile          (no id)        data: {type: "profile", profile: Profile}   the person's own profile, whole, after any change
+                                              (theirs, a bot's save, confirm or forget, an undo): only on their own stream, and only to them in
+                                              their own signed-in session (never a token that reads it for them); `GET /v1/code/me/profile`
+                                              reads it again after a reconnect. A bot's placement card and its receipts ride the chat's
+                                              `bot_session` and `bot_request` as any request and receipt do
        Load /state, then open /events?after=<state.cursor>: a snapshot plus everything with a newer
        cursor is complete. A reconnect with Last-Event-ID (EventSource sends it) first gets what
        changed since, from the mirror (each record once, at its newest), then goes on live; cursors

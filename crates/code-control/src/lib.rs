@@ -31,6 +31,7 @@ pub mod reactions;
 pub mod viewed;
 pub mod attachments;
 pub mod mail;
+pub mod closes;
 pub(crate) mod auto_land;
 pub mod releases;
 mod secret_leaks;
@@ -54,7 +55,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, PreviewBackend, PreviewKeys, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, PreviewBackend, PreviewKeys, ProfileSecrets, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -391,6 +392,10 @@ pub enum Error {
     /// docs/code/bots.md §8): the status, the code, the message.
     #[error("{2}")]
     Coded(u16, &'static str, String),
+    /// A 403 that waits on another person's approval (roll secrets' approved reveals): its `code`
+    /// and, a lasting one's, `lasting` and `project` to ask with.
+    #[error("{0}")]
+    ApprovalRequired(Box<roll_auth::approval::Approval>),
     #[error(transparent)]
     Internal(anyhow::Error),
 }
@@ -497,6 +502,7 @@ impl IntoResponse for Error {
                 let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST);
                 return (status, Json(json!({ "error": msg, "code": code }))).into_response();
             }
+            Error::ApprovalRequired(a) => return (StatusCode::FORBIDDEN, Json(a.body())).into_response(),
             Error::Internal(e) => {
                 tracing::error!(error = %e, "code request failed");
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal error" }))).into_response();
@@ -615,6 +621,8 @@ pub struct Code {
     pub(crate) hosts: hosts::Hosts,
     /// roll secrets, once rolld plugged it in ([`Code::set_secret_env`]).
     pub(crate) secret_env: std::sync::OnceLock<Arc<dyn SecretEnv>>,
+    /// A person's profile secrets in roll secrets ([`Code::set_profile_secrets`]).
+    pub(crate) profile_secrets: parking_lot::RwLock<Option<Arc<dyn ProfileSecrets>>>,
     /// Email to people (roll-accounts' mailer), once rolld plugged it in ([`Code::set_mailbox`]).
     pub(crate) mailbox: std::sync::OnceLock<Arc<dyn mail::Mailbox>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
@@ -795,6 +803,7 @@ impl Code {
             github_listener: std::sync::OnceLock::new(),
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
+            profile_secrets: parking_lot::RwLock::new(None),
             mailbox: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
@@ -855,6 +864,15 @@ impl Code {
     /// Plug in roll secrets (sandboxes started with an environment's secrets).
     pub fn set_secret_env(&self, s: Arc<dyn SecretEnv>) {
         let _ = self.secret_env.set(s);
+    }
+
+    /// Plug in roll secrets for people's profile secrets (docs/code/bots.md §7.9).
+    pub fn set_profile_secrets(&self, p: Arc<dyn ProfileSecrets>) {
+        *self.profile_secrets.write() = Some(p);
+    }
+
+    pub(crate) fn profile_secrets(&self) -> Option<Arc<dyn ProfileSecrets>> {
+        self.profile_secrets.read().clone()
     }
 
     /// Plug in email to people (their inbox's rows, as their settings choose: `mail.rs`).

@@ -21,7 +21,9 @@ pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod manage;
 pub(crate) mod memory;
+pub(crate) mod place;
 pub(crate) mod pool;
+pub(crate) mod profile;
 pub mod mentions;
 pub(crate) mod prompt;
 pub(crate) mod requests;
@@ -316,6 +318,16 @@ CREATE INDEX IF NOT EXISTS bot_schedules_bot ON bot_schedules (bot_id, created_a
 /// turn's token stops working; a turn's report, the messages that steered it, who stopped it and
 /// what its end said (`reason_text`); the bot a machine's git grant pushes for.
 pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
+    // Where a chat's things go, as its person answered a "where" card (§4.5): an owner id.
+    ("bot_sessions", "space", "TEXT"),
+    // Orgs: may the org's bots do members' own work, in their personal space (§4.5).
+    ("owner_bot_settings", "personal_work", "INTEGER NOT NULL DEFAULT 0"),
+    // A person's profile (§7.9): a bot's write pending their yes, and their secrets' project.
+    ("person_profile", "pending", "INTEGER NOT NULL DEFAULT 0"),
+    ("person_profile", "confirmed_at", "INTEGER"),
+    ("person_profile_settings", "secrets_project", "TEXT"),
+    ("person_profile_settings", "secrets_claim", "TEXT"),
+    ("person_profile_settings", "secrets_claim_at", "INTEGER"),
     // Comments from before they kept whether their author could push (comments.rs, `outside`):
     // a list still marks one whose author can't push now.
     ("comments", "outside", "INTEGER NOT NULL DEFAULT 0"),

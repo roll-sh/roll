@@ -620,6 +620,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             rehearsal: None,
             screenshot_url: None,
             expires_at: None,
+            with: Vec::new(),
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
