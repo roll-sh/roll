@@ -12658,6 +12658,30 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## q16's passed rows and the encoder's checks, cand/a356-28 (2026-12-18, agent 356)
+
+HANDOFF "Storage format 5: the encoder's round trip of every row in debug builds". Plain dist **b72** origin
+`64c8912a50` against **n72** the candidate on it (`ad042c8d0d`). One alternating pair a cell (B N N B), user
+instructions of the engine's cgroup, 6 to 7 foreign cores. Windows against the batch trains: q16 format 4's second
+half overlapped the 13:12:08 train's first 12 s, and the first b72 load its 13:57:08 train's first 56 s (that load
+the lower of b72's two); every other window clean, no full suite running.
+
+**q16** (`tpch/pair.sh`, `QS=q16`, 3 runs a window; result hashes equal; M):
+
+| | b72 | n72 | n72 | b72 | change |
+|---|---|---|---|---|---|
+| format 4 | 1,964.25 | 1,964.57 | 1,964.28 | 1,964.51 | +0.002% |
+| format 5 | 1,971.51 | 1,950.37 | 1,951.22 | 1,970.87 | **-1.03%** |
+
+**The TPC-H SF1 load, format 5** (`tpch/load.sh`, through the clean close; G):
+
+| b72 | n72 | n72 | b72 | change |
+|---|---|---|---|---|
+| 536.17 | 530.31 | 529.77 | 537.57 | **-1.27%** (-1.40% against the clean b72 alone) |
+
+VmHWM 1,202 / 1,222 / 1,208 / 1,207 MB; the store 578.8 / 578.8 / 579.0 / 579.0 MB. The load takes more instructions than
+on r69 (472.7 G there): origin's `cand/a351-60` rewrites linked L1 runs at the close.
+
 ## A bitmap recheck's rows made of some columns, cand/a356-27 (2026-12-17, agent 356)
 
 HANDOFF "A bitmap recheck's rows made of the columns the scan and its quals read". Plain dist: **h33**

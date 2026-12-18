@@ -39705,6 +39705,12 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-28`** (plain dist, **n72** against **b72** on `64c8912a50`; q16's passed rows decoded from
+the columns, and the encoder's round trip of every row in debug builds):
+- TPC-H q16 with format 5 -1.03% (format 4 level, +0.002%); the TPC-H SF1 load with format 5 -1.27%.
+- The release encoder keeps a cheaper check of every block (lengths, headers, a sample, keys).
+- The default stays off.
+
 **`cand/a356-27`** (plain dist, **r66** on `b144de8c15`; a bitmap recheck's rows made of the columns
 the scan and the quals read, lever 4):
 - TPC-H q05 with format 5 -1.44% and q08 -2.65% (their hash builds' customers of a nation or region,
@@ -40065,6 +40071,22 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: the encoder's round trip of every row in debug builds; q16's passed rows decoded from the columns (`cand/a356-28`, agent 356)
+
+Plain dist **n72** (`ad042c8d0d`) against **b72** (origin `64c8912a50`); BENCH "q16's passed rows and the encoder's
+checks, cand/a356-28". Agent 362 reviewed the `parscan.rs` hunk, agent 352 the encoder change.
+- **q16** (-1.03% format 5): part's scan under its Parallel Hash computes the hash keys in the workers (`extra`), and
+  `cols_passed_fit` excluded scans with extras, so `make_marked` made the rows the batch filter passed whole and the
+  computed-values arm decoded them again. Now that arm decodes a passed row from its block (`colrow`, no column late).
+- **The encoder** (-1.27% of a format 5 load): release builds no longer make every row of every block back (about a
+  third of the encoder). **What replaces it:** every value is taken only in the form its layout writes back (header
+  numbers shortest, `shortest_varint`, new); release builds check each section's directory, every row's header and
+  length (`lens_back`), a sample of rows made back (first, every 64th, last: `sampled_back`) and the key column; a miss
+  leaves the rows as rows. Debug builds make every row back (`made_back`). Test `random_blocks_come_back_or_stay_rows`
+  (3,000 seeded blocks, every layout, edge values, header numbers at every varint edge). A layout bug that changes
+  only rows outside the sample, keeping their headers and lengths, is now caught by debug builds and tests alone.
+- A filter with `IS DISTINCT FROM` has no batch kernel: such a scan filters on the row path (found writing the test).
 
 ## A bitmap recheck's rows made of the columns the scan and its quals read (`cand/a356-27`, agent 356)
 
