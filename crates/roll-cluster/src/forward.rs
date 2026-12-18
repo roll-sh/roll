@@ -1,7 +1,7 @@
 //! Forwarding requests to a key's owner, and accepting forwarded requests.
 
 use crate::cluster::{Cluster, Guard, Node, Route};
-use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, MARK_HEADER, UNAVAILABLE_HEADER, VerifyError};
+use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, MARK_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, OriginalUri, Request, State};
@@ -34,6 +34,8 @@ pub struct Forwarded {
     pub acting: Option<String>,
     /// Which of roll's own in-process callers made it there ([`Mark`]).
     pub mark: Option<String>,
+    /// What the first node's gate checked of a service's own deploy ([`Pin`]).
+    pub pin: Option<String>,
 }
 
 /// Set by the node that decided a request's access (roll-access's evaluator, for a grant): a
@@ -59,6 +61,13 @@ pub struct Acting(pub String);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark(pub String);
 
+/// Set by roll-access's evaluator when it let a service's own deploy through on what it checked
+/// (`roll_auth::OWN_DEPLOY_HEADER`, docs/mcp.md "A service's own deploy"): a forward carries it
+/// signed, as [`Forwarded::pin`], and the owner's gate hands it to roll apps again. The owner
+/// takes it only from a verified hop: a client's header never reaches roll apps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin(pub String);
+
 /// What a forward carries past this node: the client's address, the access decision, the grant
 /// roll acts for and roll's own caller's mark.
 #[derive(Clone, Debug, Default)]
@@ -67,6 +76,7 @@ struct Carry {
     decided: Option<String>,
     acting: Option<String>,
     mark: Option<String>,
+    pin: Option<String>,
 }
 
 impl Carry {
@@ -75,11 +85,12 @@ impl Carry {
         let decided = ext.get::<Decided>().map(|d| d.0.clone()).or_else(|| hop.and_then(|f| f.decided.clone()));
         let acting = ext.get::<Acting>().map(|a| a.0.clone()).or_else(|| hop.and_then(|f| f.acting.clone()));
         let mark = ext.get::<Mark>().map(|m| m.0.clone()).or_else(|| hop.and_then(|f| f.mark.clone()));
-        Carry { client: client_from(ext), decided, acting, mark }
+        let pin = ext.get::<Pin>().map(|p| p.0.clone()).or_else(|| hop.and_then(|f| f.pin.clone()));
+        Carry { client: client_from(ext), decided, acting, mark, pin }
     }
 
     fn signed(&self) -> Carried<'_> {
-        Carried { client: self.client.as_deref(), decided: self.decided.as_deref(), acting: self.acting.as_deref(), mark: self.mark.as_deref() }
+        Carried { client: self.client.as_deref(), decided: self.decided.as_deref(), acting: self.acting.as_deref(), mark: self.mark.as_deref(), pin: self.pin.as_deref() }
     }
 }
 
@@ -636,6 +647,7 @@ fn verify_request(cluster: &Cluster, req: &Request) -> std::result::Result<Forwa
         decided: get(DECIDED_HEADER).map(str::to_string),
         acting: get(ACTING_HEADER).map(str::to_string),
         mark: get(MARK_HEADER).map(str::to_string),
+        pin: get(PIN_HEADER).map(str::to_string),
     })
 }
 
