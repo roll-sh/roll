@@ -49,9 +49,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     let slot = p.secrets.0;
     r.protected_fn("secrets", move |project, env| slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok().map(|e| e.protected));
     if let Some(pg) = p.postgres {
-        // A project by its id; an endpoint is in its project. Postgres has no protection mark of
-        // its own yet, and so no resolver for one: only an admin or owner of a database's project
-        // changes it (docs/members.md).
+        // A project by its id; an endpoint is in its project.
         r.by_fn("endpoint", move |id: &str| pg.endpoint_or_404(id).ok().map(|e| e.project_id));
     }
     if let Some(redis) = p.redis {
