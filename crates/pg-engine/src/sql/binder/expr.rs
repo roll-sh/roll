@@ -2935,6 +2935,28 @@ impl Binder<'_, '_> {
         if self.deparse {
             return self.in_list_parsed(l, items, not, loc);
         }
+        // transformAExprIn: the values that read the level's columns are compared one by
+        // one (make_op, each with the left side as written), ORed after the array of the
+        // others when those are more than one, an array of their own common type
+        // (`(v = ANY ('{5,7}')) OR (v = id)`; NOT IN: `<> ALL`, the `<>`s ANDed); with one
+        // other value or none, every value is compared by itself, in the list's order.
+        // (An enclosing query's column isn't the level's: it stays in the array.)
+        let plain = |x: &Expr| x.columns().is_empty();
+        if items.len() > 1 && items.iter().any(|x| !plain(x)) {
+            let op = if not { "<>" } else { "=" };
+            let together = items.iter().filter(|x| plain(x)).count() > 1;
+            let mut parts = Vec::with_capacity(items.len());
+            if together {
+                let others: Vec<Expr> = items.iter().filter(|x| plain(x)).cloned().collect();
+                parts.push(self.in_list(l.clone(), others, not, loc)?);
+            }
+            for it in items {
+                if !(together && plain(&it)) {
+                    parts.push(self.binop(op, l.clone(), it, loc)?);
+                }
+            }
+            return Ok(if not { Expr::And(parts) } else { Expr::Or(parts) });
+        }
         // Values of a type whose `=` is a user-defined operator (an extension's type):
         // constants of the common type probed as one array, others compared one by one.
         if !self.cat.operators.is_empty() {

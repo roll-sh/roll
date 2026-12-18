@@ -2514,7 +2514,9 @@ pub fn qual_cost(e: &Expr) -> f64 {
         Expr::Cast(_, from, to, _) if !binary_coercible(from, to) => {
             n += !relabels(from, to) as u8 as f64 + length_coercion(from, to) as u8 as f64
         }
-        Expr::InList(_, list, _) => n += list.len() as f64,
+        // (A ScalarArrayOpExpr over an ArrayExpr of the values: half its operator a value,
+        // cost_qual_eval_walker's estimate_array_length * 0.5; one value alone is the operator.)
+        Expr::InList(_, list, _) => n += (list.len() as f64 * 0.5).max(1.0),
         // (A domain with constraints checked: cost_qual_eval_walker's one operator. One
         // without any is a RelabelType after eval_const_expressions.)
         Expr::CoerceToDomain(_, d)
