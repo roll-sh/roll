@@ -7005,6 +7005,7 @@ impl Store {
         let skipped = self.runtime_fact::<crate::SkippedAt>(&r.id, "skipped")?.filter(|f| f.head == r.build() && !f.skipped.is_empty()).map(|f| f.skipped);
         let slower_routes = if settings.traces { self.runtime_fact::<crate::SlowerRoutes>(&r.id, "slower_routes")?.filter(|f| f.head == r.head) } else { None };
         let base_branch = if r.change_id.is_some() { self.runtime_fact::<String>(&r.id, crate::BASE_BRANCH)? } else { None };
+        let with: Vec<crate::With> = self.runtime_fact(&r.id, crate::WITH)?.unwrap_or_default();
         let compared_at = |kind: &str| -> Result<bool> { Ok(self.runtime_fact::<String>(&r.id, kind)?.as_deref() == Some(r.head.as_str())) };
         let regressions_compared = compared_at("compared_errors")? && (!settings.traces || compared_at("compared_routes")?);
         // Its own proxy's record (with the keys it holds), and roll apps' counts for its services there.
@@ -7147,6 +7148,7 @@ impl Store {
             regressions_accepted,
             regressions_compared,
             base_branch,
+            with,
             intercepted,
             notes: None,
             waiting: None,
