@@ -33508,8 +33508,11 @@ Handed in as `cand/a360-33`, on `1b1278c5be`. `catalog/relsize.rs` (`varlena_pay
 - **inet** family and bits then the address (was a byte more); **path** 12 + 16 a point, **polygon** 36 + 16 a point;
   **pg_snapshot / txid_snapshot** 20 + 8 an id, typalign 'd' (were text lengths).
 - **tsquery, int2vector, oidvector** (typstorage 'p') keep their 4-byte header (tsquery's avg_width was 3 short).
-- Arrays, ranges, multiranges, jsonb, json, tsvector, varbit, xml already matched 18.6 (probe of 15 kinds); left on
-  text: extension types other than pgvector's (hstore, …).
+- Arrays, ranges, multiranges, jsonb, json, tsvector, varbit, xml already matched 18.6 (probe of 15 kinds). Extension
+  types after, `cand/a360-35` (`ext/types.rs`'s `stored_payload`, `plain_storage` of a base type): hstore, cube, citext
+  from their bytes (PostgreSQL's form), ltree from its MAXALIGNed levels, cube (declared plain) unpacked: 18.6's 29 / 40
+  / 7 / 29 avg_width (golden `a360_ext_width`; mutant m51-1, hstore by its text: 29 -> 25). Left on text:
+  lquery, ltxtquery, query_int, seg is fixed-size.
 - Goldens `a360_composite_width`, `a360_varlena_width`, `a360_plain_storage`, recorded from 18.6 (avg_width, relpages,
   pg_column_size, costs). Mutants: m45-1 (composite by text), m45-2 (composite typalign 4: 49 pages for 50), m45-3
   (inet's extra byte), m46-1 (plain storage packed) each fail theirs.
