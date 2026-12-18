@@ -1390,6 +1390,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if asks_otherwise {
         outcome = Outcome::Ask;
     }
+    // A bot's turn's grant asks its person about what's a person's own act, whatever its rules say
+    // (making an org: crate::turns::ASKS).
+    if outcome == Outcome::Allow && crate::turns::is_turn(&ctx.grant.created_by) && crate::turns::ASKS.iter().any(|(m, r)| *m == ctx.method && *r == ctx.route) {
+        outcome = Outcome::Ask;
+    }
     // A session never asks (its roles only allow); a list it can't see whole is filtered to what it
     // can (a person in no project sees an empty list); anything else it can't do is refused.
     if session {
@@ -1505,16 +1510,28 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !decided_before
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
-        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), own_pin.is_some(), &ctx.grant.taint, policy.flow_guard_acts).await
+        && let Some((why, egress)) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), own_pin.is_some(), &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await
     {
         let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
         let (a, g, k) = (access.clone(), ctx.grant.id.clone(), key.clone());
-        match blocking(move || a.store.flow_pass(&g, &k)).await {
+        // A routine's standing approval answers acting on outside text for exactly the service's
+        // own deploy: its person said yes to it ahead, for a run that reads (docs/code/bots.md
+        // §5.12). Never data going out.
+        let standing = match (egress, &own_pin) {
+            (false, Some(_)) => standing_approval(&access, &ctx.grant.id, &params).await,
+            _ => None,
+        };
+        let found = match standing {
+            Some(s) => Ok(Some(s)),
+            None => blocking(move || a.store.flow_pass(&g, &k)).await.map(|p| p.map(|(apr, until)| roll_auth::Approved { id: apr.into(), by: Vec::new(), until: Some(until) })),
+        };
+        match found {
             // A person let this destination through for the hour: allowed, their approval named.
-            Ok(Some((apr, until))) => {
-                let (a, id) = (access.clone(), apr.clone());
+            Ok(Some(ok)) if ok.until.is_none() => passed = Some(ok),
+            Ok(Some(ok)) => {
+                let (a, id) = (access.clone(), ok.id.to_string());
                 let by = blocking(move || a.store.approval(&id)).await.map(|a| approvers(&a)).unwrap_or_default();
-                passed = Some(roll_auth::Approved { id: apr.into(), by, until: Some(until) });
+                passed = Some(roll_auth::Approved { by, ..ok });
             }
             Ok(None) if policy.flow_guard == crate::flow::FlowGuard::Refuse => {
                 ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, decided(rule));
@@ -1595,14 +1612,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         (Outcome::Ask, Some(_), Some(m)) if !decided_before && flow.is_none() && unusual.is_none() && over_quota.is_none() => {
             let held = match policy.flow_guard {
                 crate::flow::FlowGuard::Off => None,
-                _ => flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), true, &ctx.grant.taint, policy.flow_guard_acts).await,
+                _ => flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), true, &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await,
             };
             match held {
-                Some(why) => {
+                Some((why, true)) => {
                     flow = Some((why, format!("{} {}", m.tool, describe(&target).unwrap_or_default())));
                     None
                 }
-                None => standing_approval(&access, &ctx.grant.id, &params).await,
+                None | Some((_, false)) => standing_approval(&access, &ctx.grant.id, &params).await,
             }
         }
         _ => None,
@@ -2548,20 +2565,23 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
 /// or it's at one of the policy's `flow_guard_acts` (or its row always holds: `flow_holds`) once the
 /// token read outside text.
 #[allow(clippy::too_many_arguments)]
-async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, needs: &[Action], body: Option<&Value>, own: bool, taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<String> {
+/// The second half says which hold it is: `true` the trifecta's (data going out), which nothing
+/// answers but a person's yes to the call itself; `false` acting on outside text.
+#[allow(clippy::too_many_arguments)]
+async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, needs: &[Action], body: Option<&Value>, own: bool, taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<(String, bool)> {
     let now = code_sql::now_ms();
     if let Some((untrusted, private)) = taint.both(now)
         && let Some(call) = egress(access, m, row, pin, target, params, action, body, own, &taint.from).await
     {
-        return Some(crate::flow::why(untrusted, private, &call));
+        return Some((crate::flow::why(untrusted, private, &call), true));
     }
     let untrusted = taint.untrusted(now)?;
     let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
     if let Some(what) = row.flow_holds {
-        return Some(crate::flow::why_held(untrusted, &format!("{what} ({}{on})", m.tool)));
+        return Some((crate::flow::why_held(untrusted, &format!("{what} ({}{on})", m.tool)), true));
     }
     let act = needs.iter().find(|a| acts.0.has(**a))?;
-    Some(crate::flow::why_acts(untrusted, &format!("needs {act} ({}{on})", m.tool)))
+    Some((crate::flow::why_acts(untrusted, &format!("needs {act} ({}{on})", m.tool)), false))
 }
 
 /// What an agent's call sends out, in words, when it does (docs/mcp.md, "Flow guard"): a tool
@@ -2733,6 +2753,12 @@ pub async fn wait(access: &Arc<Access>, id: &str, max: std::time::Duration) -> c
     }
 }
 
+/// What the flow guard holds of `grant` while it holds outside text: the policy's acts, and for a
+/// bot's turn's grant every change (crate::turns::FLOW_ACTS).
+fn flow_acts(grant: &Grant, policy: crate::flow::Acts) -> crate::flow::Acts {
+    if crate::turns::is_turn(&grant.created_by) { crate::flow::Acts(policy.0.union(crate::turns::FLOW_ACTS)) } else { policy }
+}
+
 /// A create by a bot's turn's grant, for its receipt: the resource's kind, where its id is in the
 /// answer, and the project the gate made it in.
 struct Made {
@@ -2789,6 +2815,7 @@ async fn post_process(
             product: row.product.to_string(),
             kind: m.kind.to_string(),
             id: id.to_string(),
+            name: v.get("name").and_then(Value::as_str).map(str::to_string),
             project: m.project,
             tool: ctx.mcp.as_ref().map(|c| c.tool.to_string()),
             method: ctx.method.clone(),

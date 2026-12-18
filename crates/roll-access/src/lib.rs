@@ -2443,6 +2443,10 @@ impl Actions {
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
+    /// These and `other`'s.
+    pub const fn union(self, other: Actions) -> Actions {
+        Actions(self.0 | other.0)
+    }
 }
 
 impl serde::Serialize for Actions {

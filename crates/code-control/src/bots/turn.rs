@@ -54,7 +54,7 @@ const FAILS_CLOSE: usize = 3;
 /// The longest a turn runs before roll ends it.
 const TURN_MAX: Duration = Duration::from_secs(6 * 3600);
 /// The ended turn states.
-const ENDED: [&str; 4] = ["done", "failed", "stopped", "refused"];
+pub(crate) const ENDED: [&str; 4] = ["done", "failed", "stopped", "refused"];
 /// A turn ends at its report (§7.6); the provider's run gets this long to end on its own after
 /// it (a closing line), then it's interrupted so the thread is free for the next turn.
 const REPORT_GRACE_MS: i64 = 10_000;
@@ -635,8 +635,10 @@ impl Code {
     /// requests, and the bot's record with their `chat` summary. The owner's stream gets the
     /// bot's record without `chat` (each reader's own; absent means keep yours).
     pub(crate) fn push_bot_session(&self, session: &str) {
-        // Marks handed to running turns' tokens reach their grants on roll's platform (§5.14).
+        // Marks handed to running turns' tokens reach their grants on roll's platform, and a turn
+        // that ended (a stop, a session that closed) has none left (§5.14).
         super::platform::flush_marks(self);
+        super::platform::sweep(self);
         let Ok(Some((owner, v))) = super::api::session_value(self, session) else { return };
         let bot = v["bot"].as_str().and_then(|b| bot_by_id(self.db.sql(), b).ok().flatten());
         let person = (v["subject"]["kind"] == "chat").then(|| self.db.sql().query_row("SELECT subject_id FROM bot_sessions WHERE id = ?", [session], |r| r.get::<_, String>(0)).ok()).flatten();
@@ -1258,7 +1260,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // setting, read now. A turn with no checkout starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
     // roll's platform for the turn (docs/code/bots.md §5.14), decided before its prompt says so.
-    let platform = super::platform::plan(code, &bot, &t.principal, rights.planning_only(), repo.as_ref()).map_err(retry)?;
+    let platform = super::platform::plan(code, &bot, &t, rights.planning_only(), repo.as_ref()).map_err(retry)?;
     let ask = super::prompt::Ask {
         agents,
         platform: platform.as_ref(),

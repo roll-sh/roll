@@ -5305,6 +5305,15 @@ impl Store {
         Ok(self.db.query("SELECT kind, ref, COALESCE(options, '{}') FROM links WHERE service = ?", [service], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?.into_iter().collect())
     }
 
+    /// How many services link a resource of `kind` named by any of `refs` (its id, its name).
+    pub fn links_to(&self, kind: LinkKind, refs: &[&str]) -> Result<usize> {
+        let mut n = 0usize;
+        for r in refs {
+            n += self.db.query_row("SELECT COUNT(*) FROM links WHERE kind = ? AND ref = ?", [kind.as_str(), r], |x| x.get::<_, i64>(0))? as usize;
+        }
+        Ok(n)
+    }
+
     /// Every link to a resource that's gone (a service being deleted): how many there were.
     pub fn delete_links_to(&self, kind: LinkKind, r#ref: &str) -> Result<usize> {
         Ok(self.execute("DELETE FROM links WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref])?)

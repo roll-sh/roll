@@ -219,6 +219,15 @@ impl Table {
 tokio::task_local! {
     /// The live marks of the token whose write request this is ([`handing`]).
     static HANDED: Marks;
+    /// The signed-in admin whose write request this is: their own roll code owner (`own_…`). An
+    /// admin acts as the operator in roll code; a bot's turn they ask for works for them on roll's
+    /// platform ([`hand`], docs/code/bots.md §5.14), and a card they answer is decided as them.
+    static ADMIN: Option<String>;
+}
+
+/// The signed-in admin whose request this is ([`ADMIN`]).
+pub(crate) fn admin_person() -> Option<String> {
+    ADMIN.try_with(Clone::clone).ok().flatten()
 }
 
 /// Middleware on roll code's API: a write request by a token with live marks (an owner token's in
@@ -228,6 +237,14 @@ pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: N
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(req).await;
     }
+    let admin = req.extensions().get::<roll_auth::SignedIn>().filter(|s| s.admin).and_then(|s| s.code_owner.clone());
+    let resp = ADMIN.scope(admin, handed(code.clone(), req, next)).await;
+    // What it handed a running turn's token reaches the turn's grant now its write is in (§5.14).
+    crate::bots::platform::flush_marks(&code);
+    resp
+}
+
+async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
     let mut marks = req.extensions().get::<roll_auth::mcp::FlowMarks>().map(|f| Marks { untrusted: f.untrusted.clone(), private: f.private.clone() }).unwrap_or_default();
     if let Some(bearer) = crate::mcp::bearer(req.headers()) {
         match code.db.sql().read(|c| Marks::read(c, Table::Token, &crate::hash_token(&bearer))) {
@@ -253,6 +270,10 @@ pub(crate) fn handed_untrusted() -> Option<String> {
 /// added at once to a token the turn already has (a running turn a message steers). Called in the
 /// write that makes or messages it; a re-run adds the same marks again, which changes nothing.
 pub(crate) fn hand(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
+    // The signed-in admin it's for, whose own rights its platform grant has (§5.14).
+    if let Some(person) = admin_person() {
+        c.execute("INSERT INTO bot_turn_people (id, person) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", params![id, person])?;
+    }
     match HANDED.try_with(Marks::clone) {
         Ok(m) => give(c, id, &m),
         Err(_) => Ok(()),
@@ -262,6 +283,7 @@ pub(crate) fn hand(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
 /// What `from` holds, handed on to `to`: a routine's marks to the turn it asks; a turn's, and its
 /// token's, to the turn that carries it on.
 pub(crate) fn hand_on(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
+    c.execute("INSERT INTO bot_turn_people (id, person) SELECT ?, person FROM bot_turn_people WHERE id = ? ON CONFLICT (id) DO NOTHING", params![to, from])?;
     let mut m = Marks::read(c, Table::Handed, from)?;
     for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [from], |r| r.get::<_, String>(0))? {
         m.merge(&Marks::read(c, Table::Token, &hash)?);

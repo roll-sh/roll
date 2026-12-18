@@ -14,6 +14,8 @@ pub struct BotPlatform {
     pub workspace: Arc<Workspace>,
     /// The products this node runs, as rules name them.
     pub products: Vec<String>,
+    /// roll apps, when it runs here: whose services link what a turn made.
+    pub apps: Option<Arc<apps_control::Apps>>,
 }
 
 #[async_trait::async_trait]
@@ -46,10 +48,37 @@ impl code_control::Platform for BotPlatform {
         Ok((g.id, secret))
     }
 
-    fn retire(&self, grant: &str) {
-        if let Err(e) = self.access.store.retire_turn(grant) {
-            tracing::warn!(error = %e, grant, "retiring a bot turn's grant");
+    fn retire(&self, grant: &str) -> Result<(), String> {
+        self.access.store.retire_turn(grant).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn deletes(&self, product: &str, path: &str) -> bool {
+        roll_access::catalog::by_path("DELETE", path).is_some_and(|f| f.row.product == product && f.row.action("DELETE", f.params.as_deref().unwrap_or_default(), None) == roll_auth::scope::Action::Delete)
+    }
+
+    fn in_use(&self, product: &str, _kind: &str, id: &str, name: Option<&str>) -> bool {
+        // A project it made: in use once anything is on its canvas (unknown: in use).
+        if product == "workspace" {
+            return self.workspace.get(Scope::All, id).map_or(true, |p| !p.resources.is_empty());
         }
+        // Anything else: in use while a service links it (by its id or its name).
+        let link = match product {
+            "postgres" => "postgres",
+            "redis" => "redis",
+            "storage" => "bucket",
+            "streams" => "stream",
+            "queues" => "queue",
+            "nosql" => "nosql",
+            "search" => "search",
+            "tasks" => "tasks",
+            "apps" => "service",
+            _ => return false,
+        };
+        let Some(apps) = &self.apps else { return false };
+        let Ok(kind) = apps_control::model::LinkKind::parse(link) else { return true };
+        let refs: Vec<&str> = std::iter::once(id).chain(name).collect();
+        // A count it couldn't read: in use.
+        apps.store.links_to(kind, &refs).map_or(true, |n| n > 0)
     }
 
     fn rebind(&self, from: &[String], to: &str) -> Result<usize, String> {
@@ -148,7 +177,7 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
     fn created(&self, grant: &str, made: &roll_access::turns::Made) {
         let Some(code) = self.0.upgrade() else { return };
         let (grant, made) = (grant.to_string(), made.clone());
-        tokio::task::spawn_blocking(move || code.platform_created(&grant, &made.product, &made.kind, &made.id, made.project.as_deref(), made.tool.as_deref(), &made.path));
+        tokio::task::spawn_blocking(move || code.platform_created(&grant, &made.product, &made.kind, &made.id, made.name.as_deref(), made.project.as_deref(), made.tool.as_deref(), &made.path));
     }
 
     fn decided(&self, approval: &roll_access::store::Approval) {

@@ -378,6 +378,8 @@ struct Home {
     usage: Arc<Mutex<Vec<agent_proto::UsageRow>>>,
     /// It lost the bots' gateway keys it kept: a `bot.start` naming one alone is `key_gone`.
     lost_keys: Arc<AtomicBool>,
+    /// Its next `bot.start` replies time out (it ran: a reply lost on the way), so roll tries again.
+    time_out: Arc<AtomicBool>,
     /// Its machine token, to connect again as itself ([`Home::back`]).
     token: String,
     /// Ends its link to roll ([`Home::away`]).
@@ -493,6 +495,7 @@ impl Home {
         let gateway: Arc<Mutex<Option<agent_proto::GatewayInfo>>> = Arc::default();
         let usage: Arc<Mutex<Vec<agent_proto::UsageRow>>> = Arc::default();
         let lost_keys: Arc<AtomicBool> = Arc::default();
+        let time_out: Arc<AtomicBool> = Arc::default();
         let quit: Arc<tokio::sync::Notify> = Arc::default();
         let home = Home {
             machine: machine.clone(),
@@ -504,6 +507,7 @@ impl Home {
             gateway: gateway.clone(),
             usage: usage.clone(),
             lost_keys: lost_keys.clone(),
+            time_out: time_out.clone(),
             token,
             quit: quit.clone(),
         };
@@ -533,6 +537,9 @@ impl Home {
                         commands.lock().unwrap().push((id.clone(), (*command).clone()));
                         let n = commands.lock().unwrap().iter().filter(|(_, c)| matches!(c, Command::BotStart { .. })).count();
                         let reply = match &*command {
+                            Command::BotStart { .. } if time_out.swap(false, Ordering::SeqCst) => {
+                                Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::Timeout, message: "the home didn't answer in time".into() })
+                            }
                             Command::BotStart { gateway: Some(g), .. } if g.sealed.is_none() && lost_keys.load(Ordering::SeqCst) => {
                                 Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::KeyGone, message: format!("the model gateway's key {} isn't kept on this machine", g.client) })
                             }
@@ -4402,6 +4409,9 @@ async fn an_ask_parks_and_resumes_on_yes() {
 
 // ── roll's platform in a turn (§5.14) ──
 
+/// A grant's flow guard marks in the fake: (untrusted, private), each by what set it.
+type GrantMarks = (Option<String>, Option<String>);
+
 /// A grant roll code minted: its id, rules, person and whether someone waits on its turn.
 #[derive(Clone)]
 struct Minted {
@@ -4417,6 +4427,12 @@ struct Platform {
     minted: Mutex<Vec<Minted>>,
     retired: Mutex<Vec<String>>,
     rules: Mutex<BTreeMap<String, Value>>,
+    /// Each grant's marks, as roll-access keeps them, by what set them.
+    marks: Mutex<BTreeMap<String, GrantMarks>>,
+    /// Whether what a turn made is in use now.
+    in_use: AtomicBool,
+    /// Retiring fails while this is set (roll-access didn't answer).
+    retire_fails: AtomicBool,
     decided: Mutex<Vec<(String, bool, String)>>,
     rebound: Mutex<Vec<(Vec<String>, String)>>,
     /// A routine's standing approvals each grant was given (§5.12).
@@ -4445,8 +4461,18 @@ impl code_control::Platform for Platform {
         self.rules.lock().unwrap().insert(format!("tok_g{n}"), rules.clone());
         Ok((format!("tok_g{n}"), format!("rlt_secret{n}")))
     }
-    fn retire(&self, grant: &str) {
+    fn retire(&self, grant: &str) -> Result<(), String> {
+        if self.retire_fails.load(Ordering::SeqCst) {
+            return Err("roll-access didn't answer".into());
+        }
         self.retired.lock().unwrap().push(grant.into());
+        Ok(())
+    }
+    fn in_use(&self, _product: &str, _kind: &str, _id: &str, _name: Option<&str>) -> bool {
+        self.in_use.load(Ordering::SeqCst)
+    }
+    fn deletes(&self, product: &str, path: &str) -> bool {
+        product == "redis" && path.starts_with("/v1/redis/databases/")
     }
     fn rebind(&self, from: &[String], to: &str) -> Result<usize, String> {
         self.rebound.lock().unwrap().push((from.to_vec(), to.into()));
@@ -4456,9 +4482,20 @@ impl code_control::Platform for Platform {
         self.rules.lock().unwrap().insert(grant.into(), rules.clone());
         Ok(())
     }
-    fn mark(&self, _grant: &str, _untrusted: Option<&str>, _private: Option<&str>) {}
-    fn marks(&self, _grant: &str) -> (code_control::Marked, code_control::Marked) {
-        (None, None)
+    fn mark(&self, grant: &str, untrusted: Option<&str>, private: Option<&str>) {
+        let mut all = self.marks.lock().unwrap();
+        let m = all.entry(grant.into()).or_default();
+        if let Some(u) = untrusted {
+            m.0 = Some(u.into());
+        }
+        if let Some(p) = private {
+            m.1 = Some(p.into());
+        }
+    }
+    fn marks(&self, grant: &str) -> (code_control::Marked, code_control::Marked) {
+        let now = code_sql::now_ms();
+        let m = self.marks.lock().unwrap().get(grant).cloned().unwrap_or_default();
+        (m.0.map(|w| (now, w)), m.1.map(|w| (now, w)))
     }
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<Value, (u16, String, String)> {
         self.decided.lock().unwrap().push((id.into(), approve, by.into()));
@@ -4499,18 +4536,16 @@ fn platform_of(c: &(String, Command)) -> Option<(String, Option<String>)> {
     Some((p.headers["Authorization"].strip_prefix("Bearer ").unwrap().to_string(), p.headers.get("X-Roll-Project").cloned()))
 }
 
-/// Whether a scope's JSON lets anything reveal.
-fn reveals(rules: &Value) -> bool {
-    rules.as_array().unwrap().iter().any(|r| r["actions"].get("reveal").is_some())
-}
-
 /// §5.14: a turn gets roll's platform beside roll code: a grant of its person's (minted as it
 /// starts, with the setting's products as far as the deployment runs them: creating allowed,
-/// deleting asked), as a second MCP server whose project is the turn's, told in its prompt. An
-/// `ask` is a card in the chat that the person's yes decides in roll-access as them; what it makes
-/// is a receipt linking the canvas; outside text either credential read takes `reveal` from the
-/// grant and marks the other; the grant ends with the turn. A turn that read outside text from the
-/// start has no `reveal`, and the bot's setting turns it off.
+/// deleting asked), as a second MCP server whose project is the turn's, told in its prompt. A
+/// dispatch tried again keeps the try before's grant live until the turn ends (its `bot.start` may
+/// have reached the home). An `ask` is a card showing what the call sends, that the person's yes
+/// decides in roll-access as them; what it makes is a receipt linking the canvas, undone only while
+/// nothing uses it. Marks go both ways (a private file read through roll code marks the grant;
+/// outside text read through the platform marks the token and makes every change ask). The grants
+/// end with the turn, and one roll-access couldn't retire then is retired by the sweep. The
+/// setting is a person's and turns it off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_reaches_rolls_platform_within_its_person() {
     let w = world().await;
@@ -4520,23 +4555,38 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     let home = Home::start(&w, &w.a.serve().await).await;
     let ana = w.ids["ana"].clone();
 
+    // The first try's reply is lost: roll tries again, and both tries' grants stay live.
+    home.time_out.store(true, Ordering::SeqCst);
     let (chat, first) = w.say("ana", "Make a Redis for the shop", "p1").await;
-    let start = home.nth("bot.start", 1).await;
+    home.nth("bot.start", 1).await;
+    let start = home.nth("bot.start", 2).await;
     let (_, _, prompt, _, token) = started(&start);
     let (secret, project) = platform_of(&start).expect("a platform server");
-    assert_eq!((secret.as_str(), project.as_deref()), ("rlt_secret1", Some("prj_shop")));
+    assert_eq!((secret.as_str(), project.as_deref()), ("rlt_secret2", Some("prj_shop")));
+    assert!(p.retired.lock().unwrap().is_empty(), "the try before's grant may be the one the provider holds");
     assert!(prompt.contains("## roll's platform") && prompt.contains("This roll runs: apps, redis, secrets, workspace.") && prompt.contains("goes in Shop (prj_shop)"), "{prompt}");
-    let Minted { grant, rules, user, attended } = p.minted.lock().unwrap()[0].clone();
+    let Minted { grant, rules, user, attended } = p.minted.lock().unwrap()[1].clone();
+    let tries = p.minted.lock().unwrap().iter().map(|m| m.grant.clone()).collect::<Vec<_>>();
     assert_eq!((user, attended), (Some(format!("usr_{ana}")), true), "the person's own");
     let redis = rules.as_array().unwrap().iter().find(|r| r["product"] == "redis" && r.get("unprotected").is_none()).cloned().unwrap();
     assert_eq!((&redis["actions"]["write"], &redis["actions"]["delete"], &redis["actions"]["reveal"]), (&json!("allow"), &json!("ask"), &json!("ask")), "{rules}");
     assert!(!rules.to_string().contains("\"code\"") && !rules.to_string().contains("\"access\""), "never roll code or access: {rules}");
 
-    // An ask is a card in the chat; Ana's yes decides it as her, once.
-    w.a.code.platform_asked(&json!({ "id": "apr_1", "grant_id": grant, "summary": "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    // A private file read through roll code marks the grant too.
+    assert_eq!(mcp_call(&w.a, &token, "read_file", json!({ "repo": "acme/web", "path": "README.md" })).await["isError"], false);
+    for g in &tries {
+        assert_eq!(p.marks.lock().unwrap().get(g).and_then(|m| m.1.clone()).as_deref(), Some("read_file"), "{g}");
+    }
+
+    // An ask is a card in the chat showing what it sends; Ana's yes decides it as her, once.
+    let ask = json!({ "id": "apr_1", "grant_id": grant, "summary": "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)", "product": "redis", "action": "delete",
+        "args": { "database": "rds_1", "password": "[redacted]" }, "expires_at": (code_control::db::now() + 600) * 1000 });
+    w.a.code.platform_asked(&ask);
     let v = w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
     let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap().clone();
     assert!(card["title"].as_str().unwrap().starts_with("@rev asks to: delete redis rds_1"), "{card}");
+    assert!(card["body"].as_str().unwrap().contains("What it sends") && card["body"].as_str().unwrap().contains("\"database\": \"rds_1\""), "{card}");
+    assert_eq!(card["platform"]["approval"], "apr_1", "{card}");
     let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", card["id"].as_str().unwrap());
     assert_eq!(w.a.req("POST", &answer, Some(json!({ "option": "approve" })), Some(&token)).await.0, StatusCode::FORBIDDEN, "a bot answers nothing");
     let (s, a) = w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await;
@@ -4544,34 +4594,44 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{ana}"))]);
     assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::CONFLICT, "once");
 
-    // What it makes is a receipt linking the canvas.
-    w.a.code.platform_created(&grant, "redis", "redis", "rds_1", Some("prj_shop"), Some("redis_create_database"), "/v1/redis/databases");
+    // What it makes is a receipt linking the canvas, undone only while nothing uses it.
+    w.a.code.platform_created(&grant, "redis", "redis", "rds_1", Some("cache"), Some("prj_shop"), Some("redis_create_database"), "/v1/redis/databases");
     let t = w.turn_until("ana", &first, "the receipt", |t| t["actions"].as_array().is_some_and(|l| !l.is_empty())).await;
     let r = &t["actions"][0];
-    assert_eq!((r["kind"].as_str(), r["text"].as_str(), r["link"].as_str()), (Some("resource.created"), Some("Made redis rds_1 in Shop"), Some("/dashboard/projects/prj_shop?resource=redis:rds_1")), "{t}");
+    assert_eq!((r["kind"].as_str(), r["text"].as_str(), r["link"].as_str(), r["undoable"].as_bool()), (Some("resource.created"), Some("Made redis rds_1 in Shop"), Some("/dashboard/projects/prj_shop?resource=redis:rds_1"), Some(true)), "{t}");
+    p.in_use.store(true, Ordering::SeqCst);
+    let t = w.turn_until("ana", &first, "in use", |t| t["actions"][0]["undoable"] == false).await;
+    let undo = format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", t["actions"][0]["id"].as_str().unwrap());
+    assert_eq!(w.as_person("ana", "POST", &undo, None).await.0, StatusCode::CONFLICT, "a service links it");
 
-    // Outside text read through the platform: no more reveal, and the roll code token marked too.
+    // Outside text read through the platform: every change asks, no reveal, and the token is held.
     w.a.code.platform_marked(&grant, true, "postgres_query, data from the user's systems");
-    assert!(!reveals(&p.rules.lock().unwrap()[&grant]), "reveal gone");
+    let now_rules = p.rules.lock().unwrap()[&grant].clone();
+    let redis = now_rules.as_array().unwrap().iter().find(|r| r["product"] == "redis").cloned().unwrap();
+    assert_eq!((&redis["actions"]["read"], &redis["actions"]["write"], redis["actions"].get("reveal")), (&json!("allow"), &json!("ask"), None), "{now_rules}");
+    assert!(!now_rules.to_string().contains("unprotected"), "no deploy without asking: {now_rules}");
     let refused = mcp_call(&w.a, &token, "delete_bot", json!({ "owner": "acme", "bot": "rev" })).await;
     assert!(refused.to_string().contains("postgres_query, data from the user's systems"), "{refused}");
 
-    // The grant ends with the turn.
+    // The grants end with the turn; one roll-access couldn't retire then, the sweep retires later.
+    p.retire_fails.store(true, Ordering::SeqCst);
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Made it." })).await, StatusCode::NO_CONTENT);
-    home.finish("thr_bot1", 1, "completed");
+    home.finish("thr_bot2", 1, "completed");
     w.turn_until("ana", &first, "done", |t| t["state"] == "done").await;
-    assert_eq!(p.retired.lock().unwrap().clone(), vec![grant.clone()]);
-
-    // Her next turn takes over what the earlier one's cards wait on.
+    assert!(p.retired.lock().unwrap().is_empty());
+    p.retire_fails.store(false, Ordering::SeqCst);
     let (_, second) = w.say("ana", "And a second one", "p2").await;
-    let start = home.nth("bot.start", 2).await;
+    let start = home.nth("bot.start", 3).await;
+    let mut retired = p.retired.lock().unwrap().clone();
+    retired.sort();
+    assert_eq!(retired, tries, "both tries' grants, once the sweep ran");
     let (_, _, _, _, token2) = started(&start);
     let (secret2, _) = platform_of(&start).unwrap();
-    assert_eq!(secret2, "rlt_secret2");
-    assert_eq!(p.rebound.lock().unwrap().last().cloned(), Some((vec![grant.clone()], "tok_g2".to_string())));
+    assert_eq!(secret2, "rlt_secret3");
+    assert_eq!(p.rebound.lock().unwrap().last().cloned().map(|(mut f, t)| { f.sort(); (f, t) }), Some((tries.clone(), "tok_g3".to_string())), "her next turn takes over her cards");
     assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "platform": { "enabled": false } })), Some(&token2)).await.0, StatusCode::FORBIDDEN, "its reach is a person's to set");
     assert_eq!(w.report(&chat, &token2, json!({ "status": "done", "summary": "Made it." })).await, StatusCode::NO_CONTENT);
-    home.finish("thr_bot1", 2, "completed");
+    home.finish("thr_bot2", 2, "completed");
     w.turn_until("ana", &second, "done", |t| t["state"] == "done").await;
 
     // Off: no platform server, no block.
@@ -4579,7 +4639,7 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!((s, b["platform"]["enabled"].as_bool(), b["platform"]["available"].clone()), (StatusCode::OK, Some(false), json!(["apps", "redis", "secrets", "workspace"])), "{b}");
     assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "platform": { "products": ["access"] } })), A).await.0, StatusCode::BAD_REQUEST);
     w.say("ana", "One more", "p3").await;
-    let start = home.nth("bot.start", 3).await;
+    let start = home.nth("bot.start", 4).await;
     assert!(platform_of(&start).is_none() && !started(&start).2.contains("## roll's platform"), "off");
 }
 

@@ -1555,10 +1555,14 @@ A roll code bot's turn reaches roll's platform with a grant of its own (docs/cod
 `crates/roll-access/src/turns.rs`): roll code mints it as the turn starts (`Access::mint_turn`),
 its person's own (`user`), so the gate holds it within their session now as it does any person's
 token; it's a workload grant (out of the token list, the checkup and the caps, making no token,
-asking for no access, changed only narrowed by roll code: `Store::narrow_turn`). Its secret goes
-when the turn ends (`Store::retire_turn`); the grant itself stays, unusable, while a person's
-approval of it still waits, and the session's next turn takes those approvals over
-(`Store::rebind_turn`). roll code hears of grants through `turns::GrantEvents`: an approval made
+asking for no access, changed only narrowed by roll code: `Store::narrow_turn`), it meets the
+policy as any grant, and its secret has the MCP audience: it works through `/v1/mcp` only, never on
+the API directly. While its `untrusted` mark is live, the flow guard holds every change it asks for
+(`turns::FLOW_ACTS`: write, deploy, admin, delete) whatever the policy's `flow_guard_acts`, and making
+an org always asks its person (`turns::ASKS`). Its secret goes when the turn ends
+(`Store::retire_turn`); the grant itself stays, unusable, while a person's approval of it still
+waits, and the same person's next turn in that conversation takes those approvals over
+(`Store::rebind_turn`, never another person's grant's). roll code hears of grants through `turns::GrantEvents`: an approval made
 (a card in the bot's chat), decided (the card follows), a create's new resource (a receipt), a flow
 guard mark (the turn's roll code token marked the same). A refusal of a person's token on a product
 that isn't open to members names the product (`"redis isn't open to members on this roll yet … An
