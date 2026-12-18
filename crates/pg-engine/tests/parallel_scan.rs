@@ -2558,6 +2558,12 @@ fn is_distinct_body() {
     // the workers can run.)
     s.query("ANALYZE dt; SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 0; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0").unwrap();
     let started = pg_engine::exec::parscan::started;
+    // (The probe itself: the same aggregate under a filter that is a kernel today runs in the
+    // scan's workers here.)
+    let before = started();
+    let plan = out(&mut s, "EXPLAIN (COSTS OFF) SELECT count(*) FROM dt WHERE a = 3");
+    out(&mut s, "SELECT count(*) FROM dt WHERE a = 3");
+    assert!(started() > before, "a = 3 runs in the scan's workers: {plan:?}");
     for (test, same) in [
         ("a IS DISTINCT FROM 3", "(a <> 3 OR a IS NULL)"),
         ("a IS NOT DISTINCT FROM 3", "a = 3"),
@@ -2578,7 +2584,11 @@ fn is_distinct_body() {
         let q = |w: &str| format!("SELECT count(*), sum(id::int8), min(id), max(id) FROM dt WHERE {w}");
         let before = started();
         let got = out(&mut s, &q(test));
-        assert!(started() > before, "{test}: its filter is a kernel, run in the scan's workers");
+        assert!(
+            started() > before,
+            "{test}: its filter is a kernel, run in the scan's workers: {:?}",
+            out(&mut s, &format!("EXPLAIN (COSTS OFF) {}", q(test)))
+        );
         assert_eq!(got, out(&mut s, &q(same)), "{test}");
         assert!(!got[0].starts_with("ERROR") && !got[0].contains("Int8(0)"), "{test}: {got:?}");
     }
