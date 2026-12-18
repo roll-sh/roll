@@ -36,6 +36,8 @@ impl Api {
         let ws = Arc::new(roll_workspace::Workspace::new(db).unwrap());
         ws.set_people(Arc::new(People));
         ws.set_web_url("https://roll.example");
+        // The sequencer, as rolld runs it on the lease's holder (a node on its own holds it).
+        ws.run_feed_jobs(Arc::new(|| true));
         Api { router: roll_workspace::router(ws.clone()), ws, _dir: dir }
     }
 
@@ -64,7 +66,7 @@ impl Api {
     /// `req` as `user` would send it through rolld's gate (`None`: the operator).
     fn signed(&self, user: Option<&str>, mut req: Request<Body>) -> Request<Body> {
         if let Some(u) = user {
-            let signed_in = roll_auth::SignedIn { user: u.into(), handle: u.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_test".into() };
+            let signed_in = roll_auth::SignedIn { user: u.into(), handle: u.into(), admin: false, code_owner: None, fresh_until: 0, session: format!("ses_{u}") };
             req.extensions_mut().insert(signed_in);
             let scope = roll_auth::roles::session_scope(&self.ws.memberships_of(u).unwrap());
             req.extensions_mut().insert(roll_auth::Grant { id: "ses_test".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(scope), user: Some(u.into()), ask_otherwise: false, consented: false });
@@ -73,14 +75,27 @@ impl Api {
     }
 
     /// The live feed as a stream (`Accept: text/event-stream`), from `last` (`Last-Event-ID`).
-    async fn live(&self, user: Option<&str>, last: Option<i64>) -> Live {
+    async fn live(&self, user: Option<&str>, last: Option<&str>) -> Live {
         let mut req = Request::builder().method(Method::GET).uri("/v1/workspace/feed").header("accept", "text/event-stream");
         if let Some(l) = last {
-            req = req.header("last-event-id", l.to_string());
+            req = req.header("last-event-id", l);
         }
         let resp = self.router.clone().oneshot(self.signed(user, req.body(Body::empty()).unwrap())).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["cache-control"], "private, no-cache");
         Live { body: resp.into_body(), buf: String::new() }
+    }
+
+    /// A page of the live feed after `after` (what's written so far stamped first).
+    async fn feed(&self, user: Option<&str>, after: &str) -> (StatusCode, Value) {
+        self.ws.sequence().unwrap();
+        self.call_as(user, Method::GET, &format!("/v1/workspace/feed?after={after}"), None).await
+    }
+
+    /// The live feed's head as `user`'s cursor.
+    async fn head(&self, user: Option<&str>) -> String {
+        self.ws.sequence().unwrap();
+        self.call_as(user, Method::GET, "/v1/workspace/feed?latest=1", None).await.1["next"].as_str().unwrap().to_string()
     }
 
     async fn create(&self, name: &str) -> Value {
@@ -97,20 +112,36 @@ struct Live {
 }
 
 impl Live {
-    /// The next event (its `id:` and its JSON), within five seconds.
-    async fn next(&mut self) -> (i64, Value) {
+    /// The next event (its `event:` name, its `id:` and its JSON), within ten seconds.
+    async fn next(&mut self) -> (String, String, Value) {
+        self.try_next().await.expect("the stream is open")
+    }
+
+    async fn try_next(&mut self) -> Option<(String, String, Value)> {
         loop {
             if let Some(end) = self.buf.find("\n\n") {
                 let block: String = self.buf.drain(..end + 2).collect();
                 let field = |name: &str| block.lines().find_map(|l| l.strip_prefix(name)).map(str::trim).map(str::to_string);
                 if let (Some(id), Some(data)) = (field("id:"), field("data:")) {
-                    return (id.parse().unwrap(), serde_json::from_str(&data).unwrap());
+                    return Some((field("event:").unwrap_or_else(|| "message".into()), id, serde_json::from_str(&data).unwrap()));
                 }
                 continue;
             }
-            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), self.body.frame()).await.expect("an event within 5 s").expect("the stream is open").unwrap();
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), self.body.frame()).await.expect("an event within 10 s")?.unwrap();
             if let Ok(data) = frame.into_data() {
                 self.buf.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    }
+
+    /// Events until one of `kind` arrives: their kinds, and that one.
+    async fn until(&mut self, kind: &str) -> (Vec<String>, Value) {
+        let mut seen = Vec::new();
+        loop {
+            let (_, _, e) = self.next().await;
+            seen.push(e["kind"].as_str().unwrap_or("").to_string());
+            if e["kind"] == kind {
+                return (seen, e);
             }
         }
     }
@@ -120,8 +151,9 @@ fn kinds(page: &Value) -> Vec<String> {
     page["events"].as_array().unwrap().iter().map(|e| format!("{} {}", e["kind"].as_str().unwrap(), e["data"]["ref"].as_str().or(e["data"]["user"].as_str()).unwrap_or("-"))).collect()
 }
 
-/// The live feed (docs/workspace.md, "The live feed"): a stream sends each change as it's written;
+/// The live feed (docs/workspace.md, "The live feed"): a stream sends each change as it's stamped;
 /// one that drops and comes back with its last id gets what it missed, in order, and nothing twice.
+/// Cursors are opaque.
 #[tokio::test]
 async fn the_live_feed_resumes_from_its_cursor_after_a_disconnect() {
     let api = Api::new();
@@ -129,30 +161,245 @@ async fn the_live_feed_resumes_from_its_cursor_after_a_disconnect() {
     let id = p["id"].as_str().unwrap().to_string();
     let put = |kind: &str, r: &str| format!("/v1/workspace/projects/{id}/resources/{kind}/{r}");
 
-    // From now: what's placed after it opens arrives as it's written.
+    // From now (what's stamped so far): what's placed after it opens arrives as it's stamped.
+    api.ws.sequence().unwrap();
     let mut live = api.live(Some("usr_ada"), None).await;
     let (s, _) = api.call_as(Some("usr_ada"), Method::PUT, &put("bucket", "assets"), Some(json!({ "x": 0, "y": 0 }))).await;
     assert_eq!(s, StatusCode::OK);
-    let (last, e) = live.next().await;
-    assert_eq!((e["kind"].as_str(), e["project"].as_str(), e["data"]["ref"].as_str(), e["seq"].as_i64()), (Some("resource.placed"), Some(id.as_str()), Some("assets"), Some(last)), "{e}");
+    let (_, last, e) = live.next().await;
+    assert_eq!((e["kind"].as_str(), e["project"].as_str(), e["data"]["ref"].as_str(), e["cursor"].as_str()), (Some("resource.placed"), Some(id.as_str()), Some("assets"), Some(last.as_str())), "{e}");
+    assert!(last.starts_with("w1") && e.get("seq").is_none(), "opaque: {last}");
     drop(live);
 
     // While it's away: a cache is made and the bucket taken off.
     api.call_as(Some("usr_ada"), Method::PUT, &put("redis", "rds_cache"), Some(json!({ "x": 300, "y": 0 }))).await;
     api.call_as(Some("usr_ada"), Method::DELETE, &put("bucket", "assets"), None).await;
-    let mut live = api.live(Some("usr_ada"), Some(last)).await;
-    let (a, first) = live.next().await;
-    let (b, second) = live.next().await;
-    assert!(last < a && a < b, "{last} {a} {b}");
+    let mut live = api.live(Some("usr_ada"), Some(&last)).await;
+    let (_, _, first) = live.next().await;
+    let (_, b, second) = live.next().await;
     assert_eq!((first["kind"].as_str(), first["data"]["ref"].as_str()), (Some("resource.placed"), Some("rds_cache")));
     assert_eq!((second["kind"].as_str(), second["data"]["ref"].as_str(), second["data"]["reason"].as_str()), (Some("resource.removed"), Some("assets"), Some("removed")));
     // The same from a page, after the same cursor.
-    let (_, page) = api.call_as(Some("usr_ada"), Method::GET, &format!("/v1/workspace/feed?after={last}"), None).await;
+    let (_, page) = api.feed(Some("usr_ada"), &last).await;
     assert_eq!((kinds(&page), &page["next"]), (vec!["resource.placed rds_cache".to_string(), "resource.removed assets".to_string()], &json!(b)));
 }
 
+/// The stream asks again what its caller reaches as it reads: someone added to a project while
+/// their stream is open gets that project's events from then on, never skipped for good.
+#[tokio::test]
+async fn a_person_added_while_streaming_gets_the_projects_events() {
+    let api = Api::new();
+    let (_, p) = api.call_as(Some("usr_ada"), Method::POST, "/v1/workspace/projects", Some(json!({ "name": "pay" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let at = |rest: &str| format!("/v1/workspace/projects/{id}{rest}");
+    // Bob's tab is open before he's in the project, and following the node's reader.
+    api.ws.sequence().unwrap();
+    let mut live = api.live(Some("usr_bob"), None).await;
+    let reader = tokio::spawn(async move { live.until("resource.placed").await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (_, inv) = api.call_as(Some("usr_ada"), Method::POST, &at("/invites"), Some(json!({ "email": "bob@example.com", "role": "developer" }))).await;
+    let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    api.call_as(Some("usr_bob"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await;
+    api.call_as(Some("usr_ada"), Method::PUT, &at("/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (seen, placed) = reader.await.unwrap();
+    assert!(seen.contains(&"member.added".to_string()), "{seen:?}");
+    assert_eq!(placed["data"]["ref"], "assets");
+    // The same for a tab that opens before and reads only afterwards (its catch-up).
+    let start = api.head(Some("usr_carol")).await;
+    let (_, inv) = api.call_as(Some("usr_ada"), Method::POST, &at("/invites"), Some(json!({ "email": "carol@example.com", "role": "viewer" }))).await;
+    let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    api.call_as(Some("usr_carol"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await;
+    api.call_as(Some("usr_ada"), Method::PUT, &at("/resources/redis/rds_cache"), Some(json!({ "x": 300, "y": 0 }))).await;
+    api.ws.sequence().unwrap();
+    let mut late = api.live(Some("usr_carol"), Some(&start)).await;
+    let (seen, _) = late.until("resource.placed").await;
+    assert!(seen.contains(&"member.added".to_string()), "{seen:?}");
+}
+
+/// Whether a stream's session still works is asked again before it hands anything over: one
+/// signed out gets a `reset` (`credential`) and the stream ends.
+#[tokio::test]
+async fn a_stream_ends_once_its_session_does() {
+    struct Sessions(Arc<std::sync::atomic::AtomicBool>);
+    impl roll_workspace::Sessions for Sessions {
+        fn session_live(&self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn is_admin(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+    let api = Api::new();
+    let live_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    api.ws.set_sessions(Arc::new(Sessions(live_flag.clone())));
+    let (_, p) = api.call_as(Some("usr_ada"), Method::POST, "/v1/workspace/projects", Some(json!({ "name": "pay" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let mut live = api.live(Some("usr_ada"), None).await;
+    live_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    api.call_as(Some("usr_ada"), Method::PUT, &format!("/v1/workspace/projects/{id}/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (event, _, data) = live.next().await;
+    assert_eq!((event.as_str(), &data["code"]), ("reset", &json!("credential")), "{data}");
+    assert!(live.try_next().await.is_none(), "the stream ends");
+}
+
+/// An admin's session reads as the operator: one that stops being an admin's gets `reset`
+/// (`credential`) and the stream ends, so the reconnect is decided as what it is now.
+#[tokio::test]
+async fn a_stream_ends_once_its_admin_is_demoted() {
+    struct Sessions(Arc<std::sync::atomic::AtomicBool>);
+    impl roll_workspace::Sessions for Sessions {
+        fn session_live(&self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn is_admin(&self, _: &str) -> Result<bool, String> {
+            Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+    let api = Api::new();
+    let admin = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    api.ws.set_sessions(Arc::new(Sessions(admin.clone())));
+    let id = api.create("shop").await["id"].as_str().unwrap().to_string();
+    api.ws.sequence().unwrap();
+    let mut req = Request::builder().method(Method::GET).uri("/v1/workspace/feed").header("accept", "text/event-stream").body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_root".into(), handle: "root".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_root".into() });
+    let resp = api.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut live = Live { body: resp.into_body(), buf: String::new() };
+    // Every tenant's while an admin.
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    assert_eq!(live.next().await.2["kind"], "resource.placed");
+    admin.store(false, std::sync::atomic::Ordering::SeqCst);
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/redis/rds_cache"), Some(json!({ "x": 300, "y": 0 }))).await;
+    let (event, _, data) = live.next().await;
+    assert_eq!((event.as_str(), &data["code"]), ("reset", &json!("credential")), "{data}");
+    assert!(live.try_next().await.is_none(), "the stream ends");
+}
+
+/// roll-access's answer about a token, as the test sets it: its rules, or revoked.
+struct TokenGrants(std::sync::Mutex<Option<roll_auth::scope::Scope>>);
+
+impl roll_auth::Grants for TokenGrants {
+    fn grant(&self, id: &str) -> Option<roll_auth::Grant> {
+        let scope = self.0.lock().unwrap().clone()?;
+        Some(roll_auth::Grant { id: id.into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false })
+    }
+}
+
+/// A token's rules are read again before anything is handed over: one narrowed to a project stops
+/// getting the other's at once, and one revoked gets `reset` (`credential`).
+#[tokio::test]
+async fn a_tokens_stream_follows_its_rules_as_they_are_now() {
+    use roll_auth::roles::{Membership, Role};
+    let api = Api::new();
+    let a = api.create("shop").await["id"].as_str().unwrap().to_string();
+    let b = api.create("blog").await["id"].as_str().unwrap().to_string();
+    let rules = |ps: &[&str]| roll_auth::roles::session_scope(&ps.iter().map(|p| Membership { project: p.to_string(), role: Role::Viewer, environments: None }).collect::<Vec<_>>());
+    let grants = Arc::new(TokenGrants(std::sync::Mutex::new(Some(rules(&[&a, &b])))));
+    api.ws.set_grants(grants.clone());
+    api.ws.sequence().unwrap();
+    let mut req = Request::builder().method(Method::GET).uri("/v1/workspace/feed").header("accept", "text/event-stream").body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(rules(&[&a, &b])), user: None, ask_otherwise: false, consented: false });
+    let resp = api.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut live = Live { body: resp.into_body(), buf: String::new() };
+
+    // Narrowed to the shop while the stream is open: the blog's placement isn't handed over.
+    *grants.0.lock().unwrap() = Some(rules(&[&a]));
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{b}/resources/bucket/drafts"), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{a}/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (_, _, e) = live.next().await;
+    assert_eq!((e["project"].as_str(), e["data"]["ref"].as_str()), (Some(a.as_str()), Some("assets")), "{e}");
+
+    // Revoked: the next thing it would get ends it.
+    *grants.0.lock().unwrap() = None;
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{a}/resources/redis/rds_cache"), Some(json!({ "x": 300, "y": 0 }))).await;
+    let (event, _, data) = live.next().await;
+    assert_eq!((event.as_str(), &data["code"]), ("reset", &json!("credential")), "{data}");
+    assert!(live.try_next().await.is_none(), "the stream ends");
+}
+
+/// One session or token holds at most eight streams on a node; another credential still gets its
+/// own.
+#[tokio::test]
+async fn a_credential_holds_at_most_eight_streams() {
+    let api = Api::new();
+    let open = |user: &'static str| {
+        let req = Request::builder().method(Method::GET).uri("/v1/workspace/feed").header("accept", "text/event-stream").body(Body::empty()).unwrap();
+        api.router.clone().oneshot(api.signed(Some(user), req))
+    };
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let resp = open("usr_ada").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        held.push(resp);
+    }
+    let resp = open("usr_ada").await.unwrap();
+    let status = resp.status();
+    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!((status, &body["code"]), (StatusCode::TOO_MANY_REQUESTS, &json!("limit")));
+    assert_eq!(open("usr_bob").await.unwrap().status(), StatusCode::OK, "another session's own");
+    // One closed frees its place.
+    drop(held.pop());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(open("usr_ada").await.unwrap().status(), StatusCode::OK);
+}
+
+/// Taken out of a project while streaming: the stream hands over that removal, then nothing more
+/// of the project.
+#[tokio::test]
+async fn a_streaming_member_taken_out_hears_it_then_nothing_more() {
+    let api = Api::new();
+    let (_, p) = api.call_as(Some("usr_ada"), Method::POST, "/v1/workspace/projects", Some(json!({ "name": "pay" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let at = |rest: &str| format!("/v1/workspace/projects/{id}{rest}");
+    let (_, inv) = api.call_as(Some("usr_ada"), Method::POST, &at("/invites"), Some(json!({ "email": "bob@example.com", "role": "developer" }))).await;
+    let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    api.call_as(Some("usr_bob"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await;
+    let (_, own) = api.call_as(Some("usr_bob"), Method::POST, "/v1/workspace/projects", Some(json!({ "name": "mine" }))).await;
+    let own = own["id"].as_str().unwrap().to_string();
+    api.ws.sequence().unwrap();
+    let mut live = api.live(Some("usr_bob"), None).await;
+    let reader = tokio::spawn(async move { live.until("resource.placed").await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(api.call_as(Some("usr_ada"), Method::DELETE, &at("/members/usr_bob"), None).await.0, StatusCode::NO_CONTENT);
+    api.call_as(Some("usr_ada"), Method::PUT, &at("/resources/bucket/secret-plans"), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.call_as(Some("usr_bob"), Method::PUT, &format!("/v1/workspace/projects/{own}/resources/bucket/notes"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (seen, placed) = reader.await.unwrap();
+    assert!(seen.contains(&"member.removed".to_string()), "{seen:?}");
+    assert_eq!((placed["project"].as_str(), placed["data"]["ref"].as_str()), (Some(own.as_str()), Some("notes")), "never the project they left: {seen:?}");
+}
+
+/// A deleted org project's `project.deleted` reaches the org's people who reached it, never a
+/// member while the org's base role for projects was `none`.
+#[tokio::test]
+async fn an_org_projects_deletion_reaches_only_who_reached_it() {
+    let api = Api::new();
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": "bob", "role": "member" }))).await;
+    api.call_as(bob, Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+    let make = |name: &'static str| {
+        let api = &api;
+        async move { api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": name, "org": "acme" }))).await.1["id"].as_str().unwrap().to_string() }
+    };
+    let (web, ops) = (make("web").await, make("ops").await);
+    // Bob reaches the org's projects (its base role), then a deletion reaches him.
+    let start = api.head(bob).await;
+    assert_eq!(api.call_as(ann, Method::DELETE, &format!("/v1/workspace/projects/{web}"), None).await.0, StatusCode::NO_CONTENT);
+    let (_, page) = api.feed(bob, &start).await;
+    assert_eq!(kinds(&page), vec!["project.deleted -"], "{page}");
+    // A base of `none`: he never reached ops, and its deletion says nothing to him.
+    api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "base_project_role": "none" }))).await;
+    let start = api.head(bob).await;
+    assert_eq!(api.call_as(ann, Method::DELETE, &format!("/v1/workspace/projects/{ops}"), None).await.0, StatusCode::NO_CONTENT);
+    let (_, page) = api.feed(bob, &start).await;
+    assert_eq!(kinds(&page), Vec::<String>::new(), "{page}");
+    assert!(!page.to_string().contains("ops"), "{page}");
+}
+
 /// Each event is for whoever reaches its project when it's read: someone taken out hears that
-/// they were, then nothing more of it; someone outside never hears anything.
+/// they were, then nothing more of it; someone outside never hears anything; a move between
+/// projects names neither side to the other.
 #[tokio::test]
 async fn someone_who_loses_a_project_stops_getting_its_events() {
     let api = Api::new();
@@ -162,28 +409,57 @@ async fn someone_who_loses_a_project_stops_getting_its_events() {
     let (_, inv) = api.call_as(Some("usr_ada"), Method::POST, &at("/invites"), Some(json!({ "email": "bob@example.com", "role": "developer" }))).await;
     let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
     api.call_as(Some("usr_bob"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await;
-    let from = |user: &'static str| {
-        let api = &api;
-        async move { api.call_as(Some(user), Method::GET, "/v1/workspace/feed?latest=1", None).await.1["next"].as_i64().unwrap() }
-    };
-    let (bob, eve) = (from("usr_bob").await, from("usr_eve").await);
+    let (bob, eve) = (api.head(Some("usr_bob")).await, api.head(Some("usr_eve")).await);
 
     api.call_as(Some("usr_ada"), Method::PUT, &at("/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
-    let (_, page) = api.call_as(Some("usr_bob"), Method::GET, &format!("/v1/workspace/feed?after={bob}"), None).await;
+    let (_, page) = api.feed(Some("usr_bob"), &bob).await;
     assert_eq!(kinds(&page), vec!["resource.placed assets"]);
-    let bob = page["next"].as_i64().unwrap();
+    let bob = page["next"].as_str().unwrap().to_string();
 
     assert_eq!(api.call_as(Some("usr_ada"), Method::DELETE, &at("/members/usr_bob"), None).await.0, StatusCode::NO_CONTENT);
     api.call_as(Some("usr_ada"), Method::PUT, &at("/resources/redis/rds_cache"), Some(json!({ "x": 0, "y": 0 }))).await;
-    let (_, page) = api.call_as(Some("usr_bob"), Method::GET, &format!("/v1/workspace/feed?after={bob}"), None).await;
+    let (_, page) = api.feed(Some("usr_bob"), &bob).await;
     assert_eq!(kinds(&page), vec!["member.removed usr_bob"], "{page}");
-    assert!(page["next"].as_i64().unwrap() > bob, "the cursor passes what they don't see");
+    assert_ne!(page["next"].as_str(), Some(bob.as_str()), "the cursor passes what they don't see");
 
-    let (_, page) = api.call_as(Some("usr_eve"), Method::GET, &format!("/v1/workspace/feed?after={eve}"), None).await;
+    let (_, page) = api.feed(Some("usr_eve"), &eve).await;
     assert_eq!(kinds(&page), Vec::<String>::new());
     // Ada sees all of it, the invite's address too (she manages the project).
-    let (_, page) = api.call_as(Some("usr_ada"), Method::GET, "/v1/workspace/feed", None).await;
-    assert!(page.to_string().contains("bob@example.com"), "{page}");
+    let all = api.call_as(Some("usr_ada"), Method::GET, "/v1/workspace/feed", None).await.1;
+    assert!(all.to_string().contains("bob@example.com"), "{all}");
+
+    // Moved to another of hers: the old canvas hears it went, without the new one's id.
+    let (_, other) = api.call_as(Some("usr_ada"), Method::POST, "/v1/workspace/projects", Some(json!({ "name": "other" }))).await;
+    let from = api.head(Some("usr_ada")).await;
+    api.call_as(Some("usr_ada"), Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", other["id"].as_str().unwrap()), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (_, page) = api.feed(Some("usr_ada"), &from).await;
+    assert!(!page.to_string().contains(&format!("\"to\":\"{}", other["id"].as_str().unwrap())) && !page.to_string().contains(&format!("\"from\":\"{id}")), "{page}");
+}
+
+/// Events of the high-volume kinds older than the kept window go, and a cursor from before what's
+/// kept (or one this feed never made) is told to start again from the head: a page's 410
+/// `resync`, a stream's `reset`.
+#[tokio::test]
+async fn a_cursor_from_before_whats_kept_is_told_to_resync() {
+    let api = Api::new();
+    let id = api.create("shop").await["id"].as_str().unwrap().to_string();
+    let old = api.head(None).await;
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ws.sequence().unwrap();
+    let later = code_sql::now_ms() + (roll_workspace::feed::KEEP_DAYS + 1) * 86_400_000;
+    assert_eq!(api.ws.prune(later).unwrap(), 1, "the placement goes; the project's making and its members' stay");
+    let head = api.head(None).await;
+    let (s, page) = api.feed(None, &old).await;
+    assert_eq!((s, &page["code"], &page["next"]), (StatusCode::GONE, &json!("resync"), &json!(head)), "{page}");
+    let (s, page) = api.feed(None, "w1nothex").await;
+    assert_eq!((s, &page["code"]), (StatusCode::GONE, &json!("resync")));
+
+    let mut live = api.live(None, Some(&old)).await;
+    let (event, id_now, data) = live.next().await;
+    assert_eq!((event.as_str(), id_now.as_str(), &data["code"]), ("reset", head.as_str(), &json!("resync")));
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/redis/rds_cache"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (_, _, e) = live.next().await;
+    assert_eq!(e["data"]["ref"], "rds_cache", "it goes on from the head");
 }
 
 /// A resource its product is still making shows `creating` on every canvas it's on, and the flip
@@ -195,7 +471,7 @@ async fn provisioning_flips_to_ready_in_the_feed_and_on_the_canvas() {
     let repo = roll_workspace::Kind::Repo;
     // Told before the card is placed (an import starts with its create): the card arrives creating.
     api.ws.provisioning(repo, "acme/site", roll_workspace::Provisioning::Creating, None).unwrap();
-    let start = api.call(Method::GET, "/v1/workspace/feed?latest=1", None).await.1["next"].as_i64().unwrap();
+    let start = api.head(None).await;
     api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/repo/acme%2Fsite"), Some(json!({ "x": 0, "y": 0 }))).await;
     let (_, p) = api.call(Method::GET, &format!("/v1/workspace/projects/{id}"), None).await;
     assert_eq!(p["resources"][0]["provisioning"]["state"], "creating", "{p}");
@@ -203,7 +479,7 @@ async fn provisioning_flips_to_ready_in_the_feed_and_on_the_canvas() {
     api.ws.provisioning(repo, "acme/site", roll_workspace::Provisioning::Creating, None).unwrap();
     api.ws.provisioning(repo, "acme/site", roll_workspace::Provisioning::Ready, None).unwrap();
     api.ws.provisioning(repo, "acme/site", roll_workspace::Provisioning::Ready, None).unwrap();
-    let (_, page) = api.call(Method::GET, &format!("/v1/workspace/feed?after={start}"), None).await;
+    let (_, page) = api.feed(None, &start).await;
     let states: Vec<(String, Value)> = page["events"].as_array().unwrap().iter().map(|e| (e["kind"].as_str().unwrap().to_string(), e["data"]["provisioning"]["state"].clone().as_str().map_or_else(|| e["data"]["state"].clone(), |s| json!(s)))).collect();
     assert_eq!(states, vec![("resource.placed".into(), json!("creating")), ("resource.state".into(), json!("ready"))], "{page}");
     let (_, p) = api.call(Method::GET, &format!("/v1/workspace/projects/{id}"), None).await;
@@ -218,13 +494,126 @@ async fn provisioning_flips_to_ready_in_the_feed_and_on_the_canvas() {
 
     // A part of a resource (a search cluster's connector) changing state is an event on its canvas,
     // nothing kept; one on no canvas writes nothing.
-    let head = api.call(Method::GET, "/v1/workspace/feed?latest=1", None).await.1["next"].as_i64().unwrap();
+    let head = api.head(None).await;
     api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/search/src_logs"), Some(json!({ "x": 600, "y": 0 }))).await;
     api.ws.resource_changed(roll_workspace::Kind::Search, "src_logs", json!({ "part": "connector", "id": "orders", "state": "copying", "count": 1200 })).unwrap();
     api.ws.resource_changed(roll_workspace::Kind::Search, "src_elsewhere", json!({ "part": "connector", "id": "x", "state": "failed", "reason": "gone" })).unwrap();
-    let (_, page) = api.call(Method::GET, &format!("/v1/workspace/feed?after={head}"), None).await;
+    let (_, page) = api.feed(None, &head).await;
     let e = page["events"].as_array().unwrap().last().unwrap().clone();
     assert_eq!((page["events"].as_array().unwrap().len(), &e["kind"], &e["data"]["ref"], &e["data"]["state"], &e["data"]["count"]), (2, &json!("resource.changed"), &json!("src_logs"), &json!("copying"), &json!(1200)), "{page}");
+}
+
+/// A resource left `creating` (a crash between its product's commit and its tell) is asked about
+/// after a while: ready or gone clears it, a product that can't tell leaves it for later.
+#[tokio::test]
+async fn the_sweep_settles_a_resource_left_creating() {
+    let api = Api::new();
+    let id = api.create("site").await["id"].as_str().unwrap().to_string();
+    for (kind, r) in [("repo", "acme%2Fsite"), ("service", "svc_gone"), ("search", "src_slow")] {
+        api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/{kind}/{r}"), Some(json!({ "x": 0, "y": 0 }))).await;
+    }
+    use roll_workspace::{Kind, Probe, Provisioning};
+    for (k, r) in [(Kind::Repo, "acme/site"), (Kind::Service, "svc_gone"), (Kind::Search, "src_slow")] {
+        api.ws.provisioning(k, r, Provisioning::Creating, None).unwrap();
+    }
+    api.ws.probe(Kind::Repo, Arc::new(|_| Probe::Ready));
+    api.ws.probe(Kind::Service, Arc::new(|_| Probe::Gone));
+    let start = api.head(None).await;
+    // Not yet: nothing is stuck.
+    assert_eq!(api.ws.sweep_provisioning(code_sql::now_ms()).unwrap(), 0);
+    assert_eq!(api.ws.sweep_provisioning(code_sql::now_ms() + roll_workspace::feed::STUCK_MS + 1_000).unwrap(), 2);
+    let (_, p) = api.call(Method::GET, &format!("/v1/workspace/projects/{id}"), None).await;
+    let state = |r: &str| p["resources"].as_array().unwrap().iter().find(|x| x["ref"] == r).unwrap()["provisioning"]["state"].clone();
+    assert_eq!((state("acme/site"), state("svc_gone"), state("src_slow")), (Value::Null, Value::Null, json!("creating")), "{p}");
+    let (_, page) = api.feed(None, &start).await;
+    // Each settled one's card moves: ready, and gone (nothing to make any more).
+    assert_eq!(kinds(&page), vec!["resource.state acme/site", "resource.state svc_gone"]);
+    // The one its product can't tell about yet keeps when it started, and is asked again later.
+    let started = p["resources"].as_array().unwrap().iter().find(|x| x["ref"] == "src_slow").unwrap()["provisioning"]["at"].clone();
+    assert_eq!(api.ws.sweep_provisioning(code_sql::now_ms() + roll_workspace::feed::STUCK_MS + 2_000).unwrap(), 0);
+    let (_, p) = api.call(Method::GET, &format!("/v1/workspace/projects/{id}"), None).await;
+    assert_eq!(p["resources"].as_array().unwrap().iter().find(|x| x["ref"] == "src_slow").unwrap()["provisioning"]["at"], started);
+}
+
+/// The sequencer under eight writers on two nodes (and two sequencers racing): a follower reading
+/// as they write gets every event exactly once, each project's in the order it was written (run
+/// on Postgres with `ROLL_CODE_TEST_DATABASE`).
+#[test]
+fn the_sequencer_hands_out_every_event_once_in_order_under_eight_writers() {
+    use roll_workspace::{Actor, Credential, FeedQuery, Scope, Viewer, Workspace};
+    let dir = tempfile::tempdir().unwrap();
+    let target = code_sql::Target::Sqlite(dir.path().join("workspace.db"));
+    let node = || Arc::new(Workspace::new(code_sql::Db::open_or_test(&target, "workspace").unwrap()).unwrap());
+    let (a, b) = (node(), node());
+    let projects: Vec<String> = (0..8).map(|i| a.create("", &format!("p{i}"), "", None).unwrap().id).collect();
+    a.sequence().unwrap();
+    // The follower's cursor before anything is written.
+    let start = b.feed_page(&mut Viewer::new(Actor::operator(), Credential::Operator), &FeedQuery { latest: Some(1), ..Default::default() }).unwrap().next;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    const EACH: usize = 25;
+    let writers: Vec<_> = projects
+        .iter()
+        .enumerate()
+        .map(|(w, p)| {
+            let (ws, p) = (if w % 2 == 0 { a.clone() } else { b.clone() }, p.clone());
+            std::thread::spawn(move || {
+                for i in 0..EACH {
+                    ws.place(Scope::All, &p, roll_workspace::Kind::Bucket, &format!("b{w}-{i}"), i as f64, 0.0).unwrap();
+                }
+            })
+        })
+        .collect();
+    let sequencers: Vec<_> = [a.clone(), b.clone()]
+        .into_iter()
+        .map(|ws| {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    ws.sequence().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            })
+        })
+        .collect();
+    let follower = {
+        let (ws, done) = (b.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut viewer = Viewer::new(Actor::operator(), Credential::Operator);
+            let mut cursor = start;
+            let mut seen = Vec::new();
+            let mut quiet = 0;
+            loop {
+                let page = ws.feed_page(&mut viewer, &FeedQuery { after: Some(cursor.clone()), limit: Some(500), latest: None }).unwrap();
+                let empty = page.events.is_empty();
+                seen.extend(page.events);
+                cursor = page.next;
+                if done.load(std::sync::atomic::Ordering::SeqCst) && empty {
+                    quiet += 1;
+                    if quiet > 3 {
+                        return seen;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        })
+    };
+    for w in writers {
+        w.join().unwrap();
+    }
+    a.sequence().unwrap();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    for s in sequencers {
+        s.join().unwrap();
+    }
+    let seen = follower.join().unwrap();
+    let placed: Vec<_> = seen.iter().filter(|e| e.kind == "resource.placed").collect();
+    assert_eq!(placed.len(), projects.len() * EACH, "every event once");
+    let cursors: std::collections::HashSet<_> = seen.iter().map(|e| e.cursor.clone()).collect();
+    assert_eq!(cursors.len(), seen.len(), "nothing twice");
+    for p in &projects {
+        let xs: Vec<f64> = placed.iter().filter(|e| &e.project == p).map(|e| e.data["x"].as_f64().unwrap()).collect();
+        assert_eq!(xs, (0..EACH).map(|i| i as f64).collect::<Vec<_>>(), "{p} in the order written");
+    }
 }
 
 fn names(list: &Value) -> Vec<&str> {

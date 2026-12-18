@@ -1222,7 +1222,6 @@ impl Apps {
         let id = d.id.clone();
         match result {
             Ok(()) => {
-                self.provisioning(&d, None, false).await;
                 let did = d.id.clone();
                 let now = self.db(move |s| Ok((s.deployment(&did)?.status, s.release_wait(&did)?))).await;
                 match now {
@@ -1264,6 +1263,39 @@ impl Apps {
         self.logs.flush().await;
         self.logs.retire(&format!("build:{}", d.id));
         self.changed(&d.service);
+    }
+
+    /// Production went live: the service's card is ready.
+    async fn provisioning_ready(self: &Arc<Self>, service: &str) {
+        let Some(ws) = self.deps.workspace.clone() else { return };
+        let sid = service.to_string();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || ws.provisioning(roll_workspace::Kind::Service, &sid, roll_workspace::Provisioning::Ready, None)).await {
+            warn!(service = %service, error = %e, "apps: telling the canvas a service is ready");
+        }
+    }
+
+    /// What the workspace's sweep asks of a service left `creating` (docs/workspace.md,
+    /// "Provisioning"): gone, live in production, its newest production deploy failed with nothing
+    /// live, or still being made.
+    pub fn provisioning_probe(&self, service: &str) -> roll_workspace::Probe {
+        use roll_workspace::Probe;
+        match self.store.service(service) {
+            Err(Error::NotFound(_)) => return Probe::Gone,
+            Err(_) => return Probe::Unknown,
+            Ok(_) => {}
+        }
+        match self.store.environment(service, PRODUCTION) {
+            Ok(e) if e.active.is_some() => Probe::Ready,
+            Ok(_) => match self.store.deployments(service, PRODUCTION, 1, None) {
+                Ok(d) => match d.first() {
+                    Some(d) if d.status == DeployStatus::Failed => Probe::Failed(d.error.clone().unwrap_or_else(|| "its first deploy failed".into())),
+                    Some(d) if d.status == DeployStatus::Canceled => Probe::Failed("its first deploy was canceled".into()),
+                    _ => Probe::Creating,
+                },
+                Err(_) => Probe::Unknown,
+            },
+            Err(_) => Probe::Unknown,
+        }
     }
 
     /// A service's provisioning on its project's canvas (docs/workspace.md, "Provisioning"):
@@ -1760,6 +1792,11 @@ impl Apps {
                 .db(move |s| s.switch_active(&Switch { service: &sid, env: &e, from: from.as_deref(), to: &to, ready_ms: ready, epoch, vars_hash: Some(&vh), snapshot: Some(&snap), seed: seed.as_deref() }))
                 .await?;
             anyhow::ensure!(ok, "another deploy switched this environment meanwhile");
+            // The one place production's active deployment changes: its card is ready from here
+            // (docs/workspace.md, "Provisioning"; a tell lost to a crash is the sweep's).
+            if d.environment == PRODUCTION {
+                self.provisioning_ready(&d.service).await;
+            }
             // Its tree's edge settings are the environment's gate's now.
             live.forget_gate();
             // A preview's head: production's browser checks on it ([`crate::browser`]).

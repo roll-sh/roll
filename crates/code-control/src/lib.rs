@@ -866,6 +866,22 @@ impl Code {
         let _ = self.provisioning.set(f);
     }
 
+    /// What the workspace's sweep asks of a repo left `creating` (docs/workspace.md,
+    /// "Provisioning"): its import's state now, or gone.
+    pub fn import_probe(&self, full_name: &str) -> roll_workspace::Probe {
+        use roll_workspace::Probe;
+        let Some((owner, name)) = full_name.split_once('/') else { return Probe::Gone };
+        match self.find_repo(owner, name) {
+            Ok(r) => match r.import.as_ref().and_then(|i| i.get("state")).and_then(|s| s.as_str()) {
+                Some("importing") => Probe::Creating,
+                Some("error") => Probe::Failed(r.import.as_ref().and_then(|i| i.get("error")).and_then(|e| e.as_str()).unwrap_or("the import failed").to_string()),
+                _ => Probe::Ready,
+            },
+            Err(Error::NotFound(_)) => Probe::Gone,
+            Err(_) => Probe::Unknown,
+        }
+    }
+
     /// A repo's import moved to `state` (`importing`, `done`, `error`).
     pub(crate) fn import_state(&self, repo_id: &str, state: &str, error: Option<&str>) {
         let Some(f) = self.provisioning.get() else { return };

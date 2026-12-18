@@ -21,12 +21,14 @@
 pub mod api;
 pub mod elevation;
 pub mod events;
+pub mod feed;
 pub mod groups;
 pub mod members;
 pub mod orgs;
 pub mod shortcuts;
 
-pub use events::{EventPage, EventsQuery, FeedEvent, FeedQuery, LiveEvent, LivePage, Provisioning, ProvisioningState};
+pub use events::{EventPage, EventsQuery, FeedEvent, Provisioning, ProvisioningState};
+pub use feed::{Credential, FeedQuery, LiveEvent, LivePage, LiveStream, Out, Probe, ProbeFn, Sessions, Viewer};
 pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, People, Person, TrustBasis};
 pub use shortcuts::{Shortcut, ShortcutOrg};
@@ -136,6 +138,10 @@ pub enum Error {
     /// A product refused a delete ([`Workspace::before_delete`]).
     #[error("{}", .0.message)]
     Refused(Refusal),
+    /// A live feed cursor this feed can't follow (made up, from before what's kept, ahead of the
+    /// head): start again from this one, the head (410 `resync`).
+    #[error("this cursor can't be followed: start again from next")]
+    Resync(String),
     /// An org by a name it had: it is called this now (301 `{redirect}`).
     #[error("the org is called {0} now")]
     Moved(String),
@@ -320,8 +326,16 @@ pub struct Workspace {
     on_homed: std::sync::RwLock<Vec<members::OnHomed>>,
     in_delete: std::sync::RwLock<Vec<InDelete>>,
     in_restore: std::sync::RwLock<Vec<InRestore>>,
-    /// The live feed's open streams per caller ([`api::FEED_STREAMS`] each at most).
+    /// The live feed's open streams on this node per credential ([`api::FEED_STREAMS`] each).
     pub(crate) streams: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    /// The node's one reader of the live feed ([`feed::Hub`]).
+    pub(crate) hub: feed::Hub,
+    /// The key the live feed's cursors are made with ([`Workspace::seal`]).
+    pub(crate) feed_key: std::sync::OnceLock<[u8; 32]>,
+    /// Whether a session still works, for the live feed's streams.
+    pub(crate) sessions: std::sync::OnceLock<std::sync::Arc<dyn feed::Sessions>>,
+    /// Each product's answer about a resource it's making ([`Workspace::probe`]).
+    pub(crate) probes: std::sync::RwLock<HashMap<&'static str, feed::ProbeFn>>,
 }
 
 impl Workspace {
@@ -349,7 +363,7 @@ impl Workspace {
         db.ensure_schema(orgs::SCHEMA)?;
         db.ensure_schema(shortcuts::SCHEMA)?;
         // The live feed's sequence and resources' provisioning (docs/workspace.md, "The live feed").
-        events::migrate(&db)?;
+        feed::migrate(&db)?;
         // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
         db.add_column("projects", "elevation", "TEXT")?;
         db.add_column("deleted_projects", "elevation", "TEXT")?;
@@ -375,7 +389,10 @@ impl Workspace {
         })?;
         // Members came after owners: every project's maker is its owner.
         db.migrate("workspace-members", members::migrate)?;
-        Ok(Workspace { db, before_delete: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default() })
+        let ws = Workspace { db, before_delete: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
+        // The cursors' key, made now where this node may write (a read region's comes from its home).
+        let _ = ws.feed_key();
+        Ok(ws)
     }
 
     /// Every project `scope` sees, with its resources, oldest first.
@@ -780,10 +797,12 @@ impl Workspace {
                 Some(Some(from)) => Some(from.clone()),
                 _ => None,
             };
+            // Moved between projects: each side hears it, never the other project's id (their
+            // members may not be the same people).
             if let Some(from) = &from {
-                events::emit(c, from, now, events::Kind::ResourceRemoved, &subject, by, serde_json::json!({ "kind": kind.as_str(), "ref": r#ref, "reason": "moved", "to": id }))?;
+                events::emit(c, from, now, events::Kind::ResourceRemoved, &subject, by, serde_json::json!({ "kind": kind.as_str(), "ref": r#ref, "reason": "moved" }))?;
             }
-            let data = serde_json::json!({ "kind": kind.as_str(), "ref": r#ref, "x": x, "y": y, "added_at": added_at, "from": from, "provisioning": provisioning });
+            let data = serde_json::json!({ "kind": kind.as_str(), "ref": r#ref, "x": x, "y": y, "added_at": added_at, "moved": from.is_some(), "provisioning": provisioning });
             events::emit(c, id, now, events::Kind::ResourcePlaced, &subject, by, data)?;
             Ok::<_, Error>(Resource { kind, r#ref: r#ref.to_string(), x, y, added_at, provisioning })
         })?;

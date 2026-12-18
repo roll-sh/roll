@@ -3,10 +3,8 @@
 //! resource's provisioning flipping), in order after a cursor. roll MCP serves it as
 //! `workspace.event`, the way roll secrets' feed is `secrets.event`.
 //!
-//! Every event also takes a place in one sequence across every project (`gseq`, from the head row
-//! [`FEED_HEAD`]), so a dashboard follows all the projects it sees with one cursor
-//! ([`Workspace::feed`], `GET /v1/workspace/feed`, "The live feed"). Each emit takes that head
-//! before the project's, so two writes never take them in opposite orders.
+//! Each event later takes a place in one sequence across every project (`gseq`), given by the
+//! sequencer after the commit ([`crate::feed`], `GET /v1/workspace/feed`, "The live feed").
 //!
 //! An event is written in the change's own write ([`emit`]), so its position is taken there: the
 //! project's head row (`project_event_heads`) incremented under its row lock (on Postgres a second
@@ -38,24 +36,9 @@ CREATE TABLE IF NOT EXISTS project_events (
 CREATE INDEX IF NOT EXISTS project_events_subject ON project_events (project_id, subject, seq);
 ";
 
-/// The live feed's position across every project (`project_events.gseq`, its head the row of
-/// `project_event_heads` named this, which no project id can be).
-pub(crate) const FEED_HEAD: &str = "*";
-/// The channel a committed event wakes the live feed's readers on, on every node.
-pub(crate) const FEED_CHANNEL: &str = "roll_workspace_feed";
-
-/// What [`Workspace::new`] adds after the tables (columns can't be in `CREATE TABLE IF NOT EXISTS`
-/// for a table made before them).
-pub(crate) fn migrate(db: &code_sql::Db) -> Result<()> {
-    db.add_column("project_events", "gseq", "INTEGER")?;
-    db.ensure_schema("CREATE INDEX IF NOT EXISTS project_events_gseq ON project_events (gseq);")?;
-    db.ensure_schema(PROVISIONING_SCHEMA)?;
-    Ok(())
-}
-
 /// A resource's provisioning while it isn't ready (docs/workspace.md, "Provisioning"): keyed by the
 /// resource alone, whichever canvases it's on; `ready` deletes the row.
-const PROVISIONING_SCHEMA: &str = "
+pub(crate) const PROVISIONING_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS provisioning (
     kind TEXT NOT NULL,
     ref TEXT NOT NULL,
@@ -149,9 +132,9 @@ impl Kind {
     }
 }
 
-/// The next position of the head row `head`, under its row lock.
-fn take(c: &Conn<'_>, head: &str) -> Result<i64> {
-    let up = |c: &Conn<'_>| -> Result<Option<i64>> { Ok(c.query("UPDATE project_event_heads SET seq = seq + 1 WHERE project_id = ? RETURNING seq", [head], |r| r.get(0))?.pop()) };
+/// The head row `head` moved on by `n`, under its row lock: its new position.
+pub(crate) fn take(c: &Conn<'_>, head: &str, n: i64) -> Result<i64> {
+    let up = |c: &Conn<'_>| -> Result<Option<i64>> { Ok(c.query("UPDATE project_event_heads SET seq = seq + ? WHERE project_id = ? RETURNING seq", params![n, head], |r| r.get(0))?.pop()) };
     match up(c)? {
         Some(s) => Ok(s),
         None => {
@@ -162,20 +145,19 @@ fn take(c: &Conn<'_>, head: &str) -> Result<i64> {
 }
 
 /// Record `kind` in `project`'s feed, in the caller's write: the next `seq`, taken from the
-/// project's head under its row lock, and the live feed's next `gseq` from [`FEED_HEAD`] (taken
-/// first, always). `subject` is the person, group, invite or resource (`kind:ref`) it's about.
+/// project's head under its row lock. Its place in the live feed (`gseq`) is the sequencer's to
+/// give, after the commit (`feed::Workspace::sequence`): no write holds anything across projects.
+/// `subject` is the person, group, invite or resource (`kind:ref`) it's about.
 pub(crate) fn emit(c: &Conn<'_>, project: &str, at: i64, kind: Kind, subject: &str, actor: &str, data: Value) -> Result<i64> {
     let Value::Object(mut data) = data else { return Err(Error::Internal("an event's data is an object".into())) };
-    c.claim("workspace-feed")?;
     c.claim(&format!("workspace-events:{project}"))?;
-    let gseq = take(c, FEED_HEAD)?;
-    let seq = take(c, project)?;
+    let seq = take(c, project, 1)?;
     data.insert("actor".into(), actor.into());
     c.execute(
-        "INSERT INTO project_events (project_id, seq, at, kind, subject, data, gseq) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![project, seq, at, kind.as_str(), subject, Value::Object(data).to_string(), gseq],
+        "INSERT INTO project_events (project_id, seq, at, kind, subject, data) VALUES (?, ?, ?, ?, ?, ?)",
+        params![project, seq, at, kind.as_str(), subject, Value::Object(data).to_string()],
     )?;
-    c.wake(FEED_CHANNEL);
+    c.wake(crate::feed::SEQ_CHANNEL);
     Ok(seq)
 }
 
@@ -302,34 +284,6 @@ impl Workspace {
     }
 }
 
-/// `GET /v1/workspace/feed?after=&limit=&latest=` (a page; with `Accept: text/event-stream` the
-/// same events as they're written, docs/workspace.md "The live feed").
-#[derive(Debug, Default, Deserialize)]
-pub struct FeedQuery {
-    pub after: Option<i64>,
-    pub limit: Option<i64>,
-    /// `1`: no events, the cursor at the head. Never with `after`.
-    pub latest: Option<u8>,
-}
-
-/// One event of the live feed: a project's event with its place across every project.
-#[derive(Clone, Debug, Serialize)]
-pub struct LiveEvent {
-    /// The live feed's cursor (`gseq`): one sequence across every project.
-    pub seq: i64,
-    pub project: String,
-    pub at: i64,
-    pub kind: String,
-    pub data: Value,
-}
-
-#[derive(Debug, Serialize)]
-pub struct LivePage {
-    pub events: Vec<LiveEvent>,
-    /// Past every row read, those the caller doesn't see too.
-    pub next: i64,
-}
-
 /// A resource's provisioning (docs/workspace.md, "Provisioning").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -364,78 +318,12 @@ pub struct ProvisioningState {
 /// The longest provisioning error kept, in characters.
 const ERROR_MAX: usize = 500;
 
-/// What the live feed hands someone who no longer sees the project, about them only: they left
-/// it, were taken out, or it went while they were in it. Everything else of a project they don't
-/// see is skipped.
-fn about_them(c: &Conn<'_>, user: &str, project: &str, kind: &str, subject: Option<&str>) -> Result<bool> {
-    Ok(match kind {
-        "member.removed" | "member.deactivated" => subject == Some(user),
-        "project.deleted" => c.query_row("SELECT 1 FROM deleted_members WHERE project_id = ? AND user_id = ?", [project, user], |r| r.get::<_, i64>(0)).optional()?.is_some(),
-        _ => false,
-    })
-}
-
 pub(crate) fn provisioning_of(c: &Conn<'_>, kind: &str, r#ref: &str) -> Result<Option<ProvisioningState>> {
     let row: Option<(String, Option<String>, i64)> = c.query_row("SELECT state, error, at FROM provisioning WHERE kind = ? AND ref = ?", [kind, r#ref], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     Ok(row.map(|(state, error, at)| ProvisioningState { state: if state == "failed" { Provisioning::Failed } else { Provisioning::Creating }, error, at }))
 }
 
 impl Workspace {
-    /// The live feed after `after`, as `actor` may see it now (docs/workspace.md, "The live feed"):
-    /// each event only while they reach its project (a member, through a group or an org) and their
-    /// grant reads it, both asked of every event; an invite's address only for those who manage
-    /// the project. Someone who lost a project still gets the events about them losing it.
-    pub fn feed(&self, actor: &crate::Actor, q: &FeedQuery) -> Result<LivePage> {
-        let latest = match (q.latest, q.after) {
-            (None, _) => false,
-            (Some(1), None) => true,
-            (Some(1), Some(_)) => return Err(Error::BadRequest("latest=1 starts from now: leave out after".into())),
-            (Some(_), _) => return Err(Error::BadRequest("latest is 1 or left out".into())),
-        };
-        let limit = q.limit.unwrap_or(LIMIT).clamp(1, LIMIT_MAX);
-        let after = q.after.unwrap_or(0).max(0);
-        let scope = actor.scope();
-        self.db.read(|c| {
-            // The head first: every row at or below it committed with it.
-            let head: i64 = c.query_row("SELECT seq FROM project_event_heads WHERE project_id = ?", [FEED_HEAD], |r| r.get(0)).optional()?.unwrap_or(0);
-            if latest {
-                return Ok(LivePage { events: vec![], next: head });
-            }
-            let rows: Vec<(i64, String, i64, String, Option<String>, String)> = c.query(
-                "SELECT gseq, project_id, at, kind, subject, data FROM project_events WHERE gseq > ? AND gseq <= ? ORDER BY gseq LIMIT ?",
-                params![after, head, limit],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )?;
-            let next = match rows.last() {
-                Some((g, ..)) if rows.len() as i64 == limit => *g,
-                _ => head.max(after),
-            };
-            // Who sees each project, asked once a page (the page is one read: one moment).
-            let mut sees: std::collections::HashMap<String, (bool, bool)> = std::collections::HashMap::new();
-            let mut events = Vec::new();
-            for (gseq, project, at, kind, subject, data) in rows {
-                let (seen, manages) = match sees.get(&project) {
-                    Some(v) => *v,
-                    None => {
-                        let reached = crate::owner_of(c, scope, &project).is_ok();
-                        let v = (reached && actor.allowed(&project, roll_auth::scope::Action::Read), reached && actor.manages(&project));
-                        sees.insert(project.clone(), v);
-                        v
-                    }
-                };
-                if !seen && !actor.user.as_deref().is_some_and(|u| about_them(c, u, &project, &kind, subject.as_deref()).unwrap_or(false)) {
-                    continue;
-                }
-                let mut data: Value = serde_json::from_str(&data).unwrap_or_else(|_| Value::Object(Map::new()));
-                if !manages && let Some(o) = data.as_object_mut() {
-                    o.remove("email");
-                }
-                events.push(LiveEvent { seq: gseq, project, at, kind, data });
-            }
-            Ok(LivePage { events, next })
-        })
-    }
-
     /// Part of a resource changed state in its product (docs/workspace.md, "Parts of a resource"):
     /// a `resource.changed` event in every project whose canvas it's on, `data` as the product says
     /// it (`part` and `id` name the part; never a secret). Nothing is kept here: the product's own

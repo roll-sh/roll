@@ -172,13 +172,14 @@ export interface WorkspaceEventPage {
 /**
  * One event of the live feed (docs/workspace.md, "The live feed"): a project's event with its
  * place in one sequence across every project the caller sees. `data` by kind:
- * `resource.placed` {kind, ref, x, y, added_at, from, provisioning}, `resource.removed` {kind, ref,
- * reason: removed | moved | deleted, to?}, `resource.state` {kind, ref, state: creating | ready |
+ * `resource.placed` {kind, ref, x, y, added_at, moved, provisioning}, `resource.removed` {kind, ref,
+ * reason: removed | moved | deleted}, `resource.state` {kind, ref, state: creating | ready |
  * failed, error}, `resource.changed` {kind, ref, part, id, state, …: read its product again},
  * `project.*` {name, …}; the members' kinds as in {@link WorkspaceEvent}.
  */
 export interface LiveEvent {
-  seq: number;
+  /** Where a follower resumes after it: opaque, the server's own. */
+  cursor: string;
   project: string;
   at: number;
   kind: WorkspaceEventKind;
@@ -187,10 +188,11 @@ export interface LiveEvent {
 
 export interface LivePage {
   events: LiveEvent[];
-  next: number;
+  /** Opaque; a cursor the feed can't follow any more is a 410 `{code: "resync", next}`. */
+  next: string;
 }
 
-/** The live feed's route: a page as JSON, or every event as it's written with `Accept: text/event-stream` (`id:` is the cursor; `?after=` or `Last-Event-ID` resumes). */
+/** The live feed's route: a page as JSON, or every event as it's stamped with `Accept: text/event-stream` (`id:` is the cursor; `?after=` or `Last-Event-ID` resumes; `event: reset` with the head when it can't). */
 export const LIVE_FEED = "/v1/workspace/feed";
 
 /**
@@ -221,10 +223,10 @@ export const workspaceApi = {
   projects: () => call<WorkspaceProject[]>("GET", "/v1/workspace/projects"),
   project: (id: string) => call<WorkspaceProject>("GET", project(id)),
   /** The live feed after a cursor, as a page; `latest` answers no events and the head's cursor. */
-  feed: (q: { after?: number; limit?: number; latest?: boolean } = {}) => {
+  feed: (q: { after?: string; limit?: number; latest?: boolean } = {}) => {
     const p = new URLSearchParams();
     if (q.latest) p.set("latest", "1");
-    if (q.after !== undefined) p.set("after", String(q.after));
+    if (q.after !== undefined) p.set("after", q.after);
     if (q.limit !== undefined) p.set("limit", String(q.limit));
     const qs = p.toString();
     return call<LivePage>("GET", `${LIVE_FEED}${qs ? `?${qs}` : ""}`);
