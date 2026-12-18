@@ -1,7 +1,7 @@
 /**
  * What a working bot is doing, in a word its head can act out (docs/code/bots.md §10.1): its eyes
  * run along lines while it reads, it looks around while it searches, it nods over the keys while
- * it edits, leans in while a command runs, and its mouth moves while it writes. Pure, from the
+ * it edits, leans in while a command runs, and nods as it writes. Pure, from the
  * live step (`SessionLive.step`), so a caller passes `activity={activityOf(live?.step)}`.
  */
 

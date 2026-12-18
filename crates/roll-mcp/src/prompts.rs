@@ -27,6 +27,21 @@ struct Prompt {
     text: fn(Args<'_>) -> String,
 }
 
+/// roll code's tool `name` as `/v1/mcp` fronts it (rolld's `access.rs` fronts every one this
+/// way): an agents tool under `agents_`, ChatGPT's `search` and `fetch` as they are, the rest
+/// under `code_`.
+pub fn fronted_name(name: &str) -> String {
+    if name.contains("_agent_") {
+        return format!("agents_{}", name.replacen("_agent_", "_", 1));
+    }
+    match name {
+        "search_code" => "code_search".into(),
+        // ChatGPT's deep research and company knowledge ask for these two names exactly.
+        "search" | "fetch" => name.into(),
+        n => format!("code_{n}"),
+    }
+}
+
 /// roll code's tools a workflow may need, by the names `/v1/mcp` fronts them under (another crate
 /// serves them: rolld's tests hold each to a real one).
 pub const FRONTED: &[&str] = &[
@@ -37,12 +52,42 @@ pub const FRONTED: &[&str] = &[
     "code_enqueue_change",
     "code_create_repo",
     "code_land",
+    "code_list_github_repos",
+    "code_import_github_repo",
     "agents_list_machines",
     "agents_list_threads",
     "agents_create_thread",
     "agents_claim_work",
     "agents_publish_thread",
 ];
+
+/// Tools a workflow names that another branch is adding, with that branch and the day the entry was
+/// added: until it lands, a workflow that `needs` one isn't offered, and a step naming one is
+/// skipped and said (`lacking`). `every_tool_a_workflow_names_exists` holds every other tool name a
+/// workflow or skill writes to a real tool, and fails on an entry here once its tool exists (take
+/// it off), once no workflow names it, and [`PENDING_DAYS`] after it was added (a typo here would
+/// otherwise wait forever: check the branch's name for it, or drop the step). Names are as a
+/// workflow writes them: `/v1/mcp`'s (`code_…` for roll code's fronted tools), or roll code's own
+/// in backticks (`save_to_profile`, a bot's `roll` server).
+pub(crate) const PENDING: &[(&str, &str, &str)] = &[
+    ("code_save_to_profile", "feat/bots-personal-space", "2026-12-17"),
+    ("save_to_profile", "feat/bots-personal-space", "2026-12-17"),
+    ("read_my_profile", "feat/bots-personal-space", "2026-12-17"),
+];
+
+/// How long a [`PENDING`] entry may wait for its branch.
+#[cfg(test)]
+const PENDING_DAYS: i64 = 21;
+
+/// The playbooks a bot follows to do a whole job (docs/code/bots.md §7.8): named first in a
+/// connection's instructions, so a client that cuts them keeps these.
+pub(crate) const PLAYBOOKS: &[&str] = &["ship_from_github", "fix_failing_service", "preview_with_fresh_database", "search_from_postgres", "save_to_my_profile"];
+
+/// Whether `w` is a pending tool `/v1/mcp` would list (a product's prefix): one that would be
+/// offered, so a connection without it is told to skip it.
+fn pending_here(w: &str) -> bool {
+    PENDING.iter().any(|(n, ..)| *n == w) && w.split_once('_').is_some_and(|(p, _)| roll_auth::scope::PRODUCTS.contains(&p))
+}
 
 const PROMPTS: &[Prompt] = &[
     Prompt {
@@ -492,6 +537,168 @@ const PROMPTS: &[Prompt] = &[
             )
         },
     },
+    // The playbooks below are what a bot (docs/code/bots.md §7.8, "Playbooks") follows to do a
+    // whole job without its person: each step names its tool, says what asks a person (a card in
+    // the bot's chat), and ends in a report. A tool another branch is adding is on [`PENDING`].
+    Prompt {
+        name: "ship_from_github",
+        title: "Deploy a GitHub repo with Postgres and Redis",
+        asks: "deploy my github repo, host my app with a database and redis, put my repository online with postgres",
+        description: "A GitHub repository running as a service in a project, with a new Postgres database and Redis linked to it (roll writes their connection strings into the service from the links), checked once it's live.",
+        args: &[Arg { name: "project", description: "Workspace project to put it in (empty: a new one named after the repo)", required: false }],
+        needs: &["workspace_create_project", "redis_create_database", "apps_create_service", "apps_link", "apps_wait_deploy", "apps_get_environment"],
+        text: |a| {
+            format!(
+                "Deploy the GitHub repository I name as a service in workspace project {} (empty: workspace_create_project named \
+                 after the repo, then use its id). 1. The source: a public repository is a Git source ({{kind: \"git\", url}}). A \
+                 private one comes into roll code first with my own GitHub sign-in: code_list_github_repos with its \"owner/name\" \
+                 to find it, then code_import_github_repo (a card asks me), then a source of kind \"repo\" naming the imported owner/name. If it \
+                 has a roll.toml, a docker-compose file or another platform's file, apps_import first and use what it says the \
+                 app needs. 2. The data: postgres_create_project and redis_create_database, named after the repo, each with \
+                 workspace_project set to the project; reuse what the project already has (workspace_get_project) rather than \
+                 making a second one. Their answers hold connection strings and passwords: never repeat one, keep it, pass it \
+                 to another tool, or put it in a file, a commit or a message; name each resource by its id. Postgres is \
+                 unavailable only when this connection lists no postgres_create_project or the call is refused saying roll \
+                 postgres is off on this node: then tell me Postgres isn't available here yet. A refusal that says it's not \
+                 allowed, an approval_pending or a timeout is not that: it's a card waiting on me or an error, and you report \
+                 it as one. If the app needs a database (apps_import or its code says so) and Postgres is unavailable, stop \
+                 before apps_create_service: a repo or Git service deploys to production at once. 3. apps_quote with the run \
+                 settings you'll give it, for the report. 4. apps_create_service in the project with that source and links \
+                 [{{kind: \"postgres\", ref: the Postgres project's id}}, {{kind: \"redis\", ref: the Redis database's id}}]: \
+                 roll writes DATABASE_URL and REDIS_URL into the service from the links, so you never pass one. For a service \
+                 that already exists, apps_link each one, then apps_redeploy (apps_deploy with its revision or image when \
+                 nothing is live yet: a redeploy needs a live deploy). Follow the deploy with apps_wait_deploy. 5. Check it: \
+                 apps_list_links for what it's linked to, apps_get_environment for its URL and state, apps_fetch on its main \
+                 page. If it failed, apps_deploy_logs (the build) or apps_logs (the app); fix what they say (a start command \
+                 or a port with apps_update_service, a variable with apps_set_variables), then apps_redeploy, since a setting \
+                 alone starts no deploy. A link or a production deploy may ask me first: that's a card in our chat, so say \
+                 it's waiting on me and don't ask twice. Don't poll or re-list to show me progress: what you make shows in the \
+                 dashboard live. Report once, at the end: the service and its URL, the Postgres project's and Redis \
+                 database's ids, the monthly cost apps_quote gave, and anything left for me (a card waiting on me included).",
+                a("project")
+            )
+        },
+    },
+    Prompt {
+        name: "fix_failing_service",
+        title: "Fix a failing service on staging",
+        asks: "fix staging, staging is broken, my service keeps crashing outside production, repair a failing deploy",
+        description: "A service failing outside production made healthy again without its person: the cause found from its deploys, errors and logs, a rollback or a fix deployed there when it has data of its own, checked, and production only read.",
+        args: &[
+            Arg { name: "service", description: "App service id", required: true },
+            Arg { name: "env", description: "Environment to fix (empty: staging; never production)", required: false },
+        ],
+        needs: &["apps_get_environment", "apps_list_deploys", "apps_deploy_logs", "apps_logs", "apps_errors", "apps_rollback_previous", "apps_deploy", "apps_wait_deploy"],
+        text: |a| {
+            format!(
+                "Service {} is failing in environment {} (empty: staging): fix it there. In this playbook you never call a tool \
+                 with env production, and never change what production runs: you only read it. If I named production, read \
+                 it, propose the fix and stop. 1. apps_get_environment first: its attention (a crash loop, a failed deploy's \
+                 error_detail, a spend cap) and its data. Unless its data.mode is \"branch\" (databases of its own), it runs on \
+                 production's databases, so a rollback or a deploy there is a production change: find the cause, propose the \
+                 fix and stop. 2. Find the cause: apps_list_deploys for what changed and when, apps_deploy_logs for a failed \
+                 build, apps_errors and apps_logs for a failing app, apps_metrics for memory. 3. If the newest deploy broke it \
+                 and the one before was healthy, apps_rollback_previous on this environment brings it back now; keep going on \
+                 the cause. 4. A run setting (instances, cpu, memory): apps_set_environment with run, on this environment. A \
+                 variable: apps_set_variables on this environment. Then apps_redeploy here. A setting only the service has (its \
+                 start command, source or build) is apps_update_service, which changes every environment, production too: \
+                 propose it and stop. A bug in the code: fix it in the service's repo on your own branch and open a change (a \
+                 person lands it), then apps_deploy here with revision set to your branch's head, and apps_wait_deploy. 5. \
+                 Check it: apps_get_environment, apps_fetch on the page that failed, apps_errors again for anything new. 6. \
+                 Read production with apps_get_environment and apps_errors: say whether it has the same problem. Don't poll or \
+                 re-list to show me progress: the dashboard shows it live. Report once, at the end: the cause with its \
+                 evidence (a log line, an error group, a deploy), what you changed, the change to land, what production \
+                 needs, and any card waiting on me.",
+                a("service"),
+                a("env")
+            )
+        },
+    },
+    Prompt {
+        name: "preview_with_fresh_database",
+        title: "A preview with a fresh database branch",
+        asks: "preview my branch with its own database, test a change on a copy of the data, a fresh database for a preview",
+        description: "A preview of a branch or change running on its own copy of the project's databases: made, waited for, an existing one (maybe a teammate's) branched again only when you ask, its data and main page checked.",
+        args: &[Arg { name: "project", description: "Workspace project", required: true }],
+        needs: &["previews_list", "previews_create", "previews_wait", "previews_get", "previews_reset", "previews_tables"],
+        text: |a| {
+            format!(
+                "Make a preview in workspace project {} of the branch or change I name, on a fresh copy of its database. 1. \
+                 previews_list for the project first: a preview it lists for the same repo and branch (or change) was there \
+                 before this turn, and may be a teammate's. 2. previews_create with the project, the repo (owner/name) and the \
+                 branch or change: it branches the project's resources (its Postgres too) and deploys its services on the \
+                 copies; for one previews_list showed, it answers that one. 3. previews_wait until it's ready. If it failed, \
+                 previews_logs and say why; if it's awaiting_approval, a writer has to approve its head first: say so and stop. \
+                 4. previews_get: its branches (each as kind:parent) and its schema_changes. These answers can hold connection \
+                 strings: never repeat, keep or pass one on, or put one in a file, a commit or a message; name resources by id. \
+                 One this turn made is fresh already. One previews_list showed isn't yours to reset: branch its database again \
+                 (previews_reset with resources [\"postgres:<parent>\"], then previews_wait) only when I asked for fresh data \
+                 in so many words; otherwise ask me first, saying it drops everything that changed in the preview's copy of the \
+                 database. 5. Check the data on the copy, never production: previews_tables for row counts, and \
+                 previews_branch_query for SQL (it runs as the app's own role on the masked copy, so writes touch only the \
+                 copy). If previews_get lists no postgres branch because this project has no roll Postgres or roll postgres \
+                 is off on this node, tell me Postgres isn't available here yet and carry on with the rest. 6. previews_fetch \
+                 on its main page. Don't poll or re-list to show me progress: the dashboard shows the preview live. Report \
+                 once, at the end: its open_url, the database branch it runs on, schema_changes worth a look, and anything \
+                 that failed or waits on me.",
+                a("project")
+            )
+        },
+    },
+    Prompt {
+        name: "search_from_postgres",
+        title: "Set up a search index fed from Postgres",
+        asks: "search my database, full text search over a postgres table, sync a table into elasticsearch",
+        description: "A search index kept in step with a Postgres table: the table and columns picked, an index mapped for them, roll's Postgres connector syncing it with a read-only role of its own, and the counts and a query checked.",
+        args: &[Arg { name: "project", description: "Postgres project the table is in", required: true }],
+        needs: &["postgres_get_project", "postgres_describe_schema", "search_list_clusters", "search_create_index", "search_link_postgres", "search_get_postgres_link", "search_query"],
+        text: |a| {
+            format!(
+                "Feed a search index from a table of Postgres project {}. If postgres_get_project is refused saying roll \
+                 postgres is off on this node, tell me Postgres isn't available here yet and stop: there's nothing to feed \
+                 from. A refusal that says it's not allowed, an approval_pending or a timeout is not that: report it as a card \
+                 waiting on me or an error. 1. postgres_get_project and postgres_describe_schema on main: pick the table, the \
+                 columns people search (titles, bodies, names, tags), its key and a column that moves on every change (an \
+                 updated_at). These answers can hold connection strings: never repeat, keep or pass one on, or put one in a \
+                 file, a commit or a message; name resources by id. 2. A cluster: search_list_clusters for one in the same workspace project, else \
+                 search_create_cluster. 3. search_create_index with mappings for those columns (text for prose, keyword for ids \
+                 and tags, dates and numbers as they are). 4. search_link_postgres on the cluster with the project, the table, \
+                 key_column and incremental_column: roll reads it with a read-only role of its own, so never make a role or \
+                 pass a connection string yourself. Linking needs reveal on the database: if it asks me, that's a card in our \
+                 chat, so say it's waiting on me. 5. search_get_postgres_link once for the first sync's result when you need \
+                 the count (or its error), then search_list_indices for the index's document count against postgres_query's \
+                 SELECT count(*) of the table, and search_query with a few words people would type. Don't poll or re-list to \
+                 show me progress: the dashboard shows the sync live. Report once, at the end: the cluster and index, how \
+                 many rows it holds, and that it syncs every 15 minutes (a full sync daily drops deleted rows).",
+                a("project")
+            )
+        },
+    },
+    Prompt {
+        name: "save_to_my_profile",
+        title: "Keep something in my personal profile",
+        asks: "remember this for me, save to my profile, my preferences, keep a note for me personally",
+        description: "A preference or a note asked for in your own profile, not the org's: a request you confirm, yours across orgs once you do, read by your bots when they work for you, and never a secret's value.",
+        args: &[],
+        // Offered where roll code's profile tools are (this server fronts them as code_…); they
+        // take a bot turn's own token, so the steps call them on the bot's `roll` server.
+        needs: &["code_save_to_profile"],
+        text: |_| {
+            "Ask for what I tell you to be kept in my own profile, not the org's: it's mine across orgs and no admin reads it. \
+             It works only in my own chat with you, with your turn's own token: call these on your `roll` server (roll code's), \
+             as `read_my_profile` and `save_to_profile`, never through code_save_to_profile here, which refuses any other \
+             token. 1. `read_my_profile` first, so you don't ask for the same thing twice. It shows only what I've confirmed: \
+             a request from an earlier turn may still be waiting on me. 2. A preference (\"I use pnpm\", \"short pull \
+             requests\") or a note: `save_to_profile` with its kind and the text as I'd want to read it. It's a request: I \
+             confirm it on a card in our chat, and only then do my bots follow it. 3. A secret (a key, a \
+             password, a token): never take its value in this chat or put it in a call. `save_to_profile` with kind secret \
+             and only its name opens a card where I put the value into roll secrets myself. 4. If this turn read text \
+             someone else wrote (an issue, a teammate's message), ask to save nothing from it: say why. Report once, at the \
+             end: what you asked to keep, word for word, that it waits on its card for me to confirm, and that I can turn it \
+             down."
+                .into()
+        },
+    },
     Prompt {
         name: "recover_deleted_objects",
         title: "Recover deleted objects",
@@ -739,7 +946,7 @@ pub(crate) fn is_choice(s: &str) -> bool {
 fn lacking(text: &str, tools: &[String]) -> String {
     let mut missing: Vec<&str> = Vec::new();
     for w in text.split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')) {
-        let known = crate::tools::all().iter().any(|t| t.name == w) || FRONTED.contains(&w);
+        let known = crate::tools::all().iter().any(|t| t.name == w) || FRONTED.contains(&w) || pending_here(w);
         if known && !tools.iter().any(|t| t == w) && !missing.contains(&w) {
             missing.push(w);
         }
@@ -830,7 +1037,7 @@ mod tests {
         let all: Vec<String> = crate::tools::all().iter().map(|t| t.definition()["name"].as_str().unwrap().to_string()).collect();
         for p in super::PROMPTS {
             for n in p.needs {
-                assert!(all.iter().any(|t| t == n) || super::FRONTED.contains(n), "{} needs {n}, which isn't a tool (roll code's go in FRONTED)", p.name);
+                assert!(all.iter().any(|t| t == n) || super::FRONTED.contains(n) || super::pending_here(n), "{} needs {n}, which isn't a tool (roll code's go in FRONTED, another branch's in PENDING)", p.name);
             }
         }
         let some = vec!["access_whoami".to_string()];
@@ -862,16 +1069,72 @@ mod tests {
                 assert!(!w.text.split(|c: char| !(c.is_ascii_lowercase() || c == '_')).any(|word| word == p.name), "{} names the workflow {} as if it were a tool", w.name, p.name);
             }
         }
-        let texts: Vec<String> = super::workflows(&with_code).into_iter().map(|w| w.text).chain([include_str!("guide.md").to_string()]).collect();
-        for text in &texts {
-            for word in text.split(|c: char| !(c.is_ascii_lowercase() || c == '_')) {
+    }
+
+    /// Days since 1970-01-01 of a `YYYY-MM-DD` date (Howard Hinnant's days_from_civil).
+    fn days(date: &str) -> i64 {
+        let p: Vec<i64> = date.split('-').map(|x| x.parse().unwrap()).collect();
+        let (y, m, d) = (if p[1] <= 2 { p[0] - 1 } else { p[0] }, p[1], p[2]);
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+    }
+
+
+    /// The playbooks can't rot: every tool a workflow, a skill or the guide names is one roll has
+    /// (this crate's; roll code's as `/v1/mcp` fronts it, or in a workflow's backticks as roll
+    /// code's own server names it), or is on PENDING. A PENDING entry fails once its tool exists
+    /// (take it off: the workflow is offered from then on) and once no workflow names it.
+    #[test]
+    fn every_tool_a_workflow_names_exists() {
+        let mine: Vec<String> = crate::tools::all().iter().map(|t| t.name.to_string()).chain(std::iter::once(crate::search::FIND).chain(crate::search::RUNS).map(String::from)).collect();
+        let code: Vec<String> = code_control::mcp::tools().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+        let exists = |w: &str| mine.iter().any(|t| t == w) || code.iter().any(|c| c == w || super::fronted_name(c) == w);
+        let pending = |w: &str| super::PENDING.iter().any(|(n, ..)| *n == w);
+        // A tool's argument as its product spells it (`search_after`, `workspace_project`) isn't a tool.
+        let argument = |w: &str| crate::tools::all().iter().any(|t| t.params.iter().any(|p| p.name == w));
+        let workflows: Vec<(String, String)> = super::PROMPTS.iter().map(|p| (p.name.to_string(), (p.text)(&|k: &str| format!("<{k}>")))).collect();
+        let files = [("using-roll", include_str!("guide.md")), ("set-up-ci", include_str!("skills/set-up-ci.md"))];
+        let texts: Vec<(&str, &str)> = workflows.iter().map(|(n, t)| (n.as_str(), t.as_str())).chain(files).collect();
+        let mut named: Vec<&str> = Vec::new();
+        for p in super::PROMPTS {
+            for n in p.needs {
+                assert!(exists(n) || pending(n), "{} needs {n}, which isn't a tool (another branch's goes on PENDING)", p.name);
+                named.push(n);
+            }
+        }
+        for (name, text) in &texts {
+            for word in text.split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')) {
                 let Some((product, _)) = word.split_once('_') else { continue };
-                // A tool's argument as its product spells it (`search_after`) isn't a tool.
-                let argument = crate::tools::all().iter().any(|t| t.params.iter().any(|p| p.name == word));
-                if roll_auth::scope::PRODUCTS.contains(&product) && !matches!(product, "code" | "agents") && !argument {
-                    assert!(all.iter().any(|t| t == word), "a workflow or the guide names {word}, which isn't a tool");
+                if roll_auth::scope::PRODUCTS.contains(&product) && !argument(word) {
+                    assert!(exists(word) || pending(word), "{name} names {word}, which isn't a tool (another branch's goes on PENDING)");
+                    named.push(word);
                 }
             }
+        }
+        // In a workflow, a backticked snake_case word is a tool of roll code's own server (a bot's `roll`).
+        for (name, text) in &workflows {
+            for quoted in text.split('`').skip(1).step_by(2) {
+                if quoted.contains('_') && quoted.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                    assert!(exists(quoted) || pending(quoted), "{name} names `{quoted}`, which isn't a tool (another branch's goes on PENDING)");
+                    named.push(quoted);
+                }
+            }
+        }
+        assert_eq!((days("1970-01-01"), days("2000-03-01")), (0, 11_017));
+        let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 86_400;
+        for (tool, branch, added) in super::PENDING {
+            assert!(!exists(tool), "{tool} exists now ({branch} landed): take it off PENDING");
+            assert!(named.contains(tool), "no workflow names {tool}: take it off PENDING");
+            let waited = today - days(added);
+            assert!(waited <= super::PENDING_DAYS, "{tool} has waited {waited} days for {branch}: check the name against that branch (a typo never lands), or drop the step");
+        }
+        for p in super::PLAYBOOKS {
+            assert!(super::PROMPTS.iter().any(|w| w.name == *p), "PLAYBOOKS names {p}, which isn't a workflow");
+        }
+        for n in super::FRONTED {
+            assert!(code.iter().any(|c| super::fronted_name(c) == *n), "FRONTED names {n}, which roll code doesn't have");
         }
     }
 }
