@@ -710,7 +710,7 @@ pub fn store(args: &crate::Args, home: &Path) -> anyhow::Result<(code_sql::Targe
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt, pg: Option<PgSql>) -> anyhow::Result<Arc<Secrets>> {
+pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt, pg_sql: Option<PgSql>) -> anyhow::Result<Arc<Secrets>> {
     let (target, pg) = store(args, home)?;
     let (keyring, key_source) = keyring(args, home, matches!(target, code_sql::Target::Postgres { .. }));
     if let Err(why) = &keyring {
@@ -721,7 +721,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     // Syncs' webhooks go to private addresses only where roll code's may (local development).
     let allow_private = args.code_webhook_allow_private.unwrap_or(open);
     let guard = people.search.clone().map(|search| Arc::new(SearchGuard { workspace: workspace.clone(), search }));
-    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, Some(apps), pg), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
+    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, Some(apps), pg_sql), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
         // Grants are looked up when a sync made by one pushes; identities' logins mint workload tokens.
         grants: Some(access.clone() as Arc<dyn roll_auth::Grants>),
         workloads: Some(Arc::new(Workloads(access.clone()))),

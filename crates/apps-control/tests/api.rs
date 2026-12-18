@@ -500,8 +500,14 @@ impl World {
     /// killed rolld's containers do) and a new one opens the same store and runtime, adopting
     /// what it finds.
     async fn restart(&mut self) {
+        self.restart_with(|_| {}).await;
+    }
+
+    /// [`World::restart`], with `before` done to the new `Apps` before it starts (what rolld sets
+    /// up once, such as who may still make what they made).
+    async fn restart_with(&mut self, before: impl FnOnce(&Arc<Apps>)) {
         self.apps.shutdown().await;
-        let apps = open_apps(self._dir.path(), self.cfg.clone(), self.objects, self.fake.clone(), self.code.clone(), self.dns.clone(), self.tls.clone(), self.ws.clone(), |_| {});
+        let apps = open_apps(self._dir.path(), self.cfg.clone(), self.objects, self.fake.clone(), self.code.clone(), self.dns.clone(), self.tls.clone(), self.ws.clone(), |_| {}, before);
         (self.api, self.public) = (apps_control::api::router(apps.clone()), apps_control::public::router(apps.clone()));
         self.apps = apps;
     }
@@ -569,13 +575,13 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
     cfg.otlp_base = Some("http://127.0.0.1:7070".into());
     cfg.allow_private = true;
     setup(&mut cfg);
-    let apps = open_apps(dir.path(), cfg.clone(), objects, fake.clone(), code.clone(), dns.clone(), tls.clone(), ws.clone(), deps_setup);
+    let apps = open_apps(dir.path(), cfg.clone(), objects, fake.clone(), code.clone(), dns.clone(), tls.clone(), ws.clone(), deps_setup, |_| {});
     World { api: apps_control::api::router(apps.clone()), public: apps_control::public::router(apps.clone()), apps, fake, code, dns, tls, project, ws, cfg, objects, _dir: dir }
 }
 
 /// An `Apps` on the store in `dir`, started.
 #[allow(clippy::too_many_arguments)]
-fn open_apps(dir: &std::path::Path, cfg: AppsConfig, objects: bool, fake: Arc<Fake>, code: Arc<FakeCode>, dns: Arc<StaticDns>, tls: Arc<FakeTls>, ws: Arc<roll_workspace::Workspace>, deps_setup: impl FnOnce(&mut Deps)) -> Arc<Apps> {
+fn open_apps(dir: &std::path::Path, cfg: AppsConfig, objects: bool, fake: Arc<Fake>, code: Arc<FakeCode>, dns: Arc<StaticDns>, tls: Arc<FakeTls>, ws: Arc<roll_workspace::Workspace>, deps_setup: impl FnOnce(&mut Deps), before: impl FnOnce(&Arc<Apps>)) -> Arc<Apps> {
     let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
     let store = Store::new(db, Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
     let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), roll_cluster::ClusterConfig::new("n1", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
@@ -593,6 +599,7 @@ fn open_apps(dir: &std::path::Path, cfg: AppsConfig, objects: bool, fake: Arc<Fa
     };
     deps_setup(&mut deps);
     let apps = Apps::new(cfg, store, deps);
+    before(&apps);
     apps.start();
     apps
 }
@@ -15228,7 +15235,8 @@ async fn a_developers_deployment_is_held_once_a_link_makes_its_environment_prote
     }
     let mut w = world().await;
     w.apps.set_link_makers(Arc::new(Makers));
-    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    // A floor, so the restarted node's keeper takes the service at once.
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let staging = format!("/v1/apps/services/{id}/environments/staging");
     assert_eq!(call(&w.api, "PUT", &staging, Some(json!({}))).await.0, StatusCode::OK);
@@ -15242,9 +15250,20 @@ async fn a_developers_deployment_is_held_once_a_link_makes_its_environment_prote
     settled(&w, &id, "staging", d["id"].as_str().unwrap()).await;
     // An admin links production's Postgres: staging has no data of its own, so it's protected now.
     assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
-    w.restart().await;
-    w.apps.set_link_makers(Arc::new(Makers));
-    assert!(w.apps.load_live(&id, "staging").await.is_err(), "the developer's deployment started with production's links");
+    w.restart_with(|a| a.set_link_makers(Arc::new(Makers))).await;
+    // Once the restarted node owns the service again, staging's start is refused as held.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match w.apps.load_live(&id, "staging").await {
+            Err(apps_control::Error::Conflict(m)) => {
+                assert!(m.contains("isn't started"), "{m}");
+                break;
+            }
+            Ok(_) => panic!("the developer's deployment started with production's links"),
+            Err(e) => assert!(Instant::now() < deadline, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (_, env) = call(&w.api, "GET", &staging, None).await;
     assert_eq!(env["held_why"], "needs an admin to redeploy after a link made this environment protected", "{env}");
     for (name, dep, _) in w.fake.instances(&id) {
