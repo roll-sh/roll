@@ -2475,6 +2475,19 @@ One they may not delete stays, and roll apps says why.
   do to one).
 - **Link** (optional): the value comes from a roll resource. See Links.
 
+A person's **own profile** (docs/code/bots.md §7.9: "save this key to my personal profile", asked of
+any bot while they work in an org) keeps secrets in a project of their own, not as personal values:
+a workspace project in their own namespace (docs/workspace.md), made by roll the first time a bot
+asks to keep one (named `profile`, or `profile-2`… when that name's taken; environment `profile`),
+and kept by its id, never found by name. One that has gained another member or owner is never
+written into. A personal value is an override of one key in one project's environment, so in an org's
+project it lasts only while they're in the org and only beside a key that exists there; their own
+project is theirs wherever they work, and no org admin is a member of it. The bot never carries the
+value: its `save_to_profile` opens a card naming the project and the command to set it (`roll
+secrets set NAME --project prj_… --env profile`); the dashboard's card writes the value to that
+project in the person's own session (an ordinary `PUT …/secrets/{key}` of theirs). The card's
+`saved` answer is refused until the key is there.
+
 ### Changes and versions
 
 Every write is a **change**: an atomic batch of operations on one environment, with a message, an

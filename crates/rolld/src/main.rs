@@ -953,6 +953,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(c) = &code {
         c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach { workspace: workspace.clone(), accounts: people.accounts.clone() }));
+        // A person's profile secrets (docs/code/bots.md §7.9): their own project, made on first use.
+        c.code.set_profile_secrets(std::sync::Arc::new(secrets::ProfileFor { secrets: code_secrets.clone(), accounts: people.accounts.clone() }));
         // Sandboxes on roll's machines bill their project's namespace, else their owner's
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.

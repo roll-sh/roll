@@ -55,7 +55,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, PreviewBackend, PreviewKeys, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, PreviewBackend, PreviewKeys, ProfileSecrets, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -616,6 +616,8 @@ pub struct Code {
     pub(crate) hosts: hosts::Hosts,
     /// roll secrets, once rolld plugged it in ([`Code::set_secret_env`]).
     pub(crate) secret_env: std::sync::OnceLock<Arc<dyn SecretEnv>>,
+    /// A person's profile secrets in roll secrets ([`Code::set_profile_secrets`]).
+    pub(crate) profile_secrets: parking_lot::RwLock<Option<Arc<dyn ProfileSecrets>>>,
     /// Email to people (roll-accounts' mailer), once rolld plugged it in ([`Code::set_mailbox`]).
     pub(crate) mailbox: std::sync::OnceLock<Arc<dyn mail::Mailbox>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
@@ -796,6 +798,7 @@ impl Code {
             github_listener: std::sync::OnceLock::new(),
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
+            profile_secrets: parking_lot::RwLock::new(None),
             mailbox: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
@@ -856,6 +859,15 @@ impl Code {
     /// Plug in roll secrets (sandboxes started with an environment's secrets).
     pub fn set_secret_env(&self, s: Arc<dyn SecretEnv>) {
         let _ = self.secret_env.set(s);
+    }
+
+    /// Plug in roll secrets for people's profile secrets (docs/code/bots.md §7.9).
+    pub fn set_profile_secrets(&self, p: Arc<dyn ProfileSecrets>) {
+        *self.profile_secrets.write() = Some(p);
+    }
+
+    pub(crate) fn profile_secrets(&self) -> Option<Arc<dyn ProfileSecrets>> {
+        self.profile_secrets.read().clone()
     }
 
     /// Plug in email to people (their inbox's rows, as their settings choose: `mail.rs`).
