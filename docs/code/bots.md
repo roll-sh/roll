@@ -1176,7 +1176,8 @@ A bot's turn makes, changes, pauses and removes routines (`make_routine`, `chang
 `remove_routine`, `list_routines` on the schedules routes) for the person waiting on it, as that
 person: only when they manage the owner and are attended (§4.4), and only their own routines (any
 other is a 404). Each is a receipt on the turn with Undo (`routine.created` drops it,
-`routine.updated` puts it back). A routine runs as its maker, unattended, on the credential §3.4
+`routine.updated` puts it back, only while the routine is as that change left it: one changed
+since is a 409 `stale`). A routine runs as its maker, unattended, on the credential §3.4
 decides for unattended work.
 
 - **Still admins'.** A member doesn't make routines: an unattended run spends the owner's
@@ -1277,7 +1278,8 @@ staging" has to finish without anyone there. Five things make that work.
   4. A yes that came while the turn still ran, and that the turn never used (roll-access still
      says `approved`, not `used`), carries it on the same way once it ends.
   5. On a no, nothing runs: the card says it was declined, and the routine's note says "@ana
-     declined: <what>." A card past its deadline expires as any other does, and the carry-on
+     declined what it was waiting for." Its maker and the bot's admins see what (a card's title
+     is its person's, as `waiting` is): "@ana declined: <what>." A card past its deadline expires as any other does, and the carry-on
      never comes.
 - **Not yet: event triggers.** A routine fires on its cron line only. Firing on roll apps'
   `deploy.failed` or an alert would need apps' events delivered to roll code durably (its

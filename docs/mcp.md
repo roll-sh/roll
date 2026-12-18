@@ -883,10 +883,13 @@ are read for it only for whether they make something public (`visibility`), neve
   - rolld's `apps-own-deploy` resolver says:
     - the service deploys a roll code repo, and the environment isn't a preview's, asks for no
       approvals and follows no tags;
-    - something is live there, and the environment runs with exactly the settings and variables
-      its live deployment went live with (its own run overrides and start command, its variables,
-      the project's secrets: `Apps::own_deploy_state`). A variable or start command the agent
-      set since, or anyone did, makes it an ordinary deploy;
+    - something is live there, and the environment runs with exactly the settings, variables and
+      source its live deployment went live with (its own run overrides and start command, its
+      variables, its repo and root, the project's secrets' digest: `Apps::own_deploy_state`;
+      a deployment's hash holds its source from its `4:` form on, so one that went live before
+      needs a person's deploy first). A variable, start command or source the agent set since,
+      or anyone did, makes it an ordinary deploy. So does a `roll://` reference nobody is bound
+      to, or one that doesn't resolve, since its next start wouldn't run with what's live;
     - it follows its repo's default branch, and roll itself put that head there
       (`Code::roll_landed_head`). In a repo no host feeds, every move of the default branch is
       roll's lander's, after its blockers, and a bot's change waits for a person. In one a host
@@ -903,6 +906,12 @@ are read for it only for whether they make something public (`visibility`), neve
   the settings checked (`expect_vars`), or it fails ("its settings or variables changed after
   roll checked them"). So a change of the environment that lands between the gate and the
   rollout can't ride along. The pin only ever narrows.
+
+  In a cluster the gate that checked it may not be the service's owner. The pin then travels in
+  the signed hop (`roll_cluster::Pin`, `x-roll-code-pin`, in the hop's MAC), and the owner's gate
+  takes it from a verified hop only, for a route the catalogue marks `own_deploy`. A header a
+  request brought is removed on every node, so a pin reaches roll apps only from a gate that
+  checked it.
 
   It's the same reasoning as an upstream's read: what an agent read goes back to where it came
   from, and here not even that goes. The `untrusted` mark doesn't change it, since the call
