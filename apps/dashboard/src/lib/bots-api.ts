@@ -550,11 +550,14 @@ export interface BotRequest {
    */
   platform?: PlatformAsk | null;
   /** A placement card (§4.5): where the bot's new thing goes. Options are `space:<owner>` (made there,
-   * as the person) and `decline`. */
+   * as the person) and `decline`; what it came to is `answer.place`. */
   place?: PlaceRequest | null;
-  /** A secret for the person's own profile (§7.9): the card collects its value straight into their
-   * roll secrets project (`profile`) in their session, then answers `saved`; roll code never sees it. */
-  profile_secret?: { name: string } | null;
+  /** A secret for the person's own profile (§7.9), in their own roll secrets project (by id). The
+   * person sets the value themselves (the paste field writes it to roll secrets in their session, or
+   * `command` in a terminal); `saved` is refused (409 `not_saved`) until it's there. Roll code never sees it. */
+  profile_secret?: ProfileSecretRequest | null;
+  /** A bot's write to the person's profile, pending until they answer `confirm` (or `decline`). */
+  profile_confirm?: { entry: string; kind: "preference" | "note"; by: string } | null;
   /** A card about the person's GitHub sign-in (§4.5); null for every other request. */
   github: GithubCard | null;
   title: string;
@@ -571,6 +574,8 @@ export interface BotRequest {
     sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
     /** An import's outcome (§4.5). */
     github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string };
+    /** A placement card's outcome: what was made (`{repo: "owner/name"}`), or why nothing was. */
+    place?: { made: { repo?: string } | null } | { error: string; code: string | null } | null;
   } | null;
   answered_by: string | null;
   deadline: number | null;
@@ -595,6 +600,15 @@ export interface PlaceRequest {
   /** "the repo notes" */
   what: string;
   ask: boolean;
+  /** A repo's: private unless the bot asked otherwise. */
+  visibility: "private" | "public" | null;
+}
+export interface ProfileSecretRequest {
+  name: string;
+  project: string;
+  environment: string;
+  /** "roll secrets set NAME --project prj_… --env profile" */
+  command: string;
 }
 /** A person's own space or an org's (§4.5), by its roll code owner's name. */
 export interface Space {
@@ -608,6 +622,8 @@ export interface Profile {
   /** Read by a bot only in their own chat with it. */
   notes: ProfileEntry[];
   other_bots: boolean;
+  /** Their profile's roll secrets project (made on a bot's first secret card), or null. */
+  secrets: { project: string; environment: string } | null;
 }
 export interface ProfileEntry {
   id: string;
@@ -615,12 +631,23 @@ export interface ProfileEntry {
   text: string;
   /** Who wrote it: the person, or a bot's turn in their chat (`bot` "owner/handle", null once deleted). */
   source: { kind: "person" } | { kind: "bot"; bot: string | null; turn: string };
+  /** A bot wrote it and the person hasn't confirmed it: it loads nowhere until they do. */
+  pending: boolean;
   created_at: number;
   updated_at: number;
+}
+/** `POST …/bots/{handle}/profile`'s answer: always waiting on the person (a card to confirm, or to set a secret). */
+export interface ProfileSaved {
+  status: "waiting_on_person";
+  entry?: ProfileEntry;
+  action?: string;
+  approval: BotRequest;
 }
 /** What a bot's turn reads of its person's profile (`GET …/bots/{handle}/profile`). */
 export interface BotProfileRead {
   person: string;
+  /** The person's own chat with the bot: the only place it reads anything of theirs. */
+  in_chat: boolean;
   preferences: ProfileEntry[];
   preferences_off: boolean;
   /** Null outside the person's own chat. */
@@ -1284,6 +1311,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     addProfileEntry: (kind: ProfileEntry["kind"], text: string) => send<ProfileEntry>("POST", "/v1/code/me/profile", { kind, text }),
     editProfileEntry: (id: string, text: string) => send<ProfileEntry>("PATCH", `/v1/code/me/profile/${e(id)}`, { text }),
     forgetProfileEntry: (id: string) => send<null>("DELETE", `/v1/code/me/profile/${e(id)}`),
+    /** Keep what a bot wrote for them (session only): it loads from now on. */
+    confirmProfileEntry: (id: string) => send<ProfileEntry>("POST", `/v1/code/me/profile/${e(id)}/confirm`, {}),
     setProfileSettings: (settings: { other_bots: boolean }) => send<Profile>("PUT", "/v1/code/me/profile/settings", settings),
     /** Runs it now: a turn in its maker's chat. */
     runSchedule: (owner: string, handle: string, id: string) => send<Turn>("POST", `${botBase(owner, handle)}/schedules/${e(id)}/run`, { key: newKey() }),

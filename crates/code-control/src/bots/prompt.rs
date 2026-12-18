@@ -357,11 +357,6 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
     if let Some(s) = loaded["skipped"].as_array_mut() {
         s.extend(skipped);
     }
-    // The person's own preferences, in their own turns (§7.9): the count, never the text, in
-    // what the turn loaded.
-    let (profile, preferences) = super::profile::prompt_part(code, a.rights, a.owner)?;
-    loaded["preferences"] = json!(preferences);
-    parts.extend(profile);
     // The repo's own, from the default branch's head.
     if let Some(repo) = a.repo
         && let Some(head) = code.head(repo)?
@@ -498,10 +493,6 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
             repo = repo.full_name(),
         ));
     }
-    // Where new things go (§4.5).
-    if let Some(place) = super::place::prompt_part(code, a.bot, a.turn) {
-        parts.push(place);
-    }
     let person = a.chat_with.or(a.asked_by.as_deref()).unwrap_or("the person you work for");
     if a.bot.can_lead {
         parts.push(team_text(code, a.bot, person, a.repo.is_some())?);
@@ -529,6 +520,15 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
     if let Some(plan) = a.platform {
         parts.push(super::platform::prompt_block(plan));
     }
+    // What's this turn's person's, last, after the repo's files and the bot's own (§4.5, §7.9):
+    // where new things go, and in their own chat their preferences (the count, never the text, in
+    // what the turn loaded).
+    if let Some(place) = super::place::prompt_part(code, a.bot, a.turn) {
+        parts.push(place);
+    }
+    let (profile, preferences) = super::profile::prompt_part(code, a.rights, a.owner)?;
+    loaded["preferences"] = json!(preferences);
+    parts.extend(profile);
     parts.push(format!(
         "## When you're done\n\nCall the `report` tool of the `roll` MCP server exactly once, last, with owner \"{owner}\", bot \"{handle}\", session \"{session}\" and \
          {{\"status\": \"done\" | \"failed\" | \"needs_input\", \"summary\": what you did or what you need (markdown, for the people on the thread), \

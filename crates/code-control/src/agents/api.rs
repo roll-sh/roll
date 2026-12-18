@@ -519,6 +519,9 @@ struct Stream {
     /// Read the table after `high` before going on live.
     catch_up: bool,
     backlog: VecDeque<StreamEvent>,
+    /// The reader is the stream's person, in their own signed-in session: only they get their
+    /// profile (docs/code/bots.md §7.9), never a token that acts for them (an agent's, a bot's).
+    person: bool,
     _permit: crate::streams::Permit,
 }
 
@@ -571,8 +574,8 @@ impl Stream {
             | StreamEvent::BotSession { .. }
             | StreamEvent::Bot { .. }
             | StreamEvent::BotRequest { .. }
-            | StreamEvent::BotRoutine { .. }
-            | StreamEvent::Profile { .. } => true,
+            | StreamEvent::BotRoutine { .. } => true,
+            StreamEvent::Profile { .. } => self.person,
             StreamEvent::Delta { delta, .. } => match delta {
                 agent_proto::Delta::Text { thread, .. } | agent_proto::Delta::Output { thread, .. } => self.filter.threads.iter().any(|t| t == thread.as_str()),
                 agent_proto::Delta::Terminal { .. } => true,
@@ -666,7 +669,7 @@ impl Stream {
 
 /// `GET /v1/code/agents/{owner}/events`: SSE. Durable events carry their cursor as `id:`; a
 /// reconnect with `Last-Event-ID` (or `?after=`) first gets everything after it from the table.
-async fn events(State(code): S, caller: Caller, parts: Parts, Path(owner): Path<String>, Q(q): Q<ThreadsQuery>) -> Result<Response> {
+async fn events(State(code): S, caller: Caller, via: crate::api::Via, parts: Parts, Path(owner): Path<String>, Q(q): Q<ThreadsQuery>) -> Result<Response> {
     let o = readable(&code, &caller, &owner)?;
     let filter = filter(&caller, q.threads.as_deref())?;
     super::code::follow(&code);
@@ -684,7 +687,8 @@ async fn events(State(code): S, caller: Caller, parts: Parts, Path(owner): Path<
         Some(a) => a,
         None => store::owner_cursor(code.db.sql(), &o.id)?,
     };
-    let s = Stream { code: code.clone(), owner_id: o.id, filter, rx, high, catch_up: after.is_some(), backlog: VecDeque::new(), _permit: permit };
+    let person = via == crate::api::Via::Session && caller.agent().is_none() && matches!(&caller, Caller::Owner { id, bot: None, .. } if *id == o.id);
+    let s = Stream { code: code.clone(), owner_id: o.id, filter, rx, high, catch_up: after.is_some(), backlog: VecDeque::new(), person, _permit: permit };
     let stream = futures::stream::unfold(s, |mut s| async move {
         let ev = s.next().await?;
         let mut sse = SseEvent::default().event(kind_of(&ev)).data(serde_json::to_string(&ev).unwrap_or_default());

@@ -597,3 +597,16 @@ pub struct StoredCredential {
     /// The change request opened instead (where the folder needs approval).
     pub request: Option<String>,
 }
+
+/// A person's profile secrets in roll secrets (docs/code/bots.md §7.9): the project they're kept
+/// in, the person's own, and whether a key is there. roll code never reads or writes a value.
+#[async_trait]
+pub trait ProfileSecrets: Send + Sync {
+    /// The roll secrets project of the person's (`own_…`) profile, with its environment
+    /// `environment`: `known` (the one kept for them, by id) while it's still theirs alone; a new
+    /// one in their own namespace when there's none or it's gone. [`Refused`] when `known` has
+    /// another member or owner: it's never written into, and never replaced unasked.
+    async fn ensure_project(&self, person: &str, known: Option<&str>, environment: &str) -> anyhow::Result<String>;
+    /// Whether `key` is set in `environment` of `project`.
+    async fn has_key(&self, project: &str, environment: &str, key: &str) -> anyhow::Result<bool>;
+}
