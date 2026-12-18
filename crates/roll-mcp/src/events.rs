@@ -43,6 +43,9 @@ struct Feed {
     /// Its route takes `wait` (seconds) after a cursor: a stream's next read waits there for an
     /// event, so one arrives as it's recorded rather than at the stream's next read.
     waits: bool,
+    /// Its cursors are its own opaque strings (`next`, each event's `cursor`), not numbers: passed
+    /// through as they are, never compared.
+    opaque: bool,
 }
 
 const FEEDS: &[Feed] = &[
@@ -71,6 +74,7 @@ const FEEDS: &[Feed] = &[
             } })
         },
         waits: false,
+        opaque: false,
     },
     Feed {
         name: "previews.event",
@@ -93,6 +97,7 @@ const FEEDS: &[Feed] = &[
             } })
         },
         waits: true,
+        opaque: false,
     },
     Feed {
         name: "access.approval",
@@ -119,6 +124,7 @@ const FEEDS: &[Feed] = &[
             } })
         },
         waits: false,
+        opaque: false,
     },
     Feed {
         name: "access.alert",
@@ -157,6 +163,7 @@ const FEEDS: &[Feed] = &[
             } })
         },
         waits: false,
+        opaque: false,
     },
     Feed {
         name: "workspace.event",
@@ -176,6 +183,7 @@ const FEEDS: &[Feed] = &[
             } })
         },
         waits: false,
+        opaque: false,
     },
     Feed {
         name: "workspace.change",
@@ -191,7 +199,7 @@ const FEEDS: &[Feed] = &[
         ],
         payload: || {
             json!({ "type": "object", "properties": {
-                "seq": { "type": "integer" },
+                "cursor": { "type": "string", "description": "Opaque: where a follower resumes after it" },
                 "project": { "type": "string" },
                 "at": { "type": "integer", "description": "Unix milliseconds" },
                 "kind": { "type": "string" },
@@ -199,6 +207,7 @@ const FEEDS: &[Feed] = &[
             } })
         },
         waits: false,
+        opaque: true,
     },
     Feed {
         name: "secrets.event",
@@ -220,6 +229,7 @@ const FEEDS: &[Feed] = &[
             } })
         },
         waits: false,
+        opaque: false,
     },
     Feed {
         name: "code.landed",
@@ -240,6 +250,7 @@ const FEEDS: &[Feed] = &[
             } })
         },
         waits: false,
+        opaque: false,
     },
     Feed {
         name: "tasks.event",
@@ -261,6 +272,7 @@ const FEEDS: &[Feed] = &[
             } })
         },
         waits: true,
+        opaque: false,
     },
 ];
 
@@ -396,6 +408,52 @@ fn refused(f: &Feed, (text, data): (String, Value)) -> Refused {
     }
 }
 
+/// A position as a feed gives it: its number, or (an opaque feed's) its own cursor.
+fn pos(v: &Value) -> Option<String> {
+    match v {
+        Value::Number(n) => n.as_i64().filter(|n| *n >= 0).map(|n| n.to_string()),
+        Value::String(s) if opaque_ok(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// What an opaque cursor may be: what goes into a query string as it is.
+fn opaque_ok(s: &str) -> bool {
+    s.len() <= 64 && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// An event's own position: its opaque `cursor`, or its `seq`.
+fn pos_of(e: &Value) -> Option<String> {
+    pos(&e["cursor"]).or_else(|| pos(&e["seq"]))
+}
+
+/// A client's cursor as `f`'s position: its number, or (an opaque feed's) its own string.
+fn cursor_pos(f: &Feed, c: &str) -> Option<String> {
+    let n = c.strip_prefix(CURSOR)?;
+    match f.opaque {
+        true => opaque_ok(n).then(|| n.to_string()),
+        false => n.parse::<i64>().ok().filter(|n| *n >= 0).map(|n| n.to_string()),
+    }
+}
+
+/// Where a page read to its end leaves the cursor: the later of the two for a numbered feed; an
+/// opaque feed's `next` is its own word.
+fn later(at: String, next: Option<String>) -> String {
+    match next {
+        None => at,
+        Some(next) => match (at.parse::<i64>(), next.parse::<i64>()) {
+            (Ok(a), Ok(n)) => a.max(n).to_string(),
+            _ => next,
+        },
+    }
+}
+
+/// A feed that can't follow a cursor any more (410 `resync`: from before what it keeps) says
+/// where to start again.
+fn resync(e: &(String, Value)) -> Option<String> {
+    (e.1["http_status"].as_u64() == Some(410)).then(|| pos(&e.1["next"])).flatten()
+}
+
 /// `events/poll`: one subscription per request (its name, arguments and cursor); nothing kept.
 pub(crate) async fn poll(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, Refused> {
     let name = params["name"].as_str().unwrap_or("");
@@ -420,30 +478,37 @@ pub(crate) async fn poll(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, Refuse
     let what = format!("events/poll:{name}");
     let after = match &params["cursor"] {
         Value::Null => None,
-        Value::String(c) => c.strip_prefix(CURSOR).and_then(|n| n.parse::<i64>().ok()).filter(|n| *n >= 0).map(Some).unwrap_or(Some(-1)),
+        Value::String(c) => Some(cursor_pos(f, c)),
         _ => return Err(invalid("cursor is a string from the last poll, or null")),
     };
     // No cursor: start from now (nothing yet, the newest cursor). One this feed can't read (another
     // version's, made up): a fresh one, and a possible gap.
-    let truncated = after == Some(-1);
-    let Some(after) = after.filter(|n| *n >= 0) else {
+    let truncated = matches!(after, Some(None));
+    let Some(after) = after.flatten() else {
         let page = crate::read_route_as(ctx, &opened.latest, &what, audit, false).await.map_err(|e| refused(f, e))?;
-        let next = page["next"].as_i64().unwrap_or(0);
+        let next = pos(&page["next"]).unwrap_or_else(|| "0".into());
         return Ok(json!({ "events": [], "cursor": format!("{CURSOR}{next}"), "truncated": truncated, "hasMore": false, "nextPollMs": POLL_MS }));
     };
-    let page = crate::read_route_as(ctx, &format!("{}{after}", opened.after), &what, audit, false).await.map_err(|e| refused(f, e))?;
+    let page = match crate::read_route_as(ctx, &format!("{}{after}", opened.after), &what, audit, false).await {
+        Ok(p) => p,
+        // From before what the feed keeps: start again from where it says, and say there's a gap.
+        Err(e) => match resync(&e) {
+            Some(next) => return Ok(json!({ "events": [], "cursor": format!("{CURSOR}{next}"), "truncated": true, "hasMore": false, "nextPollMs": POLL_MS })),
+            None => return Err(refused(f, e)),
+        },
+    };
     let read = page["events"].as_array().cloned().unwrap_or_default();
     let outside = tool(f).map_or(&[][..], |t| t.outside);
     let (mut events, mut cursor, mut aged) = (Vec::new(), after, false);
     let mut more = read.len() >= PAGE;
     for mut e in read {
-        let seq = e["seq"].as_i64().unwrap_or(cursor);
+        let seq = pos_of(&e).unwrap_or_else(|| cursor.clone());
         if events.len() == max {
             // Full: the next poll starts after the last one answered, at once.
             more = true;
             break;
         }
-        cursor = seq;
+        cursor = seq.clone();
         if floor.is_some_and(|fl| e["at"].as_i64().unwrap_or(0) < fl) {
             aged = true;
             continue;
@@ -460,7 +525,7 @@ pub(crate) async fn poll(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, Refuse
         events.push(json!({ "eventId": format!("{}:{seq}", f.name), "name": f.name, "timestamp": iso8601(at), "data": e }));
     }
     if !more {
-        cursor = page["next"].as_i64().unwrap_or(cursor).max(cursor);
+        cursor = later(cursor, pos(&page["next"]));
     }
     Ok(json!({ "events": events, "cursor": format!("{CURSOR}{cursor}"), "truncated": aged, "hasMore": more, "nextPollMs": POLL_MS }))
 }
@@ -541,8 +606,8 @@ pub(crate) async fn subscribe(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, R
     // A new one starts where the client says, or now; a refresh keeps the cursor roll delivered to.
     let (cursor, truncated) = match (&existing, &params["cursor"]) {
         (Some(e), _) => (e.cursor.clone(), false),
-        (None, Value::String(c)) if c.strip_prefix(CURSOR).is_some_and(|n| n.parse::<i64>().is_ok_and(|n| n >= 0)) => (c.clone(), false),
-        (None, c) => (format!("{CURSOR}{}", probe["next"].as_i64().unwrap_or(0)), c.is_string()),
+        (None, Value::String(c)) if cursor_pos(f, c).is_some() => (c.clone(), false),
+        (None, c) => (format!("{CURSOR}{}", pos(&probe["next"]).unwrap_or_else(|| "0".into())), c.is_string()),
     };
     if existing.is_none() {
         let g = grant.clone();
@@ -671,7 +736,7 @@ async fn one(api: axum::Router, access: Arc<roll_access::Access>, c: roll_access
         out.ended = 1;
         return out;
     };
-    let after = sub.cursor.strip_prefix(CURSOR).and_then(|n| n.parse::<i64>().ok()).unwrap_or(0);
+    let after = cursor_pos(f, &sub.cursor).unwrap_or_else(|| "0".into());
     let mut req = axum::http::Request::builder().method("GET").uri(format!("{}{after}", opened.after)).body(axum::body::Body::empty()).expect("a feed route is a URI");
     req.extensions_mut().insert(roll_auth::ActAs(sub.grant_id.as_str().into()));
     let label: Arc<str> = format!("events/deliver:{}", f.name).into();
@@ -684,6 +749,12 @@ async fn one(api: axum::Router, access: Arc<roll_access::Access>, c: roll_access
     let page: Value = axum::body::to_bytes(resp.into_body(), crate::MAX_ANSWER).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     match status.as_u16() {
         200..=299 => {}
+        // From before what the feed keeps: on from where it says (a gap the receiver can't see).
+        410 if pos(&page["next"]).is_some() => {
+            let at = format!("{CURSOR}{}", pos(&page["next"]).unwrap_or_default());
+            write(Box::new(move |a| a.event_sub_done(&c, &at, false, None, false))).await;
+            return out;
+        }
         // Its grant can't read the feed any more: revoked, expired, narrowed, a policy's.
         401 | 403 => {
             terminate(&access, c, -32024, "Forbidden", json!({ "reason": "access ended" })).await;
@@ -705,7 +776,7 @@ async fn one(api: axum::Router, access: Arc<roll_access::Access>, c: roll_access
     let (mut cursor, mut sent, mut error, mut gone, mut cut) = (after, 0, None, false, false);
     let full = read.len() >= PAGE;
     for mut e in read {
-        let seq = e["seq"].as_i64().unwrap_or(cursor);
+        let seq = pos_of(&e).unwrap_or_else(|| cursor.clone());
         if sent == DELIVER_MAX || started.elapsed() > BUDGET {
             cut = true;
             break;
@@ -720,7 +791,7 @@ async fn one(api: axum::Router, access: Arc<roll_access::Access>, c: roll_access
         }
         let at = e["at"].as_i64().unwrap_or(0);
         let body = serde_json::to_vec(&json!({ "eventId": format!("{}:{seq}", f.name), "name": f.name, "timestamp": iso8601(at), "data": e, "cursor": format!("{CURSOR}{seq}") })).unwrap_or_default();
-        let id = roll_access::event_subs::event_msg_id(&sub.id, seq);
+        let id = roll_access::event_subs::event_msg_id(&sub.id, &seq);
         match access.post_event(&c, &id, body).await {
             Ok(200..=299) => {
                 (cursor, sent) = (seq, sent + 1);
@@ -749,7 +820,7 @@ async fn one(api: axum::Router, access: Arc<roll_access::Access>, c: roll_access
     }
     // Read to the end with nothing left over: the cursor moves to the feed's own next.
     if error.is_none() && !full && !cut {
-        cursor = page["next"].as_i64().unwrap_or(cursor).max(cursor);
+        cursor = later(cursor, pos(&page["next"]));
     }
     out.failed = usize::from(error.is_some());
     let at = format!("{CURSOR}{cursor}");
@@ -814,7 +885,7 @@ const STREAM_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
 /// is waiting, and whether `maxAgeMs` skipped any.
 struct Read {
     out: Vec<Value>,
-    cursor: i64,
+    cursor: String,
     more: bool,
     aged: bool,
 }
@@ -822,16 +893,23 @@ struct Read {
 /// Read a feed after `after` as the caller (unattended: nothing asks a person) and turn what the
 /// filter keeps into event notifications, each with its cursor.
 #[allow(clippy::too_many_arguments)]
-async fn read_feed(ctx: &Arc<Ctx>, f: &'static Feed, route: &str, filter: &Filter, after: i64, floor: Option<i64>, meta: &Value, wait: Option<u64>) -> Result<Read, Refused> {
+async fn read_feed(ctx: &Arc<Ctx>, f: &'static Feed, route: &str, filter: &Filter, after: &str, floor: Option<i64>, meta: &Value, wait: Option<u64>) -> Result<Read, Refused> {
     let audit = json!({ "name": f.name });
     let wait = wait.map(|w| format!("&wait={w}")).unwrap_or_default();
-    let page = crate::read_route_as(ctx, &format!("{route}{after}{wait}"), &format!("events/stream:{}", f.name), audit, true).await.map_err(|e| refused(f, e))?;
+    let page = match crate::read_route_as(ctx, &format!("{route}{after}{wait}"), &format!("events/stream:{}", f.name), audit, true).await {
+        Ok(p) => p,
+        // From before what the feed keeps: on from where it says, said as a gap.
+        Err(e) => match resync(&e) {
+            Some(next) => return Ok(Read { out: Vec::new(), cursor: next, more: false, aged: true }),
+            None => return Err(refused(f, e)),
+        },
+    };
     let events = page["events"].as_array().cloned().unwrap_or_default();
     let more = events.len() >= PAGE;
     let outside = tool(f).map_or(&[][..], |t| t.outside);
-    let (mut out, mut cursor, mut aged) = (Vec::new(), after, false);
+    let (mut out, mut cursor, mut aged) = (Vec::new(), after.to_string(), false);
     for mut e in events {
-        cursor = e["seq"].as_i64().unwrap_or(cursor);
+        cursor = pos_of(&e).unwrap_or(cursor);
         if floor.is_some_and(|fl| e["at"].as_i64().unwrap_or(0) < fl) {
             aged = true;
             continue;
@@ -849,7 +927,7 @@ async fn read_feed(ctx: &Arc<Ctx>, f: &'static Feed, route: &str, filter: &Filte
         } }));
     }
     if !more {
-        cursor = page["next"].as_i64().unwrap_or(cursor).max(cursor);
+        cursor = later(cursor, pos(&page["next"]));
     }
     Ok(Read { out, cursor, more, aged })
 }
@@ -905,17 +983,17 @@ pub(crate) async fn stream(ctx: Arc<Ctx>, msg: &Value) -> axum::response::Respon
     // possible gap for one roll can't read. The first read happens before the stream opens, so a
     // refusal is the answer and a gap is said on `active`.
     let (start, mut truncated, floor) = match &params["cursor"] {
-        Value::String(c) if c.strip_prefix(CURSOR).is_some_and(|n| n.parse::<i64>().is_ok_and(|n| n >= 0)) => (c[CURSOR.len()..].parse::<i64>().ok(), false, floor),
+        Value::String(c) if cursor_pos(f, c).is_some() => (cursor_pos(f, c), false, floor),
         Value::String(_) => (None, true, None),
         _ => (None, false, None),
     };
     let (cursor, first) = match start {
-        Some(after) => match read_feed(&ctx, f, &route, &filter, after, floor, &meta, None).await {
-            Ok(r) => (r.cursor, Some(r)),
+        Some(after) => match read_feed(&ctx, f, &route, &filter, &after, floor, &meta, None).await {
+            Ok(r) => (r.cursor.clone(), Some(r)),
             Err(e) => return fail(e),
         },
         None => match crate::read_route_as(&ctx, &latest, &format!("events/stream:{}", f.name), json!({ "name": f.name }), true).await {
-            Ok(page) => (page["next"].as_i64().unwrap_or(0), None),
+            Ok(page) => (pos(&page["next"]).unwrap_or_else(|| "0".into()), None),
             Err(e) => return fail(refused(f, e)),
         },
     };
@@ -927,7 +1005,7 @@ pub(crate) async fn stream(ctx: Arc<Ctx>, msg: &Value) -> axum::response::Respon
         ctx: Arc<Ctx>,
         filter: Filter,
         route: String,
-        cursor: i64,
+        cursor: String,
         queue: std::collections::VecDeque<Value>,
         more: bool,
         sent: tokio::time::Instant,
@@ -959,7 +1037,7 @@ pub(crate) async fn stream(ctx: Arc<Ctx>, msg: &Value) -> axum::response::Respon
                 if !s.more && wait.is_none() {
                     tokio::time::sleep(STREAM_READ_EVERY).await;
                 }
-                match read_feed(&s.ctx, f, &s.route, &s.filter, s.cursor, None, &meta, wait).await {
+                match read_feed(&s.ctx, f, &s.route, &s.filter, &s.cursor, None, &meta, wait).await {
                     Ok(r) => {
                         (s.cursor, s.more) = (r.cursor, r.more);
                         s.queue.extend(r.out);

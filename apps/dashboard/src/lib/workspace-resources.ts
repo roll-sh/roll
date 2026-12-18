@@ -507,11 +507,15 @@ export async function loadKinds(kinds: Iterable<ResourceKind>): Promise<{ read: 
 /**
  * A placed resource's card while its product is still making it, or after it gave up
  * (docs/workspace.md, "Provisioning"): "Creating" (the canvas's busy sweep) or "Failed" with why,
- * over what the product says. A product that doesn't list it yet gets a card from the placement.
+ * over what the product says, unless the product says it's running. A product that doesn't list it
+ * yet gets a card from the placement.
  */
 export function withProvisioning(view: ResourceView | undefined, r: PlacedResource): ResourceView | undefined {
   const p = r.provisioning;
   if (!p) return view;
+  // Its product's own word wins over a `creating` that may be stale (a tell lost to a crash, until
+  // the workspace's sweep asks): running is ready, its own failure says more.
+  if (view && p.state === "creating" && (view.state === "online" || view.state === "failed")) return view;
   const base: ResourceView = view ?? { kind: r.kind, ref: r.ref, name: r.ref.split("/").pop() ?? r.ref, sub: KIND_LABEL[r.kind], state: "starting", stateLabel: "", meta: "", stats: [], facts: [] };
   return p.state === "creating" ? { ...base, state: "starting", stateLabel: "Creating" } : { ...base, state: "failed", stateLabel: "Failed", attached: p.error ?? base.attached };
 }

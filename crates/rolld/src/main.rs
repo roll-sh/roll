@@ -745,7 +745,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
     // roll apps emails a project's owner what needs them, through their account.
+    // The workspace's live feed (docs/workspace.md, "The live feed"): its streams ask roll accounts
+    // whether a session still works, and its sequencer, pruning and sweep run on one node.
+    workspace.set_sessions(std::sync::Arc::new(workspace::FeedSessions(accounts.clone())));
+    {
+        let cluster = cluster.clone();
+        workspace.run_feed_jobs(std::sync::Arc::new(move || cluster.singleton("workspace:feed")));
+    }
     if let Some(a) = &apps {
+        let apps_weak = std::sync::Arc::downgrade(&a.apps);
+        workspace.probe(roll_workspace::Kind::Service, std::sync::Arc::new(move |s| apps_weak.upgrade().map_or(roll_workspace::Probe::Unknown, |a| a.provisioning_probe(s))));
         a.apps.set_mailbox(std::sync::Arc::new(apps::AccountsMail(accounts.clone())));
         a.apps.set_visitors(std::sync::Arc::new(apps::AccountsVisitors(accounts.clone())));
         // The SSH listener's people: their keys on their accounts.
@@ -969,6 +978,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 _ => go(),
             }
         }));
+        // A repo left `creating` (its tell lost) is asked about by the workspace's sweep.
+        let code_weak = std::sync::Arc::downgrade(&c.code);
+        workspace.probe(roll_workspace::Kind::Repo, std::sync::Arc::new(move |r| code_weak.upgrade().map_or(roll_workspace::Probe::Unknown, |c| c.import_probe(r))));
         // Sandboxes on roll's machines bill their project's namespace, else their owner's
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.

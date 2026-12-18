@@ -375,7 +375,11 @@ placed, taken off or its provisioning flipping; never a token or code; `GET
 /v1/workspace/projects/{project}/events`, tied to `workspace_list_members`, so whoever sees the
 project's members), and `workspace.change` (the same events across every project the caller
 reaches now, each naming its project; `GET /v1/workspace/feed`, tied to
-`workspace_list_projects`, filtered by `kinds` and `project`; docs/workspace.md, "The live feed"). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
+`workspace_list_projects`, filtered by `kinds` and `project`; docs/workspace.md, "The live feed").
+`workspace.change`'s cursors are the feed's own opaque ones (`a1:w1…`), passed through and never
+compared; one from before what the feed keeps starts again from its head with `truncated: true`.
+`resource.changed` (a part of a resource, a search cluster's connector) is wired when roll search's
+connectors land (#2970). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
 sent to it and its own `roll/function.finished`, `roll/function.failed` and `roll/function.canceled`, a background run
 that ended, failed or was cancelled; filter with `kinds`, as `roll/function.failed` or `roll/function.*`; `GET
 /v1/tasks/events?after=`, tasks' sequenced log that skips none (#1346), tied to

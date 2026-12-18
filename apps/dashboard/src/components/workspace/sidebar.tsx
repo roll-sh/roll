@@ -8,7 +8,7 @@ import { openAgentsWindow } from "@/lib/desktop";
 import { useInboxCount } from "@/lib/inbox-count";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
+import { liveFeed, loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { NOTHING, useNeedsYou, type Waiting } from "@/lib/home-waiting";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
@@ -290,6 +290,14 @@ function Projects({ pathname }: { pathname: string }) {
           )
         ) : null}
         {ws.status === "loading" && <ProjectRowsSkeleton />}
+        {ws.live === "paused" && (
+          <p className="px-2 text-[11px] text-subtle">
+            Live updates paused.{" "}
+            <button type="button" onClick={() => liveFeed.retry()} className="text-muted underline-offset-2 hover:text-fg hover:underline">
+              Retry
+            </button>
+          </p>
+        )}
         {projects.map((p) => {
           const base = `/dashboard/projects/${p.id}`;
           // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).

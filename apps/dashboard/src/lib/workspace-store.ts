@@ -55,6 +55,8 @@ export interface WorkspaceState {
   staged: Record<string, Staged[]>;
   /** Projects and resources (`kind:ref`) the live feed just brought: shown arriving (`.rise`). */
   fresh?: ReadonlySet<string>;
+  /** The live feed stopped for good (its credential refused, too many tabs): said, with a retry. */
+  live?: "paused";
 }
 
 // Staged additions live in this browser until Deploy makes them, so a reload keeps them.
@@ -252,30 +254,46 @@ const back = () => {
 
 // ── the live feed ──
 
-/** Past the last event applied: where a reconnect resumes. */
-let cursor: number | null = null;
+/** Past the last event applied: where a reconnect resumes (opaque, the server's own). */
+let cursor: string | null = null;
 let stopLive: (() => void) | null = null;
 let liveOpen = false;
 let queued: LiveEvent[] = [];
 let flushing: ReturnType<typeof setTimeout> | null = null;
+/** Flushes run one after another, in the order the events came. */
+let flushed: Promise<void> = Promise.resolve();
 let freshTimer: ReturnType<typeof setTimeout> | undefined;
 
 function follow() {
-  if (stopLive || state.status !== "ready") return;
-  stopLive = streamSse(() => `${ROLL_API}${LIVE_FEED}${cursor !== null ? `?after=${cursor}` : ""}`, {
+  if (stopLive || state.status !== "ready" || state.live === "paused") return;
+  stopLive = streamSse(() => `${ROLL_API}${LIVE_FEED}${cursor !== null ? `?after=${encodeURIComponent(cursor)}` : ""}`, {
     headers: operatorHeaders,
     onOpen: (open) => {
       liveOpen = open;
     },
+    // Signed out, a token revoked, or too many tabs: trying again won't help. The safety read
+    // keeps going; the person may retry.
+    stopOn: (status) => status === 401 || status === 403 || status === 429,
+    onStopped: () => {
+      stopLive = null;
+      set({ live: "paused" });
+    },
     onEvent: (e) => {
+      if (e.event === "reset") {
+        // A cursor the feed can't follow (from before what it keeps): read everything again, and
+        // go on from the head. A credential that stopped working ends the stream; the reconnect says why.
+        if (e.id) cursor = e.id;
+        queued = [];
+        void keepUp();
+        return;
+      }
       let ev: LiveEvent;
       try {
         ev = JSON.parse(e.data) as LiveEvent;
       } catch {
         return;
       }
-      if (cursor !== null && ev.seq <= cursor) return;
-      cursor = ev.seq;
+      cursor = ev.cursor;
       queued.push(ev);
       // A burst (a reconnect's catch-up, a bot making five things) is one update.
       flushing ??= setTimeout(() => void flushLive(), 16);
@@ -289,12 +307,19 @@ function unfollow() {
   liveOpen = false;
 }
 
-/** The queued events applied in place; what they name that this tab hasn't read is read first, so
- * a card never shows as missing between its placement and its product's answer. */
-export async function flushLive(): Promise<void> {
+/** The queued events applied in place, after every flush before them; what they name that this tab
+ * hasn't read is read first, so a card never shows as missing between its placement and its
+ * product's answer. */
+export function flushLive(): Promise<void> {
+  if (flushing) clearTimeout(flushing);
   flushing = null;
   const events = queued;
   queued = [];
+  flushed = flushed.then(() => applyEvents(events)).catch(() => {});
+  return flushed;
+}
+
+async function applyEvents(events: LiveEvent[]): Promise<void> {
   if (!events.length || state.status !== "ready") return;
   const first = applyLive(state.projects, events, (k) => state.inventory.has(k), (k) => touching.has(k));
   const [read, fetched] = await Promise.all([
@@ -305,7 +330,7 @@ export async function flushLive(): Promise<void> {
   const a = applyLive(state.projects, events, (k) => state.inventory.has(k), (k) => touching.has(k));
   let projects = a.projects;
   for (const p of fetched) {
-    if (!p) continue;
+    if (!p || a.gone.has(p.id)) continue;
     projects = projects.some((q) => q.id === p.id) ? projects.map((q) => (q.id === p.id ? p : q)) : [...projects, p];
     a.arrived.add(p.id);
   }
@@ -329,6 +354,23 @@ export async function flushLive(): Promise<void> {
   if (a.list) void keepUp();
   void loadSpend();
 }
+
+/** The live feed, outside React (a page's own following starts with its first `useWorkspace`);
+ * `retry` after it paused. */
+export const liveFeed = {
+  follow,
+  stop: unfollow,
+  retry() {
+    set({ live: undefined });
+    follow();
+    void keepUp();
+  },
+  /** For a test: its events as if they'd come on the stream. */
+  push(events: LiveEvent[]) {
+    queued.push(...events);
+    return flushLive();
+  },
+};
 let timer: ReturnType<typeof setInterval> | undefined;
 
 /** A kind whose list failed this time keeps what was read of it before (a blip isn't a deletion). */
@@ -481,9 +523,6 @@ export const workspace = {
     return unlinked;
   },
 };
-
-/** The live feed, outside React (a page's own following starts with its first `useWorkspace`). */
-export const liveFeed = { follow, stop: unfollow };
 
 /** The state now, outside React. */
 export const workspaceState = () => state;
