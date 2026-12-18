@@ -534,6 +534,47 @@ func TestSetAndDeleteWriteOneKeyAndDropTheCache(t *testing.T) {
 	}
 }
 
+// Read-your-writes across regions: the newest well-formed `X-Roll-Seq` an answer carried goes back
+// as `X-Roll-Min-Seq` on every later request; a malformed or smaller one never replaces it.
+func TestAWriteSeqIsSentBackOnLaterReads(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string
+	answers := []string{"1" + strings.Repeat("0", 20), "7", "5", ""}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		n := len(sent)
+		sent = append(sent, r.Header.Get("X-Roll-Min-Seq"))
+		mu.Unlock()
+		if n < len(answers) && answers[n] != "" {
+			w.Header().Set("X-Roll-Seq", answers[n])
+		}
+		if r.Method == http.MethodPut {
+			_, _ = w.Write([]byte(`{"change":null,"secret":{"key":"A","version":1},"warnings":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"values":{},"problems":[],"leases":[]}`))
+	}))
+	defer srv.Close()
+	c := &Client{API: srv.URL, Token: "rlt_x", Project: "prj_1"}
+	ctx := context.Background()
+	if _, err := c.Values(ctx, "production", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Set(ctx, "production", "", "A", "fake-value", SetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := c.Values(ctx, "production", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"", "", "7", "7"}; fmt.Sprint(sent) != fmt.Sprint(want) {
+		t.Fatalf("X-Roll-Min-Seq sent %q, want %q", sent, want)
+	}
+}
+
 // An answer's lists as rolld gives them, an export as text, and refusals as *Error with roll's
 // code and message (the status when the body isn't roll's).
 func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {

@@ -4272,3 +4272,85 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     }
     assert_eq!(state, "landed");
 }
+
+/// Mail as the inbox's fake mailbox sends it: (the person's owner id, subject, text, the
+/// one-click link).
+#[derive(Default)]
+struct Mailed(Mutex<Vec<(String, String, String, String)>>);
+
+#[async_trait::async_trait]
+impl code_control::mail::Mailbox for Mailed {
+    fn on(&self) -> bool {
+        true
+    }
+    async fn send(&self, owner_id: &str, subject: &str, text: &str, unsubscribe: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push((owner_id.into(), subject.into(), text.into(), unsubscribe.into()));
+        Ok(())
+    }
+}
+
+/// Email follows the inbox (GitHub's notification emails): what writes a person's row queues
+/// their mail, one per pull request or issue per window, to them alone and only while they read
+/// the repo; their setting chooses what (off, participating, all), and one click on a mail's link
+/// stops it.
+#[tokio::test]
+async fn email_follows_the_inbox_as_each_person_chooses() {
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(str::to_string);
+        c.mail_window_ms = 0;
+    }))
+    .await;
+    let mailed = Arc::new(Mailed::default());
+    w.a.code.set_mailbox(mailed.clone());
+    let take = || std::mem::take(&mut *mailed.0.lock().unwrap());
+    let change = w.change("acme/web").await;
+    let say = |body: &'static str| {
+        let (w, change) = (&w, change.clone());
+        async move {
+            let (s, v) = w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": body }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{v}");
+        }
+    };
+
+    // Two mentions in a window: one mail, to bo alone (ana is never told of her own words).
+    say("@bo can you look?").await;
+    say("@bo and this too").await;
+    assert_eq!(w.a.code.send_mail().await.unwrap(), 1);
+    let sent = take();
+    let (to, subject, text, link) = &sent[0];
+    assert_eq!(to, &w.ids["bo"]);
+    assert!(subject.starts_with("[acme/web] c (#"), "{subject}");
+    assert!(text.starts_with("Ana mentioned you in pull request #") && text.contains("(1 more since)") && text.contains("> @bo can you look?"), "{text}");
+    assert!(text.contains(link.as_str()) && link.contains("/v1/code/email/unsubscribe?t="), "{text}");
+    assert_eq!(w.a.code.send_mail().await.unwrap(), 0, "sent once");
+
+    // The setting: a person's own (participating until they choose), off sends nothing.
+    let (s, v) = w.as_person("bo", "GET", "/v1/code/me/email", None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({ "level": "participating", "available": true })));
+    assert_eq!(w.as_person("bo", "PUT", "/v1/code/me/email", Some(json!({ "level": "loud" }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, v) = w.a.req("PUT", "/v1/code/me/email", Some(json!({ "level": "off" })), A).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_a_person")), "{v}");
+    w.as_person("bo", "PUT", "/v1/code/me/email", Some(json!({ "level": "off" }))).await;
+    say("@bo still there?").await;
+    assert_eq!(w.a.code.send_mail().await.unwrap(), 0);
+
+    // One click on a mail's link turns it off; a link roll didn't sign does nothing.
+    w.as_person("bo", "PUT", "/v1/code/me/email", Some(json!({ "level": "all" }))).await;
+    say("@bo one more").await;
+    w.a.code.send_mail().await.unwrap();
+    let (_, _, _, link) = take().pop().unwrap();
+    let path = &link[link.find("/v1/").unwrap()..];
+    let (s, page) = w.a.raw("GET", path, None, None).await;
+    assert!(s == StatusCode::OK && String::from_utf8_lossy(&page).contains("Unsubscribe"));
+    assert_eq!(w.a.raw("POST", &format!("{path}0"), None, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/me/email", None).await.1["level"], "all");
+    assert_eq!(w.a.raw("POST", path, None, None).await.0, StatusCode::OK);
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/me/email", None).await.1["level"], "off");
+
+    // Someone who no longer reads the repo gets nothing of it.
+    w.as_person("bo", "PUT", "/v1/code/me/email", Some(json!({ "level": "participating" }))).await;
+    say("@bo last one").await;
+    w.reach.by_user.lock().unwrap().remove("usr_bo");
+    assert_eq!(w.a.code.send_mail().await.unwrap(), 0);
+    assert!(take().is_empty());
+}
