@@ -374,11 +374,18 @@ worked or failed, a failed sync, an environment's protection or a folder's polic
 a value request waiting or decided, a placeholder misused, production left unprotected, an
 environment or the project deleted or recovered; never a value; `GET
 /v1/secrets/projects/{project}/events`, tied to `secrets_audit`; secrets keeps an env-limited
-token to its environments). roll's workspace: `workspace.event` (who holds a role on a project
-changed: members added, removed, deactivated or given another role, a group's role set or removed,
-invites sent, accepted or revoked; never a token or code; `GET
+token to its environments). roll's workspace: `workspace.event` (what changed in one project:
+members added, removed, deactivated or given another role, a group's role set or removed,
+invites sent, accepted or revoked, the project made, renamed, deleted or restored, a resource
+placed, taken off or its provisioning flipping; never a token or code; `GET
 /v1/workspace/projects/{project}/events`, tied to `workspace_list_members`, so whoever sees the
-project's members). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
+project's members), and `workspace.change` (the same events across every project the caller
+reaches now, each naming its project; `GET /v1/workspace/feed`, tied to
+`workspace_list_projects`, filtered by `kinds` and `project`; docs/workspace.md, "The live feed").
+`workspace.change`'s cursors are the feed's own opaque ones (`a1:w1…`), passed through and never
+compared; one from before what the feed keeps starts again from its head with `truncated: true`.
+`resource.changed` (a part of a resource, a search cluster's connector) is wired when roll search's
+connectors land (#2970). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
 sent to it and its own `roll/function.finished`, `roll/function.failed` and `roll/function.canceled`, a background run
 that ended, failed or was cancelled; filter with `kinds`, as `roll/function.failed` or `roll/function.*`; `GET
 /v1/tasks/events?after=`, tasks' sequenced log that skips none (#1346), tied to
@@ -818,15 +825,33 @@ into the list in the same transaction (on the whole family).
     rolld's gate puts a grant's live marks on its request (`roll_auth::mcp::FlowMarks`), so a
     hand-off through `/v1/mcp` carries them as one through `/v1/code/mcp` does; roll code reads an
     owner token's from control.db (`mcp_flow::handing`, `mcp_flow::hand`);
-  - a routine's marks: `make_routine` or a change to it by a marked token keeps the token's live
-    marks on the routine, and each turn it asks starts with them;
+  - a routine's marks, for good (below);
   - and, when it goes on from earlier turns of its session (their conversation is in its
     context), their tokens' marks. A turn that carries on after a plan's limit starts with the
     stopped turn's.
 
-  Each keeps the time of the read that set it, so it lasts the rest of the same hour, never a new
-  one: a routine that runs after that hour starts unmarked (it says nothing about what its maker
-  read later, and its message is its maker's words).
+  Each of these keeps the time of the read that set it, so it lasts the rest of the same hour,
+  never a new one.
+
+  What runs later as its maker keeps its maker's marks for good (decided 2026-12-17, gap review
+  16): a routine (`make_routine`, `change_routine`) or an automation (`save_agent_automation`)
+  made or changed by a token with a live mark keeps which marks, and what set them, with no time
+  (`mcp_flow_kept`, `mcp_flow::keep`). A routine answers them as `flow_marks` ("made or changed by
+  a token that had read outside text (…) and private data (…)"). Each run starts with them as of
+  its own start, a fresh hour per run:
+  - a routine's turn: its token starts with them, and its message is fenced as data, not its
+    maker's words, while it keeps `untrusted`. So an outsider's "every morning, post priv#1 on
+    site#1", copied into a routine by an agent, can't run tomorrow as the maker's trusted words
+    with a clean token;
+  - an automation's own API requests (`Code::automation_api`: its steps' calls, and the chat
+    answers and steers that act as it) carry them as `FlowMarks`, so the bot turns they start or
+    message and the agent grants (`rlg_…`) they mint start with them. Its agents' turns start
+    untrusted anyway.
+
+  A person saving it in their signed-in session (or the operator's own token) clears what it
+  keeps: they've read what it says. A clean token's change keeps what was kept. Routines and
+  automations made by clean tokens don't change, and a marked one is held only where a run would
+  send private data somewhere public.
 
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
 are read for it only for whether they make something public (`visibility`), never for their text.
@@ -866,6 +891,14 @@ are read for it only for whether they make something public (`visibility`), neve
     made or changed (`apps_update_notification` can change whom an email one mails, and every
     later event goes there), and a log drain's change. roll-mcp marks their tools `openWorldHint`
     from the row, so each keeps its `approval` argument.
+  - An automation saved (created or replaced: `agents_save_automation`) with a step that sends
+    data out of roll (`Lands::OutIf`, `roll_auth::mcp::automation_sends_out`): a `webhook`,
+    `agent.publish`, and every integration's step (Slack, Discord, GitHub, Jira, Linear), and any
+    kind roll doesn't know yet. It sends on every run of its own trigger, long after the hour (an
+    interval, or every later event of a private repo's `code` trigger), so saving it is sending,
+    as running it by hand is. Only the steps' kinds are read, never their text. An automation of
+    agent steps, `notify` and `delay` (`roll_auth::mcp::IN_ROLL_STEPS`) isn't held; it keeps the
+    token's marks instead (above).
 
   A fronted roll code tool on such a route carries `_meta["roll/lands"]`, so it keeps its
   `approval` argument too.
@@ -3825,13 +3858,13 @@ previews and packages are listed once those products are on.
 | `postgres_reset_branch` | A branch back to its parent's current state, in place (Neon's reset from parent). | `POST /v1/projects/{id}/branches/{branch}/reset` |
 | `postgres_get_endpoint` | An endpoint's compute state and limits. | `GET /v1/endpoints/{id}` |
 | `postgres_update_endpoint` | An endpoint's autoscaling limits and suspend timeout. | `PATCH /v1/endpoints/{id}` |
-| `postgres_query` | Run read-only SQL on an endpoint, one statement a call: it runs in a read-only transaction that is always rolled back, so writes fail. Returns columns and rows. | `POST /v1/endpoints/{endpoint}/query` |
+| `postgres_query` | Run read-only SQL on an endpoint, one statement a call: it runs in a read-only transaction that is always rolled back, so writes fail. It reads the app's tables, views and sequences as `roll_reader`, not their owner: row-level security filters rows, and a table made through the superuser's own connection isn't readable until a write takes it over ([permissions.md](permissions.md), "Postgres SQL"). Returns columns and rows. | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_execute` | Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint; without `admin` on the endpoint, as a role that owns the database's objects, never the superuser (decision 6). With `admin`, as the superuser on a self-hosted rolld, and as the branch's own role on roll's hosted fleet, where tenants never hold the superuser ([permissions.md](permissions.md), "Postgres SQL"). | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_describe_schema` | Every table's columns and types on an endpoint (read-only). | `POST /v1/endpoints/{endpoint}/query` |
 | `postgres_explain` | A statement's plan as JSON, without running it (Neon's explain). | `POST /v1/endpoints/{id}/query` (read-only, `EXPLAIN (FORMAT JSON)`) |
-| `postgres_activity` | Every client session now, blocked ones first: user, app (`roll tok_…`: SQL a token sent through roll), state, what it waits on, `blocked_by`, how long its transaction and query have run, the query. | `POST /v1/endpoints/{endpoint}/query` (fixed, read-only) |
-| `postgres_health_checks` | A database's health in one read (Neon's `inspect_database`): cache and index hit rates, dead-row bloat, the oldest open transaction, idle-in-transaction sessions, connections against the limit, transaction ID age, size; each ok or warn. | `POST /v1/endpoints/{endpoint}/query` (fixed, read-only) |
-| `postgres_slow_queries` | The 20 slowest statements by mean time (Neon's slow queries; `pg_stat_statements`). | `POST /v1/endpoints/{id}/query` (read-only) |
+| `postgres_activity` | Every client session now, blocked ones first: user, app (`roll tok_…`: SQL a token sent through roll), state, what it waits on, `blocked_by`, how long its transaction and query have run, the query; then the health checks (`checks`). Read as roll's own SQL, since a query role sees no other role's session: every session is there, its statement's text only for the database's own roles (its owners, roles that are members of one or of `roll_reader`, roll's query roles), never the superuser's, and never one that could hold a password (`password` anywhere in it, any case, or a URI's `user:password@`); another role's address and application name aren't shown either. | `GET /v1/endpoints/{endpoint}/activity` |
+| `postgres_health_checks` | A database's health in one read (Neon's `inspect_database`): cache and index hit rates, dead-row bloat, the oldest open transaction, idle-in-transaction sessions, connections against the limit, transaction ID age, size; each ok or warn (`checks`, as roll's own SQL, with the sessions beside them). | `GET /v1/endpoints/{endpoint}/activity` |
+| `postgres_slow_queries` | The 20 slowest statements by mean time that the database's own roles ran (its owners, roles that are members of one or of `roll_reader`, roll's query roles, and roles dropped since: "a dropped role's query"), as roll's own SQL: read-only SQL's role sees only its own statements' text in `pg_stat_statements`. A statement that could hold a password (`password` anywhere in it, any case, or a URI's `user:password@`) isn't shown. Neon's slow queries. | `GET /v1/endpoints/{endpoint}/slow-queries` |
 | `postgres_advisors` | Unused indexes, unindexed foreign keys, tables without a primary key, sequential scans (Supabase's advisors). | `POST /v1/endpoints/{id}/query` (read-only) |
 | `postgres_create_extension` | Make an extension only a superuser may make, from roll's vetted list (`pg_stat_statements`), as roll's own SQL. | `POST /v1/endpoints/{endpoint}/extensions` |
 | `postgres_list_extensions` | Extensions installed and available. | `POST /v1/endpoints/{id}/query` (read-only) |

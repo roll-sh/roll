@@ -140,6 +140,10 @@ group_roles(project_id, group_id, role, environments, added_by, added_at, PRIMAR
 deleted_group_roles(...the same columns..., PRIMARY KEY (project_id, group_id))
 group_fanout(event_id, user_id, PRIMARY KEY (event_id, user_id))  -- who a group event may have cut off
 shortcuts(user_id, kind, ref, added_at, PRIMARY KEY (user_id, kind, ref))  -- kind: project or a resource kind
+project_event_heads(project_id PRIMARY KEY, seq)  -- each project's head; '*' the live feed's, '*floor' what's pruned
+project_events(project_id, seq, at, kind, subject, data, gseq, PRIMARY KEY (project_id, seq))  -- gseq: the sequencer's, NULL until stamped
+feed_state(name PRIMARY KEY, value)  -- the cursors' key
+provisioning(kind, ref, state, error, at, PRIMARY KEY (kind, ref))  -- only while not ready
 ```
 
 Projects from before owners become the operator's: a one-time migration moves the old tables
@@ -195,6 +199,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `DELETE /v1/workspace/projects/{id}/resources/{kind}/{ref}` | | 204 |
 | `GET /v1/workspace/projects/{id}/members` | | `Member[]` (emails only for its admins) |
 | `GET /v1/workspace/projects/{id}/events?after=&limit=&kinds=&latest=1` | | `{events: [{seq, at, kind, data}], next}` ([Events](#events)) |
+| `GET /v1/workspace/feed?after=&limit=&latest=1` | | `{events: [{cursor, project, at, kind, data}], next}` (opaque cursors; 410 `{code: "resync", next}`); with `Accept: text/event-stream`, the same events as they're stamped ([The live feed](#the-live-feed)) |
 | `PATCH /v1/workspace/projects/{id}/members/{user}` | `{role?, environments?}` | `Member` |
 | `DELETE /v1/workspace/projects/{id}/members/{user}` | | 204 |
 | `DELETE /v1/workspace/projects/{id}/members/me` | | 204: leave |
@@ -338,8 +343,8 @@ its phase 2 policy (below).
 
 ### Events
 
-`GET …/projects/{id}/events?after=<seq>&limit=&kinds=` is what changed in who holds a role on a
-project, in order after a cursor: a follower asks with its last `next` instead of polling the
+`GET …/projects/{id}/events?after=<seq>&limit=&kinds=` is what changed in a project (who holds a
+role on it, the project itself, what's on its canvas), in order after a cursor: a follower asks with its last `next` instead of polling the
 members list. It's what roll MCP's `workspace.event` reads (mapped by roll MCP's feed table), as
 `secrets.event` reads roll secrets' feed (docs/secrets.md, "Events"). It answers
 `{events: [{seq, at, kind, data}], next}`. `limit` is 1–500 (default 100). `kinds` is
@@ -367,7 +372,7 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | Kind | When | `data` |
 | --- | --- | --- |
 | `member.added` | the project's maker (`via: "created"`), or an invite accepted (`via: "invite"`, right after its `invite.accepted`) | `user`, `handle`, `role`, `environments`, `via`, `invite` and `invited_by` (an invite's) |
-| `member.removed` | someone was removed (`reason: "removed"`), left (`left`), or their account was deleted (`offboarded`: one in each project they were a member of) | `user`, `handle`, `role`, `environments`, `reason` |
+| `member.removed` | someone was removed (`reason: "removed"`), left (`left`), their account was deleted (`offboarded`: one in each project they were a member of), or the project moved out of their org and they hold no role of their own on it (`org_transfer`; `role` null) | `user`, `handle`, `role`, `environments`, `reason` |
 | `member.role_changed` | a member's role or environments changed (a change to the same role is none) | `user`, `handle`, `from` and `to` (`{role, environments}`) |
 | `member.deactivated` | a person's account can't sign in any more (an admin or SCIM disabled it; roll accounts' offboarding outbox): one in each project they reach, directly or through a group. They stay members (counting for nothing) until it's enabled again; a deleted account is `member.removed` | `user`, `handle` (their id: the account can't be looked up), `role` (their highest there) |
 | `group.role_set` | a group was given a role on the project (`from: null`), or its role changed | `group`, `name`, `from`, `to` |
@@ -375,9 +380,136 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | `invite.sent` | an invite was made | `invite`, `email` (admins only), `role`, `environments`, `expires_at` |
 | `invite.accepted` | an invite was accepted | `invite`, `user`, `handle`, `role`, `environments` |
 | `invite.revoked` | an invite stopped working unused: `reason` is `revoked`, `replaced` (a new invite to the same address), `declined` (with `user`, `handle`), `inviter_role` (its inviter's role no longer gives it), `inviter_offboarded` or `leaked` | `invite`, `role`, `environments`, `reason` |
+| `project.created` | the project was made (the first event of every project) | `name`, `owner` |
+| `project.updated` | its name, description or icon changed, or it moved into or out of an org | `name`, `description` (each `null` when unchanged), `icon` (whether it changed: never the picture); a move: `owner` |
+| `project.deleted` | it was deleted (kept to be restored) | `name` |
+| `project.restored` | it came back | `name` |
+| `resource.placed` | a resource was put on its canvas (a person, a bot through the API, a create placed with `X-Roll-Project`), moved on it, or moved here from another project | `kind`, `ref`, `x`, `y`, `added_at`, `moved` (from another project, never which), `provisioning` ([Provisioning](#provisioning), or `null`) |
+| `resource.removed` | a resource was taken off: `reason` is `removed`, `moved` (to another project, never which), or `deleted` (its product deleted it, `Workspace::forget_resource`) | `kind`, `ref`, `reason` |
+| `resource.state` | a resource's provisioning flipped ([Provisioning](#provisioning)) | `kind`, `ref`, `state` (`creating`, `ready`, `failed`), `error` |
+| `resource.changed` | a part of a resource changed state in its product ([Parts of a resource](#parts-of-a-resource)); wired when roll search's connectors land (#2970) | `kind`, `ref`, `part`, `id`, `state`, and the part's own fields (`count`, `reason`) |
+
+The members page's history reads only `member.*`, `group.*` and `invite.*`.
 
 A group's members coming and going changes what its people hold here too, but those are the
 group's records (roll's audit log), not the project's: they aren't events here.
+
+### The live feed
+
+`GET /v1/workspace/feed` is every project's events in one sequence, for whoever follows all the
+projects they reach at once: the dashboard (sidebar, Home, the canvas, a bot's receipts) and roll
+MCP's `workspace.change`. "Everything is realtime": what a bot or a teammate makes shows up as it's
+written, never at the next poll. Code: `crates/roll-workspace/src/feed.rs`.
+
+- **The sequencer.** A write records its events with the project's own `seq` only, under that
+  project's head row; nothing it holds spans projects. One node at a time, the holder of the lease
+  `singleton:workspace:feed` (a node on its own holds it), stamps committed rows with the next
+  `gseq` (`Workspace::sequence`): a batch of up to 1,000 rows per write, claimed so a second
+  sequencer waits, a project's rows in `seq` order. A write's commit wakes it
+  (`roll_workspace_seq`: Postgres `NOTIFY`, reaching every node; SQLite in process), with a 2 s
+  backstop. Only it gives `gseq` out, so stamped rows appear in `gseq` order with no gap a follower
+  could pass. Readers read only stamped rows: an event reaches the feed a pass after its commit
+  (milliseconds; up to 2 s if a wake is lost, longer only while no node holds the lease).
+- **One reader per node.** The sequencer's commit wakes every node's reader
+  (`roll_workspace_feed`); it reads the newly stamped rows once and hands them to that node's
+  streams in memory. A stream reads the table itself only to catch up (its cursor from before, or
+  when it fell behind the reader), and then only the projects its caller reaches
+  (`project_id IN (…)`, on the index `(project_id, gseq)`), never every tenant's rows. The
+  notification carries no project ids: the reader reads only what's past its own mark, which is
+  exactly what's new.
+- **Who sees what, now.** A stream holds the set of projects its caller reaches (a member, through
+  a group, or through an org: as `GET …/projects/{id}`) and their grant reads (`R`,
+  `Actor::allowed`). Before it hands anything over, and every 15 s, it asks again whether its
+  session or token still works (roll accounts' `session_live`, roll-access's `try_grant` and
+  `try_within`) and reads the grant again (`try_session`, elevations included); an admin's session
+  (which reads as the operator) is asked whether they're still one. One that doesn't work any more,
+  or no longer reads as it did, gets `event: reset` with `{code: "credential"}` and the stream ends;
+  the reconnect is decided again. What the grant allows of a project is asked of every event it
+  would hand over, so a token narrowed or an elevation over stops at once. The project set is read again for every event that can change it for this caller (a
+  project made in their namespace or one of their orgs, their own `member.*` or `invite.accepted`,
+  a role given to one of their groups, a transfer, a loss), and in full every minute (an org's base
+  role or a group's members change with no project event). Someone taken out of a project gets the
+  `member.removed` (or `member.deactivated`, or an org transfer's `member.removed` with
+  `reason: "org_transfer"`) about themselves and nothing of the project after it; its members,
+  groups' and org's people get its `project.deleted`. A token must still read a project to hear of
+  its deletion; a person always hears of their own removal (a session's rules, and a person's
+  token's, were the memberships it took away). A deleted org project's `project.deleted` reaches only
+  the org's people who reached it (an admin or owner, or a member while the base project role isn't
+  `none`). An invite's `email` only for whoever manages the
+  project. A move between projects names neither project to the other.
+- **Cursors are opaque.** `next` and each event's `cursor` (`w1…`) are a keyed permutation of
+  `gseq` (four Feistel rounds of HMAC-SHA256 under a key kept in `feed_state`), so they say nothing
+  of how many events the platform has. `?after=`, `?limit=` (1–500) and `?latest=1` are the
+  project feed's; a page answers `{events: [{cursor, project, at, kind, data}], next}`.
+- **What's kept.** Events of the high-volume kinds (`resource.*`, `project.updated`) older than 30
+  days are deleted by the lease's holder every 10 minutes; who holds a role (`member.*`,
+  `group.*`, `invite.*`) and the projects' making, deletion and restoring stay (the members page's
+  history reads them). The highest pruned `gseq` is the floor. A cursor below the floor, ahead of
+  the head (a database restored), or one this feed never made is answered 410
+  `{code: "resync", next}` (a page) or `event: reset` with `{code: "resync"}` and the head as its
+  `id` (a stream, which goes on from the head): the dashboard reads everything again, roll MCP
+  starts from `next` and says the gap (`truncated`).
+- **A stream.** With `Accept: text/event-stream` the route answers SSE: each event as `data:` with
+  its cursor as `id:`, `Cache-Control: private, no-cache`. It starts at `Last-Event-ID` (or
+  `?after=`), and without either at the head (`?latest=1` is a 400 here). One session or token
+  holds at most 8 streams on a node (429 `limit`; counted per credential, so a leaked token never
+  holds its person's own tabs out; a cluster allows that many per node).
+- The route is any grant's in the catalogue (`R`, `AnyGrant`): the workspace filters each event.
+
+The dashboard (`lib/workspace-store.ts`, `lib/workspace-live.ts`; `lib/workspace-cards.ts` for a
+receipt's link, with nothing else imported) reads the feed's head before it reads the projects,
+follows the stream from there and applies each event in place, one batch after another in the order
+they came: a card placed, moved, taken off or flipping state; a project made, renamed, restored or
+deleted. A resource it has no view of yet has its product's list read first, so a card never shows
+as missing between its placement and its product's answer. It arrives with `.rise`. A `reset` reads
+everything again. A stream refused (401, 403, 429) isn't tried again: the sidebar says "Live
+updates paused" with Retry. A full read stays the safety net: every 5 minutes while the stream is
+open, every minute while it isn't, never while the tab is hidden (a tab hidden a minute lets its
+stream go, and resumes from its cursor when it's back). A canvas opens a card from
+`?card=<kind>:<ref>`, which is where a bot's receipt for something it made links.
+
+### Provisioning
+
+A resource a person or a bot makes is on its canvas at once; while its product is still making it,
+its card says `creating`, then `ready` (the card shows what its product says), or `failed` with
+why. `Workspace::provisioning(kind, ref, state, error)` keeps it (the `provisioning` table, keyed
+by the resource whatever canvases it's on; `ready` deletes the row) and writes a `resource.state`
+event in every project whose canvas it's on, in one write; telling the same state again writes
+nothing. A placement made while it's being made carries it (`resource.placed`'s `provisioning`,
+and `Resource.provisioning` in every project read). Each product tells it where it already knows:
+
+| Kind | Creating | Ready | Failed |
+| --- | --- | --- | --- |
+| `repo` (an import from GitHub or another host) | the repo is made with an import (`Code::on_provisioning`, rolld hands it on) | the import's `done` | the import's `error`, its words |
+| `service` (roll apps) | its first production deploy starts with nothing live | a deployment goes live in production | that first deploy failed or was canceled with nothing live (roll's words, never the build's output) |
+| `postgres`, `redis`, `nosql`, `search`, `stream`, `bucket`, `queue`, `tasks`, `mcp_upstream` | — | made in the create's own request: placed means ready | the create's own error |
+
+roll apps says `ready` from the one place production's active deployment changes, right after
+`Store::switch_active` succeeds. A tell that's lost (a crash after the product's commit, before the
+tell) is the sweep's: the lease's holder asks the product about every resource `creating` for more
+than 10 minutes (`Workspace::probe`, each product's answer: roll code's `import_probe`, roll apps'
+`provisioning_probe`, where a canceled first deploy is a failure), clears the ones that are ready or
+gone (a `resource.state` event, so the card moves), says the ones that failed, and asks again 10
+minutes later about the rest (`asked`; when it started, `at`, stays). The dashboard lets a product's own word win over a
+`creating`: a card its product says is running (or failed) shows that.
+
+### Parts of a resource
+
+Some resources have parts that move on their own after they're made: a search cluster's
+connectors (`copying` with a `count`, `syncing`, `synced`, `lagging`, `paused`, `failed` with a
+`reason`, `pending`). `Workspace::resource_changed(kind, ref, data)` writes a `resource.changed`
+event in every project whose canvas the resource is on (nothing on no canvas) and keeps nothing:
+the product's own status is the truth (a search cluster's `status.connectors` on its GET), and a
+follower reads the product again on the event, as the dashboard does (it reads the kind's list).
+Nothing calls it yet: roll search's connectors (#2970, `Control::connector_events()`) wire it when
+they land, from that in-process broadcast. The broadcast only triggers a durable event, and one it
+drops under lag is caught by the follower's next read of the product (the dashboard's safety read),
+never by the feed depending on it.
+
+Postgres is through its public interface only: a project is made in its create, and an endpoint
+that sleeps and wakes is the card's state (`Running`, `Scaled to zero`), not its making. A
+product's tell is written after its own commit (another database), so a crash in between loses
+it: the dashboard's safety read and the product's own state on the card still say the truth.
 
 ## Shapes
 
@@ -389,7 +521,7 @@ type Icon = { color?: Color } & (
   | { kind: "image"; url: string } // data:image/png|jpeg|webp;base64,…, at most 200 KiB; never SVG
 );
 type Color = "slate" | "violet" | "purple" | "pink" | "rose" | "teal" | "cyan" | "green";
-type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: number };
+type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: number; provisioning?: { state: "creating" | "failed"; error?: string; at: number } };
 type Shortcut = { kind: "project" | Kind; ref: string; project: string; org: { id: string; name: string; display_name: string }; added_at: number };
 ```
 

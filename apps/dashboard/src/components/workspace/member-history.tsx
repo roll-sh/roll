@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { workspaceApi, type Member, type WorkspaceEvent } from "@/lib/workspace-api";
+import { MEMBER_EVENT_FAMILIES, workspaceApi, type Member, type WorkspaceEvent } from "@/lib/workspace-api";
 import { before, eventLine, HISTORY_PAGE, namesOf } from "@/lib/workspace-history";
 import { agoMs } from "@/lib/time";
 import { LoadFailed } from "../loading";
@@ -28,7 +28,7 @@ export function MemberHistory({ project, members, changed }: { project: string; 
       try {
         // The first page ends at the head: `latest` answers its cursor and no events.
         const end = from ?? (await workspaceApi.events(project, { latest: true })).next + 1;
-        const page = end > 1 ? (await workspaceApi.events(project, { after: before(end), limit: HISTORY_PAGE })).events.filter((e) => e.seq < end).reverse() : [];
+        const page = end > 1 ? (await workspaceApi.events(project, { after: before(end), limit: HISTORY_PAGE, kinds: MEMBER_EVENT_FAMILIES })).events.filter((e) => e.seq < end).reverse() : [];
         if (n !== reads.current) return;
         setEvents((had) => (from === null ? page : [...(had ?? []), ...page]));
         setMore((page.at(-1)?.seq ?? 1) > 1);

@@ -518,6 +518,7 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
         dockerfile: p.dockerfile.clone(),
         build: p.build.clone(),
         build_in_tree: p.build_in_tree,
+        build_for_project: p.build_for_project,
         run: p.run.clone(),
         port: p.port,
         worker: p.worker,

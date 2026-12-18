@@ -2593,6 +2593,12 @@ async fn read_route_as(ctx: &Arc<Ctx>, route: &str, what: &str, args: Value, una
         if let Some(s) = retry_after {
             data["retry_after"] = json!(s);
         }
+        // A feed that can't follow the cursor says where to start again (410 `resync`).
+        if status == StatusCode::GONE
+            && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
+        {
+            data["next"] = body["next"].clone();
+        }
         return Err((format!("{status}: {}", String::from_utf8_lossy(&bytes).trim()), data));
     }
     serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))

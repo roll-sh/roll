@@ -1110,9 +1110,17 @@ impl Workspace {
     /// A product deleted `kind ref`: its home and its places on every canvas go, so nothing made
     /// later under the same ref inherits them.
     pub fn forget_resource(&self, kind: Kind, r#ref: &str) -> Result<()> {
+        let now = self.db.now_ms()?;
         self.db.write(|c| {
             c.execute("DELETE FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref])?;
+            // Each canvas it was on hears it went (the live feed, docs/workspace.md).
+            let projects: Vec<String> = c.query("SELECT DISTINCT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [kind.as_str(), r#ref], |r| r.get(0))?;
             c.execute("DELETE FROM resources WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref])?;
+            c.execute("DELETE FROM provisioning WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref])?;
+            for p in projects {
+                let data = json!({ "kind": kind.as_str(), "ref": r#ref, "reason": "deleted" });
+                crate::events::emit(c, &p, now, Event::ResourceRemoved, &format!("{}:{ref}", kind.as_str()), "roll", data)?;
+            }
             Ok(())
         })
     }
