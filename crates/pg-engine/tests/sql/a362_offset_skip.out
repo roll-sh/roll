@@ -101,6 +101,67 @@ Limit (actual rows=0.00 loops=1)
   ->  Seq Scan on a362_os (actual rows=3000.00 loops=1)
 -- EXPLAIN
 
+> SELECT * FROM a362_os ORDER BY id DESC OFFSET 2996
+id:int4 | k:int4 | t:text
+4 | 4 | v4
+3 | 3 | v3
+2 | 2 | v2
+1 | 1 | v1
+-- SELECT 4
+
+> SELECT k, id FROM a362_os ORDER BY k, id LIMIT 3 OFFSET 2000
+k:int4 | id:int4
+26 | 2026
+26 | 2066
+26 | 2106
+-- SELECT 3
+
+> SELECT t FROM a362_os ORDER BY id OFFSET 2997
+t:text
+v2998
+v2999
+v3000
+-- SELECT 3
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a362_os ORDER BY id DESC OFFSET 2996
+QUERY PLAN:text
+Limit (actual rows=4.00 loops=1)
+  ->  Sort (actual rows=3000.00 loops=1)
+        Sort Key: id DESC
+        Sort Method: quicksort  Memory: 190kB
+        ->  Seq Scan on a362_os (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT * FROM a362_os ORDER BY id DESC OFFSET 2996
+id:int4 | k:int4 | t:text
+4 | 4 | v4
+3 | 3 | v3
+2 | 2 | v2
+1 | 1 | v1
+-- SELECT 4
+
+> SELECT k, id FROM a362_os ORDER BY k, id LIMIT 3 OFFSET 2000
+k:int4 | id:int4
+26 | 2026
+26 | 2066
+26 | 2106
+-- SELECT 3
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, id FROM a362_os ORDER BY k, id OFFSET 2990
+QUERY PLAN:text
+Limit (actual rows=10.00 loops=1)
+  ->  Sort (actual rows=3000.00 loops=1)
+        Sort Key: k, id
+        Sort Method: external merge  Disk: 72kB
+        ->  Seq Scan on a362_os (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> RESET work_mem
+-- RESET
+
 > BEGIN
 -- BEGIN
 
