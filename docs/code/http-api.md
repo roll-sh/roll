@@ -3031,10 +3031,15 @@ DELETE /v1/code/owners/{owner}/github/{installation_id} → 204   the binding go
 GET    /v1/code/github/me?owner= → {connected: false, enabled: boolean}
                                  | {connected: true, enabled: true, login, id, avatar_url: string | null,
                                     expires_at: number | null /* unix s: the refresh token's expiry (it lapses unless used); null: never */}
-POST   /v1/code/github/me/authorize {owner, return_to} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
+POST   /v1/code/github/me/authorize {owner, return_to, request?} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
+                                 `request`: a bot's `github` card the trip answers (docs/code/bots.md §4.6): an open one for `owner`'s own person
+                                 (404 otherwise), only from that person's own signed-in session (403 `not_your_signin` for the admin, the
+                                 operator or any token). Coming back with roll's state verified (a token kept, or an install through the
+                                 setup URL) answers it as them and queues the bot's next turn in one write; a way back without the state
+                                 answers nothing.
                                  also sets the cookie roll_github_oauth (HttpOnly, SameSite=Lax, Secure on https, Path=/v1/code/github, 10 min);
                                  send it with credentials. 400 a return_to that isn't a dashboard path (/…, not //… or /\…)
-POST   /v1/code/github/me/install {owner, return_to} → {url}   /* GitHub's install page ({web}/apps/{slug}/installations/new?state=…): install the
+POST   /v1/code/github/me/install {owner, return_to, request?} → {url}   /* GitHub's install page ({web}/apps/{slug}/installations/new?state=…): install the
                                  App, or change what an installation reaches; back through the setup URL to return_to */
                                  the same cookie and trip as authorize; needs only the App (404 without it), not its client id and secret. Same callers.
 GET    /v1/code/github/callback?code=&state=   no caller: GitHub's redirect. The state is single-use, lives 10 minutes and must come with the

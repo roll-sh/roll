@@ -2607,6 +2607,7 @@ export function createCodeApi(
      * Where to send the browser to install the App, or change what an installation reaches (the
      * same cookie as `githubAuthorize`). GitHub's setup redirect comes back to `returnTo` with
      * `github=installed`, or `github=requested` when an organisation's owners must approve it.
+     * `request`: a bot's card the trip answers (docs/code/bots.md §4.6), as for `githubAuthorize`.
      */
     githubInstall: (owner: string, returnTo: string) => call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo }),
     githubDisconnect: async (owner: string): Promise<void> => {

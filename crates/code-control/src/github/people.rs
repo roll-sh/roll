@@ -327,9 +327,25 @@ fn redirect_uri(code: &Code) -> String {
 
 /// A trip to GitHub for the owner the body names: a single-use state bound to the owner, the
 /// dashboard path to go back to, and the browser (whose cookie value is the second half).
-fn begin(code: &Code, caller: &Caller, body: &Value) -> Result<(String, String)> {
+/// The trip's state and the browser's half. `request`: a bot's card the trip answers (§4.6 of
+/// docs/code/bots.md), open and for this owner's own person, checked here; and only from that
+/// person's own signed-in session (never the admin's or the operator's, nor any token): whoever
+/// finishes the trip is whose GitHub the bot then uses.
+fn begin(code: &Code, caller: &Caller, via: crate::api::Via, body: &Value) -> Result<(String, String)> {
     let o = managed(code, caller, body.get("owner").and_then(Value::as_str))?;
     let return_to = return_path(body.get("return_to"))?;
+    let request = match body.get("request") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => {
+            let theirs = matches!(caller, Caller::Owner { id, bot: None, .. } if *id == o.id) && Code::in_person(caller, via);
+            if !theirs {
+                return Err(Error::Coded(403, "not_your_signin", format!("Only @{} answers a bot's GitHub card, in their own signed-in session: it's their GitHub sign-in.", o.name)));
+            }
+            Some(crate::bots::github::trip_request(code, &o.id, id)?)
+        }
+        Some(_) => return Err(Error::Invalid("request is a bot's card id (brq_…)".into())),
+    };
+    let started_by = request.as_ref().map(|_| o.id.clone());
     let (state, browser) = (random_b64(24), random_b64(24));
     let trip = Trip { owner_id: o.id, browser: String::new(), return_to, purpose: None, installation: None, started_by: None };
     keep_trip(code, &trip, &browser, &state)?;
@@ -375,9 +391,9 @@ fn trip_answer(code: &Code, url: String, browser: &str) -> Result<Response> {
 }
 
 /// `POST /v1/code/github/me/authorize {owner, return_to}` → `{url}`, and the browser's cookie.
-pub async fn authorize(code: &Code, caller: &Caller, body: &Value) -> Result<Response> {
+pub async fn authorize(code: &Code, caller: &Caller, via: crate::api::Via, body: &Value) -> Result<Response> {
     let hub = hub(code)?;
-    let (state, browser) = begin(code, caller, body)?;
+    let (state, browser) = begin(code, caller, via, body)?;
     let url = hub.config.authorize_url(&state, &redirect_uri(code)).ok_or_else(|| Error::NotFound("GitHub authorization".into()))?;
     trip_answer(code, url, &browser)
 }
@@ -385,9 +401,9 @@ pub async fn authorize(code: &Code, caller: &Caller, body: &Value) -> Result<Res
 /// `POST /v1/code/github/me/install {owner, return_to}` → `{url}`, and the browser's cookie:
 /// GitHub's page to install the App or change what an installation reaches, coming back to
 /// `return_to` through the setup URL. Needs only the App, not people's authorization.
-pub async fn install(code: &Code, caller: &Caller, body: &Value) -> Result<Response> {
+pub async fn install(code: &Code, caller: &Caller, via: crate::api::Via, body: &Value) -> Result<Response> {
     let hub = code.github_hub().ok_or_else(|| Error::NotFound("GitHub (roll's App isn't configured)".into()))?;
-    let (state, browser) = begin(code, caller, body)?;
+    let (state, browser) = begin(code, caller, via, body)?;
     trip_answer(code, hub.config.install_url(Some(&state)), &browser)
 }
 
@@ -602,6 +618,7 @@ pub async fn callback(code: &Arc<Code>, q: Callback, headers: &HeaderMap) -> Res
         // Without roll's state the code is kept by nobody (it could be anyone's, sent in a link),
         // but the browser's own trip still says where to go back to.
         if let Some(outcome) = installing {
+            // Without roll's state nothing is answered either: the trip only says where to go back to.
             let st = take_browsers(code, headers)?;
             return Ok(back(code, st.as_ref().map_or(NO_TRIP, |(s, _)| s.return_to.as_str()), outcome, None));
         }
@@ -643,6 +660,7 @@ pub async fn callback(code: &Arc<Code>, q: Callback, headers: &HeaderMap) -> Res
         return Ok(back(code, &st.return_to, "error", Some("sealing")));
     }
     if let Some(outcome) = installing {
+        resume(code, &st, outcome);
         return Ok(back(code, &st.return_to, outcome, None));
     }
     // Installed nowhere this person reaches: the only next step is installing it, so the trip
@@ -651,7 +669,18 @@ pub async fn callback(code: &Arc<Code>, q: Callback, headers: &HeaderMap) -> Res
     if nowhere {
         return on_to_install(code, hub, &browser, &st);
     }
+    resume(code, &st, "connected");
     Ok(back(code, &st.return_to, "connected", None))
+}
+
+/// A trip a bot's card started came back (`connected`, `installed` or `requested`): the card is
+/// answered and the bot's next turn queued, in one write. A failure is logged: the person still
+/// lands back in the chat, where the card stays open to press again.
+fn resume(code: &Code, st: &State, outcome: &str) {
+    let (Some(request), Some(person)) = (&st.request, &st.started_by) else { return };
+    if let Err(e) = crate::bots::github::resume(code, request, person, outcome) {
+        tracing::warn!(request = %request, error = %e, "GitHub authorization: resuming a bot's card");
+    }
 }
 
 /// `DELETE /v1/code/github/me?owner=` → 204: the tokens are forgotten here at once, and revoked at
