@@ -6796,6 +6796,24 @@ async fn a_changed_project_variable_builds_the_shared_build_again() {
     // A reference is roll secrets' to read into a preview's own environment: never a shared build's.
     let rules = |base: &str| roll_previews::Settings::default().patched(&json!({ "enabled": true, "env": { "API_BASE": base, "SESSION_KEY": "roll://development/SESSION_KEY" } })).unwrap();
     let e = env(json!({ "enabled": true, "env": { "API_BASE": "https://one.example", "SESSION_KEY": "roll://development/SESSION_KEY" } }));
+    // roll secrets, as far as a reference into the environment the previews follow needs it.
+    struct Base;
+    impl roll_previews::ports::Reveal for Base {
+        fn may_reveal(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        fn place(&self, reference: &str) -> Result<(String, String), String> {
+            let env = reference.strip_prefix("roll://").and_then(|r| r.split('/').next()).ok_or("not one")?;
+            Ok((env.to_string(), "/".into()))
+        }
+        fn still(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn read(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, _: &str) -> Result<String, String> {
+            Err("not read here".into())
+        }
+    }
+    let _ = e.engine.reveal.set(Arc::new(Base));
     *e.code.build.lock() = Some("npm ci && npm run build".into());
     *e.code.build_for_project.lock() = true;
     e.code.open(change("chg_sv", 7));
