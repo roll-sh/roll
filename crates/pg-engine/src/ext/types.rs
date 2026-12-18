@@ -179,14 +179,26 @@ pub fn check_typmod(kind: u16, b: &[u8], typmod: i32) -> Result<()> {
 }
 
 /// The size of a value's PostgreSQL form after its varlena header, when the engine models it
-/// (pgvector's types: the header fields before the elements, then the elements); None: a type
-/// sized by its text.
+/// (pgvector's types: the header fields before the elements, then the elements; hstore's,
+/// cube's and citext's bytes are that form; an ltree's levels); None: a type sized by its text.
 pub fn stored_payload(kind: u16, b: &[u8]) -> Option<usize> {
     match kind {
         // vector and halfvec: int16 dim, int16 unused, the elements; sparsevec: int32 dim,
         // nnz and unused, the indices and values (here dim and nnz only).
         VECTOR | HALFVEC => Some(4 + b.len()),
         SPARSEVEC => Some(4 + b.len()),
+        HSTORE | CUBE | CITEXT => Some(b.len()),
+        // ltree: numlevel padded to LTREE_HDRSIZE (8), then each level's uint16 length and
+        // name, MAXALIGNed (LEVEL_NEXT).
+        LTREE => {
+            let (mut n, mut i) = (4, 0);
+            while i + 2 <= b.len() {
+                let len = u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+                n += (2 + len).div_ceil(8) * 8;
+                i += 2 + len;
+            }
+            Some(n)
+        }
         _ => None,
     }
 }
